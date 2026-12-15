@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlmodel import select
+from sqlmodel import col, select
 
 from cowork.coding.contracts import SessionStatus
 from cowork.factory import ask_routes, mcp_tools
@@ -86,6 +86,12 @@ async def test_a_sign_off_asks_for_the_line_only_where_the_agents_own_work_goes_
     assert ("continue_line" in answered.json()) is line
     if line:
         assert answered.json()["continue_line"] is True
+    # The answer's event carries the same mark, which a work item's page reads from its history.
+    with read_transaction(db_uri=db_uri) as db:
+        event, = db.exec(select(FactoryEventRow).where(
+            FactoryEventRow.kind == "ask.answered", col(FactoryEventRow.data)["ask_id"].as_string() == sign_off.ask_id,
+        )).all()
+    assert event.data.get("continue_line", False) is line
     opened = [(ask.kind, ask.proposal.flow_agent) for ask in read_factory_state(db_uri=db_uri).open_asks
               if ask.work_item_id == item_id]
     assert opened == offered

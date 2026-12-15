@@ -1,24 +1,25 @@
 """The Library tray's routes, and the routes of the text sends desktop main
 queues beside the tray's sends.
 
-The window adds, lists and removes a page's notes, lists a page's sends or
-every open send, and resolves one or takes it back to the tray (Back to
-tray). Desktop main alone makes a send, reports its delivery, releases a
-queued send, edits a queued send's notes and types a stalled send again
-(Retry or Ask again), so those take the launch's app secret as well as the
-window's proof. It also writes each text send's record, marks the words of
-a closed one taken back into a box, resolves a stalled one, and reads every
-queued send and the words owed back at the first sidecar ready of an app run
-for each store. The window lists a session's text sends after their typing.
-That start read closes each record a prompt already took as typed, so it
-takes the app secret and the guards of a write too. The release, the notes
-edit, the Retry and the send-record routes rebuild the path's send or record id from
-its number (``tray.send_key``, ``send_records.record_key``), so no read
-takes the request's text, and an id they can't rebuild is ``not_found``.
-Every write also takes the signed-in assertion and refuses under a tenant
-scope, as the Library's intake does, since a note's text and a text send's
-words are later typed as the user's own words. The window's reads check
-only the signed-in owner, as the Library's page reads do.
+The window adds, lists and removes a page's notes, lists a page's sends, a
+work item's sends across its pages or every open send, and resolves one or
+takes it back to the tray (Back to tray). Desktop main alone makes a send,
+reports its delivery, releases a queued send, edits a queued send's notes
+and types a stalled send again (Retry or Ask again), so those take the
+launch's app secret as well as the window's proof. It also writes each text
+send's record, marks the words of a closed one taken back into a box,
+resolves a stalled one, and reads every queued send and the words owed back
+at the first sidecar ready of an app run for each store. The window lists a
+session's text sends after their typing. That start read closes each record
+a prompt already took as typed, so it takes the app secret and the guards of
+a write too. The release, the notes edit, the Retry and the send-record
+routes rebuild the path's send or record id from its number
+(``tray.send_key``, ``send_records.record_key``), so no read takes the
+request's text, and an id they can't rebuild is ``not_found``. Every write
+also takes the signed-in assertion and refuses under a tenant scope, as the
+Library's intake does, since a note's text and a text send's words are later
+typed as the user's own words. The window's reads check only the signed-in
+owner, as the Library's page reads do.
 
 Every refusal names a ``TrayRefusal`` code, the ``TrayReason`` of a send
 refused before it is made, or a ``SendRecordRefusal`` code, in ``detail``
@@ -83,6 +84,7 @@ from cowork.factory.tray import (
     edit_send_notes,
     list_notes,
     list_sends,
+    list_work_item_sends,
     record_delivery,
     release_send,
     resolve_send,
@@ -142,6 +144,7 @@ REFUSAL_STATUS: dict[TrayRefusal | TraySendRefusal, int] = {
     "send_queued": 409,
     "send_not_queued": 409,
     "send_not_retryable": 409,
+    "work_item_not_found": 404,
     "invalid_argument": 422,
     "stale_passage": 422,
     "no_writer": 422,
@@ -263,13 +266,25 @@ def report_tray_delivery(
 
 
 @router.get(_route(path=FACTORY_TRAY_SENDS_PATH))
-def read_tray_sends(*, owner: Owner, page_id: str | None = None, open: bool = True) -> TraySendList:
-    """``open`` lists the sends that may still change, which desktop main's
-    watch reads; ``open=false`` lists the Sent tab's sends (``list_sends``).
-    With no ``page_id`` it lists the open sends of every page, and
-    ``open=false`` is refused with ``invalid_argument``."""
+def read_tray_sends(
+    *, owner: Owner, page_id: str | None = None, work_item_id: str | None = None, open: bool = True,
+) -> TraySendList:
+    """A page's sends, or with ``work_item_id`` a work item's sends across
+    its pages (``list_work_item_sends``), or with neither the open sends of
+    every page; both together are refused with ``invalid_argument``.
+    ``open`` lists the sends that may still change, which desktop main's
+    watch reads; ``open=false`` lists the Sent tab's sends (``list_sends``),
+    and with neither id it is refused with ``invalid_argument``."""
     with _tray_errors():
-        return TraySendList(sends=list_sends(db_uri=_db_uri(), owner_user_id=owner, page_id=page_id, open_only=open))
+        if work_item_id is None:
+            sends = list_sends(db_uri=_db_uri(), owner_user_id=owner, page_id=page_id, open_only=open)
+        elif page_id is None:
+            sends = list_work_item_sends(
+                db_uri=_db_uri(), owner_user_id=owner, work_item_id=work_item_id, open_only=open,
+            )
+        else:
+            raise TrayError(code="invalid_argument")
+        return TraySendList(sends=sends)
 
 
 @router.post(_route(path=FACTORY_TRAY_RESOLVE_PATH), dependencies=_WINDOW)

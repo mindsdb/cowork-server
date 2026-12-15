@@ -100,6 +100,9 @@ def test_bulk_scopes_targets_and_claims_once(desktop, factory_home):
     assert observe(desktop, command, "stopped").status_code == 409
     stopped = [(r.session_id, r.data["how"]) for r in events_after(db_uri=uri, after=0) if r.kind == "stopped"]
     assert stopped == [("no-turn", "now"), ("coordinator", "force")]
+    # The window asked for each of these Stops, which Activity reads as the user's.
+    requested = sorted((r.session_id, r.source) for r in events_after(db_uri=uri, after=0) if r.kind == "stop.requested")
+    assert requested == [("coordinator", "window"), ("no-turn", "window")]
 
 
 def test_stop_endpoints_require_desktop_process_credentials(desktop):

@@ -1,7 +1,8 @@
-"""Settle a Factory hand-off and any resulting proposal in one window decision."""
+"""Settle a Factory hand-off and any resulting proposal in one window decision, and open the next agent's ask from
+the work item's page."""
 
 from contextlib import nullcontext
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
@@ -11,7 +12,7 @@ from cowork.factory import handoffs, worktrees
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Handoff, Proposal, ask_from_row, proposal_of
-from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText
+from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText, NextAgentRefusalCode
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
@@ -21,7 +22,9 @@ from cowork.factory.go_records import (
 from cowork.factory.library_update import update_page_of
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import active_launch_in_transaction
+from cowork.factory.session_launches import (
+    active_launch_in_transaction, ended_by_user_in_transaction, last_launch_state_in_transaction, started_no_agent,
+)
 from cowork.factory.sign_off_line import LINE_HARNESSES
 from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
@@ -232,7 +235,14 @@ def _record_start(
     return ask
 
 
-def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object) -> Ask:
+class _Decided(NamedTuple):
+    """A window decision: the hand-off ask it settled, and the next ask it opened, if any."""
+
+    settled: Ask
+    opened: Ask | None
+
+
+def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object) -> _Decided:
     _check_subject(session=session, row=row, handoff=handoff, item=item)
 
     if handoff.kind == "plan":
@@ -260,7 +270,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
                     raise AskError(status_code=409, body={"reason": "go_changed"})
                 tab.approved_plan_seq = row.opened_seq
         settle_in_transaction(session=session, row=row, decision=approval.decision, source="window", answered_in="inbox")
-        return ask_from_row(row=row)
+        return _Decided(settled=ask_from_row(row=row), opened=None)
 
     if handoff.kind == "next" and isinstance(body, dict) and body.get("decision") == "start":
         answer = HandoffStart.model_validate(body)
@@ -268,7 +278,8 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         if makes_branch(flow_agent=proposal.flow_agent, work_kind=item.work_kind):
             raise AskError(status_code=409, body={"reason": "branch_required"})
         routed = _routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
-        return _record_start(session=session, row=row, item=item, proposal=proposal, answer=answer, routed=routed)
+        started = _record_start(session=session, row=row, item=item, proposal=proposal, answer=answer, routed=routed)
+        return _Decided(settled=started, opened=None)
 
     choice = HandoffAnswer.model_validate(body)
     if choice.opened_seq != row.opened_seq:
@@ -317,15 +328,27 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # Cowork has a sender of its line (cowork.factory.sign_off_line).
         row.handoff = handoff.model_copy(update={"continue_line": True}).model_dump(mode="json")
     settle_in_transaction(session=session, row=row, decision=choice.decision, source="window", answered_in="inbox")
+    opened = None
     if handoff.kind == "ended" and choice.decision == "start":
-        handoffs.open_manual_gate_in_transaction(
+        opened = handoffs.open_manual_gate_in_transaction(
             session=session, item=item, subject_session_id=row.session_id, request=handoffs.GateRequest(),
         )
     elif next_agent is not None:
-        handoffs.open_next_in_transaction(session=session, item=item, subject_session_id=row.session_id,
-                                          next_agent=next_agent, summary="" if choice.decision == "rerun" else row.summary,
-                                          redo_of=redo_of, note=choice.note, update_page_id=update_page_id)
-    return ask_from_row(row=row)
+        # The ended card's Rerun is the user's own call, as its Start is, so the go on its ask records "user".
+        opened = handoffs.open_next_in_transaction(
+            session=session, item=item, subject_session_id=row.session_id, next_agent=next_agent,
+            summary="" if choice.decision == "rerun" else row.summary, redo_of=redo_of, note=choice.note,
+            update_page_id=update_page_id, source="window" if handoff.kind == "ended" else "sidecar",
+        )
+    return _Decided(settled=ask_from_row(row=row), opened=opened)
+
+
+def _answerable_handoff(*, row: AskRow, handoff: Handoff) -> bool:
+    """Whether the window may answer the hand-off ask ``row`` with ``handoff`` for its user: an ask of the kind its
+    hand-off opens, on a work item, not secret, answerable in the Inbox, and opened by the sidecar or the window."""
+    expected_kind = {"sign_off": "sign_off", "plan": "plan_review"}.get(handoff.kind, "next_agent")
+    return (row.kind == expected_kind and bool(row.work_item_id) and not row.secret
+            and "inbox" in row.answerable_in and row.source in ("sidecar", "window"))
 
 
 def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
@@ -341,14 +364,12 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
                 ask = answer_first_proposal(session=session, row=row, answer=_PROPOSAL_ANSWER.validate_python(body))
             else:
                 handoff = Handoff.model_validate(row.handoff)
-                expected_kind = {"sign_off": "sign_off", "plan": "plan_review"}.get(handoff.kind, "next_agent")
-                if (row.kind != expected_kind or not row.work_item_id or row.secret
-                        or "inbox" not in row.answerable_in or row.source not in ("sidecar", "window")):
+                if not _answerable_handoff(row=row, handoff=handoff):
                     raise _invalid_answer()
                 item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
                 if row.project_id != item.project_id:
                     raise WorkItemNotFound(item.id)
-                ask = _decide(session=session, row=row, handoff=handoff, item=item, body=body)
+                ask = _decide(session=session, row=row, handoff=handoff, item=item, body=body).settled
     except CodexStartLineShell:
         raise _codex_start_line_shell() from None
     except ValidationError as error:
@@ -365,3 +386,147 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
         raise AskError(status_code=409, body={"reason": str(error)}) from None
     notifier_for(db_uri=db_uri).publish()
     return ask
+
+
+class NextAgentRequest(BaseModel):
+    """The work item page's Start for one agent of its kind, such as Start Review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    flow_agent: FlowAgent
+
+
+class NextAgentAnswer(BaseModel):
+    """The next-agent ask the page's Start opened (201), or the one already open for that agent (200)."""
+
+    ask_id: str
+
+
+class NextAgentRefusal(BaseModel):
+    """A refused Start from the work item's page, in the design's ``{"error": code}`` body. Only ``ask_open``
+    carries ``ask_id``: the open hand-off ask that holds the hand-off, which the page opens instead."""
+
+    error: NextAgentRefusalCode
+    ask_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class NextAgentRefused(Exception):
+    """The page's Start refused, having written nothing: 422 for ``invalid_agent``, 409 for every other code."""
+
+    def __init__(self, error: NextAgentRefusalCode, *, ask_id: str | None = None) -> None:
+        super().__init__(error)
+        self.status_code = 422 if error == "invalid_agent" else 409
+        self.body = NextAgentRefusal(error=error, ask_id=ask_id)
+
+
+#: Reads a code that the gate's or the ended card's opening raised as one of the route's own.
+_NEXT_AGENT_REFUSAL: TypeAdapter[NextAgentRefusalCode] = TypeAdapter(NextAgentRefusalCode)
+
+
+class NextAgentOpened(NamedTuple):
+    ask_id: str
+    #: False when that agent's ask was already open, so the Start wrote nothing.
+    created: bool
+
+
+def _settle_ended_card(
+    *, session: Session, held: AskRow, handoff: Handoff, item: WorkItem, again: bool,
+) -> NextAgentOpened:
+    """Settle the open ended card ``held`` through its own Rerun, for the current agent ``again``, or its own Start,
+    as a click on the card does, and answer the next ask that opened. A card the window can't answer, or whose own
+    answer refuses it now, as while an answer from its tab is on its way, still holds the hand-off, so the page
+    opens it instead (``ask_open``)."""
+    if not _answerable_handoff(row=held, handoff=handoff):
+        raise NextAgentRefused("ask_open", ask_id=held.ask_id)
+    try:
+        decided = _decide(session=session, row=held, handoff=handoff, item=item,
+                          body=HandoffAnswer(decision="rerun" if again else "start", opened_seq=held.opened_seq))
+    except AskError:
+        raise NextAgentRefused("ask_open", ask_id=held.ask_id) from None
+    assert decided.opened is not None
+    return NextAgentOpened(ask_id=decided.opened.ask_id, created=True)
+
+
+def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: FlowAgent) -> NextAgentOpened:
+    subject = handoffs.current_flow_session(session=session, item=item)
+    if subject is None:
+        raise NextAgentRefused("not_open")
+    # A work item with no kind yet runs Start work alone, which may run again, and has no agent after it until Start
+    # work's sign-off picks the kind (``handoffs.following_agent`` refuses a kindless item).
+    flow = handoffs.flow_agents(item.work_kind)
+    if flow_agent not in flow:
+        raise NextAgentRefused("invalid_agent")
+    again = flow_agent == item.flow_step
+    following = (handoffs.following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
+                 if item.work_kind is not None and item.flow_step in flow else None)
+    if not again and flow_agent != following:
+        raise NextAgentRefused("wrong_agent")
+    held = handoffs.outstanding_handoff(session=session, item=item, subject_session_id=subject)
+    handoff = None
+    if held is not None:
+        if held.state != "open":
+            raise NextAgentRefused("go_pending")
+        handoff = Handoff.model_validate(held.handoff)
+        proposal = proposal_of(row=held)
+        if handoff.kind == "next" and proposal is not None and proposal.flow_agent == flow_agent:
+            return NextAgentOpened(ask_id=held.ask_id, created=False)
+        if handoff.kind != "ended":
+            raise NextAgentRefused("ask_open", ask_id=held.ask_id)
+    # Every ask below opens from the current agent's launch, and a run again counts its attempt from it. A records
+    # delete removes it, so neither the run again nor the agent after it can open.
+    launch = last_launch_state_in_transaction(session=session, session_id=subject)
+    if launch is None:
+        raise NextAgentRefused("redo_session_unavailable")
+    if held is not None and handoff is not None:
+        return _settle_ended_card(session=session, held=held, handoff=handoff, item=item, again=again)
+    if not again:
+        if handoffs.hand_off_due_after_sign_off(session=session, item=item, subject_session_id=subject):
+            # The current agent's Sign off left its draft PR due (``handoffs.sign_off_successor``), and the agent
+            # hands off itself once the PR is open. An ask opened here could start the agent after it before the
+            # PR and the agent's report exist, and a go on it would then refuse that hand-off with gate_open.
+            raise NextAgentRefused("draft_pr_due")
+        # The gate's own opening: Start work's following agent still needs the signed draft, and a running
+        # agent's step_done joins the empty ask it opens.
+        opened = handoffs.open_manual_gate_in_transaction(
+            session=session, item=item, subject_session_id=subject, request=handoffs.GateRequest(),
+        )
+        return NextAgentOpened(ask_id=opened.ask_id, created=True)
+    if launch[1]:
+        raise NextAgentRefused("agent_running")
+    if started_no_agent(launch=launch[0], tab=session.get(FactoryHostedTab, subject)) and not (
+        ended_by_user_in_transaction(session=session, launch=launch[0])
+    ):
+        # The user's Start again or Resume of this Codex tab starts its agent, as ``handoffs.agent_ended`` keeps
+        # the ended card closed for, so a run again would start a second agent beside it.
+        raise NextAgentRefused("agent_running")
+    # The current agent ended without its card: its run again is a redo, as the card's Rerun is, and an agent
+    # started to update a Library page may update that page again.
+    opened = handoffs.open_next_in_transaction(
+        session=session, item=item, subject_session_id=subject, next_agent=flow_agent, summary="", redo_of=subject,
+        update_page_id=update_page_of(session=session, owner_user_id=item.owner_user_id, project_id=item.project_id,
+                                      session_id=subject),
+        source="window",
+    )
+    return NextAgentOpened(ask_id=opened.ask_id, created=True)
+
+
+def open_next_agent(*, db_uri: str, owner: str, work_item_id: str, request: NextAgentRequest) -> NextAgentOpened:
+    """The work item page's Start for ``request.flow_agent``: the current agent again, or the agent after it.
+
+    It opens the hand-off ask ``step_done`` would write, with the window as its source and the current agent as
+    its subject, or answers the one already open for that agent. An open ended card settles through its own Rerun
+    or Start in the same write, so the page's Start never opens a second hand-off ask beside a held one. Raises
+    ``WorkItemNotFound`` for a work item that isn't ``owner``'s, and ``NextAgentRefused`` for every other refusal,
+    having written nothing."""
+    try:
+        with work_item_lock(work_item_id), write_transaction(db_uri=db_uri) as session:
+            item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
+            opened = _next_agent_in_transaction(session=session, item=item, flow_agent=request.flow_agent)
+    except handoffs.HandoffError as error:
+        # The gate's and the card's openings refuse with their own codes: ``sign_off_required``, or ``wrong_agent``
+        # when the subject's launch no longer names the work item's agent. The checks above rule out each of their
+        # other codes, so one of those fails the request rather than reach the page as a code it doesn't know.
+        raise NextAgentRefused(_NEXT_AGENT_REFUSAL.validate_python(str(error))) from None
+    if opened.created:
+        notifier_for(db_uri=db_uri).publish()
+    return opened
