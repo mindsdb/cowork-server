@@ -1546,22 +1546,24 @@ def retry_send(
     a writer that has ended answers ``proposed`` with a new go to reopen it,
     as a new send to it does.
 
-    With ``reopen``, it is the user's Send from the Chat composer that holds a
-    Proposed send's notes, to its ended Codex · MindsHub or Anton writer
-    (``tray_reopen``). The writer takes its branch folders back first, and the
-    write uses the go the user's Reopen recorded and records the launch that
-    reopens the writer, so the send then goes as a Retry to a running writer
-    does. A send that isn't such a Proposed send is refused with
-    ``reopen_unavailable``, a used go with ``go_used``, and folders that can't
-    come back with ``branch_not_held``. A stale passage returns the send to
-    the tray, as at Retry, and leaves the writer Ended."""
+    With ``reopen``, it uses the go the user's Reopen recorded for a Proposed
+    send (``tray_reopen``). For an ended Codex · MindsHub or Anton writer it is
+    the user's Send from the Chat composer that holds the send's notes: the
+    writer takes its branch folders back first, and the write records the
+    launch that reopens it, so the send then goes as a Retry to a running
+    writer does. A writer of any harness that runs again, as after another
+    send's reopen or the user's Resume, takes the send as a Retry does, with
+    no new launch. An ended Claude Code or Codex tab writer reopens through
+    desktop main instead (``relaunch.reopen``), so its send is refused here
+    with ``reopen_unavailable``, as is a send that isn't Proposed. A used go
+    is refused with ``go_used``, and folders that can't come back with
+    ``branch_not_held``. A stale passage returns the send to the tray, as at
+    Retry, and leaves the writer Ended."""
     with read_transaction(db_uri=db_uri) as session:
         saved = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
         replay = _replayed_handoff(session=session, send=saved, attempt_id=retry.attempt_id, to_coordinator=to_coordinator)
         if replay is not None:
             return replay
-        if reopen and not _reopens_natively(send=saved):
-            raise TrayError(code="reopen_unavailable")
         page_id, writer_id = saved.page_id, saved.session_id
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     if reopen:
@@ -1583,7 +1585,7 @@ def retry_send(
             if latest is None or (latest[0].user_id, latest[0].project_id) != (send.owner_user_id, send.project_id):
                 return _released(send=send, reads=NO_TYPING_READS)
             return _released(send=send, reads=typing_reads(session=session, launch=latest[0]))
-        if reopen and not _reopens_natively(send=send):
+        if reopen and not _waits_on_reopen(send=send):
             raise TrayError(code="reopen_unavailable")
         # Send to the coordinator also takes a send that waits for the go to reopen its ended writer.
         if send.state not in TRAY_RETRY_STATES and not ((to_coordinator or reopen) and send.state == "proposed"):
@@ -1599,14 +1601,18 @@ def retry_send(
         if stale:
             return_send(send=send, reason="stale_passage", at=now)
         else:
+            to = "coordinator" if to_coordinator else send.recipient_kind
             if reopen:
+                writer_ended = _recipient(session=session, page=page, to=to, screen=retry.screen).ended
+                if writer_ended and send.harness not in ("codex_engine", "anton"):
+                    raise TrayError(code="reopen_unavailable")
                 try:
                     claim_reopen_go(session=session, owner=owner_user_id, send_id=send.send_id,
                                     session_id=send.session_id, replay=False)
                 except ReopenRefused as refused:
                     raise _reopen_refusal(refused) from None
-                record_reopen_launch_in_transaction(session=session, send=send)
-            to = "coordinator" if to_coordinator else send.recipient_kind
+                if writer_ended:
+                    record_reopen_launch_in_transaction(session=session, send=send)
             recipient = _recipient(
                 session=session, page=page, to=to, screen=retry.screen,
                 selected_session_id=send.session_id if to == "coordinator" and not to_coordinator else None,
@@ -1677,10 +1683,9 @@ def _reopen_refusal(refused: ReopenRefused) -> TrayError:
     return TrayError(code="reopen_unavailable")
 
 
-def _reopens_natively(*, send: LibraryTraySendRow) -> bool:
-    """Whether ``send`` waits, Proposed, on the go to reopen an ended writer whose reopen is the user's Send from
-    its Chat composer. A hosted tab's reopen is desktop main's relaunch instead (``relaunch.reopen``)."""
-    return send.state == "proposed" and send.recipient_kind == "writer" and send.harness in ("codex_engine", "anton")
+def _waits_on_reopen(*, send: LibraryTraySendRow) -> bool:
+    """Whether ``send`` waits, Proposed, on the go to reopen its writer."""
+    return send.state == "proposed" and send.recipient_kind == "writer"
 
 
 def _resolve_again(

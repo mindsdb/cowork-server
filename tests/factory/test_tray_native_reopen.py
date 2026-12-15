@@ -2,7 +2,8 @@
 
 The user's Reopen records the go, and the composer's Send (``FACTORY_TRAY_REOPEN_PATH``) uses it: the writer's new
 launch moves its row out of Ended, and the send goes as a send to a running writer does, through the engine's new
-turn or the window's chat queue. Without a recorded go, and for a hosted tab's send, the Send reopens nothing.
+turn or the window's chat queue. A writer that runs again, as after another send's reopen, takes the send as a Retry
+does. Without a recorded go, and for a hosted tab's send, the Send reopens nothing.
 """
 
 from datetime import UTC, datetime
@@ -49,13 +50,18 @@ def anton_installed(monkeypatch):
     monkeypatch.setattr(anton_launch, "installed_anton_version", lambda: "9.0.0")
 
 
-def ended(*, db_uri: str, harness: str) -> None:
-    """The writer launched, then End agent ended it."""
-    launch(db_uri=db_uri, harness=harness)
+def end(*, db_uri: str, harness: str) -> None:
+    """End agent ends the writer."""
     append_event(db_uri=db_uri, event=events.SessionEnded(
         user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", session_id=WRITER, harness=harness,
         source="launcher", data=events.ReasonData(reason=events.END_AGENT_REASON),
     ))
+
+
+def ended(*, db_uri: str, harness: str) -> None:
+    """The writer launched, then End agent ended it."""
+    launch(db_uri=db_uri, harness=harness)
+    end(db_uri=db_uri, harness=harness)
 
 
 def proposed(*, client, page: str, harness: str) -> dict:
@@ -121,6 +127,8 @@ def test_an_ended_engine_writer_reopens_at_the_composers_send_and_takes_the_note
     assert reopening_send(db_uri=db_uri, session_id=WRITER, submission=submission)
     other = EngineSubmission(launch_seq=reopen.seq, spans=[], tray_send_id="snd_" + uuid4().hex)
     assert not reopening_send(db_uri=db_uri, session_id=WRITER, submission=other)
+    earlier = submission.model_copy(update={"launch_seq": first.seq})
+    assert not reopening_send(db_uri=db_uri, session_id=WRITER, submission=earlier)
 
     # A repeated Send with the same attempt reads the dispatch, and a new one finds the send gone from Proposed.
     replay = composer_send(client=library_api, send_id=answer["send_id"], attempt_id=attempt_id)
@@ -128,6 +136,36 @@ def test_an_ended_engine_writer_reopens_at_the_composers_send_and_takes_the_note
     again = composer_send(client=library_api, send_id=answer["send_id"])
     assert (again.status_code, again.json()["detail"]) == (409, "reopen_unavailable")
     assert len(code.turns) == 1 and len(launches(db_uri=db_uri)) == 2
+
+    # A later launch that no reopen recorded, as after End agent and the user's Resume, lets no send past Code.
+    end(db_uri=db_uri, harness="codex_engine")
+    later = launch(db_uri=db_uri, harness="codex_engine")
+    assert not reopening_send(db_uri=db_uri, session_id=WRITER,
+                              submission=submission.model_copy(update={"launch_seq": later}))
+
+
+def test_a_second_sends_reopen_goes_to_the_engine_writer_the_first_ones_reopen_brought_back(
+    *, factory_home, library_api, page, code,
+):
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness="codex_engine")
+    first = proposed(client=library_api, page=page, harness="codex_engine")
+    second = proposed(client=library_api, page=page, harness="codex_engine")
+    for answer in (first, second):
+        assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    assert composer_send(client=library_api, send_id=first["send_id"]).json()["delivered"] == "started"
+    reopen = launches(db_uri=db_uri)[-1]
+    # Code lets only a send whose go reopened the writer into the task End agent cancelled.
+    waiting = EngineSubmission(launch_seq=reopen.seq, spans=[], tray_send_id=second["send_id"])
+    assert not reopening_send(db_uri=db_uri, session_id=WRITER, submission=waiting)
+
+    delivered = composer_send(client=library_api, send_id=second["send_id"])
+    assert delivered.status_code == 200, delivered.text
+    assert delivered.json()["delivered"] in ("started", "queued")
+    assert len(launches(db_uri=db_uri)) == 2
+    with read_transaction(db_uri=db_uri) as db:
+        assert db.get(AskRow, second["reopen"]["ask_id"]).go_used_at is not None
+    assert stored(db_uri=db_uri, send_id=second["send_id"]).state != "proposed"
 
 
 def test_the_composers_send_reopens_nothing_without_the_users_go(*, factory_home, library_api, page, code):
@@ -190,10 +228,7 @@ def test_a_hosted_writers_send_reopens_only_through_desktop_main(*, factory_home
         tab = db.get(FactoryHostedTab, WRITER)
         tab.pid, tab.closed_at = None, datetime.now(UTC)
         db.add(tab)
-    append_event(db_uri=db_uri, event=events.SessionEnded(
-        user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", session_id=WRITER, harness="codex_tab",
-        source="launcher", data=events.ReasonData(reason=events.END_AGENT_REASON),
-    ))
+    end(db_uri=db_uri, harness="codex_tab")
     answer = proposed(client=library_api, page=page, harness="codex_tab")
     assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
     refused = composer_send(client=library_api, send_id=answer["send_id"])

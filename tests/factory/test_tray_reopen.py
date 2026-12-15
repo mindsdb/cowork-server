@@ -18,6 +18,7 @@ from cowork.factory.contract import (
     FACTORY_SIGNED_IN_HEADER,
     FACTORY_TRAY_COORDINATOR_PATH,
     FACTORY_TRAY_NOTES_PATH,
+    FACTORY_TRAY_REOPEN_PATH,
     FACTORY_TRAY_RESOLVE_PATH,
     FACTORY_TRAY_SEND_PATH,
     FACTORY_TRAY_SENDS_PATH,
@@ -30,7 +31,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.library import write_page
 from cowork.factory.models import AskRow, FactorySessionRow, LibraryTraySendRow
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.tray_reopen import REOPEN_WITHDRAW_REASON
+from cowork.factory.tray_reopen import REOPEN_WITHDRAW_REASON, reopen_go_recorded, reopen_pending
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_codex_tab import codex_launched, exit_tab
 from tests.factory.test_hosted_tab_relaunch import Agent, exited, launched, relaunch, seq_headers, spawned, started
@@ -370,6 +371,65 @@ async def test_a_claude_code_reopen_takes_the_notes_as_its_prompt_and_its_first_
         await exited(client=client, agent=agent, quitting=False, seq=seq, exit_code=0)
         again = await reopen_writer(client=client, session_id=agent.session_id, seq=seq, send_id=answer["send_id"])
         assert (again.status_code, again.json()) == (409, {"detail": "go_used"})
+
+
+async def test_a_go_whose_send_was_resolved_launches_nothing(store):
+    async with _client() as client:
+        agent, _, answer = await proposed_send(client=client, store=store)
+        assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
+        resolved = await client.post(FACTORY_TRAY_RESOLVE_PATH.replace("{send_id}", answer["send_id"]), headers=TRAY)
+        assert resolved.status_code == 200, resolved.text
+        with read_transaction(db_uri=store.db_uri) as db:
+            assert not reopen_go_recorded(session=db, owner=OWNER, session_id=agent.session_id)
+            assert not reopen_pending(session=db, owner=OWNER, session_id=agent.session_id)
+        before = len(launches_of(store))
+        refused = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
+                                      send_id=answer["send_id"])
+        assert (refused.status_code, refused.json()) == (409, {"detail": "reopen_unavailable"})
+        assert len(launches_of(store)) == before
+        assert _row(store=store, session_id=agent.session_id).projection["state"] == "done"
+
+
+async def test_a_second_sends_reopen_goes_to_the_writer_the_first_ones_reopen_brought_back(store):
+    async with _client() as client:
+        agent, page_id, first = await proposed_send(client=client, store=store)
+        second = (await send_notes(client=client, page_id=page_id,
+                                   notes=[await add_note(client=client, page_id=page_id)])).json()
+        assert second["delivered"] == "proposed"
+        for answer in (first, second):
+            assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
+        reopened_answer = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
+                                              send_id=first["send_id"])
+        assert reopened_answer.status_code == 200, reopened_answer.text
+        seq = reopened_answer.json()["launch"]["launch_seq"]
+        await spawned(client=client, agent=agent, seq=seq)
+        started(store=store, agent=agent, work_item_id=store.work_item_id)
+        launched_count = len(launches_of(store))
+        # The writer runs again, so desktop main's reopen of the second send relaunches nothing and uses no go.
+        running = await reopen_writer(client=client, session_id=agent.session_id, seq=seq, send_id=second["send_id"])
+        assert (running.status_code, running.json()) == (409, {"detail": "not_reopenable"})
+        assert _ask(store=store, ask_id=second["reopen"]["ask_id"]).go_used_at is None
+        # The tray's reopen then uses the second send's go and sends its notes to the running writer as a Retry does.
+        delivered = await client.post(FACTORY_TRAY_REOPEN_PATH.replace("{send_id}", second["send_id"]), headers=TRAY,
+                                      json={"attempt_id": "ra_" + "d" * 32})
+        assert delivered.status_code == 200, delivered.text
+        assert delivered.json()["delivered"] in ("to_type", "queued")
+        assert "".join(part["text"] for part in delivered.json()["parts"]).startswith(second["send_id"] + ":")
+        assert _ask(store=store, ask_id=second["reopen"]["ask_id"]).go_used_at is not None
+        assert _send(store=store, send_id=second["send_id"]).state in ("sending", "queued")
+        assert len(launches_of(store)) == launched_count
+
+
+async def test_the_trays_reopen_leaves_an_ended_hosted_writer_to_desktop_main(store):
+    async with _client() as client:
+        agent, _, answer = await proposed_send(client=client, store=store)
+        assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
+        refused = await client.post(FACTORY_TRAY_REOPEN_PATH.replace("{send_id}", answer["send_id"]), headers=TRAY,
+                                    json={"attempt_id": "ra_" + "e" * 32})
+        assert (refused.status_code, refused.json()["detail"]) == (409, "reopen_unavailable")
+        assert _ask(store=store, ask_id=answer["reopen"]["ask_id"]).go_used_at is None
+        assert _send(store=store, send_id=answer["send_id"]).state == "proposed"
+        assert _row(store=store, session_id=agent.session_id).projection["state"] == "done"
 
 
 async def test_a_codex_tab_reopen_queues_the_send_for_desktop_mains_queue(store):
