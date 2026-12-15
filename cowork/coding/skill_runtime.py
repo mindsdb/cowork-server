@@ -4,20 +4,26 @@ import errno
 import hashlib
 import logging
 import os
+import re
 import shutil
 import stat
-from collections.abc import Callable, Sequence
+import tempfile
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple
 
 from anton.core.tools.skill_format import SKILL_FILE, normalize_name
+from pydantic import BaseModel
 
 from cowork.coding.contracts import CodingSession, ResolvedSkill
 from cowork.coding.guidance_items import discover_guidance_items, factory_document, is_factory_guidance, read_guidance_text
 from cowork.coding.project_models import CodeProject
 from cowork.coding.skill_layers import (
     BUNDLE_FILE,
+    BUNDLED_FOLDER_MAX_BYTES,
     EXHAUSTED_ERRNOS,
     REPLACED_BUILT_IN,
     REPLACED_FOLDER,
@@ -30,6 +36,10 @@ from cowork.coding.skill_layers import (
     SkillLayer,
     SkillLayers,
     bundled_skill_markdown,
+    confirm_team_revisions,
+    hash_file_header,
+    inherited_layers,
+    inherited_metadata,
     layer_candidates,
     plugin_files,
     read_bundle,
@@ -39,9 +49,12 @@ from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import retry_while_file_is_held
-from cowork.factory.contract import GUIDANCE_MAX_BYTES
+from cowork.factory.ask_records import Harness
+from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
+from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
+from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.models.skill import is_factory_skill
-from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, CodeSkillService
+from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, BUILTIN_SKILL_SLUGS, CodeSkillService
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +64,7 @@ _MAX_SKILL_BYTES = 8 * 1024 * 1024
 #: The most bytes one bundled Factory skill's folder holds: the winner and the team's skill it replaced, each within
 #: the 8 MB limit per skill, with room for the bundle's own ``SKILL.md`` and ``replaced/built-in.md``, which neither
 #: copy counts.
-_MAX_BUNDLED_FOLDER_BYTES = 3 * _MAX_SKILL_BYTES
+_MAX_BUNDLED_FOLDER_BYTES = BUNDLED_FOLDER_MAX_BYTES
 _MAX_INSTRUCTION_BYTES = 120_000
 #: A failed copy with one of these is the server's own trouble, out of room, files or memory, though copying a file
 #: can report it under the file's own name (``shutil``'s fast copies do), so it never blames the skill.
@@ -63,6 +76,191 @@ _SERVERS_OWN_ERRNOS = EXHAUSTED_ERRNOS | {errno.ENOSPC, errno.EDQUOT}
 _RESOLVED_ORIGINS: dict[SkillLayer, Literal["team", "personal", "built_in"]] = {
     "managed": "team", "yours": "personal", "team": "team", "built_in": "built_in",
 }
+
+
+class FactorySkillNode(BaseModel):
+    name: str
+    layer: SkillLayer
+    source_name: str
+    version: str | None
+    replaced: list[SkillLayer]
+    requires: list[str]
+
+
+class FactorySkillWarning(BaseModel):
+    code: Literal["skill_disabled", "skill_depth", "skill_entry_budget", "skill_catalog_budget"]
+    name: str
+    parent: str | None = None
+
+
+class FactorySkillRefusal(BaseModel):
+    code: Literal["skill_missing", "skill_cycle"]
+    name: str
+    chain: list[str]
+
+
+class FactorySkillPreview(BaseModel):
+    roots: list[str]
+    skills: list[FactorySkillNode]
+    warnings: list[FactorySkillWarning]
+    refusal: FactorySkillRefusal | None = None
+
+
+class FactorySkillGraphError(ValueError):
+    def __init__(self, refusal: FactorySkillRefusal) -> None:
+        self.refusal = refusal
+        super().__init__(f"{refusal.code}: {' → '.join(refusal.chain)}")
+
+
+@dataclass
+class FactorySkillGraph:
+    """The preview and the exact candidates whose documents produced its roots and edges."""
+
+    agent_skill: str
+    preview: FactorySkillPreview
+    candidates: dict[str, list[LayerCandidate]]
+
+
+def _dependencies(value: str) -> list[str]:
+    return list(dict.fromkeys(text for part in value.split(",") if (text := part.strip())))
+
+
+def _configured_agent(value: str, role: FlowAgent) -> str:
+    wanted = role.replace("_", "-")
+    for pair in value.split(","):
+        agent, separator, name = pair.partition(":")
+        if separator and agent.strip() == wanted and name.strip():
+            return name.strip()
+    return AGENT_SKILLS[role]
+
+
+def _walk_skills(
+    roots: list[str], nodes: dict[str, FactorySkillNode],
+) -> tuple[list[str], FactorySkillRefusal | None]:
+    """Walk the selected graph depth first. Only a repeated node on the active path forms a cycle."""
+    visited: set[str] = set()
+    ordered: list[str] = []
+    for root in roots:
+        if root not in nodes or root in visited:
+            continue
+        path: dict[str, int] = {root: 0}
+        stack: list[tuple[str, Iterator[str]]] = [(root, iter(nodes[root].requires))]
+        ordered.append(root)
+        while stack:
+            parent, edges = stack[-1]
+            child = next(edges, None)
+            if child is None:
+                stack.pop()
+                del path[parent]
+                visited.add(parent)
+            elif child in path:
+                cycle = [*list(path)[path[child]:], child]
+                return ordered, FactorySkillRefusal(code="skill_cycle", name=child, chain=cycle)
+            elif child in nodes and child not in visited:
+                path[child] = len(path)
+                ordered.append(child)
+                stack.append((child, iter(nodes[child].requires)))
+    return ordered, None
+
+
+def resolve_factory_graph(
+    *, work_kind: WorkKind | None, flow_agent: FlowAgent, harness: Harness, layers: SkillLayers,
+) -> FactorySkillGraph:
+    """Read a launch or Settings preview without writing a session, snapshot, or library skill."""
+    candidates: dict[str, list[LayerCandidate]] = {}
+    disabled = set(layers.disabled_team_names)
+    for source in layers.team:
+        disabled.update(Path(path).parent.name for path in source.available_paths - source.enabled_paths
+                        if Path(path).name == SKILL_FILE)
+
+    def lookup(name: str) -> list[LayerCandidate]:
+        if name not in candidates:
+            # A metadata reference is an untrusted slug, never a path to join to a library root.
+            if not re.fullmatch(PLUGIN_SKILL_NAME_PATTERN, name):
+                candidates[name] = []
+            else:
+                packaged = None
+                if name in BUILTIN_SKILL_SLUGS:
+                    try:
+                        packaged = shipped_candidate(name=name, folder=BUILTIN_SKILLS_DIR / name)
+                    except ValueError as error:
+                        if not isinstance(error.__cause__, FileNotFoundError):
+                            raise
+                candidates[name] = layer_candidates(name=name, layers=layers, built_in=packaged, disabled=disabled)
+        return candidates[name]
+
+    nodes: dict[str, FactorySkillNode] = {}
+    descriptions: dict[str, str] = {}
+    metadata: dict[str, dict[str, str]] = {}
+
+    def read(name: str) -> None:
+        if name in nodes:
+            return
+        matches = lookup(name)
+        if not matches:
+            return
+        winner, *below = matches
+        sources = inherited_layers(winner=winner, below=below)
+        metadata[name] = dict(winner.metadata) | inherited_metadata(
+            winner=winner.metadata, below=[candidate.metadata for candidate in sources],
+        )
+        descriptions[name] = winner.description or next((source.description for source in sources if source.description.strip()), "")
+        nodes[name] = FactorySkillNode(
+            name=name, layer=winner.layer, source_name=winner.source_name, version=winner.version,
+            replaced=[candidate.layer for candidate in below], requires=_dependencies(metadata[name].get("cowork.requires", "")),
+        )
+
+    roots: list[str] = []
+    agent = AGENT_SKILLS[flow_agent]
+    if work_kind is not None and flow_agent != "coordinator":
+        kind = KIND_SKILLS[work_kind]
+        read(kind)
+        agent = _configured_agent(metadata.get(kind, {}).get("cowork.agents", ""), flow_agent)
+        roots.append(kind)
+    if agent not in roots:
+        roots.append(agent)
+
+    # Find the shortest route from either root first. A helper first encountered beyond the cap can
+    # still be in range down another branch. The DFS below then orders exactly the admitted skills.
+    queue = deque((root,) for root in roots)
+    scheduled = set(roots)
+    excluded: dict[str, FactorySkillWarning] = {}
+    warnings: list[FactorySkillWarning] = []
+    refusal: FactorySkillRefusal | None = None
+    while queue:
+        chain = queue.popleft()
+        name = chain[-1]
+        read(name)
+        if name not in nodes:
+            if name in disabled:
+                warnings.append(FactorySkillWarning(code="skill_disabled", name=name, parent=chain[-2] if len(chain) > 1 else None))
+            elif refusal is None:
+                refusal = FactorySkillRefusal(code="skill_missing", name=name, chain=list(chain))
+            continue
+        for child in nodes[name].requires:
+            if len(chain) == 5:
+                excluded.setdefault(child, FactorySkillWarning(code="skill_depth", name=child, parent=chain[0]))
+            elif child not in scheduled:
+                scheduled.add(child)
+                queue.append((*chain, child))
+    warnings.extend(warning for child, warning in excluded.items() if child not in scheduled)
+    ordered, cycle = _walk_skills([agent, *roots], nodes)
+    names = list(dict.fromkeys([*(root for root in roots if root in nodes), *ordered, *nodes]))
+    # Count the actual names Cowork gives this harness and their descriptions, one catalog entry per line.
+    if harness in ("claude_code", "codex_tab", "codex_engine"):
+        listing: list[str] = []
+        for name in names:
+            prefix = FACTORY_PLUGIN_SKILL_PREFIX if harness == "claude_code" else ""
+            entry = f"{prefix}{name}: {descriptions[name]}"
+            listing.append(entry)
+            if len(entry) > 1536:
+                warnings.append(FactorySkillWarning(code="skill_entry_budget", name=name))
+        budget = 4000 if harness == "claude_code" else 8000
+        if len("\n".join(listing)) > budget:
+            warnings.append(FactorySkillWarning(code="skill_catalog_budget", name=agent))
+    preview = FactorySkillPreview(roots=roots, skills=[nodes[name] for name in names], warnings=warnings,
+                                  refusal=refusal or cycle)
+    return FactorySkillGraph(agent_skill=agent, preview=preview, candidates=candidates)
 
 
 class SnapshotTooLarge(ValueError):
@@ -231,14 +429,24 @@ class SkillRuntimeResolver:
         *,
         factory_skill_names: tuple[str, ...] = (),
         factory_layers: SkillLayers = SkillLayers(),
+        factory_graph: FactorySkillGraph | None = None,
     ) -> SkillResolution:
         """Write the session's snapshot and answer what it holds. Each of ``factory_skill_names`` resolves through
         ``factory_layers`` (``cowork.coding.skill_layers``), and the snapshot then also holds the bundle's list."""
+        if factory_graph is not None:
+            if factory_graph.preview.refusal is not None:
+                raise FactorySkillGraphError(factory_graph.preview.refusal)
+            factory_skill_names = tuple(node.name for node in factory_graph.preview.skills)
+        factory = factory_graph is not None or bool(factory_skill_names)
         target = self.snapshots / session_id
-        staging = self.snapshots / f".{session_id}.next"
-        _remove_folder(path=staging, strict=False)
-        _remove_folder(path=target, strict=False)
-        staging.mkdir(parents=True)
+        if factory_graph is not None:
+            # Build in isolation. A failed legacy-bundle repair must keep the previous snapshot.
+            staging = Path(tempfile.mkdtemp(prefix=f".{session_id}.", dir=self.snapshots))
+        else:
+            staging = self.snapshots / f".{session_id}.next"
+            _remove_folder(path=staging, strict=False)
+            _remove_folder(path=target, strict=False)
+            staging.mkdir(parents=True)
 
         items: list[ResolvedSkill] = []
         instruction_sections: list[str] = []
@@ -246,21 +454,29 @@ class SkillRuntimeResolver:
         used_names: set[str] = set()
         try:
             bundled: list[BundledSkill] = []
+            if factory_graph is not None:
+                confirm_team_revisions(factory_graph.candidates.items())
             for slug in factory_skill_names:
                 skill, item = self._bundle_factory_skill(
                     slug=slug, staging=staging, used_names=used_names, layers=factory_layers,
+                    candidates=factory_graph.candidates[slug] if factory_graph is not None else None,
                 )
                 bundled.append(skill)
                 items.append(item)
-            if factory_skill_names:
-                (staging / BUNDLE_FILE).write_text(SkillBundle(skills=bundled).model_dump_json(), encoding="utf-8")
+            if factory:
+                if factory_graph is not None:
+                    confirm_team_revisions(factory_graph.candidates.items())
+                bundle = SkillBundle(schema_version=2 if factory_graph else 1, skills=bundled,
+                                     agent_skill=factory_graph.agent_skill if factory_graph else None)
+                omitted = {"agent_skill"} if bundle.agent_skill is None else set()
+                (staging / BUNDLE_FILE).write_text(bundle.model_dump_json(exclude=omitted), encoding="utf-8")
 
             if project:
                 for binding in project.skill_sources:
                     try:
                         source, cache = self.library.cache_for(binding.source_id)
                     except (KeyError, WorkspaceError) as error:
-                        if not factory_skill_names:
+                        if not factory:
                             raise
                         # A Factory task's layers leave out a source whose record or clone is gone
                         # (``launches.team_layer_sources``), so its names fall to the next layer, and its other
@@ -281,7 +497,7 @@ class SkillRuntimeResolver:
                         if spec.kind == "skill":
                             # A team's skill can have the same name as a Factory skill.
                             # Only its declared built-in origin makes it a Factory copy.
-                            if factory_skill_names or is_factory_guidance(cache, spec.path):
+                            if factory or is_factory_guidance(cache, spec.path):
                                 continue
                             snapshot = self._copy_skill(
                                 source=source_file.parent, target_root=staging, preferred_name=spec.name,
@@ -349,10 +565,21 @@ class SkillRuntimeResolver:
                         )
                     )
 
-            staging.rename(target)
+            if factory_graph is not None and target.exists():
+                backup = staging.with_name(staging.name + ".old")
+                target.rename(backup)
+                try:
+                    staging.rename(target)
+                except BaseException:
+                    backup.rename(target)
+                    raise
+                _remove_folder(path=backup, strict=False)
+            else:
+                staging.rename(target)
         except Exception:
             _remove_folder(path=staging, strict=False)
-            _remove_folder(path=target, strict=False)
+            if factory_graph is None:
+                _remove_folder(path=target, strict=False)
             raise
 
         instructions = ""
@@ -407,6 +634,7 @@ class SkillRuntimeResolver:
 
     def _bundle_factory_skill(
         self, *, slug: str, staging: Path, used_names: set[str], layers: SkillLayers,
+        candidates: list[LayerCandidate] | None = None,
     ) -> tuple[BundledSkill, ResolvedSkill]:
         """Copy the winner of ``slug``'s layers into ``staging``, with the team skill and the built-in it replaced
         beside it, and write the copy's ``SKILL.md`` (``bundled_skill_markdown``). The winner's own folder is only
@@ -415,14 +643,14 @@ class SkillRuntimeResolver:
         adapted, for the team's skill a winner replaced that is past its own 8 MB, and for a skill above the built-in
         whose own folder fails a read while it is copied. Any other failure, such as a write into the snapshot or a
         full disk, raises as it comes, since it is Cowork's own."""
-        built_in = shipped_candidate(name=slug, folder=BUILTIN_SKILLS_DIR / slug)
-        # Each layer's reader refuses its own skill that can't be read, so an error it raises, such as the server
-        # running out of files, stays the server's error, as the shipped package's does.
-        winner, *below = layer_candidates(name=slug, layers=layers, built_in=built_in)
+        hash_version = 1 if candidates is None else 2
+        if candidates is None:
+            built_in = shipped_candidate(name=slug, folder=BUILTIN_SKILLS_DIR / slug)
+            candidates = layer_candidates(name=slug, layers=layers, built_in=built_in)
+        winner, *below = candidates
         try:
             return self._bundle_winner(
-                slug=slug, staging=staging, used_names=used_names, winner=winner, below=below,
-                shipped=built_in.document,
+                slug=slug, staging=staging, used_names=used_names, winner=winner, below=below, hash_version=hash_version,
             )
         except (SnapshotTooLarge, SkillFrontmatterError, UnicodeError) as error:
             if winner.layer == "built_in":
@@ -436,22 +664,23 @@ class SkillRuntimeResolver:
 
     def _bundle_winner(
         self, *, slug: str, staging: Path, used_names: set[str], winner: LayerCandidate,
-        below: Sequence[LayerCandidate], shipped: bytes,
+        below: Sequence[LayerCandidate], hash_version: int,
     ) -> tuple[BundledSkill, ResolvedSkill]:
         identity = f"factory:{slug}"
-        snapshot = staging / _snapshot_name(slug, identity, used_names)
+        snapshot = staging / slug
+        used_names.add(slug.casefold())
         copied = _copy_folder(source=winner.folder, destination=snapshot, name=slug, factory=True)
         # The bundle writes the copy's SKILL.md itself below, so a linked one the copy left out is no file it misses.
         left_out = [path for path in copied.left_out if path != SKILL_FILE]
         if winner.layer == "yours":
             # Anton's usage counters, which the store writes beside the skill, are no file of the skill's.
             (snapshot / BUILTIN_RUNTIME_SIDECAR).unlink(missing_ok=True)
-        if winner.layer != "built_in":
+        if below:
             # The bundle's files and folders win at their paths over anything of the winner's there.
             if not (snapshot / REPLACED_FOLDER).is_dir():
                 _clear(path=snapshot / REPLACED_FOLDER)
                 (snapshot / REPLACED_FOLDER).mkdir()
-            replaced = {REPLACED_BUILT_IN: shipped}
+            replaced = {REPLACED_BUILT_IN: layer.document for layer in below if layer.layer == "built_in"}
             team = next((layer for layer in below if layer.layer == "team"), None)
             if team is not None:
                 # The team's skill travels whole, so the paths its SKILL.md names reach the agent too. It is a skill of
@@ -474,7 +703,7 @@ class SkillRuntimeResolver:
         adapted = bundled_skill_markdown(name=slug, winner=winner, below=below).encode("utf-8")
         if not document.is_file() or document.read_bytes() != adapted:
             document.write_bytes(adapted)
-        digest = self._content_hash(path=snapshot, limit=_MAX_BUNDLED_FOLDER_BYTES)
+        digest = self._content_hash(path=snapshot, limit=_MAX_BUNDLED_FOLDER_BYTES, hash_version=hash_version)
         version = winner.version or digest
         if winner.layer == "managed" and winner.version is not None:
             # An operator's edit can keep the shipped ``metadata.version``, so the digest tells two edits apart.
@@ -502,7 +731,7 @@ class SkillRuntimeResolver:
         return destination
 
     @staticmethod
-    def _content_hash(*, path: Path, limit: int = _MAX_SKILL_BYTES) -> str:
+    def _content_hash(*, path: Path, limit: int = _MAX_SKILL_BYTES, hash_version: int = 1) -> str:
         """The hash of the file or folder at ``path``, whose files hold at most ``limit`` bytes. Raises
         ``SnapshotTooLarge`` past it."""
         digest = hashlib.sha256()
@@ -522,7 +751,9 @@ class SkillRuntimeResolver:
             resolved = child.resolve()
             if not resolved.is_relative_to(root):
                 continue
-            digest.update(child.relative_to(path).as_posix().encode())
+            info = child.stat()
+            digest.update(hash_file_header(child.relative_to(path).as_posix(), size=info.st_size,
+                                          executable=bool(info.st_mode & 0o111), version=hash_version))
             with child.open("rb") as stream:
                 for chunk in iter(lambda: stream.read(64 * 1024), b""):
                     total += len(chunk)

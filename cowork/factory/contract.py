@@ -140,6 +140,7 @@ class RestoreMarker(BaseModel):
 FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
 
 #: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
+PROJECT_SKILLS_OFF_HEADER = "X-Cowork-Project-Skills-Off"
 LAUNCH_SEQ_HEADER = "X-Cowork-Launch-Seq"
 #: Desktop sends the JSON exit receipt with a registration when it already observed that process exit.
 KNOWN_EXIT_HEADER = "X-Cowork-Known-Exit"
@@ -169,12 +170,11 @@ LIBRARY_MAX_BODY_BYTES = 2 * 1024 * 1024
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_MAX_FILE_BYTES = 10 * 1024 * 1024
 
-#: The most UTF-8 bytes of one guidance document an agent gets: each of the
-#: user's standards (``cowork.factory.standards``), whose save over it is
-#: refused, and each team guidance document a Code session reads
-#: (``cowork.coding.skill_runtime``). Mirrored in cowork's
-#: src/shared/factory-contract.ts as ``STANDARD_MAX_BYTES``.
+#: The most UTF-8 bytes a Code session reads from one team guidance document.
 GUIDANCE_MAX_BYTES = 48_000
+
+#: The most UTF-8 bytes per Factory standard, mirrored in cowork's src/shared/factory-contract.ts.
+STANDARD_MAX_BYTES = 96_000
 
 #: Maximum direct entries across a project's page folders before its page watches stop.
 #: Mirrored in the desktop Library contract.
@@ -944,6 +944,8 @@ GoRefusal = Literal[
     # ``ERROR_SKILL_HEADER``, ``ERROR_SKILL_LAYER_HEADER`` and, for a team
     # skill, ``ERROR_SKILL_SOURCE_HEADER`` name it.
     "skill_unavailable",
+    "skill_missing",
+    "skill_cycle",
     # 409: the catalog of team Git skill sources that Code's Skills Library
     # keeps can't be read, so the team layer of a Project that switches one on
     # can't be resolved.
@@ -998,6 +1000,7 @@ ERROR_FOLDER_HEADER = "X-MindsHub-Error-Folder"
 #: ``ERROR_FOLDER_HEADER``'s is, so a source name outside Latin-1 survives.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 ERROR_SKILL_HEADER = "X-MindsHub-Error-Skill"
+ERROR_SKILL_CHAIN_HEADER = "X-MindsHub-Error-Skill-Chain"
 ERROR_SKILL_LAYER_HEADER = "X-MindsHub-Error-Skill-Layer"
 ERROR_SKILL_SOURCE_HEADER = "X-MindsHub-Error-Skill-Source"
 
@@ -1354,11 +1357,13 @@ class GoCheckAnswer(BaseModel):
     #: the team skill's other files under ``replaced/team/``
     #: (``cowork.coding.skill_layers``).
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
+    plugin_skills_next: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     #: True when the last managed settings the user received whole turn on
     #: Claude Code's ``disableSideloadFlags``, which makes it exit on
     #: ``--plugin-dir`` and ``--mcp-config``
     #: (``cowork.factory.otlp_store.sideload_locked``).
     sideload_locked: bool
+    factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _only_the_coordinator_has_no_work_item(self) -> Self:
@@ -1407,6 +1412,7 @@ class SideloadAnswer(BaseModel):
 
     #: As ``GoCheckAnswer.sideload_locked``, for the signed-in user.
     sideload_locked: bool
+    factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     #: True when the Project ``project_id`` names has no repository with a
     #: remote, so every agent started for it works in the Project's own folder
     #: and gets no worktree (``cowork.factory.worktrees.runs_in_project_folder``).
@@ -1560,6 +1566,8 @@ RelaunchRefusal = Literal[
     # the one the relaunch resolves: it is over the 8 MB limit per skill or
     # can't be read. The go check's headers name it.
     "skill_unavailable",
+    "skill_missing",
+    "skill_cycle",
     # 409: as the go check's, for a relaunch that resolves the agent's skills.
     "team_sources_unreadable",
 ]
@@ -1585,8 +1593,10 @@ class RestorableTab(BaseModel):
     state: SessionState
     #: A turn was still open at quit or crash and the window can offer to continue it.
     interrupted_step: bool
-    #: The stopped agent is listed only for a missing transcript check. It stays closed.
+    #: The stopped agent stays closed. Main can check its transcript or clean its own worktree copies on End.
     inspect_only: bool = False
+    cwd: str | None = None
+    worktree: str | None = None
     claude_config_dir: HostedConfigPath | None = None
     project_id: str
     launch_mode: LaunchMode | None
@@ -1651,12 +1661,14 @@ class RelaunchAnswerFields(BaseModel):
     #: ``GoCheckAnswer.extra_folders`` carries them.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
+    plugin_skills_next: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     tab_open: bool
     #: The ports the session reserved with its branch folders, by variable
     #: name, which the new process gets in its environment as the go's did.
     ports: dict[str, int] = Field(default_factory=dict)
     #: As ``GoCheckAnswer.sideload_locked``, read when the relaunch writes.
     sideload_locked: bool
+    factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ClaudeRelaunchAnswer(RelaunchAnswerFields):

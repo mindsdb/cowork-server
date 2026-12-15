@@ -18,6 +18,7 @@ from uuid import UUID
 import pytest
 from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER, ChatSystemPromptBuilder
 from anton.core.session import ChatSession
+from anton.core.tools.recall_skill import handle_recall_skill
 from anton.core.tools.registry import ToolRegistry
 from anton.core.tools.tool_defs import CREATE_ARTIFACT_TOOL, GENERATE_ARTIFACT_TOOL, LIST_ARTIFACTS_TOOL
 from pydantic import SecretStr
@@ -136,6 +137,46 @@ async def test_a_composer_chat_turn_gets_no_factory_tool_and_no_line(factory_sto
 
     assert _factory_tools(config) == set()
     assert LIBRARY_REPORT_LINE not in config.system_prompt_context.suffix
+
+
+async def test_factory_skill_recall_uses_the_pinned_helper_after_resume(factory_store, conversation_id, tmp_path, monkeypatch):
+    from cowork.coding.skill_layers import SkillLayers
+    from cowork.coding.skill_runtime import resolve_factory_graph
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.factory.launches import hosted_skill_runtime
+    from cowork.services.skills import SkillService
+    from tests.test_factory_skill_layers import skill_md, write
+
+    label = "release-helper"
+    settings = get_app_settings()
+    monkeypatch.setattr(settings.skill, "root_dir", str(tmp_path / "library"))
+    monkeypatch.setattr(settings.coding, "root_dir", str(tmp_path / "coding"))
+    monkeypatch.setattr(harness, "links_apply_to", lambda _: False)
+
+    def pin_and_edit():
+        own = SkillService(LOCAL_SCOPE)
+        write(own.root / "coordinator", text=skill_md(name="coordinator", claims="coordinator",
+                                                      metadata={"cowork.requires": label}))
+        helper = write(own.root / label, text=skill_md(name=label, claims=None, body="Record the original release."))
+        graph = resolve_factory_graph(work_kind=None, flow_agent="coordinator", harness="anton", layers=SkillLayers(own=own))
+        hosted_skill_runtime().resolve(conversation_id, None, factory_graph=graph)
+        helper.write_text(skill_md(name=label, claims=None, body="Record the edited release."))
+
+    await asyncio.to_thread(pin_and_edit)
+
+    async def recall(config, skill):
+        result = await handle_recall_skill(ChatSession(config), {"label": skill})
+        return result if isinstance(result, str) else result.content
+
+    ordinary = await _turn(conversation_id, tmp_path=tmp_path)
+    assert "Record the edited release." in await recall(ordinary, label)
+    for _ in range(2):
+        _launch(db_uri=factory_store, session_id=conversation_id)
+        config = await _turn(conversation_id, tmp_path=tmp_path)
+        assert "Record the original release." in await recall(config, label)
+        assert config.settings.skills_extra_roots.index(harness.HOST_SKILLS_DIR) < next(
+            i for i, root in enumerate(config.settings.skills_extra_roots) if root.name == "factory-skills"
+        )
 
 
 async def test_a_work_item_agents_turn_gets_its_tools_and_the_line_on_a_line_of_its_own(

@@ -62,7 +62,7 @@ _LOG_KEYS = frozenset({
     "mcp_server_scope",
 })
 _SETTINGS = ("disableSideloadFlags", "allowManagedHooksOnly", "disableAllHooks", "allowManagedModsOnly")
-_FACTORY_PLUGIN = f"{FACTORY_PLUGIN_NAME}@inline"
+FACTORY_INLINE_PLUGIN = f"{FACTORY_PLUGIN_NAME}@inline"
 _BUILTIN_AGENTS = frozenset({
     "Explore", "Plan", "general-purpose", "claude", "statusline-setup", "claude-code-guide", "web-fetch",
 })
@@ -199,8 +199,8 @@ def _managed_settings(values: dict) -> dict[str, Attribute] | None:
         return None
     attrs: dict[str, Attribute] = {key: settings[key] for key in _SETTINGS if type(settings.get(key)) is bool}
     plugins = settings.get("enabledPlugins")
-    if isinstance(plugins, dict) and type(plugins.get(_FACTORY_PLUGIN)) is bool:
-        attrs[_FACTORY_PLUGIN] = plugins[_FACTORY_PLUGIN]
+    if isinstance(plugins, dict) and type(plugins.get(FACTORY_INLINE_PLUGIN)) is bool:
+        attrs[FACTORY_INLINE_PLUGIN] = plugins[FACTORY_INLINE_PLUGIN]
     return attrs
 
 

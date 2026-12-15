@@ -1243,9 +1243,11 @@ def test_observed_tool_reports_upgrade_and_use_an_index_in_a_long_session(factor
         with write_transaction(db_uri=factory_home.db_uri) as db:
             ask = Ask(ask_id="previous", kind="permission", summary="Bash", state="answered_in_tab",
                       answerable_in=["tab"], session_id="session", work_item_id="item", harness="claude_code")
-            db.add(FactoryEventRow(seq=7, event_id="launch", schema_version=1, kind="session.launching",
-                                   at=ask.opened_at, received_at=ask.opened_at, user_id="user", project_id="project",
-                                   session_id="session", harness="claude_code", source="launcher", data={}))
+            launch = FactoryEventRow(seq=7, event_id="launch", schema_version=1, kind="session.launching",
+                                     at=ask.opened_at, received_at=ask.opened_at, user_id="user", project_id="project",
+                                     session_id="session", harness="claude_code", source="launcher", data={})
+            historical_events = Table("factory_events", MetaData(), autoload_with=db.connection())
+            db.connection().execute(historical_events.insert(), launch.model_dump(include=set(historical_events.c.keys())))
             row = ask_row(ask=ask, user_id="user", project_id="project", source="hook")
             row.hook_match = {"launch": 7, "conversation": "conversation", "reported_tool_id": "previous-tool"}
             historical_asks = Table("asks", MetaData(), autoload_with=db.connection())

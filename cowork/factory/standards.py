@@ -6,7 +6,7 @@ slots' writer under ``STANDARDS_KEY`` (``memory_versions.save_standard``). Every
 version, and the watcher records an edit made outside Cowork as one, which
 opens a Keep or Revert card. A file that appears before the first save is such
 an edit of an empty standard. An agent gets the newest version within
-``GUIDANCE_MAX_BYTES`` of each standard its flow agent takes, after its
+``STANDARD_MAX_BYTES`` of each standard its flow agent takes, after its
 memory, whether memory is on or off.
 
 Claude Code writes any Markdown file anywhere under its memory folder with no
@@ -33,7 +33,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.engines.codex_config import contains_private_storage, inside_private_storage, within
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, GUIDANCE_MAX_BYTES
+from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, STANDARD_MAX_BYTES
 from cowork.factory.memory_slot_files import SlotNotRegular, SlotTooLarge
 from cowork.factory.models import MemoryFolderRow, MemorySlotVersion, PageBlobRow
 from cowork.factory.project_extra_folders import (
@@ -72,12 +72,12 @@ _paths = os.path
 
 
 class StandardTooLarge(ValueError):
-    """A save over ``GUIDANCE_MAX_BYTES``, refused whole: no version, and the file unchanged."""
+    """A save over ``STANDARD_MAX_BYTES``, refused whole: no version, and the file unchanged."""
 
     def __init__(self, *, size: int) -> None:
         super().__init__("too_large")
         self.size = size
-        self.limit = GUIDANCE_MAX_BYTES
+        self.limit = STANDARD_MAX_BYTES
 
 
 class MemoryFolderRefused(ValueError):
@@ -96,13 +96,13 @@ class _OnDisk(NamedTuple):
 
 
 def _loaded(*, session: Session, kind: StandardSlot) -> tuple[MemorySlotVersion, bytes] | None:
-    """The newest published version within ``GUIDANCE_MAX_BYTES``, and its bytes."""
+    """The newest published version within ``STANDARD_MAX_BYTES``, and its bytes."""
     return session.exec(
         select(MemorySlotVersion, PageBlobRow.body)
         .join(PageBlobRow, col(PageBlobRow.sha256) == col(MemorySlotVersion.sha256))
         .where(
             MemorySlotVersion.project_key == STANDARDS_KEY, MemorySlotVersion.slot == kind.value,
-            col(MemorySlotVersion.publish_from).is_(None), func.length(PageBlobRow.body) <= GUIDANCE_MAX_BYTES,
+            col(MemorySlotVersion.publish_from).is_(None), func.length(PageBlobRow.body) <= STANDARD_MAX_BYTES,
         )
         .order_by(col(MemorySlotVersion.version).desc()).limit(1)
     ).first()
@@ -122,7 +122,7 @@ def _on_disk(*, kind: StandardSlot) -> _OnDisk:
     """What the file holds beyond what agents load. A missing file holds nothing; a read that fails raises."""
     store = StandardsStore()
     try:
-        store.read_version_bytes(slot=kind, limit=GUIDANCE_MAX_BYTES)
+        store.read_version_bytes(slot=kind, limit=STANDARD_MAX_BYTES)
     except SlotTooLarge:
         return _OnDisk(over_cap=True, unreadable=False)
     except SlotNotRegular:
@@ -173,8 +173,8 @@ def launch_standards(*, session: Session) -> dict[StandardSlot, str]:
     texts = {}
     for kind in StandardSlot:
         loaded = _loaded(session=session, kind=kind)
-        text = loaded[1].decode("utf-8").strip() if loaded else ""
-        if text:
+        text = loaded[1].decode("utf-8") if loaded else ""
+        if text.strip():
             texts[kind] = text
     return texts
 

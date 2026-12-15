@@ -36,7 +36,7 @@ MemoryFolderRefusal = Literal["invalid_argument", "memory_folder_private", "memo
 
 
 class Standard(BaseModel):
-    """One standard as agents get it: the newest version within ``GUIDANCE_MAX_BYTES``."""
+    """One standard as agents get it: the newest version within ``STANDARD_MAX_BYTES``."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -52,7 +52,7 @@ class Standard(BaseModel):
     #: The version ``text`` comes from; None before the first.
     version: int | None
     updated_at: AwareDatetime | None
-    #: The file in Cowork's standards folder is over ``GUIDANCE_MAX_BYTES``, as only an edit outside Cowork can make
+    #: The file in Cowork's standards folder is over ``STANDARD_MAX_BYTES``, as only an edit outside Cowork can make
     #: it. Agents then get ``text``, the newest version within the bound.
     over_cap_on_disk: bool
     #: The file in Cowork's standards folder is a link or not a regular file, so agents load the last version saved
@@ -75,7 +75,7 @@ class StandardWrite(BaseModel):
 
 
 class StandardTooLargeDetail(BaseModel):
-    """The 413's ``detail`` for a save over ``GUIDANCE_MAX_BYTES``, which the sidecar refuses whole. Mirrored in
+    """The 413's ``detail`` for a save over ``STANDARD_MAX_BYTES``, which the sidecar refuses whole. Mirrored in
     cowork's src/shared/factory-contract.ts."""
 
     model_config = ConfigDict(frozen=True)
@@ -83,7 +83,7 @@ class StandardTooLargeDetail(BaseModel):
     error: Literal["too_large"] = "too_large"
     #: The refused text's UTF-8 bytes.
     bytes: int
-    #: ``GUIDANCE_MAX_BYTES``.
+    #: ``STANDARD_MAX_BYTES``.
     limit: int
 
 

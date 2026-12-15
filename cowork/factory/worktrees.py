@@ -896,6 +896,11 @@ def _no_repository_rows(project: _ProjectFolders) -> list[tuple[WorktreeKind, st
     ]
 
 
+def coordinator_has_worktree(*, session: Session, project_id: str) -> bool:
+    """Whether the coordinator's prepared working directory will be a Git worktree."""
+    return bool(_project(session, project_id=project_id).remote_repositories())
+
+
 def runs_in_project_folder(*, session: Session, project_id: str) -> bool:
     """Whether an agent started for the Project works in the Project's own folders, which preparing its folders
     records as ``project_folder`` rows: the Project has no repository with a remote, and one of its folders lies

@@ -206,11 +206,11 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
 
-def _part_lines(*, item: WorkItem, part_label: str, kind: str, title: str, skill: str) -> list[str]:
+def _part_lines(*, item: WorkItem, part_label: str, kind: str, title: str, skill: str | None) -> list[str]:
     short_id = short_work_item_id(work_item_id=item.id)
     return [
         f"You are part \"{part_label}\" of Build on work item {short_id} ({kind}), \"{title}\". Read it with "
-        f"`work_item_get` for {item.id}. Your job skill is {skill}: follow its part section.",
+        f"`work_item_get` for {item.id}." + (f" Your job skill is {skill}: follow its part section." if skill else ""),
         "You have no stops and no hand-off: the parent Build owns the plan go, Your sign-off and the hand-off. "
         "Commit on your part's branch and run its checks, then message the parent Build with `mail_send`, naming "
         "the commit, the results and the blockers, and stop.",
@@ -219,12 +219,14 @@ def _part_lines(*, item: WorkItem, part_label: str, kind: str, title: str, skill
 
 def agent_frame(
     *, item: WorkItem | None, flow_agent: FlowAgent, harness: FrameHarness, part_label: str | None = None,
+    skill_slug: str | None = None, namespace_skill: bool = True, skill_available: bool = True,
 ) -> str:
     """The frame for this agent on this work item, or "" for the coordinator and for a launch with no item."""
     if item is None or flow_agent == "coordinator":
         return ""
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=item.id)
-    skill = job_skill_name(flow_agent=flow_agent, harness=harness)
+    slug = skill_slug or AGENT_SKILLS[flow_agent]
+    skill = FACTORY_PLUGIN_SKILL_PREFIX + slug if harness == "claude_code" and namespace_skill else slug
     kind = item.work_kind.replace("_", " ") if item.work_kind else "no kind"
     short_id = short_work_item_id(work_item_id=item.id)
     # The start box keeps the whole typed text as the title, so its line breaks stay out of the frame's lines.
@@ -236,13 +238,14 @@ def agent_frame(
     if harness == "claude_code" and flow_agent == "build":
         report_asks += _CLAUDE_CODE_SPLIT_REPORT
     if flow_agent == "build" and part_label is not None:
-        lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill)
+        lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill if skill_available else None)
     else:
+        guidance = ("Follow your kind's skill and your job skill, and honor" if skill_available else "Honor")
         lines = [
-            f"You are {FLOW_AGENT_LABELS[flow_agent]} on work item {short_id} ({kind}), \"{title}\". "
-            f"Your job skill is {skill}.",
-            f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. Follow your "
-            f"kind's skill and your job skill, and honor the picks and gates Cowork records. Choose the files, checks and order "
+            f'You are {FLOW_AGENT_LABELS[flow_agent]} on work item {short_id} ({kind}), "{title}".'
+            + (f" Your job skill is {skill}." if skill_available else ""),
+            f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
+            f"{guidance} the picks and gates Cowork records. Choose the files, checks and order "
             f"of investigation within each approved step.{note} Report each step you "
             f"reach with `step_done` and only its agent_step id, unless a stop below says more{report_asks}",
         ]

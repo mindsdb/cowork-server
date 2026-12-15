@@ -16,6 +16,7 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.go_records import GoPick
 from cowork.factory.launch_memory import engine_memory_instructions
 from cowork.factory.launches import use_go_in_transaction
+from cowork.factory.memory_versions import save_standard
 from cowork.factory.standards import STANDARDS_HEADING, set_memory_folder
 from cowork.factory.write_path import write_transaction, writer_lock
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
@@ -125,6 +126,18 @@ async def test_a_build_that_comes_back_after_cowork_quits_still_holds_its_coding
     assert _section(StandardSlot.CODING) in memory_md and TEXTS[StandardSlot.REVIEW] not in memory_md
     # Build's frame first, then the standards.
     assert memory_md.index("Your job skill is") < memory_md.index(STANDARDS_HEADING)
+
+
+async def test_build_runtime_instructions_hold_a_96000_byte_standard_to_its_last_newline(store):
+    text = "ø" * 47_999 + "x\n"
+    save_standard(db_uri=store.db_uri, owner=OWNER, kind=StandardSlot.CODING, text=text, source_name="coding.md")
+    _fit_kind(store, "build")
+    store_go_directly(store, pick=ENGINE_PICK, go_by="click")
+    session_id = _session()
+    _engine_go(store, session_id=session_id)
+    prompt = engine_memory_instructions(db_uri=store.db_uri, session_id=session_id, project_id=store.project_id,
+                                      instructions="Developer.")
+    assert text.encode() in prompt.encode()
 
 
 async def test_the_engine_instructions_read_the_sessions_launch_once(store, monkeypatch):

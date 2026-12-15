@@ -455,7 +455,7 @@ async def test_an_engine_start_takes_a_level_its_model_advertises(api, body, loc
     assert (record.launch.prefill.effort, record.launch.launched.effort) == (effort, effort)
 
 
-async def test_missing_engine_starter_reopens_approval_and_allows_a_fresh_launch(
+async def test_missing_engine_starter_refuses_before_creation_and_allows_the_go_after_repair(
     api, body, local_engine, factory_home, tmp_path, monkeypatch,
 ):
     service, engine = local_engine
@@ -466,41 +466,18 @@ async def test_missing_engine_starter_reopens_approval_and_allows_a_fresh_launch
         await _prepare(client=client, receipt=receipt, session_id=failed_id)
         failed_go = _go(receipt=receipt, session_id=failed_id)
         status_url = f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start"
-        prepared = threading.Event()
-        prepare_and_start = service._prepare_and_start
-
-        def observe_preparation(*args, **kwargs):
-            try:
-                return prepare_and_start(*args, **kwargs)
-            finally:
-                prepared.set()
-
         with monkeypatch.context() as patch:
-            patch.setattr(service, "_prepare_and_start", observe_preparation)
             patch.setattr(skill_runtime, "BUILTIN_SKILLS_DIR", tmp_path / "missing-starters")
             started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=failed_go)
-            assert started.status_code == 200, started.text
-            assert await asyncio.to_thread(prepared.wait, 60), "The failed launch's preparation worker did not finish"
+        assert (started.status_code, started.json()["detail"]) == (409, "skill_missing")
         opening = (await client.get(status_url, headers=START)).json()
-        assert opening["state"] == "open" and opening["session_id"] is None
+        assert opening["state"] == "approved" and opening["session_id"] is None
         assert not service.list_sessions().items
         assert not engine.prompts and not engine.configs
         assert not (service.skill_runtime.snapshots / failed_id).exists()
-        stale = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=failed_go)
-        assert (stale.status_code, stale.json()["detail"]) == (409, "go_cancelled")
-
-        fresh_id = str(uuid4())
-        fresh_go = {**_go(receipt=receipt, session_id=fresh_id), "expected_opened_seq": opening["opened_seq"]}
-        unapproved = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=fresh_go)
-        assert (unapproved.status_code, unapproved.json()["detail"]) == (404, "go_not_found")
-        approved = await client.post(f"/api/v1/factory/asks/{receipt['proposal_ask_id']}/answer", headers=START, json={
-            "decision": "start", "opened_seq": opening["opened_seq"], "pick": opening["pick"], "memory_level": None,
-        })
-        assert approved.status_code == 200, approved.text
-        await _prepare(client=client, receipt=receipt, session_id=fresh_id)
-        retried = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=fresh_go)
+        retried = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=failed_go)
         assert retried.status_code == 200, retried.text
-        task = await asyncio.to_thread(wait_for_status, service, fresh_id, SessionStatus.completed)
+        task = await asyncio.to_thread(wait_for_status, service, failed_id, SessionStatus.completed)
         assert {item.name for item in task.resolved_skills} == {"small-fix", "start-work", "findings-format"}
         assert engine.prompts == [retried.json()["start_line"]]
 
@@ -722,13 +699,9 @@ async def test_an_engine_agent_whose_team_source_is_gone_starts_with_the_built_i
     assert (line["source_id"], line["error_class"]) == (source.id, "WorkspaceError" if gone == "clone" else "KeyError")
 
 
-async def test_an_engine_agents_skill_that_cant_go_in_fails_its_start_and_reopens_the_go(
-    api, body, local_engine, factory_home, monkeypatch, caplog,
+async def test_an_oversized_engine_skill_refuses_before_task_creation(
+    api, body, local_engine, factory_home, caplog,
 ):
-    """The engine resolves its bundle while it prepares the task, after the yes, so a skill of the user's that
-    can't go in fails that start as any preparation failure does: the launch fails as ``spawn_failed``, the go's
-    card opens again, and neither the task nor its snapshot stays. The refusal logs the event the hosted go and
-    the relaunch log, which names the skill and its layer."""
     service, engine = local_engine
     (factory_home.home / "projects" / "alpha").mkdir(parents=True)
     folder = SkillService(LOCAL_SCOPE).root / "start-work"
@@ -743,20 +716,9 @@ async def test_an_engine_agents_skill_that_cant_go_in_fails_its_start_and_reopen
     async with api as client:
         receipt = await _start(client=client, body=body)
         await _prepare(client=client, receipt=receipt, session_id=session_id)
-        prepared = threading.Event()
-        prepare_and_start = service._prepare_and_start
-
-        def observe_preparation(*args, **kwargs):
-            try:
-                return prepare_and_start(*args, **kwargs)
-            finally:
-                prepared.set()
-
-        monkeypatch.setattr(service, "_prepare_and_start", observe_preparation)
         with caplog.at_level(logging.WARNING):
             started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
-            assert started.status_code == 200, started.text
-            assert await asyncio.to_thread(prepared.wait, 60), "The launch's preparation worker did not finish"
+            assert (started.status_code, started.json()["detail"]) == (409, "skill_unavailable")
         opening = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
     [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_skill_unavailable"]
     # The JSON log line keeps only the fields ``EVENT_FIELDS`` names, so the skill and its layer must be among them.
@@ -764,12 +726,12 @@ async def test_an_engine_agents_skill_that_cant_go_in_fails_its_start_and_reopen
     assert (line["session_id"], line["skill"], line["layer"], line["error_class"]) == (
         session_id, "start-work", "yours", "SnapshotTooLarge",
     )
-    assert opening["state"] == "open" and opening["session_id"] is None
+    assert opening["state"] == "approved" and opening["session_id"] is None
     assert not service.list_sessions().items and not engine.configs
     assert not (service.skill_runtime.snapshots / session_id).exists()
     failed = [event for event in events_after(db_uri=factory_home.db_uri, after=0)
               if event.session_id == session_id and event.kind == "session.ended"]
-    assert [event.data.get("reason") for event in failed] == ["spawn_failed"]
+    assert not failed
 
 
 async def test_an_engine_go_whose_catalog_of_team_sources_cant_be_read_refuses_and_starts_nothing(
@@ -785,11 +747,11 @@ async def test_an_engine_go_whose_catalog_of_team_sources_cant_be_read_refuses_a
     commit_start_work(repo, body="The team's way, one.")
     source = service.skill_library.add(str(repo), git(repo, "branch", "--show-current"), "Team standards")
     service.skill_library.set_project_items(body["project_id"], source.id, [START_WORK])
-    service.skill_library.store.path.write_text('{"schema_version": 2, "items": []}\n', encoding="utf-8")
     session_id = str(uuid4())
     async with api as client:
         receipt = await _start(client=client, body=body)
         await _prepare(client=client, receipt=receipt, session_id=session_id)
+        service.skill_library.store.path.write_text('{"schema_version": 2, "items": []}\n', encoding="utf-8")
         response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=session_id))
         opening = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
     assert (response.status_code, response.json()) == (409, {"detail": "team_sources_unreadable"})
