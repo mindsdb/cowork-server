@@ -116,8 +116,11 @@ def close_port_previews(*, session: Session, ask_id: str, opened_seq: int) -> No
         session.delete(row)
 
 
-def release_ports(*, session: Session, session_id: str) -> None:
-    row = session.exec(select(FactoryWorktreePorts).where(FactoryWorktreePorts.session_id == session_id)).one_or_none()
+def release_ports(*, session: Session, session_id: str, opening: tuple[str, int] | None = None) -> None:
+    query = select(FactoryWorktreePorts).where(FactoryWorktreePorts.session_id == session_id)
+    if opening is not None:
+        query = query.where(FactoryWorktreePorts.ask_id == opening[0], FactoryWorktreePorts.opened_seq == opening[1])
+    row = session.exec(query).one_or_none()
     if row is not None:
         session.delete(row)
 

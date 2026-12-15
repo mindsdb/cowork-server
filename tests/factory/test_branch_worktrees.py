@@ -26,11 +26,18 @@ body = test_start_box.body
 ROUTE = "/api/v1/factory/worktrees"
 
 
-@pytest.mark.parametrize("failure", ["thread_start", "missing_starter"])
-async def test_engine_start_failure_after_binding_keeps_no_branch_assignment(
+@pytest.mark.parametrize("failure", ["thread_start", "missing_starter", "unavailable_skill"])
+async def test_engine_start_failure_keeps_no_confirmed_branch_assignment(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch, failure,
 ):
+    from cowork.coding.contracts import SessionStatus
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.factory.branch_worktrees import release_in_transaction
+    from cowork.factory.starter_skills import AGENT_SKILLS
+    from cowork.factory.worktree_ports import session_ports
+    from cowork.services.skills import SkillService
     from tests.factory.test_handoff_engine_roles import PICK as engine_pick, prepare, start_engine
+    from tests.support.coding.service_fakes import wait_for_status
 
     service, engine = local_engine
     source = make_repository(tmp_path, "source")
@@ -39,11 +46,9 @@ async def test_engine_start_failure_after_binding_keeps_no_branch_assignment(
         default_branch="staging",
     ))
     session_id = str(uuid4())
-    finished = threading.Event()
     started = threading.Thread.start
     def fail_start(thread):
         if thread.name == f"coding-prepare-{session_id[:8]}":
-            finished.set()
             raise RuntimeError("could not start preparation")
         return started(thread)
 
@@ -52,25 +57,54 @@ async def test_engine_start_failure_after_binding_keeps_no_branch_assignment(
         await _gate(client, item_id)
         card = _only_card(factory_home)
         assert (await _branch_start(client, card, pick=engine_pick)).status_code == 200
-        assert (await prepare(client, card, session_id)).status_code == 200
-        if failure == "thread_start":
-            monkeypatch.setattr(threading.Thread, "start", fail_start)
-        else:
-            complete = service._prepare_and_start
-            def watch_preparation(*args, **kwargs):
-                try:
-                    return complete(*args, **kwargs)
-                finally:
-                    finished.set()
-            monkeypatch.setattr(service, "_prepare_and_start", watch_preparation)
-            monkeypatch.setattr(skill_runtime, "BUILTIN_SKILLS_DIR", tmp_path / "missing-starters")
-        go = await start_engine(client, card, session_id)
-        assert go.status_code == (409 if failure == "thread_start" else 200), go.text
-        assert await asyncio.to_thread(finished.wait, 30)
+        prepared = await prepare(client, card, session_id)
+        assert prepared.status_code == 200 and prepared.json()["ports"]
+        with monkeypatch.context() as patch:
+            if failure == "thread_start":
+                patch.setattr(threading.Thread, "start", fail_start)
+            elif failure == "missing_starter":
+                patch.setattr(skill_runtime, "BUILTIN_SKILLS_DIR", tmp_path / "missing-starters")
+                other = await start_engine(client, card, str(uuid4()))
+                assert other.status_code == 409
+                with write_transaction(db_uri=factory_home.db_uri) as db:
+                    for owner, opening in [(OWNER, (card.ask_id, card.opened_seq + 1)),
+                                           (OWNER, ("other", card.opened_seq)), ("other", (card.ask_id, card.opened_seq))]:
+                        assert not release_in_transaction(session=db, session_id=session_id, owner=owner,
+                                                          unconfirmed_opening=opening)
+                    assert session_ports(session=db, session_id=session_id) == prepared.json()["ports"]
+                assert (await client.get(f"{ROUTE}/authority/{session_id}", headers=WINDOW)).json()["authorized"]
+            else:
+                role = AGENT_SKILLS[card.proposal.flow_agent]
+                folder = SkillService(LOCAL_SCOPE).root / role
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "SKILL.md").write_text(
+                    f"---\nname: {role}\ndescription: Writer\nmetadata:\n  cowork.builtin: {role}\n---\nUse this skill.\n"
+                )
+                attachment = folder / "reference"
+                with attachment.open("wb") as stream:
+                    stream.truncate(8 * 1024 * 1024 + 1)
+            go = await start_engine(client, card, session_id)
+        assert go.status_code == 409, go.text
         record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
-        assert record and record.ended_at and record.confirmed_worktrees == []
         assert not (await client.get(f"{ROUTE}/authority/{session_id}", headers=WINDOW)).json()["authorized"]
         assert engine.configs == []
+        if failure != "thread_start":
+            assert go.json()["detail"] == ("skill_missing" if failure == "missing_starter" else "skill_unavailable")
+            assert record is None and not service.list_sessions().items
+            with read_transaction(db_uri=factory_home.db_uri) as db:
+                ask = db.get_one(AskRow, card.ask_id)
+                assert ask.go_used_at is None and ask.launch_session_id is None
+                assert not session_ports(session=db, session_id=session_id)
+            if failure == "unavailable_skill":
+                attachment.unlink()
+            assert (await prepare(client, card, session_id)).status_code == 200
+            retried = await start_engine(client, card, session_id)
+            assert retried.status_code == 200, retried.text
+            await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=20)
+            assert engine.configs
+        else:
+            assert go.json()["detail"] == "engine_start_failed"
+            assert record and record.ended_at and record.confirmed_worktrees == []
 
 
 async def test_old_writer_input_cannot_start_during_end_cleanup(

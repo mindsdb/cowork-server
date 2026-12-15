@@ -537,6 +537,7 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             # Only the seed uses current ORM mappings. Restore the original schema before testing
             # the upgrade and rollback with the rows that the published head could actually store.
             seed_columns = (("asks", "update_page_id", "VARCHAR"),
+                            ("factory_events", "skill_bundle_digest", "VARCHAR(64)"),
                             ("factory_mail", "manually_delivered_at", "DATETIME"),
                             ("factory_mail", "original_to_session", "VARCHAR"),
                             ("factory_mail", "prior_wake_session", "VARCHAR"),

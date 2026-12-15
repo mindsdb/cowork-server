@@ -106,6 +106,7 @@ class FactoryTaskWorkspace:
     #: What each of ``skill_names`` resolves through above its built-in; the built-in alone by default.
     skill_layers: SkillLayers = SkillLayers()
     skill_graph: FactorySkillGraph | None = None
+    skill_snapshot_failed: Callable[[], None] | None = None
 
     def uses_managed_folders(self) -> bool:
         from cowork.factory.worktrees import managed_engine_workspace_paths
@@ -468,7 +469,13 @@ class CodingSessionFactory:
             validate_directories(request.additional_dirs)
             pinned_skills = None
             if factory_workspace is not None and factory_workspace.skill_graph is not None:
-                pinned_skills = self.skills.resolve(session_id, project, factory_graph=factory_workspace.skill_graph)
+                try:
+                    pinned_skills = self.skills.resolve(session_id, project, factory_graph=factory_workspace.skill_graph)
+                except Exception:
+                    # No go has been consumed. The opening can prepare its branch folders again after repair.
+                    if factory_workspace.skill_snapshot_failed is not None:
+                        factory_workspace.skill_snapshot_failed()
+                    raise
 
         except Exception:
             self._discard_unstarted_run(run_id=control_snapshot.run.id, factory_owned=factory_workspace is not None)

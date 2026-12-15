@@ -3,6 +3,7 @@
 import logging
 import os
 import time
+from contextlib import ExitStack
 from importlib.metadata import PackageNotFoundError, version
 from typing import Protocol
 
@@ -13,7 +14,7 @@ from cowork.coding.contracts import CodingSession, SessionCreateRequest, TaskMod
 from cowork.coding.service_turns import FolderBusy
 from cowork.coding.session_factory import FactoryTaskWorkspace
 from cowork.coding.workspace import WorkspaceError
-from cowork.factory.branch_worktrees import WorktreeHeld
+from cowork.factory.branch_worktrees import WorktreeHeld, release_in_transaction
 from cowork.factory.contract import GoCheckAnswer, GoCheckRequest
 from cowork.factory.go_records import GoPick, engine_go_holds, engine_task_mode
 from cowork.factory.launches import (
@@ -82,6 +83,10 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             raise GoRefused(status_code=409, detail=issued)
         answer = issued
 
+    def release_preparation() -> None:
+        with write_transaction(db_uri=db_uri) as session:
+            release_in_transaction(session=session, session_id=request.session_id, owner=owner, unconfirmed_opening=opening)
+
     def start_failed() -> None:
         nonlocal answer
         if answer is not None:
@@ -89,12 +94,14 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
                         ask_id=request.ask_id, harnesses=("codex_engine",))
             answer = None
 
-    with session_worktree_lock(request.session_id), writer_lock(db_uri=db_uri):
+    with session_worktree_lock(request.session_id), writer_lock(db_uri=db_uri), ExitStack() as graph_read:
         check_deadline()
         with read_transaction(db_uri=db_uri) as session:
             row, pick, item = approved_launch(session=session, request=request)
             # Only the coordinator launches on no work item, and it runs in a hosted tab.
             assert item is not None
+            owner, opening = row.user_id, (row.ask_id, row.opened_seq)
+            graph_read.callback(release_preparation)
             try:
                 skill_layers = dependency_layers(session=session, project_id=item.project_id)
                 graph = checked_skill_graph(work_kind=item.work_kind, flow_agent=pick.flow_agent,
@@ -105,6 +112,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             except TeamSourcesUnreadable as error:
                 # The task's preparation reads the same catalog, so it would fail the start after the yes.
                 raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
+            graph_read.pop_all()
             try:
                 folders = engine_workspaces(
                     session=session, owner=row.user_id, session_id=request.session_id, item=item,
@@ -127,7 +135,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             create_task(
                 body=body, factory_workspace=FactoryTaskWorkspace(
                     session_id=request.session_id, folders=folders, skill_names=names,
-                    skill_layers=skill_layers, skill_graph=graph,
+                    skill_layers=skill_layers, skill_graph=graph, skill_snapshot_failed=release_preparation,
                     db_uri=db_uri, before_start=bind, start_failed=start_failed,
                     permission_mode=body.permission_mode, writes_code=pick.flow_agent not in NO_CODE_AGENTS,
                 ),
