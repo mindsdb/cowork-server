@@ -52,6 +52,10 @@ class AnswerReceipt(BaseModel):
     #: the window then types ``SIGN_OFF_LINE`` into a hosted tab, and the sidecar starts a Codex engine agent's turn.
     #: Left out when false, so every other answer's receipt reads as before.
     continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: True when the answer approved a Claude Code agent's plan with an Effort or Ultracode row its process
+    #: doesn't run at. The agent is held in plan mode, and once this ask closes as answered the window ends the
+    #: agent's process and starts it again (``cowork.factory.plan_picks``). Left out when false.
+    restart: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class MoreTimeReceipt(BaseModel):
@@ -182,6 +186,7 @@ async def answer_ask(
     except (ValueError, RecursionError):
         raise HTTPException(status_code=422, detail="Invalid answer for this ask") from None
     db_uri = get_app_settings().database.uri
+    restart = False
     try:
         # An Anton question takes its answer in the chat's own route, so neither branch below may write for it.
         await asyncio.to_thread(refuse_chat_answers, db_uri=db_uri, ask_id=target)
@@ -203,9 +208,12 @@ async def answer_ask(
             broker = get_ask_broker(db_uri=db_uri)
             ask = await asyncio.to_thread(broker.answer, ask_id=target, body=body, owner_for_mcp=partial(start_owner, request=request))
             continue_line = False
+            # The broker took the body as a plan's approval, so its ``restart`` is the rows it held the agent for.
+            restart = ask.kind == "plan_review" and isinstance(body, dict) and body.get("restart") is not None
     except AskError as error:
         return JSONResponse(error.body, status_code=error.status_code)
-    return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=continue_line)
+    return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=continue_line,
+                         restart=restart)
 
 
 @router.post(factory_route(ASK_MORE_TIME_PATH), dependencies=[Depends(require(WindowProof))],

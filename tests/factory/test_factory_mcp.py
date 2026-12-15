@@ -63,7 +63,10 @@ TOOL_FIELDS = {
     "session_get": {"name"},
     "session_list": set(),
     "work_item_get": {"work_item_id"},
-    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind"},
+    # The four recommended_ fields are the picks an agent suggests for the next agent; the mode is not an agent's
+    # to suggest, so no field names it.
+    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness",
+                  "recommended_model", "recommended_effort", "recommended_ultracode"},
     "library_read": {"address"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
@@ -79,7 +82,8 @@ TOOL_FIELDS = {
     "mail_done": {"id"},
     "mail_who": set(),
     "mail_wait": {"timeout_seconds"},
-    "ask_user": {"question", "options", "files"},
+    # ``suggested`` names the option the agent would pick, which the card marks and Auto answers with.
+    "ask_user": {"question", "options", "files", "suggested"},
     "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
     "memory_read": {"scope", "slot", "repo"},
 }

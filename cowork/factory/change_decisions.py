@@ -16,11 +16,13 @@ from cowork.factory.ask_answers import AskError, invalid_answer
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import WorkItemChange
 from cowork.factory.contract import CARD_CHANGED, WorkItemChangeRefusal
+from cowork.factory.library import publish_auto_log
 from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WorkItemPatch
 from cowork.factory.work_items import (
     PrFixNeedsStart, WorkKindFixed, get_work_item_in_transaction, patch_work_item_in_transaction,
 )
+from cowork.factory.write_path import read_transaction
 
 
 class ChangeChoice(BaseModel):
@@ -63,6 +65,21 @@ def apply_changes(*, session: Session, row: AskRow, body: object) -> None:
     row.changes = [result.model_dump(mode="json") for result in results]
     settle_in_transaction(session=session, row=row, decision="apply" if ticked else "dismiss", source="window",
                           answered_in="inbox")
+
+
+def publish_changed_auto_logs(*, db_uri: str, ask_id: str) -> None:
+    """Publish the Auto decision log of each work item whose kind the answer to the change card ``ask_id``
+    applied, once that answer's write committed. A new kind opens the work item's waiting next-agent asks again,
+    and a go Auto recorded among them adds a line to the log in that write (``ask_broker.reopen_launch_ask``)."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+        if row is None:
+            return
+        owner = row.user_id
+        changes = [WorkItemChange.model_validate(data) for data in row.changes]
+    for change in changes:
+        if change.action == "set_kind" and change.outcome == "applied":
+            publish_auto_log(db_uri=db_uri, owner_user_id=owner, work_item_id=change.work_item_id)
 
 
 def _refused(*, change: WorkItemChange, refusal: WorkItemChangeRefusal) -> WorkItemChange:

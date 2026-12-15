@@ -612,10 +612,24 @@ def test_the_launch_pick_names_which_pick_the_start_took():
     assert launch_pick(launched=kept).took == "prefill"
     assert launch_pick(launched=kept).prefill_source == "harness_default"
     assert launch_pick(launched=_pick(model="opus")).took == "own_pick"
-    recommended = ev.ModelEffort(model="opus", effort="high")
+    recommended = ev.SuggestedModelEffort(model="opus", effort="high")
     assert launch_pick(launched=_pick(model="opus", effort="high"), recommended=recommended).took == "recommendation"
     assert launch_pick(launched=_pick(model="opus", effort="low"), recommended=recommended).took == "own_pick"
     assert launch_pick(launched=_pick(model="opus"), by_auto=True).took == "auto_mode"
+
+
+def test_only_a_suggestion_may_name_no_model():
+    """A start's suggestion may name an effort and keep the harness's own model. A model a session ran on, as its
+    record lists them, always has a name."""
+    effort_alone = ev.SuggestedModelEffort(effort="high")
+    assert (effort_alone.model, effort_alone.effort) == (None, "high")
+    took = launch_pick(launched=_pick(model=None, effort="high"), recommended=effort_alone)
+    assert (took.took, took.recommended) == ("recommendation", effort_alone)
+    assert ev.LaunchPick.model_validate(took.model_dump(mode="json")).recommended == effort_alone
+    assert ev.ModelEffort(model="opus").effort is None
+    for unnamed in ({"effort": "high"}, {"model": None, "effort": "high"}):
+        with pytest.raises(ValidationError):
+            ev.ModelEffort.model_validate(unnamed)
 
 
 def test_a_session_record_has_no_arm_for_a_session_factory_didnt_start(store, project):
