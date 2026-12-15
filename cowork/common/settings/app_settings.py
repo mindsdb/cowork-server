@@ -23,7 +23,7 @@ from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, Setting
 from pydantic_settings.sources.utils import parse_env_vars
 
 from cowork.common.launch_environment import captured_environment, launch_value
-from cowork.common.paths import cowork_home
+from cowork.common.paths import cowork_home, uses_default_production_home
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
@@ -369,8 +369,8 @@ def _env_file_chain() -> list[str]:
 
     ``<COWORK_HOME>/.env`` is the current global config, with a local ``.env``
     highest for dev overrides. The legacy ``~/.anton/.env`` is a fallback for
-    un-migrated installs — but ONLY for the default (prod) home. An isolated
-    build (``COWORK_HOME`` set) must NOT inherit that prod-era file: a path var
+    un-migrated installs using the implicit production home. Explicit homes
+    and the source checkout's dev fallback must skip it because a path var
     living there (``DATABASE_URI``, ``MASTER_KEY_PATH``, ``COWORK_PROJECTS_DIR``,
     …) would resolve every build back onto the same DB/paths and defeat the
     isolation (the exact ENG-324 shared-DB failure this exists to prevent).
@@ -389,7 +389,7 @@ def _env_file_chain() -> list[str]:
     if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
     files = [str(cowork_home() / ".env"), ".env"]
-    if not launch_value("COWORK_HOME"):
+    if uses_default_production_home():
         # Prod (default home) still consults the legacy file, ordered BEFORE
         # <COWORK_HOME>/.env so the migrated file wins (fresh over stale).
         files.insert(0, str(Path.home() / ".anton" / ".env"))
