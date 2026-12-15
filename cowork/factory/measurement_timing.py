@@ -77,7 +77,8 @@ def _open(session: Session, event: TurnStarted, at: datetime, add_background: Ba
     clock = MeasurementClock(
         session_id=event.session_id, turn_index=event.data.turn_index, conversation_index=conversation or 1,
         harness_session_id=event.harness_session_id, opened_by=event.data.opened_by,
-        source=source, began_at=at, observed_at=at, open_asks=_initial_asks(session, event.session_id, at),
+        source=source, began_at=at, observed_at=at,
+        open_asks=[] if source == "anton" else _initial_asks(session, event.session_id, at),
     )
     session.add(clock)
     return clock

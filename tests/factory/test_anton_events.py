@@ -1803,6 +1803,56 @@ def provider_call(request_id, *, model=MODEL, **changes):
     return SimpleNamespace(request_id=request_id, model=model, **(fields | changes))
 
 
+async def test_workflow_approvals_do_not_charge_an_unrelated_anton_turn_with_waiting(
+    store, adapter, factory_work_item_project, monkeypatch,
+):
+    agent = launch_anton(store=store, project=factory_work_item_project)
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(anton_events, "datetime", SimpleNamespace(now=lambda tz: clock))
+
+    def open_workflow_ask(kind):
+        append_event(db_uri=store.db_uri, event=events.AskOpened(
+            user_id=USER, project_id=factory_work_item_project, session_id=agent, harness="anton",
+            source="sidecar", at=clock,
+            data=ask_records.AskOpenedData(ask_id=kind, kind=kind, summary=kind, answerable_in=["inbox"]),
+        ))
+
+    open_workflow_ask("sign_off")
+    asking = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    frames = await asking.frames(*ask_user_call(call_id="ask"), StreamAskUser(id=QUESTION, request=REQUEST),
+                                StreamAskUserAnswered(id=QUESTION, answer=AskAnswer(status="answered", values=("pg",))))
+    opened = at(frames=frames, event_type="response.ask_user")
+    answered = at(frames=frames, event_type="response.ask_user_answered")
+    asking.feed(frames=frames[:opened])
+    clock += timedelta(seconds=10)
+    asking.feed(frames=frames[opened:answered])
+    clock += timedelta(seconds=120)
+    asking.feed(frames=frames[answered:answered + 1])
+    clock += timedelta(seconds=5)
+    asking.feed(frames=frames[answered + 1:])
+    asking.end()
+
+    open_workflow_ask("next_agent")
+    scratchpad = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    frames = await scratchpad.frames(*tool_call(call_id="cell", name="scratchpad", tool_input=EXEC),
+                                     cell_result(call_id="cell"))
+    scratchpad.feed(frames=frames[:1])
+    scratchpad.observer.record_usage(provider_call("scratchpad-call", timestamp=clock))
+    clock += timedelta(seconds=20)
+    scratchpad.feed(frames=frames[1:])
+    scratchpad.end()
+    flush_due_requests(db_uri=store.db_uri, now=clock + timedelta(minutes=1))
+    with read_transaction(db_uri=store.db_uri) as reader:
+        turns = reader.exec(select(FactoryTurnRecordRow).where(
+            FactoryTurnRecordRow.session_id == agent,
+        ).order_by(FactoryTurnRecordRow.turn_index)).all()
+        assert [(turn.working_seconds, turn.waiting_on_person_seconds) for turn in turns] == [(15, 120), (20, 0)]
+        request = reader.exec(select(FactoryRequestRecordRow).where(
+            FactoryRequestRecordRow.session_id == agent, FactoryRequestRecordRow.request_id == "scratchpad-call",
+        )).one()
+        assert (request.turn_index, request.working_seconds) == (2, 20)
+
+
 async def test_twenty_paid_calls_keep_one_turns_tools_compaction_and_two_minute_wait(
     store, adapter, factory_work_item_project, monkeypatch,
 ):
