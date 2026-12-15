@@ -2222,16 +2222,16 @@ def build_llm_client(
     same_coding_provider = settings.resolved_coding_provider == settings.resolved_planning_provider
     routers = router_model_ids(settings)
     planning_model = model_override or settings.resolved_planning_model
-    # A router override (`auto`) is for planning only; coding and summaries keep their own models.
-    spread_override = model_override if model_override not in routers else None
     coding_model = (
-        spread_override
-        if spread_override and same_coding_provider
+        model_override
+        if model_override and same_coding_provider
         else settings.resolved_coding_model
     )
+    # A router override (`auto`) never reaches summaries; they keep their own model.
+    summary_override = model_override if model_override not in routers else None
     router_model = (
-        spread_override
-        if spread_override and settings.resolved_router_provider == settings.resolved_planning_provider
+        summary_override
+        if summary_override and settings.resolved_router_provider == settings.resolved_planning_provider
         else settings.resolved_router_model
     )
 
@@ -2446,7 +2446,7 @@ def build_llm_client(
         # A router advertises no effort levels, so none is sent for it.
         planning_effort = None
     coding_effort = (
-        effort_override if not model_override or (spread_override and same_coding_provider) else None
+        effort_override if not model_override or same_coding_provider else None
     ) or _effort_for(
         settings.coding_model,
         coding_model,

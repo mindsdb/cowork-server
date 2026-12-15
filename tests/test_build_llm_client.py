@@ -829,7 +829,7 @@ def test_inference_key_str_is_empty_when_pinned_without_a_key(monkeypatch):
 # ── A router composer pick (`auto`) ─────────────────────────────────────
 
 @pytest.mark.parametrize("effort", [None, "low"])
-def test_a_router_override_reaches_planning_only_and_takes_no_effort(build, effort):
+def test_a_router_override_reaches_coding_but_not_summaries_and_takes_no_effort(build, effort):
     settings = UserSettings(
         planning_provider=Provider.OPENAI, coding_provider=Provider.OPENAI,
         router_provider=Provider.OPENAI, openai_api_key=SecretStr("test-key"),
@@ -838,24 +838,21 @@ def test_a_router_override_reaches_planning_only_and_takes_no_effort(build, effo
         minds_router_models='["auto"]',
     )
     client, calls = build(settings, model_override="auto", effort_override=effort)
-    assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "old-coding", "old-router")
-    # Planning sends no effort to the router; coding keeps its own.
-    assert [kw.get("reasoning_effort") for kw in calls["openai"]][-2:] == [None, "high"]
+    assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "auto", "old-router")
+    # Neither planning nor coding sends an effort to the router.
+    assert [kw.get("reasoning_effort") for kw in calls["openai"]][-2:] == [None, None]
 
 
-def test_a_router_override_stays_planning_only_when_the_stored_router_list_is_empty(build, monkeypatch):
-    # The cached listing's `kind: "router"` rows still name `auto`.
-    listing = providers.MindsModelListing(["air", "auto"], {}, {}, {}, {}, {}, {}, {}, {}, {}, ("auto",))
-    monkeypatch.setattr(providers, "cached_minds_models", lambda *a, **kw: listing)
+def test_a_router_override_skips_a_coding_role_on_another_provider(build):
     settings = UserSettings(
-        planning_provider=Provider.OPENAI, coding_provider=Provider.OPENAI,
+        planning_provider=Provider.OPENAI, coding_provider=Provider.ANTHROPIC,
         router_provider=Provider.OPENAI, openai_api_key=SecretStr("test-key"),
-        minds_api_key=SecretStr("mdb_test"), minds_url="https://api.mindshub.ai",
-        planning_model="old", coding_model="old-coding", router_model="old-router",
-        minds_router_models="[]",
+        anthropic_api_key=SecretStr("sk-ant-test"),
+        planning_model="old", coding_model="claude-coding", router_model="old-router",
+        minds_router_models='["auto"]',
     )
     client, _calls = build(settings, model_override="auto")
-    assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "old-coding", "old-router")
+    assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "claude-coding", "old-router")
 
 
 def test_a_saved_router_coding_model_takes_no_effort(build):
@@ -869,3 +866,18 @@ def test_a_saved_router_coding_model_takes_no_effort(build):
     client, calls = build(settings)
     assert client.coding_model == "auto"
     assert [kw.get("reasoning_effort") for kw in calls["openai"]][-2:] == ["high", None]
+
+
+def test_a_router_override_stays_out_of_summaries_when_the_stored_router_list_is_empty(build, monkeypatch):
+    # The cached listing's `kind: "router"` rows still name `auto`.
+    listing = providers.MindsModelListing(["air", "auto"], {}, {}, {}, {}, {}, {}, {}, {}, {}, ("auto",))
+    monkeypatch.setattr(providers, "cached_minds_models", lambda *a, **kw: listing)
+    settings = UserSettings(
+        planning_provider=Provider.OPENAI, coding_provider=Provider.OPENAI,
+        router_provider=Provider.OPENAI, openai_api_key=SecretStr("test-key"),
+        minds_api_key=SecretStr("mdb_test"), minds_url="https://api.mindshub.ai",
+        planning_model="old", coding_model="old-coding", router_model="old-router",
+        minds_router_models="[]",
+    )
+    client, _calls = build(settings, model_override="auto")
+    assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "auto", "old-router")

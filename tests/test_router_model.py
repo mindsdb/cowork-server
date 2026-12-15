@@ -659,8 +659,8 @@ def test_an_org_router_fetch_failure_keeps_the_router_and_the_restriction(org, s
 # ── Quick edit ───────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("model, coding", [(AUTO, AIR), ("sonnet", "sonnet")])
-def test_a_hosted_quick_edit_keeps_the_router_out_of_the_coding_role(monkeypatch, model, coding):
+@pytest.mark.parametrize("model, coding", [(AUTO, AUTO), ("sonnet", "sonnet"), (None, AIR)])
+def test_a_hosted_quick_edit_applies_the_pick_to_the_coding_role(monkeypatch, model, coding):
     from cowork.db.scoped import TenantScope
     from cowork.services import quick_edit
     from cowork.turnqueue import producer
@@ -676,4 +676,4 @@ def test_a_hosted_quick_edit_keeps_the_router_out_of_the_coding_role(monkeypatch
         scope, settings, None, quick_edit.NO_DECISIONS, model=model,
     ))
 
-    assert (backend.llm.planning_model, backend.llm.coding_model) == (model, coding)
+    assert (backend.llm.planning_model, backend.llm.coding_model) == (model or AIR, coding)
