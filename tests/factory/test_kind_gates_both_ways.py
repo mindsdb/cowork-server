@@ -13,6 +13,7 @@ and KIND_GATES_BOTH_WAYS_COMMIT the full commit. The capture prints and checks t
 cowork package.
 """
 
+import faulthandler
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -40,6 +41,17 @@ from tests.factory.both_ways_kind_gates import (  # noqa: F401 - caller and api 
     reach,
     run_gate,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_thread_dump_mid_gate():
+    """CI dumps every thread's stack once a test passes two minutes (faulthandler_timeout=120 in
+    scripts/test_shards.py). A gate here runs for minutes over many short-lived worker threads, and the dump walks
+    the threads without the GIL, so one exiting mid-dump can crash the xdist worker. The gate's own
+    pytest.mark.timeout(600) still fails a hung gate by name."""
+    faulthandler.cancel_dump_traceback_later()
+    yield
+
 
 BASE_COMMIT = "73dd01a8174d0f428babcd51ee730dac275b5c55"
 FIXTURE = Path(__file__).parent / "fixtures" / "kind_gates_73dd01a81.json"

@@ -850,16 +850,21 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
         ])
 
 
-def release_in_transaction(*, session: Session, session_id: str, owner: str) -> bool:
+def release_in_transaction(*, session: Session, session_id: str, owner: str,
+                           unconfirmed_opening: tuple[str, int] | None = None) -> bool:
     leases = branch_leases(session=session, session_id=session_id)
-    if not leases or leases[0].folder.owner_user_id != owner:
+    if not leases or any(entry.folder.owner_user_id != owner for entry in leases):
+        return False
+    if unconfirmed_opening is not None and any(
+        entry.lease.confirmed or (entry.lease.ask_id, entry.lease.opened_seq) != unconfirmed_opening for entry in leases
+    ):
         return False
     for entry in leases:
         if entry.tree.holder_session_id == session_id:
             entry.tree.holder_session_id = None
             from cowork.factory.lifecycle_wake import notify_folder_release
             notify_folder_release(session)
-    release_ports(session=session, session_id=session_id)
+    release_ports(session=session, session_id=session_id, opening=unconfirmed_opening)
     return True
 
 

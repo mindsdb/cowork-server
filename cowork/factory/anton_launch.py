@@ -17,6 +17,9 @@ from uuid import UUID
 from sqlmodel import Session, col, select
 
 from cowork.coding.control_errors import StateConflict
+from cowork.coding.skill_layers import (
+    EXHAUSTED_ERRNOS, SkillUnavailable, log_skill_unavailable, pinned_manifest, verified_plugin_page,
+)
 from cowork.coding.workspace import WorkspaceError
 from cowork.desktop_sandbox import desktop_sandbox_on
 from cowork.common.paths import dir_open, opened_subdir_nofollow
@@ -32,14 +35,18 @@ from cowork.factory.engine_branch_use import branch_workspace_use, engine_branch
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.go_records import GO_DECISION, GoPick
 from cowork.factory.launch_frame import agent_frame, with_frame
-from cowork.factory.launches import ApprovedLaunch, GoRefused, approved_launch, fail_launch, use_go_in_transaction
+from cowork.factory.launches import (
+    ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, checked_skill_graph, dependency_layers, fail_launch,
+    hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
+)
 from cowork.factory.library import publish_pending_page
-from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import STANDARDS_BEFORE_MEMORY_PRECEDENCE, launch_standards, with_standards
 from cowork.factory.start_box import go_item_closed
+from cowork.factory.starter_skills import launch_skills_instruction
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem
 from cowork.factory.work_items import get_work_item_in_transaction, restore_failed_handoff
 from cowork.factory.worktree_ports import AntonPortNameUnsupported, session_ports, validate_anton_ports
@@ -181,6 +188,7 @@ class AntonTurnWorkspace:
     #: harness puts them in the turn's system prompt, as a Codex engine agent gets them in its instructions. Anton
     #: reads the user's memory itself, so the standards come without ``FactoryLaunchMemory``'s copy of it.
     standards: str = ""
+    pinned_skills: tuple[tuple[str, Path], ...] | None = None
 
 
 class AntonWorkspaceUnavailable(ValueError):
@@ -241,9 +249,9 @@ def ignore_conversation_folder(*, root: Path, conversation_id: UUID) -> None:
 
 
 def _workspace(*, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
-               resumed: bool = False) -> AntonTurnWorkspace:
+               opening: tuple[str, int] | None, resumed: bool = False) -> AntonTurnWorkspace:
     folders = engine_workspaces(session=session, owner=owner, session_id=session_id, item=item,
-                                flow_agent=flow_agent, allow_failed_setup=allow_failed_setup, resumed_reader=resumed,
+                                flow_agent=flow_agent, allow_failed_setup=allow_failed_setup, opening=opening, resumed_reader=resumed,
                                 confined_anton_writer=flow_agent in WRITERS and desktop_sandbox_on())
     if not folders:
         raise AntonWorkspaceUnavailable("This Factory agent has no prepared working folder.")
@@ -252,7 +260,31 @@ def _workspace(*, session: Session, owner: str, session_id: str, item: WorkItem,
     return AntonTurnWorkspace(tuple(Path(folder.workspace_path) for folder in folders), ports, flow_agent)
 
 
+def verified_anton_skills(conversation_id: str, digest: str | None) -> tuple[tuple[str, Path], ...] | None:
+    """Native skill roots for a confirmed chat, read from the manifest its launch recorded."""
+    if digest is None:
+        return None
+    snapshot = hosted_skill_runtime().snapshots / str(UUID(conversation_id))
+    try:
+        manifest, _ = pinned_manifest(snapshot, digest)
+        verified_plugin_page(snapshot=snapshot, bundle=manifest, offset=0, limit=0, namespace_requires=False, verify_all=True)
+    except (ValueError, OSError) as error:
+        if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
+            raise
+        raise AntonWorkspaceUnavailable("skill_unavailable") from error
+    return tuple((skill.name, snapshot / skill.name) for skill in manifest.skills)
+
+
 def requires_anton_turn(*, session: Session, conversation_id: str, project_id: str | None) -> bool:
+    if not _factory_chat_ready(session=session, conversation_id=conversation_id, project_id=project_id):
+        return False
+    state = last_launch_state_in_transaction(session=session, session_id=conversation_id)
+    if state is not None:
+        verified_anton_skills(conversation_id, state[0].skill_bundle_digest)
+    return True
+
+
+def _factory_chat_ready(*, session: Session, conversation_id: str, project_id: str | None) -> bool:
     """Recognize Factory-owned chats, and refuse a send before routing or saving its turn to an agent that has
     closed, to a writer that no longer holds its branch, to a reader whose checkout moved off its revision, and to an
     agent whose checkout is gone from disk."""
@@ -289,7 +321,7 @@ def anton_turn_workspace(*, db_uri: str | None, conversation_id: str, project_id
         yield None
         return
     with read_transaction(db_uri=db_uri) as db:
-        factory_agent = requires_anton_turn(session=db, conversation_id=conversation_id, project_id=project_id)
+        factory_agent = _factory_chat_ready(session=db, conversation_id=conversation_id, project_id=project_id)
     if not factory_agent:
         yield None
         return
@@ -310,11 +342,13 @@ def anton_turn_workspace(*, db_uri: str | None, conversation_id: str, project_id
                 record = db.get(FactorySessionRecordRow, conversation_id)
                 assert record is not None  # read_anton_launch checked this record in the same transaction.
                 workspace = _workspace(session=db, owner=launch.scope.user_id, session_id=conversation_id,
-                                       item=item, flow_agent=record.flow_agent, allow_failed_setup=True, resumed=True)
-                workspace = replace(workspace, standards=with_standards(
-                    memory_md="", standards=launch_standards(session=db), flow_agent=record.flow_agent,
-                    precedence=STANDARDS_BEFORE_MEMORY_PRECEDENCE,
-                ))
+                                       item=item, flow_agent=record.flow_agent, allow_failed_setup=True,
+                                       opening=None, resumed=True)
+                workspace = replace(
+                    workspace, pinned_skills=verified_anton_skills(conversation_id, launch.skill_bundle_digest),
+                    standards=with_standards(memory_md="", standards=launch_standards(session=db),
+                                             flow_agent=record.flow_agent, precedence=STANDARDS_BEFORE_MEMORY_PRECEDENCE),
+                )
         except ReaderMoved as error:
             raise AntonWorkspaceUnavailable(CHECKOUT_MOVED) from error
         except (StateConflict, WorktreeHeld, WorktreeRefused, WorkspaceError, OSError) as error:
@@ -345,6 +379,8 @@ def release_ended_anton(*, db_uri: str, session_id: str) -> None:
             FactoryWorktree.session_id == session_id, FactoryWorktree.owner_user_id == owner,
             FactoryWorktree.kind != "project_folder", col(FactoryWorktree.removed_at).is_(None),
         ).limit(1)).first()
+    if launch[0].skill_bundle_digest is not None:
+        hosted_skill_runtime().cleanup(str(UUID(session_id)))
     if detached is not None:
         release_worktrees(db_uri=db_uri, owner_user_id=owner, session_id=session_id, expected_seq=launch[0].seq)
     else:
@@ -426,6 +462,11 @@ def _approved_anton_launch(*, session: Session, request: GoCheckRequest) -> Appr
     return launch
 
 
+def _release_skill_refusal(*, db_uri: str, session_id: str, owner: str, opening: tuple[str, int]) -> None:
+    with write_transaction(db_uri=db_uri) as db:
+        release_in_transaction(session=db, session_id=session_id, owner=owner, unconfirmed_opening=opening)
+
+
 def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[ResponsesRequest], None],
                  deadline: float) -> GoCheckAnswer:
     """Create the conversation and consume the go atomically before any observer sees a turn. Once the go commits,
@@ -433,20 +474,19 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
     chat_id = UUID(request.session_id)
     session_id = str(chat_id)
 
-    with session_worktree_lock(session_id):
+    with session_worktree_lock(session_id), ExitStack() as rollback, ExitStack() as graph_read:
         with read_transaction(db_uri=db_uri) as db:
             row, checked_pick, checked_item = _approved_anton_launch(session=db, request=request)
             if TurnQueueSettings().is_remote:
                 raise GoRefused(status_code=409, detail="go_unsupported")
             installed = installed_anton_version()
             checked_proposal = proposal_of(row=row)
-            frame = agent_frame(item=checked_item, flow_agent=checked_pick.flow_agent, harness="anton",
-                                part_label=checked_proposal.part_label if checked_proposal else None)
             try:
                 reservation = _reserved_folders(session=db, session_id=session_id, owner=row.user_id)
                 with git_deadline(deadline):
                     workspace = _workspace(session=db, owner=row.user_id, session_id=session_id, item=checked_item,
-                                           flow_agent=checked_pick.flow_agent, allow_failed_setup=request.allow_failed_setup)
+                                           flow_agent=checked_pick.flow_agent, allow_failed_setup=request.allow_failed_setup,
+                                           opening=(row.ask_id, row.opened_seq))
             except AntonGitSourceUnwritable:
                 raise GoRefused(status_code=409, detail="anton_git_source_unwritable") from None
             except AntonPortNameUnsupported as error:
@@ -470,9 +510,31 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                 raise GoRefused(status_code=409, detail="anton_worktree_not_ready") from None
             if held != reservation or (pick.flow_agent in WRITERS and not held):
                 raise GoRefused(status_code=409, detail="anton_worktree_not_ready")
+            runtime = hosted_skill_runtime()
+            graph_read.callback(_release_skill_refusal, db_uri=db_uri, session_id=session_id, owner=row.user_id,
+                                opening=(row.ask_id, row.opened_seq))
+            try:
+                graph = checked_skill_graph(work_kind=item.work_kind, flow_agent=pick.flow_agent, harness="anton",
+                                            layers=dependency_layers(session=db, project_id=item.project_id))
+                runtime.resolve(session_id, None, factory_graph=graph)
+                rollback.callback(runtime.cleanup, session_id)
+                manifest, digest = pinned_manifest(runtime.snapshots / session_id)
+            except SkillUnavailable as error:
+                log_skill_unavailable(error=error, session_id=session_id)
+                raise GoRefused(status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error)) from error
+            except TeamSourcesUnreadable as error:
+                raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
+            graph_read.pop_all()
+            names = {skill.name for skill in manifest.skills}
+            frame = agent_frame(item=item, flow_agent=pick.flow_agent, harness="anton", skill_slug=graph.agent_skill,
+                                skill_available=graph.agent_skill in names,
+                                part_label=checked_proposal.part_label if checked_proposal else None)
+            line = launch_skills_instruction(line=row.go_start_line, role=graph.agent_skill, work_kind=item.work_kind,
+                                             flow_agent=pick.flow_agent, harness="anton", available_names=names)
             issued = use_go_in_transaction(session=db, request=request.model_copy(update={"harness_version": installed}),
-                                           memory_md="", extra_folders=[])
+                                           memory_md="", extra_folders=[], engine_start_line=line)
             if isinstance(issued, GoCheckAnswer):
+                db.get_one(FactoryEventRow, issued.launch_seq).skill_bundle_digest = digest
                 # launch_session_id spends this click immediately. The opening becomes
                 # recoverable only after the registry confirms its first user question.
                 row.go_used_at = None
@@ -482,6 +544,9 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                         project_id=item.project_id, work_item_id=item.id)
             if time.monotonic() >= deadline:
                 raise GoRefused(status_code=503, detail="go_check_late")
+
+        if isinstance(issued, GoCheckAnswer):
+            rollback.pop_all()
 
     if not isinstance(issued, GoCheckAnswer):
         notifier_for(db_uri=db_uri).publish()

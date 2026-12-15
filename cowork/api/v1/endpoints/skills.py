@@ -21,6 +21,7 @@ from cowork.models.skill import Skill, is_factory_skill
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, caller_bearer, get_principal
 from cowork.schemas.skills import (
+    FACTORY_METADATA_FIELDS,
     AdaptedForm,
     BuiltinUpdate,
     SkillAccessView,
@@ -274,6 +275,8 @@ def _skill_response(
         name=skill.display_name,
         description=skill.description,
         instructions=skill.instructions,
+        factory_agents=skill.metadata.get("cowork.agents"),
+        factory_requires=skill.metadata.get("cowork.requires"),
         created_at=skill.created_at,
         updated_at=skill.updated_at,
         enabled=skill.enabled,
@@ -628,6 +631,7 @@ def _create_skill(
                     enabled=body.enabled,
                     projects=body.projects,
                     shared=body.shared,
+                    factory_fields=body,
                 )
             except SkillSharingError as e:
                 _release_new_skill_claim(access, claim, claim_token)
@@ -904,6 +908,7 @@ def _update_skill(
                     instructions=body.instructions,
                     enabled=body.enabled,
                     projects=body.projects,
+                    factory_fields=body,
                 )
                 renamed = skill.name != current.name
                 content_changed = any(
@@ -916,6 +921,8 @@ def _update_skill(
                         and skill.instructions != current.instructions,
                         body.projects is not None
                         and skill.projects != current.projects,
+                        any(skill.metadata.get(key) != current.metadata.get(key)
+                            for key in FACTORY_METADATA_FIELDS.values()),
                     )
                 )
                 enabled_changed = (
@@ -1244,7 +1251,7 @@ async def adapt_skill(
     return await run_efs_unit(
         partial(
             _change_adaptation, skill_id=skill_id, principal=principal, viewer=viewer,
-            change=partial(adapt, form=body.form, body=body.instructions),
+            change=partial(adapt, form=body.form, body=body.instructions, factory_fields=body),
         ),
         scope=scope,
     )
