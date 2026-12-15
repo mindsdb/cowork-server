@@ -100,3 +100,29 @@ def test_the_tool_tells_the_agent_online_images_are_fine():
     tool = view_tools.build_view_tool()
     assert tool.name == "view_artifact"
     assert "https" in tool.prompt and "overrides" in tool.prompt
+
+
+def test_the_tool_says_where_an_artifacts_downloaded_assets_go():
+    prompt = view_tools.build_view_tool().prompt
+    assert "<artifact folder>/assets/" in prompt
+    assert "create_artifact first" in prompt and "attachments" in prompt
+    assert 'src="assets/logo.png"' in prompt
+
+
+def test_an_asset_saved_in_the_artifacts_folder_is_one_the_page_builder_takes(tmp_path):
+    # Where the prompt says to save it: inside the artifacts root anton owns.
+    from anton.core.tools.generate_artifact.attachments import resolve_attachments
+
+    project = tmp_path / "project"
+    artifacts = project / ".anton" / "artifacts"
+    logo = artifacts / "q4-deck" / "assets" / "logo.png"
+    logo.parent.mkdir(parents=True)
+    logo.write_bytes(PNG)
+    kept, dropped = resolve_attachments([str(logo)], workspace=project, owned_roots=(artifacts,))
+    assert [a.name for a in kept] == ["logo.png"] and dropped == []
+    # What the agent did before: a temp folder outside the project is refused.
+    stray = tmp_path / "tmp" / "logo.png"
+    stray.parent.mkdir()
+    stray.write_bytes(PNG)
+    kept, dropped = resolve_attachments([str(stray)], workspace=project, owned_roots=(artifacts,))
+    assert kept == [] and dropped
