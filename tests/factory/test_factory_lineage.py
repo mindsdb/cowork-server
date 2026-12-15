@@ -545,6 +545,8 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
                             ("factory_session_rows", "coordinator_first_started_at", "DATETIME"),
                             ("factory_session_records", "update_page_id", "VARCHAR"),
                             ("factory_session_records", "finished_at", "DATETIME"),
+                            ("factory_session_records", "anton_mindshub_used", "BOOLEAN NOT NULL DEFAULT 0"),
+                            ("factory_session_records", "anton_usage_after", "DATETIME"),
                             ("factory_session_records", "verified_launch_item", "BOOLEAN NOT NULL DEFAULT 0"))
             for table, column, type_ in seed_columns:
                 connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {type_}")
