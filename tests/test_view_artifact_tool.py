@@ -102,12 +102,14 @@ def test_the_tool_tells_the_agent_online_images_are_fine():
     assert "https" in tool.prompt and "overrides" in tool.prompt
 
 
-def test_the_tool_says_where_an_artifacts_downloaded_assets_go():
+def test_the_tool_says_images_go_in_through_generate_artifact():
     prompt = view_tools.build_view_tool().prompt
-    assert "<artifact folder>/assets/" in prompt
-    assert "create_artifact first" in prompt and "attachments" in prompt
-    assert 'src="assets/logo.png"' in prompt
-
+    # A page is one file: images go in through generate_artifact, also for an
+    # artifact that exists, never by relative path or edit_artifact.
+    assert "ONE self-contained file" in prompt
+    assert "ALREADY EXISTS with its `slug`" in prompt
+    assert "re-upload" in prompt
+    assert 'src="assets/' not in prompt
 
 def test_an_asset_saved_in_the_artifacts_folder_is_one_the_page_builder_takes(tmp_path):
     # Where the prompt says to save it: inside the artifacts root anton owns.
