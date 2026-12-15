@@ -639,6 +639,18 @@ class TrayRelease(BaseModel):
     attempt_id: str | None = Field(default=None, pattern=TRAY_RELEASE_ATTEMPT_ID_PATTERN)
 
 
+class TrayRetryNote(BaseModel):
+    """One note a send carries, as the reader resolved it again on the page's
+    head just before the user's Retry or Ask again."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note_id: str = Field(min_length=1)
+    resolved_version: int = Field(ge=1)
+    #: The source line of the passage's block on ``resolved_version``.
+    line: int = Field(ge=1, le=TRAY_LINE_MAX)
+
+
 class TrayRetry(BaseModel):
     """Desktop main's body for the user's Retry or Ask again, which types a
     ``needs_attention`` or ``finished_unanswered`` send's notes again under
@@ -646,6 +658,12 @@ class TrayRetry(BaseModel):
     the page's head, as Send does, and answers as it answers a send."""
 
     model_config = ConfigDict(extra="forbid")
+
+    #: The send's notes the reader found again on the version it shows, so a
+    #: version saved since the send, such as the writer's own answer, leaves
+    #: a passage the reader still finds sendable. A note left out keeps the
+    #: version the send carried it from.
+    notes: list[TrayRetryNote] = Field(default_factory=list, max_length=TRAY_SEND_MAX_NOTES)
 
     #: The writer's screen just before the try; None when it can't tell.
     screen: TrayScreenRead | None = None
