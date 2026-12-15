@@ -17,7 +17,7 @@ from tests.factory.test_codex_hook_adapter import SESSION, launch
 
 #: The revision that keeps a fired gap's moment, and the join it follows.
 GAP_MOMENTS = "9bf248d8e84c"
-GAP_MOMENTS_PREVIOUS = "1eba17b9e5f5"
+GAP_MOMENTS_PREVIOUS = "d6b9ae850cab"
 
 
 def _warning(*, db_uri: str, now: datetime) -> bool:

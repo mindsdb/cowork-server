@@ -33,7 +33,7 @@ REVISION = "dd04e91744fa"
 PREVIOUS = "db28220a71ff"
 #: The revision that gives each row its owner and harness, and the join it follows.
 OWNERS = "9bf248d8e84c"
-OWNERS_PREVIOUS = "1eba17b9e5f5"
+OWNERS_PREVIOUS = "d6b9ae850cab"
 #: 04:30 on 15 December in New York.
 AT = datetime(2026, 12, 15, 9, 30, tzinfo=UTC)
 USER = "user"
