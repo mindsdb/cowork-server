@@ -502,9 +502,14 @@ def walk_library_folder(*, folder: Path) -> FolderWalk:
     that a listing made from a file there before stays a ``source`` page.
     When ``COWORK_MANAGED_DIR`` later names ``folder`` itself or a folder
     that holds it, the walk starts in the managed folder and meets none to
-    keep out, so the operator's files there list as pages too. No agent can
-    write a page that a listing made (``write_page`` refuses it with
-    ``not_your_page``). The walk counts each Markdown file it doesn't skip
+    keep out, so the operator's files there list as pages too. No agent
+    writes a page that a listing made but the project's current coordinator,
+    and it only a top-level context.md, state.md or log.md that is the
+    project's Context, State or Log (``_write_project_page``), which is never
+    a file the managed folder's rules and skills are read from
+    (``memory/rules.md``, ``memory/lessons.md`` and
+    ``skills/<name>/SKILL.md``); ``write_page`` refuses every other with
+    ``not_your_page``. The walk counts each Markdown file it doesn't skip
     as a link or a hidden name, those under a name a page can't hold
     included, and stops once it has counted ``LIBRARY_FOLDER_FILE_LIMIT`` + 1
     or visited more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries
@@ -535,7 +540,7 @@ def walk_library_folder(*, folder: Path) -> FolderWalk:
 # --- Titles and kinds --------------------------------------------------------
 
 
-def _front_matter_end(*, lines: list[str]) -> int:
+def front_matter_end(*, lines: list[str]) -> int:
     """The index of the first line after a leading YAML front matter block,
     which opens with ``---`` on the first line and closes at the next ``---``
     or ``...``. 0 when the file has none, or one that never closes."""
@@ -547,23 +552,13 @@ def _front_matter_end(*, lines: list[str]) -> int:
     return 0
 
 
-def _normalized_title(*, title: str) -> str | None:
-    try:
-        return normalize_source_title(title=title[:LIBRARY_MAX_TITLE_CHARS])
-    except (SourceTitleInvalid, UnicodeEncodeError):
-        return None
-
-
-def markdown_title(*, markdown: str, name: str) -> str:
-    """A listed file's title: its first line that starts with ``# ``, outside
-    a leading YAML front matter block and outside fenced code blocks, without
-    the heading's closing ``#`` run and the whitespace around it; else the
-    file's name without its ``.md``. The title is one line with no hidden
-    characters (``normalize_source_title``), cut to
-    ``LIBRARY_MAX_TITLE_CHARS``."""
-    lines = page_lines(markdown.removeprefix("﻿"))
+def title_line(*, lines: list[str]) -> int | None:
+    """The index of a page's title line: its first line that starts with
+    ``# ``, outside a leading YAML front matter block (``front_matter_end``)
+    and outside fenced code blocks. None when it has none."""
     fence: str | None = None
-    for line in lines[_front_matter_end(lines=lines):]:
+    for index in range(front_matter_end(lines=lines), len(lines)):
+        line = lines[index]
         if fence is not None:
             if _closes(line, fence):
                 fence = None
@@ -573,10 +568,29 @@ def markdown_title(*, markdown: str, name: str) -> str:
             fence = marker
             continue
         if line.startswith("# "):
-            heading = _normalized_title(title=_CLOSING_HASHES.sub("", line[2:].strip()))
-            if heading is not None:
-                return heading
-            break
+            return index
+    return None
+
+
+def _normalized_title(*, title: str) -> str | None:
+    try:
+        return normalize_source_title(title=title[:LIBRARY_MAX_TITLE_CHARS])
+    except (SourceTitleInvalid, UnicodeEncodeError):
+        return None
+
+
+def markdown_title(*, markdown: str, name: str) -> str:
+    """A listed file's title: its title line (``title_line``) without the
+    heading's ``# ``, its closing ``#`` run and the whitespace around it;
+    else the file's name without its ``.md``. The title is one line with no
+    hidden characters (``normalize_source_title``), cut to
+    ``LIBRARY_MAX_TITLE_CHARS``."""
+    lines = page_lines(markdown.removeprefix("﻿"))
+    index = title_line(lines=lines)
+    if index is not None:
+        heading = _normalized_title(title=_CLOSING_HASHES.sub("", lines[index][2:].strip()))
+        if heading is not None:
+            return heading
     return _normalized_title(title=name[:-len(".md")]) or _normalized_title(title=name) or name
 
 

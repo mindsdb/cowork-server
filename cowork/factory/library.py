@@ -340,23 +340,32 @@ def _is_current_coordinator(*, session: Session, owner_user_id: str, project_id:
 
 def _with_log_entry(*, body: str, entry: str, day: date) -> str:
     """``body`` with ``entry`` added as the newest Log entry, ``**YYYY-MM-DD** · entry``
-    and a blank line. It goes right under the first line that is exactly
-    ``LOG_HEADING``, with one blank line between them, so the entries read
-    newest first; with no such line, at the very top. A byte order mark an
-    editor put first stays first."""
+    and a blank line, so the entries read newest first. It goes right under
+    the first line that is exactly ``LOG_HEADING``, with one blank line
+    between them. A person's own log.md may have no such line, so with none
+    it goes under the page's title line, as a listing reads it
+    (``title_line``), and with no title, right after a leading YAML front
+    matter block, so the block stays front matter for every reader; with
+    neither, at the very top. A byte order mark an editor put first stays
+    first."""
+    from cowork.factory.library_folder import front_matter_end, title_line
+
     block = f"**{day.isoformat()}** · {entry}\n\n"
     bom = "\ufeff" if body.startswith("\ufeff") else ""
     body = body.removeprefix(bom)
     lines = body.split("\n")
-    for index, line in enumerate(lines):
-        if line.removesuffix("\r") != LOG_HEADING:
-            continue
-        rest = lines[index + 1:]
-        # The blank line under the heading stays one blank line.
-        if len(rest) > 1 and rest[0].removesuffix("\r") == "":
-            rest = rest[1:]
-        return bom + "\n".join(lines[:index + 1]) + "\n\n" + block + "\n".join(rest)
-    return bom + block + body
+    plain = [line.removesuffix("\r") for line in lines]
+    anchor = plain.index(LOG_HEADING) if LOG_HEADING in plain else title_line(lines=plain)
+    if anchor is None:
+        end = front_matter_end(lines=plain)
+        anchor = end - 1 if end else None
+    if anchor is None:
+        return bom + block + body
+    rest = lines[anchor + 1:]
+    # The blank line under the heading stays one blank line.
+    if len(rest) > 1 and rest[0].removesuffix("\r") == "":
+        rest = rest[1:]
+    return bom + "\n".join(lines[:anchor + 1]) + "\n\n" + block + "\n".join(rest)
 
 
 #: The largest integer SQLite stores, so no stored version number is larger.
@@ -2392,13 +2401,17 @@ def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bo
 
 def take_out_of_trash(*, session: Session, db_uri: str, page: LibraryPageRow) -> None:
     """List the page again and open asks for its head's open questions, in
-    the caller's write. First, the file an earlier delete of the page left
-    under the hidden name the page's marker records gets a visible name back
+    the caller's write, for a Restore and for an Archive's Undo alike. First,
+    the file an earlier delete of the page left under the hidden name the
+    page's marker records gets a visible name back
     (``return_set_aside_files_in_transaction``), so the page reads its file
     again while the file sits where the page's file lives. One that can't,
     as when the marker's Library folder isn't there, is logged, the marker
     stays, the page still leaves Archived, and the sidecar's next start
-    tries again."""
+    tries again. Last, in a project with its own Library folder, the pasted
+    images the page's head links that the folder lacks are copied there
+    (``_copy_linked_images``), unless a pending write waits, whose publish
+    copies them once the caller publishes it."""
     from cowork.factory.library_purge import return_set_aside_files_in_transaction
 
     with _warn_and_go_on(
@@ -2411,6 +2424,9 @@ def take_out_of_trash(*, session: Session, db_uri: str, page: LibraryPageRow) ->
     sync_page_asks_in_transaction(
         session=session, page=page, markdown=_markdown(body=_head_body(session=session, page=page)), crossing_base=None,
     )
+    own = _own_library_folder(roots=library_roots(session=session, db_uri=db_uri), project_id=page.project_id)
+    if own is not None and page.pending_version is None:
+        _copy_linked_images(session=session, page=page, store=store_library_folder(db_uri=db_uri), own=own)
 
 
 def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
@@ -2435,15 +2451,11 @@ def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> No
     publish the pending write it held while archived, if any. In a project
     with its own Library folder, the pasted images its head links that the
     folder lacks are copied there, with the publish or, with none pending,
-    in the same write (``_copy_linked_images``)."""
+    in the same write (``take_out_of_trash``)."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
         take_out_of_trash(session=session, db_uri=db_uri, page=page)
         pending = page.pending_version is not None
-        own = _own_library_folder(roots=library_roots(session=session, db_uri=db_uri), project_id=page.project_id)
-        if own is not None and not pending:
-            # Its file is there already, and the Save left out the images only an archived page links.
-            _copy_linked_images(session=session, page=page, store=store_library_folder(db_uri=db_uri), own=own)
     from cowork.factory.library_watcher import refresh_watch_targets
 
     refresh_watch_targets(db_uri=db_uri)
@@ -2537,7 +2549,10 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
     answer to the window's ask, replaces them. Without it the call refuses
     with ``file_state_changed`` and the file stays. Every write goes through
     the same temporary-file rename a save publishes with, and clears any
-    pending marker. A rename that fails refuses with ``page_file_unwritable``
+    pending marker. A file written back into a project's own Library folder
+    gets the pasted images its head links that the folder lacks copied there
+    too (``_copy_linked_images``), as a save's publish does. A rename that
+    fails refuses with ``page_file_unwritable``
     and changes nothing, and so does a page whose stored path no Library
     folder holds, which has nowhere to write its file.
     """
@@ -2573,6 +2588,9 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
                 raise LibraryError("page_file_unwritable") from error
             page.pending_version = None
             session.add(page)
+            own = location.folder.picked_folder()
+            if own is not None:
+                _copy_linked_images(session=session, page=page, store=store_library_folder(db_uri=db_uri), own=own)
     notifier_for(db_uri=db_uri).publish_state_change()
     if kept:
         raise LibraryError("file_changed")
@@ -2593,7 +2611,11 @@ def list_folder_file_in_transaction(
     through Cowork's window, such as a save or a restore, is ``user``. The
     version is dated ``changed_at``, the file's last change, which the page's
     own dates take too, and the page starts read at ``at``. Nothing waits to
-    be published, so no publish ever writes over a listed file.
+    be published, since the file already holds the body. Only a save
+    through Cowork later publishes over the file: the person's save or
+    restore in the window, and the current coordinator's save of a
+    top-level context.md, state.md or log.md that is the project's Context,
+    State or Log (``_write_project_page``).
 
     Refuses with ``LibraryError``: ``invalid_argument`` for a kind outside
     ``PAGE_KINDS``, a project with no Library folder of its own, a path that
@@ -2974,11 +2996,13 @@ def _copy_linked_images(*, session: Session, page: LibraryPageRow, store: Path, 
     image the page's head links (``_linked_images``) that the project's
     ``images/`` in ``store``, the store's Library folder, holds, and that
     the folder's ``images/`` lacks, as the Save copies them
-    (``_copy_pasted_images``). The Save copies only the images the listed
-    pages' heads link, so a draft saved after the Save, a version's Restore,
-    a page's Restore from Archived, or an agent's or the coordinator's save
-    that links an image only the store holds gets it here, and its link
-    shows it. A refusal, such as another file at the image's name, is
+    (``_copy_pasted_images``). The Save copies only the images the pages'
+    heads link, so a draft saved after the Save, a version's Restore, or an
+    agent's or the coordinator's save that links an image only the store
+    holds gets it here, and its link shows it. So does a page that leaves
+    Archived, by Restore or by its Archive's Undo (``take_out_of_trash``),
+    and a page whose file Restore file writes back
+    (``restore_page_file``), for an image the folder lost since. A refusal, such as another file at the image's name, is
     logged as ``factory_library_image_copy_refused`` and changes nothing
     else: the page's version and its file stand, and the link shows the
     image's alt text until the folder's entry is fixed and the page is
@@ -3120,13 +3144,14 @@ def copy_pages_into_folder_in_transaction(
     since its file in the new folder holds its head. Pages keep their paths
     and versions, and their files in the store's Library folder stay where
     they are. Last, each image a paste stored for the project in the store's
-    Library folder that the head of one of its listed pages links
-    (``_linked_images``) is copied to ``images/`` in ``folder``, where its
+    Library folder that the head of one of its pages links
+    (``_linked_images``), an archived page's included, since its file goes
+    into ``folder`` too, is copied to ``images/`` in ``folder``, where its
     pages' links read it (``_copy_pasted_images``), and a refused copy
     removes those images too. Every other image stays private in the store,
-    such as one the person removed from its page before the Save, an
-    archived page's or a deleted page's, until a write of a page's file
-    into the folder links it again (``_copy_linked_images``).
+    such as one the person removed from its page before the Save or a
+    deleted page's, until a write of a page's file into the folder links it
+    again (``_copy_linked_images``).
     """
     pages = session.exec(
         select(LibraryPageRow).where(LibraryPageRow.project_id == project_id).order_by(LibraryPageRow.path)
@@ -3168,7 +3193,7 @@ def copy_pages_into_folder_in_transaction(
         current = None
         linked = set().union(*(
             _linked_images(body=_head_body(session=session, page=page), page_path=_stored_path(page=page))
-            for page in pages if page.trashed_at is None
+            for page in pages
         ))
         _copy_pasted_images(
             source=_store_folder(store=store, project_id=project_id).below(PASTED_IMAGES_DIRNAME),

@@ -1472,10 +1472,11 @@ def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
 ):
     """A page links a pasted image relative to its own folder, so once the Save copies the page into the project's
     own Library folder, its link reads the image there, in the window's reader and in the person's own editor. The
-    Save copies each image a listed page's head links to ``images/`` in the folder, with the bits a new file there
-    gets, and the store keeps its copies. An archived page's image stays private in the store until the person
-    restores the page, which copies it, so the page shows it again. A file the person keeps in ``images/`` stays as
-    it is, and a file in the store's ``images/`` that no paste made is not copied."""
+    Save copies each image a page's head links to ``images/`` in the folder, with the bits a new file there gets, and
+    the store keeps its copies. An archived page's file goes into the folder too, with its link, so its image goes
+    with it, and the person's own editor shows it there; the page's Restore later shows it in the reader. A file the
+    person keeps in ``images/`` stays as it is, and a file in the store's ``images/`` that no paste made is not
+    copied."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     shown_page = _store_page(db_uri=db_uri, project_id=project, kind="findings")
     archived_page = _store_page(db_uri=db_uri, project_id=project, kind="source")
@@ -1494,7 +1495,12 @@ def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
     assert (before.status_code, after.status_code, after.content) == (200, 200, SHOT)
     page_file = notes / _row(db_uri=db_uri, page_id=shown_page).path
     assert os.path.normpath(page_file.parent / shot["link"]) == str(notes / shot["path"])
-    assert _tree(folder=notes / "images") == {"mine.png": b"The person's own image.", Path(shot["path"]).name: SHOT}
+    archived_file = notes / _row(db_uri=db_uri, page_id=archived_page).path
+    assert diagram["link"] in archived_file.read_text()
+    assert os.path.normpath(archived_file.parent / diagram["link"]) == str(notes / diagram["path"])
+    assert _tree(folder=notes / "images") == {
+        "mine.png": b"The person's own image.", Path(shot["path"]).name: SHOT, Path(diagram["path"]).name: DIAGRAM,
+    }
     restored = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{archived_page}/restore")
     assert restored.status_code == 204, restored.text
     assert (_shown(folder_api, page_id=archived_page, image=diagram).content, (notes / diagram["path"]).read_bytes()) == (
@@ -1508,15 +1514,16 @@ def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
     )
 
 
-def test_a_save_copies_only_the_images_the_head_of_a_listed_page_links_and_a_write_that_links_one_copies_it(
+def test_a_save_copies_only_the_images_the_head_of_a_page_it_writes_links_and_a_write_that_links_one_copies_it(
     folder_api, factory_home, factory_work_item_project, notes,
 ):
     """The store keeps every image a paste stored, so that a redo or a later draft can link it again, but those images
     are private there, and the folder the person picks may be shared. So the Save copies only the images the head of
-    a listed page links. A screenshot the person removed from its page before the Save, one whose link was never
-    saved, an archived page's and a deleted page's stay in the store, and nothing of theirs lands in the folder. A
-    write that links one again copies it: the Restore of the version that linked the removed screenshot puts it in
-    the folder, and the page shows it."""
+    a page it writes into the folder links, an archived page's among them, since the archived page's file and its
+    link go there too. A screenshot the person removed from its page before the Save, one whose link was never saved
+    and a deleted page's stay in the store, and nothing of theirs lands in the folder. A write that links one again
+    copies it: the Restore of the version that linked the removed screenshot puts it in the folder, and the page shows
+    it."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     shown_page = _store_page(db_uri=db_uri, project_id=project, kind="findings")
     archived_page = _store_page(db_uri=db_uri, project_id=project, kind="source")
@@ -1535,7 +1542,7 @@ def test_a_save_copies_only_the_images_the_head_of_a_listed_page_links_and_a_wri
     saved = _save(folder_api, project_id=project, folder=notes)
 
     assert (deleted.status_code, saved.status_code) == (204, 200), saved.text
-    assert _tree(folder=notes / "images") == {Path(shot["path"]).name: SHOT}
+    assert _tree(folder=notes / "images") == {Path(shot["path"]).name: SHOT, Path(diagram["path"]).name: DIAGRAM}
     assert _tree(folder=factory_home.home / "library" / project / "images") == {
         Path(image["path"]).name: data
         for image, data in ((removed, SECRET), (shot, SHOT), (unsaved, UNSAVED), (diagram, DIAGRAM), (gone, LARGE_SHOT))
@@ -1548,7 +1555,9 @@ def test_a_save_copies_only_the_images_the_head_of_a_listed_page_links_and_a_wri
     assert (_shown(folder_api, page_id=shown_page, image=removed).content, (notes / removed["path"]).read_bytes()) == (
         SECRET, SECRET,
     )
-    assert _tree(folder=notes / "images") == {Path(shot["path"]).name: SHOT, Path(removed["path"]).name: SECRET}
+    assert _tree(folder=notes / "images") == {
+        Path(shot["path"]).name: SHOT, Path(diagram["path"]).name: DIAGRAM, Path(removed["path"]).name: SECRET,
+    }
 
 
 def test_a_draft_saved_after_the_save_gets_the_image_it_links_copied_so_its_link_shows_it(
@@ -1575,6 +1584,64 @@ def test_a_draft_saved_after_the_save_gets_the_image_it_links_copied_so_its_link
     assert os.path.normpath(page_file.parent / shot["link"]) == str(notes / shot["path"])
     if sys.platform != "win32":
         assert stat.S_IMODE((notes / shot["path"]).stat().st_mode) == 0o666 & ~_umask()
+
+
+def test_a_page_back_from_archived_by_its_undo_or_its_restore_gets_an_image_the_folder_lost_copied_again(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A page's pasted screenshot went into the project's own Library folder with the Save. The person archives the
+    page from a Library selection, and the folder loses the screenshot meanwhile, as a ``git clean`` of untracked
+    files does. The Archive toast's Undo lists the page again and copies the screenshot from the store, as the page's
+    Restore does, so both ways back out of Archived show it."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="findings")
+    shot = _paste(folder_api, page_id=page_id, data=SHOT)
+    assert _save(folder_api, project_id=project, folder=notes).status_code == 200
+    request_id = str(uuid4())
+    head = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").json()["version"]
+    archived = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/actions", json={
+        "request_id": request_id, "project_id": project, "action": "trash",
+        "pages": [{"page_id": page_id, "head_version": head}],
+    })
+    assert archived.status_code == 200, archived.text
+    (notes / shot["path"]).unlink()
+
+    undone = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/actions/{request_id}/undo", json={"project_id": project})
+
+    assert undone.status_code == 200, undone.text
+    assert undone.json()["changed_page_ids"] == [page_id]
+    assert _row(db_uri=db_uri, page_id=page_id).trashed_at is None
+    shown = _shown(folder_api, page_id=page_id, image=shot)
+    assert (shown.status_code, shown.content, (notes / shot["path"]).read_bytes()) == (200, SHOT, SHOT)
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    (notes / shot["path"]).unlink()
+    restored = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/restore")
+    assert restored.status_code == 204, restored.text
+    shown = _shown(folder_api, page_id=page_id, image=shot)
+    assert (shown.status_code, shown.content, (notes / shot["path"]).read_bytes()) == (200, SHOT, SHOT)
+
+
+def test_restore_file_writes_the_page_back_with_the_image_its_head_links(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A page's pasted screenshot went into the project's own Library folder with the Save. The folder then loses both
+    the page's file and the screenshot, as a ``git clean`` of untracked files does. Restore file writes the page's
+    head back and copies the screenshot it links from the store, as a save's publish does, so the page shows it
+    again."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="findings")
+    shot = _paste(folder_api, page_id=page_id, data=SHOT)
+    assert _save(folder_api, project_id=project, folder=notes).status_code == 200
+    page_file = notes / _row(db_uri=db_uri, page_id=page_id).path
+    page_file.unlink()
+    (notes / shot["path"]).unlink()
+
+    restored = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/file")
+
+    assert restored.status_code == 204, restored.text
+    assert shot["link"] in page_file.read_text()
+    shown = _shown(folder_api, page_id=page_id, image=shot)
+    assert (shown.status_code, shown.content, (notes / shot["path"]).read_bytes()) == (200, SHOT, SHOT)
 
 
 def test_a_save_that_links_an_image_whose_name_holds_another_file_stands_and_leaves_that_file(

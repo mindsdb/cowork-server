@@ -319,6 +319,56 @@ async def test_no_agent_but_the_current_coordinator_writes_a_listed_page_and_non
         assert _versions(factory_home, page_id) == [(1, "external", None)]
 
 
+async def test_a_log_entry_goes_under_the_persons_title_and_after_their_front_matter_never_above_it(
+    api, factory_home, factory_work_item_project, tmp_path,
+):
+    """The person's own log.md is the project's Log, since the folder came first. It opens with YAML front matter,
+    which Obsidian and every other reader takes only at the very top, and its heading reads ``# Project log`` rather
+    than ``# Log``. The coordinator's entry goes right under that heading, newest first. Once the person's file has
+    front matter and no heading, the next entry goes right after the front matter, which so stays front matter."""
+    db_uri, project_id = factory_home.db_uri, factory_work_item_project
+    folder = tmp_path / "Team notes"
+    _put(folder=folder, path="log.md", body=b"---\ntags: [log]\n---\n\n# Project log\n\n- 2026-12-01 started\n")
+    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
+    async with api as client, hooks(factory_home) as mcp:
+        coord = await coordinator(client, factory_home, project_id=project_id)
+        await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown="Closed ENG-1.")
+        under_title = (folder / "log.md").read_text()
+        (folder / "log.md").write_text("---\ntags: [log]\n---\n\n- 2026-12-01 started\n")
+        await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown="Closed ENG-2.")
+
+    assert under_title == (
+        f"---\ntags: [log]\n---\n\n# Project log\n\n**{today()}** · Closed ENG-1.\n\n- 2026-12-01 started\n"
+    )
+    assert (folder / "log.md").read_text() == (
+        f"---\ntags: [log]\n---\n\n**{today()}** · Closed ENG-2.\n\n- 2026-12-01 started\n"
+    )
+
+
+@pytest.mark.parametrize(("body", "logged"), [
+    pytest.param("# Log\n", "# Log\n\nENTRY\n\n", id="the template's heading"),
+    pytest.param("Intro\n\n# Notes\n\n# Log\n\n- old\n", "Intro\n\n# Notes\n\n# Log\n\nENTRY\n\n- old\n",
+                 id="an exact Log heading below another title"),
+    pytest.param("# log\n\n- old\n", "# log\n\nENTRY\n\n- old\n", id="a lowercase title"),
+    pytest.param("```\n# not a title\n```\n\n# Project log\n- old\n",
+                 "```\n# not a title\n```\n\n# Project log\n\nENTRY\n\n- old\n", id="a heading in a code fence"),
+    pytest.param("---\r\ntitle: Log\r\n---\r\n\r\n# Project log\r\n\r\n- old\r\n",
+                 "---\r\ntitle: Log\r\n---\r\n\r\n# Project log\r\n\nENTRY\n\n- old\r\n", id="CRLF front matter"),
+    pytest.param("---\na: 1\n---", "---\na: 1\n---\n\nENTRY\n\n", id="front matter alone"),
+    pytest.param("---\nnever closes\n- old\n", "ENTRY\n\n---\nnever closes\n- old\n", id="unclosed front matter"),
+    pytest.param("Notes from the user\n", "ENTRY\n\nNotes from the user\n", id="no title or front matter"),
+    pytest.param("\ufeff---\na: 1\n---\n- old\n", "\ufeff---\na: 1\n---\n\nENTRY\n\n- old\n", id="a byte order mark"),
+])
+def test_where_a_log_entry_lands_in_a_persons_log(body, logged):
+    """A Log entry goes right under the first exact ``# Log`` line; else under the page's title line, as a listing
+    reads it, outside front matter and code fences; else right after a leading front matter block; else at the top.
+    A byte order mark stays first."""
+    day = datetime(2026, 12, 15, tzinfo=UTC).date()
+    entry = "**2026-12-15** · Closed it."
+
+    assert library._with_log_entry(body=body, entry="Closed it.", day=day) == logged.replace("ENTRY", entry)
+
+
 async def test_the_coordinator_reads_the_persons_file_as_reference_data_and_cowork_s_page_as_before(
     api, factory_home, factory_work_item_project, tmp_path,
 ):
