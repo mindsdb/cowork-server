@@ -49,7 +49,14 @@ def test_downgrade_waits_for_hosted_evidence_and_converts_personal_queues(priced
         assert store.rows(sql=settled) == [("opus", None, "not_proxied")]
 
         downgrade()
-        # The Inbox read state's join, f8aac905e9d7, sits beside the proxy's revisions and stays.
+        # The draft PR asks' revision sits on a6e9c78b1510 on its own branch, so the receipt's downgrade leaves it as a
+        # head of its own, and the preceding sidecar, which lacks it, needs its own step down that branch. The Inbox
+        # read state's join, f8aac905e9d7, sits beside the proxy's revisions and stays.
+        assert store.rows(sql=version) == [("3c9ec1715df6",), ("f17cfa212d09",), ("f8aac905e9d7",)]
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            command.downgrade(config, "3c9ec1715df6@-1")
         assert store.rows(sql=version) == [("f17cfa212d09",), ("f8aac905e9d7",)]
         assert store.rows(sql=settled) == [("opus", None, None)]
         assert store.rows(sql="""SELECT json_extract(data, '$.price_source'), json_extract(data, '$.unpriced_reason')

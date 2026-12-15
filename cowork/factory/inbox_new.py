@@ -48,7 +48,7 @@ INBOX_NEW_KINDS = frozenset({
 NewLineCode = Literal[
     "ask.permission.command", "ask.permission.file_write", "ask.permission.network", "ask.permission.tool",
     "ask.question", "ask.plan_review", "ask.next_agent", "ask.next_agent_final", "ask.next_agent_ended",
-    "ask.sign_off", "ask.reaches_people",
+    "ask.sign_off", "ask.reaches_people", "ask.draft_pr",
     "trust_pending", "waiting", "report.findings", "report.plan", "report.answer",
     "pr.opened", "pr.merged", "pr.closed", "ci.failing", "ci.passing_again", "part.done", "part.failed",
     "failed", "interrupted", "resume_needed", "mail.stopped", "mail.loop_stopped", "mail.permission_class",
@@ -66,8 +66,11 @@ class NewLineParams(BaseModel):
     agent: FlowAgent | None = None
     #: The agent a Next agent ask starts, or the other agent of a cut message chain.
     other_agent: FlowAgent | None = None
-    #: A permission's command, path, host or tool, or a Reaches other people ask's action.
+    #: A permission's command, path, host or tool, a Reaches other people ask's action, or the branch a draft PR ask
+    #: pushes.
     target: str | None = None
+    #: The repository, as ``owner/name``, that a draft PR ask opens its PR on.
+    repo: str | None = None
     #: A page's summary line (``library_contracts.summary_line``).
     summary: str | None = None
     #: A PR's number.
@@ -156,7 +159,16 @@ def _ask_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
                 return NewLine(code="ask.next_agent_ended", params=NewLineParams(agent=agent, other_agent=other_agent))
         return NewLine(code="ask.next_agent", params=NewLineParams(agent=agent, other_agent=other_agent))
     if kind == "reaches_people":
-        return NewLine(code="ask.reaches_people", params=NewLineParams(agent=agent, target=data.get("summary")))
+        from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL
+
+        # A draft PR ask's summary is the sidecar's English question, so the line carries the branch and the
+        # repository, which the window words in its own language.
+        if draft := data.get("draft_pr"):
+            return NewLine(code="ask.draft_pr", params=NewLineParams(agent=agent, target=draft["head"], repo=draft["repo"]))
+        # A draft PR call whose input the card can't show keeps the tool's name as its summary, which names no action.
+        tool = (data.get("grant") or {}).get("tool_name")
+        target = None if tool == DRAFT_PR_HOOK_TOOL else data.get("summary")
+        return NewLine(code="ask.reaches_people", params=NewLineParams(agent=agent, target=target))
     return NewLine(code=f"ask.{kind}", params=NewLineParams(agent=agent))  # type: ignore[arg-type]
 
 

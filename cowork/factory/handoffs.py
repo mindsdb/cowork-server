@@ -16,7 +16,7 @@ from cowork.factory.ask_broker import (
 from cowork.factory.ask_records import (
     CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row, proposal_of,
 )
-from cowork.factory.contract import LaunchFailedReason, StartHarness
+from cowork.factory.contract import DRAFT_PR_TOOL, LaunchFailedReason, StartHarness
 from cowork.factory.events import END_AGENT_REASON, EventSource, SessionEnded
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import resolve_start_prefill
@@ -432,7 +432,7 @@ def sign_off_successor(*, item: WorkItem, flow_agent: FlowAgent, harness: Harnes
     """The successor Cowork proposes on approval, once this writer has no separate draft PR action due."""
     from cowork.factory.mcp_tools import TOOLS
 
-    draft_pr = TOOLS.get("pr_create_draft")
+    draft_pr = TOOLS.get(DRAFT_PR_TOOL)
     if flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
         flow_agent=flow_agent, harness=harness, work_item_id=item.id,
     ):

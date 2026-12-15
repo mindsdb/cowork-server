@@ -4,6 +4,7 @@ import json
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import NamedTuple
@@ -111,6 +112,17 @@ class PROwner(NamedTuple):
 
     session_id: str
     harness: str
+
+
+@dataclass(frozen=True)
+class PRCaller:
+    """The session whose own ``pr_create_draft`` call opened or returned the observed PRs, and the PRs that call
+    says must merge first. The call holds the work item's branch, so a PR it opens or returns that the item doesn't
+    link yet joins the item under that session, with no comparison of GitHub's clock with the session's start
+    (``BranchTarget.session_for``). An empty ``merge_after`` keeps what an existing link already holds."""
+
+    session_id: str
+    merge_after: tuple[str, ...] = ()
 
 
 def branch_owners(*, session: Session, item: WorkItem) -> list[FactorySessionRecordRow | KeptBranchOwner]:
@@ -340,26 +352,28 @@ def _project(
 def apply_pr_observations(
     *, db_uri: str, owner_user_id: str, project_id: str, work_item_id: str, observations: Sequence[PRSnapshot],
     expected_project: CodeProject | None = None, expected_targets: dict[tuple[str, str], BranchTarget] | None = None,
-    complete: bool = True,
-) -> None:
-    """Recheck ownership after the network read; commit links, events and their outcome together."""
+    complete: bool = True, caller: PRCaller | None = None,
+) -> list[PullRequestRef]:
+    """Recheck ownership after the network read; commit links, events and their outcome together. Returns the links
+    this write applied an observation to, so a caller can tell which PRs it skipped."""
     if not observations and not complete:
-        return
+        return []
     published = False
+    applied: list[PullRequestRef] = []
     with write_transaction(db_uri=db_uri) as session:
         try:
             row = _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
         except WorkItemNotFound:
-            return
+            return []
         if row.project_id != project_id:
-            return
+            return []
         if expected_project is not None:
             try:
                 current, _ = connector_read_scope_in_session(session=session, project_id=project_id)
             except ProjectNotFoundError:
-                return
+                return []
             if (current.id, current.settings_revision) != (expected_project.id, expected_project.settings_revision):
-                return
+                return []
         item = _read(session=session, row=row)
         members = {record.session_id: record for record in session.exec(select(FactorySessionRecordRow).where(
             FactorySessionRecordRow.work_item_id == item.id, FactorySessionRecordRow.user_id == owner_user_id,
@@ -370,7 +384,7 @@ def apply_pr_observations(
         if expected_targets is not None and expected_targets != targets:
             # The item's selected resources, branch generation, or eligible owners changed
             # during I/O. The next poll will collect the observations for the current scope.
-            return
+            return []
         records = {(r.repo.casefold(), r.number): r for r in session.exec(
             select(FactoryPullRequestRow).where(FactoryPullRequestRow.work_item_id == row.id)
         )}
@@ -387,17 +401,25 @@ def apply_pr_observations(
                     continue
             if ref is None:
                 target = targets.get((key[0], pr.branch))
-                session_id = target.session_for(opened_at=pr.opened_at) if target is not None else None
+                if caller is not None:
+                    session_id: str | None = caller.session_id
+                else:
+                    session_id = target.session_for(opened_at=pr.opened_at) if target is not None else None
                 if session_id is None:
                     continue
-                identity = pr.origin, key[0], pr.branch
-                if identity not in generations:
-                    generations[identity] = _other_generations(session=session, item=item, pr=pr)
-                generation = target.generation_at(pr.opened_at)
-                if any(generation <= floor <= pr.opened_at for floor in generations[identity]):
-                    continue
+                generation = target.generation_at(pr.opened_at) if target is not None else None
+                if generation is not None:
+                    # A later work item that took a branch of the same name owns what opened on it after it took it.
+                    identity = pr.origin, key[0], pr.branch
+                    if identity not in generations:
+                        generations[identity] = _other_generations(session=session, item=item, pr=pr)
+                    if any(generation <= floor <= pr.opened_at for floor in generations[identity]):
+                        continue
                 ref = PullRequestRef(repo=pr.repo, number=pr.number, branch=pr.branch, session_id=session_id,
-                                     linked_by="branch", merge_after=[], state=pr.state, ci="none")
+                                     linked_by="branch", merge_after=list(caller.merge_after) if caller else [],
+                                     state=pr.state, ci="none")
+            elif caller is not None and caller.merge_after:
+                ref = ref.model_copy(update={"merge_after": list(caller.merge_after)})
             member = members.get(ref.session_id) if ref.session_id in item.session_ids else None
             if member is not None:
                 owner = PROwner(session_id=member.session_id, harness=member.agent)
@@ -407,6 +429,7 @@ def apply_pr_observations(
                 continue
             record, ref, stored = _apply_snapshot(session=session, item=item, owner=owner, snapshot=pr, row=record, ref=ref)
             records[key], refs[key] = record, ref
+            applied.append(ref)
             published |= stored
         rows = list(records.values())
         _superseded(session=session, item=item, rows=rows)
@@ -419,3 +442,4 @@ def apply_pr_observations(
         # Git inspection runs after the PR outcome commits. A restart retries the durable check.
         from cowork.factory.work_item_lifecycle import check_merged_item
         check_merged_item(db_uri=db_uri, owner=owner_user_id, work_item_id=work_item_id)
+    return applied

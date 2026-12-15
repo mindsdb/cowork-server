@@ -341,6 +341,7 @@ class AskRow(FactoryModel, table=True):
     rules: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     messages_unchecked: bool
     memory_change: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
+    draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     proposal: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
     handoff: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     changes: list[dict[str, Any]] = Field(sa_type=sa.JSON)

@@ -1,12 +1,33 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 SCP_REMOTE = re.compile(r"^[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):([^\s]+)$")
 _INVALID_REF = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")
 ALLOWED_GIT_PROTOCOLS = "file:https:ssh"
+
+
+class GitConfigEntry(NamedTuple):
+    """One Git setting passed in the environment. Git reads it at the command line's scope, after every config file,
+    so it overrides them."""
+
+    key: str
+    value: str
+
+
+def with_git_config(*, environment: Mapping[str, str], entries: Sequence[GitConfigEntry]) -> dict[str, str]:
+    """``environment`` with ``entries`` added after the ``GIT_CONFIG_KEY_<n>`` and ``GIT_CONFIG_VALUE_<n>`` pairs it
+    already holds."""
+    count = int(environment.get("GIT_CONFIG_COUNT", "0"))
+    added: dict[str, str] = {"GIT_CONFIG_COUNT": str(count + len(entries))}
+    for index, entry in enumerate(entries, start=count):
+        added[f"GIT_CONFIG_KEY_{index}"] = entry.key
+        added[f"GIT_CONFIG_VALUE_{index}"] = entry.value
+    return {**environment, **added}
 
 
 def validate_git_source(value: str) -> str:

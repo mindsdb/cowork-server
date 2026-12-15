@@ -18,8 +18,9 @@ from cowork.coding.project_models import (
     SourceActionRequest,
     WorkItemSearchRequest,
 )
-from cowork.coding.workspace import WorkspaceError
+from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.schemas.connectors import ConnectionSummaryResponse
+from tests.support.git_https import git_https_remote, plant_credential_helper
 
 
 class FakeConnections:
@@ -918,10 +919,35 @@ def test_github_clone_credentials_come_from_the_picked_account_without_a_project
     assert credentials.remote_url == "https://github.com/mindsdb/cowork.git"
     assert "secret" not in credentials.remote_url
     assert credentials.environment == {
-        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_COUNT": "3",
         "GIT_CONFIG_KEY_0": "http.https://github.com/mindsdb/cowork.git.extraHeader",
         "GIT_CONFIG_VALUE_0": "Authorization: Basic " + base64.b64encode(b"x-access-token:personal-secret").decode(),
+        "GIT_CONFIG_KEY_1": "credential.helper",
+        "GIT_CONFIG_VALUE_1": "",
+        "GIT_CONFIG_KEY_2": "http.followRedirects",
+        "GIT_CONFIG_VALUE_2": "false",
     }
+
+
+@pytest.mark.parametrize("scope_variable", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])
+def test_github_git_credentials_ask_no_credential_helper_from_the_users_git_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope_variable: str,
+) -> None:
+    """A clone and a fetch keep the user's Git config, so the connection's environment itself keeps a helper the
+    user's config names from hearing a refused request."""
+    integration = service(lambda _: httpx.Response(500), {("github", "github-work"): {"access_token": "secret"}})
+    environment = integration.git_clone_credentials(
+        repository_url="https://github.com/mindsdb/cowork.git", connection_name="github-work",
+    ).environment
+    planted = plant_credential_helper(folder=tmp_path, monkeypatch=monkeypatch, variable=scope_variable)
+    git = GitRunner()
+    with git_https_remote(folder=tmp_path / "remote") as github:
+        url = f"{github.origin}/mindsdb/cowork.git"
+        assert git.run(tmp_path, "ls-remote", url, environment=environment, check=False).returncode != 0
+        assert github.seen and not planted.asked.exists()
+        # Without the connection's environment the planted helper hears the refusal.
+        git.run(tmp_path, "ls-remote", url, check=False)
+    assert "get" in planted.asked.read_text(encoding="utf-8").split()
 
 
 @pytest.mark.parametrize("accounts", [
