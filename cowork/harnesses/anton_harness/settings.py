@@ -3,6 +3,7 @@ from pydantic import Field
 from cowork.common.paths import cowork_home
 from cowork.common.settings import Settings
 from cowork.common.settings.app_settings import default_publish_url
+from cowork.factory.permission_contracts import AntonWriteApproval
 
 
 class AntonHarnessSettings(Settings):
@@ -43,22 +44,30 @@ _ONLY_ANTON_READS_IT = (
 )
 
 
+def _write_approval_on(anton_settings) -> bool:
+    """Whether ``anton_settings`` read ANTON_WRITE_APPROVAL as on. False for an anton without the setting."""
+    return getattr(anton_settings, "write_approval", False) is True
+
+
 def _anton_reads_write_approval() -> bool:
     """Whether anton's AntonSettings, the settings every session gets, read
     ANTON_WRITE_APPROVAL as on. False for an anton without the setting."""
     from anton.config.settings import AntonSettings
 
-    return getattr(AntonSettings(), "write_approval", False) is True
+    return _write_approval_on(AntonSettings())
 
 
-def anton_write_approval() -> bool | None:
-    """Whether this server's Anton turns hold a write for the person's approval: anton's own settings, which each
-    turn builds and its write gate reads, read ANTON_WRITE_APPROVAL as on (``_anton_reads_write_approval``). None
-    when those settings can't be read, such as for a value that isn't a boolean or an anton that can't be imported.
-    """
+def anton_write_approval() -> AntonWriteApproval | None:
+    """How this server's Anton turns hold a write for the person's approval, or None when anton's settings can't be
+    read, such as for a value they refuse or an anton that can't be imported."""
     try:
-        return _anton_reads_write_approval()
+        from anton.config.settings import AntonSettings
+
+        anton_settings = AntonSettings()
+        return AntonWriteApproval(on=_write_approval_on(anton_settings),
+                                  unchecked=getattr(anton_settings, "write_approval_unchecked", None))
     except (ImportError, OSError, ValueError):
+        # A ValidationError, from anton's settings or from the model, is a ValueError.
         return None
 
 

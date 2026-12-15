@@ -55,7 +55,9 @@ from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Harness, Proposal, proposal_of
-from cowork.factory.auto_mode import GO_MODE_CHANGED, GO_WORK_ITEM_CLOSED, log_auto_not_started_in_transaction
+from cowork.factory.auto_mode import (
+    GO_MODE_CHANGED, GO_OWN_LOGIN_CHANGED, GO_WORK_ITEM_CLOSED, log_auto_not_started_in_transaction,
+)
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
     ERROR_SKILL_HEADER,
@@ -633,8 +635,10 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
         pick = GoPick.model_validate(row.go_pick)
         if _auto_go_left_auto(session=db, row=row):
             reason = GO_MODE_CHANGED
-        elif engine_go_holds(session=db, project_id=row.project_id, pick=pick) and not (row.go_by == "auto" and (
-                not auto_may_start(session=db, pick=pick) or auto_needs_click(project_id=row.project_id, pick=pick))):
+        elif row.go_by == "auto" and not auto_may_start(session=db, pick=pick):
+            reason = GO_OWN_LOGIN_CHANGED
+        elif engine_go_holds(session=db, project_id=row.project_id, pick=pick) and not (
+                row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick)):
             return
         else:
             reason = "permission_changed"
@@ -681,8 +685,10 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # record_go refuses such a go; this refuses any other way one was stored.
     if row.go_by not in ("click", "auto"):
         raise GoRefused(status_code=409, detail="go_invalid_origin")
-    # record_go refuses Auto's go on the user's own sign-in. Anton's provider and write approval are the person's
-    # settings, which can change after the go, so Auto's go on Anton is read again here, and its card opens again.
+    # record_go refuses Auto's go on the user's own sign-in. Anton's provider and write approval are settings that
+    # can change after the go, so Auto's go is read again here. One whose harness now runs on the person's own
+    # sign-in or key, or whose agent would now write without asking, opens its card again
+    # (``reopen_changed_permission``).
     if row.go_by == "auto" and not auto_may_start(session=session, pick=pick):
         raise PermissionChanged(row.opened_seq, detail="go_auto_own_login")
     if row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick):

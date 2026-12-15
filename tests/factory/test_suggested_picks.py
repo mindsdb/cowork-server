@@ -22,11 +22,11 @@ from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_start_box
 from tests.factory.test_auto_mode import (
-    MINDSHUB, OWN_MINDSHUB, _opened_on, _own_picks, _sign_off_ask, anton_on_own_key,
+    MINDSHUB, OWN_CODEX_ENGINE, OWN_MINDSHUB, _opened_on, _own_picks, _repository, _sign_off_ask, anton_on_own_key,
 )
 from tests.factory.test_auto_mode import mindshub_signed_in  # noqa: F401 - the MindsHub sign-in fixture.
 from tests.factory.test_factory_mcp import caller, library_call  # noqa: F401 - the agent's MCP fixture.
-from tests.factory.test_handoff_answers import _answer, _next_gates, _start_item
+from tests.factory.test_handoff_answers import _answer, _branch_start, _next_gates, _start_item
 from tests.factory.test_handoffs import asks, running
 from tests.factory.test_launch_go import check
 from tests.factory.test_start_box import PICK, START
@@ -336,4 +336,39 @@ async def test_the_launch_records_the_recommendation_and_what_the_user_took(
         )
     else:
         assert (recorded.get("recommended"), recorded.get("recommended_ultracode")) == (None, None)
+    assert {name: recorded["launched"][name] for name in pick} == pick
+
+
+#: The ticket's own case: Start work suggests Claude Code with Opus at high effort for Build.
+TICKET_SUGGESTION = {"recommended_harness": "claude_code", "recommended_model": OPUS, "recommended_effort": "high"}
+
+
+@pytest.mark.parametrize(("change", "took"), [({}, "recommendation"), ({"model": SONNET}, "own_pick")],
+                         ids=["Start on the suggested picks", "Start with another model"])
+async def test_start_works_suggestion_of_claude_code_opus_at_high_for_build(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, change, took,
+):
+    """The person's own picks start Build on Codex · MindsHub. Start work, on the person's own Claude sign-in,
+    suggests Claude Code with claude-opus-5-5 at high effort, so Build's ask opens on those picks, on Claude · your
+    sign-in, the path of the agent that suggests. Build's Start on them records the suggestion and ``took``
+    ``recommendation``, and a Start with another model records ``own_pick``."""
+    _repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        await _own_picks(client, OWN_CODEX_ENGINE, kind="feature")
+        item_id, first = await _start_item(client, {**body, "pick": PICK}, "feature")
+        sign_off = _sign_off_ask(factory_home, item_id, first, **TICKET_SUGGESTION)
+        assert (await _answer(client, sign_off, "sign_off")).status_code == 200
+        card, = _next_gates(factory_home.db_uri, item_id)
+        assert card.proposal.flow_agent == "build"
+        assert _opened_on(card) == {"harness": "claude_code", "launch_mode": "own_login", "model": OPUS,
+                                    "effort": "high", "ultracode": False}
+        assert card.proposal.suggested_by == "start_work"
+        pick = {**_opened_on(card), **change}
+        started = await _branch_start(client, card, pick=pick)
+        assert started.status_code == 200, started.text
+        session_id = str(uuid4())
+        launched = await check(client, session_id=session_id, ask_id=card.ask_id, expected_opened_seq=card.opened_seq)
+        assert launched.status_code == 200, launched.text
+    recorded = _launch_pick(factory_home, session_id)
+    assert (recorded["recommended"], recorded["took"]) == ({"model": OPUS, "effort": "high"}, took)
     assert {name: recorded["launched"][name] for name in pick} == pick

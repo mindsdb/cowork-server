@@ -121,10 +121,13 @@ class AutoGoNeedsClick(GoNotRecorded, ValueError):
 def auto_needs_click(*, project_id: str, pick: GoPick) -> bool:
     """Whether Auto's go on ``pick`` waits on the user's click because its agent could write without asking:
     Claude · MindsHub while the hosted Claude setting or the permission pick skips asks, or the setting can't be
-    read, and an Anton writer while Anton's write approval is off or can't be read (``anton_write_approval``). An
-    Anton agent that writes no code needs no write approval."""
+    read, and an Anton writer while Anton's write approval doesn't hold every write or can't be read
+    (``AntonWriteApproval.holds_every_write``). An Anton agent that writes no code needs no write approval."""
     if pick.harness == "anton":
-        return pick.flow_agent in WRITERS and anton_write_approval() is not True
+        if pick.flow_agent not in WRITERS:
+            return False
+        approval = anton_write_approval()
+        return approval is None or not approval.holds_every_write
     return (pick.harness == "claude_code" and pick.launch_mode == "mindshub"
             and (pick.permission_mode in ("bypassPermissions", "dontAsk")
                  or claude_mindshub_skips_asks(project_id=project_id) is not False))

@@ -49,7 +49,7 @@ from cowork.factory.event_stream import read_stream_position
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
-from cowork.factory.permission_contracts import AgentFolder, EnginePermission, engine_permission
+from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
@@ -312,7 +312,7 @@ class _AskSettings:
         self._claude_skips: dict[str, bool | None] = {}
         #: Whether this snapshot read Anton's write approval yet, and what it read: None for a read that failed.
         self._write_approval_read = False
-        self._write_approval: bool | None = None
+        self._write_approval: AntonWriteApproval | None = None
         #: Whether this snapshot read the person's "Suggest each agent's picks" yet, and what it read: None for a
         #: read that failed.
         self._suggest_picks_read = False
@@ -327,7 +327,7 @@ class _AskSettings:
             self._claude_skips[project_id] = claude_mindshub_skips_asks(project_id=project_id)
         return self._claude_skips[project_id]
 
-    def anton_write_approval(self) -> bool | None:
+    def anton_write_approval(self) -> AntonWriteApproval | None:
         """Anton's write approval (``anton_write_approval``), read once per snapshot for the next-agent cards' mark
         and Auto's answers, or None when it can't be read."""
         if not self._write_approval_read:

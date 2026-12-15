@@ -5,9 +5,9 @@
 - a next-agent ask that an agent's hand-off or the sign-off before it opened: Start, on the picks the ask
   opened on, when they start Claude · MindsHub, Codex · MindsHub or Anton and the person's own picks for that
   agent run on MindsHub too, so a suggestion never moves an Auto start onto other billing. An Anton writer
-  (Build, Debug or Review) starts only while Anton's write approval holds its writes for the person, as a
-  Codex · MindsHub writer starts only while its writes ask. An ask opened again after a start that failed or that
-  the person ended waits;
+  (Build, Debug or Review) starts only while Anton's write approval holds every write for the person
+  (``AntonWriteApproval.holds_every_write``), as a Codex · MindsHub writer starts only while its writes ask.
+  An ask opened again after a start that failed or that the person ended waits;
 - Build's, Debug's and Review's own Claude Code plan, a split Build plan and a Codex · MindsHub writer's plan:
   the approval, as written, with the effort and Ultracode the plan suggested. Auto restarts an agent for its
   plan's suggestion once, and approves each later plan of that agent for the process as it runs. While an
@@ -46,7 +46,7 @@ from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick, engine_task_mode
 from cowork.factory.library import LibraryError, append_auto_decision, auto_log_value
 from cowork.factory.models import AskRow, FactoryEventRow
-from cowork.factory.permission_contracts import engine_permission
+from cowork.factory.permission_contracts import AntonWriteApproval, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.plan_picks import (
@@ -70,8 +70,8 @@ AUTO_DECLINED = "auto_declined"
 #: closed the ask once its work item closed (``launches.drop_closed_auto_go``). ``end_agent`` is
 #: ``events.END_AGENT_REASON``, and the three ``anton_`` reasons are ``anton_launch.AntonReopenReason``.
 NotStartedReason = Literal[
-    "mode_changed", "permission_changed", "repositories_changed", "work_kind_changed", "end_agent",
-    "go_work_item_closed", "anton_too_old", "anton_git_source_unwritable", "anton_port_name_not_supported",
+    "mode_changed", "permission_changed", "own_login_changed", "repositories_changed", "work_kind_changed",
+    "end_agent", "go_work_item_closed", "anton_too_old", "anton_git_source_unwritable", "anton_port_name_not_supported",
 ]
 NOT_STARTED_REASONS: tuple[NotStartedReason, ...] = get_args(NotStartedReason)
 
@@ -81,11 +81,16 @@ NOT_STARTED_REASONS: tuple[NotStartedReason, ...] = get_args(NotStartedReason)
 GO_MODE_CHANGED: NotStartedReason = "mode_changed"
 #: Why the ask of a go Auto recorded closed with no start: its work item closed before the go launched.
 GO_WORK_ITEM_CLOSED: NotStartedReason = "go_work_item_closed"
+#: Why a next-agent ask opened again: Auto recorded its go, and before the go launched, the go's harness came to run
+#: on the person's own sign-in or provider key, such as Anton after the person saved their own key
+#: (``launches.reopen_changed_permission``).
+GO_OWN_LOGIN_CHANGED: NotStartedReason = "own_login_changed"
 
 #: The words the decision log gives each reason a start Auto recorded did not happen.
 NOT_STARTED_BECAUSE: dict[NotStartedReason, str] = {
     GO_MODE_CHANGED: "the work item went back to Manual",
     "permission_changed": "its permission settings changed",
+    GO_OWN_LOGIN_CHANGED: "its harness now runs on your own sign-in or key",
     "repositories_changed": "the work item's repositories changed",
     "work_kind_changed": "the work item's kind of work changed",
     "end_agent": "it was ended while it started",
@@ -111,10 +116,10 @@ class SkipsAsksRead(Protocol):
 
 
 class WriteApprovalRead(Protocol):
-    """A read of whether Anton's write approval holds an Anton agent's writes for the person, as
+    """A read of how Anton's write approval holds an Anton agent's writes for the person, as
     ``anton_write_approval`` answers it: None when it can't be read."""
 
-    def __call__(self) -> bool | None: ...
+    def __call__(self) -> AntonWriteApproval | None: ...
 
 
 def _mode_set_at(*, session: Session, item: WorkItem) -> int:
@@ -201,10 +206,11 @@ def _start_pick(
         # A hosted Claude setting that skips asks, or one Cowork can't read, would leave Auto's agent unwatched.
         if claude_skips_asks(project_id=row.project_id) is not False:
             return None
-    elif proposal.harness == "anton":
-        # An Anton writer asks before a write only while Anton's write approval holds its writes. An agent that
-        # writes no code needs none.
-        if proposal.flow_agent in WRITERS and write_approval() is not True:
+    elif proposal.harness == "anton" and proposal.flow_agent in WRITERS:
+        # An Anton writer asks before each write only while Anton's write approval holds every write, those in
+        # code its check can't read included. An agent that writes no code needs none.
+        approval = write_approval()
+        if approval is None or not approval.holds_every_write:
             return None
     elif proposal.harness == "codex_engine":
         try:
