@@ -1,6 +1,8 @@
 """Cost per finished work item over cost lines."""
 
+import hashlib
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from cowork.factory.cost_line_contracts import (
     HARNESS_DEFAULT,
@@ -12,6 +14,7 @@ from cowork.factory.cost_line_contracts import (
     ServedSpend,
     TicketRef,
     WorkItemCost,
+    cost_line_key,
 )
 from cowork.factory.queries.contracts import CostPerTaskRow
 from cowork.factory.queries.cost_per_task import (
@@ -26,9 +29,16 @@ START = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
 FLASH = "glm-flash-5-3"
 
 
-def line(key: str, *, usd: int = 0, outcome="merged", kind="small_fix", model=FLASH, **fields) -> WorkItemCost:
+def work_item_id(name: str) -> str:
+    """The work item ID of the line ``line(name)`` makes: a UUID version 4, the same for the same name."""
+    return str(UUID(bytes=hashlib.sha256(name.encode()).digest()[:16], version=4))
+
+
+def line(name: str, *, usd: int = 0, outcome="merged", kind="small_fix", model=FLASH, **fields) -> WorkItemCost:
+    """A work item's line, keyed as the session ``name`` keys it."""
     values = dict(
-        key=key, work_item_id=f"wi_{key}", kind=kind, model=model, model_basis="build", outcome=outcome,
+        key=cost_line_key(name), work_item_id=work_item_id(name), kind=kind, model=model, model_basis="build",
+        outcome=outcome,
         started_at=START, sessions=1, usd_priced=usd, unpriced_requests=0, telemetry_missing_turns=0,
         served=[ServedSpend(model=model, usd_priced=usd)] if model and model != HARNESS_DEFAULT else [],
     )
@@ -102,13 +112,13 @@ def test_other_models_sum_each_lines_failover_and_redo_spend_by_model():
 
 def test_a_combined_work_item_counts_only_inside_the_one_it_joined():
     target = line("a", usd=100, sessions=1)
-    joined = line("b", usd=50, outcome="combined", combined_into="a", sessions=2, kind="docs",
+    joined = line("b", usd=50, outcome="combined", combined_into=cost_line_key("a"), sessions=2, kind="docs",
                   interventions={"approval": 1}, other_models={"glm-5-3": 3})
-    orphan = line("c", usd=70, outcome="combined", combined_into="not-here")
+    orphan = line("c", usd=70, outcome="combined", combined_into=cost_line_key("not-here"))
     row = only_row([target, joined, orphan])
     assert (row.work_items, row.finished, row.usd_priced) == (1, 1, 150)
     assert (row.interventions, row.other_models) == ({"approval": 1}, {"glm-5-3": 3})
-    assert row.items[0].work_item_id == "wi_a"
+    assert row.items[0].work_item_id == work_item_id("a")
 
 
 def test_a_follow_up_starts_within_seven_days_of_a_merge_on_the_same_ticket():
@@ -132,7 +142,9 @@ def test_the_estimate_read_gives_a_ratio_only_for_a_build_estimate():
     build = line("a", first_estimate=FirstEstimate(low_hours=2, high_hours=4, basis="build_after_go"), took_hours=3)
     remaining = line("b", first_estimate=FirstEstimate(low_hours=1, high_hours=2, basis="remaining"), took_hours=3)
     rows = estimates([build, remaining, line("c")])
-    assert [(row.work_item_id, row.estimate_ratio) for row in rows] == [("wi_a", 0.75), ("wi_b", None)]
+    assert [(row.work_item_id, row.estimate_ratio) for row in rows] == [
+        (work_item_id("a"), 0.75), (work_item_id("b"), None),
+    ]
     assert (rows[1].low_hours, rows[1].high_hours, rows[1].took_hours) == (1, 2, 3)
 
 
@@ -187,19 +199,19 @@ def test_by_served_model_shows_reverts_and_follow_ups_in_each_served_models_row(
 
 
 def test_coordinator_spend_goes_to_the_no_work_item_line_only():
-    coordinator = CoordinatorSpend(key="coord", started_at=START, usd_priced=77, unpriced_requests=1)
+    coordinator = CoordinatorSpend(key=cost_line_key("coord"), started_at=START, usd_priced=77, unpriced_requests=1)
     pooled = pool([CostLines(exported_at=START, lines=[line("a", usd=5)], coordinators=[coordinator])])
     assert unassigned(pooled.coordinators).model_dump() == {"sessions": 1, "usd_priced": 77, "unpriced_requests": 1}
     assert only_row(pooled.lines).usd_priced == 5
 
 
 def test_pooled_files_count_each_work_item_and_coordinator_once_within_the_window():
-    coordinator = CoordinatorSpend(key="coord", started_at=START, usd_priced=7, unpriced_requests=0)
+    coordinator = CoordinatorSpend(key=cost_line_key("coord"), started_at=START, usd_priced=7, unpriced_requests=0)
     first = CostLines(exported_at=START, lines=[line("a", usd=1), line("b", usd=2)], coordinators=[coordinator])
     second = CostLines(exported_at=START, lines=[line("b", usd=2), line("c", usd=4, started_at=START + timedelta(days=9))],
                        coordinators=[coordinator])
     pooled = pool([first, second])
-    assert sorted(item.key for item in pooled.lines) == ["a", "b", "c"]
+    assert sorted(item.key for item in pooled.lines) == sorted(cost_line_key(name) for name in ("a", "b", "c"))
     assert unassigned(pooled.coordinators).usd_priced == 7
     windowed = pool([first, second], until=START + timedelta(days=7))
     assert only_row(windowed.lines).usd_priced == 3
@@ -208,11 +220,15 @@ def test_pooled_files_count_each_work_item_and_coordinator_once_within_the_windo
 def test_pooling_a_stores_daily_files_keeps_each_work_items_line_from_the_newest_file():
     day_1 = CostLines(
         exported_at=START + timedelta(hours=9), lines=[line("a", usd=1_000_000, outcome="open")],
-        coordinators=[CoordinatorSpend(key="coord", started_at=START, usd_priced=10, unpriced_requests=0)],
+        coordinators=[
+            CoordinatorSpend(key=cost_line_key("coord"), started_at=START, usd_priced=10, unpriced_requests=0),
+        ],
     )
     day_3 = CostLines(
         exported_at=START + timedelta(days=2, hours=9), lines=[line("a", usd=5_000_000)],
-        coordinators=[CoordinatorSpend(key="coord", started_at=START, usd_priced=30, unpriced_requests=0)],
+        coordinators=[
+            CoordinatorSpend(key=cost_line_key("coord"), started_at=START, usd_priced=30, unpriced_requests=0),
+        ],
     )
     for files in ([day_1, day_3], [day_3, day_1]):
         pooled = pool(files)

@@ -22,7 +22,7 @@ from typing import Annotated, Any, Literal, NamedTuple
 from urllib.parse import urlsplit
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
-from sqlmodel import Session, col, or_, select
+from sqlmodel import Session, col, func, or_, select
 
 from cowork.coding.git_transport import is_valid_branch_name
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
@@ -725,12 +725,14 @@ def _end(*, session: Session, record: FactorySessionRecordRow, at: datetime) -> 
 
 
 def _latest_conversation(*, session: Session, session_id: str) -> FactoryConversationRecordRow | None:
-    return session.exec(
-        select(FactoryConversationRecordRow)
-        .where(FactoryConversationRecordRow.session_id == session_id)
-        .order_by(col(FactoryConversationRecordRow.index).desc())
-        .limit(1)
-    ).first()
+    return session.exec(_foreground_conversations(session_id=session_id).limit(1)).first()
+
+
+def _foreground_conversations(*, session_id: str):
+    table = FactoryConversationRecordRow
+    return select(table).where(table.session_id == session_id, col(table.codex_usage_only).is_(False)).order_by(
+        col(table.ended_at).is_(None).desc(), col(table.ended_at).desc(), col(table.index).desc(),
+    )
 
 
 def latest_conversation_empty_in_transaction(*, session: Session, session_id: str) -> bool:
@@ -755,11 +757,10 @@ def kept_conversation_in_transaction(*, session: Session, session_id: str) -> Ke
     A records delete reads it before it removes the conversation's record. It reads columns only, so no loaded
     row holds the key that the reseeded record's conversation takes (``reseed_session_record``)."""
     conversation = FactoryConversationRecordRow
-    latest = session.exec(
-        select(conversation.harness_session_id, conversation.opened_by, conversation.turns)
-        .where(conversation.session_id == session_id)
-        .order_by(col(conversation.index).desc())
-        .limit(1)
+    latest = session.execute(
+        _foreground_conversations(session_id=session_id).with_only_columns(
+            col(conversation.harness_session_id), col(conversation.opened_by), col(conversation.turns),
+        ).limit(1)
     ).first()
     if latest is None or (latest.turns == 0 and latest.opened_by in _EMPTY_OPENERS):
         return None
@@ -801,14 +802,13 @@ def _current_conversation(
     """
     current = _latest_conversation(session=session, session_id=record.session_id)
     if current is None:
-        current = _conversation(
-            session_id=record.session_id, index=1, opened_by="startup", previous_index=None, at=at,
-            harness_session_id=harness_session_id,
-        )
-        session.add(current)
-        session.flush()
-    elif current.turns == 0 and harness_session_id is not None and current.harness_session_id != harness_session_id:
-        if current.has_codex_measurements and current.harness_session_id is not None:
+        return _open_conversation(session=session, record=record, opened_by="startup", at=at,
+                                  harness_session_id=harness_session_id)
+    if current.turns == 0 and harness_session_id is not None and current.harness_session_id != harness_session_id:
+        if record.agent == "codex_tab" and (
+            current.has_codex_measurements and current.harness_session_id is not None
+            or _usage_only_conversation(session, record.session_id, harness_session_id) is not None
+        ):
             # A startup request may cost money without opening a user turn. Keep its original conversation.
             return _open_conversation(session=session, record=record, opened_by="startup", at=at,
                                       harness_session_id=harness_session_id)
@@ -827,14 +827,63 @@ def _open_conversation(
         previous.ended_at = at
         previous.record_version += 1
         session.add(previous)
-    index = 1 if previous is None else previous.index + 1
-    conversation = _conversation(
-        session_id=record.session_id, index=index, opened_by=opened_by,
-        previous_index=None if previous is None else previous.index, at=at, harness_session_id=harness_session_id,
-    )
+    conversation = _usage_only_conversation(session, record.session_id, harness_session_id) if record.agent == "codex_tab" else None
+    previous_index = previous.index if previous else None
+    if conversation is None:
+        index = _next_conversation_index(session, record.session_id) if record.agent == "codex_tab" else (previous_index or 0) + 1
+        conversation = _conversation(
+            session_id=record.session_id, index=index, opened_by=opened_by,
+            previous_index=previous_index, at=at, harness_session_id=harness_session_id,
+        )
+    else:
+        # The tab's own boundary identifies this previously unassigned thread as its conversation.
+        conversation.codex_usage_only = False
+        conversation.opened_by = opened_by
+        conversation.previous_index = previous_index
+        conversation.ended_at = None
+        conversation.record_version += 1
     session.add(conversation)
     session.flush()
     return conversation
+
+
+def _next_conversation_index(session: Session, session_id: str) -> int:
+    table = FactoryConversationRecordRow
+    return (session.scalar(select(func.max(table.index)).where(table.session_id == session_id)) or 0) + 1
+
+
+def _usage_only_conversation(session: Session, session_id: str, native: str | None) -> FactoryConversationRecordRow | None:
+    table = FactoryConversationRecordRow
+    return session.exec(select(table).where(
+        table.session_id == session_id, table.harness_session_id == native, col(table.codex_usage_only).is_(True),
+    ).order_by(col(table.index).desc()).limit(1)).first()
+
+
+def codex_observed_conversation(*, session: Session, session_id: str, native: str, at: datetime,
+                                create: bool, before: datetime | None = None) -> int | None:
+    """Find a native thread's conversation at event time without changing the tab's foreground lifecycle."""
+    table = FactoryConversationRecordRow
+    candidates = select(table).where(table.session_id == session_id, table.harness_session_id == native)
+    if before is not None:
+        candidates = candidates.where(table.started_at < before)
+    known = session.exec(candidates.where(table.started_at <= at).order_by(
+        col(table.started_at).desc(), col(table.index).desc()).limit(1)).first()
+    if known is None:
+        # Conversation-start hooks and the exporter arrive independently. A start's receipt can follow its usage.
+        known = session.exec(candidates.order_by(table.started_at, table.index).limit(1)).first()
+    if known is None:
+        if not create:
+            return None
+        known = _conversation(session_id=session_id, index=_next_conversation_index(session, session_id),
+                              opened_by="startup", previous_index=None, at=at, harness_session_id=native)
+        known.codex_usage_only = True
+        known.ended_at = at
+        session.add(known)
+    if known.codex_usage_only:
+        known.started_at = min(known.started_at, at)
+        known.ended_at = max(known.ended_at, at)
+    known.has_codex_measurements = True
+    return known.index
 
 
 def codex_measurement_conversation(*, session: Session, session_id: str, harness_session_id: str, at: datetime) -> int:
@@ -849,7 +898,7 @@ def codex_measurement_conversation(*, session: Session, session_id: str, harness
     table = FactoryConversationRecordRow
     known = session.exec(select(table).where(
         table.session_id == session_id, table.harness_session_id == harness_session_id,
-        table.started_at <= at,
+        col(table.codex_usage_only).is_(False), table.started_at <= at,
     ).order_by(col(table.index).desc()).limit(1)).first()
     if known is None:
         known = _current_conversation(session=session, record=record, at=at, harness_session_id=harness_session_id)
