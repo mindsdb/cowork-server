@@ -162,8 +162,8 @@ def test_your_thin_skill_over_the_team_carries_the_teams_references(store, team)
 
 
 def test_a_source_whose_clone_is_gone_falls_to_the_built_in_with_a_warning(store, team, caplog):
-    # Git leaves its objects read-only, which Windows refuses to delete until the bit is cleared.
-    _remove_folder(path=Path(team.library.store.get(team.source_id).cache_path), strict=True)
+    cache = Path(team.library.store.get(team.source_id).cache_path)
+    cache.rename(cache.with_name(f"{cache.name}-missing"))
     assert launched(store, session_id="session")["start-work"].markdown == SHIPPED
     [logged] = [
         record for record in caplog.records if getattr(record, "event", None) == "factory_team_source_unavailable"
