@@ -661,3 +661,25 @@ def test_a_hosted_quick_edit_applies_the_pick_to_the_coding_role(monkeypatch, mo
     ))
 
     assert (backend.llm.planning_model, backend.llm.coding_model) == (model or AIR, coding)
+
+
+def test_a_hosted_quick_edit_sends_no_effort_to_a_router_coding_model(monkeypatch):
+    # A saved coding pin on the router reaches the block; only the planning role keeps the effort.
+    from cowork.db.scoped import TenantScope
+    from cowork.services import quick_edit
+    from cowork.turnqueue import producer
+
+    async def mint(**kw):
+        return {"api_key": "mk", "base_url": "https://api.mindshub.ai/v1", "coding_model": AUTO}
+
+    monkeypatch.setattr(producer, "mint_llm_block", mint)
+    settings = _minds(planning_model=AIR)
+    scope = TenantScope(org_mode=True, org_id="org", user_id="u")
+
+    backend = asyncio.run(quick_edit._minted_backend(
+        scope, settings, None, quick_edit.NO_DECISIONS, reasoning_effort="high",
+    ))
+
+    assert (backend.llm.planning_model, backend.llm.coding_model) == (AIR, AUTO)
+    assert backend.llm.planning_provider._reasoning_effort == "high"
+    assert backend.llm.coding_provider._reasoning_effort is None
