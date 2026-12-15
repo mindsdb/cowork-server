@@ -29,7 +29,8 @@ from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
 
 
-ASK_ID = "question/✓"
+# The form of an MCP question's id (mcp_questions.QuestionRequest.ask_id), the only asks this route reads.
+ASK_ID = "mcp-question-" + "0123456789abcdef" * 4
 SEGMENT = "~" + base64.urlsafe_b64encode(ASK_ID.encode()).decode().rstrip("=")
 HUNKS = f"/api/v1/factory/asks/{SEGMENT}/hunks?id_encoding=base64url"
 WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF}
@@ -59,12 +60,13 @@ def _launch(store, harness, owner="owner", *, project_id="project", work_item_id
     )).row.seq
 
 
-def _question(store, files, *, harness="claude_code", owner="owner", roots=(), project_id="project", work_item_id=None):
+def _question(store, files, *, harness="claude_code", owner="owner", roots=(), project_id="project", work_item_id=None,
+              ask_id=ASK_ID):
     launch_seq = _launch(store, harness, owner, project_id=project_id, work_item_id=work_item_id)
     with write_transaction(db_uri=store.db_uri) as db:
         _, created = record_opening_in_transaction(
             db=db, launch_seq=launch_seq,
-            ask=Ask(ask_id=ASK_ID, kind="question", summary="Which side?", harness=harness, session_id="agent",
+            ask=Ask(ask_id=ask_id, kind="question", summary="Which side?", harness=harness, session_id="agent",
                     questions=[AskQuestion(text="Which side?")], work_item_id=work_item_id,
                     answerable_in=["inbox", "tab"], files=[str(file) for file in files]),
             user_id=owner, project_id=project_id, source="mcp",
@@ -272,3 +274,18 @@ def test_engine_reads_only_its_prepared_project_workspaces(api, factory_home, tm
         assert reply.json() == {"files": [{"path": file, "repository": f"repo-{resource}", "hunks": BLOCK, "incomplete": False}]}
     else:
         assert BLOCK not in reply.text
+
+
+def test_an_ask_id_that_holds_a_path_separator_reads_nothing(api, factory_home, tmp_path):
+    # No MCP question's id holds one, so the route refuses such an id even where a row has it.
+    main = tmp_path / "frontend"
+    main.mkdir()
+    (main / "same.txt").write_bytes(BLOCK.encode())
+    ask_id = "question/✓"
+    _question(factory_home, ["same.txt"], roots=[main], ask_id=ask_id)
+    segment = "~" + base64.urlsafe_b64encode(ask_id.encode()).decode().rstrip("=")
+
+    reply = api.get(f"/api/v1/factory/asks/{segment}/hunks?id_encoding=base64url", headers=WINDOW)
+
+    assert reply.status_code == 404
+    assert reply.json() == {"detail": "Question not found"}

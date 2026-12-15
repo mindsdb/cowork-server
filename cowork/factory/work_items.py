@@ -29,6 +29,8 @@ from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES,
     PR_FIX,
     FlowAgent,
+    ItemType,
+    Origin,
     SavedPrompt,
     WorkItem,
     WorkItemCreate,
@@ -75,6 +77,10 @@ class SessionAlreadyJoined(ValueError):
 
 class WorkItemAlreadyStarted(ValueError):
     """A different session already started this work item."""
+
+
+class NotADraftTodo(ValueError):
+    """Start makes a work item of a to-do only while it is a Draft."""
 
 
 class WorkItemClosed(ValueError):
@@ -201,10 +207,12 @@ def _add_repositories(
 
 def create_work_item_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, require_checkout: bool = False,
-    branch: str | None = None,
+    branch: str | None = None, item_type: ItemType = "work_item", flow_step: FlowAgent | None = "start_work",
+    origin: Origin | None = None,
 ) -> WorkItem:
     """``branch`` names an existing branch the work item takes at its first writer's start, as Fix my PR's PR head.
-    A Fix my PR item needs it, and its kind is fixed from the start."""
+    A Fix my PR item needs it, and its kind is fixed from the start. A to-do is a Draft with no flow step, which
+    keeps where it came from in ``origin``."""
     if (item.work_kind == PR_FIX) != (branch is not None):
         raise PrFixNeedsStart
     repositories = resolve_work_item_repositories(
@@ -219,7 +227,8 @@ def create_work_item_in_transaction(
         title=item.title, work_kind=item.work_kind, work_kind_fixed=item.work_kind == PR_FIX, priority=item.priority,
         due=item.due, branch=branch,
         sources=[source.model_dump(mode="json") for source in item.sources],
-        item_type="work_item", state="draft", flow_step="start_work", mode="manual",
+        origin=origin.model_dump(mode="json") if origin is not None else None,
+        item_type=item_type, state="draft", flow_step=flow_step, mode="manual",
         parts=[], prs=[], combined_from=[], created_at=now, updated_at=now,
     )
     session.add(row)
@@ -231,6 +240,38 @@ def create_work_item_in_transaction(
         user_id=owner_user_id, project_id=record.project_id, work_item_id=record.id, data=record,
     ))
     return record
+
+
+def start_todo_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, project_id: str, item: WorkItemCreate,
+    require_checkout: bool = False, branch: str | None = None,
+) -> WorkItem:
+    """Make the owner's Draft to-do in ``project_id`` the work item ``item`` describes, in place: the kind of work,
+    the repositories and the branch a new work item takes from it, and Start work as its flow step. The to-do keeps
+    its title, note and comments, since ``item``'s title is the Start text's, and its sources come before the new
+    ones. Raises ``WorkItemNotFound`` for an item another owner has or one in another Project, and
+    ``NotADraftTodo``."""
+    if (item.work_kind == PR_FIX) != (branch is not None):
+        raise PrFixNeedsStart
+
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        if row.project_id != str(UUID(project_id)):
+            raise WorkItemNotFound
+        if row.item_type != "todo" or row.state != "draft":
+            raise NotADraftTodo
+        repositories = resolve_work_item_repositories(
+            session=db, project_id=project_id, selection=item.repositories, require_checkout=require_checkout,
+        )
+        sources = {(source["provider"], source["ref"].casefold()): source for source in row.sources}
+        for source in item.sources:
+            sources.setdefault((source.provider, source.ref.casefold()), source.model_dump(mode="json"))
+        row.item_type, row.flow_step = "work_item", "start_work"
+        row.work_kind, row.work_kind_fixed = item.work_kind, item.work_kind == PR_FIX
+        row.branch, row.sources = branch, list(sources.values())
+        db.exec(delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id))
+        _add_repositories(session=db, row=row, repositories=repositories)
+
+    return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
 
 
 def create_work_item(*, db_uri: str, owner_user_id: str, project_id: str, item: WorkItemCreate) -> WorkItem:
