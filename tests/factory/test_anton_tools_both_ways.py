@@ -64,7 +64,7 @@ CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_upda
 ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
     # Every work item's agent and the coordinator append to a work item's note.
     **{chat: ("work_item_note_append",) for chat in CLAUDE_CODE_CHATS},
-    # ENG-4780: the coordinator proposes a change to a work item's card. The coordinator also stores its suggestion
+    # The coordinator proposes a change to a work item's card. The coordinator also stores its suggestion
     # for a work item or a to-do.
     "claude_code_coordinator": ("work_item_propose", "work_item_note_append", "work_item_suggest"),
 }
