@@ -11,6 +11,7 @@ from cowork.services.connectors.custom_mcp import is_custom_mcp
 from cowork.services.connectors.identity import (
     VAULT_KEEP_SENTINEL as _SENTINEL,
     connection_display_name,
+    connection_label,
 )
 from cowork.services.connectors.layered_vault import CREATED_BY_FIELD, LayeredDataVault
 from cowork.services.connectors.persist import own_vault_root, vault_for_scope
@@ -105,7 +106,7 @@ class ConnectionsService:
             fields = fields or {}
             if is_custom_mcp(engine):
                 fields = self._held_custom_fields(name)
-            user_label = str(fields.get("_user_label", "")).strip() or str(fields.get("_label", "")).strip() or None
+            user_label = connection_label(fields)
             method = fields.get("_method")
             access_mode = None
             # A custom MCP connection runs the tools the user picked, so no
@@ -175,7 +176,7 @@ class ConnectionsService:
                 masked_keys.append(key)
 
         display_name = connection_display_name(fields, engine)
-        user_label = str(fields.get("_user_label", "")).strip() or str(fields.get("_label", "")).strip() or None
+        user_label = connection_label(fields)
         # Pop both out of `fields` (still needed — see below), just without
         # re-adding either as `fields["label"]`/`fields["user_label"]` the way
         # the old code echoed `_label`. `fields` is echoed back to the

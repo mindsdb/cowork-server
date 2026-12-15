@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import re
 import shutil
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 from anton.core.tools.skill_format import normalize_name
 
@@ -31,6 +33,23 @@ _MAX_DOCUMENT_FILES = 100
 #: (``init.defaultRefFormat`` or this variable, which wins over it), so a Factory launch reads its HEAD from its files
 #: (``cowork.coding.skill_layers``). Git before 2.45 knows no other format and ignores the variable.
 CLONE_ENVIRONMENT = {"GIT_DEFAULT_REF_FORMAT": "files"}
+#: The most characters of a source's diff the library answers, in its status's ``diff`` and an update's patch.
+DIFF_MAX_CHARS = 32_000
+
+
+#: A full Git object id, SHA-1 or SHA-256, as ``rev-parse`` records a source's revisions. ``update_patch`` refuses any
+#: other recorded value before Git sees it: Git, or the runner's own reading of ``diff --output=``, could take one that
+#: starts with ``-`` as an option, even after ``--end-of-options``.
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+class SourceUpdatePatch(NamedTuple):
+    """A team skill source and the diff of its files from its applied revision to its available one."""
+
+    source: TeamSkillSource
+    #: The unified diff, cut at ``DIFF_MAX_CHARS`` characters; empty when the two revisions match.
+    patch: str
+    #: True when ``patch`` was cut.
+    truncated: bool
 
 
 class SkillLibraryService:
@@ -295,6 +314,26 @@ class SkillLibraryService:
         source = self.store.get(source_id)
         return source, self._validated_cache(source)
 
+    def update_patch(self, source_id: str) -> SourceUpdatePatch:
+        """What ``source_id``'s update changes: the diff of its files from the applied revision to the one its last
+        refresh fetched. Git's own rendering stays out (``--no-ext-diff``, ``--no-textconv``, ``--no-color``), so the
+        patch shows the bytes a Project reads once it applies the update. Raises ``KeyError`` for an unknown source,
+        ``OSError`` for a catalogue the store can't open, ``ValueError`` for one it can't parse, and ``WorkspaceError``
+        when the source's clone is unavailable or git can't diff the two revisions."""
+        source = self.store.get(source_id)
+        if source.applied_revision == source.available_revision:
+            return SourceUpdatePatch(source=source, patch="", truncated=False)
+        for revision in (source.applied_revision, source.available_revision):
+            if not _OBJECT_ID.fullmatch(revision):
+                raise WorkspaceError(f"Skill source {source.id} records a revision that isn't a Git object id")
+        # The revisions come from the catalogue file, so ``--end-of-options`` keeps one that starts with ``-`` from
+        # reading as an option such as ``--output``.
+        patch = self.git.run(
+            self._validated_cache(source), "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--end-of-options",
+            source.applied_revision, source.available_revision,
+        ).stdout
+        return SourceUpdatePatch(source=source, patch=patch[:DIFF_MAX_CHARS], truncated=len(patch) > DIFF_MAX_CHARS)
+
     def _item(self, code_skills: CodeSkillService, item_id: str) -> SkillLibraryItem:
         """Resolve one catalogue id without walking every source."""
         prefix, _, path = item_id.partition(":")
@@ -372,7 +411,7 @@ class SkillLibraryService:
                 source.applied_revision,
                 source.available_revision,
                 check=False,
-            ).stdout[:32_000]
+            ).stdout[:DIFF_MAX_CHARS]
         return SkillLibrarySource(
             id=source.id,
             name=source.name,

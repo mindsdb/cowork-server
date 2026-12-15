@@ -22,7 +22,7 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -71,9 +71,9 @@ _WORK_ITEM_KINDS = ("work_item.created", "work_item.changed")
 #: How many events one read of the stream takes.
 READ_BATCH = 500
 
-#: About how many bytes of item JSON one page of an agent's events holds.
-#: The page stops before the item that would pass it, keeping at least one
-#: item, and says that more follow.
+#: About how many bytes of item JSON one page of an agent's events, or of a
+#: work item's, holds. The page stops before the item that would pass it,
+#: keeping at least one item, and says that more follow (``page_frames``).
 SESSION_EVENTS_PAGE_BYTES = 4 * 1024 * 1024
 
 #: How long an idle stream waits before it sends a keep-alive comment.
@@ -537,8 +537,9 @@ def events_after(*, db_uri: str, after: int, limit: int = READ_BATCH) -> list[Fa
 
 class FactoryEventFrame(BaseModel):
     """The JSON a stream frame carries for the owner's own event, which
-    ``GET SESSION_EVENTS_PATH`` answers as an item too: the row's columns, in
-    their order, and the fields a cut changed (``frame_body``)."""
+    ``GET SESSION_EVENTS_PATH`` and ``GET WORK_ITEM_EVENTS_PATH`` answer as an
+    item too: the row's columns, in their order, and the fields a cut changed
+    (``frame_body``)."""
 
     seq: int
     event_id: str
@@ -632,6 +633,18 @@ def read_session_events(
             query = query.where(FactoryEventRow.user_id == owner)
         # One row past the page says whether another page follows.
         rows = session.exec(query.order_by(col(FactoryEventRow.seq)).limit(limit + 1)).all()
+    items = page_frames(rows=rows, limit=limit)
+    return SessionEventsPage(
+        items=items, as_of_seq=position.last_seq, epoch=position.epoch, more=len(rows) > len(items),
+    )
+
+
+def page_frames(*, rows: Sequence[FactoryEventRow], limit: int) -> list[FactoryEventFrame]:
+    """The frame bodies of the first ``limit`` of ``rows``, in order, as one
+    page holds them: the page stops before the row whose body would take its
+    items' JSON past ``SESSION_EVENTS_PAGE_BYTES``, and keeps at least one.
+    A reader whose page holds fewer items than it read rows says that more
+    follow."""
     items: list[FactoryEventFrame] = []
     size = 0
     for row in rows[:limit]:
@@ -640,9 +653,7 @@ def read_session_events(
         if items and size > SESSION_EVENTS_PAGE_BYTES:
             break
         items.append(item)
-    return SessionEventsPage(
-        items=items, as_of_seq=position.last_seq, epoch=position.epoch, more=len(rows) > len(items),
-    )
+    return items
 
 
 def parse_event_id(*, value: str) -> EventCursor | None:
@@ -665,7 +676,8 @@ def parse_after(*, value: str) -> EventCursor | None:
 
 def frame_body(*, row: FactoryEventRow) -> FactoryEventFrame:
     """The body a stream frame carries for the owner's own ``row``, which
-    ``GET SESSION_EVENTS_PATH`` answers as an item too.
+    ``GET SESSION_EVENTS_PATH`` and ``GET WORK_ITEM_EVENTS_PATH`` answer as an
+    item too.
 
     ``partial_fields`` comes with every work item event, and with any other
     event whose row stores it, as a chat kind's row stored since its cut

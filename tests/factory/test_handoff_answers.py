@@ -15,6 +15,7 @@ from cowork.factory.contract import (
     ASK_ID_MAX_CHARS, FACTORY_COORDINATOR_PATH, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH,
     LAUNCH_FAILED_PATH, SESSION_END_PATH,
 )
+from cowork.factory.event_stream import events_after
 from cowork.factory.handoffs import StepDoneInput, current_flow_session, latest_sign_off, step_done
 from cowork.factory.models import AskRow
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
@@ -596,8 +597,11 @@ async def test_refusal_and_two_consecutive_redos_then_a_fresh_review(
         assert (from_review.proposal.flow_agent, from_review.handoff.redo_of) == (role, third)
 
     records = [read_session_record(db_uri=factory_home.db_uri, session_id=sid) for sid in (writer, second, third, review)]
+    # The ended card's Rerun opens the window's own ask, so its go records the user. So does the gate's ask that
+    # starts Review: the writer's Sign off opens no successor while its draft PR is due
+    # (handoffs.sign_off_successor). A Send back opens the sidecar's.
     assert [(record.started_by, record.attempt, record.redo_of) for record in records] == [
-        ("flow_step", 1, None), ("flow_step", 2, writer), ("flow_step", 3, second), ("flow_step", 1, None),
+        ("flow_step", 1, None), ("user", 2, writer), ("flow_step", 3, second), ("user", 1, None),
     ]
 
 
@@ -894,6 +898,11 @@ async def test_review_takes_over_an_idle_hosted_build_which_must_reclaim_the_fol
             **opening, "session_id": review, "expected_holder_session_id": build, "env": {},
         })
         assert taken.status_code == 200, taken.text
+        # Review's go took the folders, so the sidecar asked for Build's Stop, which Activity reads as "Build stopped".
+        # Idle, Build stopped at once, so its stopped event keeps the window's source, as any Stop that took at once.
+        stops = [(row.kind, row.source) for row in events_after(db_uri=factory_home.db_uri, after=0)
+                 if row.session_id == build and row.kind in {"stop.requested", "stopped"}]
+        assert stops == [("stop.requested", "sidecar"), ("stopped", "window")]
         await _spawn(client, review, folders=taken.json()["worktrees"])
 
         authority = (await client.get(f"{route}/authority/{build}", headers=WINDOW)).json()

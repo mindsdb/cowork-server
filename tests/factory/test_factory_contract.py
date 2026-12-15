@@ -14,6 +14,7 @@ from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.factory import ask_records, contract, hook_inputs, schemas, send_record_contracts, tray, tray_contracts
 from cowork.factory.events import TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
+from cowork.factory.schemas import WorkItemEventsPage
 
 
 def test_the_mirrored_values():
@@ -26,6 +27,9 @@ def test_the_mirrored_values():
     assert contract.FACTORY_NEWER_REFUSAL == "factory data is from a newer factory-m0 commit"
     assert SERVER_REFUSAL_PREFIX == "cowork-server: "
     assert contract.FACTORY_WORK_ITEMS_PATH == "/api/v1/factory/work-items"
+    assert contract.WORK_ITEM_EVENTS_PATH == "/api/v1/factory/work-items/{work_item_id}/events"
+    assert (contract.WORK_ITEM_EVENTS_DEFAULT_LIMIT, contract.WORK_ITEM_EVENTS_MAX_LIMIT) == (200, 500)
+    assert list(WorkItemEventsPage.model_fields) == ["items", "as_of_seq", "epoch", "more"]
     assert get_args(contract.StartRefusal) == ("update_page_not_found", "update_page_not_in_text")
     assert PAGE_ID_PATTERN == r"^pg_[0-9a-f]{32}$"
     assert contract.FACTORY_REDIRECTS_PATH == "/api/v1/factory/sessions/{session_id}/redirects"
@@ -55,6 +59,8 @@ def test_the_mirrored_values():
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
     assert contract.SESSION_CLOSE_CHECK_PATH == "/api/v1/factory/sessions/{session_id}/close-check"
     assert contract.SESSION_CLOSE_KEEP_PATH == "/api/v1/factory/sessions/{session_id}/close-request/keep"
+    assert contract.SESSION_WORKTREE_FILE_PATH == "/api/v1/factory/sessions/{session_id}/worktree-file"
+    assert contract.WORKTREE_FILE_NOT_FOUND == "worktree_file_not_found"
     assert contract.FACTORY_NOTIFIER_CURSOR_PATH == "/api/v1/factory/notifier/cursor"
     assert list(contract.NotifierCursor.model_fields) == ["epoch", "last_notified_seq"]
     assert contract.REPLACED_SESSION_HEADER == "X-Factory-Replaced-Session"
@@ -105,6 +111,20 @@ def test_the_change_card_values():
     assert contract.WORK_ITEM_CHANGE_REFUSALS == ("work_kind_fixed", "combine_unavailable", "split_unavailable")
     assert contract.CARD_CHANGED == "card_changed"
     assert contract.WORK_ITEM_CHANGES_PER_CARD == 20
+
+
+def test_the_mirrored_anton_refusal_values():
+    """The go check's and prepare's Anton refusals, which cowork's src/shared/factory-contract.ts reads under the
+    same names."""
+    from cowork.factory import anton_launch
+
+    assert anton_launch.ANTON_INSTALLED_HEADER == "X-Cowork-Anton-Installed"
+    assert anton_launch.ANTON_REQUIRED_HEADER == "X-Cowork-Anton-Required"
+    assert anton_launch.ANTON_PROBLEM_HEADER == "X-Cowork-Anton-Problem"
+    assert get_args(anton_launch.AntonProblem) == ("not_installed", "too_old", "missing_support")
+    assert anton_launch.ANTON_START_UNCONFIRMED == "anton_start_unconfirmed"
+    # The go check answers it with 503, so it is no GoRefusal, which desktop main reads from a 404 or 409.
+    assert anton_launch.ANTON_START_UNCONFIRMED not in get_args(contract.GoRefusal)
 
 
 def test_every_save_refusal_has_its_status():
@@ -220,7 +240,7 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayRefusal) == (
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
-        "send_not_retryable",
+        "send_not_retryable", "work_item_not_found",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -255,8 +275,8 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "note_count", "notes",
-        "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "session_id",
-        "state", "updated_at",
+        "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "sent_message",
+        "sent_notes", "session_id", "state", "updated_at", "work_item_id",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):
@@ -485,6 +505,42 @@ def test_end_agents_window_routes_serve_the_mirrored_paths():
     }
     assert (contract.SESSION_CLOSE_CHECK_PATH, "GET") in served
     assert (contract.SESSION_CLOSE_KEEP_PATH, "POST") in served
+
+
+def test_the_next_agent_route_and_bodies():
+    """The work item page's Start answers at the design's path, with the bodies and the refusal codes cowork's
+    contract mirrors (``WORK_ITEM_NEXT_AGENT_PATH`` and ``NEXT_AGENT_REFUSALS``). Only ``ask_open`` names an ask,
+    so a refusal without one carries no ``ask_id`` key."""
+    from fastapi.routing import APIRoute
+
+    from cowork.factory.handoff_answers import NextAgentAnswer, NextAgentRefusal, NextAgentRefused, NextAgentRequest
+    from cowork.server import create_app
+
+    assert contract.WORK_ITEM_NEXT_AGENT_PATH == "/api/v1/factory/work-items/{work_item_id}/next-agent"
+    assert get_args(contract.NextAgentRefusalCode) == (
+        "not_open", "invalid_agent", "wrong_agent", "ask_open", "redo_session_unavailable", "go_pending",
+        "agent_running", "sign_off_required", "draft_pr_due",
+    )
+    assert {code: NextAgentRefused(code).status_code for code in get_args(contract.NextAgentRefusalCode)} == {
+        code: 422 if code == "invalid_agent" else 409 for code in get_args(contract.NextAgentRefusalCode)
+    }
+    with pytest.raises(ValidationError):
+        NextAgentRefusal(error="go_changed")
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert (contract.WORK_ITEM_NEXT_AGENT_PATH, "POST") in served
+    assert list(NextAgentRequest.model_fields) == ["flow_agent"]
+    assert list(NextAgentAnswer.model_fields) == ["ask_id"]
+    assert list(NextAgentRefusal.model_fields) == ["error", "ask_id"]
+    assert NextAgentRefusal(error="not_open").model_dump(mode="json") == {"error": "not_open"}
+    assert NextAgentRefusal(error="ask_open", ask_id="a").model_dump(mode="json") == {
+        "error": "ask_open", "ask_id": "a",
+    }
+    with pytest.raises(ValidationError):
+        NextAgentRequest.model_validate({"flow_agent": "review", "agent": "review"})
 
 
 def test_the_anton_ask_wire_values():
@@ -735,7 +791,9 @@ def test_the_launch_routes_and_codes():
     assert contract.SESSION_END_PATH == "/api/v1/factory/sessions/{session_id}/end"
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_auto_skips_asks", "go_unsupported", "go_invalid_origin",
-        "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "engine_worktree_not_ready",
+        "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "anton_too_old",
+        "anton_git_source_unwritable", "anton_port_name_not_supported", "anton_worktree_not_ready",
+        "anton_start_failed", "engine_worktree_not_ready",
         "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
         "mindshub_cost_records_pending", "skill_unavailable", "team_sources_unreadable",
     )
@@ -1003,6 +1061,34 @@ def test_the_relaunch_routes_are_served_at_the_mirrored_paths():
     assert (contract.HOSTED_TABS_RESTORABLE_PATH, "GET") in served
     assert (contract.HOSTED_TAB_RELAUNCH_PATH, "POST") in served
     assert (contract.SIDELOAD_PATH, "GET") in served
+
+
+def test_the_skill_layer_reads():
+    """The skill layer reads' paths and answers, as cowork's src/shared/factory-contract.ts mirrors them."""
+    from fastapi.routing import APIRoute
+
+    from cowork.factory import skill_layer_contract as layers
+    from cowork.server import create_app
+
+    assert layers.FACTORY_SKILL_LAYERS_PATH == "/api/v1/factory/skill-layers"
+    assert layers.FACTORY_SKILL_SOURCE_UPDATE_PATH == "/api/v1/factory/skill-sources/{source_id}/update"
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert (layers.FACTORY_SKILL_LAYERS_PATH, "GET") in served
+    assert (layers.FACTORY_SKILL_SOURCE_UPDATE_PATH, "GET") in served
+    assert list(layers.FactorySkillLayers.model_fields) == ["kinds", "agents", "default", "projects"]
+    assert list(layers.SkillLayerAnswer.model_fields) == ["project_id", "project_name", "error", "skills"]
+    assert list(layers.SkillLayerWinner.model_fields) == [
+        "state", "layer", "source_id", "source_name", "version", "replaced",
+    ]
+    assert list(layers.SkillLayerUnavailable.model_fields) == ["state", "layer", "source_name"]
+    assert get_args(layers.SkillLayer) == ("managed", "yours", "team", "built_in")
+    assert list(layers.SkillSourceUpdate.model_fields) == [
+        "source_id", "name", "applied_revision", "available_revision", "patch", "truncated",
+    ]
 
 
 def test_the_coordinator_values():

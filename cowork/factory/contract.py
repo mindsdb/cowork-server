@@ -2,14 +2,16 @@
 
 The suffixes, ``FACTORY_NEWER_REFUSAL``, ``RestoreMarker``, the redirect
 route's path and its two bodies, the Library size limits, both
-Library creation paths, End agent's close check and keep paths, the session
+Library creation paths, End agent's close check and keep paths, the worktree
+file route's path and its 404 detail, the session
 events route's path, page limits and kinds, the session picks route's path
-and its two refusals, the tray's routes and limits, the
-records routes with their refusals' statuses, their cleanup failure's detail
-and their marker, the store layout's folder names, the quarantine bucket's
-prefix, the variable that names the process's own bucket, and a change card's
-outcomes, refusals and ``card_changed`` are mirrored, under the same names, in
-cowork's
+and its two refusals, the work item events route's path and page limits, the
+work item page's Start path and its refusal codes, the tray's routes and
+limits, the records routes with their refusals' statuses, their cleanup
+failure's detail and their marker, the store layout's folder names, the
+quarantine bucket's prefix, the variable that names the process's own bucket,
+and a change card's outcomes, refusals and ``card_changed`` are mirrored, under
+the same names, in cowork's
 ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
 Change both sides together. Desktop main shows the last stderr line that starts
@@ -506,6 +508,58 @@ def foreign_key_check_failed_line(*, step: str, tables: list[str]) -> str:
 #: The window creates a work item and approves its first agent. Mirrored in cowork src/shared/factory-contract.ts.
 FACTORY_WORK_ITEMS_PATH = "/api/v1/factory/work-items"
 
+#: What a work item's page reads for its history: the item's stored events
+#: with ``seq`` above ``?after=<seq>``, up to ``?limit=`` of them, as
+#: ``cowork.factory.schemas.WorkItemEventsPage``
+#: (``cowork.factory.work_item_events``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+WORK_ITEM_EVENTS_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/events"
+
+#: The page size ``WORK_ITEM_EVENTS_PATH`` serves when ``?limit=`` is left
+#: out, and the largest ``?limit=`` it takes. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+WORK_ITEM_EVENTS_DEFAULT_LIMIT = 200
+WORK_ITEM_EVENTS_MAX_LIMIT = 500
+
+#: The work item page's Start for one agent of its kind: POST it with the
+#: window's proof and ``{"flow_agent": ...}``
+#: (``cowork.factory.handoff_answers.open_next_agent``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+WORK_ITEM_NEXT_AGENT_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/next-agent"
+
+#: The ``error`` of ``WORK_ITEM_NEXT_AGENT_PATH``'s refusal body, which comes
+#: with 422 for ``invalid_agent`` and 409 for every other code. No refusal
+#: writes anything. Mirrored in cowork's src/shared/factory-contract.ts as
+#: ``NEXT_AGENT_REFUSALS``.
+NextAgentRefusalCode = Literal[
+    # No current agent: a Draft, a done, dropped or combined work item, or one with no agent step.
+    "not_open",
+    # The work item's kind doesn't run the agent. A work item with no kind yet runs Start work alone.
+    "invalid_agent",
+    # Neither the current agent nor the one after it, or the current agent's
+    # launch no longer names the work item's agent.
+    "wrong_agent",
+    # Another hand-off ask of the current agent holds its hand-off, named in
+    # the body's ``ask_id``. An ended card whose own answer refuses it now
+    # comes as this too.
+    "ask_open",
+    # The current agent's records were deleted, so no ask can open from its
+    # session: neither its run again nor the agent after it.
+    "redo_session_unavailable",
+    # A Start is recorded on the current agent's hand-off and not used yet,
+    # or an Anton agent's go bound its chat and waits for its first question.
+    "go_pending",
+    # The current agent still runs, or a Start again of its Codex tab that
+    # started no agent still applies.
+    "agent_running",
+    # Start work's following agent waits for its signed draft.
+    "sign_off_required",
+    # The current agent was signed off with its draft PR due
+    # (``handoffs.sign_off_successor``) and hasn't handed off since, so the
+    # agent after it waits for that hand-off.
+    "draft_pr_due",
+]
+
 #: The coordinator's panel: POST starts the Cowork project's coordinator from
 #: the start card, and GET reads whether one runs. Mirrored in cowork
 #: src/shared/factory-contract.ts.
@@ -520,8 +574,8 @@ FACTORY_NEW_WORK_COORDINATOR_PATH = "/api/v1/factory/new-work-coordinator"
 
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
-#: engine session.
-StartHarness = Literal["claude_code", "codex_engine", "codex_tab"]
+#: engine session, or an Anton conversation.
+StartHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
 LaunchMode = Literal["own_login", "mindshub"]
 
 #: The harnesses desktop main runs in a hosted tab, which the spawn, exit,
@@ -601,6 +655,17 @@ SESSION_RESUME_RECEIPT_PATH = SESSION_RESUME_PATH + "/receipt"
 #: The user's Cancel on an agent's own request to end: the agent keeps running.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/keep"
+
+#: A file in one of an agent's working folders, read as ``/projects/{name}/files-raw/{path}`` reads a Project file,
+#: for the agent tab, which shows an image an Anton agent saved in its checkout. The ``path`` query parameter is the
+#: file's absolute path. It takes the window proof, and answers the file when the path, with no ``..`` part, lies
+#: below a folder the signed-in account's session was given that Cowork hasn't removed, both as spelled (against the
+#: folder as recorded or with its links resolved) and with its own links resolved: the session's own folders and each
+#: branch folder it leased, after the agent ends or another agent takes the branch folder too. Any other path gets
+#: 404 ``WORKTREE_FILE_NOT_FOUND``. Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_WORKTREE_FILE_PATH = "/api/v1/factory/sessions/{session_id}/worktree-file"
+#: The ``detail`` of ``SESSION_WORKTREE_FILE_PATH``'s 404. Mirrored in cowork's src/shared/factory-contract.ts.
+WORKTREE_FILE_NOT_FOUND = "worktree_file_not_found"
 
 #: What an agent's Chat reads: the session's stored events of
 #: ``SESSION_EVENT_KINDS`` after ``?after=<seq>``, up to ``?limit=`` of them,
@@ -1025,6 +1090,11 @@ GoRefusal = Literal[
     "go_cancelled",
     "mcp_shim_unavailable",
     "go_changed",
+    "anton_too_old",
+    "anton_git_source_unwritable",
+    "anton_port_name_not_supported",
+    "anton_worktree_not_ready",
+    "anton_start_failed",
     "engine_worktree_not_ready",
     "engine_start_failed",
     # 409: another agent is working in one of the Codex engine's in-place
@@ -1455,8 +1525,8 @@ class GoCheckAnswer(BaseModel):
     #: folders as the sidecar's own environment names them, and a tab runs with
     #: the login shell's, which can move them, so the answer carries these for
     #: desktop main, which knows the tab's environment, to compare with the
-    #: tab's own config folders. Empty for a Codex engine session, which the
-    #: sidecar starts with its own environment.
+    #: tab's own config folders. Empty for a Codex engine session and an
+    #: Anton agent, which the sidecar starts with its own environment.
     library_folders: list[str]
     #: The skills the session's ``plugin/`` holds: for each of the agent's
     #: skill names, the winner of its layers, with each version it replaced

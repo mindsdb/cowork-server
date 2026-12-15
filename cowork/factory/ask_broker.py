@@ -215,7 +215,7 @@ def _discard_unconfirmed_answer(*, row: AskRow) -> None:
 def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState, reason: str = "", source: EventSource,
             at: datetime | None = None, answered_in: Literal["inbox", "auto"] = "inbox", pick: HarnessPick | None = None,
             answer_chars_in_tab: int | None = None, decision_in_tab: str | None = None,
-            approved: bool | None = None) -> None:
+            approved: bool | None = None, decision: str | None = None) -> None:
     """Store the final state with its one event, in the caller's transaction.
     ``answered_in`` names who answered an ``answered`` ask: the user, or Auto.
     ``answer_chars_in_tab`` is the length of a typed answer the harness itself
@@ -223,6 +223,11 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
     ``decision_in_tab`` is the decision the harness itself reports for that
     close, such as an Anton option's label. ``approved`` is an Anton approval
     card's outcome (``AskAnsweredData.approved``)."""
+    if answered_in == "auto" and state == "answered" and answers_in_chat(row=row) and row.expiry_effect == "deny":
+        # Only Anton's human answer broker can grant a write or browser-step approval.
+        raise _in_chat()
+    if decision is not None:
+        row.decision = decision
     at = at or datetime.now(UTC)
     row.state = state
     row.closed_at = at
@@ -250,7 +255,9 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
             **scope, source=source, at=at, data=AskAnsweredData(
                 **receipt, decision=row.decision, answered_in=row.answered_in,
                 waited_seconds=row.waited_seconds, answer_chars=row.answer_chars, pick=pick, memory_level=row.memory_level,
-                work_kind=row.proposal["work_kind"] if opening else None, approved=approved, **(opening or {}),
+                work_kind=row.proposal["work_kind"] if opening else None, approved=approved,
+                # The mark the answer just stored on the hand-off, so the event carries its cause.
+                continue_line=bool((row.handoff or {}).get("continue_line")), **(opening or {}),
             ),
         )
     elif state == "withdrawn":
@@ -398,8 +405,8 @@ def _apply_deadline(*, session: Session, row: AskRow, now: datetime, stopped_wai
 def settle_in_transaction(*, session: Session, row: AskRow, decision: str, source: EventSource,
                           answered_in: Literal["inbox", "auto"], pick: HarnessPick | None = None) -> None:
     """Answer an ask no session holds with ``decision``, and write its one ``ask.answered``, in the caller's write."""
-    row.decision = decision
-    finish_in_transaction(session=session, row=row, state="answered", source=source, answered_in=answered_in, pick=pick)
+    finish_in_transaction(session=session, row=row, state="answered", source=source, answered_in=answered_in,
+                          pick=pick, decision=decision)
 
 
 def withdraw_in_transaction(*, session: Session, row: AskRow, reason: str) -> None:

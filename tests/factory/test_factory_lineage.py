@@ -50,13 +50,13 @@ def _app_head() -> str:
 #: A project's own Library folder's revision, on a branch of its own above the resume preview's ``a6e9c78b1510``.
 LIBRARY_FOLDER_REVISION = "bd938e5909bb"
 #: FACTORY.md's rollback of a project's own Library folder alone: the branch that holds its revision
-#: ``bd938e5909bb``, the join ``d22d2fcd2368`` above it included, down to its parent, the resume preview's
+#: ``bd938e5909bb``, the join ``f65d950ac046`` above it included, down to its parent, the resume preview's
 #: ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings too, and
 #: ``bd938e5909bb@-1`` is an ambiguous walk, since the join above it has two parents.
 LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
-#: The head that rollback leaves: the base's own, the change turns' ``ae9d3ce10d61``, which the preceding sidecar
-#: starts on.
-LIBRARY_FOLDER_ROLLBACK_HEAD = "ae9d3ce10d61"
+#: The head that rollback leaves: the base's own, the work item history join ``db28220a71ff``, which the preceding
+#: sidecar starts on.
+LIBRARY_FOLDER_ROLLBACK_HEAD = "db28220a71ff"
 
 
 def _factory_heads() -> tuple[str, ...]:

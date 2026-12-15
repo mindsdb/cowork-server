@@ -59,6 +59,12 @@ BASE = MatrixRun.model_validate_json(
     (Path(__file__).parent / "fixtures" / f"anton_tools_both_ways_{BASE_COMMIT[:9]}.json").read_text(encoding="utf-8"),
 )
 CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_updater", "claude_code_ended")
+#: The tools a later ticket gave a Claude Code agent after the base commit, by chat. The bridge gives none of them, and
+#: the test below that lists each tool in a fresh interpreter holds their text to the registry.
+ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
+    # ENG-4780: the coordinator proposes a change to a work item's card.
+    "claude_code_coordinator": ("work_item_propose",),
+}
 #: The Anton chats with a launch that stays open, each with its Claude Code twin.
 LIVE_TWINS = {chat: twin for chat, twin in TWINS.items() if chat != "anton_ended"}
 #: The registry tools an Anton chat doesn't get: it asks with Anton's own ``ask_user``, and ``memory_propose`` serves
@@ -125,7 +131,9 @@ def test_the_fixture_holds_a_run_at_the_base_commit_where_no_anton_chat_lists_a_
 
 @pytest.mark.parametrize("chat", CLAUDE_CODE_CHATS)
 def test_each_claude_code_agent_lists_and_reads_what_it_did_at_the_base(run, chat):
-    assert _behavior(_chat(run, chat)) == _behavior(_chat(BASE, chat))
+    base = _chat(BASE, chat)
+    expected = base.model_copy(update={"tools": sorted([*base.tools, *ADDED_AFTER_BASE.get(chat, ())])})
+    assert _behavior(_chat(run, chat)) == _behavior(expected)
 
 
 #: Prints every registry tool's definition, as an interpreter that never imports the bridge reads it.

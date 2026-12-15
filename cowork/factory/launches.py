@@ -28,6 +28,7 @@ import logging
 import sys
 import time
 from collections.abc import Collection
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -106,6 +107,7 @@ from cowork.factory.start_box import (
     NotStarted,
     coordinator_proposal_starts,
     first_agent_may_start,
+    go_item_closed,
     notify_proposer_in_transaction,
 )
 from cowork.factory.starter_skills import starter_skill_names
@@ -130,12 +132,14 @@ logger = logging.getLogger(__name__)
 
 
 class GoRefused(Exception):
-    """The go check's no. ``detail`` is the contract's ``GoRefusal``, or
-    another code for a request desktop main should never send. ``headers``
-    go on the answer, as ``skill_refusal_headers`` for ``skill_unavailable``."""
+    """The go check's no. ``detail`` is the contract's ``GoRefusal``, a 503's
+    ``go_check_late`` or ``anton_start_unconfirmed``, or another code for a
+    request desktop main should never send. ``headers`` go on the answer, as
+    ``skill_refusal_headers`` for ``skill_unavailable``."""
 
     def __init__(
-        self, *, status_code: int, detail: GoRefusal | Literal["session_launched", "work_item_not_found", "go_check_late"],
+        self, *, status_code: int,
+        detail: GoRefusal | Literal["session_launched", "work_item_not_found", "go_check_late", "anton_start_unconfirmed"],
         headers: dict[str, str] | None = None,
     ):
         self.status_code = status_code
@@ -194,41 +198,80 @@ def go_memory_folder(*, db_uri: str, ask_id: str) -> str | None:
 
 
 def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
-    """The layers above the built-in for an agent in the Cowork Project ``project_id``: the operator's managed
-    skills, less the ones the desktop user turned off for themselves, as chat leaves them out, and, where the server
-    serves one desktop user, that user's own skills in Cowork's Skills library, which a skill's ``projects`` limits
-    by the Project's name, as in chat, and the team's Git skill sources switched on for the Project
-    (``team_layer_sources``). Org mode reserves the packaged slugs, so no store of a user's joins there, and has no
-    one person whose switches apply. A Project this store doesn't hold has no name and no team sources, so a skill
-    limited to Projects stays out."""
+    """The layers above the built-in for an agent in the Cowork Project ``project_id`` (``project_skill_layers``). A
+    Project this store doesn't hold has no name and no team sources, so a skill limited to Projects stays out."""
     try:
         project: Project | None = local_project_in_transaction(session=session, project_id=project_id)
     except WorkItemProjectNotFound:
         project = None
+    return project_skill_layers(session=session, project=project)
+
+
+def project_skill_layers(
+    *, session: Session, project: Project | None, library: SkillLibraryService | None = None,
+) -> SkillLayers:
+    """The layers above the built-in for an agent in ``project`` (``with_project``), or in a new Project when it is
+    None (``new_project_skill_layers``)."""
+    layers = new_project_skill_layers(session=session)
+    if project is None:
+        return layers
+    return with_project(layers, session=session, project=project, library=library)
+
+
+def new_project_skill_layers(*, session: Session) -> SkillLayers:
+    """The layers above the built-in for an agent in a new Project, which every Project's layers start from
+    (``with_project``): the operator's managed skills, less the ones the desktop user turned off for themselves, as
+    chat leaves them out, and, where the server serves one desktop user, that user's own skills in Cowork's Skills
+    library. Org mode reserves the packaged slugs, so no store of a user's joins there, and has no one person whose
+    switches apply. With no Project, only a skill that no ``projects`` limits joins, and no team source does."""
     local = not tenant_scope_required()
     folder = managed_folder()
     off = off_for_me(ScopedSession(session, LOCAL_SCOPE)) if local and folder is not None else frozenset()
     return SkillLayers(
         managed=ManagedLayer.read(root=folder.skills_dir, off=off) if folder is not None else None,
         own=SkillService(LOCAL_SCOPE) if local else None,
-        project_name=project.name if project is not None else None,
-        team=team_layer_sources(session=session, project=project) if local and project is not None else (),
     )
 
 
-def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayerSource, ...]:
+def with_project(
+    layers: SkillLayers, *, session: Session, project: Project, library: SkillLibraryService | None = None,
+) -> SkillLayers:
+    """A new Project's ``layers`` (``new_project_skill_layers``) with ``project``'s name, which a skill's ``projects``
+    limits it by, as in chat, and, where the server serves one desktop user, the team's Git skill sources switched on
+    for ``project`` (``team_layer_sources``, which reads them through ``library``). A read of many Projects builds
+    ``layers`` once and passes it to each."""
+    return replace(
+        layers,
+        project_name=project.name,
+        team=team_layer_sources(session=session, project=project, library=library)
+        if not tenant_scope_required() else (),
+    )
+
+
+def desktop_skill_library() -> SkillLibraryService:
+    """Code's Skills Library in the desktop Code store, which holds the team's Git skill sources and the skill
+    snapshots. It is built on the store's folder rather than taken from ``get_coding_service``, which would start
+    Code mode's runtimes."""
+    root = desktop_coding_root()
+    return SkillLibraryService(root, CodeProjectStore(root))
+
+
+def team_layer_sources(
+    *, session: Session, project: Project, library: SkillLibraryService | None = None,
+) -> tuple[TeamLayerSource, ...]:
     """The team's Git skill sources switched on for ``project`` in the desktop Code store, each with the revision
-    its record applied. The clone's working tree holds whatever its HEAD names, which Apply moves before it records
-    the revision, so the team layer reads a source only while the two agree (``skill_layers``). A source whose
-    record or clone is gone is left out with a warning, so its skills fall to the built-in until the user
-    reconnects it. A catalog that can't be read or parsed, such as a truncated ``sources.json`` or one a newer
-    build wrote, raises ``TeamSourcesUnreadable``, logged as ``factory_team_sources_unreadable``, since leaving
-    every source out would answer no team skills for could-not-read. The server's own exhaustion stays its error."""
+    its record applied, read through ``library``, or through a new ``desktop_skill_library`` when it is None. A
+    read of many Projects passes one library for all of them. The clone's working tree holds whatever its HEAD
+    names, which Apply moves before it records the revision, so the team layer reads a source only while the two
+    agree (``skill_layers``). A source whose record or clone is gone is left out with a warning, so its skills fall
+    to the built-in until the user reconnects it. A catalog that can't be read or parsed, such as a truncated
+    ``sources.json`` or one a newer build wrote, raises ``TeamSourcesUnreadable``, logged as
+    ``factory_team_sources_unreadable``, since leaving every source out would answer no team skills for
+    could-not-read. The server's own exhaustion stays its error."""
     bindings = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_project_for(project).skill_sources
     if not bindings:
         return ()
-    root = desktop_coding_root()
-    library = SkillLibraryService(root, CodeProjectStore(root))
+    library = library or desktop_skill_library()
     sources: list[TeamLayerSource] = []
     for binding in bindings:
         try:
@@ -244,7 +287,7 @@ def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayer
             if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
                 raise
             logger.warning(
-                "The catalog of team skill sources can't be read, so the Factory launch is refused",
+                "The catalog of team skill sources can't be read, so the Project's team skills can't be resolved",
                 extra={"event": "factory_team_sources_unreadable", "project_id": str(project.id),
                        "error_class": type(error).__name__},
             )
@@ -257,11 +300,9 @@ def team_layer_sources(*, session: Session, project: Project) -> tuple[TeamLayer
 
 
 def hosted_skill_runtime() -> SkillRuntimeResolver:
-    """The resolver over the desktop Code store's skill snapshots, where an engine agent's bundle goes too. It is
-    built on the store's folder rather than taken from ``get_coding_service``, which would start Code mode's
-    runtimes for a Claude Code launch."""
-    root = desktop_coding_root()
-    return SkillRuntimeResolver(SkillLibraryService(root, CodeProjectStore(root)))
+    """The resolver over the desktop Code store's skill snapshots (``desktop_skill_library``), where an engine
+    agent's bundle goes too."""
+    return SkillRuntimeResolver(desktop_skill_library())
 
 
 def resolve_plugin_skills(
@@ -396,17 +437,20 @@ def _join(*, session: Session, row: AskRow, work_item: WorkItem, pick: GoPick, s
 
 def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
     """An ask that names a Library page records its agent's go as that page's
-    update: the Start box's, or a hand-off's run again of that agent. Every
-    other hand-off's next-agent ask records each later agent's go, and a
-    coordinator's proposal records the go the user clicked on it. The Start
-    box and the coordinator's start card record Start work's and the
-    coordinator's go."""
+    update: the Start box's, or a hand-off's run again of that agent. A
+    hand-off ask the window opened, as the work item page's Start and the
+    ended card's Rerun and Start do, records the user's click on it as the
+    user's start. Every other hand-off's next-agent ask records each later
+    agent's go, and a coordinator's proposal records the go the user clicked
+    on it. The Start box and the coordinator's start card record Start work's
+    and the coordinator's go."""
     if row.update_page_id is not None:
         return "library_update"
     if row.note_continuation is not None and flow_agent == "coordinator":
         return "user"
     if row.handoff is not None:
-        return "flow_step"
+        # Auto never launches a hand-off's go (``approved_launch``), and only a click is the user's.
+        return "user" if row.source == "window" and row.go_by == "click" else "flow_step"
     proposal = proposal_of(row=row)
     if proposal is not None and proposal.proposed_by_session_id is not None:
         return "proposal"
@@ -596,7 +640,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
         proposal = Proposal.model_validate(row.proposal)
         if not _checkouts_ready(proposal, work_item):
             raise CheckoutChanged(row.opened_seq)
-    if row.handoff is not None or pick.harness == "codex_engine":
+    if row.handoff is not None or pick.harness in ("codex_engine", "anton"):
         from cowork.factory.worktrees import worktree_role_supported
 
         if not worktree_role_supported(flow_agent=pick.flow_agent):
@@ -624,7 +668,8 @@ def use_go_in_transaction(
     library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write (``go_write_in_transaction``) for a caller that publishes no project pages: a Codex
-    engine session's go, which ``approved_launch`` never lets launch the coordinator, so it creates none."""
+    engine session's go or an Anton agent's, which ``approved_launch`` never lets launch the coordinator, so it creates
+    none."""
     return go_write_in_transaction(
         session=session, request=request, memory_md=memory_md, extra_folders=extra_folders,
         library_folders=library_folders, auto_memory_directory=auto_memory_directory, released_asks=released_asks,
@@ -644,7 +689,7 @@ def go_write_in_transaction(
     ``auto_memory_directory`` is the Claude Code memory folder the caller read and checked before the write
     (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none.
     ``library_folders`` are every saved Library folder on this desktop, which the caller read before the write
-    (``standards.desktop_library_folders``); a Codex engine session's caller passes none."""
+    (``standards.desktop_library_folders``); a Codex engine session's caller and an Anton agent's pass none."""
     row, pick, work_item = approved_launch(session=session, request=request)
     proposal = proposal_of(row=row)
     if pick.flow_agent == "coordinator" and row.note_continuation is None:
@@ -745,6 +790,7 @@ def go_write_in_transaction(
     launched = append_in_transaction(session=session, event=SessionLaunching(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
+        harness_session_id=request.session_id if pick.harness == "anton" else None,
     ))
     if continues is not None:
         from cowork.factory.session_resume import mark_resume_confirmed_in_transaction
@@ -887,8 +933,9 @@ def fail_launch(
     abandoned_replacement: bool = False,
 ) -> None:
     """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
-    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A Claude
-    Code launch's skill snapshot goes once the cancellation commits, since every relaunch of a cancelled launch
+    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A go whose
+    work item is gone or closed (``go_item_closed``) keeps its answered ask, since no go on that item can start. A
+    Claude Code launch's skill snapshot goes once the cancellation commits, since every relaunch of a cancelled launch
     refuses (``relaunch._relaunch_in_transaction``).
 
     ``harnesses`` names the harnesses the caller launches: the launch-failed route's hosted tabs by default,
@@ -922,6 +969,10 @@ def fail_launch(
                 reopen = review is not None and review.state == "open"
             elif not active or db.get(FactoryHostedTab, session_id) is not None or db.get(FactoryHostedExit, session_id) is not None:
                 raise LaunchNotFound(session_id)
+            if launch.harness == "anton" and reason == "go_check_unanswered":
+                # A check that already committed owns the first turn. A lost HTTP answer
+                # must not turn that launch into a second chat or release its folders.
+                return
             # Only a Claude Code go resolves a snapshot here (``use_go_in_transaction``); an engine agent's belongs
             # to its Code task.
             snapshot_owned = launch.harness == "claude_code"
@@ -929,6 +980,11 @@ def fail_launch(
                 from cowork.factory.handoffs import current_flow_session
 
                 item = get_work_item_in_transaction(session=db, owner_user_id=go.user_id, work_item_id=go.work_item_id)
+                if launch.harness == "anton" and go.go_used_at is None:
+                    # Anton advanced the role when it bound the chat. Its first question
+                    # failed, so restore that handoff in the same write that reopens it.
+                    go.go_used_at = launch.at
+                    db.flush()
                 current = current_flow_session(session=db, item=item)
                 pending = go.go_used_at is None
                 reopen = item.state == "in_progress" and current == (go.session_id if pending else session_id)
@@ -943,6 +999,10 @@ def fail_launch(
                     col(AskRow.handoff).is_not(None), AskRow.state == "open",
                 )).all():
                     finish_in_transaction(session=db, row=dependent, state="withdrawn", source="sidecar", reason=reason)
+            if launch.harness == "anton":
+                from cowork.factory.anton_launch import discard_empty_anton_chat
+
+                discard_empty_anton_chat(session=db, session_id=session_id)
             append_in_transaction(session=db, event=SessionEnded(
                 user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
                 work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
@@ -964,7 +1024,8 @@ def fail_launch(
             withdraw_in_transaction(session=db, row=go, reason=reason)
             go.launch_session_id = None
         if (reopen and go.state == "answered" and go.decision == GO_DECISION and go.launch_session_id in (None, session_id)
-                and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)):
+                and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)
+                and not go_item_closed(session=db, row=go)):
             proposal = proposal_of(row=go)
             if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)

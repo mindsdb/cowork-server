@@ -202,13 +202,7 @@ GROUPS: list[ExpectedChange] = [
         reason="New allow: the base refused a Start request with no kind; at the head the draft exists and takes the "
                "PATCH, also once dropped, which Reopen returns to a Draft, and once dropped and reopened.",
         cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
-               for cell in _patch(state, [None], lambda kind: ("general", "pr_review", "title"))],
-    ),
-    ExpectedChange(
-        reason="Refusal moved: the base refused the Start request with no kind; the head refuses the null kind, as "
-               "on every draft (request_invalid).",
-        cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
-               for cell in _patch(state, [None], lambda kind: ("null",))],
+               for cell in _patch(state, [None], lambda kind: ("general", "pr_review", "title", "null"))],
     ),
     ExpectedChange(
         reason="Refusal moved: the base refused the Start request with no kind; the head refuses the Change to Fix my "
@@ -244,7 +238,8 @@ GROUPS: list[ExpectedChange] = [
     ),
     ExpectedChange(
         reason="State: the head fixed the pick when the agent after Start work started; a PATCH that changes no kind, "
-               "or a Change to Fix my PR that both refuse, keeps it fixed.",
+               "a null kind the head refuses as work_kind_fixed (the base: request_invalid), or a Change to Fix my PR "
+               "that both refuse, keeps it fixed.",
         cells=[*_patch("pick_next_started", PICKABLE, lambda kind: (kind, PR_FIX, "null", "title")),
                *_patch("pick_answer_started", ["general"], lambda kind: (kind, PR_FIX, "null", "title"))],
     ),
@@ -253,6 +248,28 @@ GROUPS: list[ExpectedChange] = [
                "work item whose kind isn't fixed (work_kind_fixed); only a dropped Draft takes one, as a Draft does.",
         cells=[*_patch("closed_pick", PICKABLE, lambda kind: (OTHER(kind), "pr_review")),
                *_patch("closed_no_kind", [None], lambda kind: (OTHER(kind), "pr_review"))],
+    ),
+    ExpectedChange(
+        reason="New allow (ENG-4780): the PATCH takes a null kind, which the base refused (request_invalid), so a "
+               "Draft no agent has started, also dropped or reopened, goes back to no kind, and a work item with no "
+               "kind keeps none.",
+        cells=[*(cell for state in ("draft", "closed_draft")
+                 for cell in _patch(state, [None, *(kind for kind in KINDS if kind != PR_FIX)], lambda kind: ("null",))),
+               *(cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
+                 for cell in _patch(state, [kind for kind in KINDS if kind != PR_FIX], lambda kind: ("null",))),
+               *_patch("start_work_no_kind", [None], lambda kind: ("null",)),
+               *_patch("closed_no_kind", [None], lambda kind: ("null",))],
+    ),
+    ExpectedChange(
+        reason="Refusal moved (ENG-4780): the base refused a null kind as request_invalid; the head refuses it as "
+               "work_kind_fixed once an agent started the work item or its kind is Fix my PR, since the kind then "
+               "decides the agents that follow.",
+        cells=[*(cell for state in ("draft", "closed_draft") for cell in _patch(state, [PR_FIX], lambda kind: ("null",))),
+               *(cell for state in ("start_work_fixed", "closed_fixed", "reopened_fixed")
+                 for cell in _patch(state, KINDS, lambda kind: ("null",))),
+               *(cell for state in ("closed_pick", "kind_next_started", "pick_next_waiting", "pick_signed_off",
+                                    "reopened_pick")
+                 for cell in _patch(state, PICKABLE, lambda kind: ("null",)))],
     ),
     # The go check.
     ExpectedChange(

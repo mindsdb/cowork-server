@@ -11,7 +11,7 @@ from sqlmodel import col, select
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ConversationEnded, SessionEnded
-from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH
+from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH
 from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WorkItemCreate, WorkKind, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item, start_work_item
@@ -263,6 +263,8 @@ async def test_later_gate_retains_user_default_independent_of_first_agent_overri
     opening = {"prefill": {"harness": "claude_code", "launch_mode": "own_login", "mode": "manual",
                            "model": "sonnet", "effort": "low", "ultracode": False}, "prefill_source": "user_default"}
     async with api as client:
+        removed = await client.delete(FACTORY_KIND_OF_WORK_PATH + "/general", headers=start_box.START)
+        assert removed.status_code == 204, removed.text
         path = start_box.FACTORY_WORK_ITEMS_PATH
         first = await client.post(path, headers=start_box.START, json={**body, "opening": opening, "work_kind": "general"})
         assert first.status_code == 201, first.text
@@ -393,6 +395,8 @@ async def test_later_gate_resolves_changed_project_model_using_original_harness(
                            "model": "old-project-model", "effort": None, "ultracode": False},
                "prefill_source": "project_default"}
     async with api as client:
+        removed = await client.delete(FACTORY_KIND_OF_WORK_PATH + "/general", headers=start_box.START)
+        assert removed.status_code == 204, removed.text
         path = start_box.FACTORY_WORK_ITEMS_PATH
         first = await client.post(path, headers=start_box.START, json={**body, "opening": opening, "work_kind": "general"})
         assert first.status_code == 201
@@ -461,6 +465,58 @@ async def test_draft_requires_a_person_and_sign_off_opens_one_successor(caller, 
         reopened = await web.post(path, headers=start_box.START)
         assert reopened.status_code == 201 and reopened.json()["gate_ask_id"] != following.ask_id
         assert asks(scope)[-1].summary == draft
+
+
+async def test_a_signed_off_agent_takes_no_second_sign_off_by_hand(caller, factory_work_item_project, api):
+    """Once the user signs the current agent off, the gate refuses another sign-off for it, even after Not now
+    on the ask its sign-off opened leaves nothing outstanding."""
+    item, scope, _, token, client = running(caller, factory_work_item_project, role="build", kind="docs")
+    path = f"/api/v1/factory/work-items/{item.id}/gate"
+    async with api as web:
+        first = await web.post(path, headers=start_box.START, json={"kind": "sign_off"})
+        assert first.status_code == 201, first.text
+        await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Checks pass")
+        sign_off, = asks(scope)
+        assert (sign_off.ask_id, sign_off.summary) == (first.json()["gate_ask_id"], "Checks pass")
+        signed = await web.post(f"/api/v1/factory/asks/{sign_off.ask_id}/answer", headers=start_box.START,
+                                json={"decision": "sign_off", "opened_seq": sign_off.opened_seq})
+        assert signed.status_code == 200, signed.text
+        for row in asks(scope):
+            if row.state == "open":
+                declined = await web.post(f"/api/v1/factory/asks/{row.ask_id}/answer", headers=start_box.START,
+                                          json={"decision": "not_now", "opened_seq": row.opened_seq})
+                assert declined.status_code == 200, declined.text
+        before = [(row.ask_id, row.state) for row in asks(scope)]
+        assert all(state == "answered" for _, state in before)
+
+        again = await web.post(path, headers=start_box.START, json={"kind": "sign_off"})
+        assert (again.status_code, again.json()) == (409, {"detail": "signed_off"})
+        assert [(row.ask_id, row.state) for row in asks(scope)] == before
+
+
+async def test_a_sign_off_sent_back_still_takes_an_empty_sign_off_by_hand(caller, factory_work_item_project, api):
+    """Only Sign off ends an agent's sign-offs. After Send back and Not now on the redo, the same agent's sign-off
+    by hand opens, and it shows none of the earlier draft."""
+    item, scope, _, token, client = running(caller, factory_work_item_project, role="start_work", kind="docs")
+    path = f"/api/v1/factory/work-items/{item.id}/gate"
+    async with api as web:
+        await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="The first draft")
+        sign_off, = asks(scope)
+        sent_back = await web.post(f"/api/v1/factory/asks/{sign_off.ask_id}/answer", headers=start_box.START,
+                                   json={"decision": "send_back", "opened_seq": sign_off.opened_seq, "note": "Shorter"})
+        assert sent_back.status_code == 200, sent_back.text
+        _, redo = asks(scope)
+        assert (redo.state, redo.handoff["redo_of"]) == ("open", sign_off.session_id)
+        declined = await web.post(f"/api/v1/factory/asks/{redo.ask_id}/answer", headers=start_box.START,
+                                  json={"decision": "not_now", "opened_seq": redo.opened_seq})
+        assert declined.status_code == 200, declined.text
+
+        opened = await web.post(path, headers=start_box.START, json={"kind": "sign_off"})
+        assert opened.status_code == 201, opened.text
+        *_, by_hand = asks(scope)
+        assert (by_hand.ask_id, by_hand.kind, by_hand.source, by_hand.summary) == (
+            opened.json()["gate_ask_id"], "sign_off", "window", "",
+        )
 
 
 async def test_old_successor_requires_approval_and_a_revised_draft_supersedes_a_declined_one(caller, factory_work_item_project, api):
