@@ -149,6 +149,12 @@ async def set_active_mindshub_workspace(
             status_code=status.HTTP_409_CONFLICT,
             detail="that workspace is archived",
         )
+    # Visible but view-only: MindsHub would refuse every turn's key there, so don't store it.
+    if target.can_use is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="read-only access to that workspace",
+        )
 
     await run_db(
         lambda session: unit_setting_service(session).upsert_setting(SETTING_KEY, body.workspace_id),

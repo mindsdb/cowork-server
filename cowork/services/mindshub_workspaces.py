@@ -42,8 +42,11 @@ class MindsHubWorkspace(BaseModel):
 
     ``role`` is the caller's own strongest standing on this workspace, which MindsHub
     derives per row. Unvalidated against a fixed set on purpose: MindsHub owns the
-    vocabulary (``manager`` / ``member`` today), and a value this repo does not
-    recognize should render as itself rather than fail the whole listing.
+    vocabulary (``manager`` / ``member`` / ``viewer`` today), and a value this repo does
+    not recognize should render as itself rather than fail the whole listing.
+
+    ``can_use`` is False on a workspace the caller may only view: no keys, no turns.
+    None (an older MindsHub that does not send it) counts as usable.
     """
 
     id: str
@@ -52,6 +55,7 @@ class MindsHubWorkspace(BaseModel):
     is_default: bool = False
     archived_at: Optional[str] = None
     role: str = ""
+    can_use: Optional[bool] = None
 
 
 class MindsHubWorkspaceListing(BaseModel):
@@ -149,7 +153,8 @@ def resolve_active(
     """
     if stored_id:
         for workspace in workspaces:
-            if workspace.id == stored_id:
+            # A pick the caller may now only view falls through, as MindsHub's own session pick does.
+            if workspace.id == stored_id and workspace.can_use is not False:
                 return workspace
     for workspace in workspaces:
         if workspace.is_default:
@@ -197,13 +202,14 @@ def selectable(
 
     Archiving stamps a date and changes nothing else, so MindsHub keeps returning an
     archived workspace in every listing and the filtering is the client's to do.
+    A workspace the caller may only view is left off too: no turn can run there.
     The active one stays on the list either way, so the row under the check can
     never vanish from beneath it. Matches the console's rule.
     """
     return [
         workspace
         for workspace in workspaces
-        if not workspace.archived_at or workspace.id == active_id
+        if workspace.id == active_id or (not workspace.archived_at and workspace.can_use is not False)
     ]
 
 
