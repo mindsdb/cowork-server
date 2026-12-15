@@ -12,9 +12,11 @@ from uuid import uuid4
 import pytest
 from sqlmodel import col, select
 
+from cowork.coding.skill_layers import pinned_manifest
 from cowork.coding.store import CodingStore
 from cowork.factory import anton_launch, engine_plan_go, engine_wrap_up, events
 from cowork.factory.contract import FACTORY_TRAY_REOPEN_PATH
+from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.event_stream import append_event
 from cowork.factory.input_contracts import EngineSubmission
 from cowork.factory.lineage import run_factory_migrations
@@ -144,6 +146,23 @@ def test_an_ended_engine_writer_reopens_at_the_composers_send_and_takes_the_note
                               submission=submission.model_copy(update={"launch_seq": later}))
 
 
+@pytest.mark.parametrize("harness", ["codex_engine", "anton"])
+def test_a_native_reopen_pins_the_skills_end_removed_and_its_launch_names_them(
+    *, factory_home, library_api, page, code, anton_installed, harness,
+):
+    """End agent removed the writer's skill snapshot, which the engine's saved skill roots and an Anton turn read, so
+    the reopen pins its agent's skills again, and its launch records the bundle an Anton turn verifies."""
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness=harness)
+    snapshot = hosted_skill_runtime().snapshots / WRITER
+    assert not snapshot.exists()
+    answer = proposed(client=library_api, page=page, harness=harness)
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    assert composer_send(client=library_api, send_id=answer["send_id"]).status_code == 200
+    _, digest = pinned_manifest(snapshot)
+    assert launches(db_uri=db_uri)[-1].skill_bundle_digest == digest
+
+
 def test_a_second_sends_reopen_goes_to_the_engine_writer_the_first_ones_reopen_brought_back(
     *, factory_home, library_api, page, code,
 ):
@@ -158,6 +177,9 @@ def test_a_second_sends_reopen_goes_to_the_engine_writer_the_first_ones_reopen_b
     # Code lets only a send whose go reopened the writer into the task End agent cancelled.
     waiting = EngineSubmission(launch_seq=reopen.seq, spans=[], tray_send_id=second["send_id"])
     assert not reopening_send(db_uri=db_uri, session_id=WRITER, submission=waiting)
+    # The running writer's skills stay as its reopen pinned them.
+    snapshot = hosted_skill_runtime().snapshots / WRITER
+    pinned = {path.relative_to(snapshot): path.stat().st_mtime_ns for path in snapshot.rglob("*")}
 
     delivered = composer_send(client=library_api, send_id=second["send_id"])
     assert delivered.status_code == 200, delivered.text
@@ -166,6 +188,7 @@ def test_a_second_sends_reopen_goes_to_the_engine_writer_the_first_ones_reopen_b
     with read_transaction(db_uri=db_uri) as db:
         assert db.get(AskRow, second["reopen"]["ask_id"]).go_used_at is not None
     assert stored(db_uri=db_uri, send_id=second["send_id"]).state != "proposed"
+    assert {path.relative_to(snapshot): path.stat().st_mtime_ns for path in snapshot.rglob("*")} == pinned
 
 
 def test_the_composers_send_reopens_nothing_without_the_users_go(*, factory_home, library_api, page, code):
@@ -177,6 +200,7 @@ def test_the_composers_send_reopens_nothing_without_the_users_go(*, factory_home
     assert len(launches(db_uri=db_uri)) == 1
     assert (stored(db_uri=db_uri, send_id=answer["send_id"]).state, row_state(db_uri=db_uri)) == ("proposed", "done")
     assert code.turns == []
+    assert not (hosted_skill_runtime().snapshots / WRITER).exists()
 
 
 def test_an_ended_anton_writer_reopens_with_the_send_queued_for_its_chat(

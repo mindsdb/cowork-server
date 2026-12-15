@@ -148,8 +148,8 @@ from cowork.factory.tray_message import (
 )
 from cowork.factory.tray_phantoms import end_phantom_turn, end_restored_turn
 from cowork.factory.tray_reopen import (
-    ReopenRefused, claim_reopen_go, open_reopen_ask, record_reopen_launch_in_transaction, reopen_of, take_branch_back,
-    withdraw_reopen,
+    ReopenRefused, claim_reopen_go, open_reopen_ask, pin_reopen_skills, record_reopen_launch_in_transaction, reopen_of,
+    take_branch_back, withdraw_reopen,
 )
 from cowork.factory.tray_turns import (
     NO_TYPING_READS,
@@ -1558,11 +1558,13 @@ def retry_send(
             return replay
         page_id, writer_id = saved.page_id, saved.session_id
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
+    skill_bundle_digest = None
     if reopen:
         try:
             take_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=writer_id)
         except ReopenRefused as refused:
             raise _reopen_refusal(refused) from None
+        skill_bundle_digest = pin_reopen_skills(db_uri=db_uri, owner=owner_user_id, session_id=writer_id)
     stale: list[str] = []
     native = False
     with write_transaction(db_uri=db_uri) as session:
@@ -1604,7 +1606,7 @@ def retry_send(
                 except ReopenRefused as refused:
                     raise _reopen_refusal(refused) from None
                 if writer_ended:
-                    record_reopen_launch_in_transaction(session=session, send=send)
+                    record_reopen_launch_in_transaction(session=session, send=send, skill_bundle_digest=skill_bundle_digest)
             recipient = _recipient(
                 session=session, page=page, to=to, screen=retry.screen,
                 selected_session_id=send.session_id if to == "coordinator" and not to_coordinator else None,

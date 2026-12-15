@@ -12,6 +12,7 @@ queue. A Codex · MindsHub or Anton writer reopens at the user's Send in its Cha
 running writer does, through the engine or the window's chat queue.
 """
 
+import logging
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
@@ -32,6 +33,8 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.tray_contracts import TrayReopen, TrayReopenGoAnswer
 from cowork.factory.write_path import read_transaction, write_transaction
+
+logger = logging.getLogger(__name__)
 
 #: Why a Proposed send's open go closed without a launch: the send left ``proposed`` another way.
 REOPEN_WITHDRAW_REASON = "send_moved_on"
@@ -197,19 +200,65 @@ def take_branch_back(*, db_uri: str, owner: str, session_id: str) -> None:
         raise ReopenRefused("branch_not_held") from None
 
 
-def record_reopen_launch_in_transaction(*, session: Session, send: LibraryTraySendRow) -> None:
+def pin_reopen_skills(*, db_uri: str, owner: str, session_id: str) -> str | None:
+    """Pin the skills of the ended Codex · MindsHub or Anton writer ``session_id`` again, before the write that
+    reopens it, while its Proposed send's go is recorded and unused. End removed the session's snapshot, which the
+    engine's saved ``skill_roots`` and an Anton turn's pinned skills read, so the reopen pins the skills a launch of
+    the same agent takes now, as the hosted reopen does (``launches.relaunch_plugin_skills``). Answers the bundle's
+    digest, which an Anton reopen's launch records, or None when nothing was pinned: for any other writer, or for
+    skills that can't be read now, which the reopened writer then runs without."""
+    from cowork.coding.skill_layers import SkillUnavailable, log_skill_unavailable, pinned_manifest
+    from cowork.factory.launches import GoRefused, TeamSourcesUnreadable, hosted_skill_runtime, launch_plugin_skills
+    from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
+
+    with read_transaction(db_uri=db_uri) as db:
+        latest = last_launch_state_in_transaction(session=db, session_id=session_id)
+        # A writer whose launch is still open runs with its skills, as after another send's reopen.
+        if (latest is None or latest[1] or latest[0].user_id != owner or latest[0].harness not in ("codex_engine", "anton")
+                or not reopen_go_recorded(session=db, owner=owner, session_id=session_id)):
+            return None
+        launch = latest[0]
+        try:
+            item = None if launch.work_item_id is None else get_work_item_in_transaction(
+                session=db, owner_user_id=owner, work_item_id=launch.work_item_id,
+            )
+        except WorkItemNotFound:
+            item = None
+        try:
+            launch_plugin_skills(
+                session=db, session_id=session_id, project_id=launch.project_id,
+                work_kind=item.work_kind if item is not None else None,
+                flow_agent=SessionLaunchingData.model_validate(launch.data).flow_agent, harness=launch.harness,
+            )
+            _, digest = pinned_manifest(hosted_skill_runtime().snapshots / session_id)
+        except (GoRefused, SkillUnavailable, TeamSourcesUnreadable, ValueError, OSError) as error:
+            if isinstance(error, SkillUnavailable):
+                log_skill_unavailable(error=error, session_id=session_id)
+            logger.warning(
+                "A reopened writer's skills could not be pinned again; it runs without them",
+                extra={"event": "factory_reopen_skills_unpinned", "session_id": session_id,
+                       "error_class": type(error).__name__},
+            )
+            return None
+    return digest
+
+
+def record_reopen_launch_in_transaction(*, session: Session, send: LibraryTraySendRow,
+                                        skill_bundle_digest: str | None = None) -> None:
     """Record the launch that reopens the ended Codex · MindsHub or Anton writer of ``send``, in the caller's write:
-    its last launch's picks again, as ``reopen``. The new launch moves the writer's row out of Ended, opens the
-    engine's next event window (``engine_events.record_engine_boundary``), and admits the send's delivery."""
+    its last launch's picks again, as ``reopen``, with the digest of the skills ``pin_reopen_skills`` pinned again,
+    which an Anton turn verifies. The new launch moves the writer's row out of Ended, opens the engine's next event
+    window (``engine_events.record_engine_boundary``), and admits the send's delivery."""
     latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
     assert latest is not None and not latest[1] and latest[0].harness in ("codex_engine", "anton")
     launch = latest[0]
     data = SessionLaunchingData.model_validate(launch.data).model_copy(update={"relaunch": "reopen"})
-    append_in_transaction(session=session, event=SessionLaunching(
+    reopened = append_in_transaction(session=session, event=SessionLaunching(
         user_id=launch.user_id, project_id=launch.project_id, session_id=send.session_id,
         work_item_id=launch.work_item_id, harness=launch.harness, harness_session_id=launch.harness_session_id,
         source="launcher", data=data,
     ))
+    reopened.row.skill_bundle_digest = skill_bundle_digest
 
 
 def _proposed_reopens(*, owner: str, session_id: str):
