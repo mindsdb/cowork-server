@@ -368,6 +368,14 @@ ZDR_RESTRICTED_USER_MESSAGE = (
     "Choose another model in Settings."
 )
 
+# The key belongs to a MindsHub workspace its owner may now only view (deny detail
+# `workspace_read_only`). Sent under GENERIC_TURN_ERROR_CODE with this copy: the renderer has
+# no card for it, and its generic card shows the message.
+WORKSPACE_READ_ONLY_USER_MESSAGE = (
+    "You can only view the MindsHub workspace this key belongs to, so it can't run models. "
+    "Ask a workspace Admin for access, or switch to another workspace."
+)
+
 # Every code that means "the turn died on the MODEL, and picking another one is
 # the remedy": the two legacy 403s, the live 404, and the admin model rule. They
 # share a renderer card; only its copy differs.
@@ -426,6 +434,7 @@ _REASON_RATE_LIMITED = "rate_limited"
 # so a client that reads only the reason still sees the same 403 as before.
 _DENY_DETAIL_MODEL_RESTRICTED = "model_restricted"
 _DENY_DETAIL_ZDR_RESTRICTED = "zdr_restricted"
+_DENY_DETAIL_WORKSPACE_READ_ONLY = "workspace_read_only"
 
 # Wire-level code for a transient provider incident that didn't clear within
 # anton's retry budget (ENG-673) — the model provider (or an upstream it depends
@@ -1560,6 +1569,10 @@ def _classify_turn_error(
         if model_info is not None and model_info[0] == ZDR_RESTRICTED_CODE and str(exc):
             return ZDR_RESTRICTED_CODE, str(exc)
         return ZDR_RESTRICTED_CODE, ZDR_RESTRICTED_USER_MESSAGE
+
+    # The key's owner may now only view its workspace: same origin rules, its own copy.
+    if _is_model_restricted(exc=exc, detail=_DENY_DETAIL_WORKSPACE_READ_ONLY):
+        return GENERIC_TURN_ERROR_CODE, WORKSPACE_READ_ONLY_USER_MESSAGE
 
     # Anton exhausted its rate-limit wait budget and re-raised with the code;
     # keep that verdict.

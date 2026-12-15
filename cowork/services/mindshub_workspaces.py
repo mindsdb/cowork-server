@@ -159,7 +159,9 @@ def resolve_active(
     for workspace in workspaces:
         if workspace.is_default:
             return workspace
-    return workspaces[0] if workspaces else None
+    # Never land on a view-only row when a usable one exists.
+    usable = [workspace for workspace in workspaces if workspace.can_use is not False]
+    return (usable or workspaces)[0] if workspaces else None
 
 
 def forget_stale_mindshub_workspace(*, org_id: str, user_id: str, workspace_id: str) -> None:

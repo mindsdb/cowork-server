@@ -3377,6 +3377,19 @@ def test_a_third_party_cannot_claim_zdr_ruled_out_the_model(carrier):
     assert result is None or result[0] != te.ZDR_RESTRICTED_CODE
 
 
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_view_only_workspace_names_itself_rather_than_an_unexpected_error(carrier):
+    exc = _restricted_failure(url=_minds_gateway_url(), carrier=carrier)
+    inner = exc.__cause__
+    if carrier == "header":
+        inner.response.headers["X-MindsHub-Deny-Detail"] = "workspace_read_only"
+    else:
+        inner.body["deny_detail"] = "workspace_read_only"
+    code, message = te.friendly_turn_error(exc)
+    assert code == te.GENERIC_TURN_ERROR_CODE
+    assert message == te.WORKSPACE_READ_ONLY_USER_MESSAGE
+
+
 def test_anton_zdr_error_keeps_its_copy_in_process():
     copy = "Zero data retention is on for your organization, so the model 'sonnet' isn't available."
     exc = _FakeModelErr(copy, "zdr_restricted", "sonnet")

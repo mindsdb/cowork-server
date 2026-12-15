@@ -1492,20 +1492,27 @@ def _provider_error_message(resp: httpx.Response) -> Optional[str]:
 _ZDR_RESTRICTED = "zdr_restricted"
 
 
+def _deny_detail(resp: httpx.Response) -> Optional[str]:
+    """MindsHub's deny detail on a 403, from the header or the body's ``error.deny_detail``."""
+    if resp.status_code != 403:
+        return None
+    header = resp.headers.get("X-MindsHub-Deny-Detail")
+    if header:
+        return header
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    err = data.get("error") if isinstance(data, dict) else None
+    detail = err.get("deny_detail") if isinstance(err, dict) else None
+    return detail if isinstance(detail, str) else None
+
+
 def _zdr_restricted(resp: httpx.Response) -> bool:
     """Whether MindsHub refused the model only because the org's ZDR rules out its provider.
 
     The key itself was accepted. Read from the deny-detail header or the body's ``deny_detail``."""
-    if resp.status_code != 403:
-        return False
-    if resp.headers.get("X-MindsHub-Deny-Detail") == _ZDR_RESTRICTED:
-        return True
-    try:
-        data = resp.json()
-    except Exception:
-        return False
-    err = data.get("error") if isinstance(data, dict) else None
-    return isinstance(err, dict) and err.get("deny_detail") == _ZDR_RESTRICTED
+    return _deny_detail(resp) == _ZDR_RESTRICTED
 
 
 # Auth-SHAPED provider messages: only the genuinely "your key is bad" phrasings.
@@ -1776,6 +1783,9 @@ async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
         # Under ZDR the free probe model is refused, but the key was accepted.
         if _zdr_restricted(r):
             return {"ok": True}
+        # A real key whose owner may only view its workspace: say so rather than "invalid".
+        if _deny_detail(r) == "workspace_read_only":
+            return {"ok": False, "error": _provider_error_message(r) or "This key's workspace is view-only for you"}
         if r.status_code in (401, 403):
             return {"ok": False, "error": "Invalid API key"}
         if 200 <= r.status_code < 300:
