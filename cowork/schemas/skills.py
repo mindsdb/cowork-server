@@ -1,8 +1,12 @@
+import re
 from datetime import datetime
 from enum import StrEnum
+from typing import get_args
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
+from cowork.factory.contract import PLUGIN_SKILL_NAME_PATTERN
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ResourceAttribution, SkillCapabilities
 
@@ -42,7 +46,55 @@ class AdaptationState(StrEnum):
     SOURCE_CHANGED = "source_changed"
 
 
-class SkillCreateRequest(CamelRequest):
+FACTORY_METADATA_FIELDS = {"factory_agents": "cowork.agents", "factory_requires": "cowork.requires"}
+_FACTORY_ROLES = {role.replace("_", "-") for role in get_args(FlowAgent)}
+
+
+class StoredFactorySkillFields(BaseModel):
+    """The skill's own declarations. An absent key can inherit from a lower layer."""
+
+    factory_agents: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    factory_requires: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class FactorySkillFields(StoredFactorySkillFields, CamelRequest):
+    """An omitted field keeps the stored value, null restores inheritance, and an empty
+    string clears the declaration. Validate edits, leaving earlier stored text readable."""
+
+    @field_validator("factory_agents")
+    @classmethod
+    def _agent_pairs(cls, value: str | None) -> str | None:
+        if value:
+            for pair in value.split(","):
+                role, _, slug = pair.partition(":")
+                if role.strip() not in _FACTORY_ROLES or not re.fullmatch(PLUGIN_SKILL_NAME_PATTERN, slug.strip()):
+                    raise ValueError("Use comma-separated role: skill pairs with a valid Factory role and skill name.")
+        return value
+
+    @field_validator("factory_requires")
+    @classmethod
+    def _skill_names(cls, value: str | None) -> str | None:
+        if value and any(not re.fullmatch(PLUGIN_SKILL_NAME_PATTERN, slug.strip()) for slug in value.split(",")):
+            raise ValueError("Use comma-separated Factory skill names.")
+        return value
+
+    def apply_to(self, metadata: dict[str, str]) -> bool:
+        changed = False
+        for field, key in FACTORY_METADATA_FIELDS.items():
+            if field not in self.model_fields_set:
+                continue
+            value = getattr(self, field)
+            if value == metadata.get(key):
+                continue
+            changed = True
+            if value is None:
+                metadata.pop(key)
+            else:
+                metadata[key] = value
+        return changed
+
+
+class SkillCreateRequest(FactorySkillFields):
     label: str
     name: str | None = None
     description: str | None = None
@@ -100,7 +152,7 @@ class SkillOwner(CamelResponse):
     is_owner: bool = False
 
 
-class SkillUpdateRequest(CamelRequest):
+class SkillUpdateRequest(FactorySkillFields):
     label: str | None = None
     name: str | None = None
     description: str | None = None
@@ -109,7 +161,7 @@ class SkillUpdateRequest(CamelRequest):
     projects: list[str] | None = None
 
 
-class SkillAdaptRequest(CamelRequest):
+class SkillAdaptRequest(FactorySkillFields):
     """POST /skills/{slug}/adapt: the caller's own version of the Factory
     built-in ``slug``, under its name (cowork.services.skill_adaptation).
     ``declarative`` is the whole body; a thin one starts with
@@ -150,7 +202,7 @@ class SkillEnabledForMeRequest(CamelRequest):
     enabled: bool
 
 
-class SkillResponse(CamelResponse):
+class SkillResponse(StoredFactorySkillFields, CamelResponse):
     id: str  # the slug
     label: str
     # get "name" (is the human-readable display name) from skill.display_name

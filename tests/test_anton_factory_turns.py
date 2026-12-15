@@ -18,6 +18,7 @@ from uuid import UUID
 import pytest
 from anton.core.llm.prompt_builder import SESSION_CONTEXT_MARKER, ChatSystemPromptBuilder
 from anton.core.session import ChatSession
+from anton.core.tools.recall_skill import handle_recall_skill
 from anton.core.tools.registry import ToolRegistry
 from anton.core.tools.tool_defs import CREATE_ARTIFACT_TOOL, GENERATE_ARTIFACT_TOOL, LIST_ARTIFACTS_TOOL
 from pydantic import SecretStr
@@ -28,10 +29,12 @@ from cowork.db.session import get_open_session
 from cowork.factory import anton_events, events
 from cowork.factory.anton_bridge import LIBRARY_REPORT_LINE, agent_scope, agent_tools
 from cowork.factory.anton_events import close_anton_hooks, register_anton_hooks
+from cowork.factory.anton_launch import AntonTooOld, AntonTurnWorkspace, installed_anton_version, verified_anton_skills
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.records import launch_pick
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.anton_harness import harness
 from cowork.services.conversations import ConversationService
 from cowork.streaming.buffer import FileStreamBuffer
@@ -78,7 +81,7 @@ def conversation_id(monkeypatch) -> str:
 
 
 async def _turn(conversation_id: str, *, tmp_path, interactive: bool = True,
-                before_build: Callable[[], object] | None = None):
+                before_build: Callable[[], object] | None = None, workspace: AntonTurnWorkspace | None = None):
     """The turn's ChatSessionConfig, as the real harness builds it for this chat in a turn the turn registry starts.
     ``before_build`` runs in the turn after the adapter read the chat's launch, before the harness builds the turn."""
     lifecycle = TurnLifecycle(interactive=interactive, harness="anton")
@@ -91,7 +94,9 @@ async def _turn(conversation_id: str, *, tmp_path, interactive: bool = True,
             with get_open_session() as db:
                 service = ConversationService(ScopedSession(db, LOCAL_SCOPE))
                 conversation = service.get_conversation(UUID(conversation_id))
-                built = await harness.AntonHarness()._build_chat_session(conversation, interactive=interactive)
+                built = await harness.AntonHarness()._build_chat_session(
+                    conversation, interactive=interactive, factory_workspace=workspace,
+                )
             config.set_result(built.session)
         except Exception as error:
             config.set_exception(error)
@@ -115,13 +120,13 @@ async def _dispatch(config, name: str, arguments: dict):
     return await registry.dispatch_tool(None, name, arguments)
 
 
-def _launch(*, db_uri: str, session_id: str, work_item_id: str | None = None) -> None:
+def _launch(*, db_uri: str, session_id: str, work_item_id: str | None = None, flow_agent: FlowAgent | None = None) -> None:
     """Launch the chat's Anton agent: a Start work agent on ``work_item_id``, or the coordinator with none."""
     pick = events.HarnessPick(harness="anton", model="m", mode="manual")
     append_event(db_uri=db_uri, event=events.SessionLaunching(
         user_id="user", project_id="project", session_id=session_id, harness_session_id=session_id,
         work_item_id=work_item_id, harness="anton", source="launcher",
-        data=events.SessionLaunchingData(name="Anton", flow_agent="start_work" if work_item_id else "coordinator",
+        data=events.SessionLaunchingData(name="Anton", flow_agent=flow_agent or ("start_work" if work_item_id else "coordinator"),
                                          model="m", mode="manual", launch=launch_pick(launched=pick),
                                          started_by="user"),
     ))
@@ -136,6 +141,87 @@ async def test_a_composer_chat_turn_gets_no_factory_tool_and_no_line(factory_sto
 
     assert _factory_tools(config) == set()
     assert LIBRARY_REPORT_LINE not in config.system_prompt_context.suffix
+
+
+async def _recall(config, skill):
+    result = await handle_recall_skill(ChatSession(config), {"label": skill})
+    return result if isinstance(result, str) else result.content
+
+
+async def test_factory_skill_recall_uses_the_pinned_helper_after_resume(factory_store, conversation_id, tmp_path, monkeypatch):
+    from cowork.coding.skill_layers import SkillLayers
+    from cowork.coding.skill_runtime import resolve_factory_graph
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.factory.launches import hosted_skill_runtime
+    from cowork.services.skills import SkillService
+    from tests.test_factory_skill_layers import skill_md, write
+
+    label = "release-helper"
+    settings = get_app_settings()
+    monkeypatch.setattr(settings.skill, "root_dir", str(tmp_path / "library"))
+    monkeypatch.setattr(settings.coding, "root_dir", str(tmp_path / "coding"))
+    monkeypatch.setattr(harness, "links_apply_to", lambda _: False)
+
+    def pin_and_edit():
+        own = SkillService(LOCAL_SCOPE)
+        write(own.root / "coordinator", text=skill_md(name="coordinator", claims="coordinator",
+                                                      metadata={"cowork.requires": label}))
+        helper = write(own.root / label, text=skill_md(name=label, claims=None, body="Record the original release."))
+        graph = resolve_factory_graph(work_kind=None, flow_agent="coordinator", harness="anton", layers=SkillLayers(own=own))
+        hosted_skill_runtime().resolve(conversation_id, None, factory_graph=graph)
+        helper.write_text(skill_md(name=label, claims=None, body="Record the edited release."))
+
+    await asyncio.to_thread(pin_and_edit)
+
+    ordinary = await _turn(conversation_id, tmp_path=tmp_path)
+    assert "Record the edited release." in await _recall(ordinary, label)
+    for _ in range(2):
+        _launch(db_uri=factory_store, session_id=conversation_id)
+        config = await _turn(conversation_id, tmp_path=tmp_path)
+        assert "Record the original release." in await _recall(config, label)
+        assert config.settings.skills_extra_roots.index(harness.HOST_SKILLS_DIR) < next(
+            i for i, root in enumerate(config.settings.skills_extra_roots) if root.name == "factory-skills"
+        )
+
+
+async def test_anton_build_recalls_its_pinned_role_helpers_and_native_tools(factory_store, conversation_id, tmp_path, monkeypatch):
+    from cowork.coding.skill_layers import SkillLayers, pinned_manifest
+    from cowork.coding.skill_runtime import resolve_factory_graph
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.factory.launches import hosted_skill_runtime
+    from cowork.services.skills import SkillService
+    from tests.test_factory_skill_layers import skill_md, write
+
+    try:
+        installed_anton_version()
+    except AntonTooOld as error:
+        pytest.skip(f"Anton writer workspaces require a capable runtime ({error.problem}).")
+    settings = get_app_settings()
+    monkeypatch.setattr(settings.skill, "root_dir", str(tmp_path / "library"))
+    monkeypatch.setattr(settings.coding, "root_dir", str(tmp_path / "coding"))
+    own = SkillService(LOCAL_SCOPE)
+    write(own.root / "feature", text=skill_md(name="feature", claims="feature", metadata={"cowork.agents": "build: build-alt"}))
+    write(own.root / "build-alt", text=skill_md(name="build-alt", claims=None, metadata={"cowork.requires": "build-helper"},
+                                                 body="Use the selected Build role."))
+    helper = write(own.root / "build-helper", text=skill_md(name="build-helper", claims=None, body="Use the original helper."))
+    graph = await asyncio.to_thread(resolve_factory_graph, work_kind="feature", flow_agent="build", harness="anton",
+                                    layers=SkillLayers(own=own))
+    runtime = hosted_skill_runtime()
+    await asyncio.to_thread(runtime.resolve, conversation_id, None, factory_graph=graph)
+    _, digest = pinned_manifest(runtime.snapshots / conversation_id)
+    folder = tmp_path / "writer"
+    folder.mkdir()
+    _launch(db_uri=factory_store, session_id=conversation_id, work_item_id="item", flow_agent="build")
+    for resumed in (False, True):
+        if resumed:
+            helper.write_text(skill_md(name="build-helper", claims=None, body="The helper was edited."))
+        pinned = verified_anton_skills(conversation_id, digest)
+        workspace = AntonTurnWorkspace(folders=(folder,), ports={}, flow_agent="build", pinned_skills=pinned)
+        config = await _turn(conversation_id, tmp_path=tmp_path, workspace=workspace)
+        assert "Use the selected Build role." in await _recall(config, "build-alt")
+        assert "Use the original helper." in await _recall(config, "build-helper")
+        assert "request_credentials" in await _recall(config, "connect-datasource")
+        assert "# Anton pull requests" in await _recall(config, "anton-git-pr")
 
 
 async def test_a_work_item_agents_turn_gets_its_tools_and_the_line_on_a_line_of_its_own(

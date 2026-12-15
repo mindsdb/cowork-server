@@ -49,6 +49,7 @@ timeout never follows a committed launch.
 
 import logging
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, NamedTuple
@@ -78,6 +79,7 @@ from cowork.factory.contract import (
     RelaunchIntent,
     RelaunchRefusal,
     RelaunchRequest,
+    PLUGIN_SKILLS_MAX,
     RestorableTab,
     RestorableTabs,
     SessionIdText,
@@ -90,7 +92,7 @@ from cowork.factory.launch_frame import agent_frame, launch_part_label, with_fra
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.launches import (
-    TeamSourcesUnreadable, hosted_skill_runtime, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
+    GoRefused, TeamSourcesUnreadable, hosted_skill_runtime, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
     skill_refusal_headers, unique_launch_name,
 )
 from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
@@ -98,7 +100,7 @@ from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
 from cowork.factory.notifier import notifier_for
-from cowork.factory.otlp_store import sideload_locked
+from cowork.factory.otlp_store import skill_switches
 from cowork.factory.project_extra_folders import launch_extra_folders
 from cowork.factory.records import (
     has_recorded_conversation_in_transaction, latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
@@ -366,13 +368,13 @@ def restorable_tabs(*, db_uri: str, owner: str, include_stopped: bool = False) -
             tab, projection = newest.tab, newest.projection
             if tab is None or projection is None:
                 continue
-            inspect_only = include_stopped and launch.harness == "claude_code" and projection.state == "stopped"
+            inspect_only = include_stopped and projection.state == "stopped"
             if _refusal(intent="resume" if inspect_only else "restore", newest=newest) is not None:
                 continue
             empty = not has_recorded_conversation_in_transaction(
                 session=db, session_id=tab.tab_id, conversation=tab.harness_session_id,
             )
-            if inspect_only and (empty or tab.launch_seq != launch.seq):
+            if inspect_only and launch.harness == "claude_code" and (empty or tab.launch_seq != launch.seq):
                 continue
             flow_agent = newest.data.flow_agent
             item = _work_item(session=db, owner=owner, work_item_id=launch.work_item_id)
@@ -385,7 +387,7 @@ def restorable_tabs(*, db_uri: str, owner: str, include_stopped: bool = False) -
                 ),
                 state=projection.state, interrupted_step=projection.interrupted_on_restore, tab_open=tab.tab_open, pid=tab.pid,
                 project_id=launch.project_id, launch_mode=tab.launch_mode if launch.harness == "claude_code" else None,
-                conversation_empty=empty, inspect_only=inspect_only,
+                conversation_empty=empty, inspect_only=inspect_only, cwd=tab.cwd, worktree=tab.worktree,
                 claude_config_dir=tab.claude_config_dir if launch.harness == "claude_code" and tab.launch_seq == launch.seq else None,
                 harness_session_id=tab.harness_session_id, harness=launch.harness,
             ))
@@ -455,13 +457,12 @@ class _Relaunched(NamedTuple):
 
     answer: RelaunchAnswer
     withdrawn: list[str]
-    resolved_skills: bool
     created_page_ids: list[str]
 
 
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
-    memory_md: str, extra_folders: list[str], auto_memory_directory: str | None,
+    memory_md: str, extra_folders: list[str], auto_memory_directory: str | None, rollback: ExitStack,
 ) -> _Relaunched:
     """The relaunch's write. ``auto_memory_directory`` is the Claude Code memory folder ``relaunch`` read and
     checked before the write."""
@@ -510,7 +511,6 @@ def _relaunch_in_transaction(
                          and handoffs.hosted_plan_approved(session=session, tab=tab, plan=plan))
     pick = projection.pick
     name = projection.name
-    resolved_skills = False
     if item is not None and launch_name_held_in_transaction(
         session=session, user_id=launch.user_id, project_id=launch.project_id, name=name, session_id=session_id,
     ):
@@ -553,6 +553,42 @@ def _relaunch_in_transaction(
                 session=session, owner_user_id=launch.user_id, project_id=launch.project_id, project_label=label,
                 at=datetime.now(UTC),
             )
+    locked, plugin_enabled = skill_switches(session=session, user_id=launch.user_id)
+    files = []
+    next_offset = None
+    role = None
+    role_available = True
+    # Current go receipts describe what this agent actually launched with. A tab's working
+    # directory alone cannot tell whether a historical Codex launch installed any skills.
+    expected_digest = launch.skill_bundle_digest
+    launched.row.skill_bundle_digest = ""
+    if expected_digest or (expected_digest is None and (not codex or tab.worktree is not None)):
+        try:
+            # The files the agent launched with, though its skills changed since.
+            skills = relaunch_plugin_skills(
+                session=session, session_id=session_id, project_id=launch.project_id,
+                work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
+                harness=launch.harness, namespace_requires=not codex and not locked,
+                expected_digest=expected_digest, reopen_ended=request.intent == "reopen" and newest.ended_by_user,
+            )
+        except GoRefused as error:
+            raise RelaunchRefused(status_code=error.status_code, detail=error.detail, headers=error.headers) from error
+        except SkillUnavailable as error:
+            # Raised inside the write, so the relaunch records nothing.
+            log_skill_unavailable(error=error, session_id=session_id)
+            raise RelaunchRefused(
+                status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error),
+            ) from error
+        except TeamSourcesUnreadable as error:
+            raise RelaunchRefused(status_code=409, detail="team_sources_unreadable") from error
+        if skills is not None:
+            if skills.resolved_afresh:
+                rollback.callback(hosted_skill_runtime().cleanup, session_id)
+            launched.row.skill_bundle_digest = skills.digest
+            role = skills.bundle.agent_skill
+            role_available = plugin_enabled is not False and (role is None or any(entry.name == role for entry in skills.bundle.skills))
+            files = skills.skills
+            next_offset = PLUGIN_SKILLS_MAX if len(skills.bundle.skills) > PLUGIN_SKILLS_MAX else None
     shared = RelaunchAnswerFields(
         session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
@@ -563,6 +599,7 @@ def _relaunch_in_transaction(
         memory_md=with_standards(
             memory_md=memory_md if codex else with_frame(agent_frame(
                 item=item, flow_agent=started.flow_agent, harness="claude_code",
+                skill_slug=role, namespace_skill=not locked, skill_available=role_available,
                 part_label=launch_part_label(session=session, session_id=session_id),
             ), memory_md),
             standards=launch_standards(session=session), flow_agent=started.flow_agent,
@@ -570,11 +607,9 @@ def _relaunch_in_transaction(
         # Only Claude Code has a memory folder setting, as at the go.
         auto_memory_directory=None if codex else auto_memory_directory,
         extra_folders=extra_folders,
-        # Codex's resume loads no plugin. Claude Code's skills resolve last, below, so a relaunch that rolls back
-        # holds their snapshot by then.
-        plugin_skills=[],
+        plugin_skills=files, plugin_skills_next=next_offset,
         tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
-        sideload_locked=sideload_locked(session=session, user_id=launch.user_id),
+        sideload_locked=locked, factory_plugin_enabled=plugin_enabled if not codex else None,
     )
     if codex:
         conversation = None if start_line is not None else tab.harness_session_id
@@ -591,23 +626,8 @@ def _relaunch_in_transaction(
         )
     else:
         assert tab.harness_session_id is not None
-        try:
-            # The files the agent launched with, though its skills changed since.
-            skills = relaunch_plugin_skills(
-                session=session, session_id=session_id, project_id=launch.project_id,
-                work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
-            )
-        except SkillUnavailable as error:
-            # Raised inside the write, so the relaunch records nothing.
-            log_skill_unavailable(error=error, session_id=session_id)
-            raise RelaunchRefused(
-                status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error),
-            ) from error
-        except TeamSourcesUnreadable as error:
-            raise RelaunchRefused(status_code=409, detail="team_sources_unreadable") from error
-        resolved_skills = skills.resolved_afresh
         answer = ClaudeRelaunchAnswer(
-            **(dict(shared) | {"plugin_skills": skills.skills}), harness="claude_code",
+            **dict(shared), harness="claude_code",
             harness_session_id=tab.harness_session_id, launch_mode=launch_mode,
             claude_config_dir=tab.claude_config_dir if tab.launch_mode == launch_mode == "own_login" else None,
             project_id=launch.project_id if "mindshub" in (launch_mode, tab.launch_mode) else None,
@@ -620,7 +640,7 @@ def _relaunch_in_transaction(
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
         )
     return _Relaunched(
-        answer=answer, withdrawn=withdrawn, resolved_skills=resolved_skills, created_page_ids=created_page_ids,
+        answer=answer, withdrawn=withdrawn, created_page_ids=created_page_ids,
     )
 
 
@@ -669,23 +689,16 @@ def relaunch(
         if launch.harness == "claude_code" else None
     )
     extra_folders = launch_extra_folders(db_uri=db_uri, project_id=launch.project_id, besides=own_folders)
-    relaunched: _Relaunched | None = None
-    try:
-        with writer_lock(db_uri=db_uri):
-            with write_transaction(db_uri=db_uri) as db:
-                relaunched = _relaunch_in_transaction(
-                    session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                    memory_md=memory_md, extra_folders=extra_folders, auto_memory_directory=auto_memory_directory,
-                )
-                # Raised inside the write, so it rolls back.
-                if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
-                    raise RelaunchRefused(status_code=503, detail="relaunch_late")
-    except BaseException:
-        # The write rolled back, so no launch holds a snapshot it resolved; one it read back stays the agent's.
-        if relaunched is not None and relaunched.resolved_skills:
-            hosted_skill_runtime().cleanup(session_id)
-        raise
-    assert relaunched is not None
+    with writer_lock(db_uri=db_uri), ExitStack() as rollback:
+        with write_transaction(db_uri=db_uri) as db:
+            relaunched = _relaunch_in_transaction(
+                session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
+                memory_md=memory_md, extra_folders=extra_folders, auto_memory_directory=auto_memory_directory,
+                rollback=rollback,
+            )
+            if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
+                raise RelaunchRefused(status_code=503, detail="relaunch_late")
+        rollback.pop_all()
     notifier_for(db_uri=db_uri).publish()
     publish_new_pages_after(db_uri=db_uri, page_ids=relaunched.created_page_ids, after_response=after_response)
     if relaunched.withdrawn:

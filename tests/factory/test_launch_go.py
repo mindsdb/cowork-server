@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import yaml
 from sqlmodel import SQLModel
 
 from cowork import app_secret
@@ -252,6 +253,19 @@ def plant_repository_facts(store: Store, *, add_resources) -> None:
     facts.write_text("- Run uv sync --locked before pytest.\n- The parser tests need Python 3.13.\n")
 
 
+def assert_inline_builtin(skill: dict) -> None:
+    """Only the requirements in a packaged skill acquire Claude's plugin prefix."""
+    original = (BUILTIN_SKILLS_DIR / skill["name"] / "SKILL.md").read_text(encoding="utf-8")
+    _, header, body = original.split("---", 2)
+    _, given, given_body = skill["markdown"].split("---", 2)
+    expected = yaml.safe_load(header)
+    metadata = expected.get("metadata", {})
+    if refs := metadata.get("cowork.requires"):
+        metadata["cowork.requires"] = ", ".join("cowork-factory:" + name.strip() for name in refs.split(","))
+    assert yaml.safe_load(given) == expected
+    assert (given_body, skill["files"]) == (body, [])
+
+
 async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store, factory_home):
     plant_memory(store)
     recorded_go(store)
@@ -270,12 +284,12 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
             "auto_memory_directory": None,
             "extra_folders": [],
-            "plugin_skills": [{
-                "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
-                "files": [],
-            } for name in ("start-work", "findings-format")],
+            "plugin_skills": answer["plugin_skills"],
             "sideload_locked": False,
         }
+        assert [skill["name"] for skill in answer["plugin_skills"]] == ["start-work", "findings-format"]
+        for skill in answer["plugin_skills"]:
+            assert_inline_builtin(skill)
         memory = answer["memory_md"]
         # The agent's frame opens memory.md, before every memory slot.
         assert memory.startswith(start_work_frame(store) + "\n\n")
@@ -795,7 +809,7 @@ async def test_a_yes_bundles_your_skill_in_place_of_the_built_in(store):
         "name": "start-work",
         # Without Claude Code's switch, and with the built-in's requirement the skill leaves out.
         "markdown": "---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: start-work\n"
-                    "  cowork.requires: findings-format\n---\nMy way to start.\n",
+                    '  cowork.requires: "cowork-factory:findings-format"\n---\nMy way to start.\n',
         # The bundle's own file first, which the plugin's file cap never drops.
         "files": [
             {"path": "replaced/built-in.md",
@@ -898,9 +912,7 @@ async def test_a_linked_folder_of_yours_leaves_the_go_the_built_in(store, tmp_pa
     async with _client() as client:
         response = await check(client, session_id=_session())
     assert response.status_code == 200, response.text
-    assert response.json()["plugin_skills"][0]["markdown"] == (BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md").read_text(
-        encoding="utf-8",
-    )
+    assert_inline_builtin(response.json()["plugin_skills"][0])
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX modes, enforced for non-root")
@@ -974,9 +986,7 @@ async def test_a_managed_skill_that_cant_go_in_refuses_until_the_person_turns_it
         response = await check(client, session_id=_session())
     if turned_off:
         assert response.status_code == 200, response.text
-        assert response.json()["plugin_skills"][0]["markdown"] == (
-            BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md"
-        ).read_text(encoding="utf-8")
+        assert_inline_builtin(response.json()["plugin_skills"][0])
         return
     assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
     assert refused_skill(response=response) == {ERROR_SKILL_HEADER: "start-work", ERROR_SKILL_LAYER_HEADER: "managed"}

@@ -18,7 +18,7 @@ from sqlmodel import Session, col, select
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import RuleItem
-from cowork.factory.contract import GUIDANCE_MAX_BYTES, LIBRARY_MAX_BODY_BYTES
+from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, STANDARD_MAX_BYTES
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.library import save_body_blob, suspected_writer
@@ -835,7 +835,7 @@ def save_standard(
         body = text.encode("utf-8")
     except UnicodeEncodeError as error:
         raise AskError(status_code=422, body={"detail": "invalid_argument"}) from error
-    if len(body) > GUIDANCE_MAX_BYTES:
+    if len(body) > STANDARD_MAX_BYTES:
         raise StandardTooLarge(size=len(body))
     at = datetime.now(UTC)
     store = StandardsStore()
