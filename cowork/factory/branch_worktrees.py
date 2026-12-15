@@ -242,7 +242,9 @@ def _stop_and_transfer(*, session: Session, db_uri: str, trees: Sequence[Factory
     if holder.holder_session_id:
         current = session.get(FactorySessionRow, holder.holder_session_id)
         if current and current.projection["state"] == "idle":
-            claim_stop(session, current, request=StopRequest(session_id=current.session_id), ready_only=False, at=datetime.now(UTC))
+            # The incoming agent's go takes the folders, so the sidecar asks for this Stop, not the user.
+            claim_stop(session, current, request=StopRequest(session_id=current.session_id), ready_only=False,
+                       at=datetime.now(UTC), requested_by="sidecar")
             if current.projection["state"] != "stopped":
                 raise _held(holder, "holder_changed")
     for tree in trees:

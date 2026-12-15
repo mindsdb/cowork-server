@@ -437,17 +437,20 @@ def _join(*, session: Session, row: AskRow, work_item: WorkItem, pick: GoPick, s
 
 def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
     """An ask that names a Library page records its agent's go as that page's
-    update: the Start box's, or a hand-off's run again of that agent. Every
-    other hand-off's next-agent ask records each later agent's go, and a
-    coordinator's proposal records the go the user clicked on it. The Start
-    box and the coordinator's start card record Start work's and the
-    coordinator's go."""
+    update: the Start box's, or a hand-off's run again of that agent. A
+    hand-off ask the window opened, as the work item page's Start and the
+    ended card's Rerun and Start do, records the user's click on it as the
+    user's start. Every other hand-off's next-agent ask records each later
+    agent's go, and a coordinator's proposal records the go the user clicked
+    on it. The Start box and the coordinator's start card record Start work's
+    and the coordinator's go."""
     if row.update_page_id is not None:
         return "library_update"
     if row.note_continuation is not None and flow_agent == "coordinator":
         return "user"
     if row.handoff is not None:
-        return "flow_step"
+        # Auto never launches a hand-off's go (``approved_launch``), and only a click is the user's.
+        return "user" if row.source == "window" and row.go_by == "click" else "flow_step"
     proposal = proposal_of(row=row)
     if proposal is not None and proposal.proposed_by_session_id is not None:
         return "proposal"

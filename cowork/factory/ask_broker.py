@@ -255,7 +255,9 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
             **scope, source=source, at=at, data=AskAnsweredData(
                 **receipt, decision=row.decision, answered_in=row.answered_in,
                 waited_seconds=row.waited_seconds, answer_chars=row.answer_chars, pick=pick, memory_level=row.memory_level,
-                work_kind=row.proposal["work_kind"] if opening else None, approved=approved, **(opening or {}),
+                work_kind=row.proposal["work_kind"] if opening else None, approved=approved,
+                # The mark the answer just stored on the hand-off, so the event carries its cause.
+                continue_line=bool((row.handoff or {}).get("continue_line")), **(opening or {}),
             ),
         )
     elif state == "withdrawn":

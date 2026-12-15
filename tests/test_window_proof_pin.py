@@ -251,6 +251,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
     ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",
     ("/api/v1/factory/work-items/{work_item_id}/gate", ("POST",)): "open the hand-off or sign-off for the current agent",
+    ("/api/v1/factory/work-items/{work_item_id}/next-agent", ("POST",)): (
+        "open the person's Start for the next agent or the current one again, settling an ended agent's card"
+    ),
     ("/api/v1/factory/work-items", ("POST",)): "create a work item and authorize its first agent",
     ("/api/v1/factory/work-items/{work_item_id}/done", ("POST",)): (
         "close the person's work item, withdraw its held asks and discard its approved local work"

@@ -19,6 +19,7 @@ from cowork.dev_setup import run_dev_setup
 from cowork.factory import anton_events, anton_launch, launch_routes
 from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, anton_turn_workspace
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH
+from cowork.factory.handoff_answers import NextAgentRefused, NextAgentRequest, open_next_agent
 from cowork.factory.models import (
     AskRow, FactoryBranchLease, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
     FactoryWorktree,
@@ -44,7 +45,7 @@ from tests.factory.test_anton_events import AntonTurnDriver
 from tests.factory.test_engine_launch import _prepare
 from tests.factory.test_handoff_answers import _answer, _branch_start, _gate, _only_card, _set_state, _start_item
 from tests.factory.test_handoff_engine_roles import prepare
-from tests.factory.test_launch_go import DESKTOP, WINDOW, check
+from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, check
 from tests.factory import test_writer_relaunch
 from tests.factory.test_standards import TEXTS, _expected, _headings, _save_all
 from tests.factory.test_start_box import PICK, START
@@ -355,6 +356,41 @@ async def test_review_takes_an_idle_anton_writers_checkout_and_releases_its_port
                 assert session_ports(session=db, session_id=review) == observed[review].ports
         with read_transaction(db_uri=db_uri) as db:
             assert not session_ports(session=db, session_id=review)
+
+
+async def test_the_work_item_pages_start_waits_for_an_anton_gos_first_question(
+    api, body, starts, factory_home, repository, monkeypatch,
+):
+    """An Anton go advances the work item when it binds the chat, and counts as used only once the agent saves its
+    first question. Until then the page's Start answers that a Start is pending, not that the item has no agent."""
+    db_uri = factory_home.db_uri
+    build = str(uuid4())
+
+    def page_start(item_id, flow_agent):
+        try:
+            return open_next_agent(db_uri=db_uri, owner=OWNER, work_item_id=item_id,
+                                   request=NextAgentRequest(flow_agent=flow_agent)).created
+        except NextAgentRefused as refused:
+            return refused.body.error
+
+    during = {}
+
+    async def send(*, turn, ui_locale):
+        for agent in ("build", "review"):
+            during[agent] = await asyncio.to_thread(page_start, item, agent)
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    async with api as client:
+        item, _ = await _start_item(client, body, "feature")
+        await _gate(client, item)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=starts)).status_code == 200
+        assert (await prepare(client, card, build)).status_code == 200
+        go = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go({"proposal_ask_id": card.ask_id}, build))
+        assert go.status_code == 200, go.text
+    assert during == {"build": "go_pending", "review": "go_pending"}
+    assert await asyncio.to_thread(page_start, item, "build") == "agent_running"
+    assert await asyncio.to_thread(page_start, item, "review") is True
 
 
 async def test_first_send_that_ends_before_its_question_reopens_start_for_one_explicit_retry(

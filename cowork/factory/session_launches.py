@@ -131,6 +131,15 @@ def owes_start_line(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) ->
     return data.replaces is not None and trust_step_in_place(launch=launch, tab=tab)
 
 
+def started_no_agent(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
+    """Whether no agent ran in the Codex tab launch ``launch``, with ``tab`` the session's hosted-tab row: the launch
+    still owes the agent its go's start line (``owes_start_line``), or desktop main ran Codex's trust step in place
+    of the process the launch asked for (``trust_step_in_place``). Unless End agent ended the launch
+    (``ended_by_user_in_transaction``), the user's Start again or Resume of the session starts or resumes the
+    agent, so a run again of it would start a second agent beside it."""
+    return owes_start_line(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
+
+
 def start_lines_owed_in_transaction(*, session: Session, rows: Collection[SessionRow]) -> set[str]:
     """The sessions among ``rows`` whose newest launch, the one each row names in ``launch_seq``, owes the agent
     its go's start line (``owes_start_line``), read in the caller's transaction. Only a Codex tab's row can be

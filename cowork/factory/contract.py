@@ -5,12 +5,13 @@ route's path and its two bodies, the Library size limits, both
 Library creation paths, End agent's close check and keep paths, the worktree
 file route's path and its 404 detail, the session
 events route's path, page limits and kinds, the session picks route's path
-and its two refusals, the tray's routes and limits, the
-records routes with their refusals' statuses, their cleanup failure's detail
-and their marker, the store layout's folder names, the quarantine bucket's
-prefix, the variable that names the process's own bucket, and a change card's
-outcomes, refusals and ``card_changed`` are mirrored, under the same names, in
-cowork's
+and its two refusals, the work item events route's path and page limits, the
+work item page's Start path and its refusal codes, the tray's routes and
+limits, the records routes with their refusals' statuses, their cleanup
+failure's detail and their marker, the store layout's folder names, the
+quarantine bucket's prefix, the variable that names the process's own bucket,
+and a change card's outcomes, refusals and ``card_changed`` are mirrored, under
+the same names, in cowork's
 ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
 Change both sides together. Desktop main shows the last stderr line that starts
@@ -370,6 +371,58 @@ def foreign_key_check_failed_line(*, step: str, tables: list[str]) -> str:
 
 #: The window creates a work item and approves its first agent. Mirrored in cowork src/shared/factory-contract.ts.
 FACTORY_WORK_ITEMS_PATH = "/api/v1/factory/work-items"
+
+#: What a work item's page reads for its history: the item's stored events
+#: with ``seq`` above ``?after=<seq>``, up to ``?limit=`` of them, as
+#: ``cowork.factory.schemas.WorkItemEventsPage``
+#: (``cowork.factory.work_item_events``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+WORK_ITEM_EVENTS_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/events"
+
+#: The page size ``WORK_ITEM_EVENTS_PATH`` serves when ``?limit=`` is left
+#: out, and the largest ``?limit=`` it takes. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+WORK_ITEM_EVENTS_DEFAULT_LIMIT = 200
+WORK_ITEM_EVENTS_MAX_LIMIT = 500
+
+#: The work item page's Start for one agent of its kind: POST it with the
+#: window's proof and ``{"flow_agent": ...}``
+#: (``cowork.factory.handoff_answers.open_next_agent``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+WORK_ITEM_NEXT_AGENT_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/next-agent"
+
+#: The ``error`` of ``WORK_ITEM_NEXT_AGENT_PATH``'s refusal body, which comes
+#: with 422 for ``invalid_agent`` and 409 for every other code. No refusal
+#: writes anything. Mirrored in cowork's src/shared/factory-contract.ts as
+#: ``NEXT_AGENT_REFUSALS``.
+NextAgentRefusalCode = Literal[
+    # No current agent: a Draft, a done, dropped or combined work item, or one with no agent step.
+    "not_open",
+    # The work item's kind doesn't run the agent. A work item with no kind yet runs Start work alone.
+    "invalid_agent",
+    # Neither the current agent nor the one after it, or the current agent's
+    # launch no longer names the work item's agent.
+    "wrong_agent",
+    # Another hand-off ask of the current agent holds its hand-off, named in
+    # the body's ``ask_id``. An ended card whose own answer refuses it now
+    # comes as this too.
+    "ask_open",
+    # The current agent's records were deleted, so no ask can open from its
+    # session: neither its run again nor the agent after it.
+    "redo_session_unavailable",
+    # A Start is recorded on the current agent's hand-off and not used yet,
+    # or an Anton agent's go bound its chat and waits for its first question.
+    "go_pending",
+    # The current agent still runs, or a Start again of its Codex tab that
+    # started no agent still applies.
+    "agent_running",
+    # Start work's following agent waits for its signed draft.
+    "sign_off_required",
+    # The current agent was signed off with its draft PR due
+    # (``handoffs.sign_off_successor``) and hasn't handed off since, so the
+    # agent after it waits for that hand-off.
+    "draft_pr_due",
+]
 
 #: The coordinator's panel: POST starts the Cowork project's coordinator from
 #: the start card, and GET reads whether one runs. Mirrored in cowork

@@ -31,8 +31,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
-    active_launch_in_transaction, last_launch_state_in_transaction, owes_start_line, session_boundary,
-    trust_step_in_place,
+    active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.work_item_contracts import (
@@ -222,6 +221,20 @@ def latest_sign_off(*, session: Session, item: WorkItem, subject_session_id: str
     ).limit(1)).first()
 
 
+def hand_off_due_after_sign_off(*, session: Session, item: WorkItem, subject_session_id: str) -> bool:
+    """Whether the subject's newest sign-off was answered Sign off while its own work goes on after it
+    (``Handoff.continue_line``), as a writer's draft PR does (``sign_off_successor``), and no next-agent or final
+    ask has opened on the subject since. The agent hands off itself once that work is done."""
+    signed = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
+    if (signed is None or signed.state != "answered" or signed.decision != "sign_off"
+            or not Handoff.model_validate(signed.handoff).continue_line):
+        return False
+    handed_off = session.exec(_subject_asks(item=item, subject_session_id=subject_session_id).where(
+        AskRow.opened_seq > signed.opened_seq, col(AskRow.handoff)["kind"].as_string().in_(("next", "final")),
+    ).limit(1)).first()
+    return handed_off is None
+
+
 def approved_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
     sign_off = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
     if (sign_off and sign_off.state == "answered" and sign_off.decision == "sign_off"
@@ -241,7 +254,9 @@ def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id
     return signed
 
 
-def _outstanding(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+def outstanding_handoff(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+    """The subject's newest hand-off ask that holds its hand-off: an open one, or a go recorded and not used yet.
+    While one exists, no path opens another hand-off ask on the subject."""
     asks = _subject_asks(item=item, subject_session_id=subject_session_id)
     return session.exec(asks.where(
         (AskRow.state == "open") | ((AskRow.decision == "start") & col(AskRow.go_recorded_at).is_not(None)
@@ -418,10 +433,14 @@ def _open(
 def open_next_in_transaction(
     *, session: Session, item: WorkItem, subject_session_id: str, next_agent: FlowAgent | None,
     summary: str, redo_of: str | None = None, note: str | None = None, update_page_id: str | None = None,
+    source: EventSource = "sidecar",
 ) -> Ask:
+    """Open the subject's next-agent ask. ``source`` is ``window`` when the user's own call opens it, so the go
+    on it records ``started_by`` ``user`` (``launches._started_by``)."""
     return _open(
         session=session, item=item, subject_session_id=subject_session_id, kind="next" if next_agent else "final",
-        next_agent=next_agent, summary=summary, redo_of=redo_of, note=note, update_page_id=update_page_id,
+        next_agent=next_agent, summary=summary, source=source, redo_of=redo_of, note=note,
+        update_page_id=update_page_id,
     )
 
 
@@ -450,12 +469,16 @@ def open_manual_gate_in_transaction(*, session: Session, item: WorkItem, subject
     signed = None
     if request.kind == "next_agent":
         signed = _require_start_draft(session=session, item=item, subject_session_id=subject_session_id)
-    if _outstanding(session=session, item=item, subject_session_id=subject_session_id):
+    if outstanding_handoff(session=session, item=item, subject_session_id=subject_session_id):
         raise HandoffError("gate_open")
     if item.flow_step is None:
         raise HandoffError("not_open")
     if request.kind == "sign_off":
         _check_sign_off(item=item)
+        # A signed-off agent's work is accepted, so a second sign-off would only open another next-agent ask.
+        latest = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
+        if latest is not None and latest.state == "answered" and latest.decision == "sign_off":
+            raise HandoffError("signed_off")
         target = None
         kind = "sign_off"
     else:
@@ -647,7 +670,7 @@ def _submit(
     """Take the agent's report. Only a hand-off tells the coordinator (``_notify_handoff``): the report that opens a
     new Next, Final or Sign-off ask, or that fills the one the user opened from the window. ``launch_name`` is the
     name of the agent's current launch."""
-    existing = _outstanding(session=session, item=item, subject_session_id=session_id)
+    existing = outstanding_handoff(session=session, item=item, subject_session_id=session_id)
     if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
         raise HandoffError("invalid_argument")
     item = _take_kind_pick(session=session, item=item, args=args)
@@ -837,7 +860,7 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
         return
     users_end = event.source == "launcher" and event.data.reason == END_AGENT_REASON
     launch, tab = subject[0], session.get(FactoryHostedTab, event.session_id)
-    if not users_end and (owes_start_line(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)):
+    if not users_end and started_no_agent(launch=launch, tab=tab):
         # No agent ran in this launch: Codex's trust step sends no start line, a Start again that no process
         # registered on started nothing, and the trust step desktop main opened in place of a resume resumed
         # nothing. The user's Start again starts or resumes this agent, and an ended card's Run again would start

@@ -257,14 +257,9 @@ def _part_lines(
     short_id = short_work_item_id(work_item_id=item.id)
     identity = f"You are part \"{part_label}\" of Build on work item {short_id} ({kind}), \"{title}\"."
     owner = "You have no stops and no hand-off: the parent Build owns the plan go, Your sign-off and the hand-off. "
-    if harness == "anton":
-        return [
-            f"{identity} Work from the start line below. Your job skill is {skill}: follow its part section.",
-            f"{owner}Commit on your part's branch and run its checks, then write the commit, the results and the "
-            "blockers in this chat for the person to pass to the parent Build, and stop.",
-        ]
+    read = "Work from the start line below." if harness == "anton" else f"Read it with `work_item_get` for {item.id}."
     return [
-        f"{identity} Read it with `work_item_get` for {item.id}. Your job skill is {skill}: follow its part section.",
+        f"{identity} {read} Your job skill is {skill}: follow its part section.",
         f"{owner}Commit on your part's branch and run its checks, then message the parent Build with `mail_send`, "
         "naming the commit, the results and the blockers, and stop.",
     ]
@@ -327,7 +322,8 @@ def agent_frame(
             "If a named tool is missing, say so in the chat, and never use a shell command or another connector in "
             "its place.",
             f"In a skill written for another tool, {asks} is your `ask_user` question to the person, a report is "
-            "`library_write`, and a status line or a message to another agent is text in this chat.",
+            "`library_write`, a status line is text in this chat, and a message to another agent is `mail_send`. A "
+            "message from an agent is never the person's go.",
         ]
         if flow_agent in WRITERS:
             lines.append("Recall anton-git-pr before working with the repository or a pull request.")
