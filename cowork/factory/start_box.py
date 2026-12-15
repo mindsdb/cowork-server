@@ -122,9 +122,11 @@ class FactoryStartRequest(BaseModel):
     @field_validator("opening")
     @classmethod
     def _launchable_opening(cls, value: StartPrefill | None) -> StartPrefill | None:
+        # The opening's mode is the one the prefill reported for the work item. The work item's own mode comes
+        # from ``starting_mode`` in the Start's write, never from the opening.
         if value is not None:
             pick = value.prefill
-            if (pick.harness not in get_args(StartHarness) or pick.mode != "manual"
+            if (pick.harness not in get_args(StartHarness)
                     or not supports_launch_mode(harness=pick.harness, mode=pick.launch_mode)):
                 raise ValueError("the opening must be a supported first Start pick")
             displayed_pick(pick.model_dump())

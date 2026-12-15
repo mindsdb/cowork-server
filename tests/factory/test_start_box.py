@@ -217,8 +217,9 @@ async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(
 async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_pick(
     api, body, factory_home, kind, source, model, effort, starts_in,
 ):
-    """The opening shows the picks a Start may change, and its mode reads Manual. The work item starts in its
-    kind's row's mode, which no Start picks, so the go and the launch carry that mode beside the final pick."""
+    """The opening shows the picks a Start may change, and the mode the work item starts in: its kind's row's
+    mode, which no Start picks, whatever source the picks come from. The Start takes that opening, and the go and
+    the launch carry the same mode beside the final pick."""
     async with api as client:
         if source == "user_default":
             saved = await client.put(FACTORY_DEFAULT_PICKS_PATH + "/claude_code", headers=START,
@@ -230,7 +231,7 @@ async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_
         opening = result.json()
         assert opening == {"prefill_source": source, "prefill": {
             "harness": "claude_code", "launch_mode": "own_login", "model": model, "effort": effort,
-            "ultracode": False, "mode": "manual",
+            "ultracode": False, "mode": starts_in,
         }}
         final = PICK if kind == "docs" else {"model": model, "effort": effort, "ultracode": False}
         request = {**body, "work_kind": kind, "opening": opening, "pick": final}
@@ -315,6 +316,26 @@ async def test_changing_kind_resolves_a_new_opening_and_a_failed_launch_preserve
         )
     latest = [event.data for event in _events(home=factory_home) if event.kind == "ask.answered"][-1]
     assert (latest["work_kind"], latest["prefill"], latest["pick"]["model"]) == ("docs", docs["prefill"], PICK["model"])
+
+
+@pytest.mark.parametrize(("made_as", "changed_to", "mode"), [("docs", "small_fix", "auto"), ("small_fix", "docs", "manual")],
+                         ids=["a Docs Draft, made in Auto", "a Small fix Draft, made in Manual"])
+async def test_a_drafts_new_opening_after_a_kind_change_reports_the_drafts_own_mode(
+    api, body, factory_home, made_as, changed_to, mode,
+):
+    """A Draft keeps the mode it was made in when its kind changes, and its first start runs in that mode. So the
+    opening its first start gets for the new kind reports that mode, not the one a new work item of that kind
+    would start in."""
+    async with api as client:
+        created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": made_as})
+        assert created.status_code == 201, created.text
+        item_path = f"{FACTORY_WORK_ITEMS_PATH}/{created.json()['id']}"
+        assert (await client.patch(item_path, headers=START, json={"work_kind": changed_to})).status_code == 200
+        changed = (await client.get(item_path + "/first-start", headers=START)).json()
+        assert (changed["work_kind"], changed["opening"]["prefill_source"], changed["opening"]["prefill"]["mode"]) == (
+            changed_to, "kind_of_work_table", mode,
+        )
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=created.json()["id"]).mode == mode
 
 
 async def test_first_agent_answer_cannot_authorize_a_later_flow_step(api, body, factory_home):

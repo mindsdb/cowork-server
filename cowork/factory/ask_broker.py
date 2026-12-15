@@ -450,11 +450,23 @@ def open_proposal_from(
     ).limit(1)).first()
 
 
-def reopen_launch_ask(*, session: Session, row: AskRow, reason: str | None, proposal: Proposal | None = None) -> None:
+def reopen_launch_ask(
+    *, session: Session, row: AskRow, reason: str | None, proposal: Proposal | None = None,
+) -> str | None:
     """Publish the actionable card again. A retry requires a new Start click. A hand-off's go that a
     coordinator proposal's card recorded reopens that card too, with the user's harness, payer, model, effort
     and Ultracode, unless the coordinator has proposed the agent again since. Each card keeps its own
-    start line."""
+    start line.
+
+    A go Auto recorded wrote "Started" into its work item's Auto decision log, so the same write adds the line
+    that says the agent did not start, and why (``auto_mode.log_auto_not_started_in_transaction``). Answers that
+    log's page id for the caller to publish once its write commits, or None. A caller that publishes none leaves
+    the page to publish at its next read."""
+    auto_log_page_id = None
+    if row.go_by == "auto":
+        from cowork.factory.auto_mode import log_auto_not_started_in_transaction
+
+        auto_log_page_id = log_auto_not_started_in_transaction(session=session, row=row, reason=reason)
     routed = session.get(AskRow, row.go_proposal_ask_id) if row.go_proposal_ask_id else None
     # Older go records can omit pick fields. Keep the card's stored values for those.
     picked = {key: value for key, value in (row.go_pick or {}).items()
@@ -503,6 +515,7 @@ def reopen_launch_ask(*, session: Session, row: AskRow, reason: str | None, prop
     ):
         kept = Proposal.model_validate({**routed.proposal, **picked})
         reopen_launch_ask(session=session, row=routed, reason=reason, proposal=kept)
+    return auto_log_page_id
 
 
 def submitted_sign_off(*, row: AskRow) -> bool:

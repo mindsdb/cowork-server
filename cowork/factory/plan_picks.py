@@ -28,7 +28,7 @@ import logging
 import re
 
 from collections.abc import Collection
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import func
@@ -89,9 +89,22 @@ def suggested_in_plan(*, plan: str | None) -> PlanRestart | None:
     return PlanRestart(effort=effort, ultracode=found["ultracode"].lower() == "on")
 
 
-def plan_picks(*, session: Session, row: AskRow) -> PlanPicks | None:
+class SuggestPicksRead(Protocol):
+    """A read of the person's "Suggest each agent's picks" in the caller's transaction, as ``suggests_picks``
+    answers it, or None when the setting can't be read."""
+
+    def __call__(self, *, session: Session) -> bool | None: ...
+
+
+def suggests_picks(*, session: Session) -> bool:
+    """The person's "Suggest each agent's picks", read in the caller's transaction. A read that fails raises."""
+    return work_settings_in_transaction(session=session).suggest_picks
+
+
+def plan_picks(*, session: Session, row: AskRow, suggest: bool) -> PlanPicks | None:
     """The rows of ``row``, a Claude Code agent's own open plan ask, or None when its agent's picks take no save
-    now, since an approval that changed a row would then be refused (``hold_plan_go_in_transaction``)."""
+    now, since an approval that changed a row would then be refused (``hold_plan_go_in_transaction``).
+    ``suggest`` is the person's "Suggest each agent's picks": with it off, the rows show no suggestion."""
     if row.session_id is None or not picks_take_a_save(db=session, owner=row.user_id, session_id=row.session_id):
         return None
     tab = session.get(FactoryHostedTab, row.session_id)
@@ -104,7 +117,7 @@ def plan_picks(*, session: Session, row: AskRow) -> PlanPicks | None:
         ))
     except ValidationError:
         running = None
-    suggested = suggested_in_plan(plan=row.plan) if work_settings_in_transaction(session=session).suggest_picks else None
+    suggested = suggested_in_plan(plan=row.plan) if suggest else None
     return PlanPicks(
         running_effort=running, running_ultracode=SessionLaunchingData.model_validate(launch.data).ultracode,
         suggested_effort=suggested.effort if suggested else None,

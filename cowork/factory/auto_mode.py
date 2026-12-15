@@ -36,6 +36,7 @@ from cowork.factory import handoffs
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, WindowAnswer, hook_plan
 from cowork.factory.ask_records import AskQuestion, AutoAnswer, Handoff, HookMatch, proposal_of
 from cowork.factory.contract import StartHarness
+from cowork.factory.events import END_AGENT_REASON
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick, engine_task_mode
 from cowork.factory.library import LibraryError, append_auto_decision, auto_log_value
@@ -43,7 +44,9 @@ from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.permission_contracts import engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.kind_pick_contract import StartPrefill
-from cowork.factory.plan_picks import plan_go_held, plan_picks, suggested_restart
+from cowork.factory.plan_picks import (
+    SuggestPicksRead, plan_go_held, plan_picks, suggested_restart, suggests_picks,
+)
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.suggested_picks import runs_on_mindshub
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
@@ -55,6 +58,22 @@ AUTO_SIGN_OFF_AGENTS: frozenset[FlowAgent] = frozenset({"build", "debug", "revie
 
 #: The 409 ``reason`` of an answer marked ``by_auto`` that isn't the one Auto gives the ask now.
 AUTO_DECLINED = "auto_declined"
+
+#: Why a next-agent ask opened again: Auto recorded its go, and the work item went back to Manual before the go
+#: launched (``launches.reopen_changed_permission``). The card names no reason for it, and Auto leaves an ask that
+#: opened again to the user.
+GO_MODE_CHANGED = "mode_changed"
+
+#: Why a start Auto recorded did not happen, as its decision log says it, by the reason its ask opened again.
+#: Every other reason is a launch that failed (``contract.LaunchFailedReason``).
+_NOT_STARTED_BECAUSE: dict[str, str] = {
+    GO_MODE_CHANGED: "the work item went back to Manual",
+    "permission_changed": "its permission settings changed",
+    "repositories_changed": "the work item's repositories changed",
+    "work_kind_changed": "the work item's kind of work changed",
+    END_AGENT_REASON: "it was ended while it started",
+}
+_LAUNCH_FAILED_BECAUSE = "its launch failed"
 
 _HARNESS_LABELS: dict[str, str] = {"claude_code": "Claude · MindsHub", "codex_engine": "Codex · MindsHub"}
 
@@ -180,7 +199,9 @@ def _held_plans(*, session: Session, row: AskRow) -> list[AskRow]:
     return [plan for plan in others if plan_go_held(row=plan)]
 
 
-def _plan(*, session: Session, row: AskRow, handoff: Handoff | None) -> AutoAnswer | None:
+def _plan(
+    *, session: Session, row: AskRow, handoff: Handoff | None, suggest_picks: SuggestPicksRead,
+) -> AutoAnswer | None:
     if hook_plan(row=row):
         # The plan of Build, Debug or Review itself, not its subagent's dialog and not another agent's plan mode.
         launch = _asker_launch(session=session, row=row)
@@ -193,7 +214,12 @@ def _plan(*, session: Session, row: AskRow, handoff: Handoff | None) -> AutoAnsw
         # user's, or an approval here would send it on to Code in the process the restart was to replace.
         if any(plan.opened_seq > launch.seq for plan in held):
             return None
-        picks = plan_picks(session=session, row=row)
+        suggest = suggest_picks(session=session)
+        # The setting decides whether the plan's suggestion restarts the agent, so a plan whose setting can't be
+        # read waits on the user.
+        if suggest is None:
+            return None
+        picks = plan_picks(session=session, row=row, suggest=suggest)
         restart = suggested_restart(picks=picks) if picks is not None else None
         # One restart per agent: a plan that names another effort each time would otherwise restart it without end.
         if restart is not None and held:
@@ -244,10 +270,13 @@ def _auto_item(*, session: Session, row: AskRow) -> WorkItem | None:
 
 def auto_answer(
     *, session: Session, row: AskRow, claude_skips_asks: SkipsAsksRead = claude_mindshub_skips_asks,
+    suggest_picks: SuggestPicksRead = suggests_picks,
 ) -> AutoAnswer | None:
     """The answer Auto gives ``row`` as it stands in the caller's transaction, or None for an ask that waits on
     the user. ``claude_skips_asks`` reads a Project's hosted Claude settings: the file itself for an answer's
-    write, and a snapshot's one read of it, which the card's own mark of those settings shows too."""
+    write, and a snapshot's one read of it, which the card's own mark of those settings shows too.
+    ``suggest_picks`` reads the person's "Suggest each agent's picks": the setting itself for an answer's write,
+    where a read that fails raises, and a snapshot's one read of it, which answers None when it fails."""
     item = _auto_item(session=session, row=row)
     if item is None:
         return None
@@ -261,7 +290,7 @@ def auto_answer(
     if row.kind == "sign_off":
         return _sign_off(row=row, handoff=handoff)
     if row.kind == "plan_review":
-        return _plan(session=session, row=row, handoff=handoff)
+        return _plan(session=session, row=row, handoff=handoff, suggest_picks=suggest_picks)
     if row.kind == "question":
         return _question(row=row)
     return None
@@ -354,6 +383,31 @@ def log_auto_undelivered_in_transaction(*, session: Session, row: AskRow) -> str
     try:
         item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
         line = f"{_asker_label(session=session, row=row, item=item)} did not receive that answer."
+        return append_auto_decision(
+            session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
+            title=f"Auto decision log: {item.title}", line=line, summary=line, at=datetime.now(UTC),
+        )
+    except (LibraryError, WorkItemNotFound):
+        return None
+
+
+def log_auto_not_started_in_transaction(*, session: Session, row: AskRow, reason: str | None) -> str | None:
+    """Add to the work item's Auto decision log that the agent of ``row``'s go, which Auto recorded, did not
+    start, and why, in the caller's write that opens the ask again or records the go's failed launch. ``reason``
+    is the reason the ask opens again with, or the launch's ``LaunchFailedReason``.
+
+    The log is append-only, so its "Started" line stays and this line follows it. A go a click recorded wrote no
+    line, so it gets none here. Answers the log's page id for the caller to publish once its write commits, or
+    None when there is no line to add or the log takes none: the ask's own record still says how the start
+    ended. The line holds no value an agent wrote, so nothing in it goes through ``auto_log_value``."""
+    proposal = proposal_of(row=row)
+    if row.go_by != "auto" or proposal is None or row.work_item_id is None:
+        return None
+    because = _NOT_STARTED_BECAUSE.get(reason or "", _LAUNCH_FAILED_BECAUSE)
+    # The agent the "Started" line named (``_decision_line``).
+    line = f"{FLOW_AGENT_LABELS[proposal.flow_agent]} did not start, because {because}."
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
         return append_auto_decision(
             session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
             title=f"Auto decision log: {item.title}", line=line, summary=line, at=datetime.now(UTC),

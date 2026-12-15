@@ -1,6 +1,7 @@
 """A Claude Code writer's own plan ask: the effort and Ultracode it shows, an approval that holds the agent so its
 process starts again on other picks, and the start again that carries out that approval."""
 
+import logging
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,8 +10,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from pydantic import JsonValue
-from sqlalchemy import event
+from pydantic import JsonValue, ValidationError
+from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 
 from cowork.capability_tokens import CapabilityRecord
@@ -32,7 +34,9 @@ from cowork.factory.session_launches import launch_scope
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent
+from cowork.factory.work_settings import SUGGEST_PICKS_SETTING
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.models.setting import Setting
 from tests.factory.claude_hook_driver import LaunchedAgent
 from tests.factory.test_auto_mode import _log, _set_mode
 from tests.factory.test_claude_agent_view import CONVERSATION, START, at
@@ -40,7 +44,7 @@ from tests.factory.test_claude_dialog_asks import QUESTIONS, VERSION, hook_answe
 from tests.factory.test_claude_dialog_takeover import PlanCall, _transcript_path, _write_transcript
 from tests.factory.test_claude_hook_decisions import PLAN, _decision
 from tests.factory.test_hosted_tab_relaunch import Agent, exited, relaunch, signed_in, spawned  # noqa: F401
-from tests.factory.test_launch_go import START_HEADERS, WINDOW, Store, _client, store  # noqa: F401
+from tests.factory.test_launch_go import BEARER, START_HEADERS, WINDOW, Store, _client, store  # noqa: F401
 
 SUGGESTION = "Suggested for the build: effort high, Ultracode on."
 BODY = "# Plan\n\n1. Split the parser.\n2. Keep the cookie read."
@@ -729,6 +733,65 @@ async def test_auto_approves_only_the_plan_of_the_work_items_current_agent(store
         assert _log(store, store.work_item_id) == []
         # The person's own click still answers the earlier agent's plan.
         assert (await answer(client, left_open, HELD)).status_code == 200
+
+
+def _refused_value(store: Store) -> None:
+    """Store a "Suggest each agent's picks" that the settings' own model refuses, as a hand edit of the database
+    could, so every read of the person's two Factory settings fails."""
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.add(Setting(key=SUGGEST_PICKS_SETTING, value="sometimes"))
+
+
+def _settings_table_gone(store: Store) -> None:
+    """Move the app's settings table away, so its read fails as the read of a table that can't be opened does."""
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.exec(text("ALTER TABLE settings RENAME TO settings_moved"))
+
+
+#: Each way the read of the person's Factory settings fails.
+UNREADABLE_WORK_SETTINGS = [
+    ("a stored value the settings refuse", _refused_value),
+    ("the settings table can't be read", _settings_table_gone),
+]
+
+
+@pytest.mark.parametrize("unreadable", [case for _, case in UNREADABLE_WORK_SETTINGS],
+                         ids=[name for name, _ in UNREADABLE_WORK_SETTINGS])
+async def test_a_plan_whose_settings_cant_be_read_shows_no_suggestion_and_waits_on_the_person(
+    store, tmp_path, caplog, unreadable,
+):
+    """The same open plan of Build on a work item in Auto. With a working read of the person's "Suggest each
+    agent's picks", its card shows the plan's suggestion and Auto's answer. When that read fails, the snapshot
+    still serves the Inbox: the plan's card opens on what the process runs at, with no suggestion and no answer
+    from Auto, so the plan waits on the person, and the snapshot logs the failure once. The answer's route reads
+    the setting itself, so Auto's approval stays refused while that read fails."""
+    async with _client() as client:
+        writer = await _auto_writer(client, store, tmp_path)
+        wait = writer.plan(at(3))
+        ask_id = newest_ask(writer).ask_id
+        running = PlanPicks(running_effort=RUNNING_EFFORT, running_ultracode=False)
+        working = card(writer, ask_id)
+        assert (working.plan_picks, working.auto) == (
+            running.model_copy(update={"suggested_effort": "high", "suggested_ultracode": True}), AUTO_RESTART,
+        )
+        unreadable(store)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="cowork.factory.snapshot"):
+            served = await client.get("/api/v1/factory/state", headers=BEARER)
+            # The card's rows and Auto's answer each need the setting, and the snapshot reads it once.
+            warned = [record.levelno for record in caplog.records if record.name == "cowork.factory.snapshot"]
+        assert warned == [logging.WARNING]
+        assert served.status_code == 200, served.text
+        plan, = [ask for ask in served.json()["open_asks"] if ask["ask_id"] == ask_id]
+        # The snapshot leaves out an ``auto`` that is None.
+        assert (PlanPicks.model_validate(plan["plan_picks"]), "auto" in plan) == (running, False)
+        # The answer's route raises the read's own error, as the transport hands a 500 to the test.
+        with pytest.raises((ValidationError, OperationalError)):
+            await answer(client, ask_id, AUTO_HELD)
+        row = newest_ask(writer)
+        assert (row.state, row.sent_at, HookMatch.model_validate(row.hook_match).held) == ("open", None, False)
+        assert not wait.response.done()
+        assert _log(store, store.work_item_id) == []
 
 
 async def test_autos_approval_is_in_the_decision_log_before_the_agent_gets_it(store, tmp_path, monkeypatch):

@@ -55,6 +55,7 @@ from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Harness, Proposal, proposal_of
+from cowork.factory.auto_mode import GO_MODE_CHANGED, log_auto_not_started_in_transaction
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
     ERROR_SKILL_HEADER,
@@ -91,7 +92,9 @@ from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
-from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
+from cowork.factory.library import (
+    AfterResponse, create_project_pages_in_transaction, publish_new_pages_after, publish_pending_page,
+)
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.notifier import notifier_for
@@ -570,6 +573,13 @@ def _checkouts_ready(proposal: Proposal, item: WorkItem) -> bool:
     return bool(branch_ready) and proposal_matches_checkouts(proposal, item)
 
 
+def _publish_auto_log(*, db_uri: str, page_id: str | None) -> None:
+    """Publish the line a write that just committed added to a work item's Auto decision log: the start Auto
+    recorded did not happen (``reopen_launch_ask``)."""
+    if page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=page_id)
+
+
 def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
     """Give an approval from an older build a fresh card for its current checkouts."""
     with write_transaction(db_uri=db_uri) as db:
@@ -581,13 +591,9 @@ def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> No
         if _checkouts_ready(proposal, item):
             return
         proposal = proposal.model_copy(update={"repositories": item.repositories, "branch": item.branch})
-        reopen_launch_ask(session=db, row=row, reason="repositories_changed", proposal=proposal)
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason="repositories_changed", proposal=proposal)
     notifier_for(db_uri=db_uri).publish()
-
-
-#: Why a next-agent ask opened again: Auto recorded its go, and the work item went back to Manual before the
-#: go launched. The card names no reason for it, and Auto leaves an ask that opened again to the user.
-GO_MODE_CHANGED = "mode_changed"
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 
 
 def _auto_go_left_auto(*, session: Session, row: AskRow) -> bool:
@@ -619,8 +625,9 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
             return
         else:
             reason = "permission_changed"
-        reopen_launch_ask(session=db, row=row, reason=reason)
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 
 
 def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLaunch:
@@ -1049,13 +1056,19 @@ def fail_launch(
         if abandoned_replacement and not reopen:
             withdraw_in_transaction(session=db, row=go, reason=reason)
             go.launch_session_id = None
+        auto_log_page_id = None
         if (reopen and go.state == "answered" and go.decision == GO_DECISION and go.launch_session_id in (None, session_id)
                 and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)):
             proposal = proposal_of(row=go)
             if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
-                reopen_launch_ask(session=db, row=go, reason=reason)
+                auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason)
+        elif go.launch_session_id == session_id:
+            # The go's own launch failed and its ask stays closed, as once its work item moved on. A go Auto
+            # recorded still gets the line that says its agent did not start.
+            auto_log_page_id = log_auto_not_started_in_transaction(session=db, row=go, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
     if snapshot_owned:
         hosted_skill_runtime().cleanup(session_id)

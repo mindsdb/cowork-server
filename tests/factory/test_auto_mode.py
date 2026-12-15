@@ -179,6 +179,19 @@ def _log(home, item_id: str) -> list[str]:
     return [line.split(" · ", 1)[1] for line in text.splitlines() if line.startswith("**")]
 
 
+def _log_pending(home, item_id: str) -> bool | None:
+    """Whether the work item's Auto decision log still waits for its newest line's publish, or None with no log."""
+    with read_transaction(db_uri=home.db_uri) as db:
+        page = db.exec(select(LibraryPageRow).where(
+            LibraryPageRow.work_item_id == item_id, LibraryPageRow.kind == "findings",
+        )).first()
+        return None if page is None else page.pending_version is not None
+
+
+#: The line Auto's start of ``_auto_next_ask``'s ask writes, which names Start work's suggestion.
+STARTED_ANSWER = "Started Answer on Claude · MindsHub, high effort, as Start work suggested."
+
+
 async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, body, factory_home):
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home)
@@ -258,21 +271,51 @@ async def test_no_suggestion_moves_an_auto_start_onto_mindshub(api, body, factor
         assert _log(factory_home, item_id) == []
 
 
-async def test_a_start_that_failed_waits_on_the_person(api, body, factory_home):
+@pytest.mark.parametrize("by_auto", [True, False], ids=["Auto's start", "a click's start"])
+async def test_a_start_that_failed_waits_on_the_person(api, body, factory_home, by_auto):
+    """The go's launch fails, and its ask opens again for the person's own Start. Auto's log said it started the
+    agent, so the write that records the failure adds that the start did not happen. A click's start wrote no
+    line, and its failure writes none."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        marked = {"by_auto": True} if by_auto else {}
+        assert (await _answer(client, card, "start", pick=_opened_on(card), **marked)).status_code == 200
+        session_id = str(uuid4())
+        assert (await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)).status_code == 200
+        fail_launch(db_uri=factory_home.db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id,
+                    expected_opened_seq=card.opened_seq)
+        logged = ["Answer did not start, because its launch failed.", STARTED_ANSWER] if by_auto else []
+        # A click's start leaves the work item with no log at all.
+        assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (
+            logged, False if by_auto else None,
+        )
+        again = _card(factory_home, ask_id)
+        assert (again.launch_failure_reason, again.auto) == ("spawn_failed", None)
+        declined = await _answer(client, again, "start", by_auto=True, pick=_opened_on(again))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        assert (await _answer(client, again, "start", pick=_opened_on(again))).status_code == 200
+        # The person's own start writes no line.
+        assert _log(factory_home, item_id) == logged
+
+
+async def test_autos_start_whose_launch_failed_after_its_work_item_closed_says_it_did_not_start(api, body, factory_home):
+    """Auto's go launches, the work item closes, and the launch then fails. The ask stays closed, since the
+    work item takes no start, and the log still says the agent did not start."""
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home)
         card = _card(factory_home, ask_id)
         assert (await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))).status_code == 200
         session_id = str(uuid4())
         assert (await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)).status_code == 200
+        _edit(factory_home, ask_id, _item(state="done"))
         fail_launch(db_uri=factory_home.db_uri, session_id=session_id, reason="spawn_failed", ask_id=ask_id,
                     expected_opened_seq=card.opened_seq)
-        again = _card(factory_home, ask_id)
-        assert (again.launch_failure_reason, again.auto) == ("spawn_failed", None)
-        declined = await _answer(client, again, "start", by_auto=True, pick=_opened_on(again))
-        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
-        assert (await _answer(client, again, "start", pick=_opened_on(again))).status_code == 200
-        assert len(_log(factory_home, item_id)) == 1
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert (db.get(AskRow, ask_id).state, db.get(AskRow, ask_id).launch_session_id) == ("answered", session_id)
+        assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (
+            ["Answer did not start, because its launch failed.", STARTED_ANSWER], False,
+        )
 
 
 async def test_an_ask_that_was_open_when_the_user_switched_to_auto_keeps_waiting(api, body, factory_home):
@@ -474,15 +517,24 @@ def _started_again_elsewhere(home, session_id: str) -> None:
         db.add(go)
 
 
-@pytest.mark.parametrize("asker_is_current", [True, False], ids=[
-    "the work item's current Build asked", "an earlier Build asked, and Build runs again in another session",
-])
+#: Who asks for the sign-off, and who answers it: Auto or the person's click.
+SIGN_OFF_CASES: list[tuple[str, bool, bool]] = [
+    ("the work item's current Build asked, and Auto answers", True, True),
+    ("the work item's current Build asked, and the person clicks", True, False),
+    ("an earlier Build asked, and Auto answers", False, True),
+    ("an earlier Build asked, and the person clicks", False, False),
+]
+
+
+@pytest.mark.parametrize(("asker_is_current", "by_auto"), [case[1:] for case in SIGN_OFF_CASES],
+                         ids=[case[0] for case in SIGN_OFF_CASES])
 async def test_auto_signs_off_the_work_of_the_work_items_current_agent_and_logs_it(
-    api, body, factory_home, tmp_path, add_work_item_project_resources, asker_is_current,
+    api, body, factory_home, tmp_path, add_work_item_project_resources, asker_is_current, by_auto,
 ):
     """Build, started by the person on Claude · MindsHub, reports its work on a work item in Auto. Auto's sign-off
-    is accepted, reads ``answered_in`` ``auto`` and is in the decision log. The sign-off of a Build that another
-    start of Build replaced waits on the person."""
+    is accepted, reads ``answered_in`` ``auto`` and is in the decision log, and the person's click signs off as
+    always. Once another start of Build replaced that Build, its sign-off's own route refuses both with
+    ``go_changed``, as it refused a click before Auto existed, so the card offers Auto nothing to send."""
     _repository(tmp_path, add_work_item_project_resources)
     async with api as client:
         item_id, _ = await _start_item(client, {**body, "pick": MINDSHUB}, "feature")
@@ -496,17 +548,16 @@ async def test_auto_signs_off_the_work_of_the_work_items_current_agent_and_logs_
         if not asker_is_current:
             _started_again_elsewhere(factory_home, build)
             assert _card(factory_home, sign_off.ask_id).auto is None
-        answered = await _answer(client, sign_off, "sign_off", by_auto=True)
+        marked = {"by_auto": True} if by_auto else {}
+        answered = await _answer(client, sign_off, "sign_off", **marked)
         with read_transaction(db_uri=factory_home.db_uri) as db:
             row = db.get(AskRow, sign_off.ask_id)
             stored = (row.state, row.decision, row.answered_in)
         if asker_is_current:
             assert answered.status_code == 200, answered.text
-            assert stored == ("answered", "sign_off", "auto")
-            assert _log(factory_home, item_id) == ["Signed off Build's work."]
+            assert stored == ("answered", "sign_off", "auto" if by_auto else "inbox")
+            assert _log(factory_home, item_id) == (["Signed off Build's work."] if by_auto else [])
         else:
-            # The sign-off's own route takes no answer for an agent that is no longer the work item's, a click's
-            # either, so the card offers Auto nothing to send.
             assert (answered.status_code, answered.json()) == (409, {"reason": "go_changed"})
             assert stored == ("open", None, None)
             assert _log(factory_home, item_id) == []
@@ -515,7 +566,8 @@ async def test_auto_signs_off_the_work_of_the_work_items_current_agent_and_logs_
 @pytest.mark.parametrize(("by_auto", "launches"), [(True, False), (False, True)], ids=["Auto's go", "the person's click"])
 async def test_only_autos_go_stops_once_the_work_item_is_back_in_manual(api, body, factory_home, by_auto, launches):
     """A go recorded while the work item was in Auto, and the switch back to Manual before the go launches. Auto's
-    go no longer stands, so its ask opens again for the person's own Start. A go the person clicked launches."""
+    go no longer stands, so its ask opens again for the person's own Start, and the write that opens it adds to
+    Auto's log that the agent did not start. A go the person clicked launches and writes no line."""
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home)
         card = _card(factory_home, ask_id)
@@ -525,8 +577,11 @@ async def test_only_autos_go_stops_once_the_work_item_is_back_in_manual(api, bod
         checked = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
         if launches:
             assert checked.status_code == 200, checked.text
+            assert _log(factory_home, item_id) == []
             return
         assert (checked.status_code, checked.json()) == (409, {"detail": "go_changed"})
+        logged = ["Answer did not start, because the work item went back to Manual.", STARTED_ANSWER]
+        assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (logged, False)
         again = _card(factory_home, ask_id)
         assert again.opened_seq > card.opened_seq
         assert (again.launch_failure_reason, again.auto) == ("mode_changed", None)
@@ -538,17 +593,19 @@ async def test_only_autos_go_stops_once_the_work_item_is_back_in_manual(api, bod
         assert _card(factory_home, ask_id).auto is None
         declined = await _answer(client, again, "start", by_auto=True, pick=_opened_on(again))
         assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
-        # Their own click starts it.
+        # Their own click starts it, and writes no line.
         assert (await _answer(client, again, "start", pick=_opened_on(again))).status_code == 200
         launched = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=again.opened_seq)
         assert launched.status_code == 200, launched.text
+        assert _log(factory_home, item_id) == logged
 
 
 @pytest.mark.parametrize(("by_auto", "took"), [(True, "auto_mode"), (False, "recommendation")],
                          ids=["Auto's start", "a click"])
 async def test_the_session_record_says_whether_auto_started_the_agent(api, body, factory_home, by_auto, took):
     """The same start on the picks the ask opened on, which hold Start work's suggestion, through a real go check:
-    the launched session's record says Auto started it, or that the person took the suggestion."""
+    the launched session's record says Auto started it, or that the person took the suggestion. What the ask
+    opened on and what launched both carry the work item's mode, Auto."""
     async with api as client:
         _, ask_id = await _auto_next_ask(client, body, factory_home)
         card = _card(factory_home, ask_id)
@@ -558,7 +615,9 @@ async def test_the_session_record_says_whether_auto_started_the_agent(api, body,
         launched = await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)
         assert launched.status_code == 200, launched.text
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
-    assert (record.flow_agent, record.launch.took, record.launch.launched.mode) == ("answer", took, "auto")
+    assert (record.flow_agent, record.launch.took, record.launch.prefill.mode, record.launch.launched.mode) == (
+        "answer", took, "auto", "auto",
+    )
 
 
 async def test_a_work_item_whose_agent_is_stored_at_the_picks_step_still_opens(api, body, factory_home):
