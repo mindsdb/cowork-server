@@ -891,12 +891,16 @@ def checkout_gone(*, session: Session, owner: str, session_id: str) -> bool:
 
 def engine_workspaces(
     *, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
+    opening: tuple[str, int] | None,
     resumed_reader: bool = False, confined_anton_writer: bool = False,
 ) -> tuple[TaskWorkspace, ...]:
     """Read only the folders prepared for this owner, workspace reservation and work item."""
     from cowork.factory.branch_worktrees import session_folders, verify_folder
 
     branch_rows = session_folders(session=session, session_id=session_id, owner=owner)
+    if any(entry.tree.work_item_id != item.id or entry.folder.work_item_id != item.id
+           or (not resumed_reader and (entry.lease.ask_id, entry.lease.opened_seq) != opening) for entry in branch_rows):
+        raise WorktreeRefused("checkout_failed", "The branch folders were prepared for a different opening")
     project = _project(session, project_id=item.project_id) if confined_anton_writer else None
     for entry in branch_rows:
         verify_folder(manager=_manager(_row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch,
@@ -962,6 +966,11 @@ def _no_repository_rows(project: _ProjectFolders) -> list[tuple[WorktreeKind, st
     return [("project_folder", folder.resource_id) for folder in project.no_repository_folders()] or [
         ("private_folder", None),
     ]
+
+
+def coordinator_has_worktree(*, session: Session, project_id: str) -> bool:
+    """Whether the coordinator's prepared working directory will be a Git worktree."""
+    return bool(_project(session, project_id=project_id).remote_repositories())
 
 
 def runs_in_project_folder(*, session: Session, project_id: str) -> bool:

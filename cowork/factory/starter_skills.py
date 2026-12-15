@@ -1,5 +1,6 @@
 """The packaged starter bundle for each Factory work kind and agent."""
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING, get_args
 
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
@@ -49,8 +50,8 @@ def role_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tuple
 
 
 def factory_skills_reach(harness: "Harness") -> bool:
-    """Whether the agent's Factory skills reach ``harness``. None reaches a Codex tab, and Codex stops a turn on a
-    skill its prompt names and it can't find, so no text a Codex tab's agent reads names one."""
+    """Whether a generated proposal can name skills before its worktree and winning role are known.
+    A Codex tab gets its skill clause at the go, only if the Project will supply a Git worktree."""
     return harness != "codex_tab"
 
 
@@ -64,6 +65,32 @@ def skills_instruction(work_kind: WorkKind | None, flow_agent: FlowAgent, *, har
     plain = " and ".join(names)
     prefixed = " and ".join(FACTORY_PLUGIN_SKILL_PREFIX + name for name in names)
     return f"load your Factory skills {plain} (in Claude Code, {prefixed}) and follow them"
+
+
+def launch_skills_instruction(
+    *, line: str, role: str, work_kind: WorkKind | None, flow_agent: FlowAgent, harness: "Harness",
+    generated_head: str | None = None, namespace_skill: bool = True, available_names: Collection[str] | None = None,
+) -> str:
+    """Resolve only the generated skill clause. Keep the person's approved instructions intact."""
+    names = tuple(dict.fromkeys((*([KIND_SKILLS[work_kind]] if work_kind and flow_agent != "coordinator" else []), role)))
+    if available_names is not None:
+        names = tuple(name for name in names if name in available_names)
+    if harness == "codex_tab":
+        if not names or not generated_head or not line.startswith(generated_head):
+            return line
+        return f"{generated_head} Load your Factory skills {' and '.join(names)}." + line[len(generated_head):]
+    if not names:
+        return line.replace(skills_instruction(work_kind, flow_agent, harness=harness), "follow the work item's instructions", 1)
+    if names == role_skill_names(work_kind, flow_agent) and namespace_skill:
+        return line
+    old = skills_instruction(work_kind, flow_agent, harness=harness)
+    selected = " and ".join((FACTORY_PLUGIN_SKILL_PREFIX if harness == "claude_code" and namespace_skill else "") + n
+                            for n in names)
+    if old:
+        line = line.replace(old, f"load your Factory skills {selected} and follow them", 1)
+    if flow_agent == "start_work" and role != AGENT_SKILLS[flow_agent]:
+        line = line.replace(", as start-work says.", f", as {role} says." if role in names else ".", 1)
+    return line
 
 
 #: When a Review agent reads the repository's facts, in the words of the review-own-pr and pr-review skills.

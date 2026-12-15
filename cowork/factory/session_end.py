@@ -13,6 +13,7 @@ every other ask outlives the agent.
 
 import asyncio
 import logging
+import re
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -22,12 +23,15 @@ from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.coding.service import get_coding_service
+from cowork.coding.skill_runtime import remove_skill_snapshot
+from cowork.common.paths import desktop_coding_root
 from cowork.common.logger import log_context
 from cowork.factory.ask_answers import hook_question_texts
 from cowork.factory.ask_broker import (
     get_ask_broker, open_session_asks, reopen_launch_ask, settle_in_transaction, withdraw_for_session_event, withdrawable,
 )
 from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of
+from cowork.factory.contract import SESSION_ID_PATTERN
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
 from cowork.factory.library import publish_auto_log
@@ -296,6 +300,8 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
         from cowork.factory.branch_worktrees import release_in_transaction
         with write_transaction(db_uri=db_uri) as db:
             release_in_transaction(session=db, session_id=session_id, owner=owner)
+    if row.harness != "anton" and re.fullmatch(SESSION_ID_PATTERN, session_id):
+        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)
 
 
 def keep_running(*, db_uri: str, session_id: str) -> None:

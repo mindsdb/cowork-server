@@ -7,6 +7,7 @@ import pytest
 from sqlmodel import select
 
 from cowork.factory.ask_records import AutoAnswer
+from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
 from cowork.factory.findings_section import read_needs_your_word
 from cowork.factory.library_contracts import AUTO_LOG_VALUE_MAX_CHARS
 from cowork.factory.models import AskRow, LibraryPageRow, PageVersionRow
@@ -223,3 +224,27 @@ async def test_what_an_agent_wrote_goes_into_the_decision_log_as_text(
     assert summaries == [
         plain.format("Which side wins?", "part b"), plain.format(summary, SUMMARY_OPTION), plain.format("And which test?", "unit"),
     ]
+
+
+async def test_autos_answer_to_a_question_is_written_into_the_work_items_findings(
+    caller, factory_work_item_project, api, factory_home,
+):
+    """The findings Auto writes a question's suggested answer into are the work item's Auto decision log: its one
+    Findings page, with no writer, which the window's Library lists for the work item. The page's line names the
+    question and the answer Auto gave."""
+    async with api as web:
+        item, scope, token, client, task, ask = await _asked(caller, factory_work_item_project, web)
+        answered = await _answer(web, ask.ask_id, _answer_body(by_auto=True, values=["part b"]))
+        assert answered.status_code == 200, answered.text
+        assert await task == {"answer": "part b", "answered_in": "auto"}
+        listed = await web.get(FACTORY_LIBRARY_PAGES_PATH, headers=START,
+                               params={"work_item_id": item.id, "kind": "findings"})
+        assert listed.status_code == 200, listed.text
+        page, = listed.json()["pages"]
+        assert (page["kind"], page["work_item_id"], page["writer_session_id"], page["title"]) == (
+            "findings", item.id, None, f"Auto decision log: {item.title}",
+        )
+        shown = await web.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page['page_id']}", headers=START)
+        assert shown.status_code == 200, shown.text
+    line = 'Answered Answer\'s question "Which side wins?" with its suggested option, "part b".'
+    assert any(entry.endswith(f" · {line}") for entry in shown.json()["body_markdown"].splitlines())

@@ -50,7 +50,7 @@ JSON_COPIES = (
     ("factory_session_rows", "projection", ("kept_branch_owners", "*", "work_item_id")),
     ("factory_work_item_rollups", "cost_line", ("work_item_id",)),
     ("factory_work_item_rollups", "first_estimate", ("work_item_id",)),
-    ("factory_run_rollups", "estimates", ("*", "work_item_id")),
+    ("factory_plan_estimates", "value", ("work_item_id",)),
     ("factory_work_items", "combined_from", ("*",)),
 )
 #: Columns whose name reads like a work item's ID but hold something else.

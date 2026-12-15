@@ -138,9 +138,12 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         .order_by(col(FactoryWorkItemRepositoryRow.position))
     ):
         repositories[repo.work_item_id].append(repo)
-    outcomes = {
-        key: (outcome or "open", finished_at) for key, outcome, finished_at in session.execute(
-            select(totals.items.c.work_item_id, totals.items.c.outcome, totals.items.c.finished_at)
+    rollups = {
+        key: {"outcome": outcome or "open", "finished_at": finished_at, "took_hours": took,
+              "first_estimate_high_hours": high if took is not None else None}
+        for key, outcome, finished_at, took, high in session.execute(
+            select(totals.items.c.work_item_id, totals.items.c.outcome, totals.items.c.finished_at,
+                   totals.items.c.took_hours, totals.items.c.first_estimate["high_hours"].as_float())
             .where(totals.items.c.work_item_id.in_(ids))
         )
     }
@@ -158,8 +161,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         WorkItem.model_validate({
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
                                      "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
-            "outcome": outcomes.get(row.id, ("open", None))[0],
-            "finished_at": outcomes.get(row.id, ("open", None))[1],
+            **rollups.get(row.id, {}),
             "session_ids": session_ids[row.id],
             "repositories": [
                 {**repo.model_dump(exclude={"position", "work_item_id", "branch_retired_at", "branch_checkout", "branch_generation", "retired_tip", "retired_remote", "retired_remote_tip", "branch_ownership_intervals"}),

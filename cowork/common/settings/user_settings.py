@@ -1659,14 +1659,27 @@ class UserSettings(Settings):
         """
         if get_app_settings().tenancy_mode == "org":
             return True
+        return any(self._role_on_mindshub(p) for p in self._anton_role_providers())
+
+    def _anton_role_providers(self) -> tuple[Provider, Provider, Provider]:
+        """The providers of the three roles an Anton turn calls a model in (planning, coding, and routing and
+        summarization), as its LLM client resolves them (``build_llm_client``)."""
+        return self.resolved_planning_provider, self.resolved_coding_provider, self.resolved_router_provider
+
+    def _role_on_mindshub(self, provider: Provider) -> bool:
+        """Whether a role on ``provider`` calls MindsHub: MindsHub itself, or an OpenAI-compatible endpoint on a
+        MindsHub host."""
         from cowork.services.providers import is_minds_host
 
-        for p in (self.resolved_planning_provider, self.resolved_coding_provider, self.resolved_router_provider):
-            if p is Provider.MINDS_CLOUD:
-                return True
-            if p is Provider.OPENAI_COMPATIBLE and is_minds_host(self.openai_base_url):
-                return True
-        return False
+        return provider is Provider.MINDS_CLOUD or (
+            provider is Provider.OPENAI_COMPATIBLE and is_minds_host(self.openai_base_url)
+        )
+
+    @property
+    def anton_on_mindshub(self) -> bool:
+        """Whether an Anton turn runs on MindsHub alone: each of its roles calls MindsHub. A role on the person's
+        own provider key puts that role's calls on the key. Org mode resolves every role to MindsHub."""
+        return all(self._role_on_mindshub(p) for p in self._anton_role_providers())
 
     @property
     def resolved_gate_model(self) -> str | None:

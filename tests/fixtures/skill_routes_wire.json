@@ -617,6 +617,7 @@
       "body": {
         "skills": [
           {
+            "factoryRequires": "findings-format",
             "id": "answer-question",
             "label": "answer-question",
             "name": "answer-question",
@@ -699,6 +700,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "architecture",
             "label": "architecture",
             "name": "architecture",
@@ -822,6 +825,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, debug: find-and-fix, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "debug",
             "label": "debug",
             "name": "debug",
@@ -863,6 +868,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "dependency-update",
             "label": "dependency-update",
             "name": "dependency-update",
@@ -904,6 +911,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "docs",
             "label": "docs",
             "name": "docs",
@@ -1025,6 +1034,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "feature",
             "label": "feature",
             "name": "feature",
@@ -1066,6 +1077,7 @@
             }
           },
           {
+            "factoryRequires": "findings-format",
             "id": "find-and-fix",
             "label": "find-and-fix",
             "name": "find-and-fix",
@@ -1148,6 +1160,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, answer: answer-question",
+            "factoryRequires": "findings-format",
             "id": "general",
             "label": "general",
             "name": "general",
@@ -1309,6 +1323,7 @@
             }
           },
           {
+            "factoryRequires": "cowork-review, findings-format",
             "id": "kickoff-ticket",
             "label": "kickoff-ticket",
             "name": "kickoff-ticket",
@@ -1350,6 +1365,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "ops",
             "label": "ops",
             "name": "ops",
@@ -1431,6 +1448,8 @@
             }
           },
           {
+            "factoryAgents": "review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "pr-fix",
             "label": "pr-fix",
             "name": "pr-fix",
@@ -1472,6 +1491,8 @@
             }
           },
           {
+            "factoryAgents": "pr-review: pr-review",
+            "factoryRequires": "findings-format",
             "id": "pr-review",
             "label": "pr-review",
             "name": "pr-review",
@@ -1553,6 +1574,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "refactor",
             "label": "refactor",
             "name": "refactor",
@@ -1594,6 +1617,7 @@
             }
           },
           {
+            "factoryRequires": "cowork-review, findings-format",
             "id": "review-own-pr",
             "label": "review-own-pr",
             "name": "review-own-pr",
@@ -1675,6 +1699,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "security",
             "label": "security",
             "name": "security",
@@ -1756,6 +1782,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "small-fix",
             "label": "small-fix",
             "name": "small-fix",
@@ -1797,6 +1825,7 @@
             }
           },
           {
+            "factoryRequires": "findings-format",
             "id": "start-work",
             "label": "start-work",
             "name": "start-work",
@@ -1838,6 +1867,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "tests",
             "label": "tests",
             "name": "tests",
@@ -2371,6 +2402,7 @@
       "body": {
         "skills": [
           {
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:answer-question",
             "label": "cowork-factory:answer-question",
             "name": "answer-question",
@@ -2453,6 +2485,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:architecture",
             "label": "cowork-factory:architecture",
             "name": "architecture",
@@ -2576,6 +2610,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, debug: find-and-fix, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:debug",
             "label": "cowork-factory:debug",
             "name": "debug",
@@ -2617,6 +2653,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:dependency-update",
             "label": "cowork-factory:dependency-update",
             "name": "dependency-update",
@@ -2658,6 +2696,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:docs",
             "label": "cowork-factory:docs",
             "name": "docs",
@@ -2699,6 +2739,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:feature",
             "label": "cowork-factory:feature",
             "name": "feature",
@@ -2740,6 +2782,7 @@
             }
           },
           {
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:find-and-fix",
             "label": "cowork-factory:find-and-fix",
             "name": "find-and-fix",
@@ -2822,6 +2865,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, answer: answer-question",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:general",
             "label": "cowork-factory:general",
             "name": "general",
@@ -2863,6 +2908,7 @@
             }
           },
           {
+            "factoryRequires": "cowork-review, findings-format",
             "id": "cowork-factory:kickoff-ticket",
             "label": "cowork-factory:kickoff-ticket",
             "name": "kickoff-ticket",
@@ -2904,6 +2950,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:ops",
             "label": "cowork-factory:ops",
             "name": "ops",
@@ -2945,6 +2993,8 @@
             }
           },
           {
+            "factoryAgents": "review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:pr-fix",
             "label": "cowork-factory:pr-fix",
             "name": "pr-fix",
@@ -2986,6 +3036,8 @@
             }
           },
           {
+            "factoryAgents": "pr-review: pr-review",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:pr-review",
             "label": "cowork-factory:pr-review",
             "name": "pr-review",
@@ -3027,6 +3079,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:refactor",
             "label": "cowork-factory:refactor",
             "name": "refactor",
@@ -3068,6 +3122,7 @@
             }
           },
           {
+            "factoryRequires": "cowork-review, findings-format",
             "id": "cowork-factory:review-own-pr",
             "label": "cowork-factory:review-own-pr",
             "name": "review-own-pr",
@@ -3109,6 +3164,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:security",
             "label": "cowork-factory:security",
             "name": "security",
@@ -3150,6 +3207,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:small-fix",
             "label": "cowork-factory:small-fix",
             "name": "small-fix",
@@ -3191,6 +3250,7 @@
             }
           },
           {
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:start-work",
             "label": "cowork-factory:start-work",
             "name": "start-work",
@@ -3232,6 +3292,8 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
             "id": "cowork-factory:tests",
             "label": "cowork-factory:tests",
             "name": "tests",

@@ -184,6 +184,9 @@ class WorkItem(WorkItemFields):
     pending_close: Literal["merge", "cleanup"] | None = None
     outcome: Literal["open", "accepted", "abandoned", "merged", "combined"] = "open"
     finished_at: AwareDatetime | None = None
+    #: The Done row's measured time and first upper bound appear together at Close and clear on Reopen.
+    took_hours: float | None = Field(default=None, ge=0)
+    first_estimate_high_hours: float | None = Field(default=None, ge=0)
 
 
 #: How much Start work runs for: ``lean`` at the lowest effort the model takes from ``low`` up with Ultracode off,

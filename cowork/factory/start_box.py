@@ -451,6 +451,22 @@ def _record_click(
         session=session, owner=row.user_id, project_id=row.project_id,
     ) is not None:
         raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
+    # Check the current library inside the same transaction as the click, including the first
+    # work item's creation. The launch checks it again before pinning to cover intervening edits.
+    from cowork.coding.skill_layers import SkillUnavailable
+    from cowork.factory.launches import GoRefused, TeamSourcesUnreadable, checked_skill_graph, dependency_layers
+
+    try:
+        checked_skill_graph(
+            work_kind=proposal.work_kind, flow_agent=proposal.flow_agent, harness=pick.harness,
+            layers=dependency_layers(session=session, project_id=row.project_id),
+        )
+    except GoRefused as error:
+        raise AskError(status_code=error.status_code, body={"reason": error.detail}) from error
+    except SkillUnavailable as error:
+        raise AskError(status_code=409, body={"reason": "skill_unavailable", "skill": error.name}) from error
+    except TeamSourcesUnreadable as error:
+        raise AskError(status_code=409, body={"reason": "team_sources_unreadable"}) from error
     start_line = proposal.start_line
     item = _proposal_item(session=session, row=row)
     if not coordinator and not by_coordinator and item is not None:

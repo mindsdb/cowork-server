@@ -8,7 +8,7 @@ from alembic import command
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.lineage import factory_alembic_config, factory_script, run_factory_migrations
 from cowork.factory.otlp_observations import Observation
-from cowork.factory.otlp_store import ingest_logs, last_received_managed_settings, sideload_locked
+from cowork.factory.otlp_store import ingest_logs, last_received_managed_settings, sideload_locked, skill_switches
 from cowork.factory.write_path import read_transaction
 from tests.factory.test_measurement_timing import when
 from tests.factory.test_otlp_store import launch, tab as claude_tab
@@ -34,6 +34,15 @@ def last(*, store, user_id="owner"):
 def locked(*, store, user_id="owner"):
     with read_transaction(db_uri=store.db_uri) as db:
         return sideload_locked(session=db, user_id=user_id)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_factory_plugin_switch_uses_the_owners_last_whole_report(tab, enabled):
+    store, capability = tab
+    report(capability=capability, second=1, sequence=1, switches={"cowork-factory@inline": enabled})
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert skill_switches(session=db, user_id="owner") == (False, enabled)
+        assert skill_switches(session=db, user_id="other-owner") == (False, None)
 
 
 @pytest.mark.parametrize(("switches", "truncated", "expected"), [

@@ -17,7 +17,7 @@ from cowork.common.settings.user_settings import UserSettings
 from cowork.db import session as db_session
 from cowork.factory import launch_memory
 from cowork.factory.ask_answers import AskError
-from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, GUIDANCE_MAX_BYTES
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, STANDARD_MAX_BYTES
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
@@ -191,19 +191,24 @@ def test_the_routes_save_refuse_over_the_bound_and_clear(settings_client, standa
     path = FACTORY_STANDARD_PATH.format(kind="coding")
     first = settings_client.put(path, headers=WINDOW, json={"text": "Keep it.", "source_name": "coding.md"})
     assert first.status_code == 200, first.text
-    at_bound = settings_client.put(path, headers=WINDOW, json={"text": "x" * GUIDANCE_MAX_BYTES})
-    assert at_bound.status_code == 200 and at_bound.json()["bytes"] == GUIDANCE_MAX_BYTES
+    text = " " + "é" * 47_999 + "\n"
+    assert len(text.encode("utf-8")) == STANDARD_MAX_BYTES == 96_000
+    at_bound = settings_client.put(path, headers=WINDOW, json={"text": text})
+    assert at_bound.status_code == 200 and at_bound.json()["bytes"] == STANDARD_MAX_BYTES
+    with read_transaction(db_uri=standards_home) as db:
+        prompt = with_standards(memory_md="", standards=launch_standards(session=db), flow_agent="build")
+    assert prompt.endswith(text)
     restored = settings_client.put(path, headers=WINDOW, json={"text": "Keep it.", "source_name": "coding.md"})
     assert restored.json()["version"] == 4
     history = _versions(standards_home, StandardSlot.CODING)
 
     # One byte over, counted in UTF-8: refused whole, never cut.
-    over = "é" * (GUIDANCE_MAX_BYTES // 2) + "x"
+    over = "é" * (STANDARD_MAX_BYTES // 2) + "x"
     refused = settings_client.put(path, headers=WINDOW, json={"text": over, "source_name": "big.md"})
     assert (refused.status_code, refused.json()) == (
-        413, {"detail": {"error": "too_large", "bytes": GUIDANCE_MAX_BYTES + 1, "limit": GUIDANCE_MAX_BYTES}},
+        413, {"detail": {"error": "too_large", "bytes": STANDARD_MAX_BYTES + 1, "limit": STANDARD_MAX_BYTES}},
     )
-    assert StandardTooLargeDetail.model_validate(refused.json()["detail"]).bytes == GUIDANCE_MAX_BYTES + 1
+    assert StandardTooLargeDetail.model_validate(refused.json()["detail"]).bytes == STANDARD_MAX_BYTES + 1
     assert _versions(standards_home, StandardSlot.CODING) == history
     assert _standard_file(StandardSlot.CODING).read_bytes() == b"Keep it."
 
@@ -222,7 +227,7 @@ def test_the_routes_save_refuse_over_the_bound_and_clear(settings_client, standa
                                json={"text": "x"}).status_code == 422
 
 
-@pytest.mark.parametrize("size", [GUIDANCE_MAX_BYTES + 1, 3 * 1024 * 1024], ids=["recorded", "beyond-the-writer"])
+@pytest.mark.parametrize("size", [STANDARD_MAX_BYTES + 1, 3 * 1024 * 1024], ids=["recorded", "beyond-the-writer"])
 def test_an_outside_edit_over_the_bound_loads_the_last_version_within_it_and_is_flagged(standards_home, size):
     save_standard(db_uri=standards_home, owner=OWNER, kind=StandardSlot.WRITING, text="Write plainly.",
                   source_name=None)
@@ -232,7 +237,7 @@ def test_an_outside_edit_over_the_bound_loads_the_last_version_within_it_and_is_
         rows = {row.kind: row for row in list_standards(session=db)}
         loaded = launch_standards(session=db)
     # The writer records an edit up to the Library's bound; a larger one keeps the history as it was.
-    assert len(_versions(standards_home, StandardSlot.WRITING)) == (3 if size == GUIDANCE_MAX_BYTES + 1 else 2)
+    assert len(_versions(standards_home, StandardSlot.WRITING)) == (3 if size == STANDARD_MAX_BYTES + 1 else 2)
     assert (rows[StandardSlot.WRITING].text, rows[StandardSlot.WRITING].version) == ("Write plainly.", 2)
     assert rows[StandardSlot.WRITING].over_cap_on_disk
     assert not rows[StandardSlot.CODING].over_cap_on_disk
@@ -269,7 +274,7 @@ def test_an_outside_edit_opens_a_card_naming_the_standard_and_revert_restores_th
     )
     assert "-Saved in Cowork." in change["diff"] and "+Changed in an editor." in change["diff"]
     with read_transaction(db_uri=standards_home) as db:
-        assert launch_standards(session=db)[StandardSlot.CODING] == "Changed in an editor."
+        assert launch_standards(session=db)[StandardSlot.CODING] == "Changed in an editor.\n"
 
     with write_transaction(db_uri=standards_home) as db:
         row = db.get_one(AskRow, card.ask_id)
@@ -279,7 +284,7 @@ def test_an_outside_edit_opens_a_card_naming_the_standard_and_revert_restores_th
     assert _standard_file(StandardSlot.CODING).read_bytes() == b"Saved in Cowork.\n"
     with read_transaction(db_uri=standards_home) as db:
         assert db.get_one(AskRow, card.ask_id).decision == "revert"
-        assert launch_standards(session=db)[StandardSlot.CODING] == "Saved in Cowork."
+        assert launch_standards(session=db)[StandardSlot.CODING] == "Saved in Cowork.\n"
     # The restore keeps the restored version's source, so the row still names the imported file.
     assert _versions(standards_home, StandardSlot.CODING)[-1][1:] == ({"kind": "user", "id": OWNER}, "coding.md",
                                                                        b"Saved in Cowork.\n")

@@ -718,7 +718,7 @@ def test_the_launch_routes_and_codes():
         "anton_git_source_unwritable", "anton_port_name_not_supported", "anton_worktree_not_ready",
         "anton_start_failed", "engine_worktree_not_ready",
         "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
-        "mindshub_cost_records_pending", "skill_unavailable", "team_sources_unreadable",
+        "mindshub_cost_records_pending", "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable",
     )
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
     # A 409 skill_unavailable names the skill, its layer and a team skill's source.
@@ -807,7 +807,7 @@ def test_the_launch_bodies():
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md",
-        "auto_memory_directory", "extra_folders", "plugin_skills", "sideload_locked",
+        "auto_memory_directory", "extra_folders", "plugin_skills", "plugin_skills_next", "sideload_locked", "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
     assert list(contract.PluginSkillFile.model_fields) == ["path", "text", "executable"]
@@ -859,7 +859,7 @@ def test_the_launch_bodies():
     })
     assert (check.harness, check.trust_step) == ("codex_tab", True)
     assert contract.HostedTabSpawned.model_fields["cowork_tools"].is_required()
-    assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "project_folder"]
+    assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "factory_plugin_enabled", "project_folder"]
     assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid"]
     assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
     assert list(contract.SessionEndRequest.model_fields) == ["ask_ids"]
@@ -882,7 +882,7 @@ def test_the_relaunch_routes_and_values():
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
         "extra_folder_unavailable", "mindshub_cost_records_pending",
-        "skill_unavailable", "team_sources_unreadable",
+        "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -893,7 +893,7 @@ def test_the_relaunch_routes_and_values():
 def test_the_relaunch_bodies():
     assert list(contract.RestorableTab.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "work_item_title", "project_label",
-        "state", "interrupted_step", "inspect_only", "claude_config_dir", "project_id", "launch_mode", "conversation_empty",
+        "state", "interrupted_step", "inspect_only", "cwd", "worktree", "claude_config_dir", "project_id", "launch_mode", "conversation_empty",
         "tab_open", "pid", "harness_session_id", "harness",
     ]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
@@ -905,7 +905,7 @@ def test_the_relaunch_bodies():
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "plugin_skills",
-        "tab_open", "ports", "sideload_locked", "start_line",
+        "plugin_skills_next", "tab_open", "ports", "sideload_locked", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
@@ -1091,8 +1091,8 @@ def test_the_start_pick_and_engine_permission():
     assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
     with pytest.raises(ValidationError):
         AgentFolder(path=None, base_ref="main")
-    assert list(OpenAsk.model_fields)[-5:] == [
-        "permission", "agent_folder", "claude_mindshub_skips_asks", "plan_picks", "auto",
+    assert list(OpenAsk.model_fields)[-6:] == [
+        "permission", "agent_folder", "claude_mindshub_skips_asks", "anton_write_approval", "plan_picks", "auto",
     ]
     legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
     own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")

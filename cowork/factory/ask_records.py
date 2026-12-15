@@ -12,7 +12,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
-from cowork.factory.permission_contracts import AgentFolder, EnginePermission
+from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission
 from cowork.factory.work_item_contracts import FlowAgent, WorkItemRepository, WorkKind
 from cowork.harnesses.memory.registry import StandardSlot
 
@@ -334,6 +334,7 @@ class AskOpening(BaseModel):
     grant: Grant | None = None
     questions: list[AskQuestion] = Field(default_factory=list)
     plan: str | None = None
+    estimate_text: str | None = Field(default=None, exclude_if=lambda value: value is None)
     parts: list[ProposedPart] = Field(default_factory=list)
     draft_message: str | None = None
     secret: bool = False
@@ -545,6 +546,10 @@ class OpenAsk(Ask):
     agent_folder: AgentFolder | None = None
     #: Whether the project's hosted Claude settings skip asks. None if unreadable or unrelated to this ask.
     claude_mindshub_skips_asks: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A next-agent ask only: how Anton's write approval holds an Anton agent's writes for the person
+    #: (``anton_harness.settings.anton_write_approval``). Auto starts an Anton writer only while it holds every
+    #: write. None if unreadable or unrelated to this ask.
+    anton_write_approval: AntonWriteApproval | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A Claude Code writer's own open plan ask only: its Effort and Ultracode rows.
     plan_picks: PlanPicks | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The answer Auto gives this open ask, which the window sends marked ``by_auto``. None for an ask that
