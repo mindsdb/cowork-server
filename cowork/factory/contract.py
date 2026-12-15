@@ -199,8 +199,10 @@ FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH = FACTORY_LIBRARY_ATTACHMENT_PATH +
 FACTORY_TRAY_PATH = "/api/v1/factory/library/tray"
 FACTORY_TRAY_NOTES_PATH = FACTORY_TRAY_PATH + "/notes"
 FACTORY_TRAY_NOTE_PATH = FACTORY_TRAY_NOTES_PATH + "/{note_id}"
+FACTORY_TRAY_PREVIEW_PATH = FACTORY_TRAY_PATH + "/preview"
 FACTORY_TRAY_SEND_PATH = FACTORY_TRAY_PATH + "/send"
 FACTORY_TRAY_SENDS_PATH = FACTORY_TRAY_PATH + "/sends"
+FACTORY_TRAY_COORDINATOR_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/coordinator"
 FACTORY_TRAY_DELIVERY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/delivery"
 FACTORY_TRAY_RESOLVE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/resolve"
 FACTORY_TRAY_TAKE_BACK_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/take_back"
@@ -227,6 +229,10 @@ FACTORY_QUEUED_SENDS_PATH = "/api/v1/factory/queued-sends"
 #: types only the send id, and the writer reads the notes with ``tray_read``.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 TRAY_TYPED_MAX_CHARS = 16_000
+
+#: Maximum formatted message lengths, mirrored by cowork in src/shared/factory-contract.ts.
+TRAY_CODEX_ENGINE_MAX_CHARS = 200_000
+TRAY_CODEX_TAB_MAX_CHARS = 1_048_576
 
 #: The most code points in one note's text. Mirrored in cowork's
 #: src/shared/factory-contract.ts.

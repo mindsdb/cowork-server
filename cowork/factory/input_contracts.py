@@ -1,10 +1,31 @@
 """Submitted prompt offsets count Unicode code points on the wire."""
 
+import hashlib
+import re
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
 MAX_INPUT_SPANS = 128
+
+
+class TrayInput(BaseModel):
+    """Only the id and digest of a possible Library send follow an Anton turn into its observer."""
+
+    send_id: str
+    digest: str
+
+    @classmethod
+    def from_text(cls, *, text: str) -> Self | None:
+        if not text.startswith("snd_"):
+            return None
+        match = re.match(r"(snd_[0-9a-f]{32}):", text)
+        if match is None:
+            return None
+        return cls(send_id=match[1], digest=hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest())
+
+    def matches(self, *, text: str) -> bool:
+        return self == type(self).from_text(text=text)
 
 
 class WindowSpan(BaseModel):
@@ -43,3 +64,11 @@ class EngineSubmission(SubmittedInput):
     #: The Stop attempt whose wrap-up text this is (``cowork.factory.engine_wrap_up``). Only the sidecar sets it: a
     #: window's input arrives as ``SubmittedInput`` and becomes a submission in ``prompt_origins.allow_engine_input``.
     wrap_up_attempt_id: str | None = None
+    # Only the sidecar sets the id pair. It follows a queued instruction through a drain or Steer.
+    tray_send_id: str | None = None
+    tray_instruction_id: str | None = None
+
+    def tray_receipt(self) -> dict[str, str]:
+        if self.tray_send_id and self.tray_instruction_id:
+            return {"factory_tray_send": self.tray_send_id, "factory_tray_instruction": self.tray_instruction_id}
+        return {}

@@ -85,6 +85,7 @@ from cowork.streaming import liveness
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, WORKER_ALIVE_PHASE, ModelWaitTicker
 from cowork.streaming.records import TerminalReason
 from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved
+from cowork.factory.input_contracts import TrayInput
 from cowork.streaming.turn_observers import TurnPicks
 from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
@@ -1384,6 +1385,8 @@ class ResponsesHandler:
                     interactive=self.interactive,
                     harness=self.harness_name,
                     picks=start.picks,
+                    tray_input=(TrayInput.from_text(text=_typed_text(start.harness_input))
+                                if self.harness_name == "anton" else None),
                     zdr=self.turn_zdr,
                     wrap_up_attempt_id=self.wrap_up_attempt_id,
                 )
@@ -2285,6 +2288,7 @@ class ResponsesHandler:
         lifecycle = TurnLifecycle(
             identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
             harness=self.harness_name, picks=picks, zdr=self.turn_zdr, wrap_up_attempt_id=self.wrap_up_attempt_id,
+            tray_input=TrayInput.from_text(text=question) if self.harness_name == "anton" else None,
         )
         handle = await registry.start(
             conversation_id=str(conversation_id),

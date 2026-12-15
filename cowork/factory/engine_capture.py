@@ -29,7 +29,8 @@ SHELL_COMMAND_FIELD = "factory_shell_command"
 #: The fields of Code's observations that engine_event_map reads. "factory_wrap_up_attempt" marks the "Agent started" of
 #: the turn Code ran on a Stop's wrap-up text, which the map opens with opened_by "wrap_up".
 _ITEM_FIELDS = ("status", "type", "name", "tool", "exitCode", "trigger", "factory_terminal_status",
-                "factory_initial_mode", "factory_initial_model", "factory_wrap_up_attempt", "willRetry")
+                "factory_initial_mode", "factory_initial_model", "factory_wrap_up_attempt", "willRetry",
+                "factory_tray_send", "factory_tray_instruction", "factory_tray_reply")
 
 
 def is_confirmed_steer(raw: CodingEvent) -> bool:
@@ -122,7 +123,8 @@ def _compact(raw: CodingEvent) -> CodingEvent | None:
         return raw
     if is_confirmed_steer(raw):
         return raw.model_copy(update={"text": "", "data": {
-            k: raw.data[k] for k in ("factory_steer_turn_id", "factory_steer_sent_at") if k in raw.data
+            k: raw.data[k] for k in ("factory_steer_turn_id", "factory_steer_sent_at",
+                                     "factory_tray_send", "factory_tray_instruction") if k in raw.data
         }})
     if raw.type == EventType.session and title == "Task settings changed":
         data = {k: raw.data[k] for k in ("before", "after") if k in raw.data}

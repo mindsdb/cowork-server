@@ -50,6 +50,7 @@ from sqlmodel import Session, col, select
 from cowork.capability_tokens import SessionScope
 from cowork.common.logger import log_context
 from cowork.factory import events, session_wrap_up
+from cowork.factory.input_contracts import TrayInput
 from cowork.factory.anton_asks import OpenedQuestion, ask_user_tool_used, close_anton_ask, open_anton_ask, withdraw_asks
 from cowork.factory.anton_capture import (
     ASK_USER_TOOL, CAPTURED_FRAME_TYPES, GENERIC_TOOL_ROLE, TOOL_END_ROLES, AntonAskAnswered, AntonAskUser,
@@ -178,7 +179,10 @@ class _AntonTurn:
     """What the writer knows of one turn. Only the writer thread reads or changes it."""
 
     def __init__(self, *, launch: AntonLaunch, run_id: str, picks: TurnPicks | None,
-                 wrap_up_attempt_id: str | None = None) -> None:
+                 wrap_up_attempt_id: str | None = None, tray_input: TrayInput | None = None) -> None:
+        self.tray_input = tray_input
+        self.reads_tray = False
+        self.tray_reply: str | None = None
         self.launch = launch
         self.run_id = run_id
         #: The model and effort the turn runs on (``TurnContext.picks``).
@@ -245,6 +249,9 @@ class _AntonTurn:
                                               opened_by=opened_by))
         if row is not None:
             self.turn_index, self.turn_seq = index, row.seq
+            if self.tray_input is not None:
+                from cowork.factory.tray_native import read_anton_input
+                self.reads_tray = read_anton_input(db=db, key=self.tray_input, started=row, turn_id=self.run_id)
 
     def change_picks(self, *, write: _Write, recorded: events.HarnessPick, at: datetime) -> None:
         """The agent's model and effort changes, when the turn's send picked others than the row recorded.
@@ -366,7 +373,7 @@ class _AntonTurn:
                                           at=at))
         self.opened.clear()
         for event in turn_ended(scope=self.scope, run_id=self.run_id, at=at, turn_index=self.turn_index, plan=plan,
-                                code=self.failure_code):
+                                code=self.failure_code, reply=self.tray_reply):
             write.append(event=event)
 
     def end_unstarted(self, *, write: _Write, ending: TurnEnding, code: str | None, at: datetime) -> None:
@@ -396,8 +403,11 @@ class _AntonTurn:
         elif isinstance(capture, AntonCompacted):
             self.compactions += 1
             write.append(event=compacted(scope=self.scope, run_id=self.run_id, at=at, count=self.compactions))
-        elif isinstance(capture, AntonEnded) and capture.failed:
-            self.failure_code = capture.code
+        elif isinstance(capture, AntonEnded):
+            if capture.failed:
+                self.failure_code = capture.code
+            elif self.reads_tray:
+                self.tray_reply = capture.reply
 
 
 class AntonEventWriter:
@@ -518,7 +528,7 @@ class AntonTurnObserver:
         self._adapter = adapter
         self._conversation_id = context.conversation_id
         self._turn = _AntonTurn(launch=launch, run_id=context.run_id, picks=context.picks,
-                                wrap_up_attempt_id=context.wrap_up_attempt_id)
+                                wrap_up_attempt_id=context.wrap_up_attempt_id, tray_input=context.tray_input)
         #: Whether the request picked Anton, which says whose a turn is that ends before its
         #: ``response.created``, and whose Cowork's direct answer is.
         self._picked_anton = context.harness == "anton"
@@ -532,7 +542,7 @@ class AntonTurnObserver:
     def on_frame(self, *, event_type: str, data: dict[str, Any]) -> None:
         if self._anton is False:
             return
-        capture = capture_frame(event_type=event_type, data=data)
+        capture = capture_frame(event_type=event_type, data=data, tray_input=self._turn.tray_input is not None)
         if capture is None:
             return
         if self._anton is None:

@@ -57,7 +57,14 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
-from cowork.factory.contract import TRAY_DRAIN_MARGIN_SECONDS, TRAY_SENDING_TIMEOUT_SECONDS
+from cowork.factory.contract import (
+    TRAY_CODEX_ENGINE_MAX_CHARS,
+    TRAY_CODEX_TAB_MAX_CHARS,
+    TRAY_DRAIN_MARGIN_SECONDS,
+    TRAY_SENDING_TIMEOUT_SECONDS,
+    SessionState,
+)
+from cowork.factory.coordinator import project_coordinator_launch
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.library import LibraryError, OutsideCheck, check_page_file, owned_page
 from cowork.factory.library_contracts import Anchor
@@ -69,6 +76,7 @@ from cowork.factory.models import (
     LibraryTrayNoteRow,
     LibraryTraySendNoteRow,
     LibraryTraySendRow,
+    PageVersionRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_send_now
@@ -77,7 +85,7 @@ from cowork.factory.session_launches import (
     ended_by_user_in_transaction,
     last_launch_state_in_transaction,
 )
-from cowork.factory.session_state import SessionProjection, SessionState
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,
     TRAY_REOPENABLE_REASONS,
@@ -90,6 +98,9 @@ from cowork.factory.tray_contracts import (
     TrayNoteList,
     TrayNotesEdit,
     TrayPart,
+    TrayPreview,
+    TrayIntent,
+    TrayRecipient,
     TrayReason,
     TrayRefusal,
     TrayRelease,
@@ -105,6 +116,8 @@ from cowork.factory.tray_contracts import (
     TraySentPassage,
     TrayTakeBackEvidence,
     TrayWriter,
+    TrayWriterContext,
+    TrayWriterHarness,
 )
 from cowork.factory.tray_joins import (
     _ENTERED_RETURNS,
@@ -129,6 +142,7 @@ from cowork.factory.tray_message import (
     TrayMessagePart,
     build_message,
     tray_text,
+    typed_note,
 )
 from cowork.factory.tray_phantoms import end_phantom_turn, end_restored_turn
 from cowork.factory.tray_turns import (
@@ -146,7 +160,8 @@ from cowork.factory.write_path import read_transaction, write_transaction
 logger = logging.getLogger(__name__)
 
 #: The reasons a send is refused with 422 before it is made.
-TraySendRefusal = Literal["stale_passage", "no_writer", "harness_not_supported"]
+TraySendRefusal = Literal["stale_passage", "no_writer", "harness_not_supported", "no_coordinator",
+                          "queue_full", "engine_unavailable", "message_too_long"]
 
 #: What the writer's state answers a send: type it, noting whether the
 #: writer is idle or working, hold it in desktop main's queue with a
@@ -246,10 +261,8 @@ class TrayReadNote(BaseModel):
 class TrayRead(BaseModel):
     """One part of a send's notes, as ``tray_read`` returns it."""
 
-    #: A send carries no summary of its own yet, and every send asks the
-    #: writer to discuss the notes.
     summary: str | None = None
-    intent: Literal["discuss", "start_line"] = "discuss"
+    intent: TrayIntent = "discuss"
     notice: str = TRAY_READ_NOTICE
     notes: list[TrayReadNote]
     #: The cursor of the next part; None on the last.
@@ -488,10 +501,8 @@ def _return_lost_sends(*, db_uri: str, owner_user_id: str, page_id: str | None) 
         notifier_for(db_uri=db_uri).publish()
 
 
-def _page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
-    """The page's writer and its newest launch, when that launch is in the
-    page's own account and Cowork project; None for a page with no writer."""
-    session_id = page.writer_session_id
+def _candidate(*, session: Session, page: LibraryPageRow, session_id: str | None) -> _PageWriter | None:
+    """Resolve the selected session only inside the page owner and project."""
     state = last_launch_state_in_transaction(session=session, session_id=session_id) if session_id else None
     if session_id is None or state is None or (state[0].user_id, state[0].project_id) != (
         page.owner_user_id, page.project_id,
@@ -501,8 +512,81 @@ def _page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | Non
     names = agent_names(
         session=session, user_id=page.owner_user_id, project_id=page.project_id, session_ids=[session_id],
     )
-    writer = TrayWriter(session_id=session_id, agent_name=names.get(session_id, session_id), harness=launch.harness)
+    row = session.get(FactorySessionRow, session_id)
+    projection = row.projection if row is not None and (row.user_id, row.project_id) == (
+        page.owner_user_id, page.project_id,
+    ) else {}
+    current = projection.get("state")
+    if current in ("idle", "working") and projection.get("blocking_asks"):
+        current = "needs_you"
+    writer = TrayWriter(
+        session_id=session_id, agent_name=names.get(session_id, session_id), harness=launch.harness,
+        state=current if current in STATE_ANSWERS else None,
+    )
     return _PageWriter(writer=writer, launch=launch, active=active)
+
+
+def _page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
+    return _candidate(session=session, page=page, session_id=page.writer_session_id)
+
+
+def _page_coordinator(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
+    launch = project_coordinator_launch(session=session, owner=page.owner_user_id, project_id=page.project_id)
+    return _candidate(session=session, page=page, session_id=launch.session_id) if launch else None
+
+
+def _context_unavailable(*, page_id: str, error: OperationalError) -> TrayWriterContext:
+    logger.warning("Could not read writer context", extra={
+        "event": "factory_tray_writer_context_unavailable", "page_id": page_id, "error_class": type(error).__name__,
+    })
+    return "unknown"
+
+
+def _writer_context(*, session: Session, page: LibraryPageRow) -> TrayWriterContext | None:
+    if not page.writer_session_id:
+        return None
+    try:
+        return _observed_context(session=session, page=page)
+    except OperationalError as error:
+        return _context_unavailable(page_id=page.page_id, error=error)
+
+
+def _observed_context(*, session: Session, page: LibraryPageRow) -> TrayWriterContext:
+    writer = _page_writer(session=session, page=page)
+    if writer is None:
+        return "unknown"
+    if writer.writer.state == "done" or ended_by_user_in_transaction(session=session, launch=writer.launch):
+        return "ended"
+    row = session.get(FactorySessionRow, writer.writer.session_id)
+    if row is None or (row.user_id, row.project_id) != (page.owner_user_id, page.project_id):
+        return "unknown"
+    if row.projection.get("watch_level") != "full":
+        return "unknown"
+    written = session.exec(select(PageVersionRow.created_at).where(
+        PageVersionRow.page_id == page.page_id,
+        col(PageVersionRow.actor)["kind"].as_string() == "session",
+        col(PageVersionRow.actor)["id"].as_string() == page.writer_session_id,
+        col(PageVersionRow.restored_from).is_(None),
+    ).order_by(col(PageVersionRow.version).desc()).limit(1)).first()
+    if written is None:
+        return "unknown"
+    changed = session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.user_id == page.owner_user_id, FactoryEventRow.project_id == page.project_id,
+        FactoryEventRow.session_id == page.writer_session_id,
+        col(FactoryEventRow.kind).in_(("compacted", "conversation.started")), FactoryEventRow.at > written,
+    ).limit(1)).first()
+    return "restarted" if changed is not None else "same"
+
+
+def page_writer_context(*, db_uri: str, owner: str, page_id: str) -> TrayWriterContext | None:
+    try:
+        with read_transaction(db_uri=db_uri) as session:
+            page = session.get(LibraryPageRow, page_id)
+            if page is None or page.owner_user_id != owner:
+                return "unknown"
+            return _writer_context(session=session, page=page)
+    except OperationalError as error:
+        return _context_unavailable(page_id=page_id, error=error)
 
 
 def _last_return(*, session: Session, owner_user_id: str, page_id: str, in_tray: Sequence[str]) -> TrayReturned | None:
@@ -537,7 +621,9 @@ def list_notes(*, db_uri: str, owner_user_id: str, page_id: str) -> TrayNoteList
             LibraryTrayNoteRow.owner_user_id == owner_user_id, LibraryTrayNoteRow.page_id == page_id, ~_carried(),
         ).order_by(col(LibraryTrayNoteRow.created_at), col(LibraryTrayNoteRow.note_id))).all()
         writer = _page_writer(session=session, page=page)
+        coordinator = _page_coordinator(session=session, page=page)
         return TrayNoteList(
+            coordinator=coordinator.writer if coordinator else None,
             notes=[_note(row=row) for row in rows], writer=writer.writer if writer else None,
             returned=_last_return(
                 session=session, owner_user_id=owner_user_id, page_id=page_id, in_tray=[row.note_id for row in rows],
@@ -622,19 +708,26 @@ def launch_writer_answer(
     return _writer_answer(session=session, launch=launch, active=active, screen=turn)
 
 
-def _recipient(*, session: Session, page: LibraryPageRow, screen: TrayScreenRead | None) -> _Recipient:
-    """The page's writer as a send's recipient. A send types only into a
-    Claude Code writer; a Codex tab keeps its typing rules in
-    ``tray_message`` for the build that types into it. The writer's answer
-    reads ``screen`` as ``launch_writer_answer`` does."""
-    found = _page_writer(session=session, page=page)
+def _recipient(
+    *, session: Session, page: LibraryPageRow, to: TrayRecipient, screen: TrayScreenRead | None,
+    selected_session_id: str | None = None,
+) -> _Recipient:
+    if selected_session_id is not None:
+        found = _candidate(session=session, page=page, session_id=selected_session_id)
+    elif to == "writer":
+        found = _page_writer(session=session, page=page)
+    else:
+        found = _page_coordinator(session=session, page=page)
     if found is None:
-        raise TrayError(code="no_writer")
-    if found.writer.harness != "claude_code":
-        raise TrayError(code="harness_not_supported")
+        if to == "writer":
+            raise TrayError(code="no_writer")
+        raise TrayError(code="no_coordinator")
+    if found.writer.harness in ("codex_engine", "anton"):
+        answer: WriterAnswer = "tab_gone" if found.writer.state == "done" else "idle"
+    else:
+        answer = launch_writer_answer(session=session, launch=found.launch, active=found.active, screen=screen)
     return _Recipient(
-        session_id=found.writer.session_id, agent_name=found.writer.agent_name, launch=found.launch,
-        answer=launch_writer_answer(session=session, launch=found.launch, active=found.active, screen=screen),
+        session_id=found.writer.session_id, agent_name=found.writer.agent_name, launch=found.launch, answer=answer,
     )
 
 
@@ -671,12 +764,60 @@ def _number(*, link: LibraryTraySendNoteRow) -> int:
     return link.number if link.number is not None else link.position + 1
 
 
-def _message(*, send_id: str, page: LibraryPageRow, notes: Sequence[TrayMessageNote]) -> TrayMessage:
-    """The message a send of ``notes`` on ``page`` types into a Claude Code writer."""
-    return build_message(
-        send_id=send_id, page_id=page.page_id, file_name=os.path.basename(page.path), harness="claude_code",
-        notes=notes,
+def _message(
+    *, send_id: str, page: LibraryPageRow, notes: Sequence[TrayMessageNote], harness: TrayWriterHarness = "claude_code",
+    summary: str | None = None, intent: TrayIntent = "discuss",
+) -> TrayMessage:
+    _require_utf8(texts=[summary])
+    return build_message(send_id=send_id, page_id=page.page_id, file_name=os.path.basename(page.path),
+                         harness=harness, notes=notes, summary=summary, intent=intent)
+
+
+def _limit(*, harness: TrayWriterHarness) -> int | None:
+    return {"codex_engine": TRAY_CODEX_ENGINE_MAX_CHARS, "codex_tab": TRAY_CODEX_TAB_MAX_CHARS}.get(harness)
+
+
+def _check_size(*, message: TrayMessage, harness: TrayWriterHarness) -> None:
+    limit = _limit(harness=harness)
+    if limit is not None and message.formatted_length > limit:
+        raise TrayError(code="message_too_long")
+
+
+def _request_message(
+    *, session: Session, page: LibraryPageRow, send_id: str, request: TraySendRequest,
+    harness: TrayWriterHarness,
+) -> tuple[TrayMessage, dict[str, LibraryTrayNoteRow]]:
+    note_ids = [note.note_id for note in request.notes]
+    if len(set(note_ids)) != len(note_ids):
+        raise TrayError(code="invalid_argument")
+    rows = _tray_notes(session=session, page=page, note_ids=note_ids)
+    if any(note.resolved_version > page.head_version for note in request.notes):
+        raise TrayError(code="invalid_argument")
+    stale = [note.note_id for note in request.notes if note.resolved_version < page.head_version]
+    if stale:
+        raise TrayStale(note_ids=stale)
+    notes = [
+        TrayMessageNote(
+            anchor=Anchor.model_validate(rows[note.note_id].anchor), note=rows[note.note_id].note,
+            line=note.line, number=note.number,
+        ) for note in request.notes
+    ]
+    message = _message(
+        send_id=send_id, page=page, harness=harness, summary=request.summary, intent=request.intent, notes=notes,
     )
+    return message, rows
+
+
+def preview_send(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> TrayPreview:
+    """Measure the same UTF-32 code-point length Send checks, without reserving notes or starting delivery."""
+    with read_transaction(db_uri=db_uri) as session:
+        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=request.page_id)
+        recipient = _recipient(session=session, page=page, to=request.to, screen=None)
+        harness = recipient.launch.harness
+        message, _ = _request_message(
+            session=session, page=page, send_id="snd_" + "0" * 32, request=request, harness=harness,
+        )
+        return TrayPreview(length=message.formatted_length, limit=_limit(harness=harness))
 
 
 def _stored_parts(*, send: LibraryTraySendRow) -> list[TrayPart]:
@@ -692,9 +833,6 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
     A writer whose terminal is gone returns the send, ``held``, and its notes
     stay in the tray. A screen of the writer's tab that read idle first ends
     a drained turn no hook confirmed (``tray_phantoms``)."""
-    note_ids = [note.note_id for note in request.notes]
-    if len(set(note_ids)) != len(note_ids):
-        raise TrayError(code="invalid_argument")
     # A page id is one bare name. Snyk counts a returned path leaf as a sanitizer.
     page_id = os.path.basename(request.page_id)
     if page_id != request.page_id:
@@ -705,28 +843,25 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     with write_transaction(db_uri=db_uri) as session:
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
-        rows = _tray_notes(session=session, page=page, note_ids=note_ids)
-        if any(note.resolved_version > page.head_version for note in request.notes):
-            raise TrayError(code="invalid_argument")
-        stale = [note.note_id for note in request.notes if note.resolved_version < page.head_version]
-        if stale:
-            raise TrayStale(note_ids=stale)
-        recipient = _recipient(session=session, page=page, screen=request.screen)
+        recipient = _recipient(session=session, page=page, to=request.to, screen=request.screen)
         send_id = f"snd_{uuid4().hex}"
+        harness = recipient.launch.harness
+        message, rows = _request_message(session=session, page=page, send_id=send_id, request=request, harness=harness)
+        _check_size(message=message, harness=harness)
         outcome = queue_outcome(answer=recipient.answer, send_now=False)
         to_type = outcome.delivered == "to_type"
         queued = outcome.delivered == "queued"
-        message = _message(send_id=send_id, page=page, notes=[
-            TrayMessageNote(anchor=Anchor.model_validate(rows[note.note_id].anchor), note=rows[note.note_id].note,
-                            line=note.line, number=note.number)
-            for note in request.notes
-        ]) if to_type or queued else None
-        # Desktop main reads these only when it types.
-        reads = typing_reads(session=session, launch=recipient.launch) if to_type else NO_TYPING_READS
+        native = harness in ("codex_engine", "anton") and outcome.delivered != "held"
+        reads = typing_reads(session=session, launch=recipient.launch) if to_type and not native else NO_TYPING_READS
+        if not to_type and not queued:
+            message = None
         now = datetime.now(UTC)
         send = LibraryTraySendRow(
             send_id=send_id, owner_user_id=owner_user_id, project_id=page.project_id, page_id=page.page_id,
-            session_id=recipient.session_id, agent_name=recipient.agent_name, harness="claude_code",
+            session_id=recipient.session_id, agent_name=recipient.agent_name, harness=harness,
+            recipient_kind=request.to, recipient_reason="wrote_page" if request.to == "writer" else "project_coordinator",
+            summary=typed_note(note=request.summary), intent=request.intent,
+            writer_context=_writer_context(session=session, page=page),
             work_item_id=page.work_item_id, state="sending" if to_type else "queued" if queued else "returned",
             reason=None if to_type else recipient.answer, writer_state=outcome.writer_state,
             inline=message.inline if message else True, note_count=len(request.notes),
@@ -735,6 +870,9 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
             created_at=now, updated_at=now,
         )
         queue_check(send=send, now=now)
+        if native and harness == "anton":
+            send.state = "next_step"
+            send.entered_at = now
         session.add(send)
         session.flush()
         session.add_all(
@@ -747,12 +885,39 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         session.flush()
         append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
     notifier_for(db_uri=db_uri).publish()
+    delivered = outcome.delivered
+    reason = send.reason
+    if native:
+        delivered = _deliver_native(db_uri=db_uri, send_id=send_id, harness=harness)
+        reason = _native_reason(db_uri=db_uri, send=send, delivered=delivered)
     return TraySendAnswer(
         send_id=send_id, session_id=recipient.session_id, agent_name=recipient.agent_name,
-        harness="claude_code", delivered=outcome.delivered, reason=send.reason,
-        writer_state=send.writer_state, parts=message.answer_parts() if message else [],
+        harness=harness, delivered=delivered, reason=reason, writer_state=None if native else send.writer_state,
+        parts=message.answer_parts() if message and harness != "codex_engine" else [],
+        conversation_id=recipient.session_id if harness == "anton" else None,
+        project_id=send.project_id if harness == "anton" else None,
         inline=send.inline, asked_since_prompt=reads.asked_since_prompt, recent_prompts=reads.recent_prompts,
     )
+
+
+def _deliver_native(*, db_uri: str, send_id: str, harness: TrayWriterHarness) -> TrayDelivered:
+    """Anton is handed to the window's chat queue. The engine takes its message through the coding service."""
+    if harness == "anton":
+        return "queued"
+    from cowork.factory.tray_native import deliver_engine_send
+
+    return deliver_engine_send(db_uri=db_uri, send_id=send_id)
+
+
+def _native_reason(*, db_uri: str, send: LibraryTraySendRow, delivered: TrayDelivered) -> TrayHoldReason | None:
+    if send.harness == "codex_engine" and delivered == "queued":
+        with read_transaction(db_uri=db_uri) as session:
+            reason = session.exec(select(LibraryTraySendRow.reason).where(
+                LibraryTraySendRow.send_id == send.send_id, LibraryTraySendRow.session_id == send.session_id,
+            )).first()
+            if reason == "needs_you":
+                return "needs_you"
+    return None
 
 
 def hex_id_key(*, text: str, prefix: str) -> str | None:
@@ -838,6 +1003,7 @@ def _send_row(*, send: LibraryTraySendRow, closed: bool, carried: Sequence[_Carr
     return TraySendRow(
         send_id=send.send_id, page_id=send.page_id, project_id=send.project_id, work_item_id=send.work_item_id,
         session_id=send.session_id, agent_name=send.agent_name, state=send.state, reason=send.reason,
+        to=send.recipient_kind, intent=send.intent,
         note_count=send.note_count, created_at=send.created_at, updated_at=send.updated_at, read_at=send.read_at,
         answered_at=send.answered_at, resolved_at=send.resolved_at, reply=send.reply,
         answered_version=send.answered_version, closed=closed, notes=sent_notes if send.state == "queued" else [],
@@ -854,6 +1020,7 @@ def _message_text(*, send: LibraryTraySendRow) -> str | None:
 
 def _change(
     *, db_uri: str, owner_user_id: str, send_id: str, change: Callable[..., bool], at: datetime | None = None,
+    delivery: TrayDelivery | None = None,
 ) -> TraySendRow:
     """Run ``change`` on the owner's send, in the write transaction it is
     given. When it returns True the send changed, and its event is stored
@@ -861,6 +1028,17 @@ def _change(
     answer says whether the sidecar closed the send for good."""
     with write_transaction(db_uri=db_uri) as session:
         send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
+        if delivery is not None:
+            if (send.transfer_attempt_id or delivery.recipient_session_id) and (
+                delivery.recipient_session_id != send.session_id
+            ):
+                raise TrayError(code="delivery_conflict")
+            if send.harness == "codex_engine":
+                raise TrayError(code="delivery_conflict")
+            if send.harness == "anton" and delivery.result != "written" and (
+                delivery.result != "queued" or delivery.reason != "not_delivered"
+            ):
+                raise TrayError(code="delivery_conflict")
         changed = change(session=session, send=send)
         if changed:
             send.updated_at = datetime.now(UTC)
@@ -940,7 +1118,7 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
                 session.add(send)
             return False
 
-        return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=hooks)
+        return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=hooks, delivery=delivery)
     if delivery.at is not None:
         taken_at = delivery.at
         evidence = delivery.evidence
@@ -953,7 +1131,8 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
             return _take_back(session=session, send=send, at=taken_at, evidence=evidence)
 
         # The key's time places the take-back against the writer's turns (``tray_turns``).
-        row = _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=take_back, at=taken_at)
+        row = _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=take_back, at=taken_at,
+                      delivery=delivery)
         if any(ended):
             # The closed send's prompt turn ended with no change to the send.
             notifier_for(db_uri=db_uri).publish()
@@ -965,6 +1144,17 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
     send_now: list[tuple[str, datetime]] = []
 
     def deliver(*, session: Session, send: LibraryTraySendRow) -> bool:
+        if send.harness == "anton":
+            if send.state != "next_step" or send.reading_prompt_id is not None:
+                return False
+            if delivery.result == "queued":
+                return_send(send=send, reason="not_delivered", at=datetime.now(UTC))
+                return True
+            send.state = "typed"
+            send.entered_at = delivery.entered_at
+            send.delivery_result = "written"
+            submit_check(send=send, since=datetime.now(UTC))
+            return True
         if _closed(session=session, send=send):
             return False
         if send.state == "queued":
@@ -1031,7 +1221,7 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
             send.reason = reason
         return True
 
-    row = _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=deliver)
+    row = _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=deliver, delivery=delivery)
     for session_id, entered_at in send_now:
         count_send_now(db_uri=db_uri, session_id=session_id, at=entered_at)
     return row
@@ -1141,6 +1331,12 @@ def release_send(*, db_uri: str, owner_user_id: str, send_id: str, release: Tray
     the stored one otherwise."""
     with write_transaction(db_uri=db_uri) as session:
         send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
+        if send.harness in ("anton", "codex_engine") or (
+            send.transfer_attempt_id and release.attempt_id == send.transfer_attempt_id
+        ):
+            raise TrayError(code="send_not_queued")
+        if (send.transfer_attempt_id or release.recipient_session_id) and release.recipient_session_id != send.session_id:
+            raise TrayError(code="delivery_conflict")
         latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
         launch: FactoryEventRow | None = None
         if latest is not None and (latest[0].user_id, latest[0].project_id) == (send.owner_user_id, send.project_id):
@@ -1218,7 +1414,15 @@ def _released(*, send: LibraryTraySendRow, reads: TypingReads) -> TraySendAnswer
     )
 
 
-def retry_send(*, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetry) -> TraySendAnswer:
+def _handoff_replayed(*, send: LibraryTraySendRow) -> TraySendAnswer:
+    return _released(send=send, reads=NO_TYPING_READS).model_copy(update={
+        "delivered": "already_dispatched", "reason": None, "writer_state": None, "parts": [],
+    })
+
+
+def retry_send(
+    *, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetry, to_coordinator: bool = False,
+) -> TraySendAnswer:
     """The user's Retry of a ``needs_attention`` send, or Ask again of a
     ``finished_unanswered`` one: a new typing of the same send, under the
     same send id, as ``send_notes`` makes one. The page's file is checked for
@@ -1241,12 +1445,25 @@ def retry_send(*, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetr
     ``to_type`` again with the stored parts, as a repeated release does. A
     send in any other state is refused with ``send_not_retryable``."""
     with read_transaction(db_uri=db_uri) as session:
-        page_id = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id).page_id
+        saved = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
+        if saved.transfer_attempt_id == retry.attempt_id:
+            return _handoff_replayed(send=saved)
+        page_id = saved.page_id
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     stale: list[str] = []
+    native = False
     with write_transaction(db_uri=db_uri) as session:
         send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
-        if _repeats_attempt(send=send, attempt_id=retry.attempt_id):
+        # A transfer is a new recipient's first dispatch. Replaying it must never type a second time.
+        if send.transfer_attempt_id == retry.attempt_id:
+            return _handoff_replayed(send=send)
+        if to_coordinator and send.recipient_kind == "coordinator":
+            raise TrayError(code="request_conflict")
+        if not to_coordinator and send.harness in ("codex_engine", "anton") and (
+            send.release_attempt_id == retry.attempt_id
+        ):
+            return _handoff_replayed(send=send)
+        if not to_coordinator and _repeats_attempt(send=send, attempt_id=retry.attempt_id):
             latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
             if latest is None or (latest[0].user_id, latest[0].project_id) != (send.owner_user_id, send.project_id):
                 return _released(send=send, reads=NO_TYPING_READS)
@@ -1262,20 +1479,36 @@ def retry_send(*, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetr
         if stale:
             return_send(send=send, reason="stale_passage", at=now)
         else:
-            recipient = _recipient(session=session, page=page, screen=retry.screen)
+            to = "coordinator" if to_coordinator else send.recipient_kind
+            recipient = _recipient(
+                session=session, page=page, to=to, screen=retry.screen,
+                selected_session_id=send.session_id if to == "coordinator" and not to_coordinator else None,
+            )
+            if to_coordinator and recipient.session_id == send.session_id:
+                raise TrayError(code="request_conflict")
             outcome = queue_outcome(answer=recipient.answer, send_now=False)
+            send.session_id = recipient.session_id
+            send.agent_name = recipient.agent_name
+            send.harness = recipient.launch.harness
+            if to_coordinator:
+                send.recipient_kind = "coordinator"
+                send.recipient_reason = "moved_to_coordinator"
+                send.transfer_attempt_id = retry.attempt_id
+                send.engine_instruction_id = None
             if outcome.delivered == "held":
                 return_send(send=send, reason="tab_gone", at=now)
             else:
                 _type_again(session=session, send=send, page=page, carried=carried, now=now)
-                send.session_id = recipient.session_id
-                send.agent_name = recipient.agent_name
                 send.state = "sending" if outcome.delivered == "to_type" else "queued"
                 send.reason = outcome.reason
                 send.writer_state = outcome.writer_state
                 send.release_attempt_id = retry.attempt_id
+                native = send.harness in ("codex_engine", "anton")
+                if send.harness == "anton":
+                    send.state = "next_step"
+                    send.entered_at = now
                 queue_check(send=send, now=now)
-                if outcome.delivered == "to_type":
+                if outcome.delivered == "to_type" and not native:
                     reads = typing_reads(session=session, launch=recipient.launch)
         session.add(send)
         session.flush()
@@ -1284,6 +1517,14 @@ def retry_send(*, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetr
     notifier_for(db_uri=db_uri).publish()
     if stale:
         raise TrayStale(note_ids=stale)
+    if native:
+        delivered = _deliver_native(db_uri=db_uri, send_id=send_id, harness=send.harness)
+        return answer.model_copy(update={
+            "delivered": delivered, "reason": _native_reason(db_uri=db_uri, send=send, delivered=delivered),
+            "writer_state": None, "parts": _stored_parts(send=send) if send.harness == "anton" else [],
+            "conversation_id": send.session_id if send.harness == "anton" else None,
+            "project_id": send.project_id if send.harness == "anton" else None,
+        })
     return answer
 
 
@@ -1304,6 +1545,23 @@ def _resolve_again(
         links[note.note_id].line = note.line
 
 
+def _rebuild_message(
+    *, send: LibraryTraySendRow, page: LibraryPageRow, carried: Sequence[_Carried],
+) -> None:
+    notes = [
+        TrayMessageNote(
+            anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line, number=_number(link=link),
+        ) for link, row in carried
+    ]
+    message = _message(
+        send_id=send.send_id, page=page, harness=send.harness, summary=send.summary, intent=send.intent, notes=notes,
+    )
+    _check_size(message=message, harness=send.harness)
+    send.parts = [part.model_dump() for part in message.parts]
+    send.spans = [span.model_dump() for span in message.spans]
+    send.inline = message.inline
+
+
 def _type_again(
     *, session: Session, send: LibraryTraySendRow, page: LibraryPageRow,
     carried: Sequence[_Carried], now: datetime,
@@ -1313,15 +1571,10 @@ def _type_again(
     reader resolved and with their tray numbers, and everything its earlier
     typing, reading, answer and take-back left cleared, so its next reports
     and prompts count as the first."""
-    message = _message(send_id=send.send_id, page=page, notes=[
-        TrayMessageNote(anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line, number=_number(link=link))
-        for link, row in carried
-    ])
-    send.parts = [part.model_dump() for part in message.parts]
-    send.spans = [span.model_dump() for span in message.spans]
-    send.inline = message.inline
+    _rebuild_message(send=send, page=page, carried=carried)
     send.updated_at = now
     clear_typing(send=send)
+    send.engine_instruction_id = None
     send.delivery_result = None
     send.delivery_reason = None
     send.relayed_at = None
@@ -1364,13 +1617,7 @@ def edit_send_notes(*, db_uri: str, owner_user_id: str, send_id: str, edit: Tray
             session.add_all([link, row])
         page = session.get(LibraryPageRow, send.page_id)
         assert page is not None
-        message = _message(send_id=send.send_id, page=page, notes=[
-            TrayMessageNote(anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line, number=_number(link=link))
-            for link, row in carried
-        ])
-        send.parts = [part.model_dump() for part in message.parts]
-        send.spans = [span.model_dump() for span in message.spans]
-        send.inline = message.inline
+        _rebuild_message(send=send, page=page, carried=carried)
         return True
 
     return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=change)
@@ -1380,6 +1627,7 @@ def queued_tray_sends(*, session: Session, owner_user_id: str) -> list[TraySendR
     """Each of the owner's ``queued`` sends, oldest first, with its notes."""
     sends = session.exec(select(LibraryTraySendRow).where(
         LibraryTraySendRow.owner_user_id == owner_user_id, LibraryTraySendRow.state == "queued",
+        col(LibraryTraySendRow.harness).not_in(("anton", "codex_engine")),
     ).order_by(col(LibraryTraySendRow.created_at), col(LibraryTraySendRow.send_id))).all()
     return _send_rows(session=session, sends=[(send, False) for send in sends])
 
@@ -1887,11 +2135,17 @@ def read_send_notes(
         size = _sent_tokens(value=note)
         # The part as sent if it ends with this note: its envelope, its notes
         # and the ", " between each two of them.
-        ends_here = TrayRead(notes=[], next=f"{_CURSOR_PREFIX}{index + 1}" if index + 1 < len(carried) else None)
+        ends_here = TrayRead(
+            summary=send.summary, intent=send.intent, notes=[],
+            next=f"{_CURSOR_PREFIX}{index + 1}" if index + 1 < len(carried) else None,
+        )
         whole = _sent_tokens(value=ends_here) + used + size + _NOTE_SEPARATOR_TOKENS * len(notes)
         if notes and whole > TRAY_READ_PART_TOKENS:
             break
         notes.append(note)
         used += size
     end = start + len(notes)
-    return TrayRead(notes=notes, next=f"{_CURSOR_PREFIX}{end}" if end < len(carried) else None)
+    return TrayRead(
+        summary=send.summary, intent=send.intent, notes=notes,
+        next=f"{_CURSOR_PREFIX}{end}" if end < len(carried) else None,
+    )

@@ -11,7 +11,7 @@ import pytest
 from cowork import capability_tokens
 from cowork.factory import mcp_tools, tray
 from cowork.factory.library_contracts import Anchor
-from cowork.factory.tray_contracts import TrayNoteCreate, TraySendNote, TraySendRequest
+from cowork.factory.tray_contracts import TrayDelivery, TrayNoteCreate, TrayRetry, TraySendNote, TraySendRequest
 from tests.factory import test_factory_mcp
 from tests.factory.tray_setup import set_state, spawn, write
 
@@ -381,6 +381,32 @@ async def test_anyone_but_the_recipient_reads_nothing(*, mcp_caller):
     assert await _tray_read(client=client, token=peer, send_id="snd_missing") == "not your send"
 
 
+async def test_a_transfer_rebinds_tray_read_for_every_cursor(*, mcp_caller):
+    scope, peer, client = mcp_caller
+    writer = _recipient_token(scope=scope)
+    send_id = _send(scope=scope, notes=4)
+    first = await _tray_read(client=client, token=writer, send_id=send_id)
+    assert first["next"] is not None
+    following = await _tray_read(client=client, token=writer, send_id=send_id, cursor=first["next"])
+
+    coord_id = str(uuid4())
+    coord_scope = replace(scope, harness="claude_code", flow_agent="coordinator", launch_mode="own_login", work_item_id=None)
+    seq = test_factory_mcp.launch(coord_scope, coord_id, "coord-project").row.seq
+    coord = capability_tokens.mint(purpose="mcp", session_id=coord_id, scope=replace(coord_scope, launch_seq=seq))
+    spawn(db_uri=scope.db_uri, session_id=coord_id)
+    set_state(db_uri=scope.db_uri, state="idle", session_id=coord_id)
+    assert await _tray_read(client=client, token=coord, send_id=send_id) == "not your send"
+    tray.record_delivery(db_uri=scope.db_uri, owner_user_id=scope.user_id, send_id=send_id,
+                         delivery=TrayDelivery(result="tab_gone"))
+    moved = tray.retry_send(db_uri=scope.db_uri, owner_user_id=scope.user_id, send_id=send_id,
+                            retry=TrayRetry(attempt_id="ra_" + "1" * 32), to_coordinator=True)
+    assert moved.session_id == coord_id
+    for token in (writer, peer):
+        assert await _tray_read(client=client, token=token, send_id=send_id, cursor=first["next"]) == "not your send"
+    assert await _tray_read(client=client, token=coord, send_id=send_id) == first
+    assert await _tray_read(client=client, token=coord, send_id=send_id, cursor=first["next"]) == following
+
+
 async def test_a_cursor_the_tool_never_gave_is_refused(*, mcp_caller):
     scope, _, client = mcp_caller
     token = _recipient_token(scope=scope)
@@ -390,11 +416,8 @@ async def test_a_cursor_the_tool_never_gave_is_refused(*, mcp_caller):
         assert await _tray_read(client=client, token=token, send_id=send_id, cursor=cursor) == "invalid_argument"
 
 
-async def test_a_codex_engine_agent_reads_only_the_sends_addressed_to_it(*, mcp_caller):
-    """The caller is a Codex engine agent in the recipient's project. A send
-    to the Claude Code writer isn't its own, so tray_read gives it nothing of
-    it. A send on a page the Codex agent wrote is refused before it is made,
-    since the tray types only into Claude Code, so no send ever names it."""
+async def test_a_codex_engine_agent_reads_only_the_sends_addressed_to_it(*, mcp_caller, monkeypatch):
+    """Only the receiving agent can page through the stored passages."""
     scope, codex, client = mcp_caller
     assert scope.harness == "codex_engine"
     recipient = _recipient_token(scope=scope)
@@ -408,8 +431,9 @@ async def test_a_codex_engine_agent_reads_only_the_sends_addressed_to_it(*, mcp_
         page_id=own, request_id=uuid4(), note="Why?",
         anchor=Anchor(page_id=own, version=1, block_line=3, quote="The clock drifts.", prefix="", suffix=""),
     ))
-    with pytest.raises(tray.TrayError) as refused:
-        tray.send_notes(db_uri=scope.db_uri, owner_user_id=scope.user_id, request=TraySendRequest(
-            page_id=own, notes=[TraySendNote(note_id=note.note_id, resolved_version=1, line=3, number=1)],
-        ))
-    assert refused.value.code == "harness_not_supported"
+    monkeypatch.setattr(tray, "_deliver_native", lambda **_: "started")
+    own_send = tray.send_notes(db_uri=scope.db_uri, owner_user_id=scope.user_id, request=TraySendRequest(
+        page_id=own, notes=[TraySendNote(note_id=note.note_id, resolved_version=1, line=3, number=1)],
+    ))
+    assert (await _tray_read(client=client, token=codex, send_id=own_send.send_id))["notes"][0]["note"] == "Why?"
+    assert await _tray_read(client=client, token=recipient, send_id=own_send.send_id) == "not your send"

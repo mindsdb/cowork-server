@@ -160,6 +160,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/library/tray/notes", ("POST",)): "add a note to a Library tray in the person's words",
     ("/api/v1/factory/library/tray/notes/{note_id}", ("DELETE",)): "remove a note the person left in a Library tray",
+    ("/api/v1/factory/library/tray/preview", ("POST",)): "preview an owner's selected notes for a recipient",
+    ("/api/v1/factory/library/tray/sends/{send_id}/coordinator", ("POST",)): "move the person's notes to their coordinator",
     ("/api/v1/factory/library/tray/send", ("POST",)): (
         "type a Library tray's notes into the page writer's terminal as the person's own input"
     ),

@@ -39,6 +39,14 @@ class CardNoLongerPending(KeyError):
     """
 
 
+class TrayQuestionPending(StateConflict):
+    """A human must answer the pending question before Code can start a Library instruction."""
+
+
+class InstructionQueueFull(RuntimeError):
+    """The running task already holds its maximum number of queued instructions."""
+
+
 class NoActiveTurn(RuntimeError):
     """Code's refusal to queue an instruction behind a turn when the task runs none: the caller sends it as a new
     turn instead (``cowork.factory.engine_wrap_up``)."""

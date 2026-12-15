@@ -97,6 +97,7 @@ from cowork.factory.contract import TRAY_QUEUED_CHECK_SECONDS, TRAY_SUBMIT_CHECK
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.events import (
     FactoryEvent,
+    STREAM_SOURCES,
     MailSent,
     PromptSpan,
     Stopped,
@@ -950,6 +951,10 @@ def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEvent
     _read_drained_at_end(session=session, end=end)
     with _join(session=session, join="turn_end"):
         _move_checks(session=session, end=end, at=row.at)
+        if isinstance(end, TurnEnded) and STREAM_SOURCES.get(end.harness) == end.source:
+            for send in _recipient_sends(session=session, event=end, states=READ_STATES):
+                if send.harness == end.harness and send.reading_turn_index == end.data.turn_index:
+                    settle_native_send(session=session, send=send, ended=end.data, at=row.at)
         for change in _settle_ended_reads(session=session, end=end, row=row):
             append_in_transaction(session=session, event=change)
     # send_records imports tray, which imports this module.
@@ -1001,6 +1006,26 @@ def end_outcome(*, end: FactoryEvent) -> EndOutcome | None:
     if isinstance(end, TurnEnded):
         return _TURN_END_OUTCOMES[end.data.reason]
     return {"failed": "writer_failed", "limit.reached": "writer_limited"}.get(end.kind)
+
+
+def settle_native_send(*, session: Session, send: LibraryTraySendRow, ended: TurnEndedData, at: datetime) -> None:
+    """Use the result of the specific engine or Anton turn which read the send."""
+    changes: list[TraySendChanged]
+    outcome = _TURN_END_OUTCOMES[ended.reason]
+    if outcome == "stop" and ended.reply and ended.reply.strip():
+        changes = _answer_with_reply(session=session, sends=[send], reply=ended.reply, at=at)
+    elif send.state == "answered":
+        return
+    else:
+        if outcome == "stop":
+            send.state, send.reason = "finished_unanswered", None
+            send.updated_at = at
+        else:
+            attend(send=send, reason=outcome, at=at)
+        session.add(send)
+        changes = [send_changed(session=session, send=send, source="sidecar")]
+    for change in changes:
+        append_in_transaction(session=session, event=change)
 
 
 def _settle_ended_reads(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> list[TraySendChanged]:
@@ -1058,14 +1083,21 @@ def _move_checks(*, session: Session, end: FactoryEvent, at: datetime) -> None:
     sends = _writer_sends(
         session=session, session_id=end.session_id, user_id=end.user_id, project_id=end.project_id,
         matching=or_(
-            and_(LibraryTraySendRow.state == "next_step", col(LibraryTraySendRow.reading_turn_index).is_(None),
-                 col(LibraryTraySendRow.check_due_at).is_(None), col(LibraryTraySendRow.entered_at) <= at),
+            and_(or_(LibraryTraySendRow.state == "next_step",
+                     and_(LibraryTraySendRow.state == "sending", LibraryTraySendRow.harness == "codex_engine",
+                          col(LibraryTraySendRow.engine_instruction_id).is_not(None))),
+                 col(LibraryTraySendRow.reading_turn_index).is_(None), col(LibraryTraySendRow.check_due_at).is_(None),
+                 col(LibraryTraySendRow.entered_at) <= at),
             and_(LibraryTraySendRow.state == "queued", col(LibraryTraySendRow.check_due_at).is_not(None)),
         ),
     )
     for send in sends:
-        if send.state == "next_step":
-            submit_check(send=send, since=at)
+        if send.state in {"next_step", "sending"}:
+            if send.harness in STREAM_SOURCES:
+                if isinstance(end, TurnEnded) and end.source == STREAM_SOURCES[send.harness]:
+                    send.check_due_at = at + QUEUED_CHECK
+            else:
+                submit_check(send=send, since=at)
         else:
             assert send.check_due_at is not None
             send.check_due_at = max(send.check_due_at, at + QUEUED_CHECK)
@@ -1083,6 +1115,22 @@ def mailed_user(*, session: Session, send: WriterSend, after: Place, until: Plac
         data["to_session_id"].as_string() == USER_RECIPIENT, placed_after(place=after),
         true() if until is None else placed_before(place=until),
     ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def _reading_turn_open(*, session: Session, send: LibraryTraySendRow, turns: LaunchTurns | None) -> bool:
+    if send.reading_turn_index is None:
+        return False
+    if send.harness not in STREAM_SOURCES:
+        return turns is not None and turns.is_open(turn_index=send.reading_turn_index)
+    if send.reading_prompt_id is None:
+        return False
+    # Native runs carry unique turn ids, including after an event deletion resets a turn counter.
+    latest = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
+        FactoryEventRow.project_id == send.project_id, FactoryEventRow.source == STREAM_SOURCES[send.harness],
+        col(FactoryEventRow.kind).in_(("turn.started", "turn.ended", "interrupted", "session.ended")),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    return latest is not None and latest.kind == "turn.started" and latest.data.get("engine_turn_id") == send.reading_prompt_id
 
 
 def _answer_with_mail(*, send: LibraryTraySendRow, at: datetime) -> None:
@@ -1110,7 +1158,7 @@ def answer_sends_with_mail(*, session: Session, mail: MailSent, row: FactoryEven
         turns = _writer_turns(session=session, session_id=mail.session_id) if sends else None
         for send in sends:
             assert send.reading_turn_index is not None
-            if turns is not None and turns.is_open(turn_index=send.reading_turn_index):
+            if _reading_turn_open(session=session, send=send, turns=turns):
                 _answer_with_mail(send=send, at=row.at)
                 session.add(send)
                 append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
@@ -1364,7 +1412,7 @@ def answer_sends_with_version(
         turns = _writer_turns(session=session, session_id=session_id) if sends or elsewhere else None
         for send in [*sends, *elsewhere]:
             assert send.reading_turn_index is not None
-            if turns is None or not turns.is_open(turn_index=send.reading_turn_index):
+            if not _reading_turn_open(session=session, send=send, turns=turns):
                 continue
             if send.page_id == page.page_id:
                 _answer_with_version(session=session, send=send, version=version)

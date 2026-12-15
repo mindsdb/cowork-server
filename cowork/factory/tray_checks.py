@@ -22,6 +22,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.events import STREAM_SOURCES
 from cowork.factory.models import FactorySendRecordRow, LibraryTraySendRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.send_records import due_records, settle_due_records
@@ -57,7 +58,8 @@ def _settle(*, session: Session, now: datetime) -> int:
         col(LibraryTraySendRow.check_due_at), col(LibraryTraySendRow.send_id),
     )).all()
     for send in sends:
-        attend(send=send, reason="queued_too_long" if send.state == "queued" else "typed_not_sent", at=now)
+        waited = send.state == "queued" or (send.state == "next_step" and send.harness in STREAM_SOURCES)
+        attend(send=send, reason="queued_too_long" if waited else "typed_not_sent", at=now)
         session.add(send)
     session.flush()
     for send in sends:
@@ -88,9 +90,12 @@ async def watch_send_checks(*, db_uri: str) -> None:
     read after each wait, so an OS sleep or a clock change strands no check.
     A failed pass, as with a writer lock another process holds, is logged,
     and the next pass tries again."""
+    from cowork.factory.tray_native import wake_engine_sends
+
     while True:
         try:
             await asyncio.to_thread(settle_due_sends, db_uri=db_uri)
+            await asyncio.to_thread(wake_engine_sends, db_uri=db_uri)
         except Exception:
             logger.exception(
                 "Could not settle the sends' due checks", extra={"event": "factory_send_checks_failed"},
