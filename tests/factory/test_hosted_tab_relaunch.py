@@ -1425,11 +1425,14 @@ async def test_a_snapshot_the_row_delete_cant_remove_fails_the_delete_and_is_log
         agent = await launched(client=client, store=store, turns=2)
         await exited(client=client, agent=agent, quitting=False, exit_code=137)
     snapshot = hosted_skill_runtime().snapshots / agent.session_id
+    parent_stat = snapshot.parent.stat()
     rmdir = os.rmdir
 
     def held(path, *, dir_fd=None):
         """As Windows refuses to remove a folder a process still has open."""
-        if dir_fd is None and Path(path) == snapshot:
+        if (dir_fd is None and Path(path) == snapshot) or (
+            dir_fd is not None and path == snapshot.name and os.path.samestat(os.fstat(dir_fd), parent_stat)
+        ):
             raise PermissionError(errno.EACCES, "Access is denied", str(path))
         rmdir(path, dir_fd=dir_fd)
 

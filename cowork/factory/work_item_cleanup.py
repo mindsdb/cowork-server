@@ -29,6 +29,7 @@ from cowork.common.record_files import read_record_bytes
 from cowork.factory import branch_worktrees, worktrees
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.branch_ownership import branch_generation, record_lifetime
+from cowork.factory.contract import session_key
 from cowork.factory.git_worktree_list import checked_out_branches
 from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryHostedTab, FactoryWorkItemRepositoryRow, FactoryWorktree
 from cowork.factory.work_item_branch import GIT_TIMEOUT_SECONDS, REPOSITORY_VARIABLES, checkout_identity
@@ -785,21 +786,25 @@ def remove_tab_skill_copies(*, session: Session, session_id: str, owner: str) ->
     tab = session.get(FactoryHostedTab, session_id)
     if tab is None or tab.user_id != owner or tab.harness != "codex_tab" or tab.worktree is None:
         return
+    key = session_key(tab.tab_id)
+    worktree = worktrees.worktree_key(tab.worktree)
+    if key is None or worktree is None:
+        return
     row = session.exec(select(FactoryWorktree).where(
-        FactoryWorktree.public_id == tab.worktree, FactoryWorktree.owner_user_id == owner,
-        FactoryWorktree.work_item_id == tab.work_item_id, FactoryWorktree.path == tab.cwd,
+        FactoryWorktree.public_id == worktree, FactoryWorktree.owner_user_id == owner,
+        FactoryWorktree.work_item_id == tab.work_item_id,
     )).one_or_none()
     if (row is None or row.removed_at is not None or row.kind != "worktree"
-            or not row.resource_id or not is_child_name(row.resource_id) or not row.source_path):
+            or row.path != tab.cwd or not row.resource_id or not is_child_name(row.resource_id) or not row.source_path):
         return
-    if row.session_id != session_id and session.get(FactoryBranchLease, (session_id, row.id)) is None:
+    if row.session_id != key and session.get(FactoryBranchLease, (key, row.id)) is None:
         return
     root = worktrees._row_root(row)
     expected = worktrees._workspaces_root(root) / row.session_id / row.resource_id
     if not is_child_name(row.session_id) or Path(row.path) != expected or not os.path.lexists(expected):
         return
     with managed_directory(root, "workspaces", row.session_id, row.resource_id, create=False) as checkout:
-        _remove_codex_skills(checkout, frozenset({session_id}), source=Path(row.source_path))
+        _remove_codex_skills(checkout, frozenset({key}), source=Path(row.source_path))
 
 
 def _codex_worktree_git_dir(checkout: PinnedDir, source: Path) -> Path:

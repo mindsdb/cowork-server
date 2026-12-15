@@ -131,16 +131,16 @@ def test_confirmed_close_removes_only_its_released_codex_copies_from_the_retaine
     assert all((saved / name / "SKILL.md").read_text() == name for name in remaining)
 
 
-@pytest.mark.parametrize("operation", ["end", "release", "exit"])
-def test_cold_codex_cleanup_removes_only_the_former_holders_copies(make_item, factory_work_item_project, operation, monkeypatch):
-    from cowork.factory.contract import HostedTabExit, HostedTabSpawned
-    from cowork.factory.hosted_tabs import record_exit, record_spawned
+@pytest.mark.parametrize("operation", ["end", "release", "exit", "spawn_after_exit"])
+def test_cold_codex_cleanup_removes_only_the_former_holders_copies(make_item, api, operation, monkeypatch):
+    from cowork import app_secret
+    from cowork.factory.contract import HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, LAUNCH_SEQ_HEADER, SESSION_END_PATH
     from cowork.factory.models import FactoryBranchLease
-    from cowork.factory.session_end import end_session
+    from tests._launch_handoff import SECRET
     from tests.factory.test_session_end import Store, launch
 
     args, repos = make_item("api")
-    store = Store(args["db_uri"], factory_work_item_project, args["work_item_id"])
+    store = Store(args["db_uri"], api.project_id, args["work_item_id"])
     former, seq = launch(store, harness="codex_tab")
     holder = str(uuid4())
     row_id, folder = make_folder(args, repos["api"], holder=holder)
@@ -148,10 +148,12 @@ def test_cold_codex_cleanup_removes_only_the_former_holders_copies(make_item, fa
         db.add(FactoryBranchLease(session_id=former, worktree_id=row_id, ask_id="approved", opened_seq=seq,
                                   position=0, acquired_at=datetime.now(UTC), confirmed=True))
         worktree = db.get(FactoryWorktree, row_id).public_id
-    record_spawned(db_uri=store.db_uri, session_id=former, expected_seq=seq, spawned=HostedTabSpawned(
-        harness_session_id=former, pid=42, cwd=str(folder), worktree=worktree, extra_dirs=[], resume_effort=None,
-        permission_pick=None, cowork_tools="flags",
-    ))
+    headers = {app_secret.HEADER: SECRET, LAUNCH_SEQ_HEADER: str(seq)}
+    tab_path = HOSTED_TAB_PATH.format(session_id=former)
+    exit_path = HOSTED_TAB_EXIT_PATH.format(session_id=former)
+    spawn = dict(harness_session_id=former, pid=42, cwd=str(folder), worktree=worktree, extra_dirs=[],
+                 resume_effort=None, permission_pick=None, cowork_tools="flags")
+    exited = dict(quitting=False, exit_code=0, pid=42)
     skills = folder / ".agents" / "skills"
     owned, tracked, unmarked, other = (f"cowork-{sid}-{slug}" for sid, slug in (
         (former, "build"), (former, "tracked"), (former, "notes"), (holder, "build"),
@@ -163,12 +165,19 @@ def test_cold_codex_cleanup_removes_only_the_former_holders_copies(make_item, fa
         (skill / ".gitignore").write_bytes(b"logs" if name == unmarked else b"*\n")
     git(folder, "add", "-f", f".agents/skills/{tracked}/SKILL.md")
     monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    if operation == "spawn_after_exit":
+        # A queued exit has no registered checkout until the delayed spawn supplies it.
+        assert api.http.post(exit_path, headers=headers, json=exited).status_code == 204
+        assert (skills / owned / "SKILL.md").is_file()
+    else:
+        assert api.http.put(tab_path, headers=headers, json=spawn).status_code == 204
     for _ in range(2):
         if operation == "end":
-            end_session(db_uri=store.db_uri, session_id=former)
+            assert api.http.post(SESSION_END_PATH.format(session_id=former), headers=headers).status_code == 204
         elif operation == "exit":
-            record_exit(db_uri=store.db_uri, session_id=former, expected_seq=seq,
-                        exited=HostedTabExit(quitting=False, exit_code=0, pid=42))
+            assert api.http.post(exit_path, headers=headers, json=exited).status_code == 204
+        elif operation == "spawn_after_exit":
+            assert api.http.put(tab_path, headers=headers, json=spawn).status_code == 204
         else:
             worktrees.release_worktrees(db_uri=store.db_uri, owner_user_id=args["owner"], session_id=former,
                                         expected_seq=seq)

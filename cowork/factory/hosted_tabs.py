@@ -9,7 +9,7 @@ from cowork.coding.skill_runtime import remove_skill_snapshot
 from cowork.common.paths import desktop_coding_root
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
-from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned
+from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned, session_key
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     TRUST_STEP_REASON, AdapterDegraded, AdapterDegradedData, Failed, FailedData, Interrupted, InterruptedData, ReasonData,
@@ -57,8 +57,8 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     """Retire the replaced coordinator's pin only after its successor's spawn commits."""
     replaced = _record_spawned(db_uri=db_uri, session_id=session_id, spawned=spawned, expected_seq=expected_seq,
                                known_exit=known_exit, project_skills_off=project_skills_off)
-    if replaced is not None and re.fullmatch(SESSION_ID_PATTERN, replaced):
-        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=replaced)
+    if (key := session_key(replaced)) is not None:
+        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=key)
     return replaced
 
 
@@ -455,16 +455,18 @@ def record_exit(*, db_uri: str, session_id: str, exited: HostedTabExit, expected
             _release_after_exit(db=db, launch=launch, receipt=receipt)
         finish_managed_hook_gap(session=db, session_id=session_id, until=receipt.at)
         released = _project_exit(db=db, launch=launch, receipt=receipt)
+        snapshot_key = None
         if claim is not None:
             from cowork.factory.ask_broker import reopen_launch_ask
 
             db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=claim.ask_id))
             reopen_launch_ask(session=db, row=claim, reason="spawn_failed")
+            snapshot_key = session_key(launch.session_id)
     notifier_for(db_uri=db_uri).publish()
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
-    if claim is not None and re.fullmatch(SESSION_ID_PATTERN, session_id):
-        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)
+    if snapshot_key is not None:
+        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=snapshot_key)
     return claim is not None
 
 

@@ -63,6 +63,7 @@ from cowork.factory.contract import (
     SessionEndRequest,
     SessionIdText,
     SideloadAnswer,
+    session_key,
 )
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
@@ -270,6 +271,13 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
     return Response(status_code=204)
 
 
+def _cleanup_session_key(session_id: SessionIdText) -> str:
+    key = session_key(session_id)
+    if key is None:
+        raise HTTPException(status_code=422, detail="invalid launch request")
+    return key
+
+
 @router.put(factory_route(HOSTED_TAB_PATH), status_code=204, responses={
     404: {"description": (
         "launch_ended: the session ended or its replacement can no longer take ownership; "
@@ -287,7 +295,7 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
     except ValidationError:
         raise HTTPException(status_code=422, detail="invalid launch request") from None
     try:
-        replaced = record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq,
+        replaced = record_spawned(db_uri=db_uri, session_id=_cleanup_session_key(session_id), spawned=body, expected_seq=launch_seq,
                                   known_exit=exited, project_skills_off=skills_off is not None)
     except LaunchEnded:
         # A subclass of HostedTabNotFound, so it is caught first.
@@ -304,7 +312,7 @@ def hosted_tab_exited(session_id: SessionIdText, body: HostedTabExit, db_uri: Re
                       launch_seq: LaunchSequence = None) -> Response:
     """The tab's process exited: clear its pid, and close the row unless Cowork quits."""
     try:
-        record_exit(db_uri=db_uri, session_id=session_id, exited=body, expected_seq=launch_seq)
+        record_exit(db_uri=db_uri, session_id=_cleanup_session_key(session_id), exited=body, expected_seq=launch_seq)
     except HostedTabNotFound:
         raise HTTPException(status_code=404, detail="hosted_tab_not_found") from None
     return Response(status_code=204)
@@ -345,7 +353,7 @@ def end_agent(session_id: SessionIdText, db_uri: RegistrationStore, body: Sessio
     appends ``session.ended``, and ``cowork.factory.event_stream._append``
     marks a MindsHub-served agent's total due when the session enters ``done``."""
     try:
-        end_session(db_uri=db_uri, session_id=session_id, ask_ids=body.ask_ids if body is not None else None)
+        end_session(db_uri=db_uri, session_id=_cleanup_session_key(session_id), ask_ids=body.ask_ids if body is not None else None)
     except SessionNotFound:
         raise HTTPException(status_code=404, detail="session_not_found") from None
     except CloseCheckChanged:

@@ -11,9 +11,8 @@ import stat
 import tempfile
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -51,8 +50,8 @@ from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import (
-    dir_atomic_write, dir_lstat, dir_rename, dir_rmtree, dir_scandir, dir_unlink, is_child_name,
-    pinned_dir, retry_while_file_is_held, safe_join,
+    O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_atomic_write, dir_lstat, dir_open, dir_rename, dir_rmdir,
+    dir_scandir, dir_unlink, is_child_name, open_pinned_child, pinned_dir, retry_while_file_is_held, safe_join,
 )
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
@@ -295,70 +294,101 @@ def _snapshot_directory(root: Path, name: str) -> Path:
 
 
 def remove_skill_snapshot(*, coding_root: Path, session_id: str, factory_only: bool = False) -> None:
-    """Remove a session's skill snapshot from the Code store at ``coding_root``, as
-    ``SkillRuntimeResolver.cleanup`` does, without making the store's folders. A snapshot already gone is no
-    failure. Any failure ``_remove_folder`` can't clear raises once ``retry_while_file_is_held``'s tries are spent,
-    so a records delete reports it."""
-    folder = _snapshot_directory(coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER, session_id)
-    if factory_only:
-        retry_while_file_is_held(operation=partial(_remove_marked_snapshot, folder))
-        return
-    retry_while_file_is_held(operation=partial(_remove_folder, path=folder, strict=True))
+    """Remove one direct child of this Code store's snapshots, including names from older builds."""
+    name = os.path.basename(session_id)
+    if name != session_id or not is_child_name(name):
+        raise ValueError("A skill snapshot must name one direct child")
+    with suppress(FileNotFoundError), pinned_dir(coding_root, nofollow_base=True) as store:
+        with _snapshot_subdir(store, SKILL_LIBRARY_FOLDER) as library, _snapshot_subdir(library, SNAPSHOTS_FOLDER) as snapshots:
+            _remove_pinned_snapshot(snapshots, name, factory_only=factory_only)
 
 
-def _remove_marked_snapshot(folder: Path) -> None:
-    """Without a surviving Factory record, only clear the directory that held the bundle marker."""
-    try:
-        info = folder.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return
-    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0):
-        return
-    try:
-        with pinned_dir(folder, nofollow_base=True) as snapshot:
-            marker = dir_lstat(snapshot, BUNDLE_FILE)
-            if not stat.S_ISREG(marker.st_mode) or getattr(marker, "st_reparse_tag", 0):
+def _remove_pinned_snapshot(parent: PinnedDir, name: str, *, factory_only: bool) -> None:
+    before = dir_lstat(parent, name)
+    marker = None
+
+    def remove() -> None:
+        nonlocal marker
+        with suppress(FileNotFoundError):
+            if not os.path.samestat(before, dir_lstat(parent, name)):
                 return
-            if snapshot.fd is None:
-                # Windows uses paths and may need to clear read-only bits during removal.
-                _remove_folder(path=folder, strict=True)
-                return
-            with dir_scandir(snapshot) as entries:
-                children = [(entry.name, entry.is_dir(follow_symlinks=False))
-                            for entry in entries if entry.name != BUNDLE_FILE]
-            for name, directory in children:
-                with suppress(FileNotFoundError):
-                    if directory:
-                        dir_rmtree(snapshot, name)
-                    else:
-                        dir_unlink(snapshot, name)
-            dir_unlink(snapshot, BUNDLE_FILE)
-            if os.path.samestat(os.fstat(snapshot.fd), folder.lstat()):
-                folder.rmdir()
-    except FileNotFoundError:
+            with _snapshot_subdir(parent, name, before=before) as snapshot:
+                if factory_only and marker is None:
+                    found = dir_lstat(snapshot, BUNDLE_FILE)
+                    if not stat.S_ISREG(found.st_mode) or getattr(found, "st_reparse_tag", 0):
+                        return
+                    marker = found
+                _empty_snapshot(snapshot, marker=marker)
+            _remove_snapshot_entry(parent, name, before)
+
+    # Keep the original directory and marker identities if a held file or the final rmdir needs a retry.
+    retry_while_file_is_held(operation=remove)
+
+
+@contextmanager
+def _snapshot_subdir(parent: PinnedDir, name: str, *, before: os.stat_result | None = None) -> Iterator[PinnedDir]:
+    if before is None:
+        before = dir_lstat(parent, name)
+    if not stat.S_ISDIR(before.st_mode) or getattr(before, "st_reparse_tag", 0):
+        raise ValueError("A snapshot directory must be a real directory under the skill store")
+    with closing(open_pinned_child(parent, name)) as child:
+        if not os.path.samestat(before, dir_lstat(child, ".")):
+            raise OSError(errno.EAGAIN, "A snapshot directory moved during cleanup")
+        yield child
+
+
+def _empty_snapshot(snapshot: PinnedDir, *, marker: os.stat_result | None = None, best_effort: bool = False) -> None:
+    with dir_scandir(snapshot) as entries:
+        children = [entry.name for entry in entries if marker is None or entry.name != BUNDLE_FILE]
+    ignored = (OSError, ValueError) if best_effort else (FileNotFoundError,)
+    for name in children:
+        with suppress(*ignored):
+            info = dir_lstat(snapshot, name)
+            if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_reparse_tag", 0):
+                with _snapshot_subdir(snapshot, name, before=info) as child:
+                    _empty_snapshot(child, best_effort=best_effort)
+            _remove_snapshot_entry(snapshot, name, info)
+    if marker is not None:
+        with suppress(FileNotFoundError):
+            _remove_snapshot_entry(snapshot, BUNDLE_FILE, marker)
+
+
+def _remove_snapshot_entry(parent: PinnedDir, name: str, info: os.stat_result) -> None:
+    if not os.path.samestat(info, dir_lstat(parent, name)):
         return
+    remove = dir_rmdir if stat.S_ISDIR(info.st_mode) else dir_unlink
+    try:
+        remove(parent, name)
+    except PermissionError:
+        # Windows may refuse removal of a read-only copy. Change only this entry's permissions.
+        regular_copy = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        if getattr(info, "st_reparse_tag", 0) or not (stat.S_ISDIR(info.st_mode) or regular_copy):
+            raise
+        mode = stat.S_IMODE(info.st_mode) | stat.S_IWRITE
+        if parent.fd is None:
+            if not is_child_name(name) or not os.path.samestat(info, dir_lstat(parent, name)):
+                raise
+            os.chmod(parent.path / os.path.basename(name), mode)
+        else:
+            fd = dir_open(parent, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            try:
+                if not os.path.samestat(info, os.fstat(fd)):
+                    raise
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+        if os.path.samestat(info, dir_lstat(parent, name)):
+            remove(parent, name)
 
 
 def _remove_folder(*, path: Path, strict: bool) -> None:
-    """Remove the folder at ``path``, of which an entry already gone is no failure. An unlink or rmdir that a
-    read-only bit refused, as Windows refuses one for a snapshot a Code task or an earlier build copied, runs again
-    once the owner may write. A ``strict`` removal raises any other failure; otherwise it leaves what it can't
-    remove, as ``ignore_errors`` does."""
-
-    def again_writable(function: Callable[[str], object], entry: str, error: BaseException) -> None:
-        if isinstance(error, FileNotFoundError):
-            return
-        if function in (os.unlink, os.rmdir) and isinstance(error, PermissionError):
-            try:
-                os.chmod(entry, stat.S_IMODE(os.lstat(entry).st_mode) | stat.S_IWRITE)
-                function(entry)
-                return
-            except OSError as retried:
-                error = retried
-        if strict:
-            raise error
-
-    shutil.rmtree(path, onexc=again_writable)
+    """Remove one directory under its open parent. A best-effort cleanup continues past failed entries."""
+    ignored = (FileNotFoundError,) if strict else (OSError, ValueError)
+    with suppress(*ignored), pinned_dir(path.parent, nofollow_base=True) as parent:
+        info = dir_lstat(parent, path.name)
+        with _snapshot_subdir(parent, path.name, before=info) as folder:
+            _empty_snapshot(folder, best_effort=not strict)
+        _remove_snapshot_entry(parent, path.name, info)
 
 
 class _Copied(NamedTuple):

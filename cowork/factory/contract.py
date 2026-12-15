@@ -20,12 +20,14 @@ cowork's ``src/main/update-logic.ts``), so the other lines here reach the dev
 without a mirror.
 """
 
+import os
 import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import PurePath
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
+from uuid import UUID
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
@@ -1142,6 +1144,19 @@ ModelId = Annotated[str, StringConstraints(pattern=MODEL_ID_PATTERN)]
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 SessionIdText = Annotated[str, StringConstraints(pattern=SESSION_ID_PATTERN)]
+
+
+def session_key(value: str | None) -> str | None:
+    """Rebuild a Factory session key from its UUID before using it for cleanup."""
+    if value is None:
+        return None
+    try:
+        identity = UUID(os.path.basename(value))
+    except ValueError:
+        return None
+    key = str(identity)
+    return key if identity.version == 4 and key == value else None
+
 
 #: A Codex conversation id, which ``codex resume <id>`` takes: a lowercase
 #: UUID of any version, so it never reads as a flag. Mirrored in cowork's

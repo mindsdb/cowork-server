@@ -41,6 +41,7 @@ from cowork.coding.skill_layers import (
 from cowork.coding import skill_runtime
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
 from cowork.coding.skill_runtime import SkillRuntimeResolver, SnapshotTooLarge
+from cowork.common import paths
 from cowork.common.settings import get_app_settings
 from cowork.common.structured_logging import make_formatter
 from cowork.db.scoped import LOCAL_SCOPE
@@ -1321,8 +1322,78 @@ def test_a_snapshot_removal_clears_a_read_only_bit_that_refuses_an_unlink(tmp_pa
     _read_only_snapshot_as_windows(snapshot=snapshot, monkeypatch=monkeypatch)
     skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session")
     assert not snapshot.exists()
-    # A snapshot already gone is no failure.
+    # A repeated cleanup is already complete and skips the held-file retry delay.
+    clock = Mock(spec=paths.time)
+    monkeypatch.setattr(paths, "time", clock)
     skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session")
+    clock.sleep.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Directory descriptors are available on POSIX")
+def test_an_unmarked_legacy_snapshot_is_removed_through_its_open_parent(tmp_path, monkeypatch):
+    root = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER
+    snapshot = root / "legacy-session"
+    snapshot.mkdir(parents=True)
+    (snapshot / "instructions.md").write_text("Launch instructions")
+    sibling = root / "other-session"
+    sibling.mkdir()
+    root_stat, snapshot_stat = root.stat(), snapshot.stat()
+    unlink, rmdir = os.unlink, os.rmdir
+    descriptors = []
+
+    def unlink_file(path, *, dir_fd=None):
+        if path == "instructions.md":
+            assert os.path.samestat(os.fstat(dir_fd), snapshot_stat)
+            descriptors.append(dir_fd)
+        return unlink(path, dir_fd=dir_fd)
+
+    def remove_directory(path, *, dir_fd=None):
+        if path == snapshot.name:
+            assert os.path.samestat(os.fstat(dir_fd), root_stat)
+            descriptors.append(dir_fd)
+        return rmdir(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", unlink_file)
+        patch.setattr(os, "rmdir", remove_directory)
+        skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id=snapshot.name)
+
+    assert not snapshot.exists() and sibling.is_dir()
+    assert len(descriptors) == 2
+    for fd in descriptors:
+        with pytest.raises(OSError) as closed:
+            os.fstat(fd)
+        assert closed.value.errno == errno.EBADF
+
+
+def test_marked_snapshot_finishes_removal_when_the_empty_directory_is_briefly_held(tmp_path, monkeypatch):
+    root = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER
+    snapshot = root / "session"
+    snapshot.mkdir(parents=True)
+    (snapshot / BUNDLE_FILE).write_text("{}")
+    (snapshot / "SKILL.md").write_text("Temporary instructions")
+    sibling = root / "other-session"
+    sibling.mkdir()
+    (sibling / "SKILL.md").write_text("Keep these instructions")
+    rmdir = os.rmdir
+    attempts = []
+
+    def held_once(path, *, dir_fd=None):
+        if (dir_fd is None and Path(path) == snapshot) or (
+            dir_fd is not None and path == snapshot.name and os.path.samestat(os.fstat(dir_fd), root.stat())
+        ):
+            attempts.append(path)
+            if len(attempts) == 1:
+                assert not list(snapshot.iterdir())
+                raise OSError(errno.EBUSY, "Directory is held")
+        return rmdir(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "rmdir", held_once)
+    monkeypatch.setattr(paths, "_HELD_FILE_RETRY_S", 0)
+    skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id=snapshot.name, factory_only=True)
+
+    assert len(attempts) == 2 and not snapshot.exists()
+    assert (sibling / "SKILL.md").read_text() == "Keep these instructions"
 
 
 @LINKS
