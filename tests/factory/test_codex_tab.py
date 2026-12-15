@@ -23,7 +23,7 @@ from cowork.factory import codex_trust, hook_listener, hosted_tabs, mcp_bridge
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, Harness, Proposal
 from cowork.factory.claude_agent_view import record_sidecar_restart
-from cowork.factory.codex_hook_adapter import store_conversation_start
+from cowork.factory.codex_measurements import ingest_codex_logs
 from cowork.factory.codex_trust import report_quiet_codex_tabs
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_PATH,
@@ -43,6 +43,7 @@ from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryTurnRecordRow
+from cowork.factory.otlp_observations import CodexObservation
 from cowork.factory.records import read_session_record
 from cowork.factory.session_state import SessionProjection, reduce_session
 from cowork.factory.snapshot import read_factory_state
@@ -130,14 +131,14 @@ def setup_took(store: Store, *, seq: int, seconds: int) -> None:
 
 
 def telemetry_started(store: Store, *, session_id: str, seq: int) -> None:
-    """Codex's authenticated ``codex.conversation_starts``, as ``codex_hook_adapter.store_conversation_start``
-    stores it, with no hook before it."""
+    """Deliver a decoded conversation start under this launch's telemetry capability."""
     launch = next(launch for launch in launches_of(store) if launch.seq == seq)
-    append_event(db_uri=store.db_uri, event=SessionStarted(
-        user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id, session_id=session_id,
-        harness="codex_tab", harness_session_id=CODEX_CONVERSATION, source="otel",
-        source_event_id=f"codex:telemetry:{seq}", data={"cwd": ""},
+    capability = CapabilityRecord(purpose="telemetry", session_id=session_id, scope=SessionScope(
+        db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id,
+        harness="codex_tab", flow_agent=launch.data["flow_agent"], launch_mode=None, launch_seq=seq,
     ))
+    observation = CodexObservation(source="start", thread=CODEX_CONVERSATION, at=None, stamp="")
+    ingest_codex_logs(capability=capability, observations=[observation])
 
 
 def kinds_after(store: Store, seq: int) -> list[str]:
@@ -486,10 +487,7 @@ async def test_a_restored_codex_tab_reads_idle_at_its_conversations_telemetry_st
                                json={**codex_spawn(), "harness_session_id": CODEX_CONVERSATION})
         assert put.status_code == 204, put.text
     assert agent_row(store, session_id).state == "starting"
-    store_conversation_start(capability=CapabilityRecord(purpose="telemetry", session_id=session_id, scope=SessionScope(
-        db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id,
-        harness="codex_tab", flow_agent=launch.data["flow_agent"], launch_mode=None, launch_seq=seq,
-    )), conversation=CODEX_CONVERSATION)
+    telemetry_started(store, session_id=session_id, seq=seq)
     report_quiet_codex_tabs(db_uri=store.db_uri, now=spawned_at(store, session_id) + timedelta(minutes=5))
     row = agent_row(store, session_id)
     assert (row.state, row.watch_level, row.watch_cause, row.harness_session_id) == ("idle", "none", None,
@@ -816,15 +814,6 @@ async def test_a_quit_during_a_gos_trust_step_stores_no_end_and_leaves_it_to_the
 # Codex's trust step in place of a relaunch's resume.
 
 
-def telemetry_capability(store: Store, *, session_id: str, seq: int) -> CapabilityRecord:
-    """The telemetry capability of launch ``seq``, as Codex's exporter presents it."""
-    launch = next(launch for launch in launches_of(store) if launch.seq == seq)
-    return CapabilityRecord(purpose="telemetry", session_id=session_id, scope=SessionScope(
-        db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=launch.work_item_id,
-        harness="codex_tab", flow_agent=launch.data["flow_agent"], launch_mode=None, launch_seq=seq,
-    ))
-
-
 async def restored_idle_codex_tab(client: httpx.AsyncClient, store: Store, *, trust_step: bool,
                                   telemetry: str = "cowork") -> tuple[str, int]:
     """A Codex tab whose finished turn left it Idle on ``CODEX_CONVERSATION``, then Cowork quit, and its restore's
@@ -893,8 +882,7 @@ async def resume_in_place_exit(client: httpx.AsyncClient, store: Store, *, sessi
     put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=again),
                            json={**codex_spawn(), "harness_session_id": CODEX_CONVERSATION})
     assert put.status_code == 204, put.text
-    store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=again),
-                             conversation=CODEX_CONVERSATION)
+    telemetry_started(store, session_id=session_id, seq=again)
     row = agent_row(store, session_id)
     assert (row.state, row.harness_session_id, row.conversation_count) == ("idle", CODEX_CONVERSATION, 1)
     return again
@@ -977,8 +965,7 @@ async def test_a_quit_during_a_trust_step_in_place_stores_no_end_and_leaves_it_t
         })
         assert put.status_code == 204, put.text
         if trusted:
-            store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=again),
-                                     conversation=CODEX_CONVERSATION)
+            telemetry_started(store, session_id=session_id, seq=again)
             row = agent_row(store, session_id)
             assert (row.state, row.trust_step, row.harness_session_id) == ("idle", False, CODEX_CONVERSATION)
         else:
@@ -998,8 +985,7 @@ async def test_a_trust_step_in_place_of_a_stopped_agents_resume_leaves_resume_on
     it was, so the next start's restore resumes the conversation, as it does for any trust step a quit cut."""
     async with _client() as client:
         session_id, first = await restored_idle_codex_tab(client, store, trust_step=False)
-        store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=first),
-                                 conversation=CODEX_CONVERSATION)
+        telemetry_started(store, session_id=session_id, seq=first)
         stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id})
         assert stopped.status_code == 200, stopped.text
         await exit_tab(client, session_id=session_id, seq=first, quitting=True, exit_code=None)
@@ -1032,8 +1018,7 @@ async def test_a_trust_step_in_place_of_a_stopped_agents_resume_leaves_resume_on
 async def failed_resume(client: httpx.AsyncClient, store: Store) -> tuple[str, int]:
     """A restored Codex tab that exited alone with code 1, which reads Failed, then its Resume."""
     session_id, first = await restored_idle_codex_tab(client, store, trust_step=False)
-    store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=first),
-                             conversation=CODEX_CONVERSATION)
+    telemetry_started(store, session_id=session_id, seq=first)
     await exit_tab(client, session_id=session_id, seq=first, quitting=False, exit_code=1)
     assert agent_row(store, session_id).state == "failed"
     response = await relaunch(client=client, session_id=session_id, intent="resume", seq=first)
@@ -1119,8 +1104,7 @@ async def test_an_ordinary_stopped_or_failed_codex_row_reads_no_trust_step(store
     async with _client() as client:
         if ended == "stop_now":
             session_id, seq = await restored_idle_codex_tab(client, store, trust_step=False)
-            store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=seq),
-                                     conversation=CODEX_CONVERSATION)
+            telemetry_started(store, session_id=session_id, seq=seq)
             stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id})
             assert stopped.status_code == 200, stopped.text
             await exit_tab(client, session_id=session_id, seq=seq, quitting=True, exit_code=None)
@@ -1130,8 +1114,7 @@ async def test_an_ordinary_stopped_or_failed_codex_row_reads_no_trust_step(store
                 **codex_spawn(), "harness_session_id": CODEX_CONVERSATION,
             })
             assert put.status_code == 204, put.text
-            store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=seq),
-                                     conversation=CODEX_CONVERSATION)
+            telemetry_started(store, session_id=session_id, seq=seq)
             await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
     row = agent_row(store, session_id)
     assert (row.state, row.group, row.trust_step, row.owes_start_line) == (
@@ -1164,8 +1147,7 @@ async def test_telemetry_from_a_trust_step_in_place_of_a_resume_moves_nothing(st
     ``codex resume`` reads Idle at it."""
     async with _client() as client:
         session_id, seq = await restored_idle_codex_tab(client, store, trust_step=trust_step)
-    store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=seq),
-                             conversation=CODEX_CONVERSATION)
+    telemetry_started(store, session_id=session_id, seq=seq)
     row = agent_row(store, session_id)
     assert (row.state, row.trust_step) == (("starting", True) if trust_step else ("idle", False))
     assert kinds_after(store, seq) == (["adapter.degraded"] if trust_step else ["session.started"])
@@ -1184,8 +1166,7 @@ async def test_a_restore_with_no_trust_step_keeps_its_quit_and_its_clean_exit(
     """Must stay free: a restore whose process runs ``codex resume`` ends as it always did."""
     async with _client() as client:
         session_id, seq = await restored_idle_codex_tab(client, store, trust_step=False)
-        store_conversation_start(capability=telemetry_capability(store, session_id=session_id, seq=seq),
-                                 conversation=CODEX_CONVERSATION)
+        telemetry_started(store, session_id=session_id, seq=seq)
         assert agent_row(store, session_id).state == "idle"
         await exit_tab(client, session_id=session_id, seq=seq, quitting=quitting, exit_code=exit_code)
         row = agent_row(store, session_id)
