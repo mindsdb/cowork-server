@@ -84,8 +84,6 @@ class RuntimeManager:
         self._fork_writers: set[str] = set()
         # Sessions whose runtime started with web search on, re-checked for ZDR when a turn reuses it.
         self._web_search_live: set[str] = set()
-        # Sessions with a /compact Cowork can't see finish; their next turn keeps the runtime.
-        self._compacting: set[str] = set()
         self._terminals: dict[tuple[str, str], TerminalBuffer] = {}
         self._closed = False
 
@@ -189,14 +187,9 @@ class RuntimeManager:
             if live:
                 if not (recheck_zdr and session.id in self._web_search_live):
                     return existing
-                if session.id in self._compacting:
-                    # That turn runs after the compaction, so the turn after it re-checks.
-                    self._compacting.discard(session.id)
-                    return existing
             else:
                 self._runtimes.pop(session.id, None)
                 self._web_search_live.discard(session.id)
-                self._compacting.discard(session.id)
                 previous = self._take_credentials(session.id)
         zdr_on = False
         resume_id = session.engine_session_id
@@ -340,11 +333,6 @@ class RuntimeManager:
         finally:
             lifetime.close()
 
-    def mark_compacting(self, session_id: str) -> None:
-        """Keep the runtime through the next turn: a ZDR restart would cut a background compaction short."""
-        with self._lock:
-            self._compacting.add(session_id)
-
     def close_session(self, session_id: str, *, expected_runtime: EngineSession | None = None) -> None:
         with self.session_lock(session_id):
             self.close_locked(session_id, expected_runtime=expected_runtime)
@@ -356,7 +344,6 @@ class RuntimeManager:
                 return
             runtime = self._runtimes.pop(session_id, None)
             self._web_search_live.discard(session_id)
-            self._compacting.discard(session_id)
             lifetime = self._take_credentials(session_id)
             terminals = [
                 self._terminals.pop(key)
@@ -399,7 +386,6 @@ class RuntimeManager:
                 return
             self._runtimes.pop(session_id, None)
             self._web_search_live.discard(session_id)
-            self._compacting.discard(session_id)
             lifetime = self._take_credentials(session_id)
         self._close_runtime(runtime, lifetime)
 
@@ -515,7 +501,6 @@ class RuntimeManager:
             terminals = list(self._terminals.values())
             self._terminals.clear()
             self._web_search_live.clear()
-            self._compacting.clear()
         try:
             with ExitStack() as closing:
                 for runtime, lifetime in runtimes:

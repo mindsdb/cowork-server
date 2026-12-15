@@ -2679,22 +2679,6 @@ def test_zdr_restart_waits_for_a_running_terminal(tmp_path: Path, monkeypatch: p
     assert engine.configs[-1].web_search is False
 
 
-def test_zdr_restart_waits_out_a_compaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # /compact runs in the background, so the next turn keeps the runtime and the one after re-checks.
-    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
-    state["zdr"] = "on"
-    service.submit_turn(created.id, "/compact", CREDS)
-    assert engine.compactions == 1
-    opens, closes = len(engine.configs), engine.closed
-
-    _run_turn(service, created.id, "Third turn")
-    assert (len(engine.configs), engine.closed) == (opens, closes)
-
-    _run_turn(service, created.id, "Fourth turn")
-    assert engine.closed == closes + 1
-    assert engine.configs[-1].web_search is False
-
-
 def test_zdr_restart_resumes_the_runtimes_own_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # A task that only ran commands (a first /goal) hasn't saved its thread id; the restart must not start afresh.
     service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
@@ -2762,34 +2746,6 @@ def test_zdr_restart_uses_the_orgs_recent_answer_when_mindshub_cant_say(
     wait_for_status(service, created.id, SessionStatus.completed)
 
     assert engine.closed == 1
-    assert engine.configs[-1].web_search is False
-
-
-def test_closing_the_runtime_clears_the_compaction_mark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
-    service.submit_turn(created.id, "/compact", CREDS)
-    service.update_session_config(created.id, SessionUpdateRequest(web_search=True))
-    _run_turn(service, created.id, "Third turn")
-    assert engine.configs[-1].web_search is True
-    closes = engine.closed
-
-    state["zdr"] = "on"
-    _run_turn(service, created.id, "Fourth turn")
-    assert engine.closed == closes + 1
-    assert engine.configs[-1].web_search is False
-
-
-def test_two_compactions_keep_the_runtime_for_one_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    service, engine, created, state = _web_search_task(tmp_path, monkeypatch)
-    service.submit_turn(created.id, "/compact", CREDS)
-    service.submit_turn(created.id, "/compact", CREDS)
-    state["zdr"] = "on"
-    closes = engine.closed
-
-    _run_turn(service, created.id, "Third turn")
-    assert engine.closed == closes
-    _run_turn(service, created.id, "Fourth turn")
-    assert engine.closed == closes + 1
     assert engine.configs[-1].web_search is False
 
 
@@ -3538,7 +3494,7 @@ def test_approved_engine_picks_preserve_clears_and_code_clients_keep_inheriting(
 
     monkeypatch.setattr(coding, "_service", lambda: service)
     monkeypatch.setattr(coding, "_settings", lambda *_: SimpleNamespace(coding_agent_engine="fake", coding_agent_model="engine-model"))
-    monkeypatch.setattr(coding, "_credentials", lambda _: CREDS)
+    monkeypatch.setattr(coding, "_credentials", lambda *_: CREDS)
     monkeypatch.setattr(coding, "_model_levels", lambda _: levels)
     monkeypatch.setattr(coding, "CodeSkillService", lambda _: None)
     app = FastAPI()

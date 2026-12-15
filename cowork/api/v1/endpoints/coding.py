@@ -211,9 +211,9 @@ def _credentials(settings, scope: TenantScope) -> EngineCredentials:
     )
 
 
-def engine_credentials(settings) -> EngineCredentials:
+def engine_credentials(settings, scope: TenantScope) -> EngineCredentials:
     """The credentials a Code turn runs with, for a turn the Factory starts itself."""
-    return _credentials(settings)
+    return _credentials(settings, scope)
 
 
 def _model_levels(settings):
