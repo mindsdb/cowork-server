@@ -29,6 +29,7 @@ The bar, per cell:
 never calls ``auto_answer``, so a change to the allow-list shows up here as a cell that misses its bar.
 """
 
+import faulthandler
 import json
 from pathlib import Path
 from typing import get_args
@@ -67,6 +68,16 @@ from tests.factory.both_ways_auto import (
 # The fixtures each group's bench runs on.
 api = both_ways_auto.api
 bench_parts = both_ways_auto.bench_parts
+
+
+@pytest.fixture(autouse=True)
+def _no_thread_dump_mid_group():
+    """CI dumps every thread's stack once a test passes two minutes (faulthandler_timeout=120 in
+    scripts/test_shards.py). The largest groups run for minutes under coverage over many short-lived worker threads,
+    and the dump walks the threads without the GIL, so one exiting mid-dump can crash the xdist worker. The group's
+    own pytest.mark.timeout(600) still fails a hung group by name."""
+    faulthandler.cancel_dump_traceback_later()
+    yield
 
 BASE_COMMIT = "8b6d0611e733fadcf02c4d06002f798f71507e33"
 FIXTURE = Path(__file__).parent / "fixtures" / "auto_both_ways_8b6d0611e.json"
@@ -325,6 +336,8 @@ def test_fixture_holds_every_cell():
     assert set(_fixture()) == set(CELLS)
 
 
+# The largest group runs about 70 seconds under coverage on a fast machine, past the 180-second default on CI.
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize("group", CELL_GROUPS)
 async def test_auto_both_ways(api, bench_parts: BenchParts, group: Opener):
     base = _fixture()

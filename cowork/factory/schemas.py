@@ -213,12 +213,14 @@ class SessionCost(BaseModel):
     #: request got that model. A request on the user's own Claude sign-in never
     #: names one.
     served_by: list[str] = Field(default_factory=list)
-    #: True when the agent's telemetry state (``cowork.factory.coverage.telemetry_states``)
-    #: is off or not arriving: a launch left Cowork's telemetry out
-    #: (``telemetry`` ``user_exporter``), or no request record reached a turn
-    #: that ended over 30 seconds earlier. Also true when its row's
-    #: ``watch_codes`` hold ``cost_unavailable``. Either way requests can be
-    #: missing from the totals.
+    #: True when the agent's telemetry reading
+    #: (``cowork.factory.coverage.TelemetryReading``) says so: its newest launch
+    #: left Cowork's telemetry out (``telemetry`` ``user_exporter``), or no
+    #: request record reached its newest turn that ended over 30 seconds
+    #: earlier. Also true when its row's ``watch_codes`` hold
+    #: ``cost_unavailable``. Either way requests can be missing from the totals.
+    #: A Codex tab whose telemetry stopped arriving keeps its settled spend in
+    #: view, beside its row's ``codex_telemetry_missing``.
     cost_unavailable: bool
 
 
@@ -236,8 +238,9 @@ class TodayTotals(BaseModel):
     unpriced_requests: NonNegativeInt = 0
     #: The working time of the owner's turns that began at or after ``since``.
     working_seconds: float = 0
-    #: The owner's listed agents whose cost is unavailable (``SessionCost.cost_unavailable``), so the total leaves
-    #: their spend out.
+    #: The owner's listed agents whose cost is unavailable (``SessionCost.cost_unavailable``) and that were
+    #: active from ``since`` on: a first launch then, a turn that ended then or is still running, or a request
+    #: that began then. The total leaves their spend out; an agent that ended before ``since`` spent nothing since.
     agents_without_cost: NonNegativeInt = 0
 
 
@@ -452,13 +455,32 @@ class WorkItemEventsPage(BaseModel):
 #: literals and the models below. Change both sides together.
 FACTORY_COVERAGE_PATH = "/coverage"
 
-#: Whether an open session's telemetry reaches Cowork. ``off_user_exporter``:
-#: its launch recorded ``telemetry`` ``user_exporter``. ``off_nothing_arriving``:
-#: Cowork's telemetry block was set but no request record arrived for a turn
-#: that ended over 30 seconds earlier. ``codex_not_arriving``: a Codex tab's
-#: launch recorded ``telemetry`` ``user_exporter``, so Cowork's telemetry
-#: never reaches it. ``not_used``: the session's requests
-#: reach the records another way (Code mode's proxy, Anton's sink).
+#: The usage summary route's path, relative to the factory router.
+#: ``cowork.factory.usage_summary_routes`` serves the .zip, which
+#: ``cowork.factory.usage_summary.read_usage_summary`` reads. cowork's
+#: src/renderer/cowork/factory/health/usageSummary.ts mirrors it as
+#: ``/factory/usage-summary``. Change both sides together.
+FACTORY_USAGE_SUMMARY_PATH = "/usage-summary"
+
+#: An unpriced request's reason as the coverage groups and the usage summary
+#: count it: a reason the pricing gives (``prices.UnpricedReason``), or
+#: ``unknown`` for a stored reason that is NULL or outside that set, such as a
+#: row that a rollback through ``c6835d42ea91`` left with none
+#: (``coverage.counted_unpriced_reason``). cowork's
+#: src/renderer/cowork/factory/health/coverage.ts mirrors these values as
+#: ``UNPRICED_REASONS``.
+CountedUnpricedReason = UnpricedReason | Literal["unknown"]
+
+#: Whether a session's telemetry reaches Cowork, read from its newest launch.
+#: ``off_user_exporter``: a Claude Code launch recorded ``telemetry``
+#: ``user_exporter``. ``off_nothing_arriving``: Cowork's telemetry block was
+#: set but no request record, settled or waiting, arrived for that launch's
+#: newest turn that ended over 30 seconds earlier. ``codex_not_arriving``: a
+#: Codex tab's launch recorded ``telemetry`` ``user_exporter``, or a request
+#: its hooks saw on that launch still had no telemetry 30 seconds later
+#: (``codex_health``).
+#: ``not_used``: the session's requests reach the records another way (Code
+#: mode's proxy, Anton's sink).
 TelemetryState = Literal["on", "off_user_exporter", "off_nothing_arriving", "codex_not_arriving", "not_used"]
 
 #: The five launch paths: Claude Code on the user's sign-in or on MindsHub, a
@@ -502,8 +524,9 @@ class CoverageGroup(BaseModel):
     #: Requests with a list price.
     priced_requests: NonNegativeInt = 0
     #: Requests with no list price (``usd_list`` empty, as the rollups count
-    #: ``unpriced_requests``), by the ``unpriced_reason`` the pricing gave.
-    unpriced_requests_by_reason: dict[UnpricedReason, NonNegativeInt] = Field(default_factory=dict)
+    #: ``unpriced_requests``), by the ``unpriced_reason`` the pricing gave, or
+    #: ``unknown`` when the stored reason is none the pricing gives.
+    unpriced_requests_by_reason: dict[CountedUnpricedReason, NonNegativeInt] = Field(default_factory=dict)
     #: An Anton group's requests by payer; empty for every other harness.
     anton_requests_by_payer: dict[AntonPayer, NonNegativeInt] = Field(default_factory=dict)
 

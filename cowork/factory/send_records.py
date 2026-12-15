@@ -32,10 +32,10 @@ turn. A ``written`` record no prompt carried by its submit check
 writer's last turn end) needs attention as ``queued_too_long``, unless it
 waits on the user's dialog (``needs_you``). The background worker settles
 both checks (``tray_checks``). A Stop that ends the reading turn answers a
-Chat record with its reply, and a coordinator-panel record when the writer
-sent the user a message in the turn (``mail_send`` to ``"user"``) or the
-Stop opened its change card; a Stop without that answer leaves it
-``finished_unanswered``. Every other end of
+record with its reply, which Chat and the coordinator's panel both show, and
+a coordinator-panel record also when the writer sent the user a message in
+the turn (``mail_send`` to ``"user"``) or the Stop opened its change card; a
+Stop without that answer leaves it ``finished_unanswered``. Every other end of
 the reading turn, the launch's end and an app quit move it to
 ``needs_attention`` (``tray_joins.end_outcome``). A record keeps its text
 until it is ``answered`` or ``resolved``, so the user's Retry or Ask again,
@@ -779,11 +779,12 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
     ``written`` record typed at the next step of the ended turn, and settle each ``read`` record
     whose reading turn the end ended in the writer's newest launch, with the
     tray's outcome of that end (``tray_joins.end_outcome``). A Stop answers a
-    Chat record when it ends the reading turn as its own with a reply, and
-    a coordinator-panel record when the writer sent the user a message in
-    the reading turn (``tray_joins.mailed_user``) or the Stop opened the
-    writer's change card (``opened_change_card``), which waits on the user
-    as the turn's answer; a Stop without that answer leaves the record
+    record when it ends the reading turn as its own with a reply, which Chat
+    and the coordinator's panel both show, and a coordinator-panel record
+    also when the writer sent the user a message in the reading turn
+    (``tray_joins.mailed_user``) or the Stop opened the writer's change card
+    (``opened_change_card``), which waits on the user as the turn's answer;
+    a Stop without that answer leaves the record
     ``finished_unanswered``, and every other end moves it to
     ``needs_attention``. Runs in the transaction that stores ``end``, after
     it is stored (``tray_joins.read_drained_sends``)."""
@@ -844,7 +845,7 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
                 read = Place(at=found.read_at or found.created_at, seq=0)
                 after = turns.drain(turn_index=found.reading_turn_index) or read
                 mailed = mailed_user(session=session, send=found, after=after, until=place)
-            if found.box == "chat_view" and reply is not None and found.reading_turn_index in replied:
+            if reply is not None and found.reading_turn_index in replied:
                 _answer_record(record=found, at=row.at)
             elif mailed is not None:
                 _answer_record(record=found, at=mailed)
@@ -862,7 +863,8 @@ def answer_records_with_mail(*, session: Session, mail: MailSent, row: FactoryEv
     """Answer each ``read`` coordinator-panel record of the sender's whose
     reading turn runs in its newest launch, out of Claude Code's queue, when
     the sender sent the user a message, stored as ``row``. A Chat record
-    waits for its reply (``settle_records_at_turn_end``). Runs in the
+    waits for its reply (``settle_records_at_turn_end``), as a panel record
+    with no message does. Runs in the
     transaction that stores ``mail``, after it is stored
     (``tray_joins.answer_sends_with_mail``), which only calls it for a
     message to the user."""

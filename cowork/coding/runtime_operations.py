@@ -92,6 +92,18 @@ class RuntimeWorkspaceOperations:
                 del self._completed[next(iter(self._completed))]
             return result
 
+    def reopen_engine(self, reopen: Callable[[], EngineSession]) -> EngineSession | None:
+        """Swap in ``reopen()``'s agent under the lock, so no operation uses the closing one; None while a terminal runs."""
+        with self._lock:
+            if self.has_running_terminal():
+                return None
+            self.engine = reopen()
+            return self.engine
+
+    def has_running_terminal(self) -> bool:
+        with self._lock:
+            return any(terminal.is_running for terminal in self._terminals.values())
+
     def release(self) -> None:
         with self._lock:
             for terminal in self._terminals.values():

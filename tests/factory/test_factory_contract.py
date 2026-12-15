@@ -2,8 +2,9 @@
 and the lines the sidecar writes for it. A change to a mirrored value needs
 the same change there."""
 
+import ast
 from datetime import timedelta
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import get_args
 
 import pytest
@@ -339,6 +340,25 @@ def test_the_tray_literals_and_bodies():
         tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04"})
 
 
+def test_every_literal_over_the_harnesses_lists_them_in_one_order():
+    """typing caches ``X | None`` by the set of a Literal's values, so a field typed with one harness Literal can
+    take the order of a same-valued Literal that another module made first. An MCP tool's input schema then lists
+    the harnesses in an order that depends on what the process imported before it. One order everywhere keeps each
+    schema the same in every process."""
+    harnesses = get_args(ask_records.Harness)
+    package = Path(ask_records.__file__).resolve().parents[1]
+    found: dict[str, tuple[str, ...]] = {}
+    for path in sorted(package.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "Literal":
+                elements = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+                values = tuple(element.value for element in elements if isinstance(element, ast.Constant))
+                if set(values) == set(harnesses):
+                    found[f"{path.relative_to(package.parent)}:{node.lineno}"] = values
+    assert len(found) >= 2, found
+    assert {place: values for place, values in found.items() if values != harnesses} == {}
+
+
 def test_the_queue_s_tray_bodies():
     """A removed report names why desktop main took the send out of its
     queue, a queued one keeps desktop main's queued reasons, Send now rides
@@ -501,6 +521,34 @@ def test_end_agents_window_routes_serve_the_mirrored_paths():
     }
     assert (contract.SESSION_CLOSE_CHECK_PATH, "GET") in served
     assert (contract.SESSION_CLOSE_KEEP_PATH, "POST") in served
+
+
+def test_the_session_continue_route_and_bodies():
+    """The agent page's Continue reads and posts at the contract's path, with the answers, the delivery values and the
+    refusal codes cowork's contract mirrors. A Codex engine agent whose task Code deleted gets Code's own code."""
+    from fastapi.routing import APIRoute
+
+    from cowork.coding.control_errors import EngineRecordsDeleted
+    from cowork.factory.launch_routes import FACTORY_PREFIX
+    from cowork.factory.router import router
+
+    assert contract.SESSION_CONTINUE_PATH == "/api/v1/factory/sessions/{session_id}/continue"
+    assert (contract.CONTINUE_NOT_DUE, contract.CONTINUE_ON_ITS_WAY, contract.CONTINUE_UNAVAILABLE) == (
+        "continue_not_due", "continue_on_its_way", "continue_unavailable",
+    )
+    assert EngineRecordsDeleted.code == "records_deleted"
+    assert get_args(contract.ContinueDelivery) == ("window", "sent")
+    assert list(contract.SessionContinue.model_fields) == ["due", "ask_id"]
+    assert list(contract.SessionContinueSent.model_fields) == ["delivery", "ask_id"]
+    routes = {
+        method: route for route in router.routes if isinstance(route, APIRoute)
+        and FACTORY_PREFIX + route.path == contract.SESSION_CONTINUE_PATH for method in route.methods
+    }
+    assert sorted(routes) == ["GET", "POST"]
+    assert routes["GET"].response_model is contract.SessionContinue
+    assert routes["POST"].response_model is contract.SessionContinueSent
+    assert sorted(routes["GET"].responses) == [401, 404]
+    assert sorted(routes["POST"].responses) == [401, 403, 404, 409, 503]
 
 
 def test_the_next_agent_route_and_bodies():
