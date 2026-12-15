@@ -790,6 +790,8 @@ The update read answers `source_id`, `name`, `applied_revision`, `available_revi
 
 ### Resolving skills at launch
 
+The Skills library exposes a skill’s own `metadata.cowork.agents` and `metadata.cowork.requires` as `factoryAgents` and `factoryRequires` on its list, detail, create, edit and adapt routes. The first string holds comma-separated role and skill pairs such as `build: build-lite`. The second holds comma-separated skill names such as `git-hygiene, test-first`. Omitting a field keeps its value. Sending null removes the declaration so it can inherit from the next layer, and sending an empty string explicitly clears it. A body-only adaptation copies both declarations from the packaged skill. Invalid syntax returns HTTP 422 with the field name. A valid name can be saved before its skill exists.
+
 `GET /api/v1/factory/skill-dependencies` previews a Project, work kind, flow agent and harness. Factory resolves the kind and its selected role through the skill layers, then reads the effective `cowork.requires` of every reachable winner. The coordinator starts at `coordinator`. A cycle or missing slug refuses the go with HTTP 409. A disabled requirement stays out. Depth beyond four hops and a listing over its character budget produce warnings.
 
 An Anton launch pins the resolved skills when it consumes the approval. Its first and subsequent turns read the launch snapshot alongside Anton’s own tool skills. A later library edit therefore leaves an open conversation on the revision it launched with.
