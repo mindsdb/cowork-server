@@ -48,7 +48,7 @@ from cowork.coding.skill_layers import (
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
 from cowork.coding.workspace import WorkspaceError
-from cowork.common.paths import retry_while_file_is_held
+from cowork.common.paths import dir_atomic_write, dir_rename, is_child_name, pinned_dir, retry_while_file_is_held, safe_join
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
@@ -267,13 +267,26 @@ class SnapshotTooLarge(ValueError):
     """A skill past the 8 MB limit per skill (``_MAX_SKILL_BYTES``)."""
 
 
+def _snapshot_directory(root: Path, name: str) -> Path:
+    """Accept legacy session names as single directory entries. A link cannot stand in for a session."""
+    child = os.path.basename(name)
+    if child != name or not is_child_name(child):
+        raise ValueError("A skill snapshot must name one direct child")
+    path = safe_join(root, child)
+    if (root.is_symlink() or root.is_junction() or path != root.resolve() / child
+            or path.is_symlink() or path.is_junction()):
+        raise ValueError("A skill snapshot must be a directory under the snapshot root")
+    return path
+
+
 def remove_skill_snapshot(*, coding_root: Path, session_id: str) -> None:
     """Remove a session's skill snapshot from the Code store at ``coding_root``, as
     ``SkillRuntimeResolver.cleanup`` does, without making the store's folders. A snapshot already gone is no
     failure. Any failure ``_remove_folder`` can't clear raises once ``retry_while_file_is_held``'s tries are spent,
     so a records delete reports it."""
     retry_while_file_is_held(operation=partial(
-        _remove_folder, path=coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / session_id, strict=True,
+        _remove_folder, path=_snapshot_directory(coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER, session_id),
+        strict=True,
     ))
 
 
@@ -438,12 +451,12 @@ class SkillRuntimeResolver:
                 raise FactorySkillGraphError(factory_graph.preview.refusal)
             factory_skill_names = tuple(node.name for node in factory_graph.preview.skills)
         factory = factory_graph is not None or bool(factory_skill_names)
-        target = self.snapshots / session_id
+        target = _snapshot_directory(self.snapshots, session_id)
         if factory_graph is not None:
             # Build in isolation. A failed legacy-bundle repair must keep the previous snapshot.
-            staging = Path(tempfile.mkdtemp(prefix=f".{session_id}.", dir=self.snapshots))
+            staging = Path(tempfile.mkdtemp(prefix=".snapshot-", dir=self.snapshots))
         else:
-            staging = self.snapshots / f".{session_id}.next"
+            staging = _snapshot_directory(self.snapshots, f".{target.name}.next")
             _remove_folder(path=staging, strict=False)
             _remove_folder(path=target, strict=False)
             staging.mkdir(parents=True)
@@ -469,7 +482,8 @@ class SkillRuntimeResolver:
                 bundle = SkillBundle(schema_version=2 if factory_graph else 1, skills=bundled,
                                      agent_skill=factory_graph.agent_skill if factory_graph else None)
                 omitted = {"agent_skill"} if bundle.agent_skill is None else set()
-                (staging / BUNDLE_FILE).write_text(bundle.model_dump_json(exclude=omitted), encoding="utf-8")
+                with pinned_dir(staging, nofollow_base=True) as staged:
+                    dir_atomic_write(staged, BUNDLE_FILE, content=bundle.model_dump_json(exclude=omitted).encode("utf-8"))
 
             if project:
                 for binding in project.skill_sources:
@@ -565,17 +579,18 @@ class SkillRuntimeResolver:
                         )
                     )
 
-            if factory_graph is not None and target.exists():
-                backup = staging.with_name(staging.name + ".old")
-                target.rename(backup)
-                try:
-                    staging.rename(target)
-                except BaseException:
-                    backup.rename(target)
-                    raise
-                _remove_folder(path=backup, strict=False)
-            else:
-                staging.rename(target)
+            with pinned_dir(self.snapshots, nofollow_base=True) as root:
+                if factory_graph is not None and target.exists():
+                    backup = _snapshot_directory(self.snapshots, staging.name + ".old")
+                    dir_rename(root, target.name, root, backup.name)
+                    try:
+                        dir_rename(root, staging.name, root, target.name)
+                    except BaseException:
+                        dir_rename(root, backup.name, root, target.name)
+                        raise
+                    _remove_folder(path=backup, strict=False)
+                else:
+                    dir_rename(root, staging.name, root, target.name)
         except Exception:
             _remove_folder(path=staging, strict=False)
             if factory_graph is None:
@@ -598,13 +613,14 @@ class SkillRuntimeResolver:
         """Filter marked copies recorded in a task before Factory skill isolation."""
         if not session.skill_roots or not session.resolved_skills:
             return session
+        snapshot = _snapshot_directory(self.snapshots, session.id)
         names: set[str] = set()
         visible = []
         for item in session.resolved_skills:
             if item.kind == "skill":
                 preferred = item.name if item.origin == "team" or item.factory_snapshot else item.source_path
                 slug = _snapshot_name(preferred, item.id, names)
-                if not item.factory_snapshot and _marked_snapshot(self.snapshots / session.id / slug):
+                if not item.factory_snapshot and _marked_snapshot(snapshot / slug):
                     continue
             visible.append(item)
         if len(visible) == len(session.resolved_skills):
@@ -617,20 +633,20 @@ class SkillRuntimeResolver:
         return session.model_copy(update={"resolved_skills": visible, "guidance_summary": summary or None})
 
     def clone(self, source_session_id: str, target_session_id: str) -> list[str]:
-        source = self.snapshots / source_session_id
-        target = self.snapshots / target_session_id
+        source = _snapshot_directory(self.snapshots, source_session_id)
+        target = _snapshot_directory(self.snapshots, target_session_id)
         if not source.is_dir():
             return []
         shutil.copytree(source, target)
         return [str(target)]
 
     def cleanup(self, session_id: str) -> None:
-        _remove_folder(path=self.snapshots / session_id, strict=False)
+        _remove_folder(path=_snapshot_directory(self.snapshots, session_id), strict=False)
 
     def factory_bundle(self, session_id: str) -> SkillBundle:
         """The bundle's list in the session's snapshot. Raises ``FileNotFoundError`` when it holds none
         (``read_bundle``)."""
-        return read_bundle(snapshot=self.snapshots / session_id)
+        return read_bundle(snapshot=_snapshot_directory(self.snapshots, session_id))
 
     def _bundle_factory_skill(
         self, *, slug: str, staging: Path, used_names: set[str], layers: SkillLayers,

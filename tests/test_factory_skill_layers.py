@@ -1452,6 +1452,32 @@ def test_moved_team_source_preserves_a_previous_pin_on_failed_retry(resolver, ow
     assert [path.name for path in resolver.snapshots.iterdir()] == ["session"]
 
 
+def test_snapshot_publish_failure_restores_the_original_legacy_session(resolver, own, monkeypatch):
+    session_id = "legacy session_1.2"
+    graph = _graph(own, kind=None, role="coordinator")
+    resolver.resolve(session_id, None, factory_graph=graph)
+    previous = files_of(resolver.snapshots / session_id)
+    rename = skill_runtime.dir_rename
+
+    def fail_publish(source, source_name, destination, destination_name):
+        if destination_name == session_id and not source_name.endswith(".old"):
+            raise OSError("snapshot publication interrupted")
+        rename(source, source_name, destination, destination_name)
+
+    monkeypatch.setattr(skill_runtime, "dir_rename", fail_publish)
+    with pytest.raises(OSError, match="publication interrupted"):
+        resolver.resolve(session_id, None, factory_graph=graph)
+    assert files_of(resolver.snapshots / session_id) == previous
+    assert [path.name for path in resolver.snapshots.iterdir()] == [session_id]
+
+
+def test_snapshot_name_must_be_one_directory_entry(resolver, own):
+    graph = _graph(own, kind=None, role="coordinator")
+    with pytest.raises(ValueError, match="one direct child"):
+        resolver.resolve("group/session", None, factory_graph=graph)
+    assert list(resolver.snapshots.iterdir()) == []
+
+
 @pytest.mark.parametrize("current", [False, True], ids=["legacy", "current"])
 def test_pinned_page_verifies_each_file_including_the_plugin_payload(resolver, own, current):
     folder = write(own.root / "coordinator", text=skill_md(name="coordinator", claims="coordinator")).parent
