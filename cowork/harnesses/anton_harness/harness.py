@@ -7,6 +7,7 @@ import inspect
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
@@ -14,7 +15,7 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
-from cowork.desktop_sandbox import build_seatbelt_sandbox
+from cowork.desktop_sandbox import build_seatbelt_sandbox, desktop_sandbox_on
 from cowork.code_sandbox import (
     build_cell_sandbox,
     code_sandbox_on,
@@ -1308,16 +1309,74 @@ def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
     )
 
 
-def _working_folders_context(paths: list[str]) -> str:
-    """Prompt fragment granting the agent the chat's working folders, or "" for none."""
+# What the desktop sandbox lets the agent's code reach, by platform
+# (cowork/desktop_sandbox.py; anton's SeatbeltSandbox and AppContainerSandbox).
+_DESKTOP_SANDBOX_REACH = {
+    "darwin": (
+        "It refuses reading Cowork's own folders, other Cowork projects included, the login keychain "
+        "and `~/.anton`, and it refuses writing anywhere outside this project."
+    ),
+    "win32": (
+        "It lets your code read only this project, the conversation's attachments and skills, "
+        "and write only in this project."
+    ),
+}
+
+# How working folders read under the desktop sandbox: neither platform grants
+# them, so a Mac reads them like any other file and Windows not at all.
+_WORKING_FOLDERS_ACCESS = {
+    None: "\nYou may read and write files in them through the scratchpad, using these absolute paths.",
+    "darwin": (
+        "\nYou may read files in them through the scratchpad, using these absolute paths. Cowork's sandbox "
+        "refuses your code writing in them: save new or changed files in the project and tell the user where."
+    ),
+    "win32": (
+        "\nCowork's sandbox refuses your code reading or writing them on this computer: ask the user to attach "
+        "the files you need from them."
+    ),
+}
+
+
+def _desktop_sandbox_platform() -> str | None:
+    """The platform whose desktop sandbox runs this server's agent code, or None with it off."""
+    return sys.platform if desktop_sandbox_on() else None
+
+
+def _desktop_sandbox_rule(platform: str | None) -> str:
+    """The prompt sentences on what the desktop sandbox refuses and how to explain it, or "".
+
+    ``platform`` is ``_desktop_sandbox_platform()``. The ban on privacy-settings
+    advice covers only what the sandbox refuses, so a real system block can
+    still be named as one.
+    """
+    reach = _DESKTOP_SANDBOX_REACH.get(platform or "")
+    if reach is None:
+        return ""
+    return (
+        f"Your code runs in Cowork's sandbox on this computer. {reach} "
+        "A refusal usually comes with a `Cowork sandbox:` note in the scratchpad result: pass its advice on. "
+        "When the sandbox refuses one of those files, with or without a note, tell the user Cowork's sandbox "
+        "blocked it and name the file: if it belongs to another Cowork project, they can open a chat in that "
+        "project; otherwise they can attach it to this chat. Never send them to system privacy settings for it. "
+        "A note that says the failure comes from the operating system, or a refused read of a file the sandbox "
+        "allows, is a real system block: say so, and you may name the privacy setting that fixes it. "
+    )
+
+
+def _working_folders_context(paths: list[str], *, platform: str | None = None) -> str:
+    """Prompt fragment granting the agent the chat's working folders, or "" for none.
+
+    ``platform`` is ``_desktop_sandbox_platform()``: under the desktop sandbox
+    the folders are not granted, so the access sentence says what is refused.
+    """
     if not paths:
         return ""
     listed = "\n".join(f"  - {path}" for path in paths)
     return (
         " The user has also added these working folders to THIS conversation:\n"
         + listed
-        + "\nYou may read and write files in them through the scratchpad, using these absolute paths."
-        " Before you change, move or delete any file in a working folder, ask the user for permission first."
+        + _WORKING_FOLDERS_ACCESS.get(platform, _WORKING_FOLDERS_ACCESS[None])
+        + " Before you change, move or delete any file in a working folder, ask the user for permission first."
         " Keep creating artifacts in the project as usual."
         " Leave any .anton/ directory inside a working folder alone."
         " To find or read a file in a working folder, list, search and read it in the scratchpad;"
@@ -2198,6 +2257,7 @@ class AntonHarness:
             user, channel_context=channel_context,
             conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
+        desktop_platform = _desktop_sandbox_platform()
         project_context = (
             # Conversational only. The next line hands the agent the real path,
             # so the name here never has to resolve to anything (ENG-1676).
@@ -2209,6 +2269,7 @@ class AntonHarness:
             "You can perform operations on these files via the scratchpad. "
             + _project_file_actions_rule(anton_settings.act_first)
             + _file_access_rules(folder_paths, sandboxed=sandboxed)
+            + _desktop_sandbox_rule(desktop_platform)
             + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
             f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
             # Each turn's scratchpad processes are killed when the turn ends
@@ -2226,7 +2287,7 @@ class AntonHarness:
                 else ""
             )
             + attachment_context
-            + _working_folders_context(folder_paths)
+            + _working_folders_context(folder_paths, platform=desktop_platform)
         )
         output_context = (
             # Artifacts live under `<base>/.anton/artifacts/<slug>/`, one
