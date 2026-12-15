@@ -17,6 +17,21 @@ class EngineRecordsDeleted(StateConflict):
         super().__init__(message)
 
 
+class StaleProjectSettings(StateConflict):
+    """Code's refusal to save a Project's settings from a draft read at an older ``settings_revision``
+    (``cowork.coding.project_service.CodeProjectService.update``): someone saved the Project since."""
+
+    #: The ``X-MindsHub-Error-Code`` the coding routes answer with, so the window tells this refusal from the
+    #: Project's other 409s, which say what to fix.
+    code = "settings_changed"
+
+    #: Its only message.
+    message = "Project settings changed. Reload the project and apply your changes again."
+
+    def __init__(self, message: str = message) -> None:
+        super().__init__(message)
+
+
 class CardNoLongerPending(KeyError):
     """Code's saved card is not the one a broker is closing, so Code records no close.
 

@@ -1283,6 +1283,10 @@ On the desktop, and wherever the skills store isn't partitioned, a person replac
 
 A skill in `GET /api/v1/skills/` and in these routes' answers carries `adaptation` when it is the caller's version: its `form`, its `state` (`up_to_date`, `update_available` for a copy whose built-in changed, or `source_changed` for a thin version whose built-in changed), and `adaptedFrom` and `current` as `built-in@<fingerprint>`. `canAdapt` is true on the caller's copy of the built-in as shipped when they may change it, and that copy's `canEdit` and `capabilities.canDisable` are false, since an edit of it answers 409. Each field is left out where it doesn't apply.
 
+### Which layer each Factory skill comes from
+
+On the desktop, `GET /api/v1/factory/skill-layers` answers which layer each Factory skill comes from for a new Project and for each Project the person sees, or for the one its optional `project_id` names. Each skill reads its winning layer (`managed`, `yours`, `team` or `built_in`), a team winner's source, its version and the layers it replaced, or `unavailable` with the layer whose skill can't be read. `GET /api/v1/factory/skill-sources/{source_id}/update` answers the unified diff of a team Git skill source from the revision its Projects read to the one its last refresh fetched, cut at 32,000 characters. Both routes declare `LoopbackDesktopOnly` and the single-user guard, and both only read. [Reading the skill layers](FACTORY.md#reading-the-skill-layers) gives each field and refusal.
+
 ### Always-on skills
 
 Only a skill shared with everyone or with a team keeps `always_on`; a change that leaves it shared with neither clears it. Marking a skill shared with everyone always on, or taking that back, takes `skills.share_org`. Marking a team skill takes edit rights: its owner, a member of one of its teams, or an admin.

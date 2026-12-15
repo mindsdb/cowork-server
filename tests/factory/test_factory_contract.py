@@ -896,6 +896,34 @@ def test_the_relaunch_routes_are_served_at_the_mirrored_paths():
     assert (contract.SIDELOAD_PATH, "GET") in served
 
 
+def test_the_skill_layer_reads():
+    """The skill layer reads' paths and answers, as cowork's src/shared/factory-contract.ts mirrors them."""
+    from fastapi.routing import APIRoute
+
+    from cowork.factory import skill_layer_contract as layers
+    from cowork.server import create_app
+
+    assert layers.FACTORY_SKILL_LAYERS_PATH == "/api/v1/factory/skill-layers"
+    assert layers.FACTORY_SKILL_SOURCE_UPDATE_PATH == "/api/v1/factory/skill-sources/{source_id}/update"
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert (layers.FACTORY_SKILL_LAYERS_PATH, "GET") in served
+    assert (layers.FACTORY_SKILL_SOURCE_UPDATE_PATH, "GET") in served
+    assert list(layers.FactorySkillLayers.model_fields) == ["kinds", "agents", "default", "projects"]
+    assert list(layers.SkillLayerAnswer.model_fields) == ["project_id", "project_name", "error", "skills"]
+    assert list(layers.SkillLayerWinner.model_fields) == [
+        "state", "layer", "source_id", "source_name", "version", "replaced",
+    ]
+    assert list(layers.SkillLayerUnavailable.model_fields) == ["state", "layer", "source_name"]
+    assert get_args(layers.SkillLayer) == ("managed", "yours", "team", "built_in")
+    assert list(layers.SkillSourceUpdate.model_fields) == [
+        "source_id", "name", "applied_revision", "available_revision", "patch", "truncated",
+    ]
+
+
 def test_the_coordinator_values():
     """The coordinator's values, as cowork's src/shared/factory-contract.ts mirrors them."""
     from typing import get_args
