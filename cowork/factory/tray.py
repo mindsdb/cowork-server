@@ -147,7 +147,10 @@ from cowork.factory.tray_message import (
     typed_note,
 )
 from cowork.factory.tray_phantoms import end_phantom_turn, end_restored_turn
-from cowork.factory.tray_reopen import open_reopen_ask, reopen_of, withdraw_reopen
+from cowork.factory.tray_reopen import (
+    ReopenRefused, claim_reopen_go, open_reopen_ask, record_reopen_launch_in_transaction, reopen_of, take_branch_back,
+    withdraw_reopen,
+)
 from cowork.factory.tray_turns import (
     NO_TYPING_READS,
     UNSTORED_SEQ,
@@ -1517,6 +1520,7 @@ def _replayed_handoff(
 
 def retry_send(
     *, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetry, to_coordinator: bool = False,
+    reopen: bool = False,
 ) -> TraySendAnswer:
     """The user's Retry of a ``needs_attention`` send, or Ask again of a
     ``finished_unanswered`` one: a new typing of the same send, under the
@@ -1538,14 +1542,33 @@ def retry_send(
     A Retry that names the attempt id that moved the send to ``sending``,
     while no typing of it was reported and no prompt read it, answers
     ``to_type`` again with the stored parts, as a repeated release does. A
-    send in any other state is refused with ``send_not_retryable``."""
+    send in any other state is refused with ``send_not_retryable``. A Retry to
+    a writer that has ended answers ``proposed`` with a new go to reopen it,
+    as a new send to it does.
+
+    With ``reopen``, it is the user's Send from the Chat composer that holds a
+    Proposed send's notes, to its ended Codex · MindsHub or Anton writer
+    (``tray_reopen``). The writer takes its branch folders back first, and the
+    write uses the go the user's Reopen recorded and records the launch that
+    reopens the writer, so the send then goes as a Retry to a running writer
+    does. A send that isn't such a Proposed send is refused with
+    ``reopen_unavailable``, a used go with ``go_used``, and folders that can't
+    come back with ``branch_not_held``. A stale passage returns the send to
+    the tray, as at Retry, and leaves the writer Ended."""
     with read_transaction(db_uri=db_uri) as session:
         saved = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
         replay = _replayed_handoff(session=session, send=saved, attempt_id=retry.attempt_id, to_coordinator=to_coordinator)
         if replay is not None:
             return replay
-        page_id = saved.page_id
+        if reopen and not _reopens_natively(send=saved):
+            raise TrayError(code="reopen_unavailable")
+        page_id, writer_id = saved.page_id, saved.session_id
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
+    if reopen:
+        try:
+            take_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=writer_id)
+        except ReopenRefused as refused:
+            raise _reopen_refusal(refused) from None
     stale: list[str] = []
     native = False
     with write_transaction(db_uri=db_uri) as session:
@@ -1560,10 +1583,12 @@ def retry_send(
             if latest is None or (latest[0].user_id, latest[0].project_id) != (send.owner_user_id, send.project_id):
                 return _released(send=send, reads=NO_TYPING_READS)
             return _released(send=send, reads=typing_reads(session=session, launch=latest[0]))
+        if reopen and not _reopens_natively(send=send):
+            raise TrayError(code="reopen_unavailable")
         # Send to the coordinator also takes a send that waits for the go to reopen its ended writer.
-        if send.state not in TRAY_RETRY_STATES and not (to_coordinator and send.state == "proposed"):
+        if send.state not in TRAY_RETRY_STATES and not ((to_coordinator or reopen) and send.state == "proposed"):
             raise TrayError(code="send_not_retryable")
-        if send.state == "proposed":
+        if send.state == "proposed" and not reopen:
             withdraw_reopen(session=session, send=send)
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=send.page_id)
         carried = _carried_notes(session=session, send_id=send.send_id)
@@ -1574,6 +1599,13 @@ def retry_send(
         if stale:
             return_send(send=send, reason="stale_passage", at=now)
         else:
+            if reopen:
+                try:
+                    claim_reopen_go(session=session, owner=owner_user_id, send_id=send.send_id,
+                                    session_id=send.session_id, replay=False)
+                except ReopenRefused as refused:
+                    raise _reopen_refusal(refused) from None
+                record_reopen_launch_in_transaction(session=session, send=send)
             to = "coordinator" if to_coordinator else send.recipient_kind
             recipient = _recipient(
                 session=session, page=page, to=to, screen=retry.screen,
@@ -1590,8 +1622,15 @@ def retry_send(
                 send.recipient_reason = "moved_to_coordinator"
                 send.transfer_attempt_id = retry.attempt_id
                 send.engine_instruction_id = None
-            if outcome.delivered == "held":
+            # A Retry to a writer that has ended, as after a reopen that ended before it read the notes, waits
+            # Proposed on a new go to reopen it, as a new send to it does.
+            proposed = not to_coordinator and to == "writer" and recipient.ended
+            if outcome.delivered == "held" and not proposed:
                 return_send(send=send, reason="tab_gone", at=now)
+            elif proposed:
+                _type_again(session=session, send=send, page=page, carried=carried, now=now)
+                send.state, send.reason, send.writer_state = "proposed", None, None
+                send.release_attempt_id = retry.attempt_id
             else:
                 _type_again(session=session, send=send, page=page, carried=carried, now=now)
                 send.state = "sending" if outcome.delivered == "to_type" else "queued"
@@ -1608,6 +1647,12 @@ def retry_send(
         session.flush()
         append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
         answer = _released(send=send, reads=reads)
+        if send.state == "proposed":
+            open_reopen_ask(session=session, send=send, at=now)
+            session.add(send)
+            answer = answer.model_copy(update={
+                "delivered": "proposed", "reason": None, "parts": [], "reopen": reopen_of(session=session, send=send),
+            })
     notifier_for(db_uri=db_uri).publish()
     if stale:
         raise TrayStale(note_ids=stale)
@@ -1621,6 +1666,21 @@ def retry_send(
             "project_id": send.project_id if send.harness == "anton" else None,
         })
     return answer
+
+
+def _reopen_refusal(refused: ReopenRefused) -> TrayError:
+    """The tray's refusal for a reopen whose go or branch the sidecar refused."""
+    if refused.code == "go_used":
+        return TrayError(code="go_used")
+    if refused.code == "branch_not_held":
+        return TrayError(code="branch_not_held")
+    return TrayError(code="reopen_unavailable")
+
+
+def _reopens_natively(*, send: LibraryTraySendRow) -> bool:
+    """Whether ``send`` waits, Proposed, on the go to reopen an ended writer whose reopen is the user's Send from
+    its Chat composer. A hosted tab's reopen is desktop main's relaunch instead (``relaunch.reopen``)."""
+    return send.state == "proposed" and send.recipient_kind == "writer" and send.harness in ("codex_engine", "anton")
 
 
 def _resolve_again(

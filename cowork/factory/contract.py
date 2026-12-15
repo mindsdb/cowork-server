@@ -213,6 +213,9 @@ FACTORY_TRAY_RELEASE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/release"
 FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
 #: The user's Retry or Ask again (``tray_contracts.TrayRetry``).
 FACTORY_TRAY_RETRY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/retry"
+#: The user's Send from the Chat composer that holds a Proposed send's notes, which reopens its ended Codex ·
+#: MindsHub or Anton writer (``tray_contracts.TrayRetry``).
+FACTORY_TRAY_REOPEN_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/reopen"
 
 #: Desktop main's record of a text send, the user's text from Chat or the
 #: coordinator's panel that waits in a hosted tab's queue, its mark that a

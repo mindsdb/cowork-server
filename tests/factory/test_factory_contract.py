@@ -210,7 +210,7 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayRefusal) == (
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
-        "send_not_retryable", "work_item_not_found",
+        "send_not_retryable", "work_item_not_found", "reopen_unavailable", "go_used", "branch_not_held",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -223,7 +223,7 @@ def test_the_tray_literals_and_bodies():
     )
     assert get_args(tray_contracts.TrayReopenGo) == ("open", "recorded", "used")
     assert get_args(tray_contracts.TrayReopenOff) == ("transcript_missing",)
-    assert sorted(tray_contracts.TrayReopen.model_fields) == ["ask_id", "go", "off"]
+    assert list(tray_contracts.TrayReopen.model_fields) == ["ask_id", "opened_seq", "go", "off"]
     assert list(tray_contracts.TrayReopenGoAnswer.model_fields) == ["decision", "opened_seq"]
     assert list(tray_contracts.TrayReopenRequest.model_fields) == [
         "send_id", "harness_version", "telemetry", "shell_effort_override",
@@ -863,6 +863,7 @@ def test_the_relaunch_routes_and_values():
     assert contract.HOSTED_TABS_RESTORABLE_PATH == "/api/v1/factory/hosted-tabs/restorable"
     assert contract.HOSTED_TAB_RELAUNCH_PATH == "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
     assert contract.HOSTED_TAB_REOPEN_PATH == "/api/v1/factory/hosted-tabs/{session_id}/reopen"
+    assert contract.FACTORY_TRAY_REOPEN_PATH == "/api/v1/factory/library/tray/sends/{send_id}/reopen"
     assert contract.NEWEST_LAUNCH_SEQ_HEADER == "X-Cowork-Newest-Launch-Seq"
     assert get_args(contract.RelaunchIntent) == ("restore", "resume", "reopen", "start_again")
     assert get_args(contract.RelaunchRefusal) == (

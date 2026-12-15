@@ -265,6 +265,29 @@ async def test_a_reopened_launch_that_ends_before_its_prompt_moves_only_a_used_g
             assert _ask(store=store, ask_id=answer["reopen"]["ask_id"]).state == "open"
 
 
+async def test_a_retry_after_a_reopen_that_ended_unread_waits_proposed_on_a_new_go(store):
+    from cowork.factory.contract import FACTORY_TRAY_RETRY_PATH
+
+    async with _client() as client:
+        agent, page_id, answer = await proposed_send(client=client, store=store)
+        use_go(store=store, ask_id=answer["reopen"]["ask_id"])
+        seq = await reopened(client=client, store=store, agent=agent)
+        # The reopened writer ended before its first prompt read the notes.
+        await exited(client=client, agent=agent, quitting=False, seq=seq, exit_code=0)
+        assert (_send(store=store, send_id=answer["send_id"]).state, _row(store=store, session_id=agent.session_id).projection["state"]) == (
+            "needs_attention", "done",
+        )
+        retried = await client.post(FACTORY_TRAY_RETRY_PATH.replace("{send_id}", answer["send_id"]),
+                                    json={"attempt_id": "ra_" + "c" * 32}, headers=TRAY)
+        assert retried.status_code == 200, retried.text
+        again = retried.json()
+        assert (again["delivered"], again["parts"], again["reopen"]["go"]) == ("proposed", [], "open")
+        assert again["reopen"]["ask_id"] != answer["reopen"]["ask_id"]
+        assert _ask(store=store, ask_id=again["reopen"]["ask_id"]).state == "open"
+        (row,) = await listed_sends(client=client, page_id=page_id)
+        assert (row["state"], row["reopen"]) == ("proposed", again["reopen"])
+
+
 def answer_path(ask_id: str) -> str:
     return f"/api/v1/factory/asks/{ask_id}/answer"
 

@@ -5,7 +5,11 @@ holds a ``writer_reopen`` ask, the go that the user's Reopen on the send's Sent 
 ask: the snapshot lists no such ask (``snapshot._open_asks``), and no agent's end or launch withdraws it
 (``ask_broker.withdrawable``). Resolve, Back to tray, Send to the coordinator and a records delete each take the send
 out of ``proposed`` and withdraw its ask while that ask is still open. The launch that reopens the writer uses the
-go, and the writer's first prompt, which holds the send's message, reads the send (``tray_joins._read``).
+go. A hosted tab's reopen is desktop main's relaunch (``relaunch.reopen``): a Claude Code writer's first prompt, which
+holds the send's message, reads the send (``tray_joins._read``), and a Codex tab's send joins desktop main's send
+queue. A Codex · MindsHub or Anton writer reopens at the user's Send in its Chat composer, which holds the notes
+(``tray.retry_send`` with ``reopen``): its new launch moves its row out of Ended, and the send goes as a send to a
+running writer does, through the engine or the window's chat queue.
 """
 
 from datetime import UTC, datetime
@@ -21,8 +25,11 @@ from cowork.factory.ask_broker import (
     AnswerConflict, record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction,
 )
 from cowork.factory.ask_records import Ask, ask_from_row
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.models import AskRow, FactorySessionRow, LibraryTraySendRow
 from cowork.factory.notifier import notifier_for
+from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.tray_contracts import TrayReopen, TrayReopenGoAnswer
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -33,7 +40,7 @@ REOPEN_DECISION = "reopen"
 
 
 #: Why a reopen's go can't launch, as the reopen route answers it (``RelaunchRefusal``).
-ReopenRefusal = Literal["reopen_unavailable", "go_used"]
+ReopenRefusal = Literal["reopen_unavailable", "go_used", "branch_not_held"]
 
 
 class ReopenRefused(Exception):
@@ -76,7 +83,8 @@ def reopen_of(*, session: Session, send: LibraryTraySendRow) -> TrayReopen | Non
     go = "used" if ask.go_used_at is not None else "recorded" if ask.go_recorded_at is not None else "open"
     row = session.get(FactorySessionRow, send.session_id)
     gone = row is not None and row.user_id == send.owner_user_id and row.projection.get("line_code") == "transcript_missing"
-    return TrayReopen(ask_id=ask.ask_id, go=go, off="transcript_missing" if gone and go != "used" else None)
+    return TrayReopen(ask_id=ask.ask_id, opened_seq=ask.opened_seq, go=go,
+                      off="transcript_missing" if gone and go != "used" else None)
 
 
 def reopen_go_used(*, session: Session, send: LibraryTraySendRow) -> bool:
@@ -101,7 +109,9 @@ def record_reopen_go(*, db_uri: str, owner: str, ask_id: str, body: object) -> A
     ended writer uses. A repeated Reopen on a go that is recorded and still unused answers the ask as it stands, so
     the window goes on to desktop main's reopen. Refuses a body that is no Reopen (422), an ask of another
     account's or kind (404), an opening other than the one the Sent row showed, a send that left ``proposed``
-    and a writer whose transcript is gone (409 ``moved_on``), and an ask that is closed (409 with its state)."""
+    and a writer whose transcript is gone (409 ``moved_on``), an ask that is closed (409 with its state), and an
+    Anton writer's go while this sidecar's Anton can't run it (409 ``anton_too_old``, with the ``problem`` and the
+    ``installed`` version that ``anton_launch.AntonTooOld`` names)."""
     try:
         answer = TrayReopenGoAnswer.model_validate(body)
     except ValidationError:
@@ -122,6 +132,15 @@ def record_reopen_go(*, db_uri: str, owner: str, ask_id: str, body: object) -> A
         reopen = reopen_of(session=session, send=send) if send is not None else None
         if reopen is None or reopen.off is not None:
             raise _moved_on()
+        if send.harness == "anton":
+            from cowork.factory.anton_launch import AntonTooOld, installed_anton_version
+
+            # A missing or old Anton would refuse the reopened turn, so the go is never recorded for it.
+            try:
+                installed_anton_version()
+            except AntonTooOld as refusal:
+                raise AskError(status_code=409, body={"detail": refusal.detail, "problem": refusal.problem,
+                                                      "installed": refusal.installed}) from None
         ask.go_by = "click"
         ask.go_recorded_at = datetime.now(UTC)
         settle_in_transaction(session=session, row=ask, decision=REOPEN_DECISION, source="window", answered_in="inbox")
@@ -151,24 +170,70 @@ def claim_reopen_go(*, session: Session, owner: str, send_id: str, session_id: s
     return send
 
 
-def reopen_go_recorded(*, session: Session, owner: str, session_id: str) -> bool:
-    """Whether a go to reopen the ended writer ``session_id`` is recorded and unused, so its launch may take the
-    writer's branch folders back (``branch_worktrees.reacquire``)."""
-    return session.exec(select(AskRow.ask_id).where(
+def take_branch_back(*, db_uri: str, owner: str, session_id: str) -> None:
+    """Reacquire the branch folders of the ended writer ``session_id`` that a go approved, before the write that
+    reopens it, when the writer no longer holds them and the user's Reopen recorded an unused go. End agent released
+    them, so this takes them back as Resume's reacquire does, while no other agent holds them and they are still on
+    disk. Every other session is left to the reopen's own checks, so a reopen with no recorded go names that go.
+    Raises ``ReopenRefused`` with ``branch_not_held`` when the folders can't come back."""
+    from cowork.coding.control_errors import EngineRecordsDeleted
+    from cowork.factory import branch_worktrees
+    from cowork.factory import worktrees as wt
+
+    with read_transaction(db_uri=db_uri) as db:
+        latest = last_launch_state_in_transaction(session=db, session_id=session_id)
+        if latest is None or latest[0].user_id != owner:
+            return
+        flow_agent = SessionLaunchingData.model_validate(latest[0].data).flow_agent
+        if (not branch_worktrees.approved_writer(session=db, session_id=session_id, flow_agent=flow_agent)
+                or branch_worktrees.has_branch_authority(session=db, session_id=session_id)
+                or not reopen_go_recorded(session=db, owner=owner, session_id=session_id)):
+            return
+    try:
+        branch_worktrees.reacquire(db_uri=db_uri, owner=owner, session_id=session_id, expected=None, reopening=True)
+    except (branch_worktrees.WorktreeHeld, EngineRecordsDeleted, wt.WorktreeRefused, wt.SessionNotFound):
+        raise ReopenRefused("branch_not_held") from None
+
+
+def record_reopen_launch_in_transaction(*, session: Session, send: LibraryTraySendRow) -> None:
+    """Record the launch that reopens the ended Codex · MindsHub or Anton writer of ``send``, in the caller's write:
+    its last launch's picks again, as ``reopen``. The new launch moves the writer's row out of Ended, opens the
+    engine's next event window (``engine_events.record_engine_boundary``), and admits the send's delivery."""
+    latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
+    assert latest is not None and not latest[1] and latest[0].harness in ("codex_engine", "anton")
+    launch = latest[0]
+    data = SessionLaunchingData.model_validate(launch.data).model_copy(update={"relaunch": "reopen"})
+    append_in_transaction(session=session, event=SessionLaunching(
+        user_id=launch.user_id, project_id=launch.project_id, session_id=send.session_id,
+        work_item_id=launch.work_item_id, harness=launch.harness, harness_session_id=launch.harness_session_id,
+        source="launcher", data=data,
+    ))
+
+
+def _proposed_reopens(*, owner: str, session_id: str):
+    """The ``writer_reopen`` asks of the owner's sends that still wait, Proposed, on the ended writer ``session_id``.
+    A go whose send left ``proposed`` another way stays recorded and launches nothing (``withdraw_reopen``)."""
+    return select(AskRow.ask_id).join(LibraryTraySendRow, LibraryTraySendRow.reopen_ask_id == AskRow.ask_id).where(
         AskRow.user_id == owner, AskRow.session_id == session_id, AskRow.kind == "writer_reopen",
-        AskRow.state == "answered", col(AskRow.go_recorded_at).is_not(None), col(AskRow.go_used_at).is_(None),
-    ).limit(1)).first() is not None
+        LibraryTraySendRow.owner_user_id == owner, LibraryTraySendRow.state == "proposed",
+    )
+
+
+_UNUSED_GO = and_(AskRow.state == "answered", col(AskRow.go_recorded_at).is_not(None), col(AskRow.go_used_at).is_(None))
+
+
+def reopen_go_recorded(*, session: Session, owner: str, session_id: str) -> bool:
+    """Whether a Proposed send's go to reopen the ended writer ``session_id`` is recorded and unused, so its launch
+    may take the writer's branch folders back (``branch_worktrees.reacquire``)."""
+    query = _proposed_reopens(owner=owner, session_id=session_id).where(_UNUSED_GO)
+    return session.exec(query.limit(1)).first() is not None
 
 
 def reopen_pending(*, session: Session, owner: str, session_id: str) -> bool:
-    """Whether a send to the ended writer ``session_id`` waits on a go to reopen it that no launch has used: an open
-    ``writer_reopen`` ask, or one whose go is recorded and unused."""
-    return session.exec(select(AskRow.ask_id).where(
-        AskRow.user_id == owner, AskRow.session_id == session_id, AskRow.kind == "writer_reopen",
-        or_(AskRow.state == "open", and_(
-            AskRow.state == "answered", col(AskRow.go_recorded_at).is_not(None), col(AskRow.go_used_at).is_(None),
-        )),
-    ).limit(1)).first() is not None
+    """Whether a Proposed send to the ended writer ``session_id`` waits on a go to reopen it that no launch has used:
+    an open ``writer_reopen`` ask, or one whose go is recorded and unused."""
+    query = _proposed_reopens(owner=owner, session_id=session_id).where(or_(AskRow.state == "open", _UNUSED_GO))
+    return session.exec(query.limit(1)).first() is not None
 
 
 def withdraw_reopen(*, session: Session, send: LibraryTraySendRow) -> None:

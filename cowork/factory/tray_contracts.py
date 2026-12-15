@@ -262,6 +262,12 @@ TrayRefusal = Literal[
     # Retry or Ask again on a send outside ``TRAY_RETRY_STATES``.
     "send_not_retryable",
     "work_item_not_found",
+    # The user's Send from the Chat composer that holds a Proposed send's notes (``tray.retry_send`` with ``reopen``):
+    # the send no longer waits on its ended Codex · MindsHub or Anton writer's reopen, or no go is recorded for it;
+    # an earlier Send used that go; or the writer's branch folders can't come back.
+    "reopen_unavailable",
+    "go_used",
+    "branch_not_held",
 ]
 
 #: The harnesses a page's writer can run, as its launch names them
@@ -311,11 +317,14 @@ TrayReopenOff = Literal["transcript_missing"]
 
 class TrayReopen(BaseModel):
     """A Proposed send's reopen of its ended writer: the go the user's Reopen
-    answers, its state, and why Reopen is off, if it is."""
+    answers at ``opened_seq`` (``TrayReopenGoAnswer``), its state, and why
+    Reopen is off, if it is."""
 
     ask_id: str
+    opened_seq: int
     go: TrayReopenGo
     off: TrayReopenOff | None = None
+
 TrayRecipient = Literal["writer", "coordinator"]
 TrayIntent = Literal["discuss", "start_line"]
 TrayWriterContext = Literal["same", "restarted", "ended", "unknown"]

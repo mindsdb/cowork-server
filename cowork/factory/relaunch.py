@@ -58,10 +58,8 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
-from cowork.coding.control_errors import EngineRecordsDeleted
 from cowork.coding.skill_layers import SkillUnavailable, log_skill_unavailable
 from cowork.factory import branch_worktrees, handoffs
-from cowork.factory import worktrees as wt
 from cowork.factory.ask_broker import (
     RELAUNCH_WITHDRAW_REASON, finish_in_transaction, get_ask_broker, withdraw_for_session_event,
 )
@@ -122,7 +120,7 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
 from cowork.factory.tray import reopen_send_in_transaction
 from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest, TraySendAnswer
-from cowork.factory.tray_reopen import ReopenRefused, claim_reopen_go, reopen_go_recorded
+from cowork.factory.tray_reopen import ReopenRefused, claim_reopen_go, take_branch_back
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -682,7 +680,10 @@ def reopen(
     user's Reopen recorded: the relaunch with intent ``reopen``, which uses that go in its write. A code-writing
     writer whose End agent released its branch folders takes them back first, as Resume's reacquire does, while
     no other agent holds them and they are still on disk; otherwise the reopen answers ``branch_not_held``."""
-    _take_branch_back(db_uri=db_uri, owner=owner, session_id=session_id)
+    try:
+        take_branch_back(db_uri=db_uri, owner=owner, session_id=session_id)
+    except ReopenRefused as refused:
+        raise RelaunchRefused(status_code=409, detail=refused.code) from None
     relaunched = _relaunch(
         db_uri=db_uri, owner=owner, session_id=session_id, expected_seq=expected_seq, after_response=after_response,
         request=RelaunchRequest(
@@ -693,24 +694,6 @@ def reopen(
     )
     assert relaunched.reopened is not None
     return TrayReopenAnswer(launch=relaunched.answer, send=relaunched.reopened)
-
-
-def _take_branch_back(*, db_uri: str, owner: str, session_id: str) -> None:
-    """Reacquire the branch folders of the ended writer ``session_id`` that a go approved, when it no longer holds
-    them and the user's Reopen recorded an unused go. Every other session is left to the relaunch's own checks, so a
-    reopen with no recorded go answers ``reopen_unavailable`` and one whose go is used answers ``go_used``."""
-    with read_transaction(db_uri=db_uri) as db:
-        latest = last_launch_state_in_transaction(session=db, session_id=session_id)
-        if latest is None or latest[0].user_id != owner:
-            return
-        launch = latest[0]
-        if (_holds_branch(session=db, launch=launch, data=SessionLaunchingData.model_validate(launch.data))
-                or not reopen_go_recorded(session=db, owner=owner, session_id=session_id)):
-            return
-    try:
-        branch_worktrees.reacquire(db_uri=db_uri, owner=owner, session_id=session_id, expected=None, reopening=True)
-    except (branch_worktrees.WorktreeHeld, EngineRecordsDeleted, wt.WorktreeRefused, wt.SessionNotFound):
-        raise RelaunchRefused(status_code=409, detail="branch_not_held") from None
 
 
 def _relaunch(
