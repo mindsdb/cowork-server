@@ -45,6 +45,8 @@ from cowork.factory.contract import (
     FACTORY_SEND_RECORD_RESOLVE_PATH,
     FACTORY_SEND_RECORD_TAKEN_PATH,
     FACTORY_SEND_RECORDS_PATH,
+    FACTORY_TRAY_COORDINATOR_PATH,
+    FACTORY_TRAY_PREVIEW_PATH,
     FACTORY_TRAY_DELIVERY_PATH,
     FACTORY_TRAY_NOTE_PATH,
     FACTORY_TRAY_NOTES_PATH,
@@ -85,6 +87,7 @@ from cowork.factory.tray import (
     list_notes,
     list_sends,
     list_work_item_sends,
+    preview_send,
     record_delivery,
     release_send,
     resolve_send,
@@ -99,6 +102,7 @@ from cowork.factory.tray_contracts import (
     TrayNoteCreate,
     TrayNoteList,
     TrayNotesEdit,
+    TrayPreview,
     TrayRefusal,
     TrayRelease,
     TrayRetry,
@@ -148,6 +152,10 @@ REFUSAL_STATUS: dict[TrayRefusal | TraySendRefusal, int] = {
     "invalid_argument": 422,
     "stale_passage": 422,
     "no_writer": 422,
+    "no_coordinator": 422,
+    "queue_full": 422,
+    "engine_unavailable": 422,
+    "message_too_long": 422,
     "harness_not_supported": 422,
 }
 _SEND_REFUSALS = frozenset(get_args(TraySendRefusal))
@@ -244,6 +252,27 @@ def _stale_refusal(*, stale: TrayStale) -> JSONResponse:
         status_code=422, content=TrayStaleNotes(notes=stale.note_ids).model_dump(),
         headers={_REASON_HEADER: "stale_passage", ERROR_CODE_HEADER: "stale_passage"},
     )
+
+
+@router.post(_route(path=FACTORY_TRAY_PREVIEW_PATH), response_model=TrayPreview, dependencies=_WINDOW)
+def preview_tray_send(*, send: TraySendRequest, owner: WriteOwner) -> TrayPreview | JSONResponse:
+    with _tray_errors():
+        try:
+            return preview_send(db_uri=_db_uri(), owner_user_id=owner, request=send)
+        except TrayStale as stale:
+            return _stale_refusal(stale=stale)
+
+
+@router.post(_route(path=FACTORY_TRAY_COORDINATOR_PATH), response_model=TraySendAnswer, dependencies=_WINDOW)
+def transfer_tray_send(
+    *, send_id: str, retry: TrayRetry, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner,
+) -> TraySendAnswer | JSONResponse:
+    with _tray_errors():
+        try:
+            return retry_send(db_uri=_db_uri(), owner_user_id=owner, send_id=_send_key(send_id=send_id),
+                              retry=retry, to_coordinator=True)
+        except TrayStale as stale:
+            return _stale_refusal(stale=stale)
 
 
 @router.post(_route(path=FACTORY_TRAY_SEND_PATH), response_model=TraySendAnswer, dependencies=_WINDOW)

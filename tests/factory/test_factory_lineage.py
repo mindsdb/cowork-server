@@ -797,7 +797,10 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                 head_tables - CODEX_MEASUREMENT_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
-            assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
+            assert send_columns(connection) == head_send_columns - {
+                "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
+                "writer_context", "engine_instruction_id", "transfer_attempt_id",
+            }
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
@@ -1796,6 +1799,10 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
         assert sorted(factory_home.rows(sql="SELECT send_id, note_count FROM library_tray_sends")) == [
             ("snd_held", 0), ("snd_one", 1), ("snd_two", 2),
         ]
+        assert factory_home.rows(sql=(
+            "SELECT DISTINCT session_id, recipient_kind, recipient_reason, intent, summary, writer_context, "
+            "engine_instruction_id, transfer_attempt_id FROM library_tray_sends"
+        )) == [("writer", "writer", "wrote_page", "discuss", None, None, None, None)]
 
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
@@ -1803,9 +1810,10 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             tables = set(inspect(connection).get_table_names())
             command.downgrade(config, "e3005ebe55c5")
             assert lineage.factory_heads(connection=connection) == ("e3005ebe55c5",)
-            assert "note_count" not in {column["name"] for column in inspect(connection).get_columns(
-                "library_tray_sends",
-            )}
+            assert {"note_count", "recipient_kind", "recipient_reason", "intent", "summary", "writer_context",
+                    "engine_instruction_id", "transfer_attempt_id"}.isdisjoint(
+                column["name"] for column in inspect(connection).get_columns("library_tray_sends")
+            )
             # The worktree folders', Project extra folders', send records', work item UUID, standards', repository
             # facts' and change turns' revisions sit above the tray's, so the same downgrade drops the tables of all
             # but the UUID revision and brings back the work item counters.

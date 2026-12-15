@@ -32,6 +32,7 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import after_launch, last_launch_state_in_transaction, runs_the_trust_step
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.tray_joins import observe_tray_turns
 from cowork.factory.watched_files import open_named_file
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
@@ -627,6 +628,7 @@ def store_hook(*, hook: ReceivedHook) -> bool:
                 data=events.LimitReachedData(resets_at=rollout.resets_at),
             )))
         state.last_accepted_at = hook.received_at
+        observations = observe_tray_turns(session=db, observations=observations, relayed_at=hook.answered_at())
         for observation in observations:
             append_in_transaction(session=db, event=observation.event, cut_fields=observation.cut_fields)
         if seen is None and (

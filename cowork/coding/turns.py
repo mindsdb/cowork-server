@@ -53,6 +53,10 @@ class RunningTurn:
     # The task was deleted while preparing; its thread releases what it made.
     delete_requested: threading.Event = field(default_factory=threading.Event)
     pending_steers: list[tuple[str, tuple[EngineInputReference, ...], EngineSubmission | None]] = field(default_factory=list)
+    tray_input: bool = False
+    # A reply may arrive before Codex acknowledges the steer. Only a confirmed receipt may persist it.
+    pending_tray_steers: set[str] = field(default_factory=set)
+    final_tray_reply: str | None = None
 
     def route_steer(
         self,
@@ -250,13 +254,17 @@ class TurnExecutor:
                 if self._interruption_requested(session_id):
                     status = SessionStatus.interrupted
                     terminal_event = None
-                elif session.factory_owned:
-                    # The engine can report "completed" after the user pressed Stop.
-                    # Keep the resolved outcome available when Factory replays this turn.
-                    if terminal_event is None:
+                else:
+                    tray_reply = reservation.final_tray_reply if reservation and reservation.tray_input else None
+                    if terminal_event is None and (session.factory_owned or tray_reply):
                         terminal_event = CodingEvent(type=EventType.session, title="Turn finished", turn_id=turn_id,
                                                      phase="completed")
-                    terminal_event.data = {**terminal_event.data, "factory_terminal_status": status.value}
+                    if terminal_event is not None:
+                        # The engine can report "completed" after the user pressed Stop.
+                        if session.factory_owned:
+                            terminal_event.data["factory_terminal_status"] = status.value
+                        if tray_reply:
+                            terminal_event.data["factory_tray_reply"] = tray_reply
                 finished_status = status
                 finish: Callable[[CodingSession], None] = lambda current: finish_turn(current, status)
                 if status == SessionStatus.failed and terminal_event is not None:
@@ -294,7 +302,7 @@ class TurnExecutor:
                     else classify_engine_failure(str(exc), credentials, model)
                 )
                 with self._state_lock:
-                    self._record_failure(session_id, failure)
+                    self._record_failure(session_id, failure, factory_input)
                     self._running.pop(session_id, None)
                     reservation_released = True
         finally:
@@ -377,10 +385,14 @@ class TurnExecutor:
                 # task. The exception path closes the runtime without reopening it.
                 raise RuntimeError("coding turn was interrupted before it started")
             reserved.turn_id = turn_id
+            if factory_input and factory_input.tray_send_id:
+                reserved.tray_input = True
             if session.factory_owned:
                 # Some engines return the turn ID without sending turn/started.
                 # Stop now must see the same ID that cancel() will validate.
                 data: dict[str, str] = {"command": "compact"} if compaction else {}
+                if factory_input:
+                    data.update(factory_input.tray_receipt())
                 if factory_input and factory_input.wrap_up_attempt_id:
                     # Factory reads this turn as a Stop's wrap-up (cowork.factory.engine_event_map).
                     data["factory_wrap_up_attempt"] = factory_input.wrap_up_attempt_id
@@ -423,7 +435,11 @@ class TurnExecutor:
         final_status = "completed"
         terminal_event: CodingEvent | None = None
         error_text = ""
+        last_reply = None
         for event in engine_session.events(turn_id):
+            if (event.type == EventType.agent_message and event.phase == "completed" and event.turn_id == turn_id
+                    and event.data.get("phase") in (None, "final_answer")):
+                last_reply = event.data.get("text") or event.text
             if (start_recorded and event.type == EventType.session and event.title == "Agent started"
                     and event.phase == "started" and event.turn_id in (None, turn_id)):
                 continue
@@ -436,10 +452,18 @@ class TurnExecutor:
                 buffer.add(event)
         buffer.flush()
         with self._state_lock:
-            cancelled = bool(self._running.get(session_id) and self._running[session_id].cancel_requested)
+            running = self._running.get(session_id)
+            cancelled = bool(running and running.cancel_requested)
+            if (running and (running.tray_input or running.pending_tray_steers)
+                    and isinstance(last_reply, str) and last_reply.strip()):
+                from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, redact_text
+
+                running.final_tray_reply = redact_text(last_reply)[:MAX_SANITIZED_STRING_CHARS]
         return terminal_status(final_status, cancelled), terminal_event, error_text
 
-    def _record_failure(self, session_id: str, failure: EngineFailure) -> None:
+    def _record_failure(
+        self, session_id: str, failure: EngineFailure, factory_input: EngineSubmission | None = None,
+    ) -> None:
         with self._state_lock:
             running = self._running.get(session_id)
             cancelled = bool(running and running.cancel_requested)
@@ -450,6 +474,9 @@ class TurnExecutor:
         if interrupted:
             self._store.update_session(session_id, interrupt_turn)
             return
+        data = {} if cancelled else failure.event_data()
+        if factory_input is not None:
+            data = {**data, **factory_input.tray_receipt()}
         self._emit(
             session_id,
             CodingEvent(
@@ -457,7 +484,7 @@ class TurnExecutor:
                 title="Task stopped" if cancelled else "Coding agent failed",
                 text="The active coding turn was cancelled." if cancelled else failure.message,
                 phase="completed" if cancelled else "failed",
-                data={} if cancelled else failure.event_data(),
+                data=data,
             ),
             lambda current: fail_turn(current, cancelled, failure.message),
         )

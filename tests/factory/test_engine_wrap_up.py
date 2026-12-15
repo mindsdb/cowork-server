@@ -38,7 +38,7 @@ class FakeCode:
         self.removed: list[str] = []
 
     def get_session(self, session_id):
-        return SimpleNamespace(id=session_id, queued_instructions=list(self.queue))
+        return SimpleNamespace(id=session_id, queued_instructions=list(self.queue), pending_approval=None, pending_question=None)
 
     def queue_turn(self, session_id, prompt, attachments=(), *, factory_input=None, first=False):
         if self.refusal:

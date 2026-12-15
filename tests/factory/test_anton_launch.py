@@ -20,6 +20,7 @@ from cowork.factory import anton_events, anton_launch, launch_routes
 from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, anton_turn_workspace
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH
 from cowork.factory.handoff_answers import NextAgentRefused, NextAgentRequest, open_next_agent
+from cowork.factory.input_contracts import TrayInput
 from cowork.factory.models import (
     AskRow, FactoryBranchLease, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
     FactoryWorktree,
@@ -266,11 +267,16 @@ async def test_only_factory_chats_skip_the_direct_router_and_ended_chats_refuse_
         db.commit()
     handler = ResponsesHandler()
 
-    def start(cid):
+    def start(cid, *, tray=False):
+        turn = ResponsesHandler()
+        text = "snd_" + "a" * 32 + ": Library notes" if tray else "Hi"
+        if tray:
+            turn.tray_input = TrayInput.from_text(text=text, attempt_id="ra_" + "b" * 32)
         with Session(get_engine(db_uri)) as db:
-            return handler._read_turn_start(
+            return turn._read_turn_start(
                 ScopedSession(db, LOCAL_SCOPE), request=ResponsesRequest(
-                    conversation=str(cid), input="Hi", harness="other", stream=True,
+                    conversation=str(cid), input=text, harness="anton" if tray else "other",
+                    project_id=UUID(body["project_id"]), stream=True,
                 ), has_disabled_connections=False,
             )
 
@@ -280,6 +286,10 @@ async def test_only_factory_chats_skip_the_direct_router_and_ended_chats_refuse_
         launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, agent))
         assert launched.status_code == 200, launched.text
         assert not (await asyncio.to_thread(start, ordinary)).factory_anton
+        with pytest.raises(HTTPException) as not_factory:
+            await asyncio.to_thread(start, ordinary, tray=True)
+        assert (not_factory.value.status_code, not_factory.value.detail) == (409, "tray_handoff_changed")
+        assert (await asyncio.to_thread(start, agent, tray=True)).factory_anton
         _set_state(factory_home, agent, "stopped")  # Stopping a turn keeps this agent's folder for its next send.
         routed = await asyncio.to_thread(start, agent)
         assert routed.factory_anton and routed.harness_name == "anton"

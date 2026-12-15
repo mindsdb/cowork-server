@@ -1448,7 +1448,15 @@ class LibraryTraySendRow(FactoryModel, table=True):
     owner_user_id: str
     project_id: str
     page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE")
-    #: The recipient, the page's writer when the send was made.
+    #: Legacy sends carried the writer's passages for discussion.
+    recipient_kind: str = Field(default="writer", sa_column_kwargs={"server_default": "writer"})
+    recipient_reason: str = Field(default="wrote_page", sa_column_kwargs={"server_default": "wrote_page"})
+    intent: str = Field(default="discuss", sa_column_kwargs={"server_default": "discuss"})
+    summary: str | None = None
+    writer_context: str | None = None
+    engine_instruction_id: str | None = None
+    transfer_attempt_id: str | None = None
+    #: The current recipient authorized to read the carried notes.
     session_id: str
     agent_name: str
     harness: str
