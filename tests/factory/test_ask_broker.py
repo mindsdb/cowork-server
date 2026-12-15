@@ -7,7 +7,7 @@ from threading import Barrier
 import pytest
 
 from cowork.factory import ask_broker as broker_module
-from cowork.factory.ask_answers import claude_dialog
+from cowork.factory.ask_answers import claude_dialog, hook_question_texts
 from cowork.factory.ask_broker import AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, Handoff
 from cowork.factory.event_stream import append_event, events_after
@@ -131,6 +131,25 @@ def test_a_claude_code_dialog_is_a_permission_question_or_plan_its_hook_raised()
         {"kind": "next_agent"}, {"kind": "session_close"}, {"harness": "codex_engine"}, {"harness": "codex_tab"},
         {"source": "window"}, {"source": "agent_view"}, {"source": "mcp"},
         {"handoff": Handoff(kind="plan", flow_agent="build", report_written=False).model_dump(mode="json")},
+    ))
+
+
+def test_a_claude_code_question_names_its_texts_and_every_other_ask_none():
+    """End agent's close check and the work item's Done check name a Claude Code agent's own question by its texts
+    (``hook_question_texts``)."""
+    questions = [{"text": "Which parser?", "options": []}, {"text": "Which checks run?", "options": []}]
+
+    def row(**fields) -> AskRow:
+        return AskRow(**{"ask_id": "ask", "kind": "question", "harness": "claude_code", "source": "hook",
+                         "handoff": None, "questions": questions, **fields})
+
+    assert hook_question_texts(row=row()) == ["Which parser?", "Which checks run?"]
+    assert all(hook_question_texts(row=row(**fields)) is None for fields in (
+        # An MCP server's form, which holds no questions.
+        {"questions": []},
+        # Another Claude Code dialog, and a question no Claude Code hook raised.
+        {"kind": "plan_review"}, {"kind": "permission"}, {"source": "mcp"}, {"source": "agent_view"},
+        {"harness": "codex_tab"}, {"harness": "codex_engine"},
     ))
 
 

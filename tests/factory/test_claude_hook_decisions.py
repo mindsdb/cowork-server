@@ -7,7 +7,7 @@ from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.claude_hook_decisions import (
     KEEP_PLANNING, HookAnswer, PermissionDecision, SetMode, ask_questions, plan_decision, plan_text,
-    question_decision, question_fits,
+    question_decision, question_display, question_fits,
 )
 from cowork.factory.claude_permission_asks import ClaudePermissions
 from cowork.factory.models import AskRow
@@ -23,6 +23,11 @@ PARTS = {
     "options": [{"label": "parser"}, {"label": "cookie read"}, {"label": "fixture"}],
 }
 QUESTIONS = {"questions": [PARSER, PARTS], "metadata": {"source": "kept as sent"}}
+#: A multi-select question whose label holds ", ", which a multi-select answer would read as two labels.
+CHECKS = {
+    "question": "Which checks run?", "header": "Checks", "multiSelect": True,
+    "options": [{"label": "Lint, format", "description": "Ruff"}, {"label": "Tests"}],
+}
 PLAN = {"plan": "# Plan\n\n1. Split the parser.", "planFilePath": "/plans/plan.md"}
 
 
@@ -53,6 +58,40 @@ def test_a_question_the_answer_cannot_key_stays_in_the_tab(tool_input):
     assert ask_questions(tool_input) is None
     answer = QuestionAnswer(answers=[{"index": 0, "values": ["a"]}])
     assert question_fits(tool_input=tool_input, answer=answer) is False
+
+
+@pytest.mark.parametrize(("tool_input", "shown"), [
+    ({"questions": [CHECKS]}, [("Which checks run?", True, ["Lint, format", "Tests"])]),
+    ({"questions": [{**PARSER, "question": "  "}]}, [("  ", False, ["streaming", "batch"])]),
+    ({"questions": [PARSER, {**PARTS, "question": "Which parser?"}]}, [
+        ("Which parser?", False, ["streaming", "batch"]), ("Which parser?", True, ["parser", "cookie read", "fixture"]),
+    ]),
+    ({"questions": [{**PARSER, "options": [{"label": "a"}, {"label": "a"}]}]}, [("Which parser?", False, ["a", "a"])]),
+])
+def test_the_card_shows_a_question_the_inbox_cannot_answer_as_claude_code_sent_it(tool_input, shown):
+    assert ask_questions(tool_input) is None
+    display = question_display(tool_input=tool_input)
+    assert [(question.text, question.multi_select, [option.label for option in question.options])
+            for question in display] == shown
+    assert all(question.is_other for question in display)
+
+
+def test_the_card_shows_a_label_holding_the_separator_with_its_description():
+    checks, = question_display(tool_input={"questions": [CHECKS]})
+    assert [(option.label, option.description) for option in checks.options] == [("Lint, format", "Ruff"), ("Tests", None)]
+
+
+@pytest.mark.parametrize("tool_input", [
+    {}, {"questions": []}, {"questions": "Which checks run?"}, {"questions": [{"header": "Checks"}]},
+    {"questions": [{**CHECKS, "options": [{"description": "No label"}]}]},
+])
+def test_an_input_that_holds_no_question_shows_none(tool_input):
+    assert ask_questions(tool_input) is None
+    assert question_display(tool_input=tool_input) == []
+
+
+def test_a_question_the_inbox_answers_shows_as_the_inbox_takes_it():
+    assert question_display(tool_input=QUESTIONS) == ask_questions(QUESTIONS)
 
 
 def test_an_answer_keys_each_question_by_its_text_and_echoes_the_input():
