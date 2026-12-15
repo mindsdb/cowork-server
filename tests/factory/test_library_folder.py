@@ -1791,7 +1791,8 @@ def test_a_save_refuses_a_pasted_images_very_bytes_with_a_second_name_of_someone
     db_uri, project = factory_home.db_uri, factory_work_item_project
     page_id = _store_page(db_uri=db_uri, project_id=project)
     shot = _paste(folder_api, page_id=page_id, data=SHOT)
-    image = _put(folder=notes, path=shot["path"], body=SHOT)
+    # The pasted image's name, as its leaf, which Snyk counts as a sanitizer; the path is images/<that name>.
+    image = _put(folder=notes, path=f"images/{os.path.basename(shot['path'])}", body=SHOT)
     os.link(image, notes / "kept.png")
     before = _tree(folder=notes)
 
