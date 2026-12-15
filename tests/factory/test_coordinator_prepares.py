@@ -2,6 +2,7 @@
 user's Start on that card as the go, the refusal with no coordinator at all, the window's model menu, and the
 suggestion a start records as the proposer's picks."""
 
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -15,7 +16,7 @@ from cowork.factory.coordinator_suggestions import store_suggestion, suggested_r
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
-from cowork.factory.model_menu import FactoryModelMenu, model_menu, record_model_menu
+from cowork.factory.model_menu import FactoryModelMenu, ModelMenuEntry, model_menu, record_model_menu
 from cowork.factory.models import AskRow, FactorySendRecordRow, FactoryWorkItemRow
 from cowork.factory.records import read_session_record
 from cowork.factory.snapshot import read_factory_state
@@ -34,6 +35,7 @@ body = test_start_box.body
 
 OPUS = "claude-opus-5-5"
 SONNET = "claude-sonnet-5-5"
+GPT = "gpt-sol-6-1"
 COORDINATOR = "coord-session"
 REASON = "One flaky test in one fixture: a short ticket and a short plan."
 
@@ -61,15 +63,23 @@ def _suggest(home, project_id: str, work_item_id: str, **fields) -> None:
                                                     **fields})
 
 
+def _menu(levels: dict[str, list[str]], harness: str = "claude_code") -> FactoryModelMenu:
+    """The default harness's menu, listing each model with the levels it offers it, or none it knows."""
+    return FactoryModelMenu(harness=harness, models=[ModelMenuEntry(id=model, efforts=efforts)
+                                                     for model, efforts in levels.items()])
+
+
 def _suggest_picks_off(home) -> None:
     with Session(db_session.get_engine(home.db_uri)) as session:
         write_work_settings(ScopedSession(session, LOCAL_SCOPE),
                             settings=FactoryWorkSettings(suggest_picks=False, new_work_item_mode="manual"))
 
 
-async def _opening(client, project_id: str, kind: str) -> dict:
-    result = await client.get(FACTORY_START_PREFILL_PATH, headers=START,
-                              params={"work_kind": kind, "project_id": project_id, "harness": "claude_code"})
+async def _opening(client, project_id: str, kind: str | None) -> dict:
+    # The Start box leaves the kind out of its read for a Start with no kind of work.
+    result = await client.get(FACTORY_START_PREFILL_PATH, headers=START, params={
+        **({"work_kind": kind} if kind else {}), "project_id": project_id, "harness": "claude_code",
+    })
     assert result.status_code == 200, result.text
     return result.json()
 
@@ -179,25 +189,34 @@ async def test_a_start_from_an_older_window_hashes_as_one_that_records_the_go(ap
             assert bad.status_code == 422, refused
 
 
-@pytest.mark.parametrize(("case", "suggestion", "pick", "recommended", "ultracode", "took"), [
+@pytest.mark.parametrize(("case", "suggestion", "sonnet_levels", "pick", "recommended", "ultracode", "took"), [
     # Small fix's row is Sonnet 5.5 at medium. Lean opens it at low, and Start on that takes the suggestion.
-    ("lean, unchanged", {"work_kind": "small_fix", "depth": "lean"}, {"model": SONNET, "effort": "low"},
+    ("lean, unchanged", {"work_kind": "small_fix", "depth": "lean"}, [], {"model": SONNET, "effort": "low"},
      {"model": SONNET, "effort": "low"}, False, "recommendation"),
-    ("lean, model changed", {"work_kind": "small_fix", "depth": "lean"}, {"model": OPUS, "effort": "low"},
+    ("lean, model changed", {"work_kind": "small_fix", "depth": "lean"}, [], {"model": OPUS, "effort": "low"},
      {"model": SONNET, "effort": "low"}, False, "own_pick"),
     # A suggested model with Thorough opens at the row's effort.
-    ("thorough with a model", {"model": OPUS, "depth": "thorough"}, {"model": OPUS, "effort": "medium"},
+    ("thorough with a model", {"model": OPUS, "depth": "thorough"}, [], {"model": OPUS, "effort": "medium"},
      {"model": OPUS, "effort": "medium"}, False, "recommendation"),
     # With no depth, the box opens at the row's effort and Ultracode, which is the row itself.
-    ("no depth", {"work_kind": "small_fix"}, {"model": SONNET, "effort": "medium"},
+    ("no depth", {"work_kind": "small_fix"}, [], {"model": SONNET, "effort": "medium"},
      {"model": SONNET, "effort": "medium"}, False, "prefill"),
+    # Where the menu names Sonnet's own levels, a depth maps onto them as the window's box does: a row's medium that
+    # Sonnet lacks comes down to low, and Lean takes Sonnet's lowest level from low up.
+    ("thorough, the menu lacks the row's effort", {"work_kind": "small_fix", "depth": "thorough"}, ["low", "high"],
+     {"model": SONNET, "effort": "low"}, {"model": SONNET, "effort": "low"}, False, "recommendation"),
+    ("no depth, the menu lacks the row's effort", {"work_kind": "small_fix"}, ["low", "high"],
+     {"model": SONNET, "effort": "low"}, {"model": SONNET, "effort": "low"}, False, "recommendation"),
+    ("lean, the menu offers nothing below high", {"work_kind": "small_fix", "depth": "lean"}, ["high", "max"],
+     {"model": SONNET, "effort": "high"}, {"model": SONNET, "effort": "high"}, False, "recommendation"),
+    ("thorough, the menu offers the row's effort", {"work_kind": "small_fix", "depth": "thorough"}, ["low", "medium"],
+     {"model": SONNET, "effort": "medium"}, {"model": SONNET, "effort": "medium"}, False, "prefill"),
 ])
 async def test_a_todo_with_a_suggestion_starts_at_once_and_records_the_suggestion_as_the_proposers(
-    api, body, factory_home, case, suggestion, pick, recommended, ultracode, took,
+    api, body, factory_home, case, suggestion, sonnet_levels, pick, recommended, ultracode, took,
 ):
     _launch_coordinator(factory_home.db_uri, body["project_id"])
-    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER,
-                      menu=FactoryModelMenu(harness="claude_code", models=[OPUS, SONNET]))
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: [], SONNET: sonnet_levels}))
     async with api as client:
         todo = await _todo(client, body["project_id"])
         _suggest(factory_home, body["project_id"], todo["id"], **suggestion)
@@ -262,6 +281,68 @@ async def test_the_cards_start_records_a_suggestion_that_arrived_after_the_box_s
         "kind_of_work_table", {"model": SONNET, "effort": "low"}, "recommendation")
 
 
+async def _start_the_card(client, home, receipt: dict, pick: dict) -> str:
+    """The user's Start on the waiting card at its current opening, and the session the launch then starts."""
+    card, = (ask for ask in read_factory_state(db_uri=home.db_uri).open_asks
+             if ask.ask_id == receipt["proposal_ask_id"])
+    started = await client.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
+        "decision": "start", "opened_seq": card.opened_seq, "memory_level": None, "pick": pick,
+    })
+    assert started.status_code == 200, started.text
+    session_id = str(uuid4())
+    launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
+    assert launch.status_code == 200, launch.text
+    return session_id
+
+
+@pytest.mark.parametrize("kind_first", [True, False], ids=["kind-applied-first", "kind-not-applied"])
+async def test_a_no_kind_start_records_the_suggestion_over_the_suggested_kinds_row(
+    api, body, factory_home, kind_first,
+):
+    """A Start with no kind of work opens on the no-kind row. The coordinator then suggests Small fix at Lean with no
+    model, so the card shows Small fix's row at Lean's effort: Sonnet at low. A Start on those picks takes the
+    suggestion whether the card applied the suggested kind before its Start or not, and the suggestion's absent
+    model keeps Small fix's own."""
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    async with api as client:
+        no_kind = await _opening(client, body["project_id"], None)
+        assert (no_kind["prefill"]["model"], no_kind["prefill"]["effort"]) == (None, None)
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_kind": None, "opening": no_kind, "coordinator_prepares": True,
+        })
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        _suggest(factory_home, body["project_id"], receipt["id"], work_kind="small_fix", depth="lean")
+        if kind_first:
+            patched = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}", headers=START,
+                                         json={"work_kind": "small_fix"})
+            assert patched.status_code == 200, patched.text
+        session_id = await _start_the_card(
+            client, factory_home, receipt, {"model": SONNET, "effort": "low", "ultracode": False},
+        )
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.recommended.model_dump(), record.launch.recommended_ultracode, record.launch.took) == (
+        {"model": SONNET, "effort": "low"}, False, "recommendation")
+
+
+async def test_a_replay_of_a_start_that_waited_answers_its_first_opening_after_the_cards_start(api, body, factory_home):
+    """The card's kind change opens the proposal again and its Start answers it, and a replay of the Start box's
+    request still answers the seq its first receipt gave, the proposal's first opening."""
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    request = {**body, "work_kind": None, "coordinator_prepares": True}
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        patched = await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}", headers=START,
+                                     json={"work_kind": "small_fix"})
+        assert patched.status_code == 200, patched.text
+        await _start_the_card(client, factory_home, receipt, body["pick"])
+        assert _kinds(factory_home).count("ask.opened") == 2 and "ask.answered" in _kinds(factory_home)
+        replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert (replay.status_code, replay.json()) == (201, receipt)
+
+
 #: Rows of two harnesses: Feature on Claude Code at high, Architecture at xhigh with Ultracode, and a Codex tab.
 FEATURE = HarnessPick(harness="claude_code", launch_mode="own_login", model=OPUS, effort="high", mode="manual")
 ARCHITECTURE = FEATURE.model_copy(update={"effort": "xhigh", "ultracode": True})
@@ -280,8 +361,7 @@ CODEX_TAB = HarnessPick(harness="codex_tab", model="gpt-sol-6-1", effort="ultra"
 ])
 def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project, case, row, model, depth, expected):
     _launch_coordinator(factory_home.db_uri, factory_work_item_project)
-    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER,
-                      menu=FactoryModelMenu(harness="claude_code", models=[OPUS, SONNET]))
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: [], SONNET: []}))
     from cowork.factory.work_item_contracts import WorkItemCreate
     from cowork.factory.work_items import create_work_item
 
@@ -290,23 +370,90 @@ def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project
     _suggest(factory_home, factory_work_item_project, item.id, model=model, depth=depth)
     with write_transaction(db_uri=factory_home.db_uri) as session:
         recommendation = suggested_recommendation(
-            session=session, db_uri=factory_home.db_uri, owner=OWNER, work_item_id=item.id, opening=row,
+            session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
         )
     assert tuple(recommendation) == expected
 
 
+@pytest.mark.parametrize("source", ["menu", "catalog"])
+@pytest.mark.parametrize(("levels", "row_effort", "depth", "expected"), [
+    # A Codex engine model that takes only minimal: each depth lands on minimal, which a start's proposal can't keep
+    # as recommended, so the start records the harness's own effort and never the row's.
+    (["minimal"], "minimal", "lean", None),
+    (["minimal"], "minimal", "thorough", None),
+    (["minimal"], "high", "lean", None),
+    (["minimal"], "high", "thorough", None),
+    # One that takes minimal and low: Lean is low, and Thorough keeps a row's minimal or comes down to low.
+    (["minimal", "low"], "minimal", "lean", "low"),
+    (["minimal", "low"], "minimal", "thorough", None),
+    (["minimal", "low"], "high", "lean", "low"),
+    (["minimal", "low"], "high", "thorough", "low"),
+])
+def test_a_depth_never_records_an_effort_the_proposal_refuses(
+    factory_home, factory_work_item_project, monkeypatch, source, levels, row_effort, depth, expected,
+):
+    """The model's levels come from the Codex engine's menu, or from its catalog where no menu names them."""
+    _launch_coordinator(factory_home.db_uri, factory_work_item_project)
+    if source == "menu":
+        record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({GPT: levels}, harness="codex_engine"))
+    else:
+        catalog = SimpleNamespace(ids=[GPT], efforts={GPT: {"efforts": levels}})
+        monkeypatch.setattr("cowork.factory.kind_of_work.cached_minds_models", lambda url, *, api_key: catalog)
+    from cowork.factory.ask_records import Proposal
+    from cowork.factory.work_item_contracts import WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="Bump the lockfile"))
+    _suggest(factory_home, factory_work_item_project, item.id, depth=depth)
+    row = HarnessPick(harness="codex_engine", model=GPT, effort=row_effort, mode="manual")
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        recommendation = suggested_recommendation(
+            session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
+        )
+    assert tuple(recommendation) == (GPT, expected, False)
+    # The start keeps it on its proposal, which validates it at the click and at the launch.
+    Proposal(flow_agent="start_work", start_line="Start work", harness="codex_engine", working_folder="",
+             recommended_model=recommendation.model, recommended_effort=recommendation.effort)
+
+
 async def test_the_window_names_the_default_harness_model_menu(api, factory_home):
-    menu = {"harness": "claude_code", "models": [OPUS, SONNET]}
+    opus = {"id": OPUS, "efforts": ["low", "medium", "high", "xhigh", "max"]}
+    # A model whose levels the window doesn't know lists none.
+    menu = {"harness": "claude_code", "models": [opus, {"id": SONNET, "efforts": []}]}
     async with api as client:
         stored = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json=menu)
         assert (stored.status_code, stored.content) == (204, b"")
         assert model_menu(db_uri=factory_home.db_uri, owner=OWNER) == FactoryModelMenu.model_validate(menu)
+        assert model_menu(db_uri=factory_home.db_uri, owner=OWNER).efforts_of(model=OPUS) == opus["efforts"]
         newer = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json={"harness": "codex_tab", "models": []})
         assert newer.status_code == 204
         assert model_menu(db_uri=factory_home.db_uri, owner=OWNER) == FactoryModelMenu(harness="codex_tab", models=[])
-        for bad in ({}, {"harness": "claude_code"}, {"models": [OPUS]}, {"harness": "gpt", "models": [OPUS]},
-                    {"harness": "claude_code", "models": OPUS}, {"harness": "claude_code", "models": ["-not a model"]},
-                    {"harness": "claude_code", "models": [OPUS] * 201}, {**menu, "extra": 1},
+        # Each model's levels are ones its harness takes: a Claude level on Claude Code, a Codex level on a Codex tab,
+        # and on the Codex engine any level a Start pick names.
+        for harness, taken, refused_level in (("claude_code", "max", "ultra"), ("codex_tab", "ultra", "minimal"),
+                                              ("codex_engine", "minimal", "turbo")):
+            entry = {"id": GPT if harness != "claude_code" else OPUS, "efforts": ["low", taken]}
+            kept = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json={"harness": harness, "models": [entry]})
+            assert kept.status_code == 204, (harness, kept.text)
+            refused = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json={
+                "harness": harness, "models": [{**entry, "efforts": ["low", refused_level]}],
+            })
+            assert refused.status_code == 422, harness
+        assert model_menu(db_uri=factory_home.db_uri, owner=OWNER).ids == [GPT]
+        many = [{"id": f"model-{number}", "efforts": []} for number in range(200)]
+        assert (await client.put(FACTORY_MODEL_MENU_PATH, headers=START,
+                                 json={"harness": "codex_tab", "models": many})).status_code == 204
+        reset = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json={"harness": "codex_tab", "models": []})
+        assert reset.status_code == 204
+        for bad in ({}, {"harness": "claude_code"}, {"models": [opus]}, {"harness": "gpt", "models": [opus]},
+                    {"harness": "claude_code", "models": opus}, {"harness": "claude_code", "models": [OPUS]},
+                    {"harness": "claude_code", "models": [{"id": "-not a model", "efforts": []}]},
+                    {"harness": "claude_code", "models": [{"id": OPUS}]},
+                    {"harness": "claude_code", "models": [{**opus, "extra": 1}]},
+                    {"harness": "claude_code", "models": [{"id": OPUS, "efforts": "low"}]},
+                    {"harness": "claude_code", "models": [{"id": OPUS, "efforts": ["low"] * 9}]},
+                    {"harness": "codex_tab", "models": [*many, {"id": GPT, "efforts": []}]}, {**menu, "extra": 1},
                     {"harness": "claude_code", "models": [7]}):
             refused = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json=bad)
             assert refused.status_code == 422, bad

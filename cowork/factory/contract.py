@@ -462,8 +462,9 @@ FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
 FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 
-#: The model ids the default harness's model menu lists: the window's PUT names them, and the coordinator's
-#: ``work_item_suggest`` refuses a model outside the newest list (``cowork.factory.model_menu``). Mirrored in cowork
+#: The models the default harness's model menu lists, with the effort levels it offers each: the window's PUT names
+#: them, the coordinator's ``work_item_suggest`` refuses a model outside the newest menu, and a start maps a suggested
+#: depth onto the levels it offers the start's model (``cowork.factory.model_menu``). Mirrored in cowork
 #: src/shared/factory-contract.ts.
 FACTORY_MODEL_MENU_PATH = "/api/v1/factory/model-menu"
 

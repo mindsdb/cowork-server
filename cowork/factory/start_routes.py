@@ -145,7 +145,7 @@ def answer_coordinator_card(*, request: Request, body: LifecycleAction) -> StopB
     status_code=204,
 )
 def put_model_menu(*, request: Request, body: FactoryModelMenu) -> Response:
-    """Keep the model ids the default harness's model menu lists as the signed-in user's newest
-    (``cowork.factory.model_menu``)."""
+    """Keep the models the default harness's model menu lists, with the levels it offers each, as the signed-in
+    user's newest (``cowork.factory.model_menu``)."""
     record_model_menu(db_uri=get_app_settings().database.uri, owner=start_owner(request=request), menu=body)
     return Response(status_code=204)

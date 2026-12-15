@@ -1319,13 +1319,14 @@ def test_the_coordinator_prepares_new_work_values():
     """The names the window mirrors for the coordinator's preparation of new work: Start's field and its refusal,
     the model menu's route and body, the suggestion's shape and the API marker."""
     from cowork.factory.coordinator_suggestions import CoordinatorSuggestion
-    from cowork.factory.model_menu import MODEL_MENU_MAX_MODELS, FactoryModelMenu
+    from cowork.factory.model_menu import MODEL_MENU_MAX_MODELS, FactoryModelMenu, ModelMenuEntry
     from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
     from cowork.factory.start_box import FactoryStartRequest
     from cowork.factory.work_item_contracts import Depth
 
     assert contract.FACTORY_MODEL_MENU_PATH == "/api/v1/factory/model-menu"
     assert list(FactoryModelMenu.model_fields) == ["harness", "models"]
+    assert list(ModelMenuEntry.model_fields) == ["id", "efforts"]
     assert MODEL_MENU_MAX_MODELS == 200
     assert contract.NO_COORDINATOR == "no_coordinator"
     assert list(FactoryStartRequest.model_fields)[-1] == "coordinator_prepares"
@@ -1338,7 +1339,7 @@ def test_the_coordinator_prepares_new_work_values():
     assert "coordinator-prepares-new-work" in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / "coordinator-prepares-new-work.md").read_text(encoding="utf-8") == (
         "work_item_suggest stores the coordinator's suggestion for a work item or a to-do, PUT "
-        "/api/v1/factory/model-menu names the default harness's model ids, work items and to-dos carry suggestion, "
-        "Start takes coordinator_prepares, and the send queue takes the coordinator_prepare and coordinator_suggest "
-        "lines.\n"
+        "/api/v1/factory/model-menu names the default harness's models with each one's effort levels, work items and "
+        "to-dos carry suggestion, Start takes coordinator_prepares, and the send queue takes the coordinator_prepare "
+        "and coordinator_suggest lines.\n"
     )

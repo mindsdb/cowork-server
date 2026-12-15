@@ -17,7 +17,7 @@ from cowork.factory import coordinator_suggestions, events
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import SHIPPED_PICKS, resolve_start_prefill, save_kind_of_work, seed_kind_of_work
-from cowork.factory.model_menu import FactoryModelMenu, record_model_menu
+from cowork.factory.model_menu import FactoryModelMenu, ModelMenuEntry, record_model_menu
 from cowork.factory.models import AskRow, FactoryCoordinatorSuggestionRow, FactoryWorkItemRow, KindOfWorkRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import FactoryStartRequest, start_work_item
@@ -34,6 +34,11 @@ COORDINATOR = "coord-alpha"
 REASON = "One flaky test in one fixture: a short ticket and a short plan."
 
 
+def _menu(*ids: str) -> FactoryModelMenu:
+    """The default harness's menu on Claude Code, listing ``ids`` with no levels known."""
+    return FactoryModelMenu(harness="claude_code", models=[ModelMenuEntry(id=model, efforts=[]) for model in ids])
+
+
 @pytest.fixture
 def coordinator(caller, factory_work_item_project):
     """The project's coordinator, its token and the MCP client, with the default harness's menu known."""
@@ -41,7 +46,7 @@ def coordinator(caller, factory_work_item_project):
     scope = replace(scope, project_id=factory_work_item_project, harness="claude_code", launch_mode="own_login")
     token = agent_token(scope, COORDINATOR, flow_agent="coordinator", work_item_id=None)
     record_model_menu(db_uri=scope.db_uri, owner=scope.user_id,
-                      menu=FactoryModelMenu(harness="claude_code", models=[OPUS, SONNET]))
+                      menu=_menu(OPUS, SONNET))
     return scope, token, client
 
 
@@ -197,11 +202,11 @@ async def test_with_no_menu_known_any_model_is_refused_with_a_hint_and_a_suggest
     assert await call(client, token, "work_item_suggest", work_item_id=todo.id, depth="lean",
                       reason=REASON) == {"stored": True}
     # The newest menu the window names decides, for this store and user alone.
-    record_model_menu(db_uri=scope.db_uri, owner="another-user", menu=FactoryModelMenu(harness="claude_code", models=[OPUS]))
+    record_model_menu(db_uri=scope.db_uri, owner="another-user", menu=_menu(OPUS))
     assert (await call(client, token, "work_item_suggest", work_item_id=todo.id, model=OPUS, reason=REASON)).startswith(
         "invalid_argument: Cowork doesn't know")
-    record_model_menu(db_uri=scope.db_uri, owner=scope.user_id, menu=FactoryModelMenu(harness="claude_code", models=[SONNET]))
-    record_model_menu(db_uri=scope.db_uri, owner=scope.user_id, menu=FactoryModelMenu(harness="claude_code", models=[OPUS]))
+    record_model_menu(db_uri=scope.db_uri, owner=scope.user_id, menu=_menu(SONNET))
+    record_model_menu(db_uri=scope.db_uri, owner=scope.user_id, menu=_menu(OPUS))
     assert await call(client, token, "work_item_suggest", work_item_id=todo.id, model=OPUS, reason=REASON) == {"stored": True}
     assert (await call(client, token, "work_item_suggest", work_item_id=todo.id, model=SONNET, reason=REASON)).startswith(
         "invalid_argument: the model isn't one")

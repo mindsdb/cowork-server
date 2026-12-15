@@ -37,7 +37,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.coordinator import coordinator_project, coordinator_start_line, project_coordinator_launch
 from cowork.factory.coordinator_suggestions import suggested_recommendation
-from cowork.factory.events import HarnessPick, MemoryLevel
+from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import (
     FactoryFirstStart, FactoryLaunchOpening, FactoryStartPick, displayed_pick, first_agent, first_proposal,
     first_start_row, is_original_opening,
@@ -474,7 +474,7 @@ def _record_click(
             # The Start box's line names its first agent's skills for the harness the box showed, and the box never
             # lets the user edit it, so a click on another harness records the line for that harness.
             start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
-        _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item, pick=pick)
+        _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item)
     try:
         # A coordinator runs on no work item, so its start has no mode to keep.
         return record_go_in_transaction(
@@ -489,17 +489,15 @@ def _record_click(
         raise AskError(status_code=422, body={"detail": "invalid_start_proposal"}) from None
 
 
-def _record_suggestion(
-    *, session: Session, db_uri: str, row: AskRow, proposal: Proposal, item: WorkItem, pick: FactoryStartPick,
-) -> None:
+def _record_suggestion(*, session: Session, db_uri: str, row: AskRow, proposal: Proposal, item: WorkItem) -> None:
     """Keep the coordinator's suggestion on the Start box's proposal as its ``recommended_*`` picks, read at the
     click, so the launch records them as the proposer's (``launches._recommended``) beside the opening the box or the
-    card showed as ``prefill``. Each click sets them again, so a proposal with no suggestion, or with "Suggest each
-    agent's picks" off, records none."""
-    opening = (StartPrefill.model_validate(row.start_opening).prefill if row.start_opening is not None
-               else HarnessPick(harness=pick.harness, launch_mode=pick.launch_mode, mode=item.mode))
+    card showed as ``prefill``. The opening was read for the proposal's kind, the kind the Start or the card's kind
+    change opened it on (``first_start.reopen_for_kind``). Each click sets them again, so a proposal with no
+    suggestion, or with "Suggest each agent's picks" off, records none."""
     recommendation = suggested_recommendation(
-        session=session, db_uri=db_uri, owner=row.user_id, work_item_id=item.id, opening=opening,
+        session=session, db_uri=db_uri, item=item, opening_kind=proposal.work_kind,
+        opening=StartPrefill.model_validate(row.start_opening).prefill if row.start_opening is not None else None,
     )
     row.proposal = proposal.model_copy(update={
         "recommended_model": recommendation.model if recommendation else None,
@@ -596,10 +594,12 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
             if row.user_id != owner or row.start_request_digest != digest or row.work_item_id is None:
                 raise AskError(status_code=409, body={"reason": "start_request_conflict"})
             item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
-        # The create's last event is the click's first answer to the proposal. A replay answers that same
-        # seq, whatever a failed launch reopened or stored after it.
+        # The create's last event is the click's first answer to the proposal, or the proposal's first opening when
+        # its card waits for the user's Start. A replay answers that same seq, whatever the card's Start, a kind change
+        # or a failed launch reopened, answered or stored after it.
         last_seq = session.exec(select(func.min(FactoryEventRow.seq)).where(
-            FactoryEventRow.kind == "ask.answered", col(FactoryEventRow.data)["ask_id"].as_string() == ask_id,
+            FactoryEventRow.kind == ("ask.opened" if request.waits_for_the_coordinator else "ask.answered"),
+            col(FactoryEventRow.data)["ask_id"].as_string() == ask_id,
         )).one() or row.opened_seq
     notifier_for(db_uri=db_uri).publish()
     # A crash after commit can leave the note pending. Replays finish publication too.

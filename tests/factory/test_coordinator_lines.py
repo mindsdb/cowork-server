@@ -9,6 +9,7 @@ import pytest
 from sqlmodel import select
 
 from cowork.factory import events
+from cowork.factory import work_item_lifecycle as lifecycle
 from cowork.factory.coordinator import coordinator_start_line
 from cowork.factory.event_stream import append_event
 from cowork.factory.ask_records import Proposal
@@ -16,7 +17,8 @@ from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.send_record_contracts import (
     COORDINATOR_PREPARE_LINE, COORDINATOR_SUGGEST_LINE, SIGN_OFF_LINE, coordinator_line,
 )
-from cowork.factory.start_box import FactoryCoordinatorStartRequest, start_coordinator
+from cowork.factory.lifecycle_contracts import Confirmation
+from cowork.factory.start_box import FactoryCoordinatorStartRequest, FactoryStartRequest, start_coordinator, start_work_item
 from cowork.factory.todos import capture_todo
 from cowork.factory.work_item_contracts import TodoCapture, WorkItemCreate
 from cowork.factory.work_items import create_work_item
@@ -33,18 +35,29 @@ from tests.factory.test_send_records import (  # noqa: F401 - store is a fixture
 from tests.factory.tray_setup import OWNER, hook, hook_capability, ready_writer, set_state, spawn
 
 COORDINATOR = "5e0c1d2e-3b4a-4c5d-8e6f-9a0b1c2d3e4f"
+#: The coordinator that replaces it.
+REPLACEMENT = "6f1d2e3f-4c5b-4d6e-9f70-ab1c2d3e4f50"
 
 
-def _ready_coordinator(*, db_uri: str, project_id: str) -> int:
+def _ready_coordinator(*, db_uri: str, project_id: str, session_id: str = COORDINATOR) -> int:
     """The project's coordinator, launched with its tab and an idle row; the launch's seq."""
     seq = append_event(db_uri=db_uri, event=events.SessionLaunching(
-        user_id=OWNER, project_id=project_id, session_id=COORDINATOR, harness="claude_code", source="launcher",
+        user_id=OWNER, project_id=project_id, session_id=session_id, harness="claude_code", source="launcher",
         data=events.SessionLaunchingData(name="coord-alpha", mode="manual", flow_agent="coordinator",
                                          launch_mode="own_login"),
     )).row.seq
-    spawn(db_uri=db_uri, session_id=COORDINATOR, expected_seq=seq)
-    set_state(db_uri=db_uri, state="idle", session_id=COORDINATOR)
+    spawn(db_uri=db_uri, session_id=session_id, expected_seq=seq)
+    set_state(db_uri=db_uri, state="idle", session_id=session_id)
     return seq
+
+
+def _line(*, box: str, work_item_id: str, session_id: str = COORDINATOR) -> dict:
+    return _queued(text=coordinator_line(box=box, work_item_id=work_item_id), box=box, session_id=session_id,
+                   work_item_id=work_item_id)
+
+
+def _not_found(response) -> bool:
+    return (response.status_code, response.json()["detail"]) == (404, "not_found")
 
 
 @pytest.fixture
@@ -135,6 +148,82 @@ def test_a_coordinator_line_goes_only_to_a_coordinator_and_names_only_its_projec
     accepted = _put(client=library_api, body=_queued(text=line, box="coordinator_prepare", session_id=COORDINATOR,
                                                      work_item_id=item.id))
     assert accepted.status_code == 200, accepted.text
+
+
+def test_a_queued_lines_rewrite_with_another_owners_item_is_not_found_and_changes_nothing(
+    *, store, library_api, coordinator,
+):
+    item, _ = _items(store, coordinator)
+    assert _put(client=library_api, body=_line(box="coordinator_prepare", work_item_id=item.id)).status_code == 200
+    before = _record(store=store).model_dump()
+    someone_elses = create_work_item(db_uri=store.db_uri, owner_user_id="another-user", project_id=coordinator,
+                                     item=WorkItemCreate(title="Fix someone else's build"))
+    # Desktop main's release check writes the record again, here with another owner's item and its line.
+    assert _not_found(_put(client=library_api, body=_line(box="coordinator_prepare", work_item_id=someone_elses.id)))
+    assert _record(store=store).model_dump() == before
+
+
+@pytest.mark.parametrize("box", ["coordinator_prepare", "coordinator_suggest"])
+def test_each_line_names_the_item_type_its_box_asks_about(*, store, library_api, coordinator, box):
+    """The prepare line names a work item and the suggest line a to-do: the other type is not found."""
+    item, todo = _items(store, coordinator)
+    target, other = (item, todo) if box == "coordinator_prepare" else (todo, item)
+    assert _not_found(_put(client=library_api, body=_line(box=box, work_item_id=other.id)))
+    assert _record(store=store) is None
+    assert _put(client=library_api, body=_line(box=box, work_item_id=target.id)).status_code == 200
+
+
+def test_a_queued_suggest_line_is_not_found_once_a_start_made_its_todo_a_work_item(*, store, library_api, coordinator):
+    _, todo = _items(store, coordinator)
+    assert _put(client=library_api, body=_line(box="coordinator_suggest", work_item_id=todo.id)).status_code == 200
+    before = _record(store=store).model_dump()
+    start_work_item(db_uri=store.db_uri, owner=OWNER, request=FactoryStartRequest(
+        request_id=uuid4(), project_id=coordinator, text=todo.title, work_kind="small_fix",
+        pick={"model": None, "effort": None, "ultracode": False}, memory_level=None, work_item_id=todo.id,
+    ))
+    # Desktop main's release check drops a line the sidecar no longer finds.
+    assert _not_found(_put(client=library_api, body=_line(box="coordinator_suggest", work_item_id=todo.id)))
+    assert _record(store=store).model_dump() == before
+
+
+@pytest.mark.parametrize(("box", "action"), [("coordinator_prepare", "drop"), ("coordinator_suggest", "done")])
+def test_a_line_for_a_closed_item_is_not_found_when_it_queues_and_when_it_is_written_again(
+    *, store, library_api, coordinator, box, action,
+):
+    item, todo = _items(store, coordinator)
+    # A line queued while its item is open meets the close at its next release check.
+    target = item if box == "coordinator_prepare" else todo
+    assert _put(client=library_api, body=_line(box=box, work_item_id=target.id)).status_code == 200
+    before = _record(store=store).model_dump()
+    assert lifecycle.transition(db_uri=store.db_uri, owner=OWNER, ids=[target.id], action=action,
+                                choice=Confirmation()).results[0].state in ("done", "dropped")
+    assert _not_found(_put(client=library_api, body=_line(box=box, work_item_id=target.id)))
+    assert _record(store=store).model_dump() == before
+    # A new line for a closed item of that type is refused at its first write.
+    fresh = (create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=coordinator,
+                              item=WorkItemCreate(title="Fix the flaky logout test"))
+             if box == "coordinator_prepare" else
+             capture_todo(db_uri=store.db_uri, owner=OWNER,
+                          capture=TodoCapture(title="Fix the flaky logout test", project_id=coordinator)))
+    lifecycle.transition(db_uri=store.db_uri, owner=OWNER, ids=[fresh.id], action=action, choice=Confirmation())
+    refused = _put(client=library_api, record_id=OTHER_RECORD, body=_line(box=box, work_item_id=fresh.id))
+    assert _not_found(refused)
+    assert _record(store=store, record_id=OTHER_RECORD) is None
+
+
+def test_a_replaced_coordinator_gets_no_line_and_its_replacement_does(*, store, library_api, coordinator):
+    item, todo = _items(store, coordinator)
+    assert _put(client=library_api, body=_line(box="coordinator_prepare", work_item_id=item.id)).status_code == 200
+    before = _record(store=store).model_dump()
+    # A replacement's launch is the project's newest open coordinator launch, while the old one still runs.
+    _ready_coordinator(db_uri=store.db_uri, project_id=coordinator, session_id=REPLACEMENT)
+    assert _not_found(_put(client=library_api, body=_line(box="coordinator_prepare", work_item_id=item.id)))
+    assert _record(store=store).model_dump() == before
+    assert _not_found(_put(client=library_api, record_id=OTHER_RECORD,
+                           body=_line(box="coordinator_suggest", work_item_id=todo.id)))
+    replacement = _put(client=library_api, record_id=OTHER_RECORD,
+                       body=_line(box="coordinator_suggest", work_item_id=todo.id, session_id=REPLACEMENT))
+    assert replacement.status_code == 200, replacement.text
 
 
 @pytest.mark.parametrize("box", ["coordinator_prepare", "coordinator_suggest"])

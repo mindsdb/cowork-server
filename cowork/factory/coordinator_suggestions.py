@@ -19,19 +19,19 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import NamedTuple, get_args
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
-from cowork.factory.ask_records import SuggestedPicks
+from cowork.factory.ask_records import Proposal
 from cowork.factory.contract import ClaudeStartEffort, CodexEffort, StartHarness
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill
-from cowork.factory.model_menu import model_menu
+from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
+from cowork.factory.model_menu import FactoryModelMenu, model_menu
 from cowork.factory.models import FactoryCoordinatorSuggestionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction, agent_names
-from cowork.factory.suggested_picks import suggested_pick
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, PR_FIX, CoordinatorSuggestion, Depth, WorkItem, WorkKind,
 )
@@ -41,8 +41,10 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
 
-#: The efforts a depth picks from, lowest first: every effort a Start may record as recommended.
-_EFFORTS: tuple[str, ...] = get_args(CodexEffort)
+#: Every effort a Start pick can name, lowest first, the order a depth reads a model's levels in.
+_EFFORTS: tuple[str, ...] = CODEX_START_EFFORTS
+#: The efforts a start's proposal keeps as recommended, its own field's type, which refuses a level below ``low``.
+_RECOMMENDED_EFFORT: TypeAdapter[str | None] = TypeAdapter(Proposal.model_fields["recommended_effort"].annotation)
 
 
 class WorkItemSuggestRefused(Exception):
@@ -56,8 +58,8 @@ def _model_refusal(*, db_uri: str, owner: str, model: str) -> WorkItemSuggestRef
         return WorkItemSuggestRefused(
             "invalid_argument: Cowork doesn't know the default harness's model menu yet. Leave model out."
         )
-    if model not in menu.models:
-        listed = ", ".join(menu.models) or "none"
+    if model not in menu.ids:
+        listed = ", ".join(menu.ids) or "none"
         return WorkItemSuggestRefused(
             "invalid_argument: the model isn't one the default harness's model menu lists. Pick one of "
             f"{listed}, or leave model out."
@@ -172,58 +174,77 @@ class StartRecommendation(NamedTuple):
     ultracode: bool
 
 
-def _offered(*, session: Session, harness: str, model: str | None) -> list[str]:
-    """The efforts from ``low`` up that ``harness`` takes for ``model``, lowest first. A Codex engine model takes the
-    levels its catalog advertises (``kind_of_work.EngineStartEfforts``)."""
+def _levels(*, session: Session, menu: FactoryModelMenu | None, harness: str, model: str | None) -> list[str]:
+    """The effort levels ``harness`` takes for ``model``, lowest first: the levels the newest model menu offers the
+    model when the menu is that harness's and knows them, and otherwise the harness's own. Claude Code offers every
+    Claude level, a Codex engine model the levels its catalog advertises (``kind_of_work.EngineStartEfforts``), and a
+    Codex tab and Anton every Codex level."""
+    if menu is not None and menu.harness == harness and model is not None and (listed := menu.efforts_of(model=model)):
+        return [effort for effort in _EFFORTS if effort in listed]
     if harness == "claude_code":
         return list(get_args(ClaudeStartEffort))
     if harness == "codex_engine":
         engine = EngineStartEfforts(session)
         return [effort for effort in _EFFORTS if engine.offers(model, effort)]
-    # A Codex tab offers every Codex effort, and Anton takes the levels its chosen model takes.
-    return list(_EFFORTS)
+    return list(get_args(CodexEffort))
 
 
-def _depth_effort(*, depth: Depth | None, row_effort: str | None, offered: list[str]) -> str | None:
-    """Lean: the lowest effort ``offered`` holds. Thorough, and no depth: the row's effort, or the highest offered
-    below it; an effort below ``low`` counts as the lowest offered, and the harness's own default stays None."""
+def _depth_effort(*, depth: Depth | None, row_effort: str | None, levels: list[str]) -> str | None:
+    """The effort ``depth`` runs the model at, from ``levels``, the model's levels lowest first. Lean: the lowest
+    level from ``low`` up, or the model's lowest level when it takes none of those. Thorough, and no depth: the row's
+    effort when the model takes it, or else the highest level it takes below it. None, the harness's own effort,
+    where no level fits, as for a row on the harness's own effort."""
     if depth == "lean":
-        return offered[0] if offered else None
-    if row_effort is None or row_effort in offered:
+        from_low = [effort for effort in levels if _EFFORTS.index(effort) >= _EFFORTS.index("low")]
+        return (from_low or levels or [None])[0]
+    if row_effort is None or row_effort in levels:
         return row_effort
     if row_effort not in _EFFORTS:
-        return offered[0] if offered else None
-    below = [effort for effort in offered if _EFFORTS.index(effort) < _EFFORTS.index(row_effort)]
+        return None
+    below = [effort for effort in levels if _EFFORTS.index(effort) < _EFFORTS.index(row_effort)]
     return below[-1] if below else None
 
 
+def _recordable_effort(effort: str | None) -> str | None:
+    """``effort``, or None, the harness's own effort, for a level the start's proposal can't keep as recommended
+    (``Proposal.recommended_effort``), such as ``minimal``."""
+    try:
+        return _RECOMMENDED_EFFORT.validate_python(effort)
+    except ValidationError:
+        return None
+
+
 def suggested_recommendation(
-    *, session: Session, db_uri: str, owner: str, work_item_id: str, opening: HarnessPick,
+    *, session: Session, db_uri: str, item: WorkItem, opening: HarnessPick | None, opening_kind: WorkKind | None,
 ) -> StartRecommendation | None:
     """What a start of the work item's first agent opened on with the coordinator's suggestion in place, read in the
-    start's write: ``opening`` is the kind's row the Start box or the card showed, and the suggestion lays its model,
-    and the effort and Ultracode its depth maps to, over it (``suggested_picks.suggested_pick``). A model the default
-    harness's menu listed runs on that harness. None when the work item holds no suggestion, or while "Suggest each
-    agent's picks" is off; a setting that can't be read raises, as the Start's own reads do."""
-    row = session.get(FactoryCoordinatorSuggestionRow, work_item_id)
+    start's write. ``opening`` is the opening the Start box or the card showed, read for ``opening_kind``.
+
+    The suggestion lays its picks over the row of the work item's kind, or of the suggested kind when the item has
+    none: ``opening`` when it was read for that kind, and otherwise the kind's row as the Start box's prefill and
+    ``work_item_get``'s ``kind_rows`` read it (``kind_of_work.resolve_start_prefill``). So a Start on the picks the
+    card showed reads the same whether the card applied the suggested kind first or not. A suggested model runs on
+    the harness whose menu listed it, and a depth maps onto the levels that harness takes for the start's model
+    (``_levels``, ``_depth_effort``). An effort the proposal can't keep as recommended records the harness's own.
+    None when the work item holds no suggestion, or while "Suggest each agent's picks" is off; a setting that can't
+    be read raises, as the Start's own reads do."""
+    row = session.get(FactoryCoordinatorSuggestionRow, item.id)
     if row is None or not work_settings_in_transaction(session=session).suggest_picks:
         return None
-    harness = opening.harness
-    if row.model is not None and (menu := model_menu(db_uri=db_uri, owner=owner)) is not None:
-        harness = menu.harness
+    kind = item.work_kind or row.work_kind
+    if opening is None or opening_kind != kind:
+        opening = resolve_start_prefill(
+            session=session, owner=item.owner_user_id, project_id=item.project_id, work_kind=kind, mode=item.mode,
+        ).prefill
+    menu = model_menu(db_uri=db_uri, owner=item.owner_user_id)
+    harness = menu.harness if row.model is not None and menu is not None else opening.harness
     model = row.model if row.model is not None else (opening.model if harness == opening.harness else None)
     effort = _depth_effort(
-        depth=row.depth, row_effort=opening.effort, offered=_offered(session=session, harness=harness, model=model),
+        depth=row.depth, row_effort=opening.effort,
+        levels=_levels(session=session, menu=menu, harness=harness, model=model),
     )
     ultracode = row.depth != "lean" and harness == "claude_code" and opening.ultracode
-    pick = suggested_pick(
-        prefill=opening,
-        suggested=SuggestedPicks(
-            harness=harness if harness != opening.harness else None, model=model, effort=effort, ultracode=ultracode,
-        ),
-        suggester_on_mindshub=False,
-    )
-    return StartRecommendation(model=pick.model, effort=pick.effort, ultracode=pick.ultracode)
+    return StartRecommendation(model=model, effort=_recordable_effort(effort), ultracode=ultracode)
 
 
 def read_suggestion(*, db_uri: str, item: WorkItem) -> CoordinatorSuggestion | None:

@@ -329,6 +329,10 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "factory_work_items": "the work item stays, with the agent that started it",
     "factory_work_item_members": "the work item keeps its agents, whose pending plan wording goes with their records",
     "factory_work_item_prompts": "the work item's record of each start line",
+    "factory_coordinator_suggestions": (
+        "the coordinator's suggestion belongs to its work item or to-do, which it goes with, and names the "
+        "coordinator only by its session"
+    ),
     "factory_pull_requests": "pull requests stay and keep updating",
     "factory_worktrees": "working folders, which hold the work rather than records of it",
     "factory_worktree_ports": "the ports the agent's working folder serves on, numbers that hold no record of its work",
