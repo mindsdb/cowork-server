@@ -61,8 +61,8 @@ needs_paired_anton = pytest.mark.skipif(
     "cell_working_directory" not in anton_session.ChatSessionConfig.__dataclass_fields__,
     reason=(
         "Builds a Factory turn on the real ChatSessionConfig, which needs the anton paired with this branch "
-        "(cell_working_directory). GitHub CI runs the locked anton-agent 2.26.12.10.1rc4; the desktop's "
-        "make test runs the paired anton."
+        "(cell_working_directory). GitHub CI runs the locked anton-agent, a release without the worktree support; "
+        "the desktop's make test runs the paired anton."
     ),
 )
 

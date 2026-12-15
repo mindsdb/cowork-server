@@ -82,6 +82,7 @@ from cowork.factory.schemas import FactoryState, FactoryVersion, SessionPicks, S
 from cowork.factory.session_end_routes import router as session_end_router
 from cowork.factory.session_picks import EffortRequired, PicksLocked, save_session_picks
 from cowork.factory.session_resume_routes import router as session_resume_router
+from cowork.factory.skill_layer_routes import router as skill_layer_router
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.standards_routes import router as standards_router
 from cowork.factory.start_routes import router as start_router, start_owner
@@ -105,6 +106,7 @@ router.include_router(lifecycle_router)
 router.include_router(todo_router)
 router.include_router(inbox_router)
 router.include_router(kind_of_work_router)
+router.include_router(skill_layer_router)
 router.include_router(standards_router)
 router.include_router(library_router)
 router.include_router(library_preferences_router)
