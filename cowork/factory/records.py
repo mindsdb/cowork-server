@@ -37,6 +37,7 @@ from cowork.factory.events import (
     PrefillSource,
     SessionLaunching,
     SessionLaunchingData,
+    SuggestedModelEffort,
 )
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import FindingCounts, InterventionKind, PullRequestId, RequestInput
@@ -206,14 +207,23 @@ def harness_default_pick(*, launched: HarnessPick) -> HarnessPick:
     return HarnessPick(harness=launched.harness, launch_mode=launched.launch_mode, mode=launched.mode)
 
 
+def _runs_where_suggested(*, selected: HarnessPick, opened_on: HarnessPick, recommended_harness: Harness | None) -> bool:
+    harness = recommended_harness or opened_on.harness
+    if selected.harness != harness:
+        return False
+    return harness != opened_on.harness or selected.launch_mode == opened_on.launch_mode
+
+
 def launch_pick(
     *,
     launched: HarnessPick,
     approved: HarnessPick | None = None,
     prefill: HarnessPick | None = None,
     prefill_source: PrefillSource = "harness_default",
-    recommended: ModelEffort | None = None,
+    recommended: SuggestedModelEffort | None = None,
     recommended_ultracode: bool | None = None,
+    recommended_harness: Harness | None = None,
+    agent_suggested: bool = False,
     by_auto: bool = False,
 ) -> LaunchPick:
     """The ``launch`` for a start's ``session.launching``: what the start
@@ -222,16 +232,23 @@ def launch_pick(
     ``prefill`` defaults to the harness's own default, with ``prefill_source``
     ``harness_default``, until a start fills its picks from elsewhere. When
     the shell overrides an approved pick, the approval still determines ``took``.
+
+    ``agent_suggested`` marks a recommendation an agent's hand-off made, which names ``recommended_harness`` or
+    keeps the prefill's harness. A start took it only where it also runs on that harness, and on the prefill's
+    Claude path unless the suggestion moved to Claude Code from another harness, where it names no path.
     """
     selected = approved or launched
     opened_on = prefill or harness_default_pick(launched=selected)
     if by_auto:
         took = "auto_mode"
-    elif selected == opened_on:
+    # The mode is the work item's, which no start picks, so a start in Auto on the picks it opened on took them.
+    elif selected.model_copy(update={"mode": opened_on.mode}) == opened_on:
         took = "prefill"
     elif recommended is not None and (selected.model, selected.effort) == (recommended.model, recommended.effort) and (
         recommended_ultracode is None or selected.ultracode == recommended_ultracode
-    ):
+    ) and (not agent_suggested or _runs_where_suggested(
+        selected=selected, opened_on=opened_on, recommended_harness=recommended_harness,
+    )):
         took = "recommendation"
     else:
         took = "own_pick"

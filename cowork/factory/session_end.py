@@ -34,6 +34,7 @@ from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of
 from cowork.factory.contract import HOSTED_HARNESSES, session_key
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
+from cowork.factory.library import publish_auto_log
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records_delete import remove_pending_engine_files
@@ -289,6 +290,9 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
                 remove_tab_skill_copies(session=db, session_id=key, owner=owner)
         if released:
             after_commit.callback(get_ask_broker(db_uri=db_uri).release_closed, ask_ids=released)
+        if row.work_item_id is not None:
+            # Reopening a go during End can add an Auto decision to the work item's log.
+            after_commit.callback(publish_auto_log, db_uri=db_uri, owner_user_id=owner, work_item_id=row.work_item_id)
         after_commit.callback(notifier_for(db_uri=db_uri).publish)
         # Reopen takes this same writer lock before publishing a new snapshot for the UUID.
         if row.harness in HOSTED_HARNESSES and key is not None:

@@ -209,6 +209,9 @@ async def test_changed_hosted_claude_permissions_reopen_the_auto_go_for_a_person
     open_next_agent(store)
     pick = PICK.model_copy(update={"launch_mode": "mindshub"})
     record_go(db_uri=store.db_uri, ask_id=ASK, pick=pick, start_line=START_LINE, go_by="auto")
+    # The work item is in Auto, so the hosted settings alone stop Auto's go.
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).mode = "auto"
     old_opening = stored_ask(store).opened_seq
     folder = store.home / "claude-mindshub" / store.project_id
     folder.mkdir(parents=True)
@@ -553,14 +556,27 @@ async def test_a_go_this_launch_must_not_start_answers_409_and_writes_nothing(st
     assert_nothing_used(store)
 
 
-@pytest.mark.parametrize("go_by", ["click", "auto"])
-async def test_hosted_go_launches_on_the_recorded_billing_path(store, go_by):
+#: Who recorded the go, the mode the work item is in at the go check, and whether the go launches. A click's go
+#: launches in either mode. Auto's go stands only while the work item is in Auto.
+HOSTED_GOS = [("click", "manual", True), ("click", "auto", True), ("auto", "auto", True), ("auto", "manual", False)]
+
+
+@pytest.mark.parametrize(("go_by", "item_mode", "launches"), HOSTED_GOS)
+async def test_hosted_go_launches_on_the_recorded_billing_path(store, go_by, item_mode, launches):
     open_next_agent(store)
     pick = PICK.model_copy(update={"launch_mode": "mindshub"})
     record_go(db_uri=store.db_uri, ask_id=ASK, pick=pick, start_line=START_LINE, go_by=go_by)
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).mode = item_mode
     session_id = _session()
     async with _client() as client:
         response = await check(client, session_id=session_id)
+        if not launches:
+            # The work item left Auto after Auto's go, so the card opens again for the user's own Start.
+            assert (response.status_code, response.json()) == (409, {"detail": "go_changed"})
+            assert_nothing_used(store)
+            assert (stored_ask(store).state, stored_ask(store).go_by) == ("open", None)
+            return
         assert response.status_code == 200, response.text
         assert (response.json()["launch_mode"], response.json()["project_id"]) == ("mindshub", store.project_id)
         used = await check(client, session_id=_session())
@@ -1237,13 +1253,25 @@ async def test_the_go_cannot_join_a_closed_item(store, state, payer):
     assert_nothing_used(store)
 
 
-async def test_the_clicked_mode_reaches_the_item_and_event_together(store):
-    recorded_go(store, pick=PICK.model_copy(update={"mode": "auto"}))
+@pytest.mark.parametrize(("item_mode", "go_mode"), [("manual", "auto"), ("auto", "manual")])
+async def test_a_start_never_changes_the_work_items_mode(store, item_mode, go_mode):
+    """Only the person's switch sets a work item's mode. A go records the mode the work item was in when the
+    person gave it, so a go from before the switch carries the other mode: it launches with that mode on its own
+    record, and the work item keeps its mode, with no change of mode among its events."""
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).mode = item_mode
+    recorded_go(store, pick=PICK.model_copy(update={"mode": go_mode}))
     async with _client() as client:
-        assert (await check(client, session_id=_session())).status_code == 200
-    assert get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id).mode == "auto"
+        launched = await check(client, session_id=_session())
+        assert (launched.status_code, launched.json()["mode"]) == (200, go_mode)
+    item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
+    assert (item.state, item.mode) == ("in_progress", item_mode)
+    # The start's own change of the work item is its state and its agent, and never the mode.
     (change,) = [e for e in events_after(db_uri=store.db_uri, after=0) if e.kind == "work_item.changed"]
-    assert change.data["mode"] == {"old": "manual", "new": "auto"}
+    assert change.data["state"] == {"old": "draft", "new": "in_progress"}
+    assert "mode" not in change.data
+    (launch,) = launches_of(store)
+    assert launch.data["mode"] == go_mode
 
 
 @pytest.mark.parametrize("name", ["cowork-mcp", "cowork-mail"])

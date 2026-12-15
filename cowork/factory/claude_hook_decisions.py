@@ -21,6 +21,14 @@ GoMode = Literal["default", "acceptEdits"]
 #: What Keep planning tells the agent when the person added no input.
 KEEP_PLANNING = "Keep planning: the user did not approve this plan."
 
+#: What the hook answers a plan whose approval changed its Effort or Ultracode row. The agent stays in plan mode
+#: and idle, so ending its process loses no work (``cowork.factory.plan_picks``).
+HOLD_PLAN = (
+    "The user approved this plan and picked another effort or Ultracode setting for the build. Cowork is "
+    "restarting this agent with those picks now. Stop here and wait: do not call ExitPlanMode again and do "
+    "not start the work. Your next message says when to go on."
+)
+
 #: The tool a Claude Code agent asks its questions with, and the summary its question's ask stores. cowork's
 #: src/shared/factory-contract.ts mirrors it as ``CLAUDE_QUESTION_TOOL``.
 QUESTION_TOOL: Final = "AskUserQuestion"
@@ -195,9 +203,15 @@ def question_decision(*, tool_input: dict[str, JsonValue], answer: QuestionAnswe
 
 
 def plan_decision(*, tool_input: dict[str, JsonValue], answer: PlanAnswer, go_mode: GoMode) -> HookAnswer:
-    """Approve plan: an allow that ends plan mode in ``go_mode``. Keep planning: a deny with the person's input."""
+    """Approve plan: an allow that ends plan mode in ``go_mode``, or in ``default`` for Auto's approval, which
+    never sets ``acceptEdits``. An approval that changed the Effort or Ultracode row is a deny that holds the
+    agent in plan mode until the window starts its process again with them (``HOLD_PLAN``). Keep planning: a
+    deny with the person's input."""
+    if answer.decision == "plan_accepted" and answer.restart is not None:
+        return HookAnswer.of(PermissionDecision(behavior="deny", message=HOLD_PLAN))
     if answer.decision == "plan_accepted":
         return HookAnswer.of(PermissionDecision(
-            behavior="allow", updated_input=dict(tool_input), updated_permissions=[SetMode(mode=go_mode)],
+            behavior="allow", updated_input=dict(tool_input),
+            updated_permissions=[SetMode(mode="default" if answer.by_auto else go_mode)],
         ))
     return HookAnswer.of(PermissionDecision(behavior="deny", message=answer.note or KEEP_PLANNING))

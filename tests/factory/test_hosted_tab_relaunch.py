@@ -1299,18 +1299,19 @@ async def test_a_relaunch_whose_name_another_open_agent_took_takes_a_fresh_one(s
     }
 
 
-async def test_an_agent_started_with_ask_in_the_inbox_is_relaunched_in_the_default_permission_mode(store):
-    """Ask in the Inbox starts Claude Code with ``--permission-mode default``.
-    Desktop main registers the go's mode as the row's ``permission_pick``, so
-    a relaunch passes it again."""
+@pytest.mark.parametrize("mode", ["manual", "auto"])
+async def test_an_agent_started_with_ask_in_the_inbox_is_relaunched_in_the_default_permission_mode(store, mode):
+    """Ask in the Inbox starts Claude Code with ``--permission-mode default``, whichever mode the work item is in,
+    which the go records beside it. Desktop main registers the go's permission mode as the row's
+    ``permission_pick``, so a relaunch passes it again."""
     recorded_go(store, pick=FactoryStartPick(
         model=PICK.model, effort=PICK.effort, ultracode=PICK.ultracode, ask_first=True,
-    ).go_pick(flow_agent="start_work"))
+    ).go_pick(flow_agent="start_work", mode=mode))
     async with _client() as client:
         session_id = str(uuid4())
         go = await check(client, session_id=session_id)
         assert go.status_code == 200, go.text
-        assert go.json()["permission_mode"] == "default"
+        assert (go.json()["permission_mode"], go.json()["mode"]) == ("default", mode)
         agent = Agent(session_id=session_id, launch_seq=go.json()["launch_seq"], conversation=str(uuid4()))
         put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=agent.launch_seq),
                                json={**spawn_body(agent=agent), "permission_pick": go.json()["permission_mode"]})

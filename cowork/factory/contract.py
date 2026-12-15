@@ -449,6 +449,10 @@ FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 #: src/shared/factory-contract.ts.
 FACTORY_NEW_WORK_COORDINATOR_PATH = "/api/v1/factory/new-work-coordinator"
 
+#: The person's "Suggest each agent's picks" and "Mode for new work items": GET reads them and PUT stores both.
+#: Mirrored in cowork src/shared/factory-contract.ts.
+FACTORY_WORK_SETTINGS_PATH = "/api/v1/factory/work-settings"
+
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session, or an Anton conversation.
@@ -940,9 +944,11 @@ GoRefusal = Literal[
     "go_not_found",
     # 409: the go already started a launch.
     "go_used",
-    # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's.
+    # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's, or on
+    # Anton while the person's settings run Anton on their own provider key.
     "go_auto_own_login",
-    # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings.
+    # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings; or, for an Anton
+    # writer, Anton's write approval is off or can't be read.
     "go_auto_skips_asks",
     # 409: the go's pick is a harness or launch mode this build can't launch.
     "go_unsupported",
@@ -1730,6 +1736,27 @@ class RelaunchAnswerFields(BaseModel):
     factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+#: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
+PLAN_GO_LINE = "Your plan has the go. Go on to Code."
+
+
+class HeldPlanGo(BaseModel):
+    """What a start again of a Claude Code writer takes after an approval of its plan that changed the plan
+    ask's Effort or Ultracode row (``cowork.factory.plan_picks``). Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The ``--permission-mode`` the process starts in, in place of the plan mode it was held in: the mode
+    #: Approve plan would have set, and ``default`` for Auto's approval.
+    permission_mode: Literal["default", "acceptEdits"]
+    #: The first prompt the window types once the process is ready.
+    line: str
+    #: The note the user wrote on the approval, which the window types after ``line`` and a blank line, in the
+    #: same prompt. None when the approval carried none.
+    note: str | None = None
+
+
 class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     """A Claude Code agent's relaunch: ``claude --resume`` on its recorded
     session. It carries a Codex tab's fields too, always empty, so both
@@ -1758,6 +1785,12 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     permission_pick: PermissionModeFlag | None
     #: The last mode a hook reported; None when it is not a ``--permission-mode`` value.
     permission_mode: PermissionModeFlag | None
+    #: Set when this start carries out a held approval of the agent's plan: the process starts in its
+    #: ``permission_mode``, whatever the two fields above say, and the window types its ``line``, then its
+    #: ``note``, once the process is ready. The go belongs to the plan ask, so every relaunch that resumes the
+    #: plan's conversation carries it until a prompt starts a turn in a launch after the plan's: a Resume
+    #: after a start again that failed carries it too. Left out otherwise.
+    held_plan_go: HeldPlanGo | None = Field(default=None, exclude_if=lambda value: value is None)
     start_line: None = None
     trust_step: Literal[False] = False
     #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.

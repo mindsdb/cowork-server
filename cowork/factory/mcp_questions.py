@@ -11,7 +11,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Lock, Timer
-from typing import Self
+from typing import Literal, NamedTuple, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlmodel import col, select
@@ -70,6 +70,10 @@ class QuestionInput(BaseModel):
     question: str = Field(min_length=1, description="The decision the user needs to make.")
     options: list[str] = Field(default_factory=list, description="Choices the user can select. Omit for a typed answer.")
     files: list[str] = Field(default_factory=list, description="Files in this session's worktrees with conflicts to show.")
+    suggested: str | None = Field(
+        default=None,
+        description="The one of options you would pick. The user sees it marked, and on a work item in Auto Cowork answers with it.",
+    )
 
     @field_validator("files")
     @classmethod
@@ -84,7 +88,14 @@ class QuestionInput(BaseModel):
             text.encode("utf-8")
         if len(set(self.options)) != len(self.options):
             raise ValueError("Choices must be distinct")
+        if self.suggested is not None and self.suggested not in self.options:
+            raise ValueError("The suggested choice must be one of the choices")
         return self
+
+    def card_question(self) -> AskQuestion:
+        """The question as its card shows it."""
+        return AskQuestion(text=self.question, options=[AskOption(label=option) for option in self.options],
+                           suggested=self.suggested)
 
 
 @dataclass
@@ -110,11 +121,18 @@ class QuestionRequest:
         return now + timedelta(seconds=max(0, budget))
 
 
+class Delivered(NamedTuple):
+    """The answer a held ``ask_user`` call returns: its text, and whether the user or Auto gave it."""
+
+    text: str
+    answered_in: Literal["inbox", "auto"]
+
+
 @dataclass(frozen=True)
 class QuestionWait:
     ask_id: str
     expires_at: datetime
-    answer: Future[str | None]
+    answer: Future[Delivered | None]
     receipt: str
 
 
@@ -164,7 +182,8 @@ class QuestionHold(AskHold):
         except RuntimeError as error:
             # The broker withdraws the reservation if the adapter cannot supervise delivery.
             raise HoldLost from error
-        self.wait.answer.set_result(self._value(answer))
+        assert isinstance(answer, QuestionAnswer)
+        self.wait.answer.set_result(Delivered(self._value(answer), "auto" if answer.by_auto else "inbox"))
 
     def release(self) -> None:
         self._receipt_timer.cancel()
@@ -219,7 +238,7 @@ class QuestionCalls:
                     # defaulted field out of its JSON still matches the same question.
                     if original.source != "mcp" or original.kind != "question" or list(dict.fromkeys(original.files)) != args.files or (
                         [AskQuestion.model_validate(item) for item in original.questions]
-                        != [AskQuestion(text=args.question, options=[AskOption(label=option) for option in args.options])]
+                        != [args.card_question()]
                     ):
                         raise QuestionError("question_request_conflict")
                     live = self._live.get(call_id + "-retry") or self._live.get(call_id)
@@ -250,7 +269,7 @@ class QuestionCalls:
                 raise QuestionError("no_answer")
             ask = Ask(ask_id=ask_id, kind="question", session_id=session_id, harness=scope.harness,
                       work_item_id=scope.work_item_id, summary=args.question, files=args.files,
-                      questions=[AskQuestion(text=args.question, options=[AskOption(label=option) for option in args.options])], answerable_in=["inbox", "tab"],
+                      questions=[args.card_question()], answerable_in=["inbox", "tab"],
                       opened_at=now, expires_at=expires_at, expiry_effect="no_answer")
             safe = prepare_opening(ask=ask)
             if "inbox" not in safe.answerable_in or safe.files != ask.files:
@@ -280,7 +299,7 @@ class QuestionCalls:
         if answer is None:
             raise QuestionError("no_answer")
         request.receipt = hold.receipt
-        return {"answer": answer, "answered_in": "inbox"}
+        return {"answer": answer.text, "answered_in": answer.answered_in}
 
 
 _stores: dict[str, QuestionCalls] = {}

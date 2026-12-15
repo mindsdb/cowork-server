@@ -34,7 +34,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypedDict
 from urllib.parse import quote
 
 from sqlmodel import Session, col, select
@@ -60,6 +60,9 @@ from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Harness, Proposal, proposal_of
+from cowork.factory.auto_mode import (
+    GO_MODE_CHANGED, GO_OWN_LOGIN_CHANGED, GO_WORK_ITEM_CLOSED, log_auto_not_started_in_transaction,
+)
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
     ERROR_SKILL_CHAIN_HEADER,
@@ -89,15 +92,18 @@ from cowork.factory.events import (
     SessionLaunching,
     SessionLaunchingData,
     StartedBy,
+    SuggestedModelEffort,
 )
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_agent, is_original_opening, reopen_for_kind
-from cowork.factory.go_records import GO_DECISION, GoPick, auto_claude_needs_click, auto_may_start, engine_go_holds
+from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, auto_needs_click, engine_go_holds
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
-from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
+from cowork.factory.library import (
+    AfterResponse, create_project_pages_in_transaction, publish_new_pages_after, publish_pending_page,
+)
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.notifier import notifier_for
@@ -529,12 +535,35 @@ def _session_has_launched(*, session: Session, session_id: str) -> bool:
     return launched is not None or used is not None
 
 
+class _Recommended(TypedDict):
+    recommended: SuggestedModelEffort | None
+    recommended_ultracode: bool | None
+    recommended_harness: Harness | None
+    agent_suggested: bool
+
+
+def _recommended(*, proposal: Proposal | None) -> _Recommended:
+    """What the start's proposal recommended, for the launch's ``LaunchPick``: the picks an agent's hand-off
+    suggested (``Proposal.suggested_by``), or a coordinator's ``session_propose`` suggestion. None of each when
+    the proposal holds no suggestion, as it does while "Suggest each agent's picks" is off."""
+    if proposal is None or all(value is None for value in (
+        proposal.recommended_harness, proposal.recommended_model, proposal.recommended_effort,
+        proposal.recommended_ultracode,
+    )):
+        return _Recommended(recommended=None, recommended_ultracode=None, recommended_harness=None, agent_suggested=False)
+    return _Recommended(
+        recommended=SuggestedModelEffort(model=proposal.recommended_model, effort=proposal.recommended_effort),
+        recommended_ultracode=proposal.recommended_ultracode, recommended_harness=proposal.recommended_harness,
+        agent_suggested=proposal.suggested_by is not None,
+    )
+
+
 def _join(*, session: Session, row: AskRow, work_item: WorkItem, pick: GoPick, session_id: str) -> None:
     """Join the session to the work item and save the start line once, under the go's ask id as its launch id."""
     try:
         launch_work_item_in_transaction(
             session=session, owner_user_id=row.user_id, work_item_id=work_item.id, session_id=session_id,
-            flow_step=pick.flow_agent, launch_id=row.ask_id, start_line=row.go_start_line, mode=pick.mode,
+            flow_step=pick.flow_agent, launch_id=row.ask_id, start_line=row.go_start_line,
             advance=row.handoff is not None,
         )
     except SessionAlreadyJoined:
@@ -555,7 +584,9 @@ def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
     if row.note_continuation is not None and flow_agent == "coordinator":
         return "user"
     if row.handoff is not None:
-        # Auto never launches a hand-off's go (``approved_launch``), and only a click is the user's.
+        # The go of an ask the window opened is the user's start only when a click recorded it. Auto records
+        # a go only on an ask an agent's hand-off opened, and that go launches while the work item stays in
+        # Auto and its agent runs on MindsHub (``approved_launch``), as the flow's own next step.
         return "user" if row.source == "window" and row.go_by == "click" else "flow_step"
     proposal = proposal_of(row=row)
     if proposal is not None and proposal.proposed_by_session_id is not None:
@@ -638,10 +669,20 @@ class CheckoutChanged(GoRefused):
 
 
 class PermissionChanged(GoRefused):
-    """An unused go needs a fresh card showing the current permissions."""
+    """An unused go needs a fresh card: one that shows the current permissions, or one that waits for the user's
+    own Start because Auto's go no longer stands (``reopen_changed_permission``)."""
 
     def __init__(self, opened_seq: int, *, detail: GoRefusal = "go_changed"):
         super().__init__(status_code=409, detail=detail)
+        self.opened_seq = opened_seq
+
+
+class GoWorkItemClosed(GoRefused):
+    """A hand-off's go whose work item is no longer in progress. A go Auto recorded then closes with its ask
+    (``drop_closed_auto_go``), and a click's go stays as it is."""
+
+    def __init__(self, opened_seq: int):
+        super().__init__(status_code=409, detail=GO_WORK_ITEM_CLOSED)
         self.opened_seq = opened_seq
 
 
@@ -650,6 +691,13 @@ def _checkouts_ready(proposal: Proposal, item: WorkItem) -> bool:
         item.branch and item.repositories and all(repo.branch_created_at for repo in item.repositories)
     )
     return bool(branch_ready) and proposal_matches_checkouts(proposal, item)
+
+
+def _publish_auto_log(*, db_uri: str, page_id: str | None) -> None:
+    """Publish the line a write that just committed added to a work item's Auto decision log: the start Auto
+    recorded did not happen (``reopen_launch_ask``)."""
+    if page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=page_id)
 
 
 def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
@@ -663,24 +711,68 @@ def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> No
         if _checkouts_ready(proposal, item):
             return
         proposal = proposal.model_copy(update={"repositories": item.repositories, "branch": item.branch})
-        reopen_launch_ask(session=db, row=row, reason="repositories_changed", proposal=proposal)
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason="repositories_changed", proposal=proposal)
     notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
+
+
+def _auto_go_left_auto(*, session: Session, row: AskRow) -> bool:
+    """Whether ``row``'s go is one Auto recorded for a work item that is no longer in Auto. The person took
+    the work item back, so the start is theirs to click."""
+    if row.go_by != "auto" or row.work_item_id is None:
+        return False
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        return False
+    return item.mode != "auto"
 
 
 def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
-    """Give an unused go whose Code Project's permission mode changed a fresh card, which shows the current
-    mode, so the user's next click binds that one."""
+    """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
+    then: a go whose Code Project's permission mode changed, a go Auto recorded for a work item that went back to
+    Manual, and a go Auto recorded whose agent would no longer run on MindsHub or would no longer ask before it
+    writes. Each is read again here, in the write."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
                 or row.go_pick is None or row.launch_session_id is not None):
             return
         pick = GoPick.model_validate(row.go_pick)
-        if (engine_go_holds(session=db, project_id=row.project_id, pick=pick)
-                and not (row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick))):
+        if _auto_go_left_auto(session=db, row=row):
+            reason = GO_MODE_CHANGED
+        elif row.go_by == "auto" and not auto_may_start(session=db, pick=pick):
+            reason = GO_OWN_LOGIN_CHANGED
+        elif engine_go_holds(session=db, project_id=row.project_id, pick=pick) and not (
+                row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick)):
             return
-        reopen_launch_ask(session=db, row=row, reason="permission_changed")
+        else:
+            reason = "permission_changed"
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
+
+
+def drop_closed_auto_go(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
+    """Close the ask of an unused go Auto recorded whose work item closed before the go launched, so no answered
+    ask keeps a go that can't launch, and add to the work item's Auto decision log that the agent did not start,
+    in the same write. A go a click recorded stays as it is, and its card says the work item closed. Each fact
+    is read again here, in the write."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
+                or row.go_by != "auto" or row.launch_session_id is not None or row.work_item_id is None):
+            return
+        try:
+            item = get_work_item_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+        except WorkItemNotFound:
+            return
+        if item.state == "in_progress":
+            return
+        auto_log_page_id = log_auto_not_started_in_transaction(session=db, row=row, reason=GO_WORK_ITEM_CLOSED)
+        withdraw_in_transaction(session=db, row=row, reason=GO_WORK_ITEM_CLOSED)
+    notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 
 
 def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLaunch:
@@ -699,9 +791,13 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # record_go refuses such a go; this refuses any other way one was stored.
     if row.go_by not in ("click", "auto"):
         raise GoRefused(status_code=409, detail="go_invalid_origin")
-    if row.go_by == "auto" and not auto_may_start(pick=pick):
-        raise GoRefused(status_code=409, detail="go_auto_own_login")
-    if row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick):
+    # record_go refuses Auto's go on the user's own sign-in. Anton's provider and write approval are settings that
+    # can change after the go, so Auto's go is read again here. One whose harness now runs on the person's own
+    # sign-in or key, or whose agent would now write without asking, opens its card again
+    # (``reopen_changed_permission``).
+    if row.go_by == "auto" and not auto_may_start(session=session, pick=pick):
+        raise PermissionChanged(row.opened_seq, detail="go_auto_own_login")
+    if row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick):
         raise PermissionChanged(row.opened_seq, detail="go_auto_skips_asks")
     # The go's pick names the harness the request launches: Claude Code with
     # the user's own login, a Codex tab on the user's own Codex sign-in, or a
@@ -726,13 +822,16 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
             raise GoRefused(status_code=404, detail="work_item_not_found") from None
         if work_item.project_id != row.project_id:
             raise GoRefused(status_code=404, detail="work_item_not_found")
+    # Auto's go stands only while the work item is in Auto. Its card opens again for the user's own Start.
+    if _auto_go_left_auto(session=session, row=row):
+        raise PermissionChanged(row.opened_seq)
 
     if row.handoff is not None:
         from cowork.factory.handoffs import approved_start_draft, current_flow_session
 
         if work_item.state != "in_progress":
-            raise GoRefused(status_code=409, detail="go_work_item_closed")
-        if (row.handoff["kind"] != "next" or row.go_by != "click" or row.session_id is None
+            raise GoWorkItemClosed(row.opened_seq)
+        if (row.handoff["kind"] != "next" or row.session_id is None
                 or row.handoff.get("flow_agent") != work_item.flow_step
                 or current_flow_session(session=session, item=work_item) != row.session_id
                 or row.proposal is None or row.proposal.get("work_kind") != work_item.work_kind
@@ -942,7 +1041,7 @@ def go_write_in_transaction(
         effort=launched_pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         telemetry=request.telemetry if pick.harness in HOSTED_HARNESSES else None,
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
-                           by_auto=row.go_by == "auto"),
+                           by_auto=row.go_by == "auto", **_recommended(proposal=proposal)),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
         harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, replaces=replaces, trust_step=request.trust_step,
     )
@@ -1153,6 +1252,7 @@ def fail_launch(
         if abandoned_replacement and not reopen:
             withdraw_in_transaction(session=db, row=go, reason=reason)
             go.launch_session_id = None
+        auto_log_page_id = None
         if (reopen and go.state == "answered" and go.decision == GO_DECISION and go.launch_session_id in (None, session_id)
                 and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)
                 and not go_item_closed(session=db, row=go)):
@@ -1160,7 +1260,12 @@ def fail_launch(
             if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
-                reopen_launch_ask(session=db, row=go, reason=reason)
+                auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason)
+        elif go.launch_session_id == session_id:
+            # The go's own launch failed and its ask stays closed, as once its work item moved on. A go Auto
+            # recorded still gets the line that says its agent did not start.
+            auto_log_page_id = log_auto_not_started_in_transaction(session=db, row=go, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
     if snapshot_owned:
         remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)

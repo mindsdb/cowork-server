@@ -85,8 +85,8 @@ from cowork.factory.hosted_tabs import (
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable, refusal_headers
 from cowork.factory.launches import (
     hosted_skill_runtime,
-    CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, read_sideload, refresh_changed_checkout,
-    reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
+    CheckoutChanged, GoRefused, GoWorkItemClosed, LaunchNotFound, PermissionChanged, drop_closed_auto_go, fail_launch,
+    read_sideload, refresh_changed_checkout, reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
 )
 from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, restorable_tabs
 from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_session
@@ -235,6 +235,9 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request,
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
     except PermissionChanged as refusal:
         reopen_changed_permission(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
+        raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
+    except GoWorkItemClosed as refusal:
+        drop_closed_auto_go(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
     except GoRefused as refusal:
         if refusal.detail == "anton_git_source_unwritable":

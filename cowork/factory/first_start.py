@@ -58,13 +58,14 @@ class FactoryStartPick(BaseModel):
             raise ValueError("The engine permission mode is a Codex engine setting")
         return self
 
-    def go_pick(self, *, flow_agent: FlowAgent) -> GoPick:
-        """The go this click records for ``flow_agent``. Ask in the Inbox starts Claude Code with
+    def go_pick(self, *, flow_agent: FlowAgent, mode: Literal["manual", "auto"]) -> GoPick:
+        """The go this click records for ``flow_agent``, in the work item's ``mode`` as it stands, which a start
+        never changes. Ask in the Inbox starts Claude Code with
         ``--permission-mode default`` and a Codex tab with its Codex recommendation, which desktop main
         builds; the go records the Codex engine's mode as the ask showed it."""
         return GoPick(
             flow_agent=flow_agent, harness=self.harness, launch_mode=self.launch_mode, model=self.model,
-            effort=self.effort, ultracode=self.ultracode, mode="manual",
+            effort=self.effort, ultracode=self.ultracode, mode=mode,
             permission_mode="default" if self.ask_first and self.harness == "claude_code" else None,
             ask_first=self.ask_first, engine_permission_mode=self.engine_permission_mode,
         )
@@ -169,8 +170,9 @@ def reopen_for_kind(*, session: Session, item: WorkItem) -> None:
     row = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
     if row is None or row.state not in ("open", "answered") or row.go_used_at is not None:
         return
+    # A Draft keeps the mode it was made in when its kind changes, and its first start runs in that mode.
     opening = resolve_start_prefill(
-        session=session, owner=item.owner_user_id, project_id=item.project_id, work_kind=item.work_kind,
+        session=session, owner=item.owner_user_id, project_id=item.project_id, work_kind=item.work_kind, mode=item.mode,
     )
     row.start_opening = opening.model_dump(mode="json")
     proposal = first_proposal(

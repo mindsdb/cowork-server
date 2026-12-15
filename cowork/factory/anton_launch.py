@@ -39,6 +39,7 @@ from cowork.factory.launches import (
     ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
 )
+from cowork.factory.library import publish_pending_page
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
@@ -161,7 +162,9 @@ def reopen_refused_anton_go(*, db_uri: str, owner: str | None, ask_id: str, open
     """Give an unused Anton go that this sidecar refused with ``reason`` a fresh card, so the person's next click can
     pick another harness, as ``launches.reopen_changed_permission`` does for a changed permission mode. The same go
     would meet the same refusal until the person updates Anton or changes the Project. A go of another opening than
-    ``opened_seq`` names, a go that was used, and a go whose work item is gone or closed stay as they are."""
+    ``opened_seq`` names, a go that was used, and a go whose work item is gone or closed stay as they are. A go Auto
+    recorded adds to its work item's Auto decision log that the agent did not start, and why, and the log's page is
+    published once the write commits."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.user_id != owner or (opened_seq is not None and row.opened_seq != opened_seq)
@@ -170,8 +173,10 @@ def reopen_refused_anton_go(*, db_uri: str, owner: str | None, ask_id: str, open
                 or row.go_used_at is not None or row.launch_session_id is not None
                 or go_item_closed(session=db, row=row)):
             return
-        reopen_launch_ask(session=db, row=row, reason=reason)
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    if auto_log_page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=auto_log_page_id)
 
 
 @dataclass(frozen=True)
