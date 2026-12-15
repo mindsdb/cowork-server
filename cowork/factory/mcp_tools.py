@@ -33,8 +33,15 @@ from cowork.factory.library import (
     get_project_page,
     write_page,
     write_resume_card,
+    written_outside,
 )
-from cowork.factory.library_contracts import ANALYSIS_KINDS, PAGE_KINDS, PROJECT_PAGE_ADDRESS_PREFIX, PageSummary
+from cowork.factory.library_contracts import (
+    ANALYSIS_KINDS,
+    PAGE_KINDS,
+    PROJECT_NOTE_KINDS,
+    PROJECT_PAGE_ADDRESS_PREFIX,
+    PageSummary,
+)
 from cowork.factory.mail import (
     MAX_WAIT_SECONDS,
     UNREAD_LIMIT,
@@ -498,10 +505,16 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
             lines = islice(source, first - 1, line_number + 20)
             markdown = "\n".join(f"{n}: {line.removesuffix('\n')}" for n, line in enumerate(lines, first))
     read = {"page_id": page.page_id, "version": page.version, "title": page.title, "markdown": markdown}
-    # The user's source material reaches the agent marked as data, on every kind of address. So does a page a listing
-    # made from a file in the project's own Library folder, such as a top-level context.md the coordinator reads as
-    # project:context: anyone who writes that folder, a teammate's commit or a sync, wrote its text.
-    return {**UNTRUSTED_REFERENCE, **read} if page.kind == "source" or page.file_origin == "folder" else read
+    # The user's source material reaches the agent marked as data, on every kind of address. So does a project page
+    # whose text an outside writer wrote, a teammate's commit or a sync among them: one a listing made from a file in
+    # the project's own Library folder, such as a top-level context.md the coordinator reads as project:context, and
+    # one whose head is an edit of its file that Cowork kept, whoever first made the file, or for the Log, whose
+    # coordinator entries sit on top of such an edit.
+    untrusted = page.kind == "source" or page.file_origin == "folder" or (
+        page.kind in PROJECT_NOTE_KINDS
+        and written_outside(db_uri=scope.db_uri, page_id=page.page_id, kind=page.kind, version=page.version)
+    )
+    return {**UNTRUSTED_REFERENCE, **read} if untrusted else read
 
 
 def _tray_read(*, caller: Caller, args: TrayReadInput) -> dict:
