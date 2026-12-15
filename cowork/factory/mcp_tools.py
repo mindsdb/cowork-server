@@ -498,8 +498,10 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
             lines = islice(source, first - 1, line_number + 20)
             markdown = "\n".join(f"{n}: {line.removesuffix('\n')}" for n, line in enumerate(lines, first))
     read = {"page_id": page.page_id, "version": page.version, "title": page.title, "markdown": markdown}
-    # The user's source material reaches the agent marked as data, on every kind of address.
-    return {**UNTRUSTED_REFERENCE, **read} if page.kind == "source" else read
+    # The user's source material reaches the agent marked as data, on every kind of address. So does a page a listing
+    # made from a file in the project's own Library folder, such as a top-level context.md the coordinator reads as
+    # project:context: anyone who writes that folder, a teammate's commit or a sync, wrote its text.
+    return {**UNTRUSTED_REFERENCE, **read} if page.kind == "source" or page.file_origin == "folder" else read
 
 
 def _tray_read(*, caller: Caller, args: TrayReadInput) -> dict:
