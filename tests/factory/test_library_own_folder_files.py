@@ -2780,6 +2780,57 @@ def test_the_downgrade_names_each_pasted_image_it_cant_copy_back_and_goes_on(
     assert _left_in(away / "images") == {Path(pasted.path).name: PNG}
 
 
+def test_the_rollback_puts_a_kept_pages_pasted_images_where_its_links_read_them_from_its_new_path(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """Three files in the project's own Library folder, at the top, one folder deep and two folders deep, each get a
+    pasted screenshot from the window, whose save links it relative to the file's own folder, and then an edit in
+    the person's editor, so the rollback keeps each page as a page of the store's Library folder at
+    ``<kind>/<name>``, one folder deep. There the top-level page's ``images/<name>`` reads ``<kind>/images/<name>``,
+    so the rollback copies the screenshot there too, private as a paste in the preceding build makes one. The page
+    one folder deep reads the project's ``images/``, where the copy-back put its screenshot. The page two folders
+    deep links above the project's folder from its new path, which no copy can reach, so the rollback names it and
+    the link to change, and goes on."""
+    import posixpath
+
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    own = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    pages = {}
+    for path in ("plan.md", "reports/flake.md", "notes/2026/plan.md"):
+        page_id, file = _listed(db_uri=db_uri, project_id=project, folder=own, path=path, body=b"# Plan\n")
+        pasted = library_files.store_pasted_image(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, data=PNG)
+        _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown=f"# Plan\n\n![Pasted]({pasted.link})\n")
+        _edit(file=file, body=file.read_bytes() + b"\nA line from the person's own editor.\n")
+        library.check_page_file(db_uri=db_uri, page_id=page_id)
+        pages[path] = (page_id, pasted)
+
+    rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
+
+    assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
+    store_project = factory_home.home / "library" / project
+    read_at = {}
+    for path, (page_id, pasted) in pages.items():
+        [(kept_path,)] = factory_home.rows(sql="SELECT path FROM library_pages WHERE page_id = ?", parameters=(page_id,))
+        assert kept_path.startswith("source/") and kept_path.count("/") == 1
+        read_at[path] = (kept_path, posixpath.normpath(posixpath.join(posixpath.dirname(kept_path), pasted.link)))
+    top = store_project / read_at["plan.md"][1]
+    assert read_at["plan.md"][1] == f"source/{pages['plan.md'][1].path}"
+    assert top.read_bytes() == PNG
+    if sys.platform != "win32":
+        assert stat.S_IMODE(top.stat().st_mode) == 0o600
+    assert read_at["reports/flake.md"][1] == pages["reports/flake.md"][1].path
+    assert (store_project / read_at["reports/flake.md"][1]).read_bytes() == PNG
+    assert read_at["notes/2026/plan.md"][1].startswith("../")
+    deep_link = pages["notes/2026/plan.md"][1].link
+    assert f"  {store_project / read_at['notes/2026/plan.md'][0]}\n    was notes/2026/plan.md, and links {deep_link}" in (
+        rolled_back.stderr
+    )
+    assert "could not copy these images a page it kept links" not in rolled_back.stderr
+    assert sorted(entry.name for entry in (store_project / "source" / "images").iterdir()) == [
+        Path(pages["plan.md"][1].path).name,
+    ]
+
+
 @pytest.fixture
 def volume_root(tmp_path, record_property) -> Iterator[Path]:
     """A volume's root to pick as a project's Library folder, beside ``.Trashes`` with the mode Finder gives it at a

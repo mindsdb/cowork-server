@@ -16,6 +16,7 @@ import unicodedata
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -109,15 +110,32 @@ def _store_path(*, kind: str, title: str, created_at: str, page_id: str) -> str:
 #: marker (``_capture_outside_edit`` in ``cowork/factory/library.py``), so
 #: the save lives only in its version. A page's versions don't record
 #: whether a version reached its file, so the same shape from a save that
-#: did, edited later in the person's editor, is kept too.
+#: did, edited later in the person's editor, is kept too. Each comes with
+#: its project, its path in the project's own Library folder and its head's
+#: body, which a page with no head blob, never stored, lacks.
 _UNPUBLISHED_LISTED_PAGES = (
-    "SELECT page_id, kind, title, created_at FROM library_pages AS page "
-    "WHERE file_origin = 'folder' AND (pending_version IS NOT NULL OR EXISTS ("
+    "SELECT page.page_id, page.project_id, page.kind, page.title, page.created_at, page.path, head.body "
+    "FROM library_pages AS page "
+    "LEFT JOIN page_versions AS version ON version.page_id = page.page_id AND version.version = page.head_version "
+    "LEFT JOIN page_blobs AS head ON head.sha256 = version.sha256 "
+    "WHERE page.file_origin = 'folder' AND (page.pending_version IS NOT NULL OR EXISTS ("
     "SELECT 1 FROM page_versions AS saved JOIN page_versions AS edit "
     "ON edit.page_id = saved.page_id AND edit.version = saved.version + 1 "
     "WHERE saved.page_id = page.page_id AND json_extract(saved.actor, '$.kind') != 'external' "
     "AND json_extract(edit.actor, '$.kind') = 'external'))"
 )
+
+
+class _KeptPage(NamedTuple):
+    """A listed page ``_keep_unpublished_listed_pages`` keeps."""
+
+    project_id: str
+    kind: str
+    #: Its path in the project's own Library folder, where its links were written.
+    listed_path: str
+    #: Its path in the store's Library folder from now on (``_store_path``).
+    kept_path: str
+    head: bytes | None
 
 
 def _keep_unpublished_listed_pages() -> None:
@@ -135,18 +153,24 @@ def _keep_unpublished_listed_pages() -> None:
     folder, and ``file_origin`` ``cowork``, and waits for its publish at its
     head, so that build's start writes the head there. Its versions, the
     save among them, its tray notes and sends, and its source requests stay
-    with it."""
+    with it. Last, each pasted image its head links is put where its link
+    reads it from the new path (``_reach_kept_pages_images``)."""
     connection = op.get_bind()
-    kept = [
-        {"page_id": page_id, "path": _store_path(kind=kind, title=title, created_at=str(created_at), page_id=page_id)}
-        for page_id, kind, title, created_at in connection.exec_driver_sql(_UNPUBLISHED_LISTED_PAGES)
-    ]
+    kept = {
+        page_id: _KeptPage(
+            project_id=project_id, kind=kind, listed_path=path, head=None if head is None else bytes(head),
+            kept_path=_store_path(kind=kind, title=title, created_at=str(created_at), page_id=page_id),
+        )
+        for page_id, project_id, kind, title, created_at, path, head
+        in connection.exec_driver_sql(_UNPUBLISHED_LISTED_PAGES)
+    }
     if kept:
         # A path the store's folder holds is lowercase ASCII, so its key is itself.
         connection.execute(sa.text(
             "UPDATE library_pages SET path = :path, path_key = :path, file_origin = 'cowork', "
             "pending_version = head_version WHERE page_id = :page_id"
-        ), kept)
+        ), [{"page_id": page_id, "path": page.kept_path} for page_id, page in kept.items()])
+        _reach_kept_pages_images(kept=list(kept.values()))
 
 
 def _republish_pages_in_own_folders() -> None:
@@ -681,6 +705,83 @@ def _copy_back_pasted_images() -> None:
             "since the store's Library folder already gives each one's name another file, such as a different "
             "image or a copy cut short, which stays as it is. Their pages show that file in the preceding build "
             "until the image is copied over it by hand:\n" + "\n".join(taken),
+            file=sys.stderr,
+        )
+
+
+def _linked_images(*, body: bytes, depth: int) -> list[str]:
+    """``cowork.factory.library._linked_images`` as this revision ships it,
+    for a page ``depth`` folders deep in its Library folder: the name of each
+    pasted image ``body`` links as the paste links it from there,
+    ``images/<name>`` behind one ``../`` for each folder, that no path or
+    name runs on into from before it."""
+    link = b"../" * depth + b"images/"
+    names = set()
+    for found in re.finditer(_PASTED_IMAGE.pattern.encode(), body):
+        start = found.start() - len(link)
+        if start >= 0 and body[start:found.start()] == link and not re.fullmatch(rb"[\w./\\-]", body[start - 1:start]):
+            names.add(found.group().decode())
+    return sorted(names)
+
+
+def _reach_kept_pages_images(*, kept: list[_KeptPage]) -> None:
+    """Put each pasted image a kept page's head links where its link reads
+    it from the page's new path in the store's Library folder,
+    ``<kind>/<name>``, one folder deep, as the preceding build resolves a
+    link against its page's folder. A page that sat one folder deep in the
+    project's own folder links ``../images/<name>``, which reads the
+    project's ``images/`` in the store, where ``_copy_back_pasted_images``
+    put the image. A top-level page links ``images/<name>``, which from
+    ``<kind>/`` reads ``<kind>/images/<name>``, so the image is copied there
+    too from the project's ``images/`` in the store, whole and private
+    (``_copy_back_image``). A page two or more folders deep links
+    ``../../images/<name>`` or deeper, which from ``<kind>/`` reaches above
+    the project's folder, so no copy can make it show.
+
+    Such a page, and an image the downgrade can't copy or whose name there
+    gives another file, which stays as it is, is printed to stderr, and the
+    downgrade goes on: the page shows the image's alt text in the preceding
+    build until its link or the image is fixed by hand."""
+    store = _store_library()
+    unreached = []
+    too_deep = []
+    for page in kept:
+        depth = page.listed_path.count("/")
+        names = _linked_images(body=page.head or b"", depth=depth)
+        if not names or depth == 1:
+            # From <kind>/, a link written one folder deep reads the project's images/ as it did.
+            continue
+        project = store / str(UUID(page.project_id))
+        if depth > 1:
+            too_deep.append(f"  {project / page.kept_path}\n    was {page.listed_path}, and links " + ", ".join(
+                f"{'../' * depth}images/{name}" for name in names
+            ))
+            continue
+        source, target = project / "images", project / page.kind / "images"
+        for name in names:
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                if not _a_folder(target):
+                    raise NotADirectoryError(errno.ENOTDIR, "The kind folder's images folder is not a folder", str(target))
+                if not _copy_back_image(source=source, target=target, name=name):
+                    raise FileExistsError(errno.EEXIST, "Another file has the image's name", str(target / name))
+            except OSError as error:
+                reason = errno.errorcode.get(error.errno or 0, type(error).__name__)
+                unreached.append(f"  {source / name}\n    goes to {target / name} ({reason})")
+    # Printed rather than logged: the alembic command line configures no logging.
+    if unreached:
+        print(
+            "The downgrade could not copy these images a page it kept links to where the page's link reads them in "
+            "the store's Library folder, so the page shows each image's alt text in the preceding build until it is "
+            "copied there by hand:\n" + "\n".join(unreached),
+            file=sys.stderr,
+        )
+    if too_deep:
+        print(
+            "The downgrade kept these pages of a project's own Library folder as pages of the store's Library folder, "
+            "one folder deep, where their links to pasted images, written for a page deeper in the folder, reach "
+            "above the project's folder. Each shows the image's alt text in the preceding build until its link is "
+            "changed to ../images/<name> by hand:\n" + "\n".join(too_deep),
             file=sys.stderr,
         )
 
