@@ -210,6 +210,32 @@ def account_ids(user_id, org_id) -> dict[str, str]:
     return out
 
 
+def session_claims(token: str | None) -> dict:
+    """A Keycloak session JWT's payload, **decoded, not verified**, or ``{}``.
+
+    Only for naming what the token already says (its user and active org),
+    never for deciding access: only the service it is forwarded to can verify
+    it. ``{}`` for no token, an ``mdb_`` key or anything malformed. Never raises.
+    """
+    import base64
+
+    try:
+        parts = (token or "").split(".")
+        if len(parts) != 3 or not parts[1]:
+            return {}
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        return payload if isinstance(payload, dict) else {}
+    except Exception:
+        return {}
+
+
+def session_organization_id(token: str | None) -> str | None:
+    """The active organization a session JWT names (``activate_organization.id``,
+    as the renderer reads it), as a UUID, or None."""
+    org = session_claims(token).get("activate_organization")
+    return _uuid_or_none(org.get("id")) if isinstance(org, dict) else None
+
+
 def desktop_account() -> dict[str, str]:
     """The signed-in desktop user's account ids, from the held MindsHub JWT.
 
@@ -231,21 +257,14 @@ def desktop_account() -> dict[str, str]:
     user-supplied ``mdb_`` API key (no identity in it), a malformed token, or
     org mode (the holder returns None there). Never raises.
     """
-    import base64
-
     try:
         from cowork.common.settings import runtime_credential
 
         token = runtime_credential.get_minds_credential() or ""
-        parts = token.split(".")
-        if len(parts) != 3 or not parts[1]:
+        payload = session_claims(token)
+        if not payload:
             return {}
-        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
-        if not isinstance(payload, dict):
-            return {}
-        org = payload.get("activate_organization")
-        org_id = org.get("id") if isinstance(org, dict) else None
-        ids = account_ids(payload.get("sub"), org_id)
+        ids = account_ids(payload.get("sub"), session_organization_id(token))
         # An org without a user identifies nobody; keep the pair or the user.
         return ids if "user_id" in ids else {}
     except Exception:
