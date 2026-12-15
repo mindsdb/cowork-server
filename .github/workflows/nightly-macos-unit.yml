@@ -12,7 +12,9 @@ jobs:
   macos-unit:
     permissions:
       contents: read
-    uses: ./.github/workflows/tests-macos.yml
+    # A scheduled run starts on the default branch, and a `./` workflow comes
+    # from that branch too. Naming staging runs its copy of the workflow.
+    uses: mindsdb/cowork-server/.github/workflows/tests-macos.yml@staging
     with:
       # A scheduled run starts on the default branch. Without this, the job
       # would run main's copy of the tests.
