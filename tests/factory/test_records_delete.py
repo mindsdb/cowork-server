@@ -433,9 +433,10 @@ def test_delete_all_recounts_each_work_item_once_for_all_its_agents(store, facto
     recounted: list[str] = []
     rebuild = records_delete.rebuild_work_item_rollup
 
-    def counted(*, session, work_item_id) -> None:
+    def counted(*, session, work_item_id, deleted_run) -> None:
         recounted.append(work_item_id)
-        rebuild(session=session, work_item_id=work_item_id)
+        assert deleted_run
+        rebuild(session=session, work_item_id=work_item_id, deleted_run=deleted_run)
 
     monkeypatch.setattr(records_delete, "rebuild_work_item_rollup", counted)
 

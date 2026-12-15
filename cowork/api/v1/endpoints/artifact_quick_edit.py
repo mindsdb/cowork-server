@@ -85,6 +85,7 @@ from cowork.principal import caller_bearer
 from cowork.services import artifact_quick_edits
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services import quick_edit as quick_edit_service
+from cowork.services import artifact_bundle
 from cowork.services.artifact_revisions import (
     RepairAlreadyPending,
     RevisionConflict,
@@ -736,6 +737,7 @@ class QuickEditRun:
                         checker=self._checker(emit),
                         history=[entry.model_dump() for entry in self.body.history],
                         on_progress=on_progress,
+                        **artifact_bundle.multi_file_kwargs(self.anton.run_quick_edit),
                     ),
                     timeout=timeout_s,
                 )

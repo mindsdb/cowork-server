@@ -1362,6 +1362,20 @@ class AppSettings(Settings):
             "the agent to call doc tools its pod does not have."
         ),
     )
+    multi_file_artifacts: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_MULTI_FILE_ARTIFACTS"),
+        description=(
+            "Multi-file HTML artifacts (ENG-5509): copied onto anton's "
+            "`multi_file_artifacts` for every in-process turn and quick edit, so "
+            "the agent may build a page as a folder (assets/, data/, styles/ "
+            "files next to it) instead of one file. Off by default. What does "
+            "not depend on it: the bundle listing, zip download, versions of "
+            "the whole folder and the revision file route, which are inert for "
+            "single-file pages. Pod (remote) turns read ANTON_MULTI_FILE_ARTIFACTS "
+            "from the pod's own environment."
+        ),
+    )
     quick_edit_enabled: bool = Field(
         default=True,
         validation_alias=AliasChoices("COWORK_QUICK_EDIT_ENABLED"),

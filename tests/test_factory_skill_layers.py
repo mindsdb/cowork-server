@@ -36,6 +36,7 @@ from cowork.coding.skill_layers import (
     read_bundle,
     select_plugin_files,
     shipped_candidate,
+    verified_plugin_page,
 )
 from cowork.coding import skill_runtime
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
@@ -816,7 +817,7 @@ def test_a_bundle_file_of_another_shape_is_refused(resolver):
     resolve(resolver)
     path = resolver.snapshots / "session" / BUNDLE_FILE
     stored = json.loads(path.read_text(encoding="utf-8"))
-    path.write_text(json.dumps({**stored, "schema_version": 2}), encoding="utf-8", newline="\n")
+    path.write_text(json.dumps({**stored, "schema_version": 99}), encoding="utf-8", newline="\n")
     with pytest.raises(ValueError):
         read_bundle(snapshot=resolver.snapshots / "session")
 
@@ -1336,3 +1337,297 @@ def test_a_snapshot_a_task_leaves_read_only_is_removed_and_replaced(resolver, ow
         _, bundle, snapshot = resolve(resolver, layers=layers_of(managed=managed, own=own))
         assert bundle.skills[0].layer == "yours"
         assert not (snapshot / NAME / "lint.md").exists()
+
+
+def _write_helper(folder: Path, name: str, *, requires: str = "", projects: str = "", description: str = "rules") -> Path:
+    text = skill_md(name=name, claims=None, metadata={"cowork.requires": requires, "projects": projects})
+    return write(folder / name, text=text.replace("Their take on it.", description, 1))
+
+
+def _build_lite(own: SkillService, *, kind_requires: str = "findings-format") -> None:
+    write(own.root / "feature", text=skill_md(name="feature", claims="feature", metadata={
+        "cowork.agents": "start-work: start-work, build: build-lite, review: review-own-pr",
+        "cowork.requires": kind_requires,
+    }))
+
+
+def _graph(own: SkillService, *, harness="claude_code", kind="feature", role="build", **layers):
+    return skill_runtime.resolve_factory_graph(
+        work_kind=kind, flow_agent=role, harness=harness, layers=SkillLayers(own=own, project_name="auth", **layers),
+    )
+
+
+@pytest.mark.parametrize(("kind", "agent"), [
+    ("feature", "build"), ("feature", "review"), ("feature", "start_work"), ("general", "answer"),
+    ("pr_review", "pr_review"), ("pr_fix", "review"), ("debug", "debug"), (None, "build"), (None, "coordinator"),
+])
+def test_packaged_graph_preserves_default_bundles_and_old_items(own, kind, agent):
+    graph = _graph(own, kind=kind, role=agent)
+    assert graph.preview.refusal is None
+    assert graph.preview.warnings == []
+    assert [skill.name for skill in graph.preview.skills] == list(starter_skill_names(kind, agent))
+
+
+def test_selected_graph_pins_each_helper_and_rewrites_only_plugin_references(resolver, own):
+    _build_lite(own, kind_requires="findings-format, test-first")
+    path = _write_helper(own.root, "build-lite", requires="git-hygiene, test-first")
+    body = "Use git-hygiene, test-first, and literal cowork.requires here.\r\n"
+    path.write_bytes(path.read_text().split("Their own instructions.")[0].replace("\n", "\r\n").encode() + body.encode())
+    _write_helper(own.root, "git-hygiene", requires="commit-style")
+    _write_helper(own.root, "test-first", requires="commit-style")
+    _write_helper(own.root, "commit-style")
+    graph = _graph(own)
+    assert graph.preview.roots == ["feature", "build-lite"]
+    assert graph.agent_skill == "build-lite"
+    assert graph.preview.refusal is None
+    names = [node.name for node in graph.preview.skills]
+    assert names == ["feature", "build-lite", "git-hygiene", "commit-style", "test-first", "findings-format"]
+    # Even an edit between selection and copying must not change the selected document or its edges.
+    _write_helper(own.root, "build-lite", requires="new-helper")
+    resolver.resolve("first", None, factory_graph=graph)
+    snapshot = resolver.snapshots / "first"
+    bundle = resolver.factory_bundle("first")
+    assert bundle.agent_skill == "build-lite"
+    assert [entry.name for entry in bundle.skills] == names
+    assert [entry.layer for entry in bundle.skills] == ["yours"] * 5 + ["built_in"]
+    assert all(entry.version for entry in bundle.skills)
+    assert not (snapshot / "build-lite" / "replaced").exists()
+    assert (snapshot / "feature" / "replaced" / "built-in.md").exists()
+    [native] = bundle_plugin_skills(snapshot=snapshot, bundle=bundle, offset=1, limit=1)
+    [plugin] = bundle_plugin_skills(snapshot=snapshot, bundle=bundle, offset=1, limit=1, namespace_requires=True)
+    assert parse_skill_text(native.markdown, native.name).metadata["cowork.requires"] == "git-hygiene, test-first"
+    assert parse_skill_text(plugin.markdown, plugin.name).metadata["cowork.requires"] == (
+        "cowork-factory:git-hygiene, cowork-factory:test-first"
+    )
+    assert native.markdown.endswith(body) and plugin.markdown.endswith(body)
+    assert _graph(own).preview.refusal.name == "new-helper"
+    assert (snapshot / "build-lite" / "SKILL.md").read_bytes() == native.markdown.encode()
+    assert bundle_plugin_skills(snapshot=snapshot, bundle=bundle, offset=len(bundle.skills), limit=2) == []
+
+
+def test_missing_cycle_and_repair_do_not_leave_a_snapshot(resolver, own):
+    _build_lite(own)
+    _write_helper(own.root, "build-lite", requires="git-hygiene")
+    _write_helper(own.root, "git-hygiene", requires="commit-style")
+    missing = _graph(own)
+    assert missing.preview.refusal.model_dump() == {
+        "code": "skill_missing", "name": "commit-style", "chain": ["build-lite", "git-hygiene", "commit-style"],
+    }
+    _write_helper(own.root, "commit-style", requires="build-lite")
+    cycle = _graph(own)
+    assert cycle.preview.refusal.model_dump() == {
+        "code": "skill_cycle", "name": "build-lite", "chain": ["build-lite", "git-hygiene", "commit-style", "build-lite"],
+    }
+    for refused in [missing, cycle]:
+        with pytest.raises(skill_runtime.FactorySkillGraphError) as error:
+            resolver.resolve("retry", None, factory_graph=refused)
+        assert error.value.refusal == refused.preview.refusal
+        assert list(resolver.snapshots.iterdir()) == []
+    _write_helper(own.root, "commit-style")
+    resolver.resolve("retry", None, factory_graph=_graph(own))
+    assert resolver.factory_bundle("retry").agent_skill == "build-lite"
+
+
+def test_absent_packaged_document_can_be_supplied_by_a_higher_layer(own, tmp_path, monkeypatch):
+    monkeypatch.setattr(skill_runtime, "BUILTIN_SKILLS_DIR", tmp_path / "missing-package")
+    assert _graph(own, kind=None, role="coordinator").preview.refusal.name == "coordinator"
+    write(own.root / "coordinator", text=skill_md(name="coordinator", claims="coordinator"))
+    graph = _graph(own, kind=None, role="coordinator")
+    assert graph.preview.refusal is None
+    assert [(node.name, node.layer) for node in graph.preview.skills] == [("coordinator", "yours")]
+
+
+def test_moved_team_source_preserves_a_previous_pin_on_failed_retry(resolver, own, team_cache):
+    _build_lite(own, kind_requires="")
+    _write_helper(team_cache / "skills", "build-lite")
+    team = team_of(team_cache, "skills/build-lite/SKILL.md")
+    graph = _graph(own, team=(team,))
+    resolver.resolve("session", None, factory_graph=graph)
+    previous = files_of(resolver.snapshots / "session")
+    (team_cache / ".git" / "HEAD").write_text("b" * 40 + "\n")
+    with pytest.raises(SkillUnavailable) as moved:
+        resolver.resolve("session", None, factory_graph=graph)
+    assert moved.value.name == "build-lite" and moved.value.layer == "team"
+    assert files_of(resolver.snapshots / "session") == previous
+    assert [path.name for path in resolver.snapshots.iterdir()] == ["session"]
+
+
+def test_snapshot_publish_failure_restores_the_original_legacy_session(resolver, own, monkeypatch):
+    session_id = "legacy session_1.2"
+    graph = _graph(own, kind=None, role="coordinator")
+    resolver.resolve(session_id, None, factory_graph=graph)
+    previous = files_of(resolver.snapshots / session_id)
+    rename = skill_runtime.dir_rename
+
+    def fail_publish(source, source_name, destination, destination_name):
+        if destination_name == session_id and not source_name.endswith(".old"):
+            raise OSError("snapshot publication interrupted")
+        rename(source, source_name, destination, destination_name)
+
+    monkeypatch.setattr(skill_runtime, "dir_rename", fail_publish)
+    with pytest.raises(OSError, match="publication interrupted"):
+        resolver.resolve(session_id, None, factory_graph=graph)
+    assert files_of(resolver.snapshots / session_id) == previous
+    assert [path.name for path in resolver.snapshots.iterdir()] == [session_id]
+
+
+def test_snapshot_name_must_be_one_directory_entry(resolver, own):
+    graph = _graph(own, kind=None, role="coordinator")
+    with pytest.raises(ValueError, match="one direct child"):
+        resolver.resolve("group/session", None, factory_graph=graph)
+    assert list(resolver.snapshots.iterdir()) == []
+
+
+@pytest.mark.parametrize("current", [False, True], ids=["legacy", "current"])
+def test_pinned_page_verifies_each_file_including_the_plugin_payload(resolver, own, current):
+    folder = write(own.root / "coordinator", text=skill_md(name="coordinator", claims="coordinator")).parent
+    (folder / "run").write_text("original")
+    if current:
+        resolver.resolve("session", None, factory_graph=_graph(own, kind=None, role="coordinator"))
+    else:
+        resolver.resolve("session", None, factory_layers=SkillLayers(own=own), factory_skill_names=("coordinator",))
+    snapshot = resolver.snapshots / "session"
+    bundle = resolver.factory_bundle("session")
+    assert bundle.schema_version == (2 if current else 1)
+    page = dict(snapshot=snapshot, bundle=bundle, offset=0, limit=32, namespace_requires=False)
+    assert verified_plugin_page(**page) == bundle_plugin_skills(snapshot=snapshot, bundle=bundle)
+    pinned = snapshot / "coordinator" / "run"
+    if current and os.name != "nt":
+        mode = pinned.stat().st_mode
+        pinned.chmod(mode ^ 0o100)
+        with pytest.raises(ValueError, match="pinned skill files changed"):
+            verified_plugin_page(**page)
+        pinned.chmod(mode)
+    pinned.write_text("edited")
+    with pytest.raises(ValueError, match="pinned skill files changed"):
+        verified_plugin_page(**page)
+
+
+@pytest.mark.parametrize("requirements", [
+    '  cowork.requires: "helper" # local comment',
+    "  cowork.requires: >-\n    helper",
+    "  <<: {cowork.requires: helper}",
+])
+def test_plugin_requirements_preserve_other_yaml_and_line_endings(resolver, own, requirements):
+    label = "coordinator"
+    yaml = ('---\nname: coordinator\ndescription: "Keep my quoting." # untouched\nmetadata:\n'
+            '  cowork.builtin: "coordinator"\n  version: "1.10"\n' + requirements + "\n---\nBody mentions helper.\n")
+    write(own.root / label, text=yaml)
+    (own.root / label / "SKILL.md").write_bytes(yaml.replace("\n", "\r\n").encode())
+    _write_helper(own.root, "helper")
+    graph = _graph(own, kind=None, role=label)
+    resolver.resolve("session", None, factory_graph=graph)
+    bundle = resolver.factory_bundle("session")
+    [plugin] = bundle_plugin_skills(snapshot=resolver.snapshots / "session", bundle=bundle,
+                                   namespace_requires=True, limit=1)
+    assert parse_skill_text(plugin.markdown.replace("\r\n", "\n"), label).metadata["cowork.requires"] == "cowork-factory:helper"
+    assert 'description: "Keep my quoting." # untouched\r\n' in plugin.markdown
+    assert '  version: "1.10"\r\n' in plugin.markdown
+    assert plugin.markdown.endswith("---\r\nBody mentions helper.\r\n")
+
+
+def test_fifth_hop_warns_but_an_alternate_short_path_loads_its_dependencies(own):
+    _build_lite(own, kind_requires="")
+    for name, requires in [("build-lite", "git-hygiene"), ("git-hygiene", "commit-style"), ("commit-style", "d1"),
+                           ("d1", "d2"), ("d2", "d3"), ("d3", "d4"), ("d4", "")]:
+        _write_helper(own.root, name, requires=requires)
+    graph = _graph(own)
+    assert graph.preview.refusal is None
+    assert [w.model_dump() for w in graph.preview.warnings] == [{"code": "skill_depth", "name": "d3", "parent": "build-lite"}]
+    assert "d2" in graph.candidates and "d3" not in graph.candidates
+    _build_lite(own, kind_requires="d2")
+    graph = _graph(own)
+    assert graph.preview.warnings == [] and graph.preview.refusal is None
+    assert {"d2", "d3", "d4"}.issubset(node.name for node in graph.preview.skills)
+
+
+def test_off_for_project_is_distinct_from_absent_and_an_enabled_lower_layer_can_win(own, team_cache):
+    _build_lite(own, kind_requires="")
+    _write_helper(own.root, "build-lite", requires="other-notes")
+    _write_helper(own.root, "other-notes", requires="never-looked-up", projects="billing")
+    graph = _graph(own)
+    assert graph.preview.refusal is None
+    assert [w.model_dump() for w in graph.preview.warnings] == [
+        {"code": "skill_disabled", "name": "other-notes", "parent": "build-lite"},
+    ]
+    assert "never-looked-up" not in graph.candidates
+    _write_helper(team_cache, "other-notes")
+    source = team_of(team_cache, "other-notes/SKILL.md")
+    graph = _graph(own, team=(source,))
+    assert graph.preview.warnings == []
+    winner = next(node for node in graph.preview.skills if node.name == "other-notes")
+    assert (winner.layer, winner.source_name, winner.version) == ("team", "Team standards", REVISION)
+    _write_helper(own.root, "build-lite", requires="team-off")
+    graph = _graph(own, disabled_team_names=frozenset({"team-off"}))
+    assert graph.preview.refusal is None and graph.preview.warnings[0].code == "skill_disabled"
+
+
+def test_visible_shared_helper_requires_transitively_and_own_copy_wins(personal_deployment, monkeypatch, tmp_path):
+    from tests.test_shared_skills import ALICE, BOB, PARTITION_A, SUB_A, _entry, _write_list
+
+    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path / "registry"))
+    get_app_settings.cache_clear()
+    own = SkillService(BOB)
+    _build_lite(own, kind_requires="")
+    _write_helper(own.root, "build-lite", requires="shared-rules")
+    _write_helper(SkillService(ALICE).root, "shared-rules", requires="shared-format")
+    _write_helper(own.root, "shared-format")
+    _write_list([_entry(sub=SUB_A, partition=PARTITION_A, skill="shared-rules")])
+    assert SkillService(LOCAL_SCOPE).shared_with_owner() == {}
+    graph = _graph(own)
+    assert graph.preview.refusal is None
+    assert next(s for s in graph.preview.skills if s.name == "shared-rules").source_name == "Shared with you"
+    assert "shared-format" in graph.candidates
+    _write_helper(own.root, "shared-rules")
+    graph = _graph(own)
+    assert "shared-format" not in graph.candidates
+    assert next(s for s in graph.preview.skills if s.name == "shared-rules").source_name == "Yours"
+
+
+@pytest.mark.parametrize(("harness", "prefix", "budget"), [
+    ("claude_code", "cowork-factory:", 4000), ("codex_engine", "", 8000), ("codex_tab", "", 8000),
+])
+def test_catalog_boundary_uses_characters_and_distinguishes_entry_and_listing(own, harness, prefix, budget):
+    names = ["coordinator", *(f"helper-{index}" for index in range(7))]
+    def write_listing(lengths):
+        for name, length in zip(names, lengths, strict=True):
+            metadata = {"cowork.requires": ", ".join(names[1:])} if name == "coordinator" else {}
+            md = skill_md(name=name, claims="coordinator" if name == "coordinator" else None, metadata=metadata)
+            description = "é" * (length - len(prefix + name + ": "))
+            write(own.root / name, text=md.replace("Their take on it.", description))
+
+    # Seven newlines join eight skills. Every catalog entry is within the single-entry budget.
+    size, remainder = divmod(budget - 7, 8)
+    lengths = [size + (i < remainder) for i in range(8)]
+    write_listing(lengths)
+    graph = _graph(own, kind=None, role="coordinator", harness=harness)
+    assert graph.preview.warnings == []
+    lengths[0] += 1
+    write_listing(lengths)
+    assert [w.code for w in _graph(own, kind=None, role="coordinator", harness=harness).preview.warnings] == ["skill_catalog_budget"]
+    lengths = [1536] + [40] * 7
+    write_listing(lengths)
+    assert _graph(own, kind=None, role="coordinator", harness=harness).preview.warnings == []
+    lengths[0] = 1537
+    write_listing(lengths)
+    assert [w.code for w in _graph(own, kind=None, role="coordinator", harness=harness).preview.warnings] == ["skill_entry_budget"]
+
+
+def test_33_skills_page_from_the_same_bundle(resolver, own):
+    names = [f"lib-{i}" for i in range(32)]
+    write(own.root / "coordinator", text=skill_md(name="coordinator", claims="coordinator", metadata={
+        "cowork.requires": ", ".join(names),
+    }))
+    for name in names:
+        _write_helper(own.root, name)
+    graph = _graph(own, kind=None, role="coordinator")
+    assert graph.preview.warnings == [] and graph.preview.refusal is None
+    resolver.resolve("large", None, factory_graph=graph)
+    bundle = resolver.factory_bundle("large")
+    snapshot = resolver.snapshots / "large"
+    assert [item.name for item in bundle_plugin_skills(snapshot=snapshot, bundle=bundle, limit=32)] == ["coordinator", *names[:-1]]
+    _write_helper(own.root, names[-1], requires="after-launch")
+    (snapshot / names[0] / "SKILL.md").unlink()  # Page 2 must not read a skill from page 1.
+    for _ in range(2):
+        [last] = bundle_plugin_skills(snapshot=snapshot, bundle=bundle, offset=32, limit=32)
+        assert last.name == names[-1] and "after-launch" not in last.markdown
