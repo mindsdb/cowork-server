@@ -213,10 +213,10 @@ async def test_relaunch_preserves_the_previous_conversations_pending_spend(sidec
     async with sidecar() as server:
         await _register(server=server, session=SESSION)
         await _export(server=server, session=SESSION, batch=_batch(start(), completion()))
-    launch(factory_home, model=MODEL)
+    next_launch = launch(factory_home, model=MODEL)
     async with sidecar() as restarted:
-        await _register(server=restarted, session=SESSION)
-        await _export(server=restarted, session=SESSION, batch=_batch(
+        await _register(server=restarted, session=SESSION, launch_seq=next_launch)
+        await _export(server=restarted, session=SESSION, launch_seq=next_launch, batch=_batch(
             _log(name="codex.conversation_starts", **{"conversation.id": next_conversation}),
             completion(**{"conversation.id": next_conversation, "service_tier": "priority"})))
     settle(factory_home)
