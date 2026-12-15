@@ -709,6 +709,15 @@ def _the_same_image_at_its_name(scene: Scene) -> Pick:
     return Pick(folder=scene.notes, listed=tuple(NOTES))
 
 
+def _a_pasted_screenshot_in_the_store(scene: Scene, *, readable: bool) -> Pick:
+    """A pasted screenshot that Cowork's own data folder keeps, readable or locked so the sidecar may not read it, as
+    when someone changed the store's files. The notes repository is picked for the project either way."""
+    path = _a_pasted_screenshot(scene)
+    if not readable:
+        _lock(scene, scene.store.home / "library" / scene.project_id / path, 0o000)
+    return Pick(folder=scene.notes, listed=tuple(NOTES)) if readable else Pick(folder=scene.notes)
+
+
 def _handbook_docs(scene: Scene) -> Path:
     return _docs_of_a_repository_with_a_remote(scene).folder
 
@@ -1337,6 +1346,11 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("another-file-at-a-pasted-screenshots-name", "library_folder_image_exists",
          _save_row(_another_file_at_a_pasted_images_name)), ()),
     (Row("the-same-screenshot-at-its-name", "allow", _save_row(_the_same_image_at_its_name)), ()),
+    # A pasted screenshot that Cowork's own data folder keeps where the sidecar may not read it, beside one it reads.
+    (Row("a-pasted-screenshot-cowork-cant-read-in-its-own-data-folder", "library_folder_images_unreadable",
+         _save_row(lambda scene: _a_pasted_screenshot_in_the_store(scene, readable=False))), (PERMISSION_BITS,)),
+    (Row("a-pasted-screenshot-cowork-reads-in-its-own-data-folder", "allow",
+         _save_row(lambda scene: _a_pasted_screenshot_in_the_store(scene, readable=True))), ()),
     # A project that has a folder beside the same folder saved again and a second project.
     (Row("a-second-folder-for-a-project-that-has-one", "library_folder_already_set",
          _save_row(_a_second_folder_for_a_project_that_has_one)), ()),

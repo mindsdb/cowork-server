@@ -2796,8 +2796,17 @@ def _copy_pasted_image(
     holds the very same bytes with no other name but a staged copy's
     (``_holds_the_image``). Any other entry at the name, there before the
     copy or made while it runs, refuses with
-    ``LibraryError("library_folder_image_exists", path="images/<name>")``."""
-    image = _image_file(folder=source, name=name)
+    ``LibraryError("library_folder_image_exists", path="images/<name>")``.
+    An image, or a folder on the way to it, in the store that the sidecar
+    may not read refuses with
+    ``LibraryError("library_folder_images_unreadable")``, which blames
+    Cowork's own data folder rather than the folder the person picked."""
+    try:
+        image = _image_file(folder=source, name=name)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EPERM):
+            raise LibraryError("library_folder_images_unreadable") from error
+        raise
     if not isinstance(image, bytes) or _holds_the_image(target=target, pinned=pinned, name=name, image=image):
         return None
     try:
@@ -2868,7 +2877,8 @@ def _copy_pasted_images(
     for an ``images/`` the sidecar may not write in
     (``CANNOT_WRITE_IMAGES_FOLDER``). An image the store's ``images/``
     doesn't hold, there or as a regular file, is left out, since a paste
-    stores none through a link."""
+    stores none through a link, and one there the sidecar may not read
+    refuses with ``LibraryError("library_folder_images_unreadable")``."""
     if not names:
         return
     try:

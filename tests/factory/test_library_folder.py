@@ -1853,6 +1853,34 @@ def test_a_save_refuses_an_images_folder_it_cant_copy_pasted_images_into_by_what
     assert no_paste.status_code == 200, no_paste.text
 
 
+@PERMISSION_BITS
+@pytest.mark.parametrize("locked", ["image", "images-folder"])
+def test_a_save_refuses_a_pasted_image_it_cant_read_in_cowork_s_own_data_folder_with_a_refusal_of_its_own(
+    folder_api, factory_home, factory_work_item_project, notes, locked,
+):
+    """A pasted image the Save copies, or the project's ``images/`` that holds it in Cowork's own data folder, is one
+    the sidecar may not read, as when someone changed the store's files. The picked folder is fine, and another folder
+    would fail the same way, so the Save refuses with ``library_folder_images_unreadable``, whose words name Cowork's
+    own data folder, never with a refusal that blames the folder the person picked. The setting stays, and so does the
+    folder as the Save found it."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    shot = _paste(folder_api, page_id=page_id, data=SHOT)
+    image = factory_home.home / "library" / project / shot["path"]
+    held = image if locked == "image" else image.parent
+    before = _tree(folder=notes)
+    held.chmod(0o000)
+
+    try:
+        response = _save(folder_api, project_id=project, folder=notes)
+    finally:
+        held.chmod(0o644 if locked == "image" else 0o755)
+
+    assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_images_unreadable"}})
+    assert _tree(folder=notes) == before
+    assert folder_api.get(_path(project_id=project)).json()["folder"] is None
+
+
 def test_a_save_whose_write_fails_after_the_copy_removes_the_images_it_copied(
     folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
 ):

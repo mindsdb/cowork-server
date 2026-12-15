@@ -274,6 +274,9 @@ LibraryFolderRefusal = Literal[
     # name: another image, a part-written copy, the image with a second name someone made, a link or a folder. The
     # refusal names that path, ``images/<name>``, as ``path``.
     "library_folder_image_exists",
+    # A pasted image the Save copies, or a folder on the way to it, in Cowork's own data folder, where the paste
+    # stored it, is one the sidecar may not read. The picked folder is fine, and another folder fails the same way.
+    "library_folder_images_unreadable",
 ]
 
 #: Why a picked worktrees folder was not saved, for the default in Settings ›

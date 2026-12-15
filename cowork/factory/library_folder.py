@@ -889,7 +889,8 @@ def save_library_folder(
     project's pages, ``library_folder_images_link``,
     ``library_folder_images_not_a_folder``, ``library_folder_image_exists``
     and ``library_folder_images_read_only``, in the order the copy meets
-    them. The walk runs before the write, with no
+    them, beside ``library_folder_images_unreadable`` for an image in the
+    store the sidecar may not read. The walk runs before the write, with no
     lock held; the write checks the setting, the overlaps and the folder's
     own path again under the writer lock, checks that Cowork may add a file
     to the folder and learns how its volume compares names
@@ -955,6 +956,8 @@ def save_library_folder(
                     raise LibraryFolderError(code="library_folder_images_link") from error
                 if error.code == "library_folder_images_not_a_folder":
                     raise LibraryFolderError(code="library_folder_images_not_a_folder") from error
+                if error.code == "library_folder_images_unreadable":
+                    raise LibraryFolderError(code="library_folder_images_unreadable") from error
                 raise
             except OSError as error:
                 refusal = _folder_refusal(error=error, writing=True)
