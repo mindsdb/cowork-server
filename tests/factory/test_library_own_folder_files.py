@@ -2704,6 +2704,59 @@ def test_a_downgrade_killed_while_it_copies_an_image_back_leaves_no_part_of_it_a
     assert sorted(entry.name for entry in store_image.parent.iterdir()) == [store_image.name]
 
 
+#: The documented downgrade, killed (SIGKILL) right after it gave a pasted image's copy back its name by a hard link
+#: to the staged copy, before it unlinked the staged name: the image then has two names in the store's ``images/``.
+DOWNGRADE_KILLED_BETWEEN_AN_IMAGES_LINK_AND_ITS_UNLINK = """
+import os, signal, sys
+
+real_unlink = os.unlink
+
+
+def killed_before_the_staged_name_goes(path, *args, **kwargs):
+    name = os.path.basename(os.fspath(path))
+    if name.endswith(".copy-back") and os.path.lexists(os.path.join(os.path.dirname(path), name[1:-10])):
+        os.kill(os.getpid(), signal.SIGKILL)
+    real_unlink(path, *args, **kwargs)
+
+
+os.unlink = killed_before_the_staged_name_goes
+from alembic.config import main
+
+main(argv=["-c", "cowork/factory/alembic.ini", *sys.argv[1:]], prog="alembic")
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL and hard links on a POSIX volume")
+def test_a_downgrade_killed_between_an_images_link_and_the_unlink_of_its_staged_name_leaves_the_next_one_name(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """The documented downgrade, killed right after it gave a pasted image's copy its name in the store's Library
+    folder by a hard link, and before it unlinked the staged name, leaves the image with a second, hidden name, which
+    the preceding build's image route refuses as a hard link. The same downgrade run again unlinks that staged name, so
+    the image has one name there, and its page shows it in the preceding build."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="plan")
+    pasted = library_files.store_pasted_image(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, data=LARGE_SHOT)
+    store_image = factory_home.home / "library" / project / pasted.path
+    write_path.dispose_engines()
+
+    killed = subprocess.run(
+        [sys.executable, "-c", DOWNGRADE_KILLED_BETWEEN_AN_IMAGES_LINK_AND_ITS_UNLINK, "downgrade",
+         LIBRARY_FOLDER_ROLLBACK],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=120, check=False,
+        env={**os.environ, "DATABASE_URI": db_uri},
+    )
+
+    assert killed.returncode == -signal.SIGKILL, killed.stdout + killed.stderr
+    assert (store_image.read_bytes(), store_image.stat().st_nlink) == (LARGE_SHOT, 2)
+    rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
+    assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
+    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert sorted(entry.name for entry in store_image.parent.iterdir()) == [store_image.name]
+    assert (store_image.read_bytes(), store_image.stat().st_nlink) == (LARGE_SHOT, 1)
+
+
 def test_the_downgrade_names_each_pasted_image_it_cant_copy_back_and_goes_on(
     factory_home, factory_work_item_project, tmp_path,
 ):

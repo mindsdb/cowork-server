@@ -28,6 +28,7 @@ from cowork.common.paths import (
     dir_rmdir,
     dir_scandir,
     dir_unlink,
+    dir_unlink_staged_links,
     dir_utime,
     file_identity,
     is_child_name,
@@ -2738,14 +2739,19 @@ def _image_file(*, folder: LibraryFolder, name: str) -> FileRead:
     )
 
 
-def _holds_the_image(*, target: LibraryFolder, name: str, image: bytes) -> bool:
-    """Whether ``name`` in ``target`` holds ``image``: False for a name no
-    entry has, True for a regular file of the very same bytes, as an earlier
-    Save's copy leaves it. Any other entry refuses with
-    ``LibraryError("library_folder_image_exists", path="images/<name>")``: a
-    different image, a part-written copy, as a crash inside an in-place
-    write leaves it, a link, a folder, or a file the sidecar may not read.
-    Nothing on disk tells a part-written copy from a person's file, so
+def _holds_the_image(*, target: LibraryFolder, pinned: PinnedDir, name: str, image: bytes) -> bool:
+    """Whether ``name`` in ``target``, which ``pinned`` holds open, holds
+    ``image``: False for a name no entry has, True for a regular file of the
+    very same bytes with no other name, as an earlier Save's copy leaves it.
+    A copy that a crash or a quit cut short between its publish, a hard link,
+    and the unlink of its staged name leaves that staged name as the image's
+    second name, which the image route refuses (``read_artifact_file_entry``),
+    so the staged name goes first (``dir_unlink_staged_links``). Any other
+    entry refuses with ``LibraryError("library_folder_image_exists",
+    path="images/<name>")``: a different image, a part-written copy, as a
+    crash inside an in-place write leaves it, the very image with a second
+    name of someone else's, a link, a folder, or a file the sidecar may not
+    read. Nothing on disk tells a part-written copy from a person's file, so
     neither is replaced."""
     try:
         held = _image_file(folder=target, name=name)
@@ -2755,7 +2761,7 @@ def _holds_the_image(*, target: LibraryFolder, name: str, image: bytes) -> bool:
         held = "not_regular"
     if held == "missing":
         return False
-    if held == image:
+    if held == image and dir_unlink_staged_links(pinned, name) == 1:
         return True
     raise LibraryError("library_folder_image_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}")
 
@@ -2774,16 +2780,17 @@ def _copy_pasted_image(
     None when it copies nothing: for a name gone meanwhile, a link, a file
     over ``LIBRARY_MAX_FILE_BYTES`` or anything else but a regular file,
     none of which a paste makes, and for a name in ``target`` that already
-    holds the very same bytes (``_holds_the_image``). Any other entry at the
-    name, there before the copy or made while it runs, refuses with
+    holds the very same bytes with no other name but a staged copy's
+    (``_holds_the_image``). Any other entry at the name, there before the
+    copy or made while it runs, refuses with
     ``LibraryError("library_folder_image_exists", path="images/<name>")``."""
     image = _image_file(folder=source, name=name)
-    if not isinstance(image, bytes) or _holds_the_image(target=target, name=name, image=image):
+    if not isinstance(image, bytes) or _holds_the_image(target=target, pinned=pinned, name=name, image=image):
         return None
     try:
         dir_atomic_write(pinned, name, content=image, mode=_NEW_FOLDER_FILE_MODE, create_only=True)
     except FileExistsError:
-        if _holds_the_image(target=target, name=name, image=image):
+        if _holds_the_image(target=target, pinned=pinned, name=name, image=image):
             return None
         raise LibraryError("library_folder_image_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}") from None
     return file_identity(dir_lstat(pinned, name))
@@ -2829,8 +2836,9 @@ def _copy_pasted_images(
     (``IMAGE_ID``) counts, and each copy is published whole, only where no
     entry has its name (``_copy_pasted_image``). A
     regular file there that holds the very same bytes counts as copied, as
-    an earlier Save's copy or one from before a rollback does, and any other
-    entry at the name refuses with
+    an earlier Save's copy or one from before a rollback does, once a staged
+    name a Save cut short left as its second name is unlinked
+    (``_holds_the_image``), and any other entry at the name refuses with
     ``LibraryError("library_folder_image_exists", path="images/<name>")``,
     as a different file or a part-written one at a page's path refuses. The
     images stay in the store's Library folder, as the pages' files do.

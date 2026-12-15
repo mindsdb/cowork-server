@@ -642,6 +642,30 @@ def is_staged_copy(entry: str, *, of: str) -> bool:
     return entry.startswith(prefix) and _STAGED_COPY_SUFFIX.fullmatch(entry, len(prefix)) is not None
 
 
+def dir_unlink_staged_links(d: PinnedDir, name: str) -> int:
+    """Unlink each staged copy of the child *name* (``is_staged_copy``) that
+    is a second name of the very file *name* holds, as a crash between
+    ``dir_atomic_write``'s exclusive publish, a hard link, and its unlink of
+    the staged name leaves it, and return how many names that file has then.
+    A staged copy counts only while it and *name* each have a second name and
+    ``os.path.samestat`` holds, since a volume that reports one inode number
+    for every file reads any two files as one. Any other name of the file,
+    such as a hard link someone made elsewhere, stays."""
+    held = dir_lstat(d, name)
+    if held.st_nlink < 2:
+        return held.st_nlink
+    with dir_scandir(d) as entries:
+        staged = [entry.name for entry in entries if is_staged_copy(entry.name, of=name)]
+    for entry in staged:
+        try:
+            found = dir_lstat(d, entry)
+        except FileNotFoundError:
+            continue
+        if found.st_nlink > 1 and os.path.samestat(held, found):
+            dir_unlink(d, entry)
+    return dir_lstat(d, name).st_nlink
+
+
 def dir_atomic_write(
     d: PinnedDir, name: str, *, content: bytes, mode: int | None = None, create_only: bool = False,
     before_replace: Callable[[], None] | None = None,

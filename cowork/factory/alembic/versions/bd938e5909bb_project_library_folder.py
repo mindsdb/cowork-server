@@ -568,6 +568,19 @@ def _staged_image(name: str) -> str:
     return f".{name}.copy-back"
 
 
+def _unlink_second_name(*, path: Path, of: Path) -> None:
+    """Unlink ``path`` while it is a second name of the very file at ``of``:
+    both have a second name and ``os.path.samestat`` holds, since a volume
+    that reports one inode number for every file reads any two files as
+    one."""
+    try:
+        held, found = os.lstat(of), os.lstat(path)
+    except FileNotFoundError:
+        return
+    if held.st_nlink > 1 and found.st_nlink > 1 and os.path.samestat(held, found):
+        os.unlink(path)
+
+
 def _copy_back_image(*, source: Path, target: Path, name: str) -> bool:
     """Copy the pasted image ``name`` in ``source`` to ``name`` in
     ``target``, whole: to its hidden staged name first, private as the
@@ -575,12 +588,17 @@ def _copy_back_image(*, source: Path, target: Path, name: str) -> bool:
     ``name`` only while no entry has it (``_publish``), so a copy cut short
     by a crash or a quit never shows under the image's name. A regular file
     at ``name`` that holds the very same bytes (``_same_bytes``) counts as
-    copied, such as the image a paste stored before the project's Save.
-    Returns False, and copies nothing, for any other entry at ``name``,
-    which stays as it is: a different image, or a part-written copy, as a
-    crash inside an in-place copy leaves it on a volume with no hard link."""
+    copied, such as the image a paste stored before the project's Save. A
+    downgrade that a crash or a quit cut short between ``_publish``'s hard
+    link and its unlink of the staged name leaves that name as the image's
+    second name, which the preceding build's image route refuses, so a run
+    again unlinks it (``_unlink_second_name``). Returns False, and copies
+    nothing, for any other entry at ``name``, which stays as it is: a
+    different image, or a part-written copy, as a crash inside an in-place
+    copy leaves it on a volume with no hard link."""
     staged = target / _staged_image(name)
     if _there(target / name):
+        _unlink_second_name(path=staged, of=target / name)
         return _same_bytes(aside=source / name, other=target / name)
     with suppress(FileNotFoundError):
         os.unlink(staged)

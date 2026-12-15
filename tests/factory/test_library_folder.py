@@ -1645,6 +1645,82 @@ def test_a_save_killed_while_it_copies_an_image_leaves_no_part_of_it_and_the_nex
     assert (factory_home.home / "library" / project / shot["path"]).read_bytes() == LARGE_SHOT
 
 
+#: The Save, run as the sidecar runs it, killed (SIGKILL) right after it published a pasted image's copy by a hard
+#: link to its staged copy, before it unlinked the staged name: the image then has two names in ``images/``.
+SAVE_KILLED_BETWEEN_AN_IMAGES_LINK_AND_ITS_UNLINK = """
+import os, signal, sys
+from uuid import UUID
+
+import cowork.server  # every model, as the sidecar has them
+from cowork.common import paths
+from cowork.factory.library_folder import save_library_folder
+
+real_unlink = paths.dir_unlink
+
+
+def killed_before_the_staged_name_goes(d, name):
+    if d.path.name == "images" and name.startswith(".cowork-"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    real_unlink(d, name)
+
+
+paths.dir_unlink = killed_before_the_staged_name_goes
+save_library_folder(db_uri=sys.argv[1], owner_user_id=sys.argv[2], project_id=UUID(sys.argv[3]), picked=sys.argv[4])
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL and hard links on a POSIX volume")
+def test_a_save_killed_between_an_images_link_and_the_unlink_of_its_staged_name_leaves_the_next_save_one_name(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A Save killed right after it published a pasted image by a hard link to its staged copy, and before it
+    unlinked the staged name, leaves the whole image with a second, hidden name, which the image route refuses as a
+    hard link. The person saves the same folder again: the Save unlinks Cowork's own staged name, so the image has one
+    name, and its page shows it."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    shot = _paste(folder_api, page_id=page_id, data=LARGE_SHOT)
+    write_path.dispose_engines()
+
+    killed = subprocess.run(
+        [sys.executable, "-c", SAVE_KILLED_BETWEEN_AN_IMAGES_LINK_AND_ITS_UNLINK, db_uri, OWNER, project, str(notes)],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=120, check=False,
+    )
+
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    image = notes / shot["path"]
+    assert (image.read_bytes(), image.stat().st_nlink) == (LARGE_SHOT, 2)
+    again = _save(folder_api, project_id=project, folder=notes)
+    assert again.status_code == 200, again.text
+    assert sorted(entry.name for entry in image.parent.iterdir()) == [image.name]
+    assert image.stat().st_nlink == 1
+    shown = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/files/{shot['path']}")
+    assert (shown.status_code, shown.content) == (200, LARGE_SHOT)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="hard links on a POSIX volume")
+def test_a_save_refuses_a_pasted_images_very_bytes_with_a_second_name_of_someone_elses(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A file under a pasted image's name that holds its very bytes but has a second name Cowork didn't make, such as
+    a hard link the person keeps elsewhere in the folder, refuses the Save with ``library_folder_image_exists`` and
+    its path, since the image route refuses a file with a second name, and the Save unlinks neither name."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    shot = _paste(folder_api, page_id=page_id, data=SHOT)
+    image = _put(folder=notes, path=shot["path"], body=SHOT)
+    os.link(image, notes / "kept.png")
+    before = _tree(folder=notes)
+
+    response = _save(folder_api, project_id=project, folder=notes)
+
+    assert (response.status_code, response.json()) == (
+        409, {"detail": {"error": "library_folder_image_exists", "path": shot["path"]}},
+    )
+    assert _tree(folder=notes) == before
+    assert image.stat().st_nlink == 2
+
+
 @pytest.mark.parametrize("held", [
     pytest.param("file", id="file"),
     pytest.param("link", id="link", marks=POSIX_ONLY),
