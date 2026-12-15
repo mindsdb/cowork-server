@@ -241,6 +241,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_claude_unkeyed_tool_counts",
     "factory_measurement_tool_observations",
     "factory_turn_rollups",
+    "factory_plan_estimates",
     "factory_run_rollups",
     "factory_model_first_use",
     "factory_subagent_rollups",
@@ -469,6 +470,8 @@ class SessionDeletion(BaseModel):
     #: The work items whose rollups the caller recounts once, after every
     #: session of its delete (``_delete_sessions``).
     work_item_ids: frozenset[str] = frozenset()
+    #: Only the run's attributed item can lose part of its Close snapshot.
+    deleted_run_item_id: str | None = None
 
     @property
     def deleted_anything(self) -> bool:
@@ -580,7 +583,8 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
             work_item_id=record.work_item_id, started_at=record.started_at, repo=record.repo, branch=record.branch,
             confirmed_worktrees=record.confirmed_worktrees,
         )
-    work_item_ids = {measurement_work_item_id(session=session, session_id=session_id)}
+    deleted_run_item_id = measurement_work_item_id(session=session, session_id=session_id)
+    work_item_ids = {deleted_run_item_id}
     if record is not None:
         work_item_ids.add(record.work_item_id)
     launch_state = last_launch_state_in_transaction(session=session, session_id=session_id)
@@ -723,6 +727,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
         deleted_rows=deleted, deleted_events=deleted_events,
         closed_launch_seq=closed_launch.seq if closed_launch is not None else None,
         work_item_ids=frozenset(work_item_ids - {None}),
+        deleted_run_item_id=deleted_run_item_id,
     )
 
 
@@ -754,6 +759,9 @@ def _only_the_seed_left(
         if rows.table.name == "factory_mindshub_reads":
             # A reseeded mark is empty. A new Claude proxy visit records its billing identity there.
             where = sa.and_(where, rows.table.c.claude_proxy_origin.is_not(None))
+        elif rows.table.name == "factory_run_rollups":
+            # A Close after a live reseed may have frozen a new contribution, even zero.
+            where = sa.and_(where, rows.table.c.work_item_close_seconds.is_not(None))
         elif rows.table.name in _SEEDED_TABLES:
             continue
         checks.append(sa.select(sa.literal(1)).select_from(rows.table).where(where))
@@ -1340,8 +1348,9 @@ def _delete_sessions(*, session: Session, user_id: str, session_ids: Sequence[st
         deletion = delete_session_records(session=session, session_id=session_id, user_id=user_id)
         if deletion is not None:
             deletions.append(deletion)
+    deleted_run_items = {deletion.deleted_run_item_id for deletion in deletions}
     for work_item_id in sorted(set().union(*(deletion.work_item_ids for deletion in deletions))):
-        rebuild_work_item_rollup(session=session, work_item_id=work_item_id)
+        rebuild_work_item_rollup(session=session, work_item_id=work_item_id, deleted_run=work_item_id in deleted_run_items)
     return deletions
 
 

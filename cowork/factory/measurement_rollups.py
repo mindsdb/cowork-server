@@ -116,7 +116,7 @@ def ensure_session_rollups(*, session: Session, session_id: str) -> None:
     )
 
 
-def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
+def rebuild_work_item_rollup(*, session: Session, work_item_id: str, deleted_run: bool = True) -> None:
     """Recount a work item's totals and its item slices from the run rollups it still has.
 
     A records delete calls this once per work item, after it removed the
@@ -126,8 +126,8 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     ``outcome`` and ``finished_at`` stay as stored. The PR
     projection and the work item lifecycle write them, independent of which runs survive.
     The first surviving estimate replaces a deleted estimate in the ratio.
-    Took stays the snapshot written at Close. With no run left the counters
-    go to zero and the row stays, so a later pull request read still finds it.
+    Took sums the surviving runs' contributions frozen at Close. With no
+    such contribution left the snapshot becomes unavailable.
     The totals go in last, through
     ``update_work_item_rollup``, so a closed item's cost line is saved again
     from the recounted rollup.
@@ -140,10 +140,14 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     if item is None:
         return
     runs, record = tables.runs, FactorySessionRecordRow
+    history = tables.estimates
+    first_in_run = (sa.select(history.c.value).where(history.c.session_id == runs.c.session_id)
+                    .order_by(history.c.id).limit(1).scalar_subquery())
     contributors = session.execute(
         sa.select(
-            runs.c.working_seconds, runs.c.waiting_on_person_seconds, runs.c.usd_priced, runs.c.unpriced_requests,
-            runs.c.interventions, runs.c.findings, runs.c.estimates, record.redo_of, record.started_at,
+            runs.c.working_seconds, runs.c.work_item_close_seconds, runs.c.waiting_on_person_seconds,
+            runs.c.usd_priced, runs.c.unpriced_requests,
+            runs.c.interventions, runs.c.findings, first_in_run.label("first_estimate"), record.redo_of, record.started_at,
         )
         .join(record, col(record.session_id) == runs.c.session_id)
         .where(runs.c.work_item_id == work_item_id)
@@ -169,19 +173,27 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     if contributors:
         values["started_at"] = min(run.started_at for run in contributors)
         values["awaiting_first_session"] = False
-    first_estimates = [run.estimates[0] for run in contributors if run.estimates]
+    took = item.took_hours
+    if deleted_run and took is not None:
+        # NULL includes reseeded runs, runs attached after Close, and older
+        # snapshots whose per-run contributions were never recorded.
+        frozen = [run.work_item_close_seconds for run in contributors if run.work_item_close_seconds is not None]
+        took = sum(frozen) / 3600 if frozen else None
+        values["took_hours"] = took
+    first_estimates = [run.first_estimate for run in contributors if run.first_estimate is not None]
+    first = Estimate.model_validate(item.first_estimate) if item.first_estimate else None
     if item.first_estimate not in first_estimates:
         first = min((Estimate.model_validate(raw) for raw in first_estimates),
                     key=lambda estimate: (estimate.at, estimate.session_id), default=None)
-        values.update(first_estimate=first.model_dump(mode="json") if first else None,
-                      estimate_ratio=_ratio(first, item.took_hours))
+        values["first_estimate"] = first.model_dump(mode="json") if first else None
+    values["estimate_ratio"] = _ratio(first, took)
 
     slices = tables.slices
     session.execute(sa.delete(slices).filter_by(**_scope("item", work_item_id)))
     run_slice = slices.alias("run_slice")
     dimensions = ["maker", "model", "effort"]
     # The generated usd_list follows from the copied counters and is never written.
-    counters = [column.name for column in slices.c if not column.primary_key and column.computed is None]
+    counters = _slice_counters()
     totals = (
         sa.select(
             sa.literal("item"), sa.literal(work_item_id), sa.literal(-1),
@@ -194,6 +206,52 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str) -> None:
     )
     session.execute(sa.insert(slices).from_select(["scope", "scope_id", "turn_index", *dimensions, *counters], totals))
     update_work_item_rollup(session=session, work_item_id=work_item_id, values=values)
+
+
+def _slice_counters() -> list[str]:
+    return [column.name for column in tables.slices.c if not column.primary_key and column.computed is None]
+
+
+def attach_run_to_work_item(*, session: Session, session_id: str, item: FactoryWorkItemRow) -> None:
+    """Credit only this previously unassigned run, including the slices measured before it joined."""
+    runs, slices = tables.runs, tables.slices
+    counters = ("working_seconds", "waiting_on_person_seconds", "usd_priced", "unpriced_requests")
+    run = session.execute(
+        sa.update(runs).where(runs.c.session_id == session_id, runs.c.work_item_id.is_(None))
+        .values(work_item_id=item.id).returning(*(runs.c[key] for key in counters), runs.c.interventions, runs.c.findings)
+    ).mappings().one_or_none()
+    if run is None:
+        return
+    record = session.get(FactorySessionRecordRow, session_id)
+    ensure_work_item_rollup(session=session, work_item_id=item.id, work_kind=item.work_kind, started_at=record.started_at,
+                            sources=[SourceLink.model_validate(raw) for raw in item.sources], awaiting_first_session=True)
+    totals = _one(session, tables.items, work_item_id=item.id)
+    counts = {key: run[key] for key in counters}
+    counts["redos"] = int(record.redo_of is not None)
+    values: dict[str, Any] = {
+        "started_at": record.started_at if totals.awaiting_first_session else min(record.started_at, totals.started_at),
+        "awaiting_first_session": False,
+        "interventions": _plus(totals.interventions, run.interventions),
+    }
+    if run.findings is not None:
+        counts["finding_reports"] = 1
+        values["findings"] = _plus(totals.findings or {}, run.findings)
+    if totals.first_estimate is None:
+        values["first_estimate"] = session.scalar(sa.select(tables.estimates.c.value).filter_by(session_id=session_id)
+                                                 .order_by(tables.estimates.c.id).limit(1))
+        if values["first_estimate"] is not None:
+            values["estimate_ratio"] = _ratio(Estimate.model_validate(values["first_estimate"]), totals.took_hours)
+
+    slice_counts = _slice_counters()
+    dimensions = ("maker", "model", "effort")
+    source = sa.select(sa.literal("item"), sa.literal(item.id), slices.c.turn_index,
+                       *(slices.c[name] for name in (*dimensions, *slice_counts))).filter_by(**_scope("run", session_id))
+    copied = insert(slices).from_select(["scope", "scope_id", "turn_index", *dimensions, *slice_counts], source)
+    session.execute(copied.on_conflict_do_update(
+        index_elements=list(slices.primary_key.columns),
+        set_={name: slices.c[name] + copied.excluded[name] for name in slice_counts},
+    ))
+    update_work_item_rollup(session=session, work_item_id=item.id, counts=counts, values=values)
 
 
 def recover_unassigned_runs(*, db_uri: str) -> None:
@@ -218,7 +276,8 @@ def recover_unassigned_runs(*, db_uri: str) -> None:
             row = session.get(item, item_id)
             ensure_work_item_rollup(session=session, work_item_id=item_id, work_kind=row.work_kind, started_at=row.created_at,
                                     sources=[SourceLink.model_validate(raw) for raw in row.sources])
-            rebuild_work_item_rollup(session=session, work_item_id=item_id)
+            # All runs are attached before rebuilding a closed item's saved cost line once.
+            rebuild_work_item_rollup(session=session, work_item_id=item_id, deleted_run=False)
 
 
 def _ensure_turn(session: Session, session_id: str, turn_index: int):
@@ -245,6 +304,25 @@ def _ratio(first: Estimate | None, took: float | None) -> float | None:
     return estimate_ratio(basis=first.basis, high_hours=first.high_hours, took_hours=took)
 
 
+def _freeze_close_seconds(session: Session, work_item_id: str) -> float:
+    """Replace each open turn's provisional request credit with its measured working time."""
+    runs, turns, clocks = tables.runs, tables.turns, MeasurementClock.__table__
+    open_turns = clocks.outerjoin(turns, sa.and_(
+        clocks.c.session_id == turns.c.session_id, clocks.c.turn_index == turns.c.turn_index,
+    ))
+    # A late ask can reclassify already-credited work as waiting, so the
+    # correction can be negative, just as it is when the turn ends.
+    correction = (
+        sa.select(sa.func.sum(clocks.c.working - sa.func.coalesce(turns.c.working_seconds, 0)))
+        .select_from(open_turns).where(clocks.c.session_id == runs.c.session_id, clocks.c.ended_at.is_(None))
+        .correlate(runs).scalar_subquery()
+    )
+    seconds = sa.func.max(0, runs.c.working_seconds + sa.func.coalesce(correction, 0))
+    frozen = session.scalars(sa.update(runs).where(runs.c.work_item_id == work_item_id)
+                             .values(work_item_close_seconds=seconds).returning(runs.c.work_item_close_seconds))
+    return sum(frozen, 0.0)
+
+
 def set_work_item_outcome(
     *, session: Session, work_item_id: str, outcome: str | None, finished_at: datetime | None,
     closed_as_done: bool | None = None,
@@ -253,7 +331,12 @@ def set_work_item_outcome(
     values: dict[str, Any] = {"outcome": outcome, "finished_at": finished_at}
     if closed_as_done is not None:
         row = _one(session, tables.items, work_item_id=work_item_id)
-        took = row.working_hours if closed_as_done else None
+        took = None
+        if closed_as_done:
+            took = _freeze_close_seconds(session, work_item_id) / 3600
+        else:
+            session.execute(sa.update(tables.runs).filter_by(work_item_id=work_item_id)
+                            .values(work_item_close_seconds=None))
         first = Estimate.model_validate(row.first_estimate) if row.first_estimate else None
         values.update(took_hours=took, estimate_ratio=_ratio(first, took))
     update_work_item_rollup(session=session, work_item_id=work_item_id, values=values)
@@ -576,6 +659,8 @@ def get_run_rollup(*, session: Session, session_id: str) -> RunRollup | None:
     )
     return RunRollup(
         **_fields(RunRollup, row),
+        estimates=list(session.scalars(sa.select(tables.estimates.c.value).filter_by(session_id=session_id)
+                                      .order_by(tables.estimates.c.id))),
         slices=_slices(session, _scope("run", session_id)),
         subagents=[_dimension(SubagentUse, group) for group in session.execute(groups).mappings()],
     )

@@ -139,7 +139,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         repositories[repo.work_item_id].append(repo)
     rollups = {
         key: {"outcome": outcome or "open", "finished_at": finished_at, "took_hours": took,
-              "first_estimate_high_hours": high}
+              "first_estimate_high_hours": high if took is not None else None}
         for key, outcome, finished_at, took, high in session.execute(
             select(totals.items.c.work_item_id, totals.items.c.outcome, totals.items.c.finished_at,
                    totals.items.c.took_hours, totals.items.c.first_estimate["high_hours"].as_float())

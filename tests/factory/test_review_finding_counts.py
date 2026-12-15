@@ -49,6 +49,8 @@ async def test_only_an_accepted_review_handoff_contributes_once(caller, factory_
     item, token = start_agent(caller=caller, project=factory_work_item_project, role=role, session_id="first")
     wrong_target = await mcp.library_call(client, token, "step_done", next="build", summary="Rejected", findings=COUNTS)
     assert wrong_target == "invalid_argument"
+    missing = await mcp.library_call(client, token, "step_done", next=None, summary="Reviewed")
+    assert missing == "invalid_argument: Include findings with raised, confirmed and refuted counts, even when zero."
     assert read_session_record(db_uri=scope.db_uri, session_id="first").findings is None
 
     # Another review already contributed its own report to this work item.
@@ -65,6 +67,25 @@ async def test_only_an_accepted_review_handoff_contributes_once(caller, factory_
         assert get_work_item_rollup(session=db, work_item_id=item.id).findings.model_dump() == {
             "raised": 5, "confirmed": 3, "refuted": 2,
         }
+
+
+@pytest.mark.parametrize("role", ["review", "pr_review"])
+async def test_older_receipt_accepts_one_missing_report(caller, factory_work_item_project, role):
+    scope, _, client = caller
+    item, token = start_agent(caller=caller, project=factory_work_item_project, role=role, session_id="writer")
+    args = {"summary": "All checked", "next": None}
+    receipt = await mcp.library_call(client, token, "step_done", **args, findings=ZERO)
+    assert "gate_ask_id" in receipt
+    # Older sidecars could commit the receipt before the agent supplied its counts.
+    with write_transaction(db_uri=scope.db_uri) as db:
+        record = db.get(FactorySessionRecordRow, "writer")
+        record.findings = None
+        sync_session_findings(session=db, record=record)
+    for counts in (COUNTS, ZERO):
+        assert await mcp.library_call(client, token, "step_done", **args, findings=counts) == receipt
+    assert read_session_record(db_uri=scope.db_uri, session_id="writer").findings.model_dump() == COUNTS
+    with read_transaction(db_uri=scope.db_uri) as db:
+        assert get_work_item_rollup(session=db, work_item_id=item.id).findings.model_dump() == COUNTS
 
 
 @pytest.mark.parametrize(("role", "next_agent", "expected"), [("build", "review", None), ("review", None, ZERO)])

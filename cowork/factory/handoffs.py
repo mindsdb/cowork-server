@@ -814,14 +814,17 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
             raise HandoffError("wrong_agent")
         result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],
                                        scope=scope, args=args)
-        if (notification and args.agent_step is None and args.findings is not None
-                and scope.flow_agent in {"review", "pr_review"}):
+        if args.agent_step is None and scope.flow_agent in {"review", "pr_review"}:
+            if notification and args.findings is None:
+                raise HandoffError("invalid_argument", hint="Include findings with raised, confirmed and refuted counts, even when zero.")
             record = db.get(FactorySessionRecordRow, session_id)
             if record is None:
                 raise HandoffError("unknown_session")
-            record.findings = args.findings.model_dump()
-            record.record_version += 1
-            sync_session_findings(session=db, record=record)
+            # An older receipt can be missing counts. Fill it once while the caller still owns the handoff.
+            if args.findings is not None and (notification or record.findings is None):
+                record.findings = args.findings.model_dump()
+                record.record_version += 1
+                sync_session_findings(session=db, record=record)
         saved_page = None
         if notification and item.flow_step == "start_work" and args.agent_step == "sign_off" and args.summary:
             ask = db.get(AskRow, result["gate_ask_id"])

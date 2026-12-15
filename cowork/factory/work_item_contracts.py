@@ -184,7 +184,7 @@ class WorkItem(WorkItemFields):
     pending_close: Literal["merge", "cleanup"] | None = None
     outcome: Literal["open", "accepted", "abandoned", "merged", "combined"] = "open"
     finished_at: AwareDatetime | None = None
-    #: The Done row reads these from the work item's measurement rollup.
+    #: The Done row's measured time and first upper bound appear together at Close and clear on Reopen.
     took_hours: float | None = Field(default=None, ge=0)
     first_estimate_high_hours: float | None = Field(default=None, ge=0)
 

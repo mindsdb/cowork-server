@@ -58,6 +58,7 @@ from sqlmodel import col, select
 import cowork
 from cowork.capability_tokens import SessionScope, mint
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GoCheckAnswer, GoCheckRequest, StartHarness
+from cowork.factory.handoffs import StepDoneInput
 from cowork.factory.launches import GoRefused, use_go_in_transaction
 from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.session_launches import active_launch_in_transaction
@@ -621,6 +622,10 @@ class Trace:
 
     async def step_done(self, agent: AgentHandle, **arguments) -> dict | None:
         _, _, client = self.bench.caller
+        # The saved base predates review counts. Send the complete handoff each checkout accepts.
+        if (agent.scope.flow_agent in {"review", "pr_review"} and "agent_step" not in arguments
+                and "findings" in StepDoneInput.model_fields):
+            arguments["findings"] = {"raised": 0, "confirmed": 0, "refuted": 0}
         answer = await mcp.library_call(client, agent.token, "step_done", **arguments)
         if isinstance(answer, str):
             code, _, hint = answer.partition(": ")

@@ -109,12 +109,16 @@ RESERVED_KINDS = ("answer", "resume", "context", "state", "log", "source", "read
 EXPECTED_PAGE_KINDS = (set(WRITABLE_KINDS) | set(RESERVED_KINDS)) - {"prompt"}
 
 
-def launch(scope, session_id, name, *, source="launcher"):
+def launch(scope, session_id, name, *, source="launcher", with_record=False):
+    record = {}
+    if with_record:
+        pick = events.HarnessPick(harness=scope.harness, mode="manual")
+        record = {"launch": launch_pick(launched=pick), "started_by": "user"}
     return append_event(db_uri=scope.db_uri, event=events.SessionLaunching(
         user_id=scope.user_id, project_id=scope.project_id, session_id=session_id,
         work_item_id=scope.work_item_id, harness=scope.harness, source=source,
         data=events.SessionLaunchingData(name=name, mode="manual", flow_agent=scope.flow_agent,
-                                         launch_mode=scope.launch_mode),
+                                         launch_mode=scope.launch_mode, **record),
     ))
 
 
@@ -166,9 +170,9 @@ async def library_call(client, token, tool, **arguments):
     return payload
 
 
-def agent_token(scope, session_id, **fields):
+def agent_token(scope, session_id, *, with_record=False, **fields):
     scope = replace(scope, **fields)
-    seq = launch(scope, session_id, session_id).row.seq
+    seq = launch(scope, session_id, session_id, with_record=with_record).row.seq
     return capability_tokens.mint(purpose="mcp", session_id=session_id, scope=replace(scope, launch_seq=seq))
 
 

@@ -12,7 +12,7 @@ from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, redact_text
 from cowork.factory import measurement_rollup_tables as tables
 from cowork.factory.measurement_contracts import Duration, Estimate, EstimateBasis
 from cowork.factory.models import FactorySessionRecordRow, FactoryWorkItemMember, FactoryWorkItemRow
-from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, SourceLink
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES
 from cowork.factory.write_path import write_transaction
 
 
@@ -55,9 +55,7 @@ def plan_estimate_text(*, session: Session, session_id: str, scope: SessionScope
 
 
 def store_estimate(*, scope: SessionScope, session_id: str, args: EstimateInput) -> None:
-    from cowork.factory.measurement_rollups import (
-        ensure_work_item_rollup, rebuild_work_item_rollup, update_work_item_rollup,
-    )
+    from cowork.factory.measurement_rollups import attach_run_to_work_item, update_work_item_rollup
     from cowork.factory.session_launches import active_launch_in_transaction
     from cowork.factory.session_rows import read_session_row_in_transaction
 
@@ -68,20 +66,20 @@ def store_estimate(*, scope: SessionScope, session_id: str, args: EstimateInput)
         member = _member(session=session, session_id=session_id, scope=scope)
         if member is None:
             raise EstimateRefusal("not_your_work_item")
-        started_at = session.scalar(select(FactorySessionRecordRow.started_at).where(
+        record_id = session.scalar(select(FactorySessionRecordRow.session_id).where(
             FactorySessionRecordRow.session_id == session_id, FactorySessionRecordRow.work_item_id == member.work_item_id,
             FactorySessionRecordRow.user_id == scope.user_id, FactorySessionRecordRow.project_id == scope.project_id,
         ))
         row = read_session_row_in_transaction(session=session, user_id=scope.user_id, project_id=scope.project_id,
                                               session_id=session_id)
-        if started_at is None or row is None:
+        if record_id is None or row is None:
             raise EstimateRefusal("unknown_session")
         estimate = Estimate(
             session_id=session_id, work_item_id=member.work_item_id, low_hours=args.low_hours, high_hours=args.high_hours,
             basis=args.basis, by="agent", model=row.pick.model, effort=row.pick.effort, at=datetime.now(UTC),
         )
         runs = tables.runs
-        run = session.execute(sa.select(runs.c.work_item_id, runs.c.estimates).filter_by(session_id=session_id)).one()
+        run = session.execute(sa.select(runs.c.work_item_id).filter_by(session_id=session_id)).one()
         if run.work_item_id is not None and run.work_item_id != member.work_item_id:
             raise EstimateRefusal("not_your_work_item")
         item = session.get(FactoryWorkItemRow, member.work_item_id)
@@ -89,16 +87,8 @@ def store_estimate(*, scope: SessionScope, session_id: str, args: EstimateInput)
             raise EstimateRefusal("not_open")
         member.estimate_text = redact_text(args.text)[:MAX_SANITIZED_STRING_CHARS]
         value = estimate.model_dump(mode="json")
-        session.execute(sa.update(runs).filter_by(session_id=session_id).values(
-            estimates=[*run.estimates, value], work_item_id=member.work_item_id,
-        ))
+        session.execute(sa.insert(tables.estimates).values(session_id=session_id, value=value))
         if run.work_item_id is None:
-            # A hosted writer can join at spawn, after its launch created an unassigned run. Its earlier
-            # turns now belong to this item too, so recount the contributions when attaching the run.
-            ensure_work_item_rollup(
-                session=session, work_item_id=item.id, work_kind=item.work_kind, started_at=started_at,
-                sources=[SourceLink.model_validate(source) for source in item.sources],
-            )
-            rebuild_work_item_rollup(session=session, work_item_id=item.id)
+            attach_run_to_work_item(session=session, session_id=session_id, item=item)
         elif session.scalar(sa.select(tables.items.c.first_estimate).filter_by(work_item_id=member.work_item_id)) is None:
             update_work_item_rollup(session=session, work_item_id=member.work_item_id, values={"first_estimate": value})
