@@ -33,7 +33,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 SessionId = Annotated[str, Field(min_length=1, max_length=STOP_SESSION_ID_MAX_CHARS)]
 AttemptId = Annotated[str, Field(min_length=1, max_length=128)]
-StopHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
+StopHarness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
 #: Who asked for a Stop, as its ``stop.requested`` event's source says: the window for the user's Stop, the sidecar
 #: for a Stop it asks for itself, such as stopping an idle agent whose branch folders another agent takes.
 StopRequester = Literal["window", "sidecar"]
