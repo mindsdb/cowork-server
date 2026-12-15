@@ -57,14 +57,26 @@ class _Elapsed:
     cpu: float = 0.0
 
 
-@contextmanager
-def _measured() -> Iterator[_Elapsed]:
-    """Measure the wall time and this process's CPU time of the block."""
-    elapsed = _Elapsed()
-    wall, cpu = time.monotonic(), time.process_time()
-    yield elapsed
-    elapsed.wall = time.monotonic() - wall
-    elapsed.cpu = time.process_time() - cpu
+@pytest.fixture
+def count_times(monkeypatch) -> list[_Elapsed]:
+    """The wall time and the CPU time of each page count, in the count's own thread.
+
+    Thread CPU time leaves out every other thread of the worker process, and
+    the garbage an earlier test left for this one to collect, which a slow
+    runner can turn into seconds of process CPU time.
+    """
+    times: list[_Elapsed] = []
+    count_pages = render_pdf_client._count_pages
+
+    def timed_count_pages(*, pdf: bytes, max_pages: int, deadline: float) -> int:
+        wall, cpu = time.monotonic(), time.thread_time()
+        try:
+            return count_pages(pdf=pdf, max_pages=max_pages, deadline=deadline)
+        finally:
+            times.append(_Elapsed(wall=time.monotonic() - wall, cpu=time.thread_time() - cpu))
+
+    monkeypatch.setattr(render_pdf_client, "_count_pages", timed_count_pages)
+    return times
 
 
 # Read once, before any test lowers it.
@@ -74,10 +86,10 @@ PAGE_COUNT_CAP = render_pdf_client.PAGE_COUNT_SECONDS
 def _assert_the_count_stopped_in_time(elapsed: _Elapsed) -> None:
     """A page count that misses its stop keeps parsing until its own cap.
 
-    That work shows as this process's CPU time, so the CPU bound catches it on
-    any machine. A loaded runner can stall the whole process for seconds,
-    which adds wall time but no CPU time, so the wall bound is the count's
-    cap: an answer that waits that long waited for the count's thread.
+    That work shows as the count thread's CPU time, so the CPU bound catches
+    it on any machine. A loaded runner can stall the whole process for
+    seconds, which adds wall time but no CPU time, so the wall bound is the
+    count's cap.
 
     An idle wait adds no CPU time either, so these bounds pass a count whose
     thread holds ``_READ_LOCK`` idle for up to the cap after its stop. The 2 s
@@ -286,13 +298,14 @@ def _zeros(*, count: int) -> str:
     return "0 " * count
 
 
-def _one_long_node() -> bytes:
-    """A page-tree node in an object stream with three million entries.
+def _long_count() -> bytes:
+    """Sixty objects in one object stream, each a 100,000-entry array.
 
-    pypdf parses them in one call: seconds of work on a fast machine, and
-    about 6 MB inflated, under the inflate cap.
+    That is the most entries pypdf's ``array_maximum_element_count`` lets an
+    array hold, and pypdf parses every object in the stream in one call: over
+    ten seconds of counting on a fast machine when nothing stops it.
     """
-    return _packed_pdf(kids=1, body=f"<< /Type /Pages /Kids [{_zeros(count=3_000_000)}] >>")
+    return _packed_pdf(kids=60, body=f"<< /Type /Page /Junk [{_zeros(count=100_000)}] >>")
 
 
 CATALOG = "<< /Type /Catalog /Pages 2 0 R >>"
@@ -665,35 +678,27 @@ async def test_an_answer_whose_parsing_runs_past_the_budget_answers_504():
     await _render_once_the_worker_is_free()
 
 
-async def test_a_page_count_past_the_budget_answers_504():
-    pdf = _one_long_node()
-
-    with _measured() as elapsed:
-        assert await _status(client=_client(handler=_answering(pdf=pdf), timeout_seconds=0.3)) == 504
-    _assert_the_count_stopped_in_time(elapsed)
+async def test_a_page_count_past_the_budget_answers_504(count_times):
+    assert await _status(client=_client(handler=_answering(pdf=_long_count()), timeout_seconds=0.3)) == 504
     await _render_once_the_worker_is_free()
+    _assert_the_count_stopped_in_time(count_times[0])
 
 
-async def test_a_page_count_left_running_past_the_budget_stops_with_it():
-    # Sixty objects in one object stream, each a 100,000-entry parse. pypdf
-    # parses every object in the stream in one call: seconds of work.
-    pdf = _packed_pdf(kids=60, body=f"<< /Type /Page /Junk [{_zeros(count=100_000)}] >>")
-
-    assert await _status(client=_client(handler=_answering(pdf=pdf), timeout_seconds=0.3)) == 504
+async def test_a_page_count_left_running_past_the_budget_stops_with_it(count_times):
+    assert await _status(client=_client(handler=_answering(pdf=_long_count()), timeout_seconds=0.3)) == 504
     # The next export waits for that count's thread, which stopped inside
     # pypdf at the deadline instead of finishing the stream.
-    with _measured() as elapsed:
-        await _render_once_the_worker_is_free()
-    _assert_the_count_stopped_in_time(elapsed)
+    waited = time.monotonic()
+    await _render_once_the_worker_is_free()
+    assert time.monotonic() - waited < PAGE_COUNT_CAP
+    _assert_the_count_stopped_in_time(count_times[0])
 
 
-async def test_a_page_count_over_its_own_time_answers_502(monkeypatch):
+async def test_a_page_count_over_its_own_time_answers_502(monkeypatch, count_times):
     monkeypatch.setattr(render_pdf_client, "PAGE_COUNT_SECONDS", 0.3)
-    pdf = _one_long_node()
 
-    with _measured() as elapsed:
-        assert await _status(client=_client(handler=_answering(pdf=pdf))) == 502
-    _assert_the_count_stopped_in_time(elapsed)
+    assert await _status(client=_client(handler=_answering(pdf=_long_count()))) == 502
+    _assert_the_count_stopped_in_time(count_times[0])
 
 
 def _stop_as_the_hook_comes_off(*, stop_at: float) -> Callable[[FrameType, str, object], None]:
@@ -791,16 +796,16 @@ def test_the_page_count_hook_never_stops_pypdf_once_its_code_ran(event):
     assert render_pdf_client._stop_after(stop_at=-math.inf)(pypdf_frame, event, None) is None
 
 
-def test_a_page_count_stops_inside_one_long_pypdf_loop():
+def test_a_page_count_stops_inside_one_long_pypdf_loop(count_times):
     # pypdf reads a literal string byte by byte in one function that starts no
     # other pypdf function: seconds of work for a 16 MB string.
     catalog = "<< /Type /Catalog /Pages 2 0 R /X (" + "x" * 16_000_000 + ") >>"
     pdf = _pdf(catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", PAGE)
 
-    with _measured() as elapsed, pytest.raises(RenderPdfFailed) as failure:
+    with pytest.raises(RenderPdfFailed) as failure:
         render_pdf_client._count_pages(pdf=pdf, max_pages=500, deadline=time.monotonic() + 0.3)
     assert failure.value.status == 504
-    _assert_the_count_stopped_in_time(elapsed)
+    _assert_the_count_stopped_in_time(count_times[0])
 
 
 async def test_a_page_count_left_running_holds_off_the_next_export(monkeypatch):

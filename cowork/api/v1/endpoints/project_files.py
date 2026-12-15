@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Annotated, Any, BinaryIO, NamedTuple
 from uuid import UUID
 
+from anton.core.artifacts import staging_contract as sc
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -86,6 +87,8 @@ from cowork.schemas.sharepoint import (
     SharePointImportResponse,
     SharePointSkippedItem,
 )
+from cowork.services.artifact_ownership import project_root_source
+from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifact_owner
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
@@ -102,6 +105,7 @@ from cowork.services.connectors.sharepoint import (
     SharePointErrorKind,
 )
 from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
+from cowork.services.upload_types import UnsupportedFileType, check_text, checked_upload
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
 from cowork.services.shared_resources import (
@@ -724,8 +728,6 @@ def _require_workspace_access(target: Path, base: Path, scoped: ScopedSession) -
         raise HTTPException(status_code=404, detail="File not found")
 
 
-_ARTIFACTS_ROOT = (".anton", "artifacts")
-
 ArtifactLocation = tuple[tuple[str, ...], str]
 
 
@@ -745,98 +747,27 @@ def _artifact_location(parts: tuple[str, ...]) -> ArtifactLocation | None:
             return None
         prefix = parts[:2]
     rest = parts[len(prefix):]
-    if len(rest) < 3 or tuple(rest[:2]) != _ARTIFACTS_ROOT:
+    if len(rest) < 3 or tuple(rest[:2]) != _ARTIFACTS_SUBPATH:
         return None
     return (*prefix, *rest[:2]), rest[2]
 
 
-class _ArtifactOwnerClaim(NamedTuple):
-    """An owner row a PUT recorded for a new artifact folder."""
-
-    source: Any
-    name: str
-    folder: Path
-
-
-def _require_artifact_file_owner(
-    project_name: str,
-    path: _ValidatedProjectPath,
-    scoped: ScopedSession,
-    principal: Principal | None,
-    *,
-    deleting: bool,
-) -> _ArtifactOwnerClaim | None:
-    """In org mode a project's shared artifacts tree holds every member's
-    artifacts, so a generic write or delete there gets the artifact API's
-    answer: only the artifact's owner, plus an org admin deleting one nobody
-    is recorded as owning. A write that starts a new artifact folder records
-    the writer as its owner and returns the claim, which the caller releases
-    if the write fails (_release_artifact_owner_claim). A new loose file in
-    the root records no owner. An artifact kept "Only me" from the caller is
-    not found. Desktop has one user; nothing changes there.
-
-    The claim is taken before the write, not after, so that of two members
-    starting the same folder at once the loser is refused before any of its
-    bytes land in the winner's folder.
-
-    Conversation roots need nothing more: their artifacts' owner is the
-    conversation's creator, the only member _require_workspace_path lets in.
-    """
+def _require_artifact_not_hidden_for_mutation(
+    project_name: str, path: _ValidatedProjectPath, scoped: ScopedSession
+) -> None:
+    """404, as for a missing file, when a PUT or DELETE targets an artifact
+    another member kept "Only me", so the generic routes don't confirm that
+    it exists. Runs before _require_artifact_owner_for_mutation, which then
+    decides everything else. Conversation roots are their creator's alone
+    already (_require_workspace_path)."""
     if not scoped.scope.org_mode:
-        return None
+        return
     location = _artifact_location(path.parts)
     if location is None or location[0][0] == CONVERSATIONS_DIRNAME:
-        return None
-    from cowork.services.artifact_ownership import (
-        project_root_source,
-        record_artifact_owner,
-        resolve_artifact_owner,
-    )
-    from cowork.services.artifact_permissions import (
-        _OWNER_ONLY,
-        may_delete_ownerless_artifact,
-        require_artifact_owner,
-    )
-
-    root_parts, name = location
-    project = _project_for_name(project_name, scoped)
-    base = Path(project.path)
+        return
+    base = Path(_project_for_name(project_name, scoped).path)
     if _owner_only_hidden_folders(base, {location}, scoped):
         raise HTTPException(status_code=404, detail="File not found")
-    source = project_root_source(project)
-    target = base.joinpath(*root_parts, name)
-    if not deleting and not os.path.lexists(target):
-        if len(path.parts) == len(root_parts) + 1:
-            return None
-        winner = record_artifact_owner(
-            scoped, project.id, name, scoped.scope.user_id, action="create"
-        )
-        if winner != scoped.scope.user_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_ONLY)
-        return _ArtifactOwnerClaim(source=source, name=name, folder=target)
-    resolution = resolve_artifact_owner(scoped, source, name)
-    if deleting and may_delete_ownerless_artifact(
-        scoped, source, name, principal, resolution=resolution
-    ):
-        return None
-    require_artifact_owner(scoped, source, name, resolution=resolution)
-    return None
-
-
-def _release_artifact_owner_claim(
-    scoped: ScopedSession, claim: _ArtifactOwnerClaim | None
-) -> None:
-    """Drop the owner row a failed PUT recorded, unless the folder exists
-    after all, so no owner is left holding a name with nothing on disk.
-    Best-effort: the PUT's own error is what the caller raises."""
-    if claim is None or os.path.lexists(claim.folder):
-        return
-    from cowork.services.artifact_ownership import forget_artifact_owner
-
-    try:
-        forget_artifact_owner(scoped, claim.source, claim.name, actor_id=scoped.scope.user_id)
-    except Exception:
-        logger.exception("artifact owner claim release failed name=%s", claim.name)
 
 
 def _owner_only_hidden_folders(
@@ -880,7 +811,9 @@ def _owner_only_hidden_in_root(
         try:
             names = {entry.name for entry in os.scandir(base.joinpath(*root_parts))}
         except OSError:
-            names = set()
+            # Check this row alone and cache nothing: a partial set would let
+            # the root's other hidden folders through.
+            return bool(_owner_only_hidden_folders(base, {location}, scoped))
         names.add(name)
         hidden = {
             hidden_name
@@ -931,7 +864,9 @@ async def _authorize_artifact_file_mutation(
             return
         parts = parts[2:]
     artifact_root = (".anton", "artifacts")
-    if parts[:2] == artifact_root or parts == artifact_root[:1]:
+    # A turn adopts what its conversation's staging folder holds as new artifacts.
+    staging_root = tuple(sc.STAGING_RELPATH.split("/"))
+    if parts[:2] == artifact_root or parts == artifact_root[:1] or parts[:2] == staging_root:
         await require_product_permission(scope, "artifact.manage")
 
 
@@ -971,6 +906,38 @@ def _require_canonical_workspace(path: _ValidatedProjectPath, scoped: ScopedSess
         return  # not a conversation workspace: a shared project folder
     if workspace_conversation_id(parts[1]) is None:
         raise HTTPException(status_code=404, detail="File not found")
+
+
+_ARTIFACTS_ROOT_REFUSED = "Only an artifact's owner can change files in the artifacts folder"
+
+
+def _require_artifact_owner_for_mutation(
+    path: _ValidatedProjectPath, scoped: ScopedSession, project_name: str
+) -> None:
+    """In org mode, a path at or below `.anton/artifacts/<slug>` changes
+    only for that artifact's owner, as in the artifact routes. Every other
+    spelling or entry of the root is refused: nobody owns it, and a file
+    planted there could stand in for the root. A conversation's legacy root
+    is its creator's alone already (_require_workspace_path)."""
+    parts = path.parts
+    if not scoped.scope.org_mode or parts[0] == CONVERSATIONS_DIRNAME:
+        return
+    folded = tuple(part.casefold() for part in parts)
+    in_root = folded[:2] == _ARTIFACTS_SUBPATH or folded == _ARTIFACTS_SUBPATH[:1]
+    if not in_root:
+        return
+    if parts[:2] != _ARTIFACTS_SUBPATH or len(parts) < 3 or parts[2].startswith("."):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ARTIFACTS_ROOT_REFUSED)
+    # The owner is looked up by the folder's name on disk, never by the request's
+    # text, so an unknown name from a request writes nothing to the owner log.
+    try:
+        with _opened_selected_project_directory(project_name, scoped) as directory:
+            with _opened_existing_project_entry(directory, parts[:3]) as (_, slug):
+                pass
+    except OSError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_UNKNOWN) from None
+    project = _project_for_name(project_name, scoped)
+    require_artifact_owner(scoped, project_root_source(project), slug)
 
 
 @contextmanager
@@ -2109,6 +2076,21 @@ def _forget_artifact_folder_delete(scoped: ScopedSession, *, project_name: str, 
     _record_folder_time(scoped, project=project, folder=folder)
 
 
+def _check_written_type(path: _ValidatedProjectPath, content: str) -> None:
+    """415 for a text write the upload allowlist refuses (an .svg name, a NUL).
+    Artifact folders are exempt: they hold agent-made pages and assets, SVG
+    included, which this route may rewrite."""
+    parts = path.parts
+    if parts[0] == CONVERSATIONS_DIRNAME:
+        parts = parts[2:]
+    if parts[:2] == _ARTIFACTS_SUBPATH:
+        return
+    try:
+        check_text(path.parts[-1], content.encode("utf-8", "surrogatepass"))
+    except UnsupportedFileType as exc:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=exc.detail) from exc
+
+
 @router.put(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileWriteResponse,
@@ -2123,6 +2105,7 @@ async def write_project_file(
     principal: Principal | None = Depends(get_principal),
 ):
     from cowork.services.content_safety import check_content
+    _check_written_type(path, req.content or "")
     await check_content(req.content, purpose='input', scope=scope)
     return await run_efs_unit(
         partial(_write_project_file, project_name=project_name, path=path, req=req, principal=principal), scope=scope
@@ -2147,15 +2130,13 @@ def _write_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_not_hidden_for_mutation(project_name, path, scoped)
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     body = req.content or ""
     encoded = body.encode("utf-8")
     if len(encoded) > TEXT_MAX_BYTES:
         raise HTTPException(status_code=413, detail="Content exceeds 2 MiB cap")
-    # After the refusals that need no owner, so a refused write records none.
-    owner_claim = _require_artifact_file_owner(
-        project_name, path, scoped, principal, deleting=False
-    )
 
     instructions_context: _InstructionsWriteContext | None = None
     if is_instructions_path:
@@ -2235,7 +2216,6 @@ def _write_project_file(
         # The selector only chooses an already-pinned scoped project handle.
         st = _write_project_bytes(project_name, path, encoded, scoped)
     except (OSError, ValueError):
-        _release_artifact_owner_claim(scoped, owner_claim)
         if instructions_context is not None:
             _compensate_instruction_write(
                 instructions_context,
@@ -2245,7 +2225,6 @@ def _write_project_file(
             )
         raise HTTPException(status_code=404, detail="File not found")
     except Exception:
-        _release_artifact_owner_claim(scoped, owner_claim)
         if instructions_context is not None:
             _compensate_instruction_write(
                 instructions_context,
@@ -2371,9 +2350,13 @@ def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[Up
                 continue
             try:
                 written = _write_bytes_at_project_root(
-                    root=directory, path=_ValidatedProjectPath((safe_name,)), source=upload.file
+                    root=directory,
+                    path=_ValidatedProjectPath((safe_name,)),
+                    source=checked_upload(upload.file, safe_name),
                 )
                 results.append(ProjectUploadResult(name=safe_name, ok=True, size=written.st_size))
+            except UnsupportedFileType as exc:
+                results.append(ProjectUploadResult(name=safe_name, ok=False, error=exc.detail))
             except Exception as exc:
                 logger.error("Failed to write file %s: %s", safe_name, exc)
                 results.append(ProjectUploadResult(name=safe_name, ok=False, error="File write failed"))
@@ -2575,7 +2558,6 @@ def _delete_project_file(
     principal: Principal | None,
 ):
     _require_workspace_path(path, scoped)
-    _require_artifact_file_owner(project_name, path, scoped, principal, deleting=True)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
     )
@@ -2584,6 +2566,8 @@ def _delete_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_not_hidden_for_mutation(project_name, path, scoped)
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     instructions_context: _InstructionsDeleteContext | None = None
     if is_instructions_path:

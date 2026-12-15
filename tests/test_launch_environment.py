@@ -81,6 +81,35 @@ def test_the_scrub_moves_only_its_prefixes(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("desktop_handoff", [False, True])
+def test_connector_secrets_remain_available_to_settings_but_not_desktop_children(monkeypatch, desktop_handoff):
+    from cowork.common.settings.app_settings import OAuthSettings
+
+    # Derive the names independently of the scrub list so a new connector
+    # secret must be covered before the settings change can pass this test.
+    fields = [name for name in OAuthSettings.model_fields if name.endswith("_client_secret")]
+    fields.append("google_picker_api_key")
+    # Let monkeypatch restore every name the real scrub may remove. Check
+    # case-insensitive settings names as well as the packaged spelling.
+    for name in list(os.environ):
+        if name.startswith(launch_environment.SCRUBBED_PREFIXES) or name.lower() in fields:
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(launch_environment, "_captured", MappingProxyType({}))
+    for index, field in enumerate(fields):
+        monkeypatch.setenv(field if index % 2 else field.upper(), f"fixture-{index}")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid")
+    scrub_launch_environment(desktop_handoff=desktop_handoff)
+    settings = OAuthSettings(_env_file=None)
+    for index, field in enumerate(fields):
+        assert getattr(settings, field) == f"fixture-{index}"
+
+    # Inspect only the presence of the synthetic keys in a real child.
+    check = "import json, os, sys; print(json.dumps(sorted(set(map(str.lower, os.environ)) & set(sys.argv[1:]))))"
+    inherited = json.loads(subprocess.check_output([sys.executable, "-c", check, *fields], text=True))
+    assert sorted(inherited) == ([] if desktop_handoff else sorted(fields))
+    assert os.environ["HTTPS_PROXY"] == "http://proxy.invalid"
+
+
 class TestRuntimeReaders:
     """Each reader that runs after the scrub, given only the captured value."""
 
@@ -282,6 +311,18 @@ _RAW_READS_ALLOWED: Mapping[_RawRead, str] = {
     ),
     _RawRead("cowork/common/settings/app_settings.py", "get_export_pdf_settings", _WHOLE_ENVIRONMENT): (
         "reads the two PDF variables once: lru_cache holds the result, and cli.main calls it before the scrub"
+    ),
+    _RawRead("cowork/coding/project_workspaces.py", "ProjectCommandRunner.run", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "GitRunner.run", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "WorkspaceManager._run_sandboxed_git_step", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
+    ),
+    _RawRead("cowork/coding/workspace.py", "WorkspaceManager._status_lines", _WHOLE_ENVIRONMENT): (
+        "hands it to check_sandbox.check_environment, which keeps only platform and proxy names"
     ),
     _RawRead("cowork/coding/runtime_worker.py", "main", "COWORK_RUNTIME_SERVER"): (
         "the cowork-code-runtime command's own process, which never scrubs"
@@ -559,7 +600,7 @@ import cowork
 from cowork import cli
 cli.main()
 from cowork.common.paths import cowork_home
-from cowork.common.settings.app_settings import CodingSettings
+from cowork.common.settings.app_settings import CodingSettings, OAuthSettings
 child = subprocess.run(
     [sys.executable, "-c", "import json, os; print(json.dumps(sorted(os.environ)))"],
     capture_output=True, text=True, check=True,
@@ -570,6 +611,8 @@ print("RESULT" + json.dumps({
     "child": [name for name in child_names if name.startswith(("COWORK_", "MINDSHUB_"))],
     "anton_own": os.environ.get("ANTON_PROBE_MARKER"),
     "anton_child": "ANTON_PROBE_MARKER" in child_names,
+    "connector_child": "GITHUB_CLIENT_SECRET" in child_names,
+    "connector_works": OAuthSettings().github_client_secret == "fixture-connector",
     "home": str(cowork_home()),
     "coding_dir": CodingSettings().root_dir,
     "package": cowork.__file__,
@@ -577,7 +620,8 @@ print("RESULT" + json.dumps({
 """
 
 
-def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tmp_path):
+@pytest.mark.parametrize("desktop_handoff", [False, True])
+def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tmp_path, desktop_handoff):
     """cowork.cli.main with uvicorn stubbed out: the server's own environment,
     and a process it starts afterwards, hold none of its variables, anton's
     stay, and the server still reads the values it started with."""
@@ -591,10 +635,15 @@ def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tm
         "COWORK_CODING_DIR": str(tmp_path / "org" / "coding"),
         "MINDSHUB_PROBE_MARKER": "fake-mindshub",
         "ANTON_PROBE_MARKER": "fake-anton",
+        "GITHUB_CLIENT_SECRET": "fixture-connector",
     })
+    from tests._launch_handoff import GOOD
+
     env.pop("COWORK_APP_SECRET_STDIN", None)
+    if desktop_handoff:
+        env.update(COWORK_APP_SECRET_STDIN="2", COWORK_REQUIRE_AUTH="true", COWORK_TENANCY_MODE="local")
     result = subprocess.run(
-        [sys.executable, "-c", _LAUNCH],
+        [sys.executable, "-c", _LAUNCH], input=json.dumps(GOOD) + "\n" if desktop_handoff else None,
         capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60, check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -605,6 +654,8 @@ def test_a_local_launch_leaves_no_cowork_or_mindshub_variable_to_its_children(tm
     assert seen["own"] == []
     assert seen["child"] == []
     assert seen["anton_own"] == "fake-anton"
+    assert seen["connector_child"] is (not desktop_handoff)
+    assert seen["connector_works"] is True
     assert seen["anton_child"] is True
     assert seen["home"] == str(tmp_path / "home")
     assert seen["coding_dir"] == str(tmp_path / "org" / "coding")
