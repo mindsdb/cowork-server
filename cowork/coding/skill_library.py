@@ -318,8 +318,8 @@ class SkillLibraryService:
         """What ``source_id``'s update changes: the diff of its files from the applied revision to the one its last
         refresh fetched. Git's own rendering stays out (``--no-ext-diff``, ``--no-textconv``, ``--no-color``), so the
         patch shows the bytes a Project reads once it applies the update. Raises ``KeyError`` for an unknown source,
-        ``ValueError`` for a catalogue the store can't read, and ``WorkspaceError`` when the source's clone is
-        unavailable or git can't diff the two revisions."""
+        ``OSError`` for a catalogue the store can't open, ``ValueError`` for one it can't parse, and ``WorkspaceError``
+        when the source's clone is unavailable or git can't diff the two revisions."""
         source = self.store.get(source_id)
         if source.applied_revision == source.available_revision:
             return SourceUpdatePatch(source=source, patch="", truncated=False)

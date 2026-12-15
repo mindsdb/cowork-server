@@ -28,6 +28,7 @@ import logging
 import sys
 import time
 from collections.abc import Collection
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -206,22 +207,41 @@ def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
 def project_skill_layers(
     *, session: Session, project: Project | None, library: SkillLibraryService | None = None,
 ) -> SkillLayers:
-    """The layers above the built-in for an agent in ``project``, or in a new Project when it is None: the
-    operator's managed skills, less the ones the desktop user turned off for themselves, as chat leaves them out,
-    and, where the server serves one desktop user, that user's own skills in Cowork's Skills library, which a
-    skill's ``projects`` limits by the Project's name, as in chat, and the team's Git skill sources switched on for
-    the Project (``team_layer_sources``, which reads them through ``library``). Org mode reserves the packaged
-    slugs, so no store of a user's joins there, and has no one person whose switches apply. With no Project, only
-    a skill that no ``projects`` limits joins, and no team source does."""
+    """The layers above the built-in for an agent in ``project`` (``with_project``), or in a new Project when it is
+    None (``new_project_skill_layers``)."""
+    layers = new_project_skill_layers(session=session)
+    if project is None:
+        return layers
+    return with_project(layers, session=session, project=project, library=library)
+
+
+def new_project_skill_layers(*, session: Session) -> SkillLayers:
+    """The layers above the built-in for an agent in a new Project, which every Project's layers start from
+    (``with_project``): the operator's managed skills, less the ones the desktop user turned off for themselves, as
+    chat leaves them out, and, where the server serves one desktop user, that user's own skills in Cowork's Skills
+    library. Org mode reserves the packaged slugs, so no store of a user's joins there, and has no one person whose
+    switches apply. With no Project, only a skill that no ``projects`` limits joins, and no team source does."""
     local = not tenant_scope_required()
     folder = managed_folder()
     off = off_for_me(ScopedSession(session, LOCAL_SCOPE)) if local and folder is not None else frozenset()
     return SkillLayers(
         managed=ManagedLayer.read(root=folder.skills_dir, off=off) if folder is not None else None,
         own=SkillService(LOCAL_SCOPE) if local else None,
-        project_name=project.name if project is not None else None,
+    )
+
+
+def with_project(
+    layers: SkillLayers, *, session: Session, project: Project, library: SkillLibraryService | None = None,
+) -> SkillLayers:
+    """A new Project's ``layers`` (``new_project_skill_layers``) with ``project``'s name, which a skill's ``projects``
+    limits it by, as in chat, and, where the server serves one desktop user, the team's Git skill sources switched on
+    for ``project`` (``team_layer_sources``, which reads them through ``library``). A read of many Projects builds
+    ``layers`` once and passes it to each."""
+    return replace(
+        layers,
+        project_name=project.name,
         team=team_layer_sources(session=session, project=project, library=library)
-        if local and project is not None else (),
+        if not tenant_scope_required() else (),
     )
 
 

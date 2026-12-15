@@ -2,6 +2,7 @@
 (``GET FACTORY_SKILL_LAYERS_PATH``), and what a team Git skill source's fetched update changes
 (``GET FACTORY_SKILL_SOURCE_UPDATE_PATH``)."""
 
+import errno
 from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
@@ -10,10 +11,11 @@ import pytest
 from sqlmodel import Session, SQLModel
 
 from cowork.coding.project_store import CodeProjectStore
-from cowork.coding.skill_layers import shipped_candidate
+from cowork.coding.skill_layers import ManagedLayer, shipped_candidate
 from cowork.coding.skill_library import DIFF_MAX_CHARS, SkillLibraryService
 from cowork.coding.skill_models import TeamSkillSource
 from cowork.coding.skill_runtime import _remove_folder
+from cowork.coding.skill_source_store import SkillSourceStore
 from cowork.coding.workspace import GitRunner
 from cowork.common.paths import desktop_coding_root
 from cowork.db import scoped
@@ -28,6 +30,7 @@ from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_SKILL_SLUGS, KIN
 from cowork.migrations import seed_builtin_skills
 from cowork.models.skill_user_setting import SkillUserSetting
 from cowork.services.projects import COMPARISON_SANDBOX_PREFIX
+from cowork.services.skill_user_settings import off_for_me
 from cowork.services.skills import BUILTIN_SKILLS_DIR, SkillService
 from tests.factory.test_launch_go import BEARER, _client, store  # noqa: F401 - the fixture
 from tests.test_coding_skill_library import git, repository
@@ -201,6 +204,35 @@ async def test_a_managed_skill_wins_over_yours(store, projects, managed_dir):  #
         }
 
 
+async def test_the_managed_skills_and_your_switches_are_read_once_for_every_project(
+    store, projects, team, managed_dir, monkeypatch,  # noqa: F811
+):
+    """A new Project's layers are the same for every Project, so the read builds them once
+    (``launches.new_project_skill_layers``), and each Project's answer adds its name and team sources to them."""
+    SQLModel.metadata.create_all(db_session.get_engine(store.db_uri), tables=[SkillUserSetting.__table__])
+    write_skill(managed_dir.skills_dir / NAME, text=skill_md(body="The operator's Build.", metadata='  version: "3"\n'))
+    reads: list[Path] = []
+    switches: list[object] = []
+    read = ManagedLayer.read
+
+    def counted_read(*, root: Path, off: frozenset[str] = frozenset()) -> ManagedLayer:
+        reads.append(root)
+        return read(root=root, off=off)
+
+    def counted_off_for_me(session) -> frozenset[str]:
+        switches.append(session)
+        return off_for_me(session)
+
+    monkeypatch.setattr(ManagedLayer, "read", staticmethod(counted_read))
+    monkeypatch.setattr(launches, "off_for_me", counted_off_for_me)
+    answer = await read_layers()
+    assert len(answer["projects"]) == 3
+    for project in [answer["default"], *answer["projects"]]:
+        assert project["skills"][NAME]["layer"] == "managed"
+    assert by_name(answer)["auth"]["skills"][NAME]["replaced"] == ["team", "built_in"]
+    assert (len(reads), len(switches)) == (1, 1)
+
+
 async def test_a_skill_that_cant_be_read_answers_its_layer_as_unavailable(store, projects, team):  # noqa: F811
     """Its layer holds the name but can't be read, so a go there is refused rather than fall to a lower layer."""
     clone = Path(team.record().cache_path)
@@ -314,6 +346,28 @@ async def test_the_update_read_of_an_unknown_or_unavailable_source(team):
 
     team.library.store.path.write_text('{"schema_version": 2, "items": []}\n', encoding="utf-8")
     assert await read_update(team.source_id) == (409, {"detail": "team_sources_unreadable"})
+
+
+async def test_the_update_read_of_a_catalog_the_server_cant_open_answers_it_unreadable(team, caplog):
+    """As a go reads it (``launches.team_layer_sources``). A folder where the catalog should be can't be opened:
+    POSIX raises ``IsADirectoryError`` and Windows ``PermissionError``, each an ``OSError``."""
+    catalog = team.library.store.path
+    catalog.unlink()
+    catalog.mkdir()
+    assert await read_update(team.source_id) == (409, {"detail": "team_sources_unreadable"})
+    [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_team_sources_unreadable"]
+    assert logged.source_id == team.source_id
+    assert logged.error_class in {"IsADirectoryError", "PermissionError"}
+
+
+async def test_the_update_read_leaves_the_servers_own_exhaustion_its_error(team, monkeypatch):
+    def exhausted(self) -> list[TeamSkillSource]:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(SkillSourceStore, "_read", exhausted)
+    with pytest.raises(OSError) as raised:
+        await read_update(team.source_id)
+    assert raised.value.errno == errno.EMFILE
 
 
 async def test_a_recorded_revision_that_reads_as_an_option_is_refused_and_writes_nothing(team, tmp_path, monkeypatch):

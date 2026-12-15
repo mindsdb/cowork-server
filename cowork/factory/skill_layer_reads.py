@@ -1,6 +1,6 @@
 """Which layer each Factory skill comes from, for a new Project and for each Project. The layers resolve as a launch
-resolves them (``skill_layers.layer_candidates`` over ``launches.project_skill_layers``), but nothing is copied into a
-snapshot or bundled."""
+resolves them (``skill_layers.layer_candidates`` over ``launches.new_project_skill_layers`` and
+``launches.with_project``), but nothing is copied into a snapshot or bundled."""
 
 from uuid import UUID
 
@@ -15,7 +15,7 @@ from cowork.coding.skill_layers import (
 )
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory.launches import TeamSourcesUnreadable, project_skill_layers
+from cowork.factory.launches import TeamSourcesUnreadable, new_project_skill_layers, with_project
 from cowork.factory.skill_layer_contract import (
     FactorySkillLayers,
     SkillLayerAnswer,
@@ -38,27 +38,34 @@ def read_skill_layers(*, session: Session, library: SkillLibraryService, project
         projects = [project for project in projects if project.id == project_id]
         if not projects:
             raise ProjectNotFoundError("Project not found")
-    # The packaged skills are the same for every Project, so each is read once.
+    # The packaged skills, the managed skills and the person's own switches are the same for every Project, so each
+    # is read once.
     built_ins = {
         slug: shipped_candidate(name=slug, folder=BUILTIN_SKILLS_DIR / slug) for slug in sorted(FACTORY_SKILL_SLUGS)
     }
+    new_project = new_project_skill_layers(session=session)
     return FactorySkillLayers(
         kinds=KIND_SKILLS,
         agents=AGENT_SKILLS,
-        default=_answer(session=session, project=None, library=library, built_ins=built_ins),
+        default=_answer(session=session, project=None, new_project=new_project, library=library, built_ins=built_ins),
         projects=[
-            _answer(session=session, project=project, library=library, built_ins=built_ins) for project in projects
+            _answer(session=session, project=project, new_project=new_project, library=library, built_ins=built_ins)
+            for project in projects
         ],
     )
 
 
 def _answer(
-    *, session: Session, project: Project | None, library: SkillLibraryService, built_ins: dict[str, LayerCandidate],
+    *, session: Session, project: Project | None, new_project: SkillLayers, library: SkillLibraryService,
+    built_ins: dict[str, LayerCandidate],
 ) -> SkillLayerAnswer:
     project_id = str(project.id) if project is not None else None
     project_name = project.name if project is not None else None
     try:
-        layers = project_skill_layers(session=session, project=project, library=library)
+        layers = (
+            with_project(new_project, session=session, project=project, library=library)
+            if project is not None else new_project
+        )
     except TeamSourcesUnreadable:
         return SkillLayerAnswer(
             project_id=project_id, project_name=project_name, error="team_sources_unreadable", skills={},

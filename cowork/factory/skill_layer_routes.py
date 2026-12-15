@@ -1,11 +1,13 @@
 """Which layer each Factory skill comes from, and what a team Git skill source's fetched update changes. Both routes
 read and change nothing, so neither asks for the window proof."""
 
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from cowork.api.v1.endpoints.guards import require_single_user
+from cowork.coding.skill_layers import EXHAUSTED_ERRNOS
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.launch_routes import factory_route
@@ -19,6 +21,8 @@ from cowork.factory.skill_layer_contract import (
 from cowork.factory.skill_layer_reads import read_skill_layers
 from cowork.factory.write_path import read_transaction
 from cowork.services.projects import ProjectNotFoundError
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(dependencies=[Depends(require_single_user)])
 
@@ -39,15 +43,24 @@ def skill_layers(project_id: UUID | None = None) -> FactorySkillLayers:
 def skill_source_update(source_id: str) -> SkillSourceUpdate:
     """The unified diff of a team Git skill source from the revision its Projects read to the one its last refresh
     fetched. A source whose clone is gone answers 409 ``skill_source_unavailable``, which reconnecting it in Code's
-    Skills Library fixes, and a catalog the server can't read answers 409 ``team_sources_unreadable``, as a go
-    does."""
+    Skills Library fixes, and a catalog the server can't open or parse answers 409 ``team_sources_unreadable``, as
+    a go does (``launches.team_layer_sources``). The server's own exhaustion stays its error."""
     try:
         source, patch, truncated = desktop_skill_library().update_patch(source_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="skill_source_not_found") from None
     except WorkspaceError:
         raise HTTPException(status_code=409, detail="skill_source_unavailable") from None
-    except ValueError:
+    # ``GitRunner.run`` raises Git's own OSError as a ``WorkspaceError``, a ``RuntimeError``, so an OSError here comes
+    # from the catalog (``SkillSourceStore``).
+    except (OSError, ValueError) as error:
+        if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
+            raise
+        logger.warning(
+            "The catalog of team skill sources can't be read, so the source's update can't be shown",
+            extra={"event": "factory_team_sources_unreadable", "source_id": source_id,
+                   "error_class": type(error).__name__},
+        )
         raise HTTPException(status_code=409, detail="team_sources_unreadable") from None
     return SkillSourceUpdate(
         source_id=source.id, name=source.name, applied_revision=source.applied_revision,
