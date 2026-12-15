@@ -13,6 +13,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -339,26 +340,36 @@ def _snapshot_subdir(parent: PinnedDir, name: str, *, before: os.stat_result | N
 
 def _empty_snapshot(snapshot: PinnedDir, *, marker: os.stat_result | None = None, best_effort: bool = False) -> None:
     with dir_scandir(snapshot) as entries:
-        children = [entry.name for entry in entries if marker is None or entry.name != BUNDLE_FILE]
+        children = [entry for entry in entries if marker is None or entry.name != BUNDLE_FILE]
     ignored = (OSError, ValueError) if best_effort else (FileNotFoundError,)
-    for name in children:
+    for entry in children:
+        name = entry.name
         with suppress(*ignored):
             info = dir_lstat(snapshot, name)
             if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_reparse_tag", 0):
                 with _snapshot_subdir(snapshot, name, before=info) as child:
                     _empty_snapshot(child, best_effort=best_effort)
-            _remove_snapshot_entry(snapshot, name, info)
+            _remove_snapshot_entry(snapshot, entry, info)
     if marker is not None:
         with suppress(FileNotFoundError):
             _remove_snapshot_entry(snapshot, BUNDLE_FILE, marker)
 
 
-def _remove_snapshot_entry(parent: PinnedDir, name: str, info: os.stat_result) -> None:
+def _remove_snapshot_entry(parent: PinnedDir, entry: str | os.DirEntry[str], info: os.stat_result) -> None:
+    name = entry if isinstance(entry, str) else entry.name
+    directory = stat.S_ISDIR(info.st_mode)
+    if parent.fd is not None and not isinstance(entry, str) and "\\" in name:
+        # A POSIX directory scan can return a literal backslash in a historical skill's filename.
+        leaf = os.path.basename(entry.name)
+        if leaf != entry.name or leaf in ("", ".", "..") or "\0" in leaf:
+            raise ValueError("A listed snapshot entry must be a native basename")
+        remove = partial(os.rmdir if directory else os.unlink, leaf, dir_fd=parent.fd)
+    else:
+        remove = partial(dir_rmdir if directory else dir_unlink, parent, name)
     if not os.path.samestat(info, dir_lstat(parent, name)):
         return
-    remove = dir_rmdir if stat.S_ISDIR(info.st_mode) else dir_unlink
     try:
-        remove(parent, name)
+        remove()
     except PermissionError:
         # Windows may refuse removal of a read-only copy. Change only this entry's permissions.
         regular_copy = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
@@ -378,7 +389,7 @@ def _remove_snapshot_entry(parent: PinnedDir, name: str, info: os.stat_result) -
             finally:
                 os.close(fd)
         if os.path.samestat(info, dir_lstat(parent, name)):
-            remove(parent, name)
+            remove()
 
 
 def _remove_folder(*, path: Path, strict: bool) -> None:

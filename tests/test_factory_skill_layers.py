@@ -1330,6 +1330,22 @@ def test_a_snapshot_removal_clears_a_read_only_bit_that_refuses_an_unlink(tmp_pa
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Directory descriptors are available on POSIX")
+def test_legacy_snapshot_removes_a_reference_with_a_literal_posix_backslash(tmp_path):
+    root = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER
+    snapshot = root / "legacy-session"
+    references = snapshot / "research" / "references"
+    references.mkdir(parents=True)
+    (references / r"chapter\notes.md").write_text("Legacy research notes")
+    sibling = root / "other-session"
+    sibling.mkdir()
+
+    skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id=snapshot.name)
+
+    assert not snapshot.exists()
+    assert sibling.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Directory descriptors are available on POSIX")
 def test_an_unmarked_legacy_snapshot_is_removed_through_its_open_parent(tmp_path, monkeypatch):
     root = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER
     snapshot = root / "legacy-session"
