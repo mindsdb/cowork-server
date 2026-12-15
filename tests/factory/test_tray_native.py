@@ -303,8 +303,8 @@ def test_idle_engine_waits_for_the_human_and_releases_the_original_send_once(
     set_state(db_uri=uri, state="idle", blocking=blocked_by == "factory")
     code = FakeCode()
     code.turn_running = False
-    runtime = SimpleNamespace(pending_question=blocked_by in {"question", "back_to_tray"},
-                              pending_approval=blocked_by == "approval")
+    runtime = SimpleNamespace(pending_question=object() if blocked_by in {"question", "back_to_tray"} else None,
+                              pending_approval=object() if blocked_by == "approval" else None)
     monkeypatch.setattr(code, "get_session", lambda _: runtime)
     monkeypatch.setattr(engine_plan_go, "desktop_code_service", lambda **_: code)
     monkeypatch.setattr(engine_wrap_up, "desktop_code_service", lambda **_: code)
