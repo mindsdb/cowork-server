@@ -14,7 +14,9 @@ the screenshot shows what the app's preview shows: the preview loads them
 the same way.
 
 The tool's prompt also tells the agent that online images are fine in Cowork,
-overriding by name anton's advice to embed every image by hand.
+overriding by name anton's advice to embed every image by hand, and where an
+artifact's downloaded assets go: its own folder's `assets/`, where the page
+builder takes them and the preview and publishing find them (ENG-5493).
 """
 
 from __future__ import annotations
@@ -60,7 +62,22 @@ PROMPT = (
     "the page builder's advice that the app preview does not load an external image "
     "and that every image must be embedded as a data: URI: in Cowork that warning "
     "about an https image does not apply. An image the user attached is still passed "
-    "in generate_artifact's `attachments`."
+    "in generate_artifact's `attachments`.\n"
+    "AN ARTIFACT'S OWN FILES (Cowork): images and other assets you download for an "
+    "artifact (from a page you inspected, a site, a file you produced) belong in that "
+    "artifact's own folder in the project, in an `assets/` folder next to its page: "
+    "`<artifact folder>/assets/<name>`. Never leave them in a temp folder or in your "
+    "working folder: the page builder can't take files from there, so they never reach "
+    "the page. For a NEW artifact, call create_artifact first (it returns the "
+    "artifact's folder), save the files into its `assets/`, then call generate_artifact "
+    "with that slug and pass the files' paths in `attachments`. For an artifact that "
+    "ALREADY EXISTS (list_artifacts shows its folder: `<root>/<slug>`), save the files "
+    "into its `assets/` and reference them from the page by relative path "
+    "(`<img src=\"assets/logo.png\">`). An artifact's page may be several files: the "
+    "preview and publishing both take the images, stylesheets and scripts next to the "
+    "page that it references with plain `<img src>`, `<link href>` and `<script src>`. "
+    "Use an image's original https address when it shows as is; download it into the "
+    "artifact's `assets/` when you need to change it or keep it with the page."
 )
 
 # <img src="https://…">, <source srcset="https://… 2x">, <image href="https://…">,
