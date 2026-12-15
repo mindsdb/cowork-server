@@ -18,7 +18,6 @@ extension of the type its bytes show, as a comment image is named.
 import contextlib
 import errno
 import os
-import posixpath
 import re
 import uuid
 from typing import Literal
@@ -36,6 +35,7 @@ from cowork.factory.library import (
     _refuse_without_room,
     library_roots,
     owned_page,
+    pasted_image_link,
 )
 from cowork.factory.write_path import read_transaction
 from cowork.schemas.artifact_export import OmittedReason
@@ -323,8 +323,7 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
         page_path = page.path
     name = f"{uuid.uuid4().hex}.{IMAGE_EXTENSIONS[media_type]}"
     path = f"{PASTED_IMAGES_DIRNAME}/{name}"
-    # Both paths are rooted, so ``relpath`` never reads the working folder.
-    link = posixpath.relpath(f"/{path}", start=f"/{posixpath.dirname(page_path)}")
+    link = pasted_image_link(page_path=page_path, name=name)
     images = project_folder.below(PASTED_IMAGES_DIRNAME)
     # The room check reads the deepest folder that already exists on the way
     # to ``images/``, before the walk creates any, so a disk without room

@@ -1454,14 +1454,28 @@ def _umask() -> int:
     return mask
 
 
+def _shown(client: TestClient, *, page_id: str, image: dict[str, str]):
+    """The image route's answer for a pasted image, as the page's reader loads its link."""
+    return client.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/files/{image['path']}")
+
+
+def _save_text(client: TestClient, *, page_id: str, markdown: str):
+    """Save the page's next version from the window's editor."""
+    page = client.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").json()
+    return client.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions", json={
+        "base_version": page["version"], "body_markdown": markdown, "save_id": str(uuid4()),
+    })
+
+
 def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
     folder_api, factory_home, factory_work_item_project, notes,
 ):
     """A page links a pasted image relative to its own folder, so once the Save copies the page into the project's
     own Library folder, its link reads the image there, in the window's reader and in the person's own editor. The
-    Save copies each image a paste stored for the project, a listed page's and an archived page's alike, to
-    ``images/`` in the folder, with the bits a new file there gets, and the store keeps its copies. A file the person
-    keeps in ``images/`` stays as it is, and a file in the store's ``images/`` that no paste made is not copied."""
+    Save copies each image a listed page's head links to ``images/`` in the folder, with the bits a new file there
+    gets, and the store keeps its copies. An archived page's image stays private in the store until the person
+    restores the page, which copies it, so the page shows it again. A file the person keeps in ``images/`` stays as
+    it is, and a file in the store's ``images/`` that no paste made is not copied."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     shown_page = _store_page(db_uri=db_uri, project_id=project, kind="findings")
     archived_page = _store_page(db_uri=db_uri, project_id=project, kind="source")
@@ -1471,18 +1485,21 @@ def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
     store_images = factory_home.home / "library" / project / "images"
     (store_images / "notes.txt").write_bytes(b"No paste made this file.\n")
     _put(folder=notes, path="images/mine.png", body=b"The person's own image.")
-    before = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{shown_page}/files/{shot['path']}")
+    before = _shown(folder_api, page_id=shown_page, image=shot)
 
     response = _save(folder_api, project_id=project, folder=notes)
 
     assert response.status_code == 200, response.text
-    after = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{shown_page}/files/{shot['path']}")
+    after = _shown(folder_api, page_id=shown_page, image=shot)
     assert (before.status_code, after.status_code, after.content) == (200, 200, SHOT)
     page_file = notes / _row(db_uri=db_uri, page_id=shown_page).path
     assert os.path.normpath(page_file.parent / shot["link"]) == str(notes / shot["path"])
-    assert _tree(folder=notes / "images") == {
-        "mine.png": b"The person's own image.", Path(shot["path"]).name: SHOT, Path(diagram["path"]).name: DIAGRAM,
-    }
+    assert _tree(folder=notes / "images") == {"mine.png": b"The person's own image.", Path(shot["path"]).name: SHOT}
+    restored = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{archived_page}/restore")
+    assert restored.status_code == 204, restored.text
+    assert (_shown(folder_api, page_id=archived_page, image=diagram).content, (notes / diagram["path"]).read_bytes()) == (
+        DIAGRAM, DIAGRAM,
+    )
     if sys.platform != "win32":
         modes = {stat.S_IMODE((notes / image["path"]).stat().st_mode) for image in (shot, diagram)}
         assert modes == {0o666 & ~_umask()}
@@ -1491,22 +1508,26 @@ def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
     )
 
 
-def test_a_save_copies_only_the_images_a_stored_version_of_a_remaining_page_links(
+def test_a_save_copies_only_the_images_the_head_of_a_listed_page_links_and_a_write_that_links_one_copies_it(
     folder_api, factory_home, factory_work_item_project, notes,
 ):
     """The store keeps every image a paste stored, so that a redo or a later draft can link it again, but those images
-    are private there, and the folder the person picks may be shared. So the Save copies only the images a stored
-    version of one of the project's pages links, an archived page's included, since its Restore shows them again. The
-    image of a page the person deleted for good, and one whose link was never saved, stay in the store, and nothing
-    of theirs lands in the folder."""
+    are private there, and the folder the person picks may be shared. So the Save copies only the images the head of
+    a listed page links. A screenshot the person removed from its page before the Save, one whose link was never
+    saved, an archived page's and a deleted page's stay in the store, and nothing of theirs lands in the folder. A
+    write that links one again copies it: the Restore of the version that linked the removed screenshot puts it in
+    the folder, and the page shows it."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     shown_page = _store_page(db_uri=db_uri, project_id=project, kind="findings")
     archived_page = _store_page(db_uri=db_uri, project_id=project, kind="source")
     deleted_page = _store_page(db_uri=db_uri, project_id=project, kind="plan")
+    removed = _paste(folder_api, page_id=shown_page, data=SECRET)
+    linked_version = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{shown_page}").json()["version"]
+    assert _save_text(folder_api, page_id=shown_page, markdown="# findings\n").status_code == 201
     shot = _paste(folder_api, page_id=shown_page, data=SHOT)
     unsaved = _paste(folder_api, page_id=shown_page, data=UNSAVED, linked=False)
     diagram = _paste(folder_api, page_id=archived_page, data=DIAGRAM)
-    secret = _paste(folder_api, page_id=deleted_page, data=SECRET)
+    gone = _paste(folder_api, page_id=deleted_page, data=LARGE_SHOT)
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=archived_page)
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=deleted_page)
     deleted = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{deleted_page}/delete", json={"keep_file": False})
@@ -1514,11 +1535,73 @@ def test_a_save_copies_only_the_images_a_stored_version_of_a_remaining_page_link
     saved = _save(folder_api, project_id=project, folder=notes)
 
     assert (deleted.status_code, saved.status_code) == (204, 200), saved.text
-    assert _tree(folder=notes / "images") == {Path(shot["path"]).name: SHOT, Path(diagram["path"]).name: DIAGRAM}
+    assert _tree(folder=notes / "images") == {Path(shot["path"]).name: SHOT}
     assert _tree(folder=factory_home.home / "library" / project / "images") == {
         Path(image["path"]).name: data
-        for image, data in ((shot, SHOT), (unsaved, UNSAVED), (diagram, DIAGRAM), (secret, SECRET))
+        for image, data in ((removed, SECRET), (shot, SHOT), (unsaved, UNSAVED), (diagram, DIAGRAM), (gone, LARGE_SHOT))
     }
+    head = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{shown_page}").json()["version"]
+    restored = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{shown_page}/versions/{linked_version}/restore", json={
+        "base_version": head, "restore_id": str(uuid4()),
+    })
+    assert restored.status_code == 201, restored.text
+    assert (_shown(folder_api, page_id=shown_page, image=removed).content, (notes / removed["path"]).read_bytes()) == (
+        SECRET, SECRET,
+    )
+    assert _tree(folder=notes / "images") == {Path(shot["path"]).name: SHOT, Path(removed["path"]).name: SECRET}
+
+
+def test_a_draft_saved_after_the_save_gets_the_image_it_links_copied_so_its_link_shows_it(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """The person pastes a screenshot into a page's draft, and saves a notes folder as the project's Library folder in
+    another tab before the draft saves itself. The Save copies only what a saved head links, so the screenshot stays
+    in the store. The draft's save then writes the page's file into the folder with the screenshot's link, and copies
+    the screenshot there with it, so the link shows it in the reader and in the person's own editor."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    shot = _paste(folder_api, page_id=page_id, data=SHOT, linked=False)
+    saved = _save(folder_api, project_id=project, folder=notes)
+    assert saved.status_code == 200, saved.text
+    assert not (notes / shot["path"]).exists()
+
+    draft = _save_text(folder_api, page_id=page_id, markdown=f"# findings\n\n![Pasted]({shot['link']})\n")
+
+    assert draft.status_code == 201, draft.text
+    shown = _shown(folder_api, page_id=page_id, image=shot)
+    assert (shown.status_code, shown.content) == (200, SHOT)
+    page_file = notes / _row(db_uri=db_uri, page_id=page_id).path
+    assert (notes / shot["path"]).read_bytes() == SHOT
+    assert os.path.normpath(page_file.parent / shot["link"]) == str(notes / shot["path"])
+    if sys.platform != "win32":
+        assert stat.S_IMODE((notes / shot["path"]).stat().st_mode) == 0o666 & ~_umask()
+
+
+def test_a_save_that_links_an_image_whose_name_holds_another_file_stands_and_leaves_that_file(
+    folder_api, factory_home, factory_work_item_project, notes, caplog,
+):
+    """A draft saved after the Save links a screenshot only the store holds, and the folder's ``images/`` already
+    gives its name another file. The copy never replaces it: the save stands, its file holds the person's text, the
+    other file stays byte for byte, and the sidecar logs ``factory_library_image_copy_refused`` with the reason
+    ``library_folder_image_exists``. A file elsewhere in the text that only looks like a pasted image's link, in
+    another folder, is not copied."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project)
+    shot = _paste(folder_api, page_id=page_id, data=SHOT, linked=False)
+    other = _paste(folder_api, page_id=page_id, data=DIAGRAM, linked=False)
+    assert _save(folder_api, project_id=project, folder=notes).status_code == 200
+    _put(folder=notes, path=shot["path"], body=b"The person's own file under that name.")
+    markdown = f"# findings\n\n![Pasted]({shot['link']})\n\n![Elsewhere](../elsewhere/{other['link']})\n"
+
+    with caplog.at_level(logging.WARNING, logger="cowork.factory.library"):
+        draft = _save_text(folder_api, page_id=page_id, markdown=markdown)
+
+    assert draft.status_code == 201, draft.text
+    assert (notes / _row(db_uri=db_uri, page_id=page_id).path).read_text() == markdown
+    assert (notes / shot["path"]).read_bytes() == b"The person's own file under that name."
+    assert not (notes / other["path"]).exists()
+    refused = [record for record in caplog.records if getattr(record, "event", None) == "factory_library_image_copy_refused"]
+    assert [(record.page_id, record.reason) for record in refused] == [(page_id, "library_folder_image_exists")]
 
 
 def test_a_save_counts_an_image_with_the_same_bytes_at_its_name_as_copied_and_makes_no_images_folder_without_a_paste(
