@@ -1,15 +1,18 @@
 """A Review handoff records the agent's counts even when no further measurement arrives."""
 
+import json
 from dataclasses import replace
 
 import pytest
 
 from cowork import capability_tokens
-from cowork.factory import events
+from cowork.factory import anton_bridge, events
 from cowork.factory.event_stream import append_event
 from cowork.factory.measurement_rollups import get_work_item_rollup, sync_session_findings
 from cowork.factory.models import FactorySessionRecordRow
 from cowork.factory.records import launch_pick, read_session_record
+from cowork.factory.session_end import end_session
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, join_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -47,6 +50,7 @@ def start_agent(*, caller, project, role, session_id, work_item=None):
 async def test_only_an_accepted_review_handoff_contributes_once(caller, factory_work_item_project, role):
     scope, _, client = caller
     item, token = start_agent(caller=caller, project=factory_work_item_project, role=role, session_id="first")
+    assert await mcp.library_call(client, token, "step_done", findings=COUNTS) == "invalid_argument"
     wrong_target = await mcp.library_call(client, token, "step_done", next="build", summary="Rejected", findings=COUNTS)
     assert wrong_target == "invalid_argument"
     missing = await mcp.library_call(client, token, "step_done", next=None, summary="Reviewed")
@@ -103,3 +107,27 @@ async def test_zero_counts_and_non_review_handoffs(caller, factory_work_item_pro
     record_counts = read_session_record(db_uri=scope.db_uri, session_id="writer").findings
     for counts in (record_counts, rollup_counts):
         assert (counts.model_dump() if counts is not None else None) == expected
+
+
+@pytest.mark.parametrize(("role", "counts"), [("review", COUNTS), ("pr_review", ZERO)])
+async def test_anton_records_final_counts_and_the_person_ends_the_chat(caller, factory_work_item_project, role, counts):
+    scope, token, client = caller
+    session_id = "anton-review"
+    item, _ = start_agent(caller=(replace(scope, harness="anton"), token, client), project=factory_work_item_project,
+                          role=role, session_id=session_id)
+    chat = anton_bridge.agent_scope(db_uri=scope.db_uri, session_id=session_id)
+    tool = next(t for t in anton_bridge.agent_tools(scope=chat, session_id=session_id) if t.name == "step_done")
+    before = read_factory_state(db_uri=scope.db_uri)
+    for report in (counts, counts, ZERO if counts == COUNTS else COUNTS):
+        receipt = await tool.handler(None, {"findings": report})
+        assert receipt.ok and json.loads(receipt.content) == {"findings": counts}
+    after = read_factory_state(db_uri=scope.db_uri)
+    assert after.open_asks == before.open_asks
+    assert after.sessions == before.sessions
+    assert anton_bridge.agent_scope(db_uri=scope.db_uri, session_id=session_id) == chat
+    end_session(db_uri=scope.db_uri, session_id=session_id)
+    late = await tool.handler(None, {"findings": COUNTS})
+    assert not late.ok and late.content == "unknown_session"
+    assert read_session_record(db_uri=scope.db_uri, session_id=session_id).findings.model_dump() == counts
+    with read_transaction(db_uri=scope.db_uri) as db:
+        assert get_work_item_rollup(session=db, work_item_id=item.id).findings.model_dump() == counts

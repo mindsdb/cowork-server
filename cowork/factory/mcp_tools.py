@@ -807,6 +807,7 @@ STEP_DONE = Tool(
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
         "Review and PR Review must also send findings with raised, confirmed and refuted counts, including zeros. "
+        "For an Anton review that ends in chat, send findings alone to save the final counts. The person ends the agent. "
         "Only the user's Start can launch the proposed agent. "
         "A Codex writer opens its Plan ask with agent_step set to its plan step and summary, and omits next. Keep that "
         f"summary under {MAX_SANITIZED_STRING_CHARS:,} characters and leave credential-shaped name: value or "

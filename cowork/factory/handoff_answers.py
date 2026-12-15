@@ -447,10 +447,26 @@ def _settle_ended_card(
     return NextAgentOpened(ask_id=decided.opened.ask_id, created=True)
 
 
+def _role_start_pending(*, session: Session, item: WorkItem) -> bool:
+    """Whether a Start on the work item's current agent bound its launch and its go isn't used yet, so
+    ``handoffs.current_flow_session`` names no session for that agent until it is. An Anton go is such a go: it
+    advances the work item when it binds the chat, and it counts as used only once the agent saves its first
+    question (``anton_launch.launch_anton``)."""
+    if item.state != "in_progress" or not item.flow_step:
+        return False
+    return session.exec(select(AskRow.ask_id).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        AskRow.kind == "next_agent", AskRow.state == "answered", AskRow.decision == "start",
+        col(AskRow.go_used_at).is_(None), col(AskRow.launch_session_id).is_not(None),
+        col(AskRow.launch_session_id).not_in(select(FactoryLaunchCancellation.session_id)),
+        col(AskRow.go_pick)["flow_agent"].as_string() == item.flow_step,
+    ).limit(1)).first() is not None
+
+
 def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: FlowAgent) -> NextAgentOpened:
     subject = handoffs.current_flow_session(session=session, item=item)
     if subject is None:
-        raise NextAgentRefused("not_open")
+        raise NextAgentRefused("go_pending" if _role_start_pending(session=session, item=item) else "not_open")
     # A work item with no kind yet runs Start work alone, which may run again, and has no agent after it until Start
     # work's sign-off picks the kind (``handoffs.following_agent`` refuses a kindless item).
     flow = handoffs.flow_agents(item.work_kind)

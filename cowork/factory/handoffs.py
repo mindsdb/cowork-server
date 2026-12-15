@@ -796,6 +796,20 @@ def _submit(
     return {"gate_ask_id": opened.ask_id}, "event"
 
 
+def _record_findings(
+    *, session: Session, session_id: str, findings: FindingCounts | None, new_handoff: bool,
+) -> dict | None:
+    record = session.get(FactorySessionRecordRow, session_id)
+    if record is None:
+        raise HandoffError("unknown_session")
+    # A retry returns the first saved report, and can fill an older receipt whose counts were missing.
+    if findings is not None and (new_handoff or record.findings is None):
+        record.findings = findings.model_dump()
+        record.record_version += 1
+        sync_session_findings(session=session, record=record)
+    return record.findings
+
+
 def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> dict:
     if scope.work_item_id is None:
         raise HandoffError("wrong_agent")
@@ -812,19 +826,17 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
         if (not launch or launch.seq != scope.launch_seq or item.flow_step != scope.flow_agent
                 or session_id != current_flow_session(session=db, item=item)):
             raise HandoffError("wrong_agent")
+        reviewer = scope.flow_agent in {"review", "pr_review"}
+        if scope.harness == "anton" and reviewer and args.model_fields_set == {"findings"} and args.findings is not None:
+            # Anton's handoff happens in chat. Saving the counts leaves the running agent and its gates alone.
+            saved = _record_findings(session=db, session_id=session_id, findings=args.findings, new_handoff=False)
+            return {"findings": saved}
         result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],
                                        scope=scope, args=args)
-        if args.agent_step is None and scope.flow_agent in {"review", "pr_review"}:
+        if args.agent_step is None and reviewer:
             if notification and args.findings is None:
                 raise HandoffError("invalid_argument", hint="Include findings with raised, confirmed and refuted counts, even when zero.")
-            record = db.get(FactorySessionRecordRow, session_id)
-            if record is None:
-                raise HandoffError("unknown_session")
-            # An older receipt can be missing counts. Fill it once while the caller still owns the handoff.
-            if args.findings is not None and (notification or record.findings is None):
-                record.findings = args.findings.model_dump()
-                record.record_version += 1
-                sync_session_findings(session=db, record=record)
+            _record_findings(session=db, session_id=session_id, findings=args.findings, new_handoff=bool(notification))
         saved_page = None
         if notification and item.flow_step == "start_work" and args.agent_step == "sign_off" and args.summary:
             ask = db.get(AskRow, result["gate_ask_id"])

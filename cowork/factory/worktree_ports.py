@@ -6,6 +6,8 @@ restart. An opening and its successor keep the same row when Start succeeds.
 """
 
 import logging
+import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 from sqlmodel import Session, col, select
@@ -39,6 +41,23 @@ RESERVED_PORT_NAMES = frozenset(name.casefold() for name in (
     INFERENCE_KEY_ENV, "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PATH", "HOME", "TERM", "SHELL", "USER",
     "COWORK_HOOK_TOKEN", "COWORK_SESSION_TOKEN", "COWORK_TELEMETRY_TOKEN",
 ))
+
+
+class AntonPortNameUnsupported(WorkspaceError):
+    def __init__(self, name: str) -> None:
+        self.name = name
+        super().__init__(f"Anton cannot pass the port named {name} to its cells. Rename it in the Project settings and retry.")
+
+
+def validate_anton_ports(names: Iterable[str]) -> None:
+    from anton.core.backends.sandbox import agent_env
+
+    # Match the cell environment, including DS_* names reserved for datasources.
+    for name in names:
+        key = name.upper() if sys.platform == "win32" else name
+        delivered = agent_env({key: "1"}, overlay_keys=(key,), ds_env={})
+        if key not in delivered:
+            raise AntonPortNameUnsupported(name)
 
 
 def _port_names(*, code: CodeProject) -> list[str]:
