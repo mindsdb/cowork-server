@@ -930,8 +930,9 @@ def without_gc_pauses():
     """Collect now, then hold the cyclic garbage collector off for the test.
 
     Late in a full run the heap is large, and one full collection stops the
-    event loop for over a second on a CI runner. A test that times the loop
-    would then blame the code under test for the collector's pause.
+    process for over a second on a CI runner. A test that times the event loop
+    or a request would then blame the code under test for the collector's
+    pause.
     """
     gc.collect()
     gc.disable()

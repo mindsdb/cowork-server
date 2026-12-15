@@ -85,6 +85,8 @@ def _open_ask(*, broker, scope, ask_id, kind, summary, source="hook", **details)
     assert result is not None
 
 
+# Times the write and the snapshot read; see without_gc_pauses.
+@pytest.mark.usefixtures("without_gc_pauses")
 def test_broker_openings_answers_and_withdrawals_reach_the_same_snapshot(client, scope, factory_home, record_property):
     uri = factory_home.db_uri
     broker = get_ask_broker(db_uri=uri)
