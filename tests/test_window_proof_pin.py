@@ -240,6 +240,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/memory/repositories/remove", ("POST",)): (
         "remove a repository fact or a project lesson that later agents read, as a new version of its file"),
     ("/api/v1/factory/asks/{ask_id}/hunks", ("GET",)): "read conflict text in the asking agent's local working folders",
+    ("/api/v1/factory/sessions/{session_id}/worktree-file", ("GET",)): (
+        "read a file in another agent's working folders, which that agent's sandbox keeps from the caller's"
+    ),
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"
     ),

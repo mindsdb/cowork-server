@@ -65,7 +65,7 @@ from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.event_stream import append_event, append_in_transaction
 from cowork.factory.events import SessionLaunchingData, TurnStartedData
 from cowork.factory.launch_memory import memory_project_path
-from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactorySessionRow
+from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction, launch_scope
 from cowork.factory.session_state import SessionProjection
@@ -122,6 +122,23 @@ def read_anton_launch(*, db: Session, db_uri: str, session_id: str) -> AntonLaun
 #: The launch each followed turn's observer pinned, by the turn's run id, from the observer's start to the turn's
 #: end. The turn's harness takes the turn's Factory tools from it (``turn_launch``).
 _turn_launches: dict[str, AntonLaunch] = {}
+
+
+def _launch_cwd(*, session: Session, scope: AntonScope) -> str:
+    """The first prepared folder in the launch's order, including a writer's shared branch checkout."""
+    from cowork.factory.branch_worktrees import branch_leases
+
+    leases = branch_leases(session=session, session_id=scope.session_id)
+    if leases and leases[0].folder.owner_user_id == scope.user_id:
+        return leases[0].folder.path
+    path = session.exec(select(FactoryWorktree.path).where(
+        FactoryWorktree.owner_user_id == scope.user_id, FactoryWorktree.session_id == scope.session_id,
+    ).order_by(col(FactoryWorktree.position)).limit(1)).first()
+    if path is not None:
+        return path
+    # An existing agent from before prepared Anton launches worked in the Project.
+    project = memory_project_path(session=session, project_id=scope.project_id)
+    return str(project) if project else ""
 
 
 class _Write:
@@ -219,8 +236,7 @@ class _AntonTurn:
             FactoryEventRow.seq > self.launch.launch_seq,
         )
         if db.exec(since_launch.where(FactoryEventRow.kind == "session.started").limit(1)).first() is None:
-            path = memory_project_path(session=db, project_id=scope.project_id)
-            write.append(event=session_started(scope=scope, run_id=self.run_id, at=at, cwd=str(path) if path else "",
+            write.append(event=session_started(scope=scope, run_id=self.run_id, at=at, cwd=_launch_cwd(session=db, scope=scope),
                                                model=self.launch.model))
         last = db.exec(select(FactoryEventRow).where(
             FactoryEventRow.session_id == scope.session_id, FactoryEventRow.source == "anton_stream",
@@ -668,6 +684,9 @@ class AntonEvents:
             if read_anton_launch(db=db, db_uri=self.db_uri, session_id=session_id) is None:
                 return
         self._commit(launch=None, apply=apply)
+        from cowork.factory.anton_launch import release_ended_anton
+
+        release_ended_anton(db_uri=self.db_uri, session_id=session_id)
 
     def _commit(self, *, launch: AntonLaunch | None, apply: Callable[..., None]) -> None:
         """Run ``apply`` in one write transaction. With ``launch``, only while it is the session's active launch."""
@@ -696,12 +715,55 @@ def sweep_interrupted_anton_agents(*, db_uri: str) -> None:
     (``session_wrap_up.feedback``), and the next stop-ready poll starts the
     wrap-up (``anton_wrap_up``).
     """
+    from uuid import UUID
+
+    from cowork.coding.workspace import WorkspaceError
+    from cowork.factory.anton_launch import confirm_anton_first_turn, fail_anton_start, release_ended_anton
+    from cowork.factory.session_launches import LaunchSequenceError
+    from cowork.factory.worktrees import WorktreeRefused
+    from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactoryWorktree, FactoryWorktreePorts
+    from cowork.models.message import Message
+
     state = col(FactorySessionRow.projection)["state"].as_string()
     harness = col(FactorySessionRow.projection)["harness"].as_string()
     with read_transaction(db_uri=db_uri) as db:
         rows = db.exec(select(FactorySessionRow).where(harness == "anton", state.in_(_RUNNING_STATES))).all()
+        unstarted = db.exec(select(AskRow.launch_session_id, AskRow.ask_id).join(
+            FactorySessionRow, FactorySessionRow.session_id == AskRow.launch_session_id,
+        ).where(harness == "anton", col(AskRow.go_used_at).is_(None))).all()
+    # The sidecar stopped after binding the go and before the first turn. A
+    # fresh click can retry it; restarting the sidecar never sends a prompt.
+    unstarted_ids = set()
+    for session_id, ask_id in unstarted:
+        with read_transaction(db_uri=db_uri) as db:
+            saved = db.exec(select(Message.id).where(
+                Message.conversation_id == UUID(session_id), Message.role == "user",
+            ).limit(1)).first()
+        if saved is not None:
+            confirm_anton_first_turn(db_uri=db_uri, session_id=session_id, ask_id=ask_id)
+        else:
+            fail_anton_start(db_uri=db_uri, session_id=session_id, ask_id=ask_id)
+            unstarted_ids.add(session_id)
+    # Failed first turns retain a cancellation receipt across restarts, including when a drive is offline.
+    ended = (state == "done") | col(FactorySessionRow.session_id).in_(select(FactoryLaunchCancellation.session_id))
+    with read_transaction(db_uri=db_uri) as db:
+        unreleased = db.exec(select(FactorySessionRow.session_id).join(
+            FactoryWorktreePorts, FactorySessionRow.session_id == FactoryWorktreePorts.session_id,
+        ).where(harness == "anton", ended)).all()
+        detached = db.exec(select(FactorySessionRow.session_id).join(
+            FactoryWorktree, FactorySessionRow.session_id == FactoryWorktree.session_id,
+        ).where(harness == "anton", ended, FactoryWorktree.kind != "project_folder",
+                col(FactoryWorktree.removed_at).is_(None))).all()
+    for session_id in set(unreleased) | set(detached):
+        try:
+            release_ended_anton(db_uri=db_uri, session_id=session_id)
+        except (OSError, WorkspaceError, WorktreeRefused, LaunchSequenceError):
+            # Leave the checkout and its reservation recorded for a later sweep.
+            logger.warning("Could not release the ended Anton checkout %s", session_id, exc_info=True)
     at = datetime.now(UTC)
     for row in rows:
+        if row.session_id in unstarted_ids:
+            continue
         projection = SessionProjection.model_validate(row.projection)
         attempt = projection.stop_attempt
         if (attempt is not None and attempt.how == "wrap_up" and not attempt.turn_open
@@ -728,6 +790,11 @@ def turn_launch() -> AntonLaunch | None:
 
 
 _registered: AntonEvents | None = None
+
+
+def registered_anton_store() -> str | None:
+    """The active Factory store, or None in an ordinary Cowork deployment."""
+    return _registered.db_uri if _registered is not None else None
 
 
 def register_anton_hooks(*, db_uri: str, drain_seconds: float) -> AntonEvents:

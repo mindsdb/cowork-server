@@ -227,6 +227,8 @@ class TurnLifecycle:
     identity: RunIdentity = field(default_factory=RunIdentity)
     zdr: ZdrState | None = None
     wrap_up_attempt_id: str | None = None
+    # Created only when a launcher needs the producer's first durable write before replying.
+    question_or_end: asyncio.Event | None = field(default=None, repr=False, compare=False)
     before_start: Callable[[], Awaitable[None]] | None = None
     tray_input: TrayInput | None = None
 
@@ -278,6 +280,16 @@ class RunHandle:
     def note_ended(self, task: asyncio.Task) -> None:
         """Done callback of ``task``: note when it ended."""
         self.ended_at_monotonic = task.get_loop().time()
+        if self.lifecycle.question_or_end is not None:
+            self.lifecycle.question_or_end.set()
+
+    async def wait_for_saved_question(self) -> bool:
+        """Wait for this run's first committed question, or return False when it ends before saving one."""
+        if not self.lifecycle.saved_question and not self.task.done():
+            if self.lifecycle.question_or_end is None:
+                self.lifecycle.question_or_end = asyncio.Event()
+            await self.lifecycle.question_or_end.wait()
+        return self.lifecycle.saved_question
 
     def request_cancel(self) -> bool:
         """Signal this captured task, without waiting for its persistence to finish."""
@@ -524,6 +536,8 @@ async def mark_question_saved(*, lifecycle: TurnLifecycle, conversation_id: str)
     conversation's turns, so it is not stamped.
     """
     lifecycle.saved_question = True
+    if lifecycle.question_or_end is not None:
+        lifecycle.question_or_end.set()
     from cowork.streaming.backend import get_backend
 
     if get_backend() != "redis" or lifecycle.discarded:

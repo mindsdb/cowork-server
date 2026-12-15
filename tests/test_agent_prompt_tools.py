@@ -1,8 +1,9 @@
 """The in-process agent prompt names only tools the locked anton defines in
 tool_defs or cowork adds, as far as this guard reads it: a snake_case tool
 name of two or more words in backticks, alone or called, in the
-project_context, output_context and skill_output_context sections
-_build_chat_session assembles. A one-word name, a name outside backticks,
+project_context (with its project_paragraph and working_directory),
+output_context and skill_output_context sections _build_chat_session
+assembles. A one-word name, a name outside backticks,
 and the other prompt pieces (the turn style, the project-file rule, the
 attachment hint and the integration guidance) are not read.
 
@@ -20,6 +21,7 @@ import ast
 import inspect
 import re
 import textwrap
+from pathlib import Path
 
 from anton.core.tools import tool_defs
 from anton.core.tools.tool_defs import ToolDef
@@ -27,7 +29,11 @@ from anton.core.tools.tool_defs import ToolDef
 from cowork.harnesses.anton_harness import harness, tools
 
 # The prompt sections _build_chat_session assembles into the system prompt.
-PROMPT_SECTIONS = frozenset({"project_context", "output_context", "skill_output_context"})
+# project_context opens with project_paragraph, which takes anton_folder_exceptions, and takes working_directory.
+PROMPT_SECTIONS = frozenset({
+    "project_context", "project_paragraph", "anton_folder_exceptions", "working_directory", "output_context",
+    "skill_output_context",
+})
 # Names the prompt puts in backticks that are fields of a tool's result,
 # not tools.
 RESULT_FIELDS = frozenset({"skill_file"})
@@ -105,10 +111,33 @@ def test_the_prompt_lets_the_agent_write_its_skill_drafts_in_anton():
     SKILL.md into the folder create_skill_draft returns, under
     .anton/skill_drafts. A prompt whose exceptions name only the artifacts
     folder, or that names the drafts folder only to forbid it, gives a
-    skill-drafting turn two orders that conflict."""
-    (section,) = _sections(frozenset({"project_context"}))
-    exceptions = re.findall(r"except for the \.anton/ directory \((.*?) are the exceptions\)", _template(section))
+    skill-drafting turn two orders that conflict. An ordinary chat's project
+    paragraph and a Factory agent's (_factory_exceptions, in either of its
+    paragraphs) each name both folders."""
+    paragraph = "".join(_template(section) for section in _sections(frozenset({"project_paragraph"})))
+    assert "except for the .anton/ directory {anton_folder_exceptions}. " in paragraph
+    template = "".join(_template(section) for section in _sections(frozenset({"anton_folder_exceptions"})))
+    exceptions = re.findall(r"\((.*?) are the exceptions\)", template)
 
     assert len(exceptions) == 1, "no clause names the .anton/ exceptions; the wording may have changed"
     assert "artifacts_dir" in exceptions[0]
     assert "skill_drafts_dir" in exceptions[0]
+
+    project = Path("/projects/alpha")
+    factory = harness._factory_project_paragraph(
+        label="Alpha", folders=(Path("/worktrees/first"),), base=project,
+        exceptions=harness._factory_exceptions(
+            artifacts_dir=project / ".anton" / "artifacts", skill_drafts_dir=project / ".anton" / "skill_drafts",
+            output_dir=project / ".anton" / "output",
+        ),
+        attachments=project / "conversations" / "c1",
+    )
+    (factory_exceptions,) = re.findall(r"must not read or change \((.*?) are the exceptions\)", factory)
+    assert str(project / ".anton" / "artifacts") in factory_exceptions
+    assert str(project / ".anton" / "skill_drafts") in factory_exceptions
+    # Anton writes its output there (the reading-files skill's text, the fallback "save to" line), so the paragraph
+    # that forbids the Project folder names it too.
+    assert str(project / ".anton" / "output") in factory_exceptions
+    # The attachment list hands the agent the copies the turn makes in the Project, so the paragraph that forbids
+    # the Project folder lets the agent read them.
+    assert f"You may also read the copies of the files attached to this conversation under `{project}/conversations/c1`." in factory

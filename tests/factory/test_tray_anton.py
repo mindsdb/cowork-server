@@ -1,4 +1,5 @@
 """An explicit private-chat handoff races a take-back, a new turn and a lost window."""
+import asyncio
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 
@@ -18,7 +19,7 @@ from cowork.factory.tray_joins import QUEUED_CHECK
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.streaming import TurnInProgress
 from cowork.streaming.buffer import FileStreamBuffer
-from cowork.streaming.registry import RunRegistry, TurnLifecycle
+from cowork.streaming.registry import RunRegistry, TurnLifecycle, mark_question_saved
 from tests._fakes import opens
 from tests.factory.tray_setup import MAIN, OWNER, WINDOW, WRITER, add_note, launch, send, set_state, write, written
 
@@ -65,7 +66,7 @@ def test_admission_needs_the_signed_window_live_attempt_and_original_recipient(h
     assert library_api.post(url, headers=headers, json=body).status_code == 409
 
 
-def test_admission_wins_before_a_take_back_and_retry_after_a_busy_turn(handoff, library_api, factory_home, monkeypatch):
+def test_admission_wins_before_a_take_back_and_retry_after_a_busy_turn(handoff, library_api, factory_home, monkeypatch, tmp_path):
     send_id, headers, body = handoff
     uri = factory_home.db_uri
     started = []
@@ -81,8 +82,27 @@ def test_admission_wins_before_a_take_back_and_retry_after_a_busy_turn(handoff, 
         assert tray_input.send_id == send_id and tray_input.attempt_id == headers[FACTORY_TRAY_ATTEMPT_HEADER]
         if len(requests) == 2:
             raise TurnInProgress(conversation_id=WRITER, turn_id=1)
-        await before_start()
-        started.append(tray_input)
+        lifecycle = TurnLifecycle(tray_input=tray_input, before_start=before_start)
+        finish = asyncio.Event()
+
+        async def produce(buffer):
+            started.append(lifecycle.tray_input)
+            await mark_question_saved(lifecycle=lifecycle, conversation_id=WRITER)
+            await finish.wait()
+            await buffer.close("completed")
+
+        run = await RunRegistry().start(
+            conversation_id=WRITER, turn_id=1, open_buffer=opens(FileStreamBuffer(tmp_path / "accepted.jsonl")),
+            produce=produce, lifecycle=lifecycle,
+        )
+        try:
+            # The launcher's saved-question wait works while this admitted tray turn still answers.
+            async with asyncio.timeout(5):
+                assert await run.wait_for_saved_question()
+            assert lifecycle.question_or_end.is_set() and run.is_running and started == [tray_input]
+        finally:
+            finish.set()
+            await run.task
         return JSONResponse({"started": True})
 
     monkeypatch.setattr(import_module("cowork.api.v1.endpoints.responses"), "_respond", accept)
