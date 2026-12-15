@@ -27,7 +27,7 @@ def with_head_sign_off_stop(fixture: str) -> str:
     return fixture.replace(base, head)
 
 
-#: The names the head gives the first agent, the sign-off stop and an approval (ENG-5504), as (base words, head
+#: The names the head gives the first agent, the sign-off stop and an approval, as (base words, head
 #: words). The base called the first agent Start work, the sign-off stop Your sign-off and an approval a go.
 HEAD_NAMES: tuple[tuple[str, str], ...] = (
     ("Use `ask_user` to request the plan go. Wait", "Use `ask_user` to ask the person to approve it. Wait"),
