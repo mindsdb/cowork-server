@@ -1,8 +1,8 @@
 """MindsHub's smart router (`auto`, `kind: "router"`) in Cowork's model catalog.
 
 MindsHub lists routers only under ``?kind=router``. Cowork offers an enabled one
-to the planning role and the composer, and never to the coding or summarization
-roles, nor to any default or fallback.
+to the planning and coding roles and the composer, and never to the summarization
+role, nor to any default or fallback.
 """
 from __future__ import annotations
 
@@ -269,9 +269,9 @@ def _listing_with_router():
 
 @pytest.mark.parametrize("value", [AUTO, f"latest:{AUTO}"])
 @pytest.mark.parametrize("key, rejected", [
-    ("planning_model", False), ("coding_model", True), ("router_model", True),
+    ("planning_model", False), ("coding_model", False), ("router_model", True),
 ])
-def test_a_router_is_rejected_for_every_role_but_planning(monkeypatch, key, rejected, value):
+def test_a_router_is_rejected_only_for_the_summarization_role(monkeypatch, key, rejected, value):
     monkeypatch.setattr(providers, "fetch_minds_models", AsyncMock(return_value=_listing_with_router()))
     settings = UserSettings.model_validate(dict(
         minds_api_key="sk-test", minds_url="https://api.mindshub.ai",
@@ -287,7 +287,7 @@ def test_a_router_is_rejected_for_every_role_but_planning(monkeypatch, key, reje
 
 
 @pytest.mark.parametrize("key, rejected", [
-    ("planning_model", False), ("coding_model", True), ("router_model", True),
+    ("planning_model", False), ("coding_model", False), ("router_model", True),
 ])
 def test_a_stored_router_is_rejected_when_the_listing_fails(monkeypatch, key, rejected):
     monkeypatch.setattr(providers, "fetch_minds_models", AsyncMock(return_value=providers._empty_listing()))
@@ -302,8 +302,9 @@ def test_a_stored_router_is_rejected_when_the_listing_fails(monkeypatch, key, re
     assert (reason is not None) is rejected
 
 
+@pytest.mark.parametrize("key", ["planning_model", "coding_model"])
 @pytest.mark.parametrize("stored_enabled, allowed", [(True, True), (False, False)])
-def test_a_carried_router_can_be_picked_for_planning_while_its_fetch_fails(monkeypatch, stored_enabled, allowed):
+def test_a_carried_router_can_be_picked_while_its_fetch_fails(monkeypatch, stored_enabled, allowed, key):
     # The picker offers the stored router, so saving it must not be refused as unknown.
     listing = providers.MindsModelListing(
         [AIR], {}, {AIR: True}, {}, {}, {}, {}, {}, {}, {}, ()
@@ -316,7 +317,7 @@ def test_a_carried_router_can_be_picked_for_planning_while_its_fetch_fails(monke
         minds_model_enabled=json.dumps({AIR: True, AUTO: stored_enabled}),
     ))
 
-    reason = asyncio.run(providers.model_value_rejection(settings, "planning_model", AUTO))
+    reason = asyncio.run(providers.model_value_rejection(settings, key, AUTO))
 
     assert (reason is None) is allowed
 
@@ -354,23 +355,24 @@ def test_a_router_ranked_first_never_starts_a_role(tenancy):
         assert model != AUTO
 
 
-def test_a_planning_pin_on_the_router_is_kept():
-    s = _minds(planning_model=AUTO, minds_model_enabled=json.dumps({AIR: True, AUTO: True}))
+@pytest.mark.parametrize("role", ["planning", "coding"])
+def test_a_pin_on_the_router_is_kept(role):
+    s = _minds(**{f"{role}_model": AUTO}, minds_model_enabled=json.dumps({AIR: True, AUTO: True}))
 
-    assert s.resolved_planning_model == AUTO
-
-
-def test_a_locked_planning_pin_never_falls_back_to_the_router():
-    s = _minds(planning_model="opus", minds_model_enabled=json.dumps({AUTO: True, "opus": False, AIR: True}))
-
-    assert s.resolved_planning_model == AIR
+    assert getattr(s, f"resolved_{role}_model") == AUTO
 
 
-@pytest.mark.parametrize("role", ["coding", "router"])
-def test_a_stored_router_pin_on_another_role_falls_back(role):
-    s = _minds(**{f"{role}_model": AUTO}, minds_model_enabled=json.dumps({AUTO: True, AIR: True}))
+@pytest.mark.parametrize("role", ["planning", "coding"])
+def test_a_locked_pin_never_falls_back_to_the_router(role):
+    s = _minds(**{f"{role}_model": "opus"}, minds_model_enabled=json.dumps({AUTO: True, "opus": False, AIR: True}))
 
     assert getattr(s, f"resolved_{role}_model") == AIR
+
+
+def test_a_stored_router_pin_on_the_summarization_role_falls_back():
+    s = _minds(router_model=AUTO, minds_model_enabled=json.dumps({AUTO: True, AIR: True}))
+
+    assert s.resolved_router_model == AIR
 
 
 def test_the_zdr_coding_fallback_skips_the_router(monkeypatch):
@@ -387,6 +389,18 @@ def test_the_zdr_coding_fallback_skips_the_router(monkeypatch):
     )
 
     assert producer.turn_coding_model(s) == "sonnet"
+
+
+def test_a_zdr_web_turn_keeps_a_coding_pin_on_the_router():
+    from cowork.turnqueue import producer
+
+    s = _minds(
+        coding_model=AUTO,
+        minds_model_enabled=json.dumps({AUTO: True, AIR: True, "sonnet": True}),
+        minds_model_zdr_blocked=json.dumps([AIR]),
+    )
+
+    assert producer.turn_coding_model(s) == AUTO
 
 
 def test_a_web_turn_sends_no_effort_for_the_router():

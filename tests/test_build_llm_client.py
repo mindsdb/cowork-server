@@ -856,3 +856,16 @@ def test_a_router_override_stays_planning_only_when_the_stored_router_list_is_em
     )
     client, _calls = build(settings, model_override="auto")
     assert (client.planning_model, client.coding_model, client.router_model) == ("auto", "old-coding", "old-router")
+
+
+def test_a_saved_router_coding_model_takes_no_effort(build):
+    settings = UserSettings(
+        planning_provider=Provider.OPENAI, coding_provider=Provider.OPENAI,
+        router_provider=Provider.OPENAI, openai_api_key=SecretStr("test-key"),
+        planning_model="old", coding_model="auto", router_model="old-router",
+        planning_reasoning_effort="high", coding_reasoning_effort="high",
+        minds_router_models='["auto"]',
+    )
+    client, calls = build(settings)
+    assert client.coding_model == "auto"
+    assert [kw.get("reasoning_effort") for kw in calls["openai"]][-2:] == ["high", None]

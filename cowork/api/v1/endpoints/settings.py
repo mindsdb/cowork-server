@@ -982,8 +982,8 @@ async def recommended_models(
     image_models: list[str] = []
 
     # `routerModels` is the `minds-cloud` ids that are routers (`kind: "router"`,
-    # such as `auto`): offered for planning and the composer, never for the
-    # coding or summarization roles. Empty with no MindsHub key or no router.
+    # such as `auto`): offered for planning, coding and the composer, never for
+    # the summarization role. Empty with no MindsHub key or no router.
     router_models: list[str] = []
 
     # `mindsCatalog` says where the `minds-cloud` list came from, so the app can

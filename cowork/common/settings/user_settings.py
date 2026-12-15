@@ -1248,8 +1248,8 @@ class UserSettings(Settings):
         description=(
             "JSON-encoded list of the MindsHub router model ids (such as auto), "
             "which pick a model per request, cached from /v1/models whenever "
-            "recommended-models fetches it live. Only the planning role may use "
-            "one, so defaults and fallbacks skip them."
+            "recommended-models fetches it live. Only the planning and coding "
+            "roles may use one, so defaults and fallbacks skip them."
         ),
     )
 
@@ -1391,7 +1391,7 @@ class UserSettings(Settings):
         return _id_set(self.minds_router_models)
 
     def _minds_fallback_map(self) -> dict[str, bool]:
-        """``_minds_enabled_map`` without routers: what defaults, fallbacks and non-planning roles use."""
+        """``_minds_enabled_map`` without routers: what defaults, fallbacks and the summarization role use."""
         routers = self._minds_router_ids()
         enabled = self._minds_enabled_map()
         return {k: v for k, v in enabled.items() if k not in routers} if routers else enabled
@@ -1604,10 +1604,10 @@ class UserSettings(Settings):
             self.coding_provider,
             self.coding_model,
             self._defaults_for_role("coding", CODING_MODEL_DEFAULTS),
-            # Without routers, so a stored router pin falls back like a retired id.
-            self._minds_fallback_map(),
+            self._minds_enabled_map(),
             wallet_aware=True,
             blocked=self._minds_zdr_blocked_ids(),
+            routers=self._minds_router_ids(),
         )
 
     @property

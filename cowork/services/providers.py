@@ -407,7 +407,7 @@ class MindsModelListing(NamedTuple):
     # Required for the same reason as ``role_defaults``.
     covered_by_tier: dict[str, str]
     # The `kind: "router"` ids (MindsHub's `auto`), enabled or not, in the gateway's order.
-    # Also in ``ids``/``enabled`` for the planning role; never a coding/summary model.
+    # Also in ``ids``/``enabled`` for the planning and coding roles; never a summary model.
     # An immutable default, so the shared-default hazard above does not apply.
     router_models: tuple[str, ...] = ()
     # False when the `?kind=router` fetch failed: the listing then says nothing about routers.
@@ -1203,14 +1203,13 @@ async def model_value_rejection(
     bare = value[len(_LEGACY_MODEL_PREFIX):] if value.startswith(_LEGACY_MODEL_PREFIX) else value
 
     def _router_rejection() -> str:
-        role = "coding" if key == "coding_model" else "summarization"
         return (
-            f"'{value}' picks a model per request, so it can't be the {role} model. "
+            f"'{value}' picks a model per request, so it can't be the summarization model. "
             "Pick a specific model from the model list in Settings."
         )
 
     # Checked before the fetch too: the stored routers refuse it even when the listing fails.
-    router_role = key in ("coding_model", "router_model")
+    router_role = key == "router_model"
     if router_role and bare in router_model_ids(settings, org_id=org_id, user_id=user_id):
         return _router_rejection()
 
@@ -1243,7 +1242,7 @@ async def model_value_rejection(
         and settings._minds_enabled_map().get(bare)
     ):
         # The router fetch failed, so the live ids lack a router the picker still
-        # offers from the stored list; a planning pick of it is allowed.
+        # offers from the stored list; a planning or coding pick of it is allowed.
         return None
     if image and not served and (listing.ids or listing.enabled):
         return (
@@ -2453,6 +2452,8 @@ def build_llm_client(
         coding_model,
         settings.coding_reasoning_effort,
     )
+    if coding_model in routers:
+        coding_effort = None
 
     # Use the *resolved* provider/model (not the raw stored fields) so a
     # configured key takes effect even when planning_provider still points at
