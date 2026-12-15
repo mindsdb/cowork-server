@@ -188,7 +188,8 @@ class TurnExecutor:
         try:
             session = self._get_session(session_id)
             model = session.model
-            engine_session = self._runtimes.open(session, credentials)
+            # A new turn re-reads ZDR, so a runtime opened before ZDR came on loses web search.
+            engine_session = self._runtimes.open(session, credentials, recheck_zdr=True)
             self._store.update_session(
                 session_id,
                 lambda current: record_engine_session(current, engine_session.session_id),

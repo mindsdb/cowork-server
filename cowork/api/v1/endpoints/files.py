@@ -10,6 +10,7 @@ from cowork.db.scoped import ScopedSessionDep, TenantScopeDep
 from cowork.db.units import run_db, run_efs_unit
 from cowork.schemas.files import FileListResponse, FileResponse
 from cowork.services.files import FileService, file_response, save_upload
+from cowork.services.upload_types import UnsupportedFileType
 
 
 # AuthenticatedInOrgMode, declared explicitly: ScopedSessionDep already fails
@@ -38,7 +39,11 @@ async def upload_file(
             detail="The 'attachment:' purpose namespace is reserved; upload "
             "conversation attachments via /v1/attachments/… instead.",
         )
-    return file_response(await save_upload(file, purpose=purpose, scope=scope))
+    try:
+        saved = await save_upload(file, purpose=purpose, scope=scope)
+    except UnsupportedFileType as exc:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=exc.detail) from exc
+    return file_response(saved)
 
 
 @router.get("/", response_model=FileListResponse)
