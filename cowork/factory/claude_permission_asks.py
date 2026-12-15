@@ -23,10 +23,12 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import sanitize
 from cowork.factory.ask_answers import (
-    PermissionAnswer, PlanAnswer, QuestionAnswer, WindowAnswer, invalid_answer, prepare_opening,
+    PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer, WindowAnswer, invalid_answer, prepare_opening,
 )
-from cowork.factory.ask_broker import AskBroker, AskHold, HoldLost, finish_in_transaction, get_ask_broker, record_opening_in_transaction
-from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, HookMatch, TerminalReason
+from cowork.factory.ask_broker import (
+    AskBroker, AskHold, HoldLost, awaits_draft_pr_call, finish_in_transaction, get_ask_broker, record_opening_in_transaction,
+)
+from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
 from cowork.factory.claude_hook_decisions import (
     DIALOG_TOOLS, GoMode, HookAnswer, ask_questions, plan_decision, plan_text, question_decision, question_fits,
@@ -34,6 +36,8 @@ from cowork.factory.claude_hook_decisions import (
 from cowork.factory.claude_permission_grants import hook_decision, permission_grant
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr
+from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
 from cowork.factory.hook_inputs import (
     ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit, tool_key,
@@ -186,7 +190,7 @@ class HookWait(AskHold):
         return None if self.released.is_set() else decision
 
     async def disconnect(self) -> None:
-        await asyncio.to_thread(self.broker.release, ask_id=self.ask_id)
+        await asyncio.to_thread(self.broker.release, ask_id=self.ask_id, hold=self)
 
 
 class PermissionWait(HookWait):
@@ -201,6 +205,16 @@ class PermissionWait(HookWait):
         if not isinstance(answer, PermissionAnswer):
             raise HoldLost
         return hook_decision(self.grant, answer)
+
+
+class DraftPrWait(HookWait):
+    """A draft PR ask's held hook: Allow once lets the call reach ``pr_create_draft``, which reads the same answer
+    and pushes, and Deny names ``ask_denied`` to the agent."""
+
+    def _decide(self, answer: WindowAnswer) -> HookAnswer:
+        if not isinstance(answer, ReachesPeopleAnswer):
+            raise HoldLost
+        return draft_pr_hook_decision(answer=answer)
 
 
 class QuestionWait(HookWait):
@@ -599,7 +613,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
         elif sent[row.ask_id] and later_prompt:
             verdict = _verdict(row, mark, transcript, twins=twins)
         elif (isinstance(payload, UserPromptSubmit) and payload.agent_id is None and _writers_own(row)
-              and not _question(row) and row.opened_at <= began - _PROMPT_GRACE):
+              and not _question(row) and not awaits_draft_pr_call(row=row) and row.opened_at <= began - _PROMPT_GRACE):
             # The user can't submit a prompt while a dialog has focus, so a
             # dialog of the writer's own opened well before the prompt is
             # closed. A prompt the user queued while the dialog's own hook was
@@ -740,6 +754,7 @@ def _observe_hook(
         return
     kind: AskKind = "permission"
     grant = None
+    draft_pr: DraftPr | None = None
     actionable = False
     tool = None
     questions: list[AskQuestion] = []
@@ -762,6 +777,15 @@ def _observe_hook(
             kind = "plan_review"
             plan = plan_text(payload.tool_input)
             actionable = dialog_answers and plan is not None
+        elif tool == DRAFT_PR_HOOK_TOOL:
+            # The draft PR ask in place of a permission card. The call reuses it, and the tool runs its own checks.
+            kind = "reaches_people"
+            grant = Grant(type="mcp_tool", tool_name=tool)
+            draft_pr = hook_draft_pr(fields=payload.tool_input, agent=scope.flow_agent)
+            if draft_pr is not None:
+                summary = ask_summary(draft=draft_pr)
+            # Input the card can't show leaves draft_pr None, and prepare_opening keeps that ask in the tab.
+            actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))
         else:
             grant = permission_grant(payload)
             if tool is not None and (_still_asks(db=db, session_id=session_id, tool=tool)
@@ -816,13 +840,15 @@ def _observe_hook(
         placeholder = _agent_list_card(db=db, session_id=session_id, payload=payload, began=began, changes=changes)
     ask = Ask(
         ask_id=placeholder.ask_id if placeholder else str(uuid4()), kind=kind, summary=summary, grant=grant, session_id=session_id,
-        work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at,
+        work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at, draft_pr=draft_pr,
         questions=questions, plan=plan, answerable_in=["inbox", "tab"] if actionable else ["tab"],
     )
     hold = None
     if actionable and isinstance(payload, PermissionRequest):
         key = (scope.launch_seq, payload.session_id)
-        if grant is not None:
+        if kind == "reaches_people":
+            hold = DraftPrWait(broker, ask.ask_id, observer, key)
+        elif grant is not None:
             hold = PermissionWait(broker, ask.ask_id, grant, observer, key)
         elif kind == "question":
             hold = QuestionWait(broker, ask.ask_id, payload.tool_input, observer, key)
@@ -850,6 +876,7 @@ def _observe_hook(
         placeholder.kind = prepared.kind
         placeholder.summary = prepared.summary
         placeholder.grant = prepared.grant.model_dump(mode="json") if prepared.grant else None
+        placeholder.draft_pr = prepared.draft_pr.model_dump(mode="json") if prepared.draft_pr else None
         placeholder.questions = [question.model_dump(mode="json") for question in prepared.questions]
         placeholder.plan = prepared.plan
         placeholder.answerable_in = prepared.answerable_in

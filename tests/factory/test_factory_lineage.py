@@ -50,13 +50,13 @@ def _app_head() -> str:
 #: A project's own Library folder's revision, on a branch of its own above the resume preview's ``a6e9c78b1510``.
 LIBRARY_FOLDER_REVISION = "bd938e5909bb"
 #: FACTORY.md's rollback of a project's own Library folder alone: the branch that holds its revision
-#: ``bd938e5909bb``, the joins ``4a0ea1b10325``, ``87a81208433b`` and ``86bc235751a9`` above it included, down to its
-#: parent, the resume preview's ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings
-#: too, and ``bd938e5909bb@-1`` is an ambiguous walk once a join above it has two parents.
+#: ``bd938e5909bb``, the join ``56c72897ef33`` above it included, down to its parent, the resume preview's
+#: ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings too, and
+#: ``bd938e5909bb@-1`` is an ambiguous walk, since the join above it has two parents.
 LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
-#: The head that rollback leaves: the base's own, the join of the Inbox read state and the Claude usage, which the
-#: preceding sidecar starts on.
-LIBRARY_FOLDER_ROLLBACK_HEAD = "f9e99f7715f4"
+#: The head that rollback leaves: the base's own, the work item comments' ``f64443ec0924``, which the preceding
+#: sidecar starts on.
+LIBRARY_FOLDER_ROLLBACK_HEAD = "f64443ec0924"
 
 
 def _factory_heads() -> tuple[str, ...]:
@@ -990,8 +990,8 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
     """Rolling back the hosted tab's start mode revision as FACTORY.md says drops
     ``factory_hosted_tabs.start_permission_mode`` and nothing else, and the next upgrade adds it again, empty, so a
     writer that passed no flag and is in plan mode then goes on in ``default`` after Approve plan. A project's own
-    Library folder goes first (``LIBRARY_FOLDER_ROLLBACK``), since its joins build on the start mode's join: without
-    it, the two steps leave the join ``4a0ea1b10325`` as a head, which the sidecar before the start mode refuses.
+    Library folder goes first (``LIBRARY_FOLDER_ROLLBACK``), since its join builds on the start mode's join: without
+    it, the two steps leave its revision ``bd938e5909bb`` as a head, which the sidecar before the start mode refuses.
     With it, they leave only the heads the base's own revisions leave, and none of the Library folder's."""
     from alembic import command
     from sqlalchemy import inspect
@@ -1041,6 +1041,8 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
     its own branch, then the hosted Claude metering revisions, then the hosted tabs' start mode, then the coordinator
     hand-offs with a downgrade to the repository facts' join ``e97b69664e07``, which
     leaves the send checks' revision ``ef7e5a025404`` in place on its own branch, and last one step down that branch.
+    The first step leaves the draft PR asks' revision ``3c9ec1715df6`` as a head of its own, since it sits on
+    ``a6e9c78b1510``, and the MindsHub totals rollback's next step, a downgrade to ``3c9ec1715df6@-1``, drops it alone.
     It ends at ``e97b69664e07``, the head of the sidecar before the send checks, without their seven columns, beside
     the Inbox read state's revision ``b4e1d7c2a9f0``, whose join ``f8aac905e9d7`` the downgrade to ``e97b69664e07``
     removes. The next upgrade adds them again."""
@@ -1070,7 +1072,11 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
             assert send_checks <= every_column
             command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
             command.downgrade(config, "c6835d42ea91@a6e9c78b1510")
+            assert lineage.factory_heads(connection=connection) == ("3c9ec1715df6", "f17cfa212d09", "f8aac905e9d7")
+            assert ("asks", "draft_pr") in all_columns(connection)
+            command.downgrade(config, "3c9ec1715df6@-1")
             assert lineage.factory_heads(connection=connection) == ("f17cfa212d09", "f8aac905e9d7")
+            assert ("asks", "draft_pr") not in all_columns(connection)
             command.downgrade(config, "07f2d2869f47")
             command.downgrade(config, "07f2d2869f47@-1")
             command.downgrade(config, "e97b69664e07")
@@ -1128,7 +1134,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
-                               "factory_inbox_read_state", "factory_claude_usage_periods"}
+                               "factory_inbox_read_state", "factory_claude_usage_periods", "factory_work_item_comments"}
                 | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
 
@@ -1500,7 +1506,8 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
         "factory_code_project_import_files", "factory_code_project_import_state",
         "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members",
-        "factory_work_item_repositories", "factory_work_item_prompts", "factory_pull_requests", "asks", "factory_project_linear_teams",
+        "factory_work_item_repositories", "factory_work_item_prompts", "factory_work_item_comments", "factory_pull_requests", "asks",
+        "factory_project_linear_teams",
         "factory_project_worktree_folders", "factory_project_extra_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
@@ -2016,7 +2023,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert set(inspect(connection).get_table_names()) == head_tables - {
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                "factory_memory_sources", "factory_inbox_read_state",
+                "factory_memory_sources", "factory_inbox_read_state", "factory_work_item_comments",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -2068,7 +2075,8 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources", "factory_inbox_read_state", "factory_claude_usage_periods"} - tray_tables
+                               "factory_memory_sources", "factory_inbox_read_state", "factory_claude_usage_periods",
+                               "factory_work_item_comments"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -2147,6 +2155,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
                 "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_claude_usage_periods",
+                "factory_work_item_comments",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:

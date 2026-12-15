@@ -30,8 +30,9 @@ def test_downgrade_waits_for_hosted_evidence_and_converts_personal_queues(priced
         with engine.begin() as db:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = db
-            # A project's own Library folder rolls back first, as FACTORY.md says: its join 86bc235751a9 builds on
-            # the Claude usage's join, so the metering rollback alone would leave its join 87a81208433b as a head.
+            # A project's own Library folder rolls back first, as FACTORY.md says: its join 56c72897ef33 builds on
+            # the work item comments' revision, which builds on the Claude usage's join, so the metering rollback
+            # alone would leave the Library folder's revision bd938e5909bb as a head.
             # A refused metering rollback undoes it too, in the same write.
             command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
             command.downgrade(config, "c6835d42ea91@a6e9c78b1510")
@@ -54,7 +55,14 @@ def test_downgrade_waits_for_hosted_evidence_and_converts_personal_queues(priced
         assert store.rows(sql=settled) == [("opus", None, "not_proxied")]
 
         downgrade()
-        # The Inbox read state's join, f8aac905e9d7, sits beside the proxy's revisions and stays.
+        # The draft PR asks' revision sits on a6e9c78b1510 on its own branch, so the receipt's downgrade leaves it as a
+        # head of its own, and the preceding sidecar, which lacks it, needs its own step down that branch. The Inbox
+        # read state's join, f8aac905e9d7, sits beside the proxy's revisions and stays.
+        assert store.rows(sql=version) == [("3c9ec1715df6",), ("f17cfa212d09",), ("f8aac905e9d7",)]
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            command.downgrade(config, "3c9ec1715df6@-1")
         assert store.rows(sql=version) == [("f17cfa212d09",), ("f8aac905e9d7",)]
         assert store.rows(sql=settled) == [("opus", None, None)]
         assert store.rows(sql="""SELECT json_extract(data, '$.price_source'), json_extract(data, '$.unpriced_reason')

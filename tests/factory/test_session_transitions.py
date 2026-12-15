@@ -1342,6 +1342,19 @@ def test_tool_stop_waits_for_the_allowed_tool_after_its_approval():
     assert agent.apply("tool.used", tool_name="Bash", tool_use_id="allowed", success=False).stop_attempt.phase == "ready"
 
 
+def test_a_codex_engines_cowork_tool_fires_the_stop_its_prefixed_ask_held():
+    # A draft PR ask's grant names the tool as a Claude Code tab does, and the engine's tool.used names it bare.
+    agent = Agent("codex_engine", mode=None)
+    agent.working()
+    ask(agent, ask_kind="reaches_people", source="mcp", tool_name="mcp__cowork__pr_create_draft")
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    row = agent.apply("ask.answered", "window", ask_id="a", decision="allow_once")
+    assert (row.state, row.stop_attempt.phase) == ("working", "pending_tool")
+    assert agent.apply("tool.used", "engine", tool_name="ask_user", success=True).stop_attempt.phase == "pending_tool"
+    row = agent.apply("tool.used", "engine", tool_name="pr_create_draft", tool_use_id="item-1", success=True)
+    assert row.stop_attempt.phase == "ready"
+
+
 def test_conversation_replacement_invalidates_force_and_a_late_original_opener_keeps_its_turn_stopped():
     agent = Agent()
     opened = agent.apply("turn.started", "agent_view", turn_index=1, opened_by="user", harness_id="first")

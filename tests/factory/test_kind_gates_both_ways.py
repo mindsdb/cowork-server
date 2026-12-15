@@ -122,6 +122,14 @@ GROUPS: list[ExpectedChange] = [
         cells=[cell for kind, agent in REACHED for pick in (PICKABLE if kind is None else (OTHER(kind),))
                for cell in _hand_off("closed_sign_off_kind", [(kind, agent)], lambda _, pick=pick: pick)],
     ),
+    ExpectedChange(
+        reason="State, from pr_create_draft, which the base lacks: Build and Debug open their draft PRs after Sign "
+               "off, so on Claude Code and Codex · MindsHub their Sign off opens no Review card, also after a reopen, "
+               "and a sign-off that also sends next gets 'After approval, hand off with step_done(summary=..., "
+               "next=...), omitting agent_step.' in place of 'End your turn. On Sign off, Cowork offers Start Review.'",
+        cells=[cell for scenario in ("sign_off", "sign_off_next", "reopened_sign_off")
+               for cell in _hand_off(scenario, [pair for pair in KINDED if pair[1] in ("build", "debug")])],
+    ),
     # Start work on a work item with no kind, which only the head's routes reach.
     ExpectedChange(
         reason="Caught earlier: the base opened a sign-off with no kind that the person could not sign off "

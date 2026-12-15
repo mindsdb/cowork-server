@@ -18,7 +18,9 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import events as ev
 from cowork.factory import session_end
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, settle_in_transaction
-from cowork.factory.ask_records import Ask, AskKind, Grant, MemoryChange, Proposal, RuleItem, WorkItemChange
+from cowork.factory.ask_records import (
+    Ask, AskKind, DraftPr, Grant, MemoryChange, Proposal, RuleItem, WorkItemChange,
+)
 from cowork.factory.contract import (
     SESSION_CLOSE_CHECK_PATH, SESSION_CLOSE_KEEP_PATH, SESSION_END_PATH, HostedTabExit, HostedTabSpawned,
 )
@@ -369,6 +371,26 @@ async def test_the_close_check_names_a_running_turn_background_tasks_and_wakeups
         assert (missing.status_code, missing.json()) == (404, {"detail": "session_not_found"})
         not_an_id = await client.get(SESSION_CLOSE_CHECK_PATH.format(session_id="tab"), headers=BEARER)
         assert not_an_id.status_code == 422
+
+
+#: A draft PR ask's push and PR, as ``pr_create_draft`` opens it.
+DRAFT_PR = DraftPr(repo="acme/alpha", head="build/retry-sync", base="main", title="Retry the sync job",
+                   body="Retries the sync job.", merge_after=["acme/beta#7"], agent="build")
+
+
+async def test_the_close_check_names_a_draft_pr_asks_push_and_pr_for_the_window_to_word(store):
+    session_id, _ = launch(store)
+    draft_pr = open_ask(store, session_id, "reaches_people", draft_pr=DRAFT_PR)
+    permission = open_ask(store, session_id, "permission")
+    async with _client() as client:
+        check = await client.get(SESSION_CLOSE_CHECK_PATH.format(session_id=session_id), headers=BEARER)
+    assert check.status_code == 200
+    assert check.json()["open_asks"] == [
+        {"ask_id": draft_pr, "kind": "reaches_people", "summary": "The reaches_people ask",
+         "draft_pr": DRAFT_PR.model_dump(mode="json")},
+        # Every other ask leaves the field off.
+        {"ask_id": permission, "kind": "permission", "summary": "The permission ask"},
+    ]
 
 
 async def test_the_close_check_names_a_one_shot_wakeup(store):

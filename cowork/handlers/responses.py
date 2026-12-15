@@ -147,6 +147,7 @@ from cowork.handlers.turn_errors import (
     TURN_LOST_CODE,
     TURN_LOST_MESSAGE,
     WINDOW_ALLOWANCE_EXHAUSTED_CODE,
+    ZDR_RESTRICTED_CODE,
     auth_error_detail,
     friendly_turn_error,
     gate_budget_model,
@@ -189,6 +190,7 @@ from cowork.services.product_permissions import (
     ProductPermissionDenied, ProductPermissionUnavailable, require_product_permission,
 )
 from cowork.services import mindshub_zdr
+from cowork.services import model_list_refresh
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.memory_compaction import start_compaction
@@ -2151,16 +2153,18 @@ class ResponsesHandler:
                 or provider_api_key(settings, Provider.MINDS_CLOUD) is not None):
             return None, None
         from anton.core.llm.openai import OpenAIProvider
-        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model
+        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model, turn_zdr_blocked
 
         corr = str(uuid4())
+        zdr_blocked = turn_zdr_blocked(settings, self.scope.org_id)
         gate = await mint_turn_llm(
             org_id=self.scope.org_id,
             user_id=self.scope.user_id,
             correlation_id=corr,
             settings=TurnQueueSettings(),
             workspace_id=getattr(settings, "hub_workspace_id", "") or None,
-            coding_model=turn_coding_model(settings, self.scope.org_id),
+            coding_model=turn_coding_model(settings, self.scope.org_id, zdr_blocked),
+            zdr_blocked=zdr_blocked,
         )
         provider = OpenAIProvider(
             api_key=gate.block["api_key"],
@@ -4205,6 +4209,9 @@ class ResponsesHandler:
         except _RemoteTurnFailed:
             message = failure.get("message") or GENERIC_TURN_ERROR_MESSAGE
             code = failure.get("code") or GENERIC_TURN_ERROR_CODE
+            if code == ZDR_RESTRICTED_CODE:
+                # The saved list still offers the refused model; refresh it for the next turn.
+                model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
             # At WARNING because that is the floor the deployed environments
             # run at: the id below is what the client shows the user as a
             # Reference, so a line carrying it has to survive prod's log level
@@ -4631,6 +4638,9 @@ class ResponsesHandler:
                     "[responses] turn failed",
                     extra=log_context(request_id=corr, conversation_id=conv_id),
                 )
+            if code == ZDR_RESTRICTED_CODE:
+                # The saved list still offers the refused model; refresh it for the next turn.
+                model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
             # For an auth failure, tell the client which provider failed so it
             # offers the right action: "Reconnect" only for MindsHub (we can
             # re-provision the key in place), "Open Settings" for a BYOK key the
@@ -4957,6 +4967,9 @@ class ResponsesHandler:
                     "[responses] user-facing turn error: %s", exc,
                     extra={"request_id": corr},
                 )
+                if code == ZDR_RESTRICTED_CODE:
+                    # The saved list still offers the refused model; refresh it for the next turn.
+                    model_list_refresh.schedule_refresh_after_zdr_refusal(self.scope)
                 if code in CONTENT_REPAIR_CODES:
                     # ENG-1992: see the streaming path's twin for the full
                     # rationale — repair the conversation's stored history

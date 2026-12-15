@@ -174,8 +174,7 @@ def test_clone_and_refresh_receive_ephemeral_credentials_but_local_git_operation
     for args, environment in calls:
         assert "secret" not in str(args) and encoded not in str(args)
         if args[0] in {"clone", "fetch"}:
-            assert environment["GIT_CONFIG_VALUE_0"] == f"Authorization: Basic {encoded}"
-            assert environment["GIT_CONFIG_VALUE_1"] == "false"
+            assert environment == credentials.environment
         else:
             assert environment is None
     assert [args[0] for args, _ in calls][:2] == ["clone", "fetch"]
@@ -253,8 +252,7 @@ def test_connected_repository_clone_and_refresh_support_task_branch_choices(tmp_
         environment = call.kwargs.get("environment")
         if call.args[1] in {"clone", "fetch"}:
             network_operations.append(call.args[1])
-            assert environment["GIT_CONFIG_VALUE_0"] == "Authorization: Bearer test-secret"
-            assert environment["GIT_CONFIG_VALUE_1"] == "false"
+            assert environment == credentials.environment
         else:
             assert not credentials.environment.keys() & (environment or {}).keys()
     assert network_operations == ["clone", "fetch"]

@@ -761,6 +761,7 @@ def test_the_launch_routes_and_codes():
     assert contract.SESSION_FOLDER_ENV == "COWORK_SESSION_FOLDER"
     assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
     assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
+    assert contract.DRAFT_PR_TOOL == "pr_create_draft"
     assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create")
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")

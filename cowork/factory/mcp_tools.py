@@ -22,6 +22,11 @@ from cowork.common.reference_data import UNTRUSTED_REFERENCE
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
+from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS
+from cowork.factory.draft_prs import (
+    DRAFT_PR_AGENTS, DRAFT_PR_TITLE_MAX_CHARS, DRAFT_PR_TOOL, PUSH_ALLOWANCE_SECONDS, DraftPrInput, DraftPrRefusal,
+    draft_pr_calls,
+)
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
@@ -439,7 +444,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         "repositories": [
             repo.model_dump(include={"resource_id", "repo", "base_branch"}) for repo in item.repositories
         ],
-        "prs": [pr.model_dump(include={"repo", "number", "state", "ci"}) for pr in item.prs],
+        "prs": [pr.model_dump(include={"repo", "number", "state", "ci", "merge_after"}) for pr in item.prs],
         "note": note,
     }
 
@@ -561,7 +566,8 @@ async def _mail_wait(caller: Caller, args: MailWaitInput) -> dict:
     return {"messages": messages}
 
 
-def _connector_read(caller: Caller, args: ToolInput, *, name: str) -> dict:
+def _require_vault_scope(caller: Caller) -> None:
+    """Refuse a caller whose account's connections this sidecar doesn't hold."""
     scope = caller.scope
     # Desktop main opens one account's store and vault together at sidecar startup.
     if (
@@ -570,6 +576,11 @@ def _connector_read(caller: Caller, args: ToolInput, *, name: str) -> dict:
         or get_app_settings().database.uri != scope.db_uri
     ):
         raise ToolRefusal("out_of_scope")
+
+
+def _connector_read(caller: Caller, args: ToolInput, *, name: str) -> dict:
+    scope = caller.scope
+    _require_vault_scope(caller)
     if not scope.work_item_id and scope.flow_agent != "coordinator":
         raise ToolRefusal("not_your_work_item")
     item = _agent_work_item(caller=caller, work_item_id=scope.work_item_id) if scope.work_item_id else None
@@ -659,7 +670,7 @@ class Tool[Args: BaseModel]:
                 payload = await asyncio.to_thread(self._run, caller=caller, arguments=arguments)
         except (HandoffError, RuleRefusal) as refusal:
             return ToolAnswer(text=refusal.agent_text(), is_error=True)
-        except (ToolRefusal, QuestionError) as refusal:
+        except (ToolRefusal, QuestionError, DraftPrRefusal) as refusal:
             return ToolAnswer(text=str(refusal), is_error=True)
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
@@ -918,6 +929,48 @@ ASK_USER = Tool(
     input_model=QuestionInput, allowed_agents=_EVERY_AGENT, annotations=_MAIL_WRITE, handler=_ask_user,
     allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}),
 )
+
+
+async def _pr_create_draft(caller: Caller, args: DraftPrInput) -> dict:
+    if caller.request is None:
+        raise ToolRefusal("invalid_request")
+    scope = caller.scope
+    await asyncio.to_thread(_require_vault_scope, caller)
+    assert scope.work_item_id is not None
+    item = await asyncio.to_thread(_agent_work_item, caller=caller, work_item_id=scope.work_item_id)
+    result = await draft_pr_calls(db_uri=scope.db_uri).create(
+        session_id=caller.session_id, scope=scope, request=caller.request, item=item, args=args,
+    )
+    return result.model_dump(mode="json")
+
+
+#: How long the draft PR ask waits at most: the harness's tool timeout, less the push allowance.
+_DRAFT_PR_WAIT_MINUTES = (ASK_USER_TIMEOUT_SECONDS - PUSH_ALLOWANCE_SECONDS) / 60
+#: The one tool that changes an outside system, so it declares neither destructiveHint nor openWorldHint false.
+#: It carries no requiresUserInteraction mark either: Claude Code would then ignore the hook's allow, and the
+#: Inbox couldn't answer its ask.
+PR_CREATE_DRAFT = Tool(
+    name=DRAFT_PR_TOOL,
+    description=(
+        "Push the work item's branch to one of its repositories and open its draft PR, or return the draft or open"
+        " PR already on the branch. That PR keeps its own title and body: the result then holds existing true and a"
+        " note that says so, which you tell the user. Build calls it once per repository after Sign off; Debug after"
+        " its Fix step and Sign off; Review at Push fixes, after the go on its Fix plan, to push its fixes to the open"
+        " PR or open one where none exists. The user sees the repository, head, base, title and full body, with any"
+        " Depends-On lines Cowork adds, in Cowork and answers Allow once or Deny; nothing reaches GitHub before the"
+        " allow. Returns ask_denied on a deny, and pr_refused with GitHub's reason when GitHub refuses the PR."
+        " Returns no_answer when nobody answers within"
+        f" {_DRAFT_PR_WAIT_MINUTES:g} minutes, which leaves a late allow time to push and open the PR before your"
+        f" tool call times out. Keep the title to {DRAFT_PR_TITLE_MAX_CHARS} characters, as GitHub allows, and the body"
+        f" under {MAX_SANITIZED_STRING_CHARS:,}."
+    ),
+    input_model=DraftPrInput, allowed_agents=DRAFT_PR_AGENTS, annotations={}, handler=_pr_create_draft,
+    needs_factory_context=True,
+    # The call holds its MCP request while its ask waits, and an Anton agent's call carries none. Left off Anton, a
+    # writer there gets no draft PR due, so its Sign off offers the next agent (handoffs.sign_off_successor), since
+    # Cowork sends an Anton agent no Sign off line.
+    allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}),
+)
 MEMORY_PROPOSE = Tool(
     name="memory_propose", description=MEMORY_PROPOSAL_INSTRUCTION, input_model=RuleProposalInput,
     allowed_agents=_EVERY_AGENT, allowed_harnesses=frozenset({"claude_code", "codex_engine"}),
@@ -946,6 +999,6 @@ TOOLS = {
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, STEP_DONE, LIBRARY_READ,
         LIBRARY_WRITE, RESUME_CARD_WRITE, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ, *CONNECTOR_READS, SESSION_CLOSE,
-        *MAIL_TOOLS, ASK_USER,
+        *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT,
     )
 }

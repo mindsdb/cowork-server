@@ -58,6 +58,7 @@ import pytest
 from pydantic import BaseModel, SecretStr
 from sqlmodel import select
 
+import cowork
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.common.settings.user_settings import Provider, UserSettings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
@@ -70,7 +71,13 @@ from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import TOOLS
-from cowork.factory.models import FactoryEventRow, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow
+from cowork.factory.models import (
+    FactoryEventRow,
+    FactoryWorkItemRow,
+    LibraryPageRow,
+    PageBlobRow,
+    PageVersionRow,
+)
 from cowork.factory.records import launch_pick
 from cowork.factory.session_end import end_session
 from cowork.factory.session_launches import active_launch
@@ -540,6 +547,8 @@ def run_in_home(*, home: FactoryHome, project: str, add_project: Callable[..., s
 @pytest.mark.skipif(CAPTURE_PATH_VAR not in os.environ or CAPTURE_COMMIT_VAR not in os.environ,
                     reason=f"captures the fixture only with {CAPTURE_PATH_VAR} and {CAPTURE_COMMIT_VAR} set")
 def test_capture_matrix(factory_home, factory_work_item_project, add_factory_project, monkeypatch):
+    # Run from the export, so the capture records the base's own code and not the head's installed package.
+    assert Path(cowork.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[2]), cowork.__file__
     run = run_in_home(home=factory_home, project=factory_work_item_project, add_project=add_factory_project,
                       monkeypatch=monkeypatch, commit=os.environ[CAPTURE_COMMIT_VAR])
     Path(os.environ[CAPTURE_PATH_VAR]).write_text(run.model_dump_json(indent=2) + "\n", encoding="utf-8")

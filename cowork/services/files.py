@@ -33,6 +33,7 @@ from cowork.db.scoped import ScopedSession, TenantScope, scoped_storage_root
 from cowork.db.units import run_db, run_efs
 from cowork.models.file import File
 from cowork.schemas.files import FileResponse, StoredFileContent
+from cowork.services.upload_types import checked_upload
 
 logger = logging.getLogger(__name__)
 
@@ -388,7 +389,13 @@ def _files_root(scope: TenantScope) -> Path:
 
 
 async def store_file(
-    *, scope: TenantScope, filename: str, content_type: str, source: BinaryIO, purpose: str
+    *,
+    scope: TenantScope,
+    filename: str,
+    content_type: str,
+    source: BinaryIO,
+    purpose: str,
+    check_type: bool = False,
 ) -> File:
     """Save what ``source`` holds, from where it stands to its end, as a new
     file named ``filename``, which the caller has already reduced to a safe
@@ -406,12 +413,17 @@ async def store_file(
     from ``source`` and checked (check_file_bytes refuses more than
     MAX_FILE_BYTES with 413), and the store gets exactly those checked bytes,
     never ``source`` again.
+
+    With ``check_type``, a file whose type is not allowed raises
+    UnsupportedFileType (cowork.services.upload_types) and nothing is stored.
     """
     from cowork.services.content_safety import ContentSafetySettings, MAX_FILE_BYTES, check_file_bytes
     if ContentSafetySettings().required:
         checked = source.read(MAX_FILE_BYTES + 1)
         await check_file_bytes(checked, content_type=content_type or '', purpose='input', scope=scope)
         source = io.BytesIO(checked)
+    if check_type:
+        source = checked_upload(source, filename)
     file = File(
         filename=filename,
         content_type=content_type or "application/octet-stream",
@@ -436,7 +448,8 @@ async def store_file(
 
 
 async def save_upload(upload: UploadFile, *, purpose: str, scope: TenantScope) -> File:
-    """Save an uploaded file in ``scope`` (store_file) and return its row.
+    """Save an uploaded file in ``scope`` (store_file) and return its row,
+    or raise UnsupportedFileType for a type users may not upload.
 
     store_file copies the upload in chunks straight from its spool, the
     temporary file Starlette's multipart parser wrote and rewound to its start
@@ -448,6 +461,7 @@ async def save_upload(upload: UploadFile, *, purpose: str, scope: TenantScope) -
         content_type=upload.content_type,
         source=upload.file,
         purpose=purpose,
+        check_type=True,
     )
 
 

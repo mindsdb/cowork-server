@@ -1,4 +1,5 @@
-"""Delete an archived Library page for good, on the user's word, and give back each file a delete left aside."""
+"""Delete a Library page for good: an archived page on the user's word, or a deleted to-do's note, and give back
+each file a delete left aside."""
 
 import errno
 import hashlib
@@ -968,7 +969,30 @@ def delete_archived_page(
             unlisted = True
     if unlisted:
         record_unlisted_file_in_transaction(session=session, page=page, at=datetime.now(UTC))
-    session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == page_id))
+    _delete_rows(session=session, page=page, digests=digests)
+    logger.info("Deleted an archived Library page", extra={"event": "factory_library_page_deleted", "page_id": page_id})
+    return True
+
+
+def delete_page(*, session: Session, page: LibraryPageRow) -> None:
+    """Delete one listed page for good in the caller's write, under the
+    writer lock, as a deleted to-do's note goes
+    (``delete_work_item_note_in_transaction``): its file first, through the
+    Library folder that places it (``_remove_page_file``), then its
+    versions, its row and each of its blobs that no other version names
+    (``_delete_rows``). A file the delete can't remove raises ``OSError``,
+    and a stored path no Library folder holds raises ``PageLocationError``,
+    so the caller's write rolls back the rows."""
+    digests = _stored_versions(session=session, page_id=page.page_id)
+    _remove_page_file(location=_location(session=session, page=page), page_id=page.page_id, keep_file=False)
+    _delete_rows(session=session, page=page, digests=digests)
+
+
+def _delete_rows(*, session: Session, page: LibraryPageRow, digests: frozenset[str]) -> None:
+    """Delete the page's versions, its row and each of its blobs, of
+    ``digests``, that no other version and no memory slot version names, in
+    the caller's write."""
+    session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == page.page_id))
     session.delete(page)
     # Delete the versions before the blobs they name, so the blob check below sees them gone.
     session.flush()
@@ -978,5 +1002,3 @@ def delete_archived_page(
     session.exec(delete(PageBlobRow).where(
         col(PageBlobRow.sha256).in_(digests), col(PageBlobRow.sha256).not_in(page_refs.union_all(memory_refs)),
     ))
-    logger.info("Deleted an archived Library page", extra={"event": "factory_library_page_deleted", "page_id": page_id})
-    return True

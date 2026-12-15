@@ -514,6 +514,34 @@ def test_retry_of_a_send_whose_passage_is_stale_returns_its_notes(*, factory_hom
     assert tray_events(db_uri=factory_home.db_uri)[-1] == (send_id, "returned", "stale_passage", "window")
 
 
+def test_retry_types_again_a_passage_the_reader_found_on_a_newer_version(*, factory_home, library_api, writer):
+    """The writer's own answer saves a version; the reader still finds the
+    passage there, so the Retry types it with that version's line."""
+    page_id, capability = writer
+    send_id = _needs_attention(factory_home=factory_home, library_api=library_api, page_id=page_id,
+                               capability=capability)
+    note_id = sends(client=library_api, page_id=page_id, open=False)[0]["passages"][0]["note_id"]
+    write(db_uri=factory_home.db_uri, markdown="# Clock test\n\nA reply.\n\nThe clock drifts.\n", base_version=1)
+
+    def retry(attempt: str, notes: list[dict]):
+        return library_api.post(FACTORY_TRAY_RETRY_PATH.replace("{send_id}", send_id), headers=MAIN,
+                                json={"attempt_id": attempt, "notes": notes})
+
+    # A note the send doesn't carry, or a version past the head, is refused and changes nothing.
+    for notes in ([{"note_id": "nt_other", "resolved_version": 2, "line": 5}],
+                  [{"note_id": note_id, "resolved_version": 3, "line": 5}]):
+        refused = retry("ra_" + "4" * 32, notes)
+        assert (refused.status_code, refused.json()["detail"]) == (422, "invalid_argument"), refused.text
+        assert _state(factory_home=factory_home, send_id=send_id) == ("needs_attention", "typed_not_sent")
+
+    retried = retry("ra_" + "5" * 32, [{"note_id": note_id, "resolved_version": 2, "line": 5}])
+    assert (retried.status_code, retried.json()["delivered"]) == (200, "to_type"), retried.text
+    assert f"library:{page_id}#L5" in _prompt(answer=retried.json())
+    assert _state(factory_home=factory_home, send_id=send_id) == ("sending", None)
+    passage = sends(client=library_api, page_id=page_id, open=False)[0]["passages"][0]
+    assert (passage["resolved_version"], passage["line"]) == (2, 5)
+
+
 def test_retry_refuses_a_send_outside_the_stalled_states_and_needs_the_app_secret(
     *, factory_home, library_api, writer,
 ):

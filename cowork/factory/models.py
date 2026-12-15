@@ -342,6 +342,7 @@ class AskRow(FactoryModel, table=True):
     rules: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     messages_unchecked: bool
     memory_change: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
+    draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     proposal: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
     handoff: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     changes: list[dict[str, Any]] = Field(sa_type=sa.JSON)
@@ -675,6 +676,22 @@ class FactoryWorkItemMember(FactoryModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", index=True)
     session_id: str = Field(unique=True)
+
+
+class FactoryWorkItemCommentRow(FactoryModel, table=True):
+    """One comment the person left on a work item, kept in order of writing."""
+
+    __tablename__ = "factory_work_item_comments"
+    __table_args__ = (
+        sa.CheckConstraint("length(body) BETWEEN 1 AND 10000", name="ck_factory_work_item_comment_body"),
+        sa.Index("ix_factory_work_item_comments_item", "work_item_id", "owner_user_id", "created_at"),
+    )
+
+    id: str = Field(primary_key=True)
+    owner_user_id: str
+    work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
+    body: str
+    created_at: datetime = Field(sa_type=UTCDateTime)
 
 
 class FactoryWorkItemRepositoryRow(FactoryModel, table=True):

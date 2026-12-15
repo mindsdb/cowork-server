@@ -43,7 +43,7 @@ from cowork.factory.go_records import (
     GoAskClosed, GoPickInvalid, claude_command_line, record_go_in_transaction, valid_start_line,
 )
 from cowork.factory.kind_pick_contract import StartPrefill
-from cowork.factory.library import publish_pending_page
+from cowork.factory.library import LibraryError, publish_pending_page, save_note_text_in_transaction
 from cowork.factory.library_contracts import PageId
 from cowork.factory.library_update import check_update_page
 from cowork.factory.mail import write_notice_in_transaction
@@ -55,10 +55,12 @@ from cowork.factory.work_item_contracts import (
 )
 from cowork.factory.work_item_repositories import check_coordinator_repositories
 from cowork.factory.work_items import (
+    NotADraftTodo,
     WorkItemNotFound,
     create_work_item_in_transaction,
     first_launch_id_in_transaction,
     get_work_item_in_transaction,
+    start_todo_in_transaction,
 )
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -107,6 +109,14 @@ class FactoryStartRequest(BaseModel):
     #: The Library page the first agent may update. The text must still hold
     #: its ``library:`` address (``cowork.factory.library_update.text_names_page``).
     update_page_id: PageId | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The Draft to-do this Start makes a work item, in place, rather than creating one.
+    work_item_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The version of the to-do's note the Start box read its text at. The Start saves the text on that base, so a
+    #: note edited since keeps that edit among its versions, as a window save with an old base does. Only a Start
+    #: that names ``work_item_id`` sends it.
+    note_base_version: Annotated[int, Field(strict=True, ge=1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @field_validator("opening")
     @classmethod
@@ -125,6 +135,12 @@ class FactoryStartRequest(BaseModel):
         if not value.strip() or len(value.encode("utf-8")) > LIBRARY_MAX_BODY_BYTES:
             raise ValueError("expected a nonempty work-item note within the Library size limit")
         return value
+
+    @model_validator(mode="after")
+    def _note_base_names_a_todo(self) -> Self:
+        if self.note_base_version is not None and self.work_item_id is None:
+            raise ValueError("note_base_version goes with the work_item_id of the to-do whose note it names")
+        return self
 
 
 class FactoryStartReceipt(BaseModel):
@@ -247,7 +263,9 @@ class AgentProposal(BaseModel):
 
 
 class ProposalRefused(ValueError):
-    """The work item or current coordinator cannot take this proposal."""
+    """The work item or current coordinator cannot take this proposal: a work item that is neither a Draft nor In
+    progress, a to-do, or a kind of work other than the item's own, or a replacement the current coordinator can't
+    make."""
 
 
 _URL = re.compile(r"""(?<![\w/:])https?://[^\s<>"']+""", re.IGNORECASE)
@@ -430,6 +448,36 @@ def _record_click(
         raise AskError(status_code=422, body={"detail": "invalid_start_proposal"}) from None
 
 
+def _start_todo(
+    *, session: Session, owner: str, request: FactoryStartRequest, draft: WorkItemCreate, pr: PrFixTarget | None,
+) -> WorkItem:
+    """Make the request's Draft to-do the work item a new Start would create, keeping the to-do's title, and save
+    the Start's text as the note's new version by the user, on the note version the Start box read, when the person
+    changed it (``save_note_text_in_transaction``).
+
+    Raises ``AskError``: 404 ``work_item_not_found``, 409 ``not_a_draft_todo``, and 409 with a code from
+    ``work_item_contracts.TODO_NOTE_REFUSALS`` when the note can't be saved. Each rolls the whole Start back."""
+    assert request.work_item_id is not None
+    try:
+        item = start_todo_in_transaction(
+            session=session, owner_user_id=owner, work_item_id=request.work_item_id,
+            project_id=str(request.project_id), item=draft, require_checkout=True, branch=pr.head if pr else None,
+        )
+    except WorkItemNotFound:
+        raise AskError(status_code=404, body={"detail": "work_item_not_found"}) from None
+    except NotADraftTodo:
+        raise AskError(status_code=409, body={"reason": "not_a_draft_todo"}) from None
+    assert item.notes_page_id is not None
+    try:
+        save_note_text_in_transaction(
+            session=session, owner_user_id=owner, page_id=item.notes_page_id, markdown=request.text,
+            base_version=request.note_base_version,
+        )
+    except LibraryError as error:
+        raise AskError(status_code=409, body={"reason": error.code}) from None
+    return item
+
+
 def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) -> FactoryStartReceipt:
     # The request UUID belongs to the owner across all their projects. Comparing
     # the original payload keeps a retried click from silently changing the work.
@@ -460,11 +508,14 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                 session=session, owner_user_id=owner, project_id=str(request.project_id),
                 page_id=request.update_page_id, text=request.text,
             )
-            item = create_work_item_in_transaction(
-                session=session, owner_user_id=owner, project_id=str(request.project_id),
-                item=_draft(text=request.text, kind=request.work_kind, pr=pr), require_checkout=True,
-                branch=pr.head if pr else None,
-            )
+            draft = _draft(text=request.text, kind=request.work_kind, pr=pr)
+            if request.work_item_id is None:
+                item = create_work_item_in_transaction(
+                    session=session, owner_user_id=owner, project_id=str(request.project_id), item=draft,
+                    require_checkout=True, branch=pr.head if pr else None,
+                )
+            else:
+                item = _start_todo(session=session, owner=owner, request=request, draft=draft, pr=pr)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             _record_click(
                 session=session, row=row, proposal=proposal, pick=request.pick, memory_level=request.memory_level,
@@ -660,7 +711,7 @@ def propose_agent(
     is open, it returns that proposal's ask id and opens nothing.
     Raises ``WorkItemNotFound`` for a work item outside the project, and
     ``ProposalRefused`` for a work item that is neither a Draft nor In
-    progress, or a ``work_kind`` other than the work item's own.
+    progress, a to-do, or a ``work_kind`` other than the work item's own.
     """
     if proposal.replaces is not None:
         from cowork.factory.coordinator_lifecycle import CoordinatorChanged, propose_replacement
@@ -678,6 +729,9 @@ def propose_agent(
             raise WorkItemNotFound
         if item.state not in ("draft", "in_progress"):
             raise ProposalRefused("the work item is closed")
+        if item.item_type == "todo":
+            # Only the person's Start makes a to-do a work item an agent can take.
+            raise ProposalRefused("the work item is a to-do")
         if item.work_kind is not None and proposal.work_kind not in (None, item.work_kind):
             raise ProposalRefused("the work item has another kind of work")
         if proposal.work_kind == PR_FIX and item.work_kind != PR_FIX:

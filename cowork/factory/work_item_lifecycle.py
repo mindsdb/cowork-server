@@ -16,6 +16,7 @@ from sqlmodel import Session, col, select
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
+from cowork.factory.ask_records import draft_pr_of
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.lifecycle_contracts import (
@@ -88,7 +89,17 @@ def _running(item_id: str, agent: SessionProjection) -> RunningAgent:
                         launch_seq=agent.launch_seq, stop_capability=lifecycle_stop_capability(agent))
 
 
+def _todo_check(*, item: WorkItem, action: Action) -> Check:
+    """A to-do has no agent, ask or checkout, so its moves check nothing else: Done and Drop from a Draft, and
+    Reopen, which Undo also takes, from Done or Dropped."""
+    if (action in {"done", "drop"} and item.state == "draft") or (action == "reopen" and item.state in {"done", "dropped"}):
+        return Check(item, [], [], None, False)
+    raise InvalidTransition(item.state)
+
+
 def _check(session: Session, *, item: WorkItem, action: Action, inventory: CleanupInventory | None) -> Check:
+    if item.item_type == "todo":
+        return _todo_check(item=item, action=action)
     if item.item_type != "work_item":
         raise InvalidTransition(item.state)
     if action == "reopen" and item.state in {"done", "dropped"}:
@@ -107,7 +118,8 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
     for check in checks:
         item_id = check.item.id
         asks = [a for a in check.asks if action == "done" and not _lifecycle_ask(a)]
-        result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary) for a in asks)
+        result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary,
+                                        draft_pr=draft_pr_of(row=a)) for a in asks)
         result.running_agents.extend(_running(item_id, agent) for agent in check.agents)
         targets = []
         if check.inventory is not None:
@@ -153,8 +165,12 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
     def change(session: Session, row: FactoryWorkItemRow) -> None:
         if not check.cleanup_only:
             if action == "reopen":
-                previous = row.dropped_from or ("in_progress" if row.first_launch_id else "draft")
-                row.state = previous if row.state == "dropped" else "in_progress"
+                if row.item_type == "todo":
+                    # A to-do never leaves its Draft for work in progress.
+                    row.state = "draft"
+                else:
+                    previous = row.dropped_from or ("in_progress" if row.first_launch_id else "draft")
+                    row.state = previous if row.state == "dropped" else "in_progress"
                 first = (row.lifecycle_receipt or {}).get("first_start")
                 if first:
                     ask = session.get(AskRow, first["ask_id"])
@@ -168,7 +184,9 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                     row.dropped_from = row.state
                 row.undo_token = group
                 row.state = row.closed_reason = "done" if action == "done" else "dropped"
-            _manual_outcome(session, check.item, action, when)
+            if check.item.item_type != "todo":
+                # A to-do has no agent and no cost, so it keeps no outcome rollup.
+                _manual_outcome(session, check.item, action, when)
             if action == "reopen":
                 row.lifecycle_receipt = ({"operation_id": operation_id, "selection": selection, "launches": {}}
                                          if operation_id else None)
@@ -363,13 +381,16 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             for row in active:
                 _check(db, item=_read(session=db, row=row), action=action, inventory=None)
             active_ids = [row.id for row in active]
+            item_types = {row.id: row.item_type for row in active}
+            # A to-do has no checkout to inspect or clean up.
+            checkouts = [row.id for row in active if row.item_type != "todo"]
             restores = {row.id: CleanupInventory.model_validate(row.cleanup_consent)
                         for row in active if action == "reopen" and row.cleanup_consent is not None}
         # A crash may leave the approved checkout in Factory's private verification directory.
         # Restore it before clearing the receipt that locates it; a collision leaves the receipt intact.
         for item_id, approved in restores.items():
             restore_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved)
-        inventories = ({i: inspect_item(db_uri=db_uri, owner=owner, work_item_id=i) for i in active_ids}
+        inventories = ({i: inspect_item(db_uri=db_uri, owner=owner, work_item_id=i) for i in checkouts}
                        if action != "reopen" else {})
         with write_transaction(db_uri=db_uri) as db:
             current_rows = [_owned_row(session=db, owner_user_id=owner, work_item_id=i) for i in ordered]
@@ -383,6 +404,10 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                 row = _owned_row(session=db, owner_user_id=owner, work_item_id=item_id)
                 if merge_check and not row.merge_check_due:
                     return LifecycleResult()
+                if row.item_type != item_types[item_id]:
+                    # Start made a to-do a work item after the first read skipped its checkouts, so this check
+                    # would run with no inventory. The window reads the item again.
+                    return LifecycleResult(kind="stale")
                 checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id)))
             result, token = _findings(checks, action, selection)
             hazards = result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches

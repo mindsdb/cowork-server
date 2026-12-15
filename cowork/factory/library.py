@@ -244,6 +244,42 @@ def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: st
     return page.page_id
 
 
+def save_note_text_in_transaction(
+    *, session: Session, owner_user_id: str, page_id: str, markdown: str, base_version: int | None,
+) -> int | None:
+    """Save ``markdown`` as the owner's work item note's new head, by the user, in the caller's write, as a save
+    from the window's editor writes it (``_save_as_user``). ``base_version`` is the note version the text was read
+    at, and None bases it on the head. A base older than the head lands on top of the newer version and keeps its
+    base, as a window save with that base does, so the newer edit stays in the note's versions.
+
+    Returns the new version, or None when the text is the head's or, with an older base, that base's own, since
+    the person then changed nothing. The caller publishes the pending version after its commit. Raises
+    ``LibraryError`` with a code in ``work_item_contracts.TODO_NOTE_REFUSALS``: ``invalid_argument`` for a base the
+    note doesn't have, and the file refusals of ``_keep_outside_edit_before_save``."""
+    page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+    base = page.head_version if base_version is None else base_version
+    body = _body_bytes(markdown=markdown)
+    if body == _head_body(session=session, page=page):
+        return None
+    if 1 <= base < page.head_version and body == _version_body(session=session, page_id=page.page_id, version=base):
+        return None
+    return _save_as_user(
+        session=session, owner_user_id=owner_user_id, page=page, body=body, base_version=base,
+    ).version
+
+
+def delete_work_item_note_in_transaction(*, session: Session, page: LibraryPageRow) -> None:
+    """Delete a work item's note for good with its work item, in the caller's write: its file, its versions, its row
+    and each of its blobs that no other version names. A file the delete can't remove refuses with
+    ``page_file_unwritable``, and the caller's write keeps every row."""
+    from cowork.factory.library_purge import delete_page
+
+    try:
+        delete_page(session=session, page=page)
+    except (OSError, PageLocationError) as error:
+        raise LibraryError("page_file_unwritable") from error
+
+
 def create_project_pages_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, project_label: str, at: datetime,
 ) -> list[str]:
@@ -946,6 +982,19 @@ def page_file_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
     except OSError:
         return None
     return hashlib.sha256(read).hexdigest() if isinstance(read, bytes) else None
+
+
+def page_file_holds_what_cowork_wrote(*, session: Session, page: LibraryPageRow) -> bool:
+    """Whether ``page``'s file holds no edit made outside Cowork, read as the check before a save reads it
+    (``_keep_outside_edit_before_save``): no file, or a body Cowork wrote there. A file someone edited, replaced by a
+    link, filled past the size limit or made unreadable answers False, since it may hold words no version keeps."""
+    try:
+        read = _read_page_file(location=_location(session=session, page=page))
+    except (OSError, PageLocationError):
+        return False
+    if read == "missing":
+        return True
+    return isinstance(read, bytes) and _written_by_cowork(session=session, page=page, body=read)
 
 
 def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: datetime) -> OutsideCheck | None:

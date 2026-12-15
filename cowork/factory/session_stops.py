@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from cowork.factory import session_wrap_up
-from cowork.factory.contract import StopHow
+from cowork.factory.contract import COWORK_MCP_SERVER, StopHow
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.models import FactoryEventRow
 
@@ -65,6 +65,14 @@ _PREVIOUS_PHASE = {
     "force_claimed": "force_offered", "force_authorized": "force_claimed", "forced": "force_authorized",
 }
 _GAP_LINES = {"no_row": "stop_no_row", "dialog": "stop_dialog", "unconfirmed": "stop_unconfirmed"}
+#: The prefix a Claude Code tab gives each Cowork MCP tool's name. A Codex engine's ``tool.used`` names the tool
+#: without it, so an ask's grant and the tool's use can spell the same tool two ways.
+_COWORK_TOOL_PREFIX = f"mcp__{COWORK_MCP_SERVER}__"
+
+
+def _same_tool(*, used: object, allowed: str) -> bool:
+    """Whether a ``tool.used`` event's tool name is the allowed tool's, with or without the Cowork MCP prefix."""
+    return isinstance(used, str) and used.removeprefix(_COWORK_TOOL_PREFIX) == allowed.removeprefix(_COWORK_TOOL_PREFIX)
 
 
 def _phase(*, row: SessionProjection, attempt: StopAttempt, phase: StopPhase, event: FactoryEventRow) -> SessionProjection:
@@ -351,7 +359,8 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
         if (attempt.phase == "pending_tool" and event.kind == "tool.used" and event.source in {"hook", "engine", "anton_stream"}
                 and event.at >= (attempt.phase_at or attempt.requested_at)
                 and (not attempt.tool_use_id or event.data.get("tool_use_id") == attempt.tool_use_id)
-                and (not attempt.tool_name or event.data.get("tool_name") == attempt.tool_name)):
+                and (not attempt.tool_name
+                     or _same_tool(used=event.data.get("tool_name"), allowed=attempt.tool_name))):
             return _phase(row=reduced, attempt=attempt, phase="ready", event=event)
         # A Codex tab's completed sampling request ends its limit as limit.resumed does
         # (``session_state._codex_model_request``), so it releases the held key too.

@@ -40,6 +40,7 @@ from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, open_next_agent
 from tests.factory.test_start_box import PICK, START
 from tests.factory.test_worktrees import make_repository
 
+
 api = test_start_box.api
 body = test_start_box.body
 store = test_launch_go.store
@@ -86,6 +87,17 @@ async def codex_exits(client, session_id: str, seq: int, *, exit_code: int | Non
     posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
                                json={"quitting": False, "exit_code": exit_code, "pid": PID})
     assert posted.status_code == 204, posted.text
+
+
+async def build_hands_off_after_sign_off(client, home, *, item_id: str, project_id: str, build: str, seq: int) -> None:
+    """The person's Sign off on a Codex tab Build, then Build's own hand-off, which opens Review's card. Build opens
+    its draft PRs with pr_create_draft between the two, so the Sign off offers no next agent."""
+    await _gate(client, item_id, "sign_off")
+    assert (await _answer(client, _only_card(home), "sign_off")).status_code == 200
+    assert read_factory_state(db_uri=home.db_uri).open_asks == []
+    scope = SessionScope(db_uri=home.db_uri, user_id=OWNER, project_id=project_id, work_item_id=item_id,
+                         harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
+    step_done(session_id=build, scope=scope, args=StepDoneInput(summary="Done", next="review"))
 
 
 def item_of(home, item_id: str):
@@ -482,10 +494,10 @@ async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_us
         folders = prepared.json()["worktrees"]
         await codex_registers(client, build, seq, cwd=folders[0]["path"], worktree=folders[0]["worktree_id"],
                               extra_dirs=[entry["path"] for entry in folders[1:]])
-        await _gate(client, item_id, "sign_off")
-        assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
-        await _gate(client, item_id)
+        await build_hands_off_after_sign_off(client, factory_home, item_id=item_id, project_id=body["project_id"],
+                                             build=build, seq=seq)
         review = _only_card(factory_home)
+        assert review.proposal.flow_agent == "review"
         opening = {"work_item_id": item_id, "flow_agent": "review", "ask_id": review.ask_id,
                    "opened_seq": review.opened_seq}
 
@@ -507,7 +519,8 @@ async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_us
         _projection_fields(factory_home, build, watch_level="none")
         _set_state(factory_home, build, "starting")
         assert holder(await preview()) == (build, True, "holder_codex_terminal")
-        # Review was offered by the person's sign-off. Ending Build releases its branch and keeps that prompt.
+        # Build's hand-off after the person's Sign off offered Review. Ending Build releases its branch and keeps
+        # that prompt.
         assert (await client.post(SESSION_END_PATH.format(session_id=build), headers=DESKTOP)).status_code == 204
         await codex_exits(client, build, seq, exit_code=None)
         assert _only_card(factory_home).ask_id == review.ask_id
@@ -576,9 +589,8 @@ async def hosted_codex_writer(
     if role == "review":
         assert (await _branch_start(client, card, pick=CODEX)).status_code == 200
         build, build_seq, _ = await codex_writer_registers(client, card, conversation=CODEX_CONVERSATION)
-        await _gate(client, item_id, "sign_off")
-        assert (await _answer(client, _only_card(home), "sign_off")).status_code == 200
-        await _gate(client, item_id)
+        await build_hands_off_after_sign_off(client, home, item_id=item_id, project_id=body["project_id"],
+                                             build=build, seq=build_seq)
         assert (await client.post(SESSION_END_PATH.format(session_id=build), headers=DESKTOP)).status_code == 204
         await codex_exits(client, build, build_seq, exit_code=None)
         card = _only_card(home)
