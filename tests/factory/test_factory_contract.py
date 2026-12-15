@@ -518,6 +518,34 @@ def test_end_agents_window_routes_serve_the_mirrored_paths():
     assert (contract.SESSION_CLOSE_KEEP_PATH, "POST") in served
 
 
+def test_the_session_continue_route_and_bodies():
+    """The agent page's Continue reads and posts at the contract's path, with the answers, the delivery values and the
+    refusal codes cowork's contract mirrors. A Codex engine agent whose task Code deleted gets Code's own code."""
+    from fastapi.routing import APIRoute
+
+    from cowork.coding.control_errors import EngineRecordsDeleted
+    from cowork.factory.launch_routes import FACTORY_PREFIX
+    from cowork.factory.router import router
+
+    assert contract.SESSION_CONTINUE_PATH == "/api/v1/factory/sessions/{session_id}/continue"
+    assert (contract.CONTINUE_NOT_DUE, contract.CONTINUE_ON_ITS_WAY, contract.CONTINUE_UNAVAILABLE) == (
+        "continue_not_due", "continue_on_its_way", "continue_unavailable",
+    )
+    assert EngineRecordsDeleted.code == "records_deleted"
+    assert get_args(contract.ContinueDelivery) == ("window", "sent")
+    assert list(contract.SessionContinue.model_fields) == ["due", "ask_id"]
+    assert list(contract.SessionContinueSent.model_fields) == ["delivery", "ask_id"]
+    routes = {
+        method: route for route in router.routes if isinstance(route, APIRoute)
+        and FACTORY_PREFIX + route.path == contract.SESSION_CONTINUE_PATH for method in route.methods
+    }
+    assert sorted(routes) == ["GET", "POST"]
+    assert routes["GET"].response_model is contract.SessionContinue
+    assert routes["POST"].response_model is contract.SessionContinueSent
+    assert sorted(routes["GET"].responses) == [401, 404]
+    assert sorted(routes["POST"].responses) == [401, 403, 404, 409, 503]
+
+
 def test_the_next_agent_route_and_bodies():
     """The work item page's Start answers at the design's path, with the bodies and the refusal codes cowork's
     contract mirrors (``WORK_ITEM_NEXT_AGENT_PATH`` and ``NEXT_AGENT_REFUSALS``). Only ``ask_open`` names an ask,

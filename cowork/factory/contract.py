@@ -5,15 +5,15 @@ route's path and its two bodies, the Library size limits, both
 Library creation paths, End agent's close check and keep paths, the worktree
 file route's path and its 404 detail, the session
 events route's path, page limits and kinds, the session picks route's path
-and its two refusals, the work item events route's path and page limits, the
-work item page's Start path and its refusal codes, the tray's routes and
-limits, the records routes with their refusals' statuses, their cleanup
-failure's detail and their marker, the store layout's folder names, the
-quarantine bucket's prefix, the variable that names the process's own bucket,
-the codes that refuse Start work's Sign off,
-and a change card's outcomes, refusals and ``card_changed`` are mirrored, under
-the same names, in cowork's
-``src/shared/factory-contract.ts``.
+and its two refusals, the session continue route's path, its two answers,
+its delivery values and its two refusals, the work item events route's path
+and page limits, the work item page's Start path and its refusal codes, the
+tray's routes and limits, the records routes with their refusals' statuses,
+their cleanup failure's detail and their marker, the store layout's folder
+names, the quarantine bucket's prefix, the variable that names the process's
+own bucket, the codes that refuse Start work's Sign off, and a change card's
+outcomes, refusals and ``card_changed`` are mirrored, under the same names, in
+cowork's ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
 Change both sides together. Desktop main shows the last stderr line that starts
 with ``SERVER_REFUSAL_PREFIX`` after a failed start (``serverStartRefusal`` in
@@ -617,6 +617,69 @@ SESSION_PICKS_LOCKED = "picks_locked"
 #: Ultracode the agent never gets. The window asks the user to pick an effort.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_PICKS_EFFORT_REQUIRED = "effort_required"
+
+#: Continue on an agent's page, which carries a person's Sign off to the agent
+#: again when its line never reached it (``cowork.factory.sign_off_line``). A
+#: ``GET`` answers ``SessionContinue``: whether the line is due, and the
+#: sign-off it names. A ``POST``, behind the window proof, checks again and
+#: answers ``SessionContinueSent``. For a hosted tab it re-arms the line's
+#: claim, and the window then queues the line as a ``sign_off_delivery`` send
+#: record (``delivery`` is ``window``). For a Codex engine agent the sidecar
+#: gives the line itself (``delivery`` is ``sent``). Both answer 401
+#: ``signed_in_account_required`` without a signed-in account and 404
+#: ``session_not_found`` for a session that isn't one of the signed-in
+#: account's agents, and the ``POST`` answers 403 ``WindowProof.REFUSAL``
+#: without the window proof. The ``POST``'s own refusals carry their code both
+#: as the ``detail`` and in ``ERROR_CODE_HEADER``: 409 ``CONTINUE_NOT_DUE``,
+#: 409 ``CONTINUE_ON_ITS_WAY``, 409 ``EngineRecordsDeleted.code`` (``cowork.coding.control_errors``) for a
+#: Codex engine agent whose task Code deleted, and 503
+#: ``CONTINUE_UNAVAILABLE``. Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_CONTINUE_PATH = "/api/v1/factory/sessions/{session_id}/continue"
+
+#: The 409 of ``SESSION_CONTINUE_PATH``'s ``POST`` when the line is no longer
+#: due: a turn started after the answer, a newer sign-off replaced it, or a
+#: Codex engine agent runs a turn, ended, or a Stop is stopping or stopped it.
+#: The window hides Continue. Mirrored in cowork's src/shared/factory-contract.ts.
+CONTINUE_NOT_DUE = "continue_not_due"
+
+#: The 409 of ``SESSION_CONTINUE_PATH``'s ``POST`` when a hosted tab's line is
+#: still on its way: a ``sign_off_delivery`` send record of the agent's newest
+#: launch waits in desktop main's queue, or Cowork's Enter typed one less than
+#: ``TRAY_SUBMIT_CHECK_SECONDS`` ago and the hook hasn't reported its turn. The
+#: line's claim stays, and the window offers Continue again, since a line that
+#: started no turn by then never reached the agent. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+CONTINUE_ON_ITS_WAY = "continue_on_its_way"
+
+#: The 503 of ``SESSION_CONTINUE_PATH``'s ``POST`` when the sidecar can't give a
+#: Codex engine agent its line now: this process runs no Code service for the
+#: desktop's store, the desktop pushed no MindsHub key, or Code refused the
+#: turn. The line's claim stays as it was, and the window offers Continue
+#: again. Mirrored in cowork's src/shared/factory-contract.ts.
+CONTINUE_UNAVAILABLE = "continue_unavailable"
+
+#: Who sends the line after a ``POST`` to ``SESSION_CONTINUE_PATH``: the
+#: window, through desktop main's send queue (``window``), or the sidecar,
+#: which already gave it to Code (``sent``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+ContinueDelivery = Literal["window", "sent"]
+
+
+class SessionContinue(BaseModel):
+    """The ``GET`` answer of ``SESSION_CONTINUE_PATH``: whether Continue's line is due, and the answered sign-off it
+    carries, None when it isn't due. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    due: bool
+    ask_id: str | None
+
+
+class SessionContinueSent(BaseModel):
+    """The ``POST`` answer of ``SESSION_CONTINUE_PATH``: who sends the line, and the answered sign-off it carries.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    delivery: ContinueDelivery
+    ask_id: str
+
 
 #: More time on an Anton question's card: Anton waits five more minutes, and
 #: the ask's ``expires_at`` moves with it. Answers the new deadline, or 409

@@ -62,21 +62,22 @@ class Store:
         self._requests = 0
         run_factory_migrations(db_uri=self.db_uri)
 
-    def item(self, kind: str = "small_fix", *, sources=(TICKET,)) -> str:
+    def item(self, kind: str = "small_fix", *, sources=(TICKET,), owner: str = OWNER, text: str | None = None) -> str:
         return create_work_item(
-            db_uri=self.db_uri, owner_user_id=OWNER, project_id=self.project,
-            item=WorkItemCreate(title=TITLE, work_kind=kind, sources=list(sources)),
+            db_uri=self.db_uri, owner_user_id=owner, project_id=self.project,
+            item=WorkItemCreate(title=TITLE, text=text, work_kind=kind, sources=list(sources)),
         ).id
 
     def agent(
         self, session_id: str, item: str | None, flow_agent: str, *, model: str | None = None,
         minute: int = 0, harness: str = "claude_code", served: tuple[str, ...] = (), redo_of: str | None = None,
+        user_id: str = OWNER,
     ) -> None:
         with write_transaction(db_uri=self.db_uri) as session:
             if item is not None:
                 session.add(FactoryWorkItemMember(work_item_id=item, session_id=session_id))
             session.add(FactorySessionRecordRow(
-                session_id=session_id, schema_version=1, record_version=1, started_by="user", user_id=OWNER,
+                session_id=session_id, schema_version=1, record_version=1, started_by="user", user_id=user_id,
                 project_id=self.project, work_item_id=item, flow_agent=flow_agent, work_kind="small_fix",
                 flow_step=flow_agent, prs=[], attempt=1, redo_of=redo_of,
                 launch=launch_pick(launched=HarnessPick(harness=harness, model=model, mode="manual")).model_dump(mode="json"),
@@ -191,6 +192,26 @@ def test_the_line_saves_when_the_outcome_is_set_and_matches_a_rebuild(store):
     assert (saved.outcome, [(pr.repo, pr.number) for pr in saved.prs]) == ("merged", [("org/repo", 1)])
     store.request("build", "glm-flash-5-3", 50)
     assert WorkItemCost.model_validate(store.saved(item)).usd_priced == 1_050
+
+
+def test_a_ticket_ref_or_pr_repo_that_isnt_an_ids_shape_is_left_out_and_the_merge_still_saves(store):
+    """The line takes only the shapes the Start box, a to-do and GitHub's reads write. Another shape is text, so
+    the line leaves it out rather than failing the write that saves it."""
+    item = store.item(sources=(TICKET, SourceLink(
+        provider="linear", ref="Fix the flaky login test", url="https://linear.app/acme/issue/fix",
+    )))
+    store.agent("build", item, "build", model="glm-flash-5-3")
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.add(FactoryPullRequestRow(
+            owner_user_id=OWNER, origin="github", repo="the login fix", number=2, work_item_id=item,
+            session_id="build", state="open", opened_at=START, updated_at=START, head_sha="b" * 40,
+            failing_checks=[],
+        ))
+    store.merge(item)
+
+    saved = WorkItemCost.model_validate(store.saved(item))
+    assert [ticket.ref for ticket in saved.tickets] == ["ENG-1"]
+    assert [(pr.repo, pr.number) for pr in saved.prs] == [("org/repo", 1)]
 
 
 def test_a_kind_change_after_the_outcome_saves_the_line_under_the_new_kind(store):

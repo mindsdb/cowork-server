@@ -64,6 +64,9 @@ class HandoffAnswer(BaseModel):
     decision: HandoffDecision
     opened_seq: Annotated[int, Field(gt=0)]
     note: AskNoteText | None = None
+    #: A next-agent ask's answer only: the memory pressure its card showed at the click, as a Start's
+    #: ``HandoffStart.memory_level`` is.
+    memory_level: MemoryLevel | None = None
     #: The window sends Auto's sign-off, not a click's (``cowork.factory.auto_mode``).
     by_auto: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
@@ -259,6 +262,10 @@ def _record_start(
     if auto is not None:
         log_auto_answer_in_transaction(session=session, row=row, answer=auto)
     if routed is not None:
+        # The proposal keeps the level its card showed too. The usage summary counts it on its own when a failed
+        # launch reopens the hand-off and leaves this proposal answered, since its coordinator proposed the agent
+        # again (ask_broker.reopen_launch_ask).
+        routed.memory_level = answer.memory_level
         settle_in_transaction(session=session, row=routed, decision="start", source="window", answered_in="inbox")
         row.go_proposal_ask_id = routed.ask_id
         session.add(row)
@@ -349,6 +356,8 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         raise AskError(status_code=409, body={"reason": "ask_reopened"})
     if (choice.note is not None) != (choice.decision == "send_back"):
         raise _invalid_answer()
+    if choice.memory_level is not None and row.kind != "next_agent":
+        raise _invalid_answer()
     auto = None
     if choice.by_auto:
         # Auto gives Your sign-off and nothing else on this route.
@@ -399,6 +408,9 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # The agent's own work goes on after this sign-off, such as Review's Ask for reviews or PR review's Post, and
         # Cowork has a sender of its line (cowork.factory.sign_off_line).
         row.handoff = handoff.model_copy(update={"continue_line": True}).model_dump(mode="json")
+    if row.kind == "next_agent":
+        # A Not now, or an ended card's Rerun or Start, records the level its card showed, as a Start's go does.
+        row.memory_level = choice.memory_level
     _settle(session=session, row=row, decision=choice.decision, auto=auto)
     note_page_id = None
     if (handoff.kind, choice.decision, handoff.flow_agent) == ("sign_off", "sign_off", "start_work"):

@@ -82,14 +82,16 @@ def resolve_conversation(session: Session, request: RequestInput, clock: Measure
         conversation = session.get(FactoryConversationRecordRow, (request.session_id, index))
     else:
         conversation = session.exec(select(FactoryConversationRecordRow).where(
-            FactoryConversationRecordRow.session_id == request.session_id,
+            FactoryConversationRecordRow.session_id == request.session_id, col(FactoryConversationRecordRow.codex_usage_only).is_(False),
             FactoryConversationRecordRow.started_at <= request.began_at,
             or_(col(FactoryConversationRecordRow.ended_at).is_(None), FactoryConversationRecordRow.ended_at >= request.began_at),
         ).order_by(col(FactoryConversationRecordRow.index).desc()).limit(1)).first()
     if conversation is None:
         # The first observation can precede both SessionStart and a turn hook.
         # A later SessionStart will reuse this same initial conversation.
-        first = session.get(FactoryConversationRecordRow, (request.session_id, 1))
+        first = session.exec(select(FactoryConversationRecordRow).where(
+            FactoryConversationRecordRow.session_id == request.session_id, col(FactoryConversationRecordRow.codex_usage_only).is_(False),
+        ).order_by(FactoryConversationRecordRow.index).limit(1)).first()
         if index not in (None, 1) or (first is not None and request.began_at >= first.started_at):
             raise ValueError("no recorded conversation matches this request")
         conversation = first or _current_conversation(session=session, record=owner, at=min(owner.started_at, request.began_at),
