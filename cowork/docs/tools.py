@@ -244,18 +244,6 @@ def _repeated(doc: dict[str, Any], result: dict[str, Any]) -> list[str]:
     return out[:5]
 
 
-def _unlinked_charts(before: Doc, doc: Doc, result: dict[str, Any], ops: list[Any]) -> list[str]:
-    """Charts this edit took the table (or the plotted columns) from, which now keep their last numbers.
-
-    They still look right, so without a word the agent would leave old numbers
-    beside the table it wrote in the old one's place.
-    """
-    written = {i for r in result["results"] if ops[r["op"]].get("op") != "move" for i in r.get("ids", [])}
-    linked = {b["id"] for t in before["tabs"] for b in t["blocks"] if b["type"] == "chart" and b.get("source")}
-    return [f"“{render.clip(b.get('title') or 'Untitled', 80)}” [{b['id']}]" for t in doc["tabs"] for b in t["blocks"]
-            if b["id"] in linked - written and not b.get("source")]
-
-
 def edit_label(ops: Any, title: str) -> str:
     """What one edit_doc call is doing, in the words the chat shows."""
     if not isinstance(ops, list) or not ops:
@@ -304,7 +292,10 @@ def _edit_report(before: Doc, doc: Doc, result: dict[str, Any], ops: list[Any]) 
         lines.append("Filled pending section(s): " + ", ".join(filled) + ".")
     if removed > 0:
         lines.append(f"Removed {removed} block(s).")
-    unlinked = _unlinked_charts(before, doc, result, ops)
+    # They still look right, so without a word the agent would leave old numbers
+    # beside the table it wrote in the old one's place.
+    unlinked = [f"“{render.clip(b.get('title') or 'Untitled', 80)}” [{b['id']}]"
+                for t in doc["tabs"] for b in t["blocks"] if b["id"] in result["unlinked"]]
     if unlinked:
         lines.append("Chart(s) whose table or columns this edit removed, now keeping a copy of the last numbers: "
                      + ", ".join(unlinked) + ". If another table holds these numbers now, point each chart at it: "

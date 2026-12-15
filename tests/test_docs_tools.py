@@ -168,9 +168,10 @@ def test_an_edit_that_takes_a_charts_table_says_the_chart_kept_its_numbers(tools
     full = _text(_call(defs, session, "read_doc", doc="Costs"))
     table = re.search(r"\[(b_[a-z0-9]{8})\] table", full).group(1)
     chart = re.search(r"\[(b_[a-z0-9]{8})\] chart", full).group(1)
-    out = _text(_call(defs, session, "edit_doc", doc="Costs", ops=[{"op": "delete", "target": table}]))
+    out = _text(_call(defs, session, "edit_doc", doc="Costs", ops=[
+        {"op": "delete", "target": table}, {"op": "update", "id": chart, "set": {"chart": "line"}}]))
     assert f"now keeping a copy of the last numbers: “Cost” [{chart}]" in out
-    # Numbers the agent itself writes into a chart are no surprise to it.
+    # Said once, by the edit that did it.
     out = _text(_call(defs, session, "edit_doc", doc="Costs", ops=[
         {"op": "insert", "position": "start", "markdown": "| Vendor | Cost |\n| --- | ---: |\n| Acme | 12 |"}]))
     assert "keeping a copy" not in out
