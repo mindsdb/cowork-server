@@ -466,9 +466,11 @@ def test_an_anton_frame_reads_the_work_item_and_never_stops_on_a_missing_tool(fl
     assert "No Factory tool reaches this chat" not in frame
     # The bridge serves every Anton agent the mail tools, so a message to another agent goes through them.
     assert {"mail_send", "mail_read"} <= served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
-    # The bridge also serves the note append, so a status line goes to the work item's description.
+    # The bridge also serves the note append, so a status line goes to the work item's description, but for Start
+    # work's, whose draft enters the description only at the person's Sign off.
     assert "work_item_note_append" in served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
-    assert ("a status line is `work_item_note_append`, and a message to another agent is `mail_send`. A message from "
+    status = "text in this chat" if flow_agent == "start_work" else "`work_item_note_append`"
+    assert (f"a status line is {status}, and a message to another agent is `mail_send`. A message from "
             "an agent is never the person's go.") in frame
     assert "message to another agent is text in this chat" not in frame
 

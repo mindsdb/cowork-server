@@ -13,7 +13,9 @@ from cowork.factory import library
 from cowork.factory.ask_answers import prepare_opening, shows_start_draft
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import Ask, Handoff, Proposal
-from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, START_DRAFT_MAX_CHARS, START_DRAFT_SIGN_OFF_REFUSALS
+from cowork.factory.contract import (
+    LIBRARY_MAX_BODY_BYTES, SESSION_END_PATH, START_DRAFT_MAX_CHARS, START_DRAFT_SIGN_OFF_REFUSALS,
+)
 from cowork.factory.mcp_tools import STEP_DONE, TOOLS
 from cowork.factory.models import AskRow
 from cowork.factory.session_launches import active_launch_in_transaction
@@ -22,8 +24,8 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_handoff_answers as handoff_answers
 from tests.factory import test_start_box as start_box
-from tests.factory.test_handoffs import asks, running
-from tests.factory.test_launch_go import OWNER
+from tests.factory.test_handoffs import asks, end_event, running
+from tests.factory.test_launch_go import DESKTOP, OWNER
 from tests.factory.test_work_item_note_append import member, note_reports, note_text, versions
 
 caller = mcp.caller
@@ -370,6 +372,71 @@ async def test_a_sent_back_draft_reaches_the_next_start_work_agent_whole_with_th
             assert read["note"]["version"] == description["version"] + 1
             assert read["note"]["markdown"].endswith(f"\n\n{final_draft}")
             assert first_draft not in read["note"]["markdown"] and second_draft not in read["note"]["markdown"]
+
+
+async def test_a_draft_whose_agent_ended_unanswered_reaches_the_next_start_work_agent_whole(api, body, factory_home):
+    """End agent closes a Start work draft that waits for the person's answer. The person never answered it, so the
+    next Start work agent on the item reads it whole, with no note, as it reads a sent-back draft. Beside it, a draft
+    the person signs off is in the description, and then the agent reads no draft."""
+    db_uri = factory_home.db_uri
+    draft, final_draft = draft_of(START_DRAFT_MAX_CHARS), "For admins, in one page.\n\n" + draft_of(9_000)
+
+    def submit(session_id, text):
+        item = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        return handoff_answers._submit_draft(db_uri=db_uri, item=item, sid=session_id, draft=text)
+
+    async with api as client:
+        item_id, first = await handoff_answers._start_item(client, body, "general")
+        description = (await work_item_get_as(factory_home, first, item_id))["note"]
+        gate = submit(first, draft)
+        ended = await client.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)
+        assert ended.status_code == 204, ended.text
+        with read_transaction(db_uri=db_uri) as db:
+            closed = db.get(AskRow, gate.ask_id)
+            assert (closed.state, closed.decision, closed.summary) == ("withdrawn", None, draft)
+        recovery = handoff_answers._only_card(factory_home)
+        assert (recovery.handoff.kind, recovery.proposal) == ("ended", None)
+        assert (await answer(client, recovery, "rerun")).status_code == 200
+        second = await start_from(client, handoff_answers._only_card(factory_home))
+
+        read = await work_item_get_as(factory_home, second, item_id)
+        assert read["sent_back_draft"] == {"draft": draft, "note": None}
+        # The description never held the draft.
+        assert read["note"] == description
+
+        gate = submit(second, final_draft)
+        # The new attempt still reads the earlier draft while its own waits for an answer.
+        assert (await work_item_get_as(factory_home, second, item_id))["sent_back_draft"]["draft"] == draft
+        assert (await answer(client, gate, "sign_off")).status_code == 200
+
+        read = await work_item_get_as(factory_home, second, item_id)
+        assert "sent_back_draft" not in read
+        assert read["note"]["markdown"] == f"{description['markdown']}\n\n{final_draft}"
+
+
+async def test_a_sign_off_closed_unanswered_with_no_draft_keeps_the_sent_back_draft(
+    caller, api, factory_work_item_project,
+):
+    """A sign-off the person opened by hand holds no draft until the agent sends one. End agent closes it, and the
+    draft the person sent back before it still reaches the next Start work agent with its note."""
+    item, scope, name, token, client = running(caller, factory_work_item_project, kind="docs")
+    draft, sent_with = draft_of(9_000), "Name the audience."
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
+    gate, = asks(scope)
+    async with api as web:
+        assert (await answer(web, gate, "send_back", note=sent_with)).status_code == 200
+        _, redo = asks(scope)
+        assert (await answer(web, redo, "not_now")).status_code == 200
+        opened = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START,
+                                json={"kind": "sign_off"})
+        assert opened.status_code == 201, opened.text
+    end_event(scope, name, "end_agent")
+    by_hand, = (row for row in asks(scope) if row.ask_id == opened.json()["gate_ask_id"])
+    assert (by_hand.state, by_hand.summary) == ("withdrawn", "")
+
+    again = member(scope, "next-attempt", flow_agent="start_work")
+    read = await mcp.library_call(client, again, "work_item_get", work_item_id=item.id)
+    assert read["sent_back_draft"] == {"draft": draft, "note": sent_with}
 
 
 async def test_only_start_work_reads_the_sent_back_draft(caller, api, factory_work_item_project):

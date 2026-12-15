@@ -226,8 +226,8 @@ def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it
     body = prose("start-work")
     in_order(body, "prepare the whole ticket", "sources", "provider linear", "pasted ticket link",
              "reuse its ref and url", "never request a second ticket", "existing linear issue",
-             "send back attempt", "earlier draft", "person's note", "sent_back_draft", "work_item_get",
-             "revise that draft", "resume_card_write", "manual and auto",
+             "send back attempt", "ended before the person answered its draft", "earlier draft", "any note",
+             "sent_back_draft", "work_item_get", "revise that draft", "resume_card_write", "manual and auto",
              'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
              "adds the draft to the work item's description when they sign off", "send back",
              "separate create the ticket decision")

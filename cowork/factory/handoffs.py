@@ -983,28 +983,38 @@ def read_gate_decisions(*, db_uri: str, item: WorkItem, session_id: str) -> dict
 
 
 class SentBackDraft(BaseModel):
-    """The Start work draft the person sent back, as ``work_item_get`` answers it to a Start work agent."""
+    """The Start work draft that the person sent back, or that they never answered before its agent ended, as
+    ``work_item_get`` answers it to a Start work agent."""
 
     #: The draft as its sign-off showed it to the person, whole.
     draft: str
-    #: What the person typed with Send back.
+    #: What the person typed with Send back, and None for a draft they never answered.
     note: str | None
 
 
 def read_sent_back_draft(*, db_uri: str, item: WorkItem) -> SentBackDraft | None:
-    """The Start work draft the person sent back last on ``item``, with their note, for the Start work agent that
-    runs after it. A sent-back draft is in no page, so this is where that agent reads it.
+    """The Start work draft on ``item`` that the next Start work agent revises: the draft the person sent back last,
+    with their note, or the draft they never answered before its agent ended, with no note. Neither draft is in any
+    page, so this is where that agent reads it.
 
-    It is the summary of the work item's newest answered Start work sign-off when that answer is Send back. A
-    later Send back replaces an earlier one. A draft the person signed off is in the description, so that answer
-    carries nothing and ends the carrying of any draft sent back before it."""
+    It is the summary of the work item's newest Start work sign-off that the person answered, or that closed
+    unanswered with a draft in it. End agent closes a waiting draft that way (``agent_ended``), and so does closing
+    the work item, while an end the person did not choose leaves the draft open for their answer
+    (``ask_broker.pending_start_draft``). A later draft of either kind replaces an earlier one. A sign-off that
+    closed unanswered with no draft replaces nothing. A draft the person signed off is in the description, so that
+    answer carries nothing and ends the carrying of any draft before it."""
     with read_transaction(db_uri=db_uri) as db:
         newest = db.exec(select(AskRow).where(
             AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
-            AskRow.work_item_id == item.id, AskRow.kind == "sign_off", AskRow.state == "answered",
+            AskRow.work_item_id == item.id, AskRow.kind == "sign_off",
             col(AskRow.handoff)["flow_agent"].as_string() == "start_work",
+            (AskRow.state == "answered") | ((AskRow.state == "withdrawn") & (AskRow.summary != "")),
         ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
-        if newest is None or newest.decision != "send_back" or not newest.summary:
+        if newest is None or not newest.summary:
+            return None
+        if newest.state == "withdrawn":
+            return SentBackDraft(draft=newest.summary, note=None)
+        if newest.decision != "send_back":
             return None
         return SentBackDraft(draft=newest.summary, note=Handoff.model_validate(newest.handoff).note)
 
