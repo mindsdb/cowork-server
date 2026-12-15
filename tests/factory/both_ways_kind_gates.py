@@ -388,12 +388,19 @@ def _hand_off_cells() -> Iterator[KindGateCell]:
                 yield KindGateCell(gate="hand_off", scenario=scenario, agent=agent, kind=kind, value=pick)
 
 
+#: The first step each agent reports as ordinary progress.
+FIRST_STEP: dict[FlowAgent, str] = {
+    "start_work": "draft", "build": "plan", "debug": "reproduce", "review": "fix_plan",
+    "pr_review": "read_ask", "answer": "answer",
+}
+
+
 def _step_done_arguments(cell: KindGateCell) -> dict:
     assert cell.agent is not None
     shape = _shape(cell.scenario)
     sent = {} if cell.value is None else {"work_kind": cell.value}
     if shape.startswith("progress"):
-        return {"agent_step": "picks", **sent}
+        return {"agent_step": FIRST_STEP[cell.agent], **sent}
     flow_kind = cell.kind or (cell.value if shape.endswith("_kind") and cell.value != "null" else None)
     following = {"next": _after(flow_kind or "feature", cell.agent)}
     if shape.startswith("sign_off_next"):

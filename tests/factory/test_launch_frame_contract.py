@@ -67,16 +67,16 @@ def test_every_numbered_step_prints_an_id_the_sidecar_takes(agent):
 
 def test_a_renamed_step_id_fails_the_check():
     text = skill_text("build")
-    edited = text.replace("3. **Code.** `code`.", "3. **Code.** `coding`.")
+    edited = text.replace("2. **Code.** `code`.", "2. **Code.** `coding`.")
     assert edited != text
     assert step_id_mismatches(flow_agent="build", text=edited) == ["coding is not a build step"]
 
 
 def test_a_step_with_no_id_fails_the_check():
     text = skill_text("build")
-    edited = text.replace("3. **Code.** `code`.", "3. **Code.**")
+    edited = text.replace("2. **Code.** `code`.", "2. **Code.**")
     assert edited != text
-    assert step_id_mismatches(flow_agent="build", text=edited) == ["step 3 has no id"]
+    assert step_id_mismatches(flow_agent="build", text=edited) == ["step 2 has no id"]
 
 
 def test_verify_is_a_review_step_only():

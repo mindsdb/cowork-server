@@ -58,13 +58,14 @@ class FactoryStartPick(BaseModel):
             raise ValueError("The engine permission mode is a Codex engine setting")
         return self
 
-    def go_pick(self, *, flow_agent: FlowAgent) -> GoPick:
-        """The go this click records for ``flow_agent``. Ask in the Inbox starts Claude Code with
+    def go_pick(self, *, flow_agent: FlowAgent, mode: Literal["manual", "auto"]) -> GoPick:
+        """The go this click records for ``flow_agent``, in the work item's ``mode`` as it stands, which a start
+        never changes. Ask in the Inbox starts Claude Code with
         ``--permission-mode default`` and a Codex tab with its Codex recommendation, which desktop main
         builds; the go records the Codex engine's mode as the ask showed it."""
         return GoPick(
             flow_agent=flow_agent, harness=self.harness, launch_mode=self.launch_mode, model=self.model,
-            effort=self.effort, ultracode=self.ultracode, mode="manual",
+            effort=self.effort, ultracode=self.ultracode, mode=mode,
             permission_mode="default" if self.ask_first and self.harness == "claude_code" else None,
             ask_first=self.ask_first, engine_permission_mode=self.engine_permission_mode,
         )

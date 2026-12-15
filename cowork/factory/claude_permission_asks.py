@@ -45,6 +45,7 @@ from cowork.factory.hook_inputs import (
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
 from cowork.factory.notifier import notifier_for
+from cowork.factory.plan_picks import plan_go_held
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent
 
 if TYPE_CHECKING:
@@ -430,14 +431,15 @@ Verdict = Literal["applied", "terminal", "pending", "unknown"]
 
 def _sent_behavior(row: AskRow) -> Literal["allow", "deny"] | None:
     """What the hold sent Claude Code for the window's answer, or None before an answer was sent. A question's
-    answer is always an allow, whether it picked options or typed text, and Keep planning is a deny."""
+    answer is always an allow, whether it picked options or typed text. Keep planning is a deny, and so is an
+    approval that holds the agent for its start again (``plan_picks.plan_go_held``)."""
     if row.sent_at is None:
         return None
     if row.kind == "question":
         return "allow"
     if row.decision is None:
         return None
-    return "deny" if row.decision in ("deny", "send_back") else "allow"
+    return "deny" if row.decision in ("deny", "send_back") or plan_go_held(row=row) else "allow"
 
 
 class _Transcript:

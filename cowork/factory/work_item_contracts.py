@@ -336,8 +336,11 @@ class WorkItemPatch(WorkItemFields):
     repositories: list[RepositorySelection] | None = None
     priority: Priority | None = None
     due: CalendarDate | None = None
+    #: The switch on the work item's page: Manual or Auto from the agent's next ask on. Auto answers only an ask
+    #: that opens after the switch (``cowork.factory.auto_mode``).
+    mode: Literal["manual", "auto"] | None = None
 
-    @field_validator("title", "repositories", "priority", mode="before")
+    @field_validator("title", "repositories", "priority", "mode", mode="before")
     @classmethod
     def require_value_when_present(cls, value: object) -> object:
         if value is None:

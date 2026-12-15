@@ -99,6 +99,8 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_store import sideload_locked
+from cowork.factory.claude_permission_asks import go_mode
+from cowork.factory.plan_picks import held_plan_go
 from cowork.factory.project_extra_folders import launch_extra_folders
 from cowork.factory.records import (
     has_recorded_conversation_in_transaction, latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
@@ -618,6 +620,10 @@ def _relaunch_in_transaction(
             )),
             permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
+            held_plan_go=held_plan_go(
+                session=session, session_id=session_id, since_seq=launch.seq,
+                go_mode=go_mode(db=session, session_id=session_id, flow_agent=started.flow_agent),
+            ),
         )
     return _Relaunched(
         answer=answer, withdrawn=withdrawn, resolved_skills=resolved_skills, created_page_ids=created_page_ids,

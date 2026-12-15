@@ -31,7 +31,7 @@ from collections.abc import Collection
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypedDict
 from urllib.parse import quote
 
 from pydantic import ValidationError
@@ -54,7 +54,7 @@ from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
-from cowork.factory.ask_records import Proposal, proposal_of
+from cowork.factory.ask_records import Harness, Proposal, proposal_of
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
     ERROR_SKILL_HEADER,
@@ -76,6 +76,7 @@ from cowork.factory.coordinator_successors import AbandonedReplacement, replacem
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     HarnessPick,
+    ModelEffort,
     PrefillSource,
     ReasonData,
     SessionEnded,
@@ -420,12 +421,35 @@ def _session_has_launched(*, session: Session, session_id: str) -> bool:
     return launched is not None or used is not None
 
 
+class _Recommended(TypedDict):
+    recommended: ModelEffort | None
+    recommended_ultracode: bool | None
+    recommended_harness: Harness | None
+    agent_suggested: bool
+
+
+def _recommended(*, proposal: Proposal | None) -> _Recommended:
+    """What the start's proposal recommended, for the launch's ``LaunchPick``: the picks an agent's hand-off
+    suggested (``Proposal.suggested_by``), or a coordinator's ``session_propose`` suggestion. None of each when
+    the proposal holds no suggestion, as it does while "Suggest each agent's picks" is off."""
+    if proposal is None or all(value is None for value in (
+        proposal.recommended_harness, proposal.recommended_model, proposal.recommended_effort,
+        proposal.recommended_ultracode,
+    )):
+        return _Recommended(recommended=None, recommended_ultracode=None, recommended_harness=None, agent_suggested=False)
+    return _Recommended(
+        recommended=ModelEffort(model=proposal.recommended_model, effort=proposal.recommended_effort),
+        recommended_ultracode=proposal.recommended_ultracode, recommended_harness=proposal.recommended_harness,
+        agent_suggested=proposal.suggested_by is not None,
+    )
+
+
 def _join(*, session: Session, row: AskRow, work_item: WorkItem, pick: GoPick, session_id: str) -> None:
     """Join the session to the work item and save the start line once, under the go's ask id as its launch id."""
     try:
         launch_work_item_in_transaction(
             session=session, owner_user_id=row.user_id, work_item_id=work_item.id, session_id=session_id,
-            flow_step=pick.flow_agent, launch_id=row.ask_id, start_line=row.go_start_line, mode=pick.mode,
+            flow_step=pick.flow_agent, launch_id=row.ask_id, start_line=row.go_start_line,
             advance=row.handoff is not None,
         )
     except SessionAlreadyJoined:
@@ -623,7 +647,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
 
         if work_item.state != "in_progress":
             raise GoRefused(status_code=409, detail="go_work_item_closed")
-        if (row.handoff["kind"] != "next" or row.go_by != "click" or row.session_id is None
+        if (row.handoff["kind"] != "next" or row.session_id is None
                 or row.handoff.get("flow_agent") != work_item.flow_step
                 or current_flow_session(session=session, item=work_item) != row.session_id
                 or row.proposal is None or row.proposal.get("work_kind") != work_item.work_kind
@@ -777,7 +801,7 @@ def go_write_in_transaction(
         effort=launched_pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         telemetry=request.telemetry if pick.harness in HOSTED_HARNESSES else None,
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
-                           by_auto=row.go_by == "auto"),
+                           by_auto=row.go_by == "auto", **_recommended(proposal=proposal)),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
         harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, replaces=replaces, trust_step=request.trust_step,
     )

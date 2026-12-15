@@ -972,6 +972,51 @@ def save_start_draft(*, session: Session, page_id: str, owner: str, project_id: 
                   base_version=page.head_version, at=now, summary="Start work draft")
 
 
+def _auto_log_page(*, session: Session, owner_user_id: str, work_item_id: str) -> LibraryPageRow | None:
+    """The work item's Auto decision log: its one Findings page whose first version Auto wrote."""
+    return session.exec(select(LibraryPageRow).join(PageVersionRow, and_(
+        col(PageVersionRow.page_id) == LibraryPageRow.page_id, col(PageVersionRow.version) == 1,
+        col(PageVersionRow.actor)["kind"].as_string() == "auto",
+    )).where(
+        LibraryPageRow.owner_user_id == owner_user_id, LibraryPageRow.work_item_id == work_item_id,
+        LibraryPageRow.kind == "findings",
+    ).order_by(col(LibraryPageRow.created_at), LibraryPageRow.page_id)).first()
+
+
+def append_auto_decision(
+    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, title: str, line: str, at: datetime,
+) -> str:
+    """Add one dated line to the work item's Auto decision log, newest first, in the caller's write, and answer
+    the page's id. The first decision makes the page: a Findings page with no writer, named ``title``, which
+    never holds a "Needs your word" section. Each line is one version by Auto. The page waits behind its
+    pending marker until the caller publishes it once the write commits (``publish_pending_page``).
+
+    A log in the Trash stays the work item's log and takes the line, so taking it out shows every decision."""
+    page = _auto_log_page(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
+    entry = f"**{at.strftime('%Y-%m-%d %H:%M')} UTC** · {line}\n\n"
+    if page is None:
+        page = _new_page(owner_user_id=owner_user_id, project_id=project_id, work_item_id=work_item_id,
+                         title=title, kind="findings", at=at)
+        base, markdown = None, f"# {title}\n\nEach line is one answer Auto gave for you on this work item.\n\n{entry}"
+    else:
+        _keep_outside_edit_before_save(session=session, page=page, at=at)
+        head = _markdown(body=_head_body(session=session, page=page))
+        intro, mark, lines = head.partition("\n\n**")
+        base, markdown = page.head_version, f"{intro}\n\n{entry}{mark.removeprefix(chr(10) * 2)}{lines}" if mark else head + "\n\n" + entry
+    _save_version(session=session, page=page, body=_body_bytes(markdown=markdown), actor=PageActor(kind="auto", id=None),
+                  base_version=base, at=at, summary=line)
+    return page.page_id
+
+
+def publish_auto_log(*, db_uri: str, owner_user_id: str, work_item_id: str) -> None:
+    """Publish the work item's Auto decision log, once the write that added its newest line has committed."""
+    with read_transaction(db_uri=db_uri) as session:
+        page = _auto_log_page(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
+        page_id = page.page_id if page is not None and page.pending_version is not None else None
+    if page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=page_id)
+
+
 def answer_page_question_in_transaction(*, session: Session, ask: AskRow, settle: Callable[[], None]) -> None:
     """Write the user's Inbox answer under its item, in the answer's own write.
 

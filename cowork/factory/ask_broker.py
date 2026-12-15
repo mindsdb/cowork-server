@@ -20,7 +20,8 @@ from sqlalchemy import and_, case, or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_answers import (
-    AskError, WindowAnswer, claude_dialog, hook_plan, invalid_answer, prepare_opening, validate_answer,
+    AskError, PlanAnswer, QuestionAnswer, WindowAnswer, claude_dialog, hook_plan, invalid_answer, prepare_opening,
+    validate_answer,
 )
 from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
@@ -128,6 +129,9 @@ class _Reservation(NamedTuple):
     hold: AskHold | None = None
     body: WindowAnswer | None = None
     refusal: AskError | None = None
+    #: Auto gave the answer (``cowork.factory.auto_mode``): the page of its work item's decision log, which
+    #: took the answer's line in the reservation's write and is published once that write commits.
+    auto_log_page_id: str | None = None
 
 
 def _scope(*, row: AskRow) -> dict:
@@ -208,8 +212,13 @@ TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]
 
 def _discard_unconfirmed_answer(*, row: AskRow) -> None:
     row.decision = None
+    row.answered_in = None
     row.answer_chars = None
     row.answer_text = None
+    if (row.hook_match or {}).get("held"):
+        # The approval that held the agent in plan mode is gone, so a later answer reads as itself again.
+        # A new value, since SQLAlchemy does not see a change made inside a JSON column's value.
+        row.hook_match = {**row.hook_match, "held": False}
 
 
 def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState, reason: str = "", source: EventSource,
@@ -217,7 +226,8 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
             answer_chars_in_tab: int | None = None, decision_in_tab: str | None = None,
             approved: bool | None = None) -> None:
     """Store the final state with its one event, in the caller's transaction.
-    ``answered_in`` names who answered an ``answered`` ask: the user, or Auto.
+    ``answered_in`` names who answered an ``answered`` ask: the user, or Auto. A sent
+    answer that Auto gave stays Auto's when the agent's harness confirms it.
     ``answer_chars_in_tab`` is the length of a typed answer the harness itself
     reports for an ``answered_in_tab`` close; a window's unsent answer never counts.
     ``decision_in_tab`` is the decision the harness itself reports for that
@@ -244,7 +254,10 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
         row.answered_at = at
         answered_by_user_at = row.sent_at if state == "answered" and row.sent_at is not None else at
         row.waited_seconds = max(0.0, (answered_by_user_at - row.opened_at).total_seconds())
-        row.answered_in = "tab" if state == "answered_in_tab" else answered_in
+        if state == "answered_in_tab":
+            row.answered_in = "tab"
+        elif row.answered_in != "auto":
+            row.answered_in = answered_in
         opening = row.start_opening if pick is not None else None
         event = AskAnswered(
             **scope, source=source, at=at, data=AskAnsweredData(
@@ -813,7 +826,23 @@ class AskBroker:
             return _Reservation(ask_from_row(row=row), refusal=_lost())
         if hold is not None:
             hold.check(answer=validated.body)
+        by_auto = isinstance(validated.body, (PlanAnswer, QuestionAnswer)) and validated.body.by_auto
+        auto_log_page_id = None
+        if by_auto:
+            from cowork.factory.auto_mode import claimed_answer, log_auto_answer_in_transaction, require_auto_answer
+
+            claimed = claimed_answer(body=validated.body)
+            require_auto_answer(session=session, row=row, answer=claimed)
+            assert claimed is not None
+            # The line goes into the log in the write that sends the answer, so no answer of Auto's leaves
+            # without one.
+            auto_log_page_id = log_auto_answer_in_transaction(session=session, row=row, answer=claimed)
+        if isinstance(validated.body, PlanAnswer) and validated.body.restart is not None:
+            from cowork.factory.plan_picks import hold_plan_go_in_transaction
+
+            hold_plan_go_in_transaction(session=session, row=row, restart=validated.body.restart)
         row.decision = validated.decision
+        row.answered_in = "auto" if by_auto else None
         row.answer_chars = validated.answer_chars
         row.answer_text = validated.page_text
         if sidecar_settles:
@@ -830,7 +859,7 @@ class AskBroker:
         else:
             row.sent_at = now
             session.add(row)
-        return _Reservation(ask_from_row(row=row), hold=hold, body=validated.body)
+        return _Reservation(ask_from_row(row=row), hold=hold, body=validated.body, auto_log_page_id=auto_log_page_id)
 
     def _keep_page_file(self, *, ask_id: str) -> None:
         """Keep an edit someone made in a page question's file as its own version, in its own write, before the
@@ -880,6 +909,8 @@ class AskBroker:
                 assert published is not None
                 return ask_from_row(row=published)
             if reservation.hold is None:
+                if reservation.auto_log_page_id is not None:
+                    self._publish_auto_log(ask_id=ask_id, page_id=reservation.auto_log_page_id, delivered=True)
                 notifier_for(db_uri=self.db_uri).publish()
                 if _from_page(row=reservation.ask):
                     from cowork.factory.library import publish_pending_page
@@ -892,8 +923,10 @@ class AskBroker:
                 # Commit before handing the answer to the adapter. If it cannot
                 # confirm receipt, a retry sees the reservation and never resends.
                 assert reservation.body is not None
+                delivered = False
                 try:
                     reservation.hold.deliver(answer=reservation.body)
+                    delivered = True
                 except HoldLost:
                     self.release(ask_id=ask_id)
                     raise _lost() from None
@@ -906,8 +939,23 @@ class AskBroker:
                 else:
                     self._record_delivery(ask_id=ask_id)
                 finally:
+                    if reservation.auto_log_page_id is not None:
+                        self._publish_auto_log(ask_id=ask_id, page_id=reservation.auto_log_page_id, delivered=delivered)
                     notifier_for(db_uri=self.db_uri).publish_state_change()
             return reservation.ask
+
+    def _publish_auto_log(self, *, ask_id: str, page_id: str, delivered: bool) -> None:
+        """Publish the line Auto's answer wrote into its work item's decision log in the answer's own write.
+        An answer that did not reach the agent gets a second line that says so."""
+        from cowork.factory.auto_mode import log_auto_undelivered_in_transaction
+        from cowork.factory.library import publish_pending_page
+
+        if not delivered:
+            with write_transaction(db_uri=self.db_uri) as db:
+                row = db.get(AskRow, ask_id)
+                if row is not None:
+                    log_auto_undelivered_in_transaction(session=db, row=row)
+        publish_pending_page(db_uri=self.db_uri, page_id=page_id)
 
     def _record_delivery(self, *, ask_id: str) -> None:
         """End the agent's wait once a Claude Code hook ask's answer reaches the harness (Agents §2.2). The ask

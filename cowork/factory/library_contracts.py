@@ -136,7 +136,8 @@ class LibraryPage(BaseModel):
 #: made to the page's file outside Cowork. ``report.written`` names the kind
 #: of the version a save raced as ``concurrent_actor``, which cowork's
 #: Library reads under these values.
-PageActorKind = Literal["session", "user", "external"]
+#: ``auto`` wrote a work item's Auto decision log (``cowork.factory.library.append_auto_decision``).
+PageActorKind = Literal["session", "user", "external", "auto"]
 
 
 class PageActor(BaseModel):

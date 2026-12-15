@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from cowork.coding.command_approvals import literal_command_prefix
 from cowork.coding.redaction import REDACTED, redact_text, sanitize
-from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, ask_from_row
+from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, PlanRestart, ask_from_row
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, AskNoteText
 from cowork.factory.models import AskRow
 
@@ -48,6 +48,8 @@ class AnswerItem(_Body):
 
 class QuestionAnswer(_Body):
     answers: list[AnswerItem] = Field(min_length=1)
+    #: The window sends Auto's answer, not a click's (``cowork.factory.auto_mode``).
+    by_auto: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ReachesPeopleAnswer(_Body):
@@ -63,10 +65,23 @@ class PlanAnswer(_Body):
 
     ``note`` is the input the person added. Keep planning sends it to the agent with the deny. After an approval,
     the desktop types it as the user's next prompt, which is journaled as any prompt is. The ask stores only the
-    note's length."""
+    note's length.
+
+    ``restart`` is the Effort and Ultracode the build runs at, which the window sends with an approval only when
+    one of them differs from what the agent's process runs at. An approval that carries it holds the agent in
+    plan mode, and the window starts its process again with them."""
 
     decision: Literal["plan_accepted", "send_back"]
     note: AskNoteText | None = None
+    restart: PlanRestart | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The window sends Auto's approval, not a click's (``cowork.factory.auto_mode``).
+    by_auto: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def _only_an_approval_restarts(self) -> "PlanAnswer":
+        if self.decision != "plan_accepted" and (self.restart is not None or self.by_auto):
+            raise ValueError("only an approval restarts the agent, and Auto only approves")
+        return self
 
 
 WindowAnswer = PermissionAnswer | QuestionAnswer | ReachesPeopleAnswer | PlanAnswer

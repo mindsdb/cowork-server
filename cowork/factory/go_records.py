@@ -23,6 +23,7 @@ from cowork.factory.models import AskRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.permission_contracts import engine_mode
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
+from cowork.factory.suggested_picks import runs_on_mindshub
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
 from cowork.factory.write_path import write_transaction
 
@@ -122,10 +123,8 @@ def auto_claude_needs_click(*, project_id: str, pick: GoPick) -> bool:
 
 
 def auto_may_start(*, pick: GoPick) -> bool:
-    """Whether Auto may start this pick without the user's click."""
-    if pick.harness in ("codex_engine", "anton"):
-        return True
-    return pick.harness == "claude_code" and pick.launch_mode == "mindshub"
+    """Whether Auto may start this pick without the user's click: only an agent that runs on MindsHub."""
+    return runs_on_mindshub(harness=pick.harness, launch_mode=pick.launch_mode)
 
 
 def binds_project_mode(*, pick: GoPick) -> bool:

@@ -93,7 +93,8 @@ PermissionModeName = Annotated[str, StringConstraints(pattern=PERMISSION_MODE_PA
 
 
 class ModelEffort(EventData):
-    model: str
+    #: None when a suggestion keeps the harness's own model.
+    model: str | None = None
     effort: Effort | None = None
 
 

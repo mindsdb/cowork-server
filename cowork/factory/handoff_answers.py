@@ -4,21 +4,25 @@ the work item's page."""
 from contextlib import nullcontext
 from typing import Annotated, Literal, NamedTuple, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlmodel import Session, col, select
 
 from cowork.factory import handoffs, worktrees
 from cowork.factory.ask_answers import AskError
+from cowork.factory.auto_mode import (
+    AUTO_DECLINED, log_auto_answer_in_transaction, require_auto_answer, require_auto_start,
+)
 from cowork.factory.ask_broker import settle_in_transaction
-from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Handoff, Proposal, ask_from_row, proposal_of
+from cowork.factory.ask_records import CODEX_HARNESSES, Ask, AutoAnswer, Handoff, Proposal, ask_from_row, proposal_of
 from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText, NextAgentRefusalCode
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
-    CODEX_START_LINE_SHELL, CodexStartLineShell, GoPermissionChanged, GoPickInvalid, claude_command_line,
-    codex_shell_line, engine_go_holds, record_go_in_transaction,
+    CODEX_START_LINE_SHELL, AutoGoNeedsClick, CodexStartLineShell, GoPermissionChanged, GoPickInvalid,
+    claude_command_line, codex_shell_line, engine_go_holds, record_go_in_transaction,
 )
+from cowork.factory.library import publish_auto_log
 from cowork.factory.library_update import update_page_of
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow
 from cowork.factory.notifier import notifier_for
@@ -45,6 +49,8 @@ class FactoryPlanAnswer(BaseModel):
 
     decision: Literal["approve_review_edits"]
     opened_seq: int = Field(gt=0)
+    #: The window sends Auto's approval, not a click's (``cowork.factory.auto_mode``).
+    by_auto: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 HANDOFF_DECISIONS = (*get_args(HandoffDecision), "approve_review_edits")
@@ -58,6 +64,8 @@ class HandoffAnswer(BaseModel):
     decision: HandoffDecision
     opened_seq: Annotated[int, Field(gt=0)]
     note: AskNoteText | None = None
+    #: The window sends Auto's sign-off, not a click's (``cowork.factory.auto_mode``).
+    by_auto: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class CoordinatorProposalLink(BaseModel):
@@ -81,6 +89,9 @@ class HandoffStart(BaseModel):
     memory_level: MemoryLevel | None = None
     start_line: str | None = Field(default=None, max_length=200_000)
     coordinator_proposal: CoordinatorProposalLink | None = None
+    #: The window sends Auto's start, not a click's: the pick is the one the ask opened on, with its own start
+    #: line (``cowork.factory.auto_mode``).
+    by_auto: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("start_line")
     @classmethod
@@ -196,9 +207,12 @@ def branch_start(
     if proposal.flow_agent != flow_agent or proposal.work_item_id != item.id:
         raise AskError(status_code=409, body={"reason": "go_changed"})
     routed = _routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
+    # Before Git makes the branch, so a start Auto declines makes none. The record checks it again.
+    if not recorded:
+        _require_auto_start(session=session, row=row, proposal=proposal, answer=answer, routed=routed)
     # Before Git makes the branch: the go itself checks the Project's mode again when it records.
     if not recorded and not engine_go_holds(
-        session=session, project_id=row.project_id, pick=answer.pick.go_pick(flow_agent=flow_agent),
+        session=session, project_id=row.project_id, pick=answer.pick.go_pick(flow_agent=flow_agent, mode=item.mode),
     ):
         raise AskError(status_code=409, body={"reason": "go_changed"})
     if recorded:
@@ -210,29 +224,56 @@ def branch_start(
             _record_start(session=session, row=row, item=item, proposal=proposal, answer=answer, routed=routed)
 
 
+def _require_auto_start(
+    *, session: Session, row: AskRow, proposal: Proposal, answer: HandoffStart, routed: AskRow | None,
+) -> None:
+    """Refuse a Start marked ``by_auto`` unless Auto starts the ask as it opened: its own pick and line, and never
+    a coordinator proposal's card. A click's Start passes. Raises ``AskError`` 409 ``auto_declined``."""
+    if not answer.by_auto:
+        return
+    if routed is not None or answer.start_line not in (None, proposal.start_line):
+        raise AskError(status_code=409, body={"reason": AUTO_DECLINED})
+    require_auto_start(session=session, row=row, pick=answer.pick)
+
+
 def _record_start(
     *, session: Session, row: AskRow, item: WorkItem, proposal: Proposal, answer: HandoffStart, routed: AskRow | None,
 ) -> Ask:
     """Record the hand-off's go. A coordinator proposal's Start also answers that proposal, and the go names it,
     so its coordinator hears what started and a reopened hand-off reopens its card. The hand-off's own line names
     the agent's skills for the harness the go picked; a coordinator proposal's line is that card's as it stands."""
-    pick = answer.pick.go_pick(flow_agent=proposal.flow_agent)
+    pick = answer.pick.go_pick(flow_agent=proposal.flow_agent, mode=item.mode)
     start_line = answer.start_line or proposal.start_line
     if routed is None:
         start_line = handoffs.start_line_for_harness(
             start_line=start_line, item=item, next_agent=proposal.flow_agent, update_page_id=row.update_page_id,
             proposed=proposal.harness, picked=pick.harness,
         )
+    _require_auto_start(session=session, row=row, proposal=proposal, answer=answer, routed=routed)
+    auto = AutoAnswer(decision="start") if answer.by_auto else None
     try:
         ask = record_go_in_transaction(db=session, ask_id=row.ask_id, pick=pick, start_line=start_line,
-                                       memory_level=answer.memory_level, go_by="click")
-    except GoPermissionChanged:
+                                       memory_level=answer.memory_level, go_by="auto" if auto else "click")
+    except (GoPermissionChanged, AutoGoNeedsClick):
         raise AskError(status_code=409, body={"reason": "go_changed"}) from None
+    if auto is not None:
+        log_auto_answer_in_transaction(session=session, row=row, answer=auto)
     if routed is not None:
         settle_in_transaction(session=session, row=routed, decision="start", source="window", answered_in="inbox")
         row.go_proposal_ask_id = routed.ask_id
         session.add(row)
     return ask
+
+
+def _settle(*, session: Session, row: AskRow, decision: str, auto: AutoAnswer | None) -> None:
+    """Settle the hand-off ask with the window's decision: the user's click, or with ``auto`` the answer Auto
+    gives it, which is checked against the allow-list first and written into the work item's decision log."""
+    if auto is None:
+        settle_in_transaction(session=session, row=row, decision=decision, source="window", answered_in="inbox")
+        return
+    require_auto_answer(session=session, row=row, answer=auto)
+    settle_in_transaction(session=session, row=row, decision=decision, source="sidecar", answered_in="auto")
+    log_auto_answer_in_transaction(session=session, row=row, answer=auto)
 
 
 class _Decided(NamedTuple):
@@ -269,7 +310,8 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
                 if row.conversation_id and row.conversation_id != tab.harness_session_id:
                     raise AskError(status_code=409, body={"reason": "go_changed"})
                 tab.approved_plan_seq = row.opened_seq
-        settle_in_transaction(session=session, row=row, decision=approval.decision, source="window", answered_in="inbox")
+        _settle(session=session, row=row, decision=approval.decision,
+                auto=AutoAnswer(decision="approve_review_edits") if approval.by_auto else None)
         return _Decided(settled=ask_from_row(row=row), opened=None)
 
     if handoff.kind == "next" and isinstance(body, dict) and body.get("decision") == "start":
@@ -286,9 +328,16 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         raise AskError(status_code=409, body={"reason": "ask_reopened"})
     if (choice.note is not None) != (choice.decision == "send_back"):
         raise _invalid_answer()
+    auto = None
+    if choice.by_auto:
+        # Auto gives Your sign-off and nothing else on this route.
+        if choice.decision != "sign_off":
+            raise AskError(status_code=409, body={"reason": AUTO_DECLINED})
+        auto = AutoAnswer(decision="sign_off")
     next_agent: FlowAgent | None = None
     redo_of = None
     update_page_id = None
+    suggested = None
     match handoff.kind, choice.decision:
         case "next", "not_now":
             pass
@@ -296,6 +345,8 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
             if handoff.flow_agent == "start_work" and not row.summary:
                 raise AskError(status_code=409, body={"reason": "draft_required"})
             next_agent = handoffs.sign_off_successor(item=item, flow_agent=handoff.flow_agent, harness=row.harness)
+            # The picks the agent suggested with this sign-off are for the agent after it, never for a run again.
+            suggested = handoff.suggested
         case "sign_off", "send_back" if handoff.flow_agent == "start_work":
             next_agent = "start_work"
             redo_of = row.session_id
@@ -327,7 +378,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # The agent's own work goes on after this sign-off, such as Review's Ask for reviews or PR review's Post, and
         # Cowork has a sender of its line (cowork.factory.sign_off_line).
         row.handoff = handoff.model_copy(update={"continue_line": True}).model_dump(mode="json")
-    settle_in_transaction(session=session, row=row, decision=choice.decision, source="window", answered_in="inbox")
+    _settle(session=session, row=row, decision=choice.decision, auto=auto)
     opened = None
     if handoff.kind == "ended" and choice.decision == "start":
         opened = handoffs.open_manual_gate_in_transaction(
@@ -339,6 +390,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
             session=session, item=item, subject_session_id=row.session_id, next_agent=next_agent,
             summary="" if choice.decision == "rerun" else row.summary, redo_of=redo_of, note=choice.note,
             update_page_id=update_page_id, source="window" if handoff.kind == "ended" else "sidecar",
+            suggested=suggested,
         )
     return _Decided(settled=ask_from_row(row=row), opened=opened)
 
@@ -384,6 +436,8 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
         if str(error) == "invalid_argument":
             raise _invalid_answer() from None
         raise AskError(status_code=409, body={"reason": str(error)}) from None
+    if ask.answered_in == "auto" and ask.work_item_id is not None:
+        publish_auto_log(db_uri=db_uri, owner_user_id=owner, work_item_id=ask.work_item_id)
     notifier_for(db_uri=db_uri).publish()
     return ask
 

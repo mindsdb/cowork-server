@@ -29,6 +29,9 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
+from cowork.factory.ask_answers import hook_plan
+from cowork.factory.auto_mode import auto_answer
+from cowork.factory.plan_picks import plan_picks
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
     queues_inbox_answers,
@@ -453,6 +456,10 @@ def _open_asks(
             claude_mindshub_skips_asks=(
                 settings.claude_skips_asks(project_id=row.project_id) if row.kind == "next_agent" else None
             ),
+            plan_picks=(
+                plan_picks(session=session, row=row) if hook_plan(row=row) and "inbox" in row.answerable_in else None
+            ),
+            auto=auto_answer(session=session, row=row),
         ))
         # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
         if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):
