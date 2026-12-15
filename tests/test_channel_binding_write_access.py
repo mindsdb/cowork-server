@@ -35,6 +35,8 @@ AS_ADMIN = {"X-User-Id": ADMIN, "X-Organization-Id": ORG, "X-User-Roles": "manag
 
 BINDINGS = "/api/v1/channels/bindings"
 
+pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+
 
 @pytest.fixture(scope="module")
 def client():
@@ -210,10 +212,11 @@ def test_binding_with_no_creator_is_admin_only(client):
 
 # --- pinned by the runtime's first message to an ownerless conversation -----
 
-def _project(tmp_path) -> UUID:
+def _project(tmp_path, created_by: str | None = None) -> UUID:
+    """Org-wide with no creator; private to `created_by` otherwise."""
     session = get_open_session()
     try:
-        project = Project(name=f"p-{uuid4().hex[:8]}", path=str(tmp_path), org_id=ORG)
+        project = Project(name=f"p-{uuid4().hex[:8]}", path=str(tmp_path), org_id=ORG, created_by=created_by)
         session.add(project)
         session.commit()
         return project.id
@@ -321,7 +324,8 @@ def test_runtime_created_binding_is_admin_only_after_its_first_message(client, t
 
 def test_pinned_to_a_private_conversation_stays_hidden_from_other_members(client, tmp_path):
     conversation_id = _conversation(tmp_path, created_by=CREATOR)
-    binding_id = _raw_binding(created_by=CREATOR, conversation_id=conversation_id)
+    # No recorded creator: only the conversation's owner makes it CREATOR's to change.
+    binding_id = _raw_binding(created_by=None, conversation_id=conversation_id)
     try:
         res = client.patch(f"{BINDINGS}/{binding_id}", headers=AS_MEMBER, json={"display_name": "after"})
         assert res.status_code == 404
@@ -329,6 +333,88 @@ def test_pinned_to_a_private_conversation_stays_hidden_from_other_members(client
 
         res = client.patch(f"{BINDINGS}/{binding_id}", headers=AS_CREATOR, json={"display_name": "after"})
         assert res.status_code == 200, res.text
+    finally:
+        _drop(binding_id)
+
+
+# --- can_edit in the routes list -------------------------------------------
+
+def _listed_can_edit(client, headers, binding_id: UUID) -> bool:
+    res = client.get(BINDINGS, headers=headers)
+    assert res.status_code == 200, res.text
+    [entry] = [b for b in res.json() if b["id"] == str(binding_id)]
+    return entry["can_edit"]
+
+
+def test_can_edit_follows_the_write_rule(client):
+    binding_id = _create(client, AS_CREATOR)
+    try:
+        assert _listed_can_edit(client, AS_CREATOR, binding_id) is True
+        assert _listed_can_edit(client, AS_MEMBER, binding_id) is False
+        assert _listed_can_edit(client, AS_ADMIN, binding_id) is True
+    finally:
+        _drop(binding_id)
+
+
+def test_can_edit_is_false_for_members_on_a_runtime_created_route(client, tmp_path):
+    project_id = _project(tmp_path)
+    binding_id = _serve_first_message(project_id, f"g-{uuid4().hex[:8]}")
+    try:
+        assert _listed_can_edit(client, AS_CREATOR, binding_id) is False
+        assert _listed_can_edit(client, AS_MEMBER, binding_id) is False
+        assert _listed_can_edit(client, AS_ADMIN, binding_id) is True
+    finally:
+        _drop(binding_id)
+
+
+def test_can_edit_is_true_for_the_owner_of_the_pinned_conversation(client, tmp_path):
+    conversation_id = _conversation(tmp_path, created_by=CREATOR)
+    binding_id = _raw_binding(created_by=None, conversation_id=conversation_id)
+    try:
+        assert _listed_can_edit(client, AS_CREATOR, binding_id) is True
+    finally:
+        _drop(binding_id)
+
+
+def test_create_and_patch_answers_carry_can_edit(client):
+    res = client.post(
+        BINDINGS, headers=AS_CREATOR,
+        json={"channel_type": "discord", "external_group_id": f"g-{uuid4().hex[:8]}"},
+    )
+    assert res.status_code == 201, res.text
+    binding_id = UUID(res.json()["id"])
+    try:
+        assert res.json()["can_edit"] is True
+        res = client.patch(f"{BINDINGS}/{binding_id}", headers=AS_ADMIN, json={"display_name": "after"})
+        assert res.status_code == 200, res.text
+        assert res.json()["can_edit"] is True
+    finally:
+        _drop(binding_id)
+
+
+# --- an admin and a member's private project --------------------------------
+
+def test_org_admin_can_relabel_a_route_into_a_members_private_project(client, tmp_path):
+    project_id = _project(tmp_path, created_by=MEMBER)
+    binding_id = _create_in_project(client, AS_MEMBER, project_id, f"g-{uuid4().hex[:8]}")
+    try:
+        res = client.patch(f"{BINDINGS}/{binding_id}", headers=AS_ADMIN, json={"display_name": "after"})
+        assert res.status_code == 200, res.text
+        row = _row(binding_id)
+        assert row.display_name == "after" and row.anton_project_id == project_id
+    finally:
+        _drop(binding_id)
+
+
+def test_moving_a_route_still_checks_the_new_project(client, tmp_path):
+    binding_id = _create(client, AS_CREATOR)
+    hidden_project_id = _project(tmp_path, created_by=MEMBER)
+    try:
+        res = client.patch(
+            f"{BINDINGS}/{binding_id}", headers=AS_ADMIN, json={"anton_project_id": str(hidden_project_id)},
+        )
+        assert res.status_code == 400, res.text
+        assert _row(binding_id).anton_project_id is None
     finally:
         _drop(binding_id)
 

@@ -44,14 +44,14 @@ class ChannelBindingService:
         self.session = session
         self.registry = registry if registry is not None else get_registry()
 
-    def list(self, channel_type: str | None = None) -> list[BindingResponse]:
+    def list(self, channel_type: str | None = None, *, org_admin: bool = False) -> list[BindingResponse]:
         stmt = self.session.select(ChannelBinding)
         if channel_type:
             stmt = stmt.where(ChannelBinding.channel_type == channel_type)
         rows = self.session.exec(stmt).all()
-        return [self._dto(row) for row in rows if self._binding_readable(row)]
+        return [self._dto(row, org_admin=org_admin) for row in rows if self._binding_readable(row)]
 
-    def create(self, req: BindingCreateRequest) -> BindingResponse:
+    def create(self, req: BindingCreateRequest, *, org_admin: bool = False) -> BindingResponse:
         self._validate_channel(req.channel_type)
         self._validate_trigger(req.trigger_rule.value, req.trigger_pattern)
         self._validate_links(req.anton_project_id, req.anton_conversation_id)
@@ -82,7 +82,7 @@ class ChannelBindingService:
             self.session.rollback()
             raise BindingConflictError("binding already exists") from exc
         self.session.refresh(binding)
-        return self._dto(binding)
+        return self._dto(binding, org_admin=org_admin)
 
     def update(self, binding_id: UUID, req: BindingUpdateRequest, *, org_admin: bool = False) -> BindingResponse:
         binding = self.session.get(ChannelBinding, binding_id)
@@ -98,11 +98,18 @@ class ChannelBindingService:
         )
         eff_pattern = req.trigger_pattern if "trigger_pattern" in provided else binding.trigger_pattern
         self._validate_trigger(eff_rule, eff_pattern)
-        eff_project = req.anton_project_id if "anton_project_id" in provided else binding.anton_project_id
+        project_changed = "anton_project_id" in provided and req.anton_project_id != binding.anton_project_id
         eff_conversation = (
             req.anton_conversation_id if "anton_conversation_id" in provided else binding.anton_conversation_id
         )
-        self._validate_links(eff_project, eff_conversation, pinning="anton_conversation_id" in provided)
+        # Only a new project is checked: org admins get no extra project
+        # visibility, and a route a member made into their own private project
+        # must stay editable by an admin.
+        self._validate_links(
+            req.anton_project_id if project_changed else None,
+            eff_conversation,
+            pinning="anton_conversation_id" in provided,
+        )
 
         if "display_name" in provided:
             binding.display_name = req.display_name
@@ -114,7 +121,6 @@ class ChannelBindingService:
             binding.instructions = req.instructions
         if "anton_project_id" in provided:
             # Detach the pinned conversation on project change, else the runtime keeps serving the old project's conversation.
-            project_changed = req.anton_project_id != binding.anton_project_id
             binding.anton_project_id = req.anton_project_id
             if project_changed and "anton_conversation_id" not in provided:
                 binding.anton_conversation_id = None
@@ -125,7 +131,7 @@ class ChannelBindingService:
         self.session.add(binding)
         self.session.commit()
         self.session.refresh(binding)
-        return self._dto(binding)
+        return self._dto(binding, org_admin=org_admin)
 
     def detach_conversation(self, binding: ChannelBinding) -> None:
         """Unpin the binding's conversation so the next inbound message starts a fresh one."""
@@ -278,6 +284,10 @@ class ChannelBindingService:
         return conversation is None or self._conversation_readable(conversation)
 
     def _require_writable(self, binding: ChannelBinding, *, org_admin: bool) -> None:
+        if not self._writable(binding, org_admin=org_admin):
+            raise BindingForbiddenError("only the binding's creator or an org admin can change it")
+
+    def _writable(self, binding: ChannelBinding, *, org_admin: bool) -> bool:
         # Every org member can see a binding that is unpinned or pinned to an
         # ownerless conversation (the runtime pins one on the first message),
         # but only its creator or an org admin may change it. Rows with no
@@ -286,14 +296,14 @@ class ChannelBindingService:
         # already limited to that conversation's owner by _binding_readable.
         scope = self.session.scope
         if not scope.org_mode or org_admin:
-            return
+            return True
         if binding.anton_conversation_id is not None:
             conversation = self.session.get(Conversation, binding.anton_conversation_id)
             if conversation is not None and conversation.created_by is not None:
-                return
-        if binding.created_by is None or binding.created_by != scope.user_id:
-            raise BindingForbiddenError("only the binding's creator or an org admin can change it")
+                return True
+        return binding.created_by is not None and binding.created_by == scope.user_id
 
-    @staticmethod
-    def _dto(binding: ChannelBinding) -> BindingResponse:
-        return BindingResponse.model_validate(binding, from_attributes=True)
+    def _dto(self, binding: ChannelBinding, *, org_admin: bool) -> BindingResponse:
+        dto = BindingResponse.model_validate(binding, from_attributes=True)
+        dto.can_edit = self._writable(binding, org_admin=org_admin)
+        return dto

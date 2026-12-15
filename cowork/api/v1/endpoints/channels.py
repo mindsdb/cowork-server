@@ -243,8 +243,10 @@ async def test_connection(channel_type: str, scope: ScopeDep) -> ChannelTestConn
 
 
 @router.get("/bindings", response_model=list[BindingResponse])
-def list_bindings(scoped: ScopedSessionDep, channel_type: str | None = None) -> list[BindingResponse]:
-    return ChannelBindingService(scoped).list(channel_type=channel_type)
+def list_bindings(
+    scoped: ScopedSessionDep, principal: PrincipalDep, channel_type: str | None = None,
+) -> list[BindingResponse]:
+    return ChannelBindingService(scoped).list(channel_type=channel_type, org_admin=can_manage_org(principal))
 
 
 @router.post(
