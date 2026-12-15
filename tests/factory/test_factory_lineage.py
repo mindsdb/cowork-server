@@ -800,7 +800,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
-                "writer_context", "engine_instruction_id", "transfer_attempt_id",
+                "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
             }
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
