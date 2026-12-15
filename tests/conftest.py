@@ -1011,3 +1011,38 @@ def _no_link_title_sync(request):
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("cowork.services.artifact_rename.sync_turn_link_titles", _noop)
         yield
+
+
+# Temporary GC probe for the snapshot budget investigation; reverted before merge.
+_gc_probe = {"started": None, "generation": 0, "max": 0.0, "full": 0, "full_max": 0.0}
+
+
+def _gc_probe_callback(phase, info):
+    import time
+
+    if phase == "start":
+        _gc_probe["started"], _gc_probe["generation"] = time.perf_counter(), info["generation"]
+    elif _gc_probe["started"] is not None:
+        pause = time.perf_counter() - _gc_probe["started"]
+        _gc_probe["started"] = None
+        _gc_probe["max"] = max(_gc_probe["max"], pause)
+        if _gc_probe["generation"] == 2:
+            _gc_probe["full"] += 1
+            _gc_probe["full_max"] = max(_gc_probe["full_max"], pause)
+
+
+gc.callbacks.append(_gc_probe_callback)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _gc_probe.update(max=0.0, full=0, full_max=0.0)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    if call.when == "call":
+        item.user_properties.append(("gc_probe_max_pause_seconds", round(_gc_probe["max"], 4)))
+        item.user_properties.append(("gc_probe_full_collections", _gc_probe["full"]))
+        item.user_properties.append(("gc_probe_full_max_seconds", round(_gc_probe["full_max"], 4)))
+    yield
