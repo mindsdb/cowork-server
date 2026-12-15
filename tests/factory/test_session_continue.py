@@ -32,6 +32,7 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import TurnStarted, TurnStartedData
 from cowork.factory.handoffs import StepDoneInput, step_done
+from cowork.factory.measurement_contracts import FindingCounts
 from cowork.factory.models import AskRow, FactorySendRecordRow
 from cowork.factory.send_record_contracts import SIGN_OFF_LINE
 from cowork.factory.session_launches import active_launch_in_transaction
@@ -90,9 +91,12 @@ class _Agent:
         ))
 
     def hands_off(self, *, next_agent: FlowAgent | None) -> None:
-        """The agent's own ``step_done`` that hands off: to ``next_agent``, or the final one with none."""
+        """The agent's own ``step_done`` that hands off: to ``next_agent``, or the final one with none. A
+        reviewer's hand-off carries its findings counts, as its MCP call must."""
+        reviewer = self.flow_agent in {"review", "pr_review"}
         step_done(session_id=self.session_id, scope=self._scope(),
-                  args=StepDoneInput(summary="Opened the draft PR and reported.", next=next_agent))
+                  args=StepDoneInput(summary="Opened the draft PR and reported.", next=next_agent,
+                                     findings=FindingCounts(raised=2, confirmed=2, refuted=0) if reviewer else None))
 
     def opens_sign_off(self) -> AskRow:
         """The agent opens a new sign-off on a new report, as its MCP call does; the sign-off it opened."""
