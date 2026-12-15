@@ -733,7 +733,11 @@ def test_the_code_endpoints_refuse_a_router_model(code_session, tmp_path):
 
     from cowork.api.v1.endpoints import coding
     from cowork.coding.contracts import SessionUpdateRequest
-    from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder, ProjectUpdateRequest
+    from cowork.coding.project_models import (
+        ProjectCreateRequest,
+        ProjectFolder,
+        ProjectUpdateRequest,
+    )
 
     folders = [ProjectFolder(id="repo", name="Repo", path=str(tmp_path))]
 
