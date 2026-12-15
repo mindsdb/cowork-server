@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from math import isfinite
 from typing import TYPE_CHECKING, Annotated, Literal, Self
@@ -33,6 +34,9 @@ ClaudeProxyOutcome = Literal["served", "error"] | ProxyMiss
 
 #: What a request was for: the main conversation, a subagent, a compaction, or anything else.
 QuerySource = Literal["main", "subagent", "compaction", "other"]
+PriceRoute = Literal["mindshub", "claude_own_sign_in", "codex_own_sign_in"]
+RequestStatus = Literal["ok", "error", "canceled"]
+RequestSpeed = Literal["normal", "fast"]
 
 #: Who wrote a Factory event, and who opened an ask.
 #: Mirrored in cowork's src/shared/factory-contract.ts as EVENT_SOURCES.
@@ -112,7 +116,10 @@ class _TurnIdentity(_Versioned):
 
 
 class _RequestFields(_TurnIdentity):
+    #: A Codex completion may establish usage for a conversation without identifying a user turn.
+    turn_index: Count | None
     request_id: NonemptyText
+    kind: Literal["sampling", "foreground_compaction"] | None = Field(default=None, exclude_if=lambda v: v is None)
     maker: Maker = "session"
     agent_id: str | None = None
     parent_agent_id: str | None = None
@@ -124,10 +131,10 @@ class _RequestFields(_TurnIdentity):
     requested_model: str | None = None
     provider: str | None = None
     effort: Effort | None = None
-    speed: Literal["normal", "fast"] | None = None
+    speed: RequestSpeed | None = None
     began_at: AwareDatetime
     latency_ms: Count | None = None
-    status: Literal["ok", "error", "canceled"] = "ok"
+    status: RequestStatus = "ok"
     status_code: Annotated[int, Field(ge=-SQLITE_MAX - 1, le=SQLITE_MAX)] | None = None
     attempt: PositiveIndex | None = Field(default=None, validation_alias=AliasChoices("attempt", "attempt_number"))
     tokens: Tokens = Field(default_factory=Tokens)
@@ -141,6 +148,8 @@ class RequestRecord(_RequestFields):
     working_seconds: Duration
     usd_list: Count | None
     price_source: Literal["vendor_estimate", "mindshub_catalog", "provider_page", "unpriced"]
+    price_source_url: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    price_effective_from: date | None = Field(default=None, exclude_if=lambda v: v is None)
     unpriced_reason: Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown"] | ProxyMiss | None = None
 
 
@@ -148,12 +157,18 @@ class RequestInput(_RequestFields):
     """Observed request, including pricing and envelope inputs used only at settlement."""
 
     conversation_index: PositiveIndex | None = None
-    route: Literal["mindshub", "claude_own_sign_in"]
+    route: PriceRoute
     cost_usd: Annotated[Decimal, Field(ge=0, le=Decimal("9223372036854.775807"), allow_inf_nan=False)] | None = None
     # Only the hosted Claude receiver supplies this evidence. It survives deferred settlement.
     claude_proxy: ClaudeProxyOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
     source_event_id: str | None = None
     prompt_id: str | None = None
+
+    @model_validator(mode="after")
+    def _turn_attribution(self) -> Self:
+        if self.turn_index is None and self.route != "codex_own_sign_in":
+            raise ValueError("only a Codex tab can report usage outside an identified turn")
+        return self
 
     @field_validator("source", mode="before")
     @classmethod
@@ -170,7 +185,7 @@ class RequestInput(_RequestFields):
         return PricingRequest(
             route=self.route, model=self.model, requested_model=self.requested_model, tokens=self.tokens,
             cost_usd=self.cost_usd, speed=self.speed, effort=self.effort, search_calls=self.search_calls,
-            claude_proxy=self.claude_proxy,
+            claude_proxy=self.claude_proxy, status=self.status,
         )
 
     def settled(self, *, working_seconds: float, price: RequestPrice) -> RequestRecord:
@@ -185,7 +200,8 @@ class Compactions(_Fields):
 
 
 class TurnRecord(_TurnIdentity):
-    opened_by: TurnOpener
+    # A standalone /compact has measured boundaries but opens no user prompt in Chat.
+    opened_by: TurnOpener | Literal["compaction"]
     began_at: AwareDatetime
     ended_at: AwareDatetime
     working_seconds: Duration
@@ -227,6 +243,10 @@ class TurnRollup(_Versioned):
     tool_calls: dict[str, NonNegativeInt] = Field(default_factory=dict)
     tool_failures: NonNegativeInt | None = None
     vendor_turn_usd: NonNegativeInt | None = None
+    #: Signed vendor estimate minus the sum of priced requests, both in micro-USD.
+    vendor_gap_usd: int | None = None
+    vendor_tolerance_usd: NonNegativeInt | None = None
+    vendor_comparison_passed: bool | None = None
 
 
 class SubagentUse(_PriceTotals):

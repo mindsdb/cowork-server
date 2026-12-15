@@ -185,6 +185,7 @@ class AntonEnded(_Frame):
 
     failed: bool
     code: str | None = None
+    reply: str | None = None
 
 
 AntonCapture = (AntonCreated | AntonThought | AntonToolOutcome | AntonCompacted | AntonAskUser | AntonAskAnswered
@@ -211,7 +212,7 @@ def _thought(*, data: dict[str, Any]) -> AntonThought | AntonToolOutcome | Anton
                         content=content if generic else "")
 
 
-def capture_frame(*, event_type: str, data: dict[str, Any]) -> AntonCapture | None:
+def capture_frame(*, event_type: str, data: dict[str, Any], tray_input: bool = False) -> AntonCapture | None:
     """The model of one frame, or None for a frame Factory ignores or cannot read."""
     try:
         if event_type == "response.created":
@@ -223,7 +224,16 @@ def capture_frame(*, event_type: str, data: dict[str, Any]) -> AntonCapture | No
         if event_type == "response.ask_user_answered":
             return AntonAskAnswered.model_validate(data)
         if event_type == "response.completed":
-            return AntonEnded(failed=False)
+            reply = None
+            if tray_input and data.get("response"):
+                from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, redact_text
+                from cowork.schemas.responses import Response
+
+                response = Response.model_validate(data["response"])
+                reply = "".join(part.text for item in response.output if item.role == "assistant"
+                                for part in item.content if part.type == "output_text")
+                reply = redact_text(reply)[:MAX_SANITIZED_STRING_CHARS] or None
+            return AntonEnded(failed=False, reply=reply)
         if event_type == "response.failed":
             code = data.get("code")
             return AntonEnded(failed=True, code=code if isinstance(code, str) and code else None)

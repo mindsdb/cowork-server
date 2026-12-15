@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict
 
 from cowork.common.event_clock import event_at_ms
 from cowork.common.logger import log_context
+from cowork.factory.input_contracts import TrayInput
 from cowork.schemas.responses import TurnPick
 from cowork.streaming.liveness import MODEL_WAIT_PHASE
 from cowork.streaming.records import REASON_TO_TYPE
@@ -132,6 +133,7 @@ class TurnContext(BaseModel):
     # (TurnLifecycle.wrap_up_attempt_id). Only an in-process caller sets it,
     # never an HTTP request.
     wrap_up_attempt_id: str | None = None
+    tray_input: TrayInput | None = None
 
 
 #: "shutdown" is the server's own shutdown or restart; "interrupted" covers the

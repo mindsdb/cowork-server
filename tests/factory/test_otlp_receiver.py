@@ -15,6 +15,7 @@ from time import monotonic
 import pytest
 
 from cowork import capability_tokens
+from cowork.factory.contract import LAUNCH_SEQ_HEADER
 from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
 from cowork.factory.measurement_writer import flush_due_requests, settle_pending_requests
@@ -31,21 +32,25 @@ NEXT_PROMPT = "d5af4a79-90db-48e0-945d-549a9b9647f9"
 PRIVATE = "unretained-telemetry-marker"
 
 
-def _token(*, session, purpose):
-    return f"test-{session}-{purpose}"
+def _token(*, session, purpose, launch_seq=None):
+    suffix = "" if launch_seq is None else f"-{launch_seq}"
+    return f"test-{session}-{purpose}{suffix}"
 
 
-async def _register(*, server, session=SESSION):
+async def _register(*, server, session=SESSION, launch_seq=None):
     hashes = {
-        purpose: hashlib.sha256(_token(session=session, purpose=purpose).encode()).hexdigest()
+        purpose: hashlib.sha256(_token(session=session, purpose=purpose, launch_seq=launch_seq).encode()).hexdigest()
         for purpose in ("hooks", "telemetry")
     }
-    response = await server.api.put(f"/api/v1/factory/sessions/{session}/tokens", headers=BEARER, json=hashes)
+    headers = dict(BEARER)
+    if launch_seq is not None:
+        headers[LAUNCH_SEQ_HEADER] = str(launch_seq)
+    response = await server.api.put(f"/api/v1/factory/sessions/{session}/tokens", headers=headers, json=hashes)
     assert response.status_code == 204, response.text
 
 
-def _headers(*, session=SESSION, purpose="telemetry"):
-    return {"Authorization": f"Bearer {_token(session=session, purpose=purpose)}"}
+def _headers(*, session=SESSION, purpose="telemetry", launch_seq=None):
+    return {"Authorization": f"Bearer {_token(session=session, purpose=purpose, launch_seq=launch_seq)}"}
 
 
 async def _hook(*, server, kind, session=SESSION, prompt_id=PROMPT, **fields):
@@ -102,8 +107,8 @@ def _batch(*records):
     }]}
 
 
-async def _export(*, server, batch, session=SESSION):
-    response = await server.api.post(LOGS, headers=_headers(session=session), json=batch)
+async def _export(*, server, batch, session=SESSION, launch_seq=None):
+    response = await server.api.post(LOGS, headers=_headers(session=session, launch_seq=launch_seq), json=batch)
     assert response.status_code == 200, response.text
 
 

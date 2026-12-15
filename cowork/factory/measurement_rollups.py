@@ -24,7 +24,15 @@ from cowork.factory.measurement_contracts import (
     estimate_ratio,
 )
 from cowork.factory.models import (
-    FactoryConversationRecordRow, FactorySessionRecordRow, FactoryWorkItemMember, FactoryWorkItemRow, MeasurementClock,
+    FactoryCodexObservation,
+    FactoryConversationRecordRow,
+    FactoryRequestRecordRow,
+    FactorySessionRecordRow,
+    FactoryTurnRecordDataRow,
+    FactoryWorkItemMember,
+    FactoryWorkItemRow,
+    MeasurementClock,
+    PendingMeasurement,
 )
 from cowork.factory.work_item_contracts import SourceLink
 
@@ -366,7 +374,9 @@ def _scope(scope: str, owner: str, turn_index: int = -1) -> dict:
 
 
 def _add_slices(session: Session, request: RequestRecord, item_id: str | None, cost: dict):
-    scopes = [_scope("turn", request.session_id, request.turn_index), _scope("run", request.session_id)]
+    scopes = [_scope("run", request.session_id)]
+    if request.turn_index is not None:
+        scopes.append(_scope("turn", request.session_id, request.turn_index))
     if item_id is not None:
         scopes.append(_scope("item", item_id))
     dims = dict(maker=request.maker, model=request.model, effort=request.effort or "")
@@ -446,17 +456,15 @@ def _record_model_use(session: Session, record: FactorySessionRecordRow, request
 def add_request(*, session: Session, request: RequestRecord) -> None:
     """Apply one newly settled request to the session and each affected dimension."""
     run = _context(session, request.session_id)
-    turn = _ensure_turn(session, request.session_id, request.turn_index)
     cost = {"usd_priced": request.usd_list or 0, "unpriced_requests": int(request.usd_list is None)}
     _add_slices(session, request, run.work_item_id, cost)
-    # After close, the turn clock already credited all its work, including the unsettled tail.
-    seconds = 0 if turn.closed else request.working_seconds
-    _increment(
-        session,
-        tables.turns,
-        {"session_id": request.session_id, "turn_index": request.turn_index},
-        counts={"working_seconds": seconds},
-    )
+    seconds = 0
+    if request.turn_index is not None:
+        turn = _ensure_turn(session, request.session_id, request.turn_index)
+        # After close, the clock already credited all its work, including the unsettled tail.
+        seconds = 0 if turn.closed else request.working_seconds
+        _increment(session, tables.turns, {"session_id": request.session_id, "turn_index": request.turn_index},
+                   counts={"working_seconds": seconds})
     _increment(
         session,
         tables.runs,
@@ -489,6 +497,9 @@ def add_request(*, session: Session, request: RequestRecord) -> None:
         .values(
             input_tokens=conversation.c.input_tokens + request.tokens.input_total,
             usd_list=conversation.c.usd_list + request.usd_list,
+            usd_priced=conversation.c.usd_priced + cost["usd_priced"],
+            unpriced_requests=conversation.c.unpriced_requests + cost["unpriced_requests"],
+            unattributed_requests=conversation.c.unattributed_requests + int(request.turn_index is None),
             record_version=conversation.c.record_version + 1,
         )
     )
@@ -520,7 +531,7 @@ def add_turn(*, session: Session, turn: TurnRecord, vendor_turn_usd: int | None 
         values={
             "working_seconds": turn.working_seconds,
             "closed": True,
-            "vendor_turn_usd": vendor_turn_usd,
+            "vendor_turn_usd": totals.vendor_turn_usd if vendor_turn_usd is None else vendor_turn_usd,
         },
     )
     if run.work_item_id is not None:
@@ -529,6 +540,20 @@ def add_turn(*, session: Session, turn: TurnRecord, vendor_turn_usd: int | None 
     _sync_findings(session, run, record)
     record.working_seconds += delta
     record.record_version += 1
+
+
+def record_vendor_turn_cost(*, session: Session, session_id: str, turn_index: int, micro_usd: int) -> bool:
+    """Record the cross-check for an observed Codex turn, before or after it closes."""
+    if not 0 <= micro_usd <= (1 << 63) - 1:
+        raise ValueError("vendor turn cost exceeds the storage range")
+    key = (session_id, turn_index)
+    if session.get(MeasurementClock, key) is None and session.get(FactoryTurnRecordDataRow, key) is None:
+        return False
+    turn = _ensure_turn(session, session_id, turn_index)
+    if turn.vendor_turn_usd is None:
+        _increment(session, tables.turns, {"session_id": session_id, "turn_index": turn_index},
+                   values={"vendor_turn_usd": micro_usd})
+    return True
 
 
 def credit_closed_work(session: Session, clock: MeasurementClock, seconds: float) -> None:
@@ -634,6 +659,20 @@ def _slices(session: Session, scope: dict) -> list[Slice]:
     return [_dimension(Slice, row) for row in session.execute(query).mappings()]
 
 
+def _unattributed_during(*, session: Session, turn: FactoryTurnRecordDataRow) -> bool:
+    """An unattributed attempt could account for some of the vendor's estimate only if its times overlap."""
+    request = FactoryRequestRecordRow
+    candidates = sa.select(request.began_at, request.latency_ms).where(
+        request.session_id == turn.session_id, request.conversation_index == turn.conversation_index,
+        col(request.turn_index).is_(None), request.began_at <= turn.ended_at,
+        sa.or_(request.began_at >= turn.began_at, request.latency_ms > 0),
+    )
+    for began, latency_ms in session.execute(candidates):
+        if (turn.began_at - began).total_seconds() * 1000 <= (latency_ms or 0):
+            return True
+    return False
+
+
 def get_turn_rollup(*, session: Session, session_id: str, turn_index: int) -> TurnRollup | None:
     key = {"session_id": session_id, "turn_index": turn_index}
     row = _one(session, tables.turns, **key)
@@ -642,10 +681,41 @@ def get_turn_rollup(*, session: Session, session_id: str, turn_index: int) -> Tu
         return None
     slices = _slices(session, _scope("turn", session_id, turn_index))
     working = clock.working if clock is not None else row.working_seconds
-    return TurnRollup(
+    totals = TurnRollup(
         **_fields(TurnRollup, row or key), slices=slices,
         unattributed_working_seconds=max(0.0, working - sum(part.working_seconds for part in slices)),
     )
+    if totals.vendor_turn_usd is None or not slices or any(part.unpriced_requests for part in slices):
+        return totals
+    turn = session.get(FactoryTurnRecordDataRow, (session_id, turn_index))
+    if turn is None or not turn.complete:
+        return totals
+    conversation = session.get(FactoryConversationRecordRow, (session_id, turn.conversation_index))
+    if conversation is None or (conversation.unattributed_requests and _unattributed_during(session=session, turn=turn)):
+        return totals
+    pending = session.scalar(sa.select(sa.exists().where(
+        PendingMeasurement.session_id == session_id, PendingMeasurement.turn_index == turn_index,
+    )))
+    # An OTLP completion or a hook held by the Codex receiver can still be charged when it reaches its deadline.
+    observing = session.scalar(sa.select(sa.exists().where(
+        FactoryCodexObservation.session_id == session_id, col(FactoryCodexObservation.due_at).is_not(None),
+        col(FactoryCodexObservation.at).between(turn.began_at, turn.ended_at),
+    )))
+    if pending or observing:
+        return totals
+    gap = totals.vendor_turn_usd - sum(part.usd_priced for part in slices)
+    # Round-half-up per request versus round-half-up on their sum, in integer micro-USD.
+    # A failed attempt with zero usage is exactly free and contributes no rounding uncertainty.
+    request = FactoryRequestRecordRow
+    token_lanes = ("input_uncached", "cache_read", "cache_write_5m", "cache_write_1h", "cache_write_unsplit", "output")
+    contributing = session.scalar(sa.select(sa.func.count()).select_from(request).where(
+        request.session_id == session_id, request.turn_index == turn_index,
+        sa.or_(*(col(request.tokens)[lane].as_integer() > 0 for lane in token_lanes)),
+    )) or 0
+    tolerance = contributing // 2
+    return totals.model_copy(update={
+        "vendor_gap_usd": gap, "vendor_tolerance_usd": tolerance, "vendor_comparison_passed": abs(gap) <= tolerance,
+    })
 
 
 def get_run_rollup(*, session: Session, session_id: str) -> RunRollup | None:

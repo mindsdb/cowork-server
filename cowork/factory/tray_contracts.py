@@ -13,7 +13,13 @@ from uuid import UUID
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from cowork.factory.ask_records import Harness
-from cowork.factory.contract import TRAY_LINE_MAX, TRAY_NOTE_MAX_CHARS, TRAY_RECENT_PROMPTS, TRAY_SEND_MAX_NOTES
+from cowork.factory.contract import (
+    TRAY_LINE_MAX,
+    TRAY_NOTE_MAX_CHARS,
+    TRAY_RECENT_PROMPTS,
+    TRAY_SEND_MAX_NOTES,
+    SessionState,
+)
 from cowork.factory.library_contracts import ANCHOR_QUOTE_PART, Anchor
 
 #: Where a send stands. ``queued`` is a send that waits in desktop main's
@@ -74,6 +80,10 @@ TrayReason = Literal[
     "stale_passage",
     "no_writer",
     "harness_not_supported",
+    "queue_full",
+    "engine_unavailable",
+    "message_too_long",
+    "no_coordinator",
     # The writer's input holds what Cowork must not type after: a shell or
     # slash command line, a recalled or taken-back line, an open menu, or
     # words a stopped send left. Send anyway is not offered.
@@ -279,12 +289,13 @@ TrayDeliveryResult = Literal["written", "queued", "tab_gone", "taken_back", "hoo
 #: after the send's Enter, at the time ``TrayDelivery.at`` says.
 _TIMED_RESULTS: frozenset[TrayDeliveryResult] = frozenset({"taken_back", "hooks_running", "hooks_done"})
 
-#: How a send reached desktop main: ``to_type`` names the tab and the parts to
-#: type; ``queued`` means the sidecar holds the send, with its parts, with
-#: ``reason``, and desktop main keeps it in its queue; and ``held`` means the
-#: sidecar returned the notes with ``reason``, which happens only for
-#: ``tab_gone``.
-TrayDelivered = Literal["to_type", "queued", "held"]
+#: A hosted message goes to the terminal or waits in its queue. An engine
+#: instruction can start a turn immediately. A repeated transfer or native
+#: retry returns already_dispatched with no message for a second dispatch.
+TrayDelivered = Literal["to_type", "queued", "held", "started", "already_dispatched"]
+TrayRecipient = Literal["writer", "coordinator"]
+TrayIntent = Literal["discuss", "start_line"]
+TrayWriterContext = Literal["same", "restarted", "ended", "unknown"]
 
 #: A part of the typed message: the user's words, typed as keys, or a fenced
 #: passage of the page's text, typed as one bracketed paste.
@@ -340,6 +351,7 @@ class TrayWriter(BaseModel):
     session_id: str
     agent_name: str
     harness: TrayWriterHarness
+    state: SessionState | None = None
 
 
 class TrayReturned(BaseModel):
@@ -357,6 +369,7 @@ class TrayReturned(BaseModel):
 class TrayNoteList(BaseModel):
     notes: list[TrayNote]
     writer: TrayWriter | None = None
+    coordinator: TrayWriter | None = None
     returned: TrayReturned | None = None
 
 
@@ -392,11 +405,27 @@ class TraySendRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     page_id: str = Field(min_length=1)
-    to: Literal["writer"] = "writer"
+    to: TrayRecipient = "writer"
+    summary: str | None = None
+    intent: TrayIntent = "discuss"
+
     notes: list[TraySendNote] = Field(min_length=1, max_length=TRAY_SEND_MAX_NOTES)
     #: The writer's screen just before the send; None when the screen can't
     #: tell, as with no mirror, an unrecognized screen or a Codex tab.
     screen: TrayScreenRead | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _discard_caller_session(cls, value: object) -> object:
+        """Only the server resolves a session. Leave all other unknown fields to extra=forbid."""
+        if isinstance(value, dict) and "session" in value:
+            return {key: item for key, item in value.items() if key != "session"}
+        return value
+
+
+class TrayPreview(BaseModel):
+    length: int
+    limit: int | None
 
 
 class TrayPart(BaseModel):
@@ -454,7 +483,10 @@ class TraySendAnswer(BaseModel):
     session_id: str
     agent_name: str
     #: The writer's harness, which sets the typing rules for Codex.
-    harness: Literal["claude_code", "codex_tab"]
+    harness: Harness
+    anton_attempt_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    conversation_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    project_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     delivered: TrayDelivered
     #: Set when ``delivered`` is ``queued``, a ``TrayHoldReason``, or ``held``.
     reason: TrayReason | None = None
@@ -491,6 +523,9 @@ class TrayDelivery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     result: TrayDeliveryResult
+    anton_attempt_id: str | None = Field(default=None, pattern=TRAY_RELEASE_ATTEMPT_ID_PATTERN)
+    #: The session this report observed. Required after the recipient changes.
+    recipient_session_id: str | None = None
     #: Required when ``result`` is ``queued``, a ``TrayQueuedReason``, and
     #: when it is ``removed``, a ``TrayRemovedReason``; refused with any other
     #: result.
@@ -581,8 +616,11 @@ class TraySendRow(BaseModel):
     work_item_id: str | None
     session_id: str
     agent_name: str
+    harness: TrayWriterHarness | None = None
     state: TraySendState
     reason: TrayReason | None
+    to: TrayRecipient = "writer"
+    intent: TrayIntent = "discuss"
     #: The notes the send carried when it was made. A note the user later
     #: removes from the tray still counts.
     note_count: int
@@ -645,6 +683,8 @@ class TrayRelease(BaseModel):
     #: The writer's screen just before the check; None when it can't tell.
     #: The sidecar ignores a read of any session other than the send's own.
     screen: TrayScreenRead | None = None
+    #: Reject an earlier recipient's report after a transfer.
+    recipient_session_id: str | None = None
     #: The user's Send now: type whatever the writer's state, except while
     #: it waits on the user (``needs_you``), waits for Resume (``stopped``)
     #: or its terminal is gone.

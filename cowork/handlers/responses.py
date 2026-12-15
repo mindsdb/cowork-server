@@ -85,6 +85,7 @@ from cowork.streaming import liveness
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, WORKER_ALIVE_PHASE, ModelWaitTicker
 from cowork.streaming.records import TerminalReason
 from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved
+from cowork.factory.input_contracts import TrayInput
 from cowork.streaming.turn_observers import TurnPicks
 from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
@@ -1055,6 +1056,8 @@ class ResponsesHandler:
     schedule_id: str | None = None
     schedule_timezone: str | None = None
     wrap_up_attempt_id: str | None = None
+    before_start: Callable[[], Awaitable[None]] | None = None
+    tray_input: TrayInput | None = None
     adopt_missing_conversation: bool = True
 
     def __init__(
@@ -1402,6 +1405,7 @@ class ResponsesHandler:
                     interactive=self.interactive,
                     harness=self.harness_name,
                     picks=start.picks,
+                    tray_input=self.tray_input, before_start=self.before_start,
                     zdr=self.turn_zdr,
                     wrap_up_attempt_id=self.wrap_up_attempt_id,
                 )
@@ -1623,6 +1627,10 @@ class ResponsesHandler:
 
         conversation_id = conversation.id
         factory_anton = _factory_anton_turn(session, conversation_id, conversation)
+        if self.tray_input is not None and (
+            not factory_anton or conversation.harness != "anton" or conversation.project_id != request.project_id
+        ):
+            raise HTTPException(status_code=409, detail="tray_handoff_changed")
         if factory_anton:
             harness_name = "anton"
         side = ComparisonService(session).contained_side(conversation)
@@ -2311,6 +2319,7 @@ class ResponsesHandler:
         lifecycle = TurnLifecycle(
             identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
             harness=self.harness_name, picks=picks, zdr=self.turn_zdr, wrap_up_attempt_id=self.wrap_up_attempt_id,
+            tray_input=self.tray_input, before_start=self.before_start,
         )
         handle = await registry.start(
             conversation_id=str(conversation_id),

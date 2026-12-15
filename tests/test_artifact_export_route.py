@@ -886,7 +886,10 @@ def test_a_second_export_while_one_runs_answers_429_at_once(
 
     assert second.status_code == 429, second.text
     assert second.json()["detail"] == "An export is already running; try again in a moment."
-    assert elapsed < 1.0
+    # A second export that waited for the slot would hold until the release above, which comes only after it
+    # answers, so any bound well short of the join's 10 seconds shows it didn't wait. A loaded CI runner takes
+    # over a second for the round trip.
+    assert elapsed < 5.0
     assert answers == [200]
     # The slot is free again once the first export answers.
     after = canonical_client.post(EXPORT_URL, json={"format": "html"})

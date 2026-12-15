@@ -14,7 +14,7 @@ from cowork.factory import measurement_rollups as rollups
 from cowork.factory import measurement_timing as timing
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import FactoryEvent, UsageRequest
-from cowork.factory.measurement_contracts import RequestInput, TurnRecord
+from cowork.factory.measurement_contracts import Effort, RequestInput, RequestSpeed, TurnRecord
 from cowork.factory.measurement_tools import observe_tool
 from cowork.factory.models import (
     STREAM_ROW_ID,
@@ -24,6 +24,7 @@ from cowork.factory.models import (
     FactoryStreamState,
     FactoryTurnRecordDataRow,
     MeasurementClock,
+    PendingMeasurement,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.prices import price_at_settlement
@@ -42,7 +43,7 @@ def _session_record(*, session: Session, session_id: str) -> FactorySessionRecor
 
 def _settle(session: Session, request: RequestInput, working_seconds: float) -> None:
     owner = _session_record(session=session, session_id=request.session_id)
-    clock = session.get(MeasurementClock, (request.session_id, request.turn_index))
+    clock = session.get(MeasurementClock, (request.session_id, request.turn_index)) if request.turn_index is not None else None
     request = queue.resolve_conversation(session, request, clock, owner, legacy=True)
     pricing = request.pricing_request()
     price, provider, served_model = price_at_settlement(session=session, request=pricing)
@@ -71,6 +72,17 @@ def _settle(session: Session, request: RequestInput, working_seconds: float) -> 
 def _close_turn(session: Session, turn: TurnRecord) -> None:
     session.add(FactoryTurnRecordDataRow(**turn.model_dump()))
     rollups.add_turn(session=session, turn=turn)
+
+
+def close_compaction_clock(session: Session, *, launch: FactoryEventRow, conversation: str,
+                           turn_index: int, at: datetime) -> None:
+    """Finish the manual command's clock without emitting a Stop into the user-facing hook journal."""
+    from cowork.factory.events import TurnEnded, TurnEndedData
+
+    event = TurnEnded(user_id=launch.user_id, session_id=launch.session_id, work_item_id=launch.work_item_id,
+                      project_id=launch.project_id, harness="codex_tab", harness_session_id=conversation,
+                      source="hook", at=at, data=TurnEndedData(turn_index=turn_index, reason="stop"))
+    timing.observe_event(session=session, event=event, at=at, close_turn=_close_turn)
 
 
 def _background(session: Session, session_id: str, seconds: float) -> None:
@@ -126,6 +138,16 @@ def record_request_in_transaction(*, session: Session, request: RequestInput, no
     owner = _session_record(session=session, session_id=request.session_id)
     return queue.submit_request(session=session, owner=owner, request=request, now=now, settle=_settle,
                                 completed_at=completed_at)
+
+
+def enrich_codex_request(*, session: Session, session_id: str, request_id: str, attempt: int | None,
+                         effort: Effort | None, speed: RequestSpeed | None) -> bool:
+    """Pair a completion while the measured attempt is still pending under the writer lock."""
+    pending = session.get(PendingMeasurement, (session_id, request_id, attempt or 0))
+    if pending is None or pending.payload.get("route") != "codex_own_sign_in":
+        return False
+    pending.payload = {**pending.payload, "effort": effort, "speed": speed}
+    return True
 
 
 def record_request(*, db_uri: str, request: RequestInput, now: datetime | None = None) -> None:
