@@ -11,6 +11,7 @@ sleep; ``read_due_totals`` and the server's lifespan run the worker itself.
 
 import asyncio
 import hashlib
+import json
 import logging
 import sys
 import threading
@@ -27,6 +28,7 @@ from cowork import server
 from cowork.capability_tokens import SessionScope
 from cowork.coding.anthropic_access import ClaudeAccess
 from cowork.common.settings import runtime_credential
+from cowork.common.structured_logging import make_formatter
 from cowork.coding.store import CodingStore
 from cowork.factory import engine_events, environment, lineage
 from cowork.factory import events as ev
@@ -1272,8 +1274,9 @@ def test_every_anton_trigger_reaches_the_shipped_mindshub_source(priced_store, f
     (20, 20, "estimate_unavailable"), (20, 20, "all_included"),
 ])
 def test_anton_compares_chat_tagged_gateway_calls_on_a_complete_read(
-    priced_store, factory_work_item_project, mindshub, minds_key, caplog, local_count, remote_count, coverage,
+    priced_store, factory_work_item_project, mindshub, minds_key, caplog, monkeypatch, local_count, remote_count, coverage,
 ):
+    monkeypatch.setenv("LOG_FORMAT", "json")
     store = priced_store
     sid = "anton-chat"
     item = _item(store=store, project=factory_work_item_project)
@@ -1310,12 +1313,16 @@ def test_anton_compares_chat_tagged_gateway_calls_on_a_complete_read(
     mindshub.answer(sid, body=body)
     with caplog.at_level(logging.INFO, logger=mindshub_reads.__name__):
         read_next_due(db_uri=store.db_uri, now=_mark(store=store, session_id=sid).due_at)
-    (line,) = [r for r in caplog.records if getattr(r, "coverage", None)]
+    (line,) = [r for r in caplog.records if getattr(r, "event", None) == "factory_anton_usage_comparison"]
+    report = json.loads(make_formatter().format(line))
     expected = "covered" if coverage == "all_included" else coverage
-    assert (line.coverage, line.local_requests, line.gateway_requests) == (expected, local_count, remote_count)
-    assert line.levelno == (logging.WARNING if local_count != remote_count else logging.INFO)
+    assert (report["event"], report["session_id"], report["outcome"]) == ("factory_anton_usage_comparison", sid, expected)
+    assert (report["local_requests"], report["gateway_requests"]) == (local_count, remote_count)
+    assert (report["included_requests"], report["unpriced_requests"], report["unknown_local"]) == (
+        body["included_requests"], body["unpriced_requests"], int(coverage == "local_usage_unknown"))
+    assert report["log_level"] == ("WARNING" if local_count != remote_count else "INFO")
     if coverage == "paid_tokens_match":
-        assert line.local_tokens == line.gateway_paid_tokens == (2_000, 400, 80, 60)
+        assert report["local_tokens"] == report["gateway_paid_tokens"] == [2_000, 400, 80, 60]
     assert mindshub.paths() == [b"/v1/usage/sessions/anton-chat"]
     assert mindshub.seen[0].headers["authorization"] == f"Bearer {KEY}"
     assert _mindshub_columns(store=store, session_id=sid) == (
@@ -1326,13 +1333,21 @@ def test_anton_compares_chat_tagged_gateway_calls_on_a_complete_read(
 
 
 def test_anton_unavailable_and_truncated_reads_preserve_the_settled_baseline(
-    priced_store, factory_work_item_project, mindshub, minds_key, caplog,
+    priced_store, factory_work_item_project, mindshub, minds_key, caplog, monkeypatch,
 ):
+    monkeypatch.setenv("LOG_FORMAT", "json")
     store, sid = priced_store, "anton-retry"
     item = _item(store=store, project=factory_work_item_project)
     turn = _launch(store=store, item=item, session_id=sid, agent="build", harness="anton", first=True)
     with write_transaction(db_uri=store.db_uri) as session:
         mark_anton_mindshub_source(session=session, session_id=sid)
+    mindshub.answer(sid, body=_answer(session_id=sid, estimated_cost_usd=1.0))
+    with caplog.at_level(logging.INFO, logger=mindshub_reads.__name__):
+        read_next_due(db_uri=store.db_uri, now=_mark(store=store, session_id=sid).due_at)
+    (line,) = [r for r in caplog.records if getattr(r, "event", None) == "factory_anton_usage_comparison"]
+    report = json.loads(make_formatter().format(line))
+    assert (report["session_id"], report["outcome"]) == (sid, "turn_in_progress")
+    assert "gateway_requests" not in report
     _end(store=store, turn=turn)
     mindshub.answer(sid, body=_answer(session_id=sid, estimated_cost_usd=1.0))
     now = _mark(store=store, session_id=sid).due_at
@@ -1344,7 +1359,10 @@ def test_anton_unavailable_and_truncated_reads_preserve_the_settled_baseline(
         mindshub.answer(sid, status=status, body=_answer(session_id=sid, estimated_cost_usd=0.1, truncated=True))
         with caplog.at_level(logging.INFO, logger=mindshub_reads.__name__):
             read_next_due(db_uri=store.db_uri, now=now)
-        assert [r.coverage for r in caplog.records if hasattr(r, "coverage")] == [expected]
+        (line,) = [r for r in caplog.records if getattr(r, "event", None) == "factory_anton_usage_comparison"]
+        report = json.loads(make_formatter().format(line))
+        assert (report["session_id"], report["outcome"]) == (sid, expected)
+        assert "gateway_requests" not in report
         assert _mindshub_columns(store=store, session_id=sid) == (1_000_000, 0, False)
         if status == 503:
             assert _mark(store=store, session_id=sid).due_at == now + RETRY_DELAY

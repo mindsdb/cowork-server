@@ -73,6 +73,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
+_ANTON_COMPARISON = "factory_anton_usage_comparison"
 
 #: How long a read waits after its latest mark. MindsHub prices a request
 #: only once its usage report reaches auth, and a stop often comes with a
@@ -339,8 +340,9 @@ def _compare_anton(*, due: _DueRead, local: AntonUsageCounts, usage: MindshubSes
     """Exact counts on complete reads; the gateway exposes only the paid part of each token lane."""
     if usage is None or usage.truncated:
         reason = "unavailable" if usage is None else "truncated"
-        logger.info("factory_anton_usage_comparison session=%s coverage=%s", due.session_id, reason,
-                    extra={"session_id": due.session_id, "coverage": reason})
+        logger.info("Anton session usage comparison", extra={
+            "event": _ANTON_COMPARISON, "session_id": due.session_id, "outcome": reason,
+        })
         return
 
     # A gateway ID is a trace or database ID. It does not identify a local provider reply.
@@ -364,13 +366,13 @@ def _compare_anton(*, due: _DueRead, local: AntonUsageCounts, usage: MindshubSes
     else:
         coverage = "paid_tokens_differ"
     level = logging.WARNING if local.requests != remote_count else logging.INFO
-    logger.log(level,
-               "factory_anton_usage_comparison session=%s coverage=%s local_requests=%d gateway_requests=%d "
-               "local_tokens=%s gateway_paid_tokens=%s included_requests=%d unpriced_requests=%d unknown_local=%d",
-               due.session_id, coverage, local.requests, remote_count, local.token_counts, paid,
-               usage.included_requests, usage.unpriced_requests, local.unknown_requests,
-               extra={"session_id": due.session_id, "coverage": coverage, "local_requests": local.requests,
-                      "gateway_requests": remote_count, "local_tokens": local.token_counts, "gateway_paid_tokens": paid})
+    logger.log(level, "Anton session usage comparison", extra={
+        "event": _ANTON_COMPARISON, "session_id": due.session_id, "outcome": coverage,
+        "local_requests": local.requests, "gateway_requests": remote_count,
+        "local_tokens": local.token_counts, "gateway_paid_tokens": paid,
+        "included_requests": usage.included_requests, "unpriced_requests": usage.unpriced_requests,
+        "unknown_local": local.unknown_requests,
+    })
 
 
 def _settle(*, mark: FactoryMindshubRead, due: _DueRead, total: MindshubTotal | None,
@@ -521,7 +523,9 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
             if open_turn is None:
                 _compare_anton(due=due, local=current, usage=result.anton_usage)
             else:
-                logger.info("factory_anton_usage_comparison session=%s coverage=turn_in_progress", due.session_id)
+                logger.info("Anton session usage comparison", extra={
+                    "event": _ANTON_COMPARISON, "session_id": due.session_id, "outcome": "turn_in_progress",
+                })
         period = session.get(FactoryClaudeUsagePeriod, target.period_id) if target.period_id else None
         if period is not None and period.legacy_digest:
             period.legacy_digest = False
