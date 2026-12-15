@@ -406,7 +406,8 @@ def test_catalogue_folds_a_personal_skill_under_the_enabled_team_skill_of_the_sa
 
 def test_team_instructions_flow_through_the_agent_neutral_runtime_contract(tmp_path: Path) -> None:
     skills_repo = repository(tmp_path, "engineering-guidance")
-    (skills_repo / "AGENTS.md").write_text("Always run the focused checks.\n", encoding="utf-8")
+    guidance = "Always run the focused checks.\n".ljust(48_000, "x")
+    (skills_repo / "AGENTS.md").write_text(guidance + "After the guidance limit.", encoding="utf-8")
     git(skills_repo, "add", "AGENTS.md")
     git(skills_repo, "commit", "-m", "add team instructions")
     project_repo = repository(tmp_path, "product")
@@ -440,7 +441,8 @@ def test_team_instructions_flow_through_the_agent_neutral_runtime_contract(tmp_p
     assert session.resolved_skills[0].kind == "instructions"
     assert session.resolved_skills[0].version == source.current_revision
     assert "Always run the focused checks." in session.skill_instructions
-    assert "Always run the focused checks." in engine.configs[0].developer_instructions
+    assert guidance in engine.configs[0].developer_instructions
+    assert "After the guidance limit." not in session.skill_instructions
 
 
 def test_guidance_discovery_and_snapshots_ignore_symlinks(tmp_path: Path) -> None:

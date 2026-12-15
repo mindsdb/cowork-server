@@ -5,6 +5,8 @@ skill_layers_both_ways.py seeds a person's machine for each scenario and asks it
 calls. The base rows come from fixtures/skill_layers_both_ways_c65d15d95.json, which the same module captured in a
 worktree of c65d15d95 from that commit's own code. Each test here runs one scenario at the head and holds every cell to
 its base row, except the cells ``CHANGES`` lists, each with the head's outcome and the reason it changed.
+For Claude's shipped skills the comparison expects each referenced slug in cowork.requires to acquire the plugin's
+namespace and every other byte to match the package. Codex snapshots keep the bare slugs.
 
 The numbers, over the 64 cells (``test_the_changes_and_their_numbers``):
 
@@ -203,6 +205,7 @@ async def test_a_claude_code_scenario_answers_as_the_base_but_for_its_listed_cha
     managed = request.getfixturevalue("managed_dir").skills_dir if scenario.managed else None
     check_rows(scenario=scenario, rows=await run_claude_code_scenario(
         scenario=scenario, store=store, managed_skills=managed, tmp_path=tmp_path, monkeypatch=monkeypatch,
+        claude_requires=True,
     ))
 
 

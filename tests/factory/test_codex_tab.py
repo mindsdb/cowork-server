@@ -42,7 +42,10 @@ from cowork.factory.events import ModelChanged, ModelChangedData, SessionStarted
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick
 from cowork.factory.hooks import create_hook_app
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryTurnRecordRow
+from cowork.factory.launches import hosted_skill_runtime
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryTurnRecordRow, FactoryWorkItemRepositoryRow,
+)
 from cowork.factory.otlp_observations import CodexObservation
 from cowork.factory.records import read_session_record
 from cowork.factory.session_state import SessionProjection, reduce_session
@@ -247,13 +250,20 @@ async def test_a_trust_step_go_records_the_trust_step_on_its_launch(store):
 
 
 async def test_a_codex_tab_launch_that_failed_reopens_its_go(store):
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.add(FactoryWorkItemRepositoryRow(
+            work_item_id=store.work_item_id, position=0, resource_id="parser", repo="parser", base_branch="main",
+        ))
     recorded_go(store, pick=CODEX_PICK)
     session_id = str(uuid4())
+    snapshot = hosted_skill_runtime().snapshots / session_id
     async with _client() as client:
         assert (await codex_check(client, session_id=session_id)).status_code == 200
+        assert (snapshot / "bundle.json").is_file()
         failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=session_id), headers=DESKTOP,
                                    json={"reason": "spawn_failed"})
     assert failed.status_code == 204, failed.text
+    assert not snapshot.exists()
     row = stored_ask(store)
     assert (row.state, row.go_used_at, row.launch_session_id) == ("open", None, None)
 

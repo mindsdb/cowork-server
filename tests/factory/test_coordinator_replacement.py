@@ -142,6 +142,8 @@ async def assert_published(client, store, old_id, new_id):
 async def test_only_a_confirmed_spawn_takes_the_coordinators_name_and_address(window, store, monkeypatch, before_success):
     body = await reviewed_replacement(window, store)
     old_id = body["target_session_id"]
+    old_pin = hosted_skill_runtime().snapshots / old_id
+    assert old_pin.is_dir()
     if before_success != "none":
         failed = await reserve(window, store, body)
         path = HOSTED_TAB_PATH.format(session_id=failed.session_id)
@@ -174,12 +176,15 @@ async def test_only_a_confirmed_spawn_takes_the_coordinators_name_and_address(wi
         assert (await panel(window, store))["coordinator"]["session_id"] == old_id
 
     new = await reserve(window, store, body)
+    assert old_pin.is_dir()
     spawn = spawn_body(agent=new)
     # A lost acknowledgement is still owed when desktop already observed this successfully registered child exit.
     for extra in ({}, {KNOWN_EXIT_HEADER: json.dumps({"pid": spawn["pid"], "quitting": True, "exit_code": None})}):
         receipt = await window.put(HOSTED_TAB_PATH.format(session_id=new.session_id), headers=seq_headers(seq=new.launch_seq) | extra,
                                    json=spawn)
         assert receipt.status_code == 204 and receipt.headers[REPLACED_SESSION_HEADER] == old_id
+        assert not old_pin.exists()
+        assert (hosted_skill_runtime().snapshots / new.session_id).is_dir()
     await assert_published(window, store, old_id, new.session_id)
 
 

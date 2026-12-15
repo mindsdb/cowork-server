@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -13,12 +14,15 @@ from uuid import uuid4
 from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
+from cowork.coding.skill_runtime import remove_skill_snapshot
+from cowork.common.paths import desktop_coding_root
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
 from cowork.factory.ask_answers import hook_question_texts
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import draft_pr_of
 from cowork.factory.branch_worktrees import branch_operation_lock
+from cowork.factory.contract import SESSION_ID_PATTERN
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.lifecycle_contracts import (
     Action, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
@@ -137,7 +141,15 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
     return result, token
 
 
-def _manual_outcome(db: Session, item: WorkItem, action: Action, when: datetime) -> None:
+def _members(db: Session, item: WorkItem) -> Sequence[FactorySessionRecordRow]:
+    return db.exec(select(FactorySessionRecordRow).where(
+        FactorySessionRecordRow.work_item_id == item.id, FactorySessionRecordRow.user_id == item.owner_user_id,
+        FactorySessionRecordRow.project_id == item.project_id,
+        or_(col(FactorySessionRecordRow.session_id).in_(item.session_ids), col(FactorySessionRecordRow.verified_launch_item).is_(True)),
+    )).all()
+
+
+def _manual_outcome(db: Session, item: WorkItem, action: Action, when: datetime, members: Sequence[FactorySessionRecordRow]) -> None:
     """PR-backed outcomes already belong to the observation worker; a pending first link counts as open."""
     if item.prs:
         outcome, finished = item.outcome, item.finished_at
@@ -148,23 +160,20 @@ def _manual_outcome(db: Session, item: WorkItem, action: Action, when: datetime)
         outcome = {"done": "accepted", "drop": "abandoned", "reopen": "open"}[action]
         finished = when if action == "done" else None
         source = "work_item"
-    members = db.exec(select(FactorySessionRecordRow).where(
-        FactorySessionRecordRow.work_item_id == item.id, FactorySessionRecordRow.user_id == item.owner_user_id,
-        FactorySessionRecordRow.project_id == item.project_id,
-        or_(col(FactorySessionRecordRow.session_id).in_(item.session_ids), col(FactorySessionRecordRow.verified_launch_item).is_(True)),
-    )).all()
     for member in members:
         if (member.outcome, member.finished_at, member.outcome_source) != (outcome, finished, source):
             member.outcome, member.finished_at, member.outcome_source = outcome, finished, source
             member.record_version += 1
     ensure_work_item_rollup(session=db, work_item_id=item.id, work_kind=item.work_kind, started_at=item.created_at,
                             sources=item.sources, awaiting_first_session=True)
-    set_work_item_outcome(session=db, work_item_id=item.id, outcome=outcome, finished_at=finished)
+    set_work_item_outcome(session=db, work_item_id=item.id, outcome=outcome, finished_at=finished,
+                          closed_as_done=action == "done")
 
 
 def _commit(db: Session, *, check: Check, action: Action, group: str | None, when: datetime, selection: str,
             confirmed: str | None, operation_id: str | None) -> WorkItem:
     def change(session: Session, row: FactoryWorkItemRow) -> None:
+        members = _members(session, check.item) if check.item.item_type == "work_item" else []
         if not check.cleanup_only:
             if action == "reopen":
                 if row.item_type == "todo":
@@ -188,7 +197,7 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                 row.state = row.closed_reason = "done" if action == "done" else "dropped"
             if check.item.item_type != "todo":
                 # A to-do has no agent and no cost, so it keeps no outcome rollup.
-                _manual_outcome(session, check.item, action, when)
+                _manual_outcome(session, check.item, action, when, members)
             if action == "reopen":
                 row.lifecycle_receipt = ({"operation_id": operation_id, "selection": selection, "launches": {}}
                                          if operation_id else None)
@@ -204,7 +213,7 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                 }
         row.pending_close = None
         row.merge_check_due = False
-        row.cleanup_consent = check.inventory.model_dump(mode="json") if check.inventory and check.inventory.targets else None
+        row.cleanup_consent = check.inventory.model_dump(mode="json") if check.inventory and (check.inventory.targets or members) else None
 
     result = _change_in_transaction(session=db, owner_user_id=check.item.owner_user_id, work_item_id=check.item.id, apply=change)
     for ask in check.asks:
@@ -243,7 +252,24 @@ def _cleanup_locked(*, db_uri: str, owner: str, item_id: str) -> None:
         )).all())
         if approved.targets and all(t.key in held for t in approved.targets):
             return
-    outcome = apply_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved)
+        item = _read(session=session, row=row)
+        members = {member.session_id: member.agent for member in _members(session, item)
+                   if re.fullmatch(SESSION_ID_PATTERN, member.session_id)}
+        codex_tabs = {session_id for session_id, agent in members.items() if agent == "codex_tab"}
+        # Deleting records can erase the harness but keeps the work item's membership. Its UUID
+        # and the desktop ownership marker still identify a copy in this item's verified checkout.
+        former = {session_id for session_id in item.session_ids
+                  if session_id not in members and re.fullmatch(SESSION_ID_PATTERN, session_id)}
+        if former:
+            elsewhere = session.exec(select(FactorySessionRecordRow.session_id).where(
+                col(FactorySessionRecordRow.session_id).in_(former),
+            )).all()
+            codex_tabs.update(former.difference(elsewhere))
+    outcome = apply_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved,
+                         codex_tabs=frozenset(codex_tabs))
+    if outcome.status == "complete":
+        for session_id in members:
+            remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)
     def settle(session: Session, row: FactoryWorkItemRow) -> None:
         row.cleanup_consent = None if outcome.status == "complete" else outcome.remaining.model_dump(mode="json")
         row.pending_close = "cleanup" if outcome.status in {"changed", "unavailable"} else None
