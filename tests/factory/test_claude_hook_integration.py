@@ -119,6 +119,25 @@ async def test_order_identity_receipts_privacy_and_turn_end_on_the_production_so
         assert failed_tool["input"] == json.loads(failed_tool["output"]) == {"answer_chars": [6]}
 
 
+async def test_a_tool_output_the_mapping_cuts_is_marked_through_the_adapter(sidecar, factory_home):
+    """The mapping keeps 100 of 150 file names, whose JSON the append then stores whole, so only the
+    mapping's cut can mark it."""
+    names = [f"file-{index}.txt" for index in range(150)]
+    async with sidecar() as server:
+        await register(server=server)
+        await post(server=server, hook=payload("SessionStart", source="startup"))
+        await post(server=server, hook=payload("UserPromptSubmit", prompt="List the files"))
+        await post(server=server, hook=tool(call="listed", name="Glob", result={"filenames": names}, pattern="*.txt"))
+        await post(server=server, hook=tool(call="short", name="Glob", result={"filenames": names[:3]}, pattern="*.md"))
+    marks = factory_home.rows(sql="""
+        SELECT json_extract(data, '$.tool_use_id'), partial_fields FROM factory_events
+        WHERE session_id=? AND kind='tool.used' ORDER BY seq
+    """, parameters=(SESSION,))
+    assert marks == [("listed", '["output"]'), ("short", "[]")]
+    listed = next(data for kind, _, data in rows(home=factory_home) if kind == "tool.used")
+    assert json.loads(listed["output"]) == {"filenames": names[:100]}
+
+
 async def test_large_tool_inputs_leave_room_for_the_redacted_output(sidecar, factory_home):
     tool_input = {f"section_{index}": "example " * 1024 for index in range(20)}
     async with sidecar() as server:
@@ -189,7 +208,7 @@ async def test_notifications_subagents_model_changes_and_failures_over_the_priva
         "quota_auto_resume_fired": ("limit.resumed", {}),
         "quota_auto_resume_disabled": ("limit.resume_needed", {"notification_type": "quota_auto_resume_disabled"}),
         "quota_auto_resume_stale": ("limit.resume_needed", {"notification_type": "quota_auto_resume_stale"}),
-        "idle_prompt": ("waiting.user", {"marked_new": False}),
+        "idle_prompt": ("waiting.user", {"marked_new": True}),
         "permission_prompt": None,
     }
     cases = [(payload("Notification", notification_type=name, message="private detail"), expected)

@@ -499,18 +499,19 @@ async def test_a_go_this_launch_must_not_start_answers_409_and_writes_nothing(st
 
 
 @pytest.mark.parametrize("go_by", ["click", "auto"])
-async def test_held_hosted_go_reopens_the_ask_without_launching(store, go_by):
-    store_go_directly(store, pick=PICK.model_copy(update={"launch_mode": "mindshub"}), go_by=go_by)
+async def test_hosted_go_launches_on_the_recorded_billing_path(store, go_by):
+    open_next_agent(store)
+    pick = PICK.model_copy(update={"launch_mode": "mindshub"})
+    record_go(db_uri=store.db_uri, ask_id=ASK, pick=pick, start_line=START_LINE, go_by=go_by)
+    session_id = _session()
     async with _client() as client:
-        response = await check(client, session_id=_session())
-        assert (response.status_code, response.json()) == (409, {"detail": "mindshub_cost_records_pending"})
-        row = stored_ask(store)
-        assert (row.state, row.proposal["launch_mode"], row.go_recorded_at) == ("open", "mindshub", None)
-        assert row.launch_failure_reason == "mindshub_cost_records_pending"
-        assert_nothing_used(store)
-        record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
-        personal = await check(client, session_id=_session())
-        assert (personal.status_code, personal.json()["launch_mode"]) == (200, "own_login")
+        response = await check(client, session_id=session_id)
+        assert response.status_code == 200, response.text
+        assert (response.json()["launch_mode"], response.json()["project_id"]) == ("mindshub", store.project_id)
+        used = await check(client, session_id=_session())
+        assert (used.status_code, used.json()) == (409, {"detail": "go_used"})
+    assert stored_ask(store).launch_session_id == session_id
+    assert [row.data["launch_mode"] for row in launches_of(store)] == ["mindshub"]
 
 
 @pytest.mark.parametrize(("flow_agent", "on_work_item", "allowed"), [

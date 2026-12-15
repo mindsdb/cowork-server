@@ -14,12 +14,12 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import proposal_of
-from cowork.factory.contract import HostedHarness
+from cowork.factory.contract import HostedHarness, LaunchMode
 from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, read_card
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
-from cowork.factory.models import AskRow, FactoryEventRow
-from cowork.factory.session_launches import agent_names, coordinator_launch_in_transaction
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
+from cowork.factory.session_launches import agent_names, coordinator_launch_in_transaction, hosted_launch_mode
 from cowork.factory.session_rows import read_session_row_in_transaction
 from cowork.factory.session_state import SessionState
 from cowork.factory.work_item_contracts import FlowAgent
@@ -62,6 +62,8 @@ class FactoryCoordinatorSession(BaseModel):
     launch_seq: int
     #: The hosted harness it runs on: the coordinator starts only in a hosted tab.
     harness: HostedHarness
+    #: The saved Claude payer a resumed tab will use; Codex has no Claude payer.
+    launch_mode: LaunchMode | None = None
 
 
 class FactoryCoordinatorReply(BaseModel):
@@ -164,13 +166,21 @@ def coordinator_name(*, label: str, slug: str) -> str:
 
 
 def coordinator_start_line(*, label: str) -> str:
-    """The coordinator's first prompt, which names its project and its tools."""
+    """The coordinator's first prompt, which names its project, its tools and the project pages it keeps.
+
+    No Factory skill reaches a Codex tab (``factory_skills_reach``), so the line itself carries the project pages'
+    rules for a Codex tab coordinator, and names no skill.
+    """
     project = " ".join(label.split())
     return (
         f'You are the coordinator for the Cowork project "{project}". Answer the user\'s questions about '
         "this project's agents and work items. Read them with session_list, work_item_list and work_item_get. "
         "When an agent should start on a work item, propose it with session_propose, and the user decides "
-        "whether to start it. Start nothing yourself."
+        "whether to start it. Start nothing yourself. You keep the project's State, Log and Context pages: read "
+        "them with library_read as project:state, project:log and project:context. Add one Log entry with "
+        "library_write and kind log for each close, drop, reopen or hand-off, and check work_item_list's done and "
+        "dropped work items against the Log. Keep Context's Repositories section equal to work_item_list's "
+        "project.repositories, and never write the README."
     )
 
 
@@ -207,6 +217,8 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         row = read_session_row_in_transaction(
             session=session, user_id=owner, project_id=project.project_id, session_id=launch.session_id,
         )
+        tab = session.get(FactoryHostedTab, launch.session_id)
+        launch_mode = hosted_launch_mode(launch=launch, tab=tab)
         card = read_card(session=session, owner=owner, project_id=project.project_id, session_id=launch.session_id)
     # The go check refuses a session ID that launched before, and its launch
     # event writes the agent's row in the same write, so the row is there.
@@ -218,6 +230,7 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         launched_at=launch.at,
         launch_seq=launch.seq,
         harness=launch.harness,
+        launch_mode=launch_mode,
     )
     return FactoryCoordinator(
         project_id=project.project_id, name=project.name, coordinator=running, lifecycle=card, replies=replies, started=started,

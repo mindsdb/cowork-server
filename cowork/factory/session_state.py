@@ -223,6 +223,10 @@ class SessionRow(BaseModel):
     #: The user deleted this agent's records (``cowork.factory.records_delete``).
     #: Its next launch, or a turn the user opens, clears it.
     records_deleted: bool = False
+    #: The summary line of the agent's newest findings page
+    #: (``library_contracts.summary_line``), read with the row and never stored
+    #: in its projection; None when it saved none.
+    last_finding: str | None = None
 
     @computed_field
     @property
@@ -535,7 +539,7 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         row = row.model_copy(update={"blocking_asks": outstanding, "idle_under_ask": between_turns})
         return _transition(row, "needs_you", "needs_you", event.at)
     if event.kind == "ask.returned":
-        # Claude Code never applied the sent allow, so its Terminal still asks and the agent waits again.
+        # The tab never applied the sent answer, so it still asks and the agent waits again.
         opened_seq = data.get("opened_seq")
         if not isinstance(opened_seq, int) or opened_seq in outstanding:
             return row
@@ -952,6 +956,9 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
                 if changed.state in _STARTING:
                     return _transition(changed, "working", "working", event.at)
                 return _activity(changed, event)
+        if codex_tab and source == "hook" and kind == "ask.opened" and changed is not row:
+            # Only Codex's hooks open a tab's hook ask, its PermissionRequest hook's call included.
+            return changed.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True})
         if changed is not row and fallback and not row.seen_hook:
             return changed.model_copy(update={"watch_level": "agent_list"})
         return changed
@@ -991,13 +998,21 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if kind == "waiting.outside" and claude and source == "mcp" and row.state == "working":
         args = LineArguments(reason=data.get("reason"), until=data.get("until"))
         return _transition(row, "waiting_outside", "waiting_outside", event.at, args=args)
-    if kind in {"model.changed", "effort.changed"} and source in {harness_source, "window"}:
+    # The sidecar moves a Claude Code agent's effort pick to the level a Stop reported once the user's /effort
+    # cleared a composer pick (``resume_effort.observe_stop_effort``).
+    if kind in {"model.changed", "effort.changed"} and (
+        source in {harness_source, "window"} or (claude and kind == "effort.changed" and source == "sidecar")
+    ):
         field = "model" if kind == "model.changed" else "effort"
         value = data.get("to_" + field)
         # None restores the harness's own pick: the default effort, or Anton's Model Router.
         if isinstance(value, str) or ("to_" + field in data and value is None):
+            changes = {field: value}
+            # A Claude Code effort pick carries its Ultracode beside the effort (``EffortChangedData.ultracode``).
+            if kind == "effort.changed" and isinstance(data.get("ultracode"), bool):
+                changes["ultracode"] = data["ultracode"]
             try:
-                pick = HarnessPick.model_validate({**row.pick.model_dump(), field: value})
+                pick = HarnessPick.model_validate({**row.pick.model_dump(), **changes})
             except ValidationError:
                 return row
             row = _activity(row.model_copy(update={"pick": pick}), event)

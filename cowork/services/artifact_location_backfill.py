@@ -7,7 +7,9 @@ project's shared root and legacy conversation roots, reads each folder's id
 without writing, and records what it found per project
 (record_checked_folders): an id held by one folder gets its row, and an id
 held by two folders of a project is marked conflicted, so its lookups keep
-listing the roots and answer 409 as before.
+listing the roots and answer 409 as before, unless its row already names
+one of them: that folder keeps the id, and the others are logged as
+duplicates.
 
 A project whose roots and folders it cannot all read gets no rows from it,
 since a folder it could not read may hold an id another folder holds too.
@@ -82,7 +84,8 @@ _LOCK_KEY = advisory_lock_key(b"cowork\0artifact_location_backfill_v1")
 class LocationBackfillSummary:
     #: Ids whose row names their one folder.
     recorded: int = 0
-    #: Ids held by two or more folders of a project, marked conflicted.
+    #: Ids held by two or more folders of a project: marked conflicted, or
+    #: kept at the folder their row names, the others logged as duplicates.
     duplicated: list[str] = field(default_factory=list)
     #: Ids whose row this pass left naming another folder, or conflicted.
     conflicts: int = 0

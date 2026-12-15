@@ -279,14 +279,12 @@ async def test_a_relaunch_names_the_work_items_repositories_and_their_fact_count
 
 @pytest.mark.parametrize(("quitting", "recovery_intent"), [(False, "restore"), (True, "restore"), (True, "resume")],
                          ids=["crash", "graceful-restore", "graceful-resume"])
-async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, monkeypatch, quitting, recovery_intent):
+async def test_hosted_restore_keeps_the_recorded_payer_until_a_personal_process_registers(store, quitting, recovery_intent):
     """A recorded hosted conversation keeps its payer on restore until the user explicitly changes it."""
     async with _client() as client:
         recorded_go(store, pick=PICK.model_copy(update={"launch_mode": "mindshub"}))
         session_id = str(uuid4())
-        with monkeypatch.context() as metered:
-            metered.setattr("cowork.factory.launches.waiting_for_served_model_records", lambda **_: False)
-            launch = await check(client, session_id=session_id)
+        launch = await check(client, session_id=session_id)
         assert launch.status_code == 200, launch.text
         assert (launch.json()["launch_mode"], launch.json()["project_id"]) == ("mindshub", store.project_id)
         agent = Agent(session_id, launch.json()["launch_seq"], str(uuid4()))
@@ -295,13 +293,7 @@ async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, mo
         if quitting:
             await exited(client=client, agent=agent, quitting=True)
         assert hosted_tab(store=store, session_id=session_id).launch_mode == "mindshub"
-        held = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
-        assert (held.status_code, held.json()) == (409, {"detail": "mindshub_cost_records_pending"})
-        assert len(launches_of(store)) == 1
-        # The automatic restore keeps the same conversation and approved billing path.
-        with monkeypatch.context() as metered:
-            metered.setattr("cowork.factory.relaunch.waiting_for_served_model_records", lambda **_: False)
-            restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
+        restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
         assert restored.status_code == 200, restored.text
         data = restored.json()
         assert (data["launch_mode"], data["project_id"], data["harness_session_id"]) == ("mindshub", store.project_id, agent.conversation)
@@ -319,8 +311,6 @@ async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, mo
 
         for payer in ("own_login", "mindshub"):
             assert (await choose(payer, seq, with_proof=False)).status_code == 403
-        retry = await choose("mindshub", seq)
-        assert (retry.status_code, retry.json()) == (409, {"detail": "mindshub_cost_records_pending"})
         selected = await choose("own_login", seq)
         assert (selected.status_code, selected.json()["launch_mode"]) == (200, "own_login")
         seq = selected.json()["launch_seq"]
@@ -328,9 +318,12 @@ async def test_hosted_launch_restore_hold_and_explicit_personal_resume(store, mo
         await exited(client=client, agent=agent, seq=seq, quitting=True, exit_code=None, pid=None)
         assert hosted_tab(store=store, session_id=session_id).launch_mode == "mindshub"
         automatic = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
-        assert (automatic.status_code, automatic.json()) == (409, {"detail": "mindshub_cost_records_pending"})
-        retry = await choose("mindshub", seq)
-        assert (retry.status_code, retry.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        assert automatic.status_code == 200, automatic.text
+        assert (automatic.json()["launch_mode"], automatic.json()["harness_session_id"]) == ("mindshub", agent.conversation)
+        seq = automatic.json()["launch_seq"]
+        await spawned(client=client, agent=agent, seq=seq)
+        if quitting:
+            await exited(client=client, agent=agent, seq=seq, quitting=True)
         personal = await choose("own_login", seq)
         assert personal.status_code == 200, personal.text
         assert (personal.json()["launch_mode"], personal.json()["project_id"]) == ("own_login", store.project_id)

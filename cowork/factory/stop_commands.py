@@ -1,5 +1,6 @@
 """Reserve desktop interrupts in the same transaction that records the user's request."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Self
 from uuid import uuid4
@@ -21,6 +22,7 @@ from cowork.factory.events import (
     StopUpdated,
     StopUpdatedData,
 )
+from cowork.factory.lifecycle_contracts import StopCapability
 from cowork.factory.models import AskRow, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction, launch_for_sequence
@@ -81,7 +83,8 @@ class StopCommand(BaseModel):
     session_id: SessionId
     attempt_id: AttemptId
     harness: StopHarness
-    #: ``wrap_up``: type WRAP_UP_TEXT once instead of a key. Desktop main never gets one for ``codex_engine``.
+    #: ``wrap_up``: type WRAP_UP_TEXT once instead of a key. Desktop main never gets one for ``codex_engine`` or
+    #: ``anton``: the sidecar gives those agents the text itself.
     how: StopHow = "now"
     force: bool
     turn_index: int | None
@@ -122,17 +125,6 @@ class InvalidObservation(Exception):
     """A receipt with a ``reason`` for an attempt that isn't a wrap-up."""
 
 
-class WrapUpUnsupported(Exception):
-    """A Stop (``how`` ``wrap_up``) for an agent that can't write its note."""
-
-
-#: The harnesses whose agents can't write a resume card yet, so they take only Stop now: a single Stop of one gets
-#: ``WRAP_UP_UNSUPPORTED``, and Stop all's wrap-up stops it now.
-_NO_WRAP_UP = frozenset({"anton"})
-#: The 422 detail of a Stop for an agent in ``_NO_WRAP_UP``.
-WRAP_UP_UNSUPPORTED = "wrap_up_unsupported"
-
-
 _PHASE = col(FactorySessionRow.projection)["stop_attempt"]["phase"].as_string()
 _STATE = col(FactorySessionRow.projection)["state"].as_string()
 _ELIGIBLE = ("working", "needs_you", "limit_reached", "waiting_outside", "idle")
@@ -144,11 +136,11 @@ _PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORI
 _CLAIM_TIMEOUT = timedelta(minutes=1)
 
 
-def lifecycle_stop_capability(row: SessionProjection) -> Literal["graceful", "now"] | None:
+def lifecycle_stop_capability(row: SessionProjection) -> StopCapability | None:
     """The default Stop this launch can currently accept from a Close dialog."""
     if row.launch_seq is None or row.awaiting_engine_cancel or row.state not in _ELIGIBLE or row.stop_attempt:
         return None
-    return "now" if row.harness in _NO_WRAP_UP else "graceful"
+    return "graceful"
 
 
 def _expired(row: SessionProjection, at: datetime) -> bool:
@@ -220,11 +212,6 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
     attempt = row.stop_attempt
     force = request is not None and request.force
     how = request.how if request is not None else how
-    if how == "wrap_up" and row.harness in _NO_WRAP_UP:
-        if request is not None:
-            raise WrapUpUnsupported
-        # Stop all stops such an agent now, as Stop now on its row would.
-        how = "now"
     changed = False
     if row.awaiting_engine_cancel:
         # The engine accepted cancellation of this turn. Its event may arrive
@@ -297,10 +284,13 @@ def _prompt_context(*, session: Session, session_id: str) -> TypingReads:
 
 
 def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None, ready_only: bool = False,
-                  how: StopHow = "now", expected_seq: int | None = None) -> StopBatch:
+                  how: StopHow = "now", expected_seq: int | None = None,
+                  agent_warmup: asyncio.Task | None = None) -> StopBatch:
     """A bulk click enumerates every agent of this owner, including coordinators without work items.
 
     A repeated click cannot claim a key twice. Ready polling only takes a write lock when there is work.
+    ``agent_warmup`` is the server's agent runtime start, which an Anton agent's wrap-up turn waits on as every turn
+    does (``anton_wrap_up``).
     """
     agents = select(FactorySessionRow).where(FactorySessionRow.user_id == owner)
     if ready_only:
@@ -339,8 +329,7 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
                     continue
                 capability = lifecycle_stop_capability(projection)
                 original = closed_item.lifecycle_receipt.get("stop_capabilities", {}).get(record.session_id, capability)
-                if (capability is None or original != capability or (capability == "now" and request.how != "now")
-                        or request.force or request.interrupt_pending):
+                if capability is None or original != capability or request.force or request.interrupt_pending:
                     raise LaunchSequenceError(status_code=409, detail="this launch cannot accept the selected Stop")
             command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how,
                                           closed_item=closed_item)
@@ -350,10 +339,26 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
         batch = _batch(session, owner, commands, ready_only=ready_only)
     if changed:
         notifier_for(db_uri=db_uri).publish()
-    # An engine agent has no terminal, so the sidecar gives it its wrap-up text once the claim has committed.
+    # An engine agent and an Anton agent have no terminal, so the sidecar gives each its wrap-up text once the claim
+    # has committed.
+    from cowork.factory.anton_wrap_up import deliver_anton_wrap_ups
     from cowork.factory.engine_wrap_up import deliver_engine_wrap_ups
 
-    return deliver_engine_wrap_ups(db_uri=db_uri, owner=owner, batch=batch)
+    batch = deliver_engine_wrap_ups(db_uri=db_uri, owner=owner, batch=batch)
+    return deliver_anton_wrap_ups(db_uri=db_uri, owner=owner, batch=batch, agent_warmup=agent_warmup)
+
+
+def observe_sidecar_delivery(*, db_uri: str, owner: str, command: StopCommand,
+                             outcome: StopObservationOutcome) -> bool:
+    """Record one receipt for a wrap-up the sidecar delivers itself, as desktop main reports its own. False when the
+    attempt moved on, as when a Stop now replaced it or the agent ended."""
+    try:
+        observe_stop(db_uri=db_uri, owner=owner, observation=StopObservation(
+            session_id=command.session_id, attempt_id=command.attempt_id, outcome=outcome, at=datetime.now(UTC),
+        ))
+    except (NoSuchAgent, StaleObservation):
+        return False
+    return True
 
 
 def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> None:

@@ -36,6 +36,11 @@ STEP_IDS = {
     "Create the ticket": "create_ticket", "Your sign-off": "sign_off", "Find the cause": "find_cause",
     "Plan the fix": "plan_fix", "Read the ask": "read_ask",
 }
+#: The tools the coordinator's skill may name, each one the sidecar serves the coordinator.
+COORDINATOR_TOOLS = {
+    "library_read", "library_write", "session_list", "work_item_list", "work_item_get", "session_propose",
+    "mail_read", "mail_send", "resume_card_write",
+}
 #: The agent skills that run a repository's checks and read its facts first, the Review skills that read them only
 #: after their provisional findings, and the agent skills that run no checks.
 CHECK_RUNNERS = ("start-work", "kickoff-ticket", "find-and-fix")
@@ -137,10 +142,49 @@ def test_older_items_and_the_project_coordinator_have_no_kind_requirement():
 
 def test_the_coordinator_reads_gates_and_only_treats_the_persons_decision_as_approval():
     body = prose("coordinator")
-    assert "gates" in body and "work_item_get" in body and "work_item_note_append" in body
+    assert "gates" in body and "work_item_get" in body
     assert "mail_send" in body and re.search(r"never (use )?sendmessage", body)
     assert re.search(r"peer message[^.]*never grants the user's go", body)
     assert "missing tool" in body and "never substitute a shell command" in body
+
+
+def test_the_coordinator_names_only_tools_the_sidecar_serves_it():
+    from cowork.factory.mcp_tools import TOOLS
+    from tests.factory.test_launch_frame_contract import UNSERVED_TOOLS
+
+    served = {
+        name for name, tool in TOOLS.items()
+        if all(tool.offered_to(flow_agent="coordinator", harness=harness, work_item_id=None)
+               for harness in ("claude_code", "codex_tab"))
+    }
+    assert COORDINATOR_TOOLS <= served
+    # The tool names the skill holds, counting the names the sidecar serves no agent, such as work_item_note_append.
+    named = set(re.findall(r"[a-z]+(?:_[a-z]+)+", prose("coordinator"))) & (set(TOOLS) | set(UNSERVED_TOOLS))
+    assert {"library_read", "library_write", "session_list", "work_item_list"} <= named
+    assert named <= COORDINATOR_TOOLS
+
+
+def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
+    body = prose("coordinator")
+    pages = body[body.index("## project pages"):]
+    assert "never write readme" in pages
+    in_order(pages, "start of each turn", "library_read", "project:state", "project:log", "project:context",
+             "session_list", "notices", "work_item_list")
+    in_order(pages, "close, drop, reopen or hand-off that the log doesn't name", "library_write and kind log",
+             "only the new entry", "short id", "its initiative when context's initiatives section names one",
+             "done, dropped or reopened", "its step and its stop",
+             "cowork dates the entry and puts it on top")
+    # A close with no notice, such as one before this coordinator started, still gets its entry once.
+    in_order(pages, 'work_item_list(state="done")', 'work_item_list(state="dropped")', "against the log",
+             "no notice", "once")
+    in_order(pages, "kind state", "the whole page", "base_version", "one heading per initiative",
+             "initiatives section", '"other"', "what each waits on", "waiting on and decisions",
+             "remove a closed or dropped item", "waits on the user", "findings page")
+    in_order(pages, "repositories section equal to project.repositories from work_item_list", "kind context",
+             "base_version", "rules, people and initiatives come from the user", "only when the user names one",
+             "linear project or repositories", "rules page")
+    in_order(pages, "base_version_stale", "read it again", "apply your change to what it holds now",
+             "save with its new version")
 
 
 @pytest.mark.parametrize("name", STEPS)

@@ -11,21 +11,23 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.measurement_writer import flush_due_requests
 from cowork.factory.otlp_observations import Observation
 from cowork.factory.otlp_store import ingest_logs
+from cowork.factory.records import launch_pick
 from cowork.factory.write_path import dispose_engines
 from tests.factory.test_measurement_timing import when
-from tests.factory.test_session_records import _launch, _turn_ended, _turn_started
+from tests.factory.test_session_records import _launch, _pick, _turn_ended, _turn_started
 
 
-def launch(store, project, second=0, session_id="tab"):
+def launch(store, project, second=0, session_id="tab", launch_mode="own_login"):
     _launch(
         store=store, project=project, session_id=session_id, work_item_id=None,
-        at=when(second), launch_mode="own_login", telemetry="cowork",
+        at=when(second), launch_mode=launch_mode, telemetry="cowork",
+        launch=launch_pick(launched=_pick().model_copy(update={"launch_mode": launch_mode})),
     )
     ((seq,),) = store.rows(sql="SELECT max(seq) FROM factory_events WHERE kind='session.launching' AND session_id=?",
                          parameters=(session_id,))
     return CapabilityRecord("telemetry", session_id, SessionScope(
         db_uri=store.db_uri, user_id="owner", project_id=project, work_item_id=None, harness="claude_code",
-        flow_agent="start_work", launch_mode="own_login", launch_seq=seq,
+        flow_agent="start_work", launch_mode=launch_mode, launch_seq=seq,
     ))
 
 

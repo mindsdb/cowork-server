@@ -47,16 +47,16 @@ def _app_head() -> str:
     return head
 
 
+#: A project's own Library folder's revision, on a branch of its own above the resume preview's ``a6e9c78b1510``.
+LIBRARY_FOLDER_REVISION = "bd938e5909bb"
 #: FACTORY.md's rollback of a project's own Library folder alone: the branch that holds its revision
-#: ``bd938e5909bb``, the joins ``4a0ea1b10325`` and ``87a81208433b`` above it included, down to its parent, the resume
-#: preview's ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings too, and
-#: ``bd938e5909bb@-1`` is an ambiguous walk once a join above it has two parents.
-LIBRARY_FOLDER_ROLLBACK = "bd938e5909bb@a6e9c78b1510"
-#: The head that rollback leaves: the base's own, the start mode's join, which the preceding sidecar starts on.
-LIBRARY_FOLDER_ROLLBACK_HEAD = "f17cfa212d09"
-#: The head FACTORY.md's rollback of the hosted tabs' start mode leaves: the coordinator hand-offs' join, the head of
-#: the sidecar before the start mode.
-START_MODE_ROLLBACK_HEAD = "186f95842523"
+#: ``bd938e5909bb``, the joins ``4a0ea1b10325``, ``87a81208433b`` and ``86bc235751a9`` above it included, down to its
+#: parent, the resume preview's ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings
+#: too, and ``bd938e5909bb@-1`` is an ambiguous walk once a join above it has two parents.
+LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
+#: The head that rollback leaves: the base's own, the join of the Inbox read state and the Claude usage, which the
+#: preceding sidecar starts on.
+LIBRARY_FOLDER_ROLLBACK_HEAD = "f9e99f7715f4"
 
 
 def _factory_heads() -> tuple[str, ...]:
@@ -97,11 +97,13 @@ def _with_ancestors(*, script: ScriptDirectory, revision: str) -> set[str]:
     return found
 
 
-def _heads_without(*, revision: str) -> tuple[str, ...]:
-    """The lineage's heads once ``revision`` and every revision that descends from it are gone, sorted, as a
-    downgrade along ``revision``'s branch below it leaves them."""
+def _heads_without(*revisions: str) -> tuple[str, ...]:
+    """The lineage's heads once each of ``revisions`` and every revision that descends from one are gone, sorted, as
+    downgrades along their branches below them leave them."""
     script = lineage.factory_script()
-    kept = {name for name in _factory_revisions() if revision not in _with_ancestors(script=script, revision=name)}
+    kept = {
+        name for name in _factory_revisions() if not set(revisions) & _with_ancestors(script=script, revision=name)
+    }
     parents = {parent for name in kept for parent in _parents(script=script, revision=name)}
     return tuple(sorted(kept - parents))
 
@@ -989,8 +991,8 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
     ``factory_hosted_tabs.start_permission_mode`` and nothing else, and the next upgrade adds it again, empty, so a
     writer that passed no flag and is in plan mode then goes on in ``default`` after Approve plan. A project's own
     Library folder goes first (``LIBRARY_FOLDER_ROLLBACK``), since its joins build on the start mode's join: without
-    it, the two steps leave the join ``4a0ea1b10325`` as the head, which the sidecar before the start mode refuses.
-    With it, they leave that sidecar's own head, ``START_MODE_ROLLBACK_HEAD``."""
+    it, the two steps leave the join ``4a0ea1b10325`` as a head, which the sidecar before the start mode refuses.
+    With it, they leave only the heads the base's own revisions leave, and none of the Library folder's."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -1011,21 +1013,22 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
             head_columns = tab_columns(connection)
+            every_column = all_columns(connection)
             assert "start_permission_mode" in head_columns
             command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
-            every_column = all_columns(connection)
-            # The start mode revision is a sibling under the joins: a downgrade to it drops only the joins above it,
-            # and then one step down its own branch drops it alone. One step from the head is an "Ambiguous walk".
+            # Remove later revisions before measuring what this one rollback drops.
             command.downgrade(config, "07f2d2869f47")
             assert "07f2d2869f47" in lineage.factory_heads(connection=connection)
+            branch_columns = all_columns(connection)
             command.downgrade(config, "07f2d2869f47@-1")
-            assert lineage.factory_heads(connection=connection) == (START_MODE_ROLLBACK_HEAD,)
-            assert all_columns(connection) == every_column - {("factory_hosted_tabs", "start_permission_mode")}
+            assert lineage.factory_heads(connection=connection) == _heads_without("07f2d2869f47", LIBRARY_FOLDER_REVISION)
+            assert all_columns(connection) == branch_columns - {("factory_hosted_tabs", "start_permission_mode")}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
         with engine.connect() as connection:
             assert lineage.factory_heads(connection=connection) == _factory_heads()
             assert tab_columns(connection) == head_columns
+            assert all_columns(connection) == every_column
     finally:
         engine.dispose()
 
@@ -1035,10 +1038,12 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
 ):
     """Rolling back to the sidecar before the send checks, as FACTORY.md says, goes newest first: a project's own
     Library folder (``LIBRARY_FOLDER_ROLLBACK``), whose revision ``bd938e5909bb`` no later step removes since it is on
-    its own branch, then the hosted tabs' start mode, then the coordinator hand-offs with a downgrade to the repository facts' join ``e97b69664e07``, which
+    its own branch, then the hosted Claude metering revisions, then the hosted tabs' start mode, then the coordinator
+    hand-offs with a downgrade to the repository facts' join ``e97b69664e07``, which
     leaves the send checks' revision ``ef7e5a025404`` in place on its own branch, and last one step down that branch.
-    It ends at ``e97b69664e07`` alone, the head of the sidecar before the send checks, without their seven columns,
-    and the next upgrade adds them again."""
+    It ends at ``e97b69664e07``, the head of the sidecar before the send checks, without their seven columns, beside
+    the Inbox read state's revision ``b4e1d7c2a9f0``, whose join ``f8aac905e9d7`` the downgrade to ``e97b69664e07``
+    removes. The next upgrade adds them again."""
     from alembic import command
     from sqlalchemy import inspect
 
@@ -1064,13 +1069,15 @@ def test_the_send_checks_rollback_after_the_later_revisions_leaves_the_repositor
             every_column = all_columns(connection)
             assert send_checks <= every_column
             command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
+            command.downgrade(config, "c6835d42ea91@a6e9c78b1510")
+            assert lineage.factory_heads(connection=connection) == ("f17cfa212d09", "f8aac905e9d7")
             command.downgrade(config, "07f2d2869f47")
             command.downgrade(config, "07f2d2869f47@-1")
             command.downgrade(config, "e97b69664e07")
             assert "ef7e5a025404" in lineage.factory_heads(connection=connection)
             assert send_checks <= all_columns(connection)
             command.downgrade(config, "ef7e5a025404@-1")
-            assert lineage.factory_heads(connection=connection) == ("e97b69664e07",)
+            assert lineage.factory_heads(connection=connection) == ("b4e1d7c2a9f0", "e97b69664e07")
             assert not send_checks & all_columns(connection)
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1120,7 +1127,8 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files"}
+                               "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
+                               "factory_inbox_read_state", "factory_claude_usage_periods"}
                 | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {"release_attempt_id", "check_due_at"}
 
@@ -1499,6 +1507,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
         "factory_project_library_folders", "library_unlisted_files",
         "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports", "factory_lifecycle_operations",
+        "factory_inbox_read_state",
         "factory_session_rows", "factory_mail", "engine_adapter_cursor", "engine_adapter_windows",
         "factory_library_views", "factory_library_work_item_filters", "factory_agents_views",
         "factory_hosted_tabs", "factory_launch_cancellations", "factory_hosted_exits",
@@ -1509,7 +1518,8 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_request_records", "factory_turn_record_facts", "factory_turn_clocks",
         "factory_pending_claude_observations", "factory_claude_managed_settings",
         "factory_claude_tool_receipts", "factory_claude_unkeyed_tool_counts",
-        "factory_pending_requests", "factory_mindshub_reads", "factory_unclaimed_work", "factory_measurement_gaps",
+        "factory_pending_requests", "factory_mindshub_reads", "factory_claude_usage_periods",
+        "factory_unclaimed_work", "factory_measurement_gaps",
         "factory_measurement_ask_windows", "factory_model_first_use", "factory_measurement_tool_observations",
     }
     assert FactoryModel.metadata is FACTORY_METADATA
@@ -1931,6 +1941,42 @@ def test_code_project_import_uses_the_factory_backup_and_downgrades_alone(factor
     assert code_file.read_bytes() == original
 
 
+def test_claude_proxy_receipt_round_trip_preserves_pending_reads(factory_home):
+    """Upgrade an existing due mark, and roll back only the fields that identify Claude's proxy visit."""
+    receipt_revision = "c6835d42ea91"
+    parent = lineage.factory_script().get_revision(receipt_revision).down_revision
+    _upgrade_store(store=factory_home, revisions=(parent,))
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            # The read mark names an existing session even in a store that predates Claude metering.
+            db.exec_driver_sql("""
+                INSERT INTO factory_session_records
+                    (session_id, schema_version, record_version, started_by, user_id, project_id,
+                     flow_agent, prs, attempt, launch, agent, models, working_seconds, elapsed_seconds,
+                     usd_unpriced_requests, interventions, outcome, outcome_source, started_at, last_activity_at)
+                VALUES ('hosted', 1, 1, 'user', 'user', 'project', 'build', '[]', 1, '{}',
+                        'claude_code', '[]', 0, 0, 0, '{}', 'open', 'none', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """)
+            mark = "SELECT mark_seq, attempts FROM factory_mindshub_reads WHERE session_id = 'hosted'"
+            db.exec_driver_sql("INSERT INTO factory_mindshub_reads (session_id, mark_seq, attempts) VALUES ('hosted', 5, 2)")
+            command.upgrade(config, receipt_revision)
+            receipt = ("SELECT claude_proxy_launch_seq, claude_proxy_account, claude_proxy_org, claude_proxy_origin, "
+                       "claude_proxy_key_digest FROM factory_mindshub_reads WHERE session_id = 'hosted'")
+            assert tuple(db.exec_driver_sql(receipt).one()) == (None,) * 5
+            db.exec_driver_sql("UPDATE factory_mindshub_reads SET claude_proxy_account = 'owner' WHERE session_id = 'hosted'")
+            command.downgrade(config, parent)
+            assert tuple(db.exec_driver_sql(mark).one()) == (5, 2)
+            assert all(not col[1].startswith("claude_proxy_") for col in db.exec_driver_sql("PRAGMA table_info(factory_mindshub_reads)"))
+            command.upgrade(config, receipt_revision)
+            assert tuple(db.exec_driver_sql(receipt).one()) == (None,) * 5
+            assert tuple(db.exec_driver_sql(mark).one()) == (5, 2)
+    finally:
+        engine.dispose()
+
+
 def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_creates_it_empty(factory_home):
     """FACTORY.md's rollback: downgrading the lineage to ``3f6c2a9d8e14`` and then to
     ``3f6c2a9d8e14@-1`` leaves ``825d18dd80a9`` as the one head, drops
@@ -1968,8 +2014,9 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
             assert set(inspect(connection).get_table_names()) == head_tables - {
+                "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                "factory_memory_sources",
+                "factory_memory_sources", "factory_inbox_read_state",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -2021,7 +2068,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                               "factory_memory_sources"} - tray_tables
+                               "factory_memory_sources", "factory_inbox_read_state", "factory_claude_usage_periods"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -2099,7 +2146,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # revision and brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
-                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources",
+                "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_claude_usage_periods",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
@@ -2211,7 +2258,7 @@ def test_the_repository_facts_downgrade_deletes_what_the_code_before_it_cant_par
             # base's head as its parents, so a downgrade along the facts' branch to the standards' revision drops both,
             # with any join above them, such as a75b245539e9, and leaves the other heads.
             command.downgrade(config, "9137e8a10e7d@3c7a9e1d5b20")
-            assert lineage.factory_heads(connection=connection) == _heads_without(revision="9137e8a10e7d")
+            assert lineage.factory_heads(connection=connection) == _heads_without("9137e8a10e7d")
             assert "factory_memory_sources" not in inspect(connection).get_table_names()
             assert connection.exec_driver_sql(
                 "SELECT project_key, slot FROM factory_memory_slot_versions",

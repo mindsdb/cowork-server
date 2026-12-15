@@ -222,6 +222,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/sessions/{session_id}/records", ("DELETE",)): (
         "deletes the person's records, which only the person decides"
     ),
+    ("/api/v1/factory/sessions/{session_id}/picks", ("PUT",)): (
+        "change the model and effort a running agent takes at its next resume"
+    ),
     ("/api/v1/factory/records", ("DELETE",)): "deletes the person's records, which only the person decides",
     ("/api/v1/factory/asks/{ask_id}/undo", ("POST",)): "restore the saved memory from a Factory rule card",
     ("/api/v1/factory/asks/{ask_id}/more-time", ("POST",)): (
@@ -268,6 +271,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "close or drop a selection of the person's work items and authorize cleanup across their repositories"
     ),
     ("/api/v1/factory/work-items/bulk/undo", ("POST",)): "restore the group of work items the person dropped",
+    ("/api/v1/factory/work-items/{work_item_id}/read", ("POST",)): "mark the person's Inbox entry seen",
+    ("/api/v1/factory/inbox/in-view", ("PUT",)): "report which agent pages the person has in view",
+    ("/api/v1/factory/work-items/{work_item_id}/snooze", ("PUT",)): "remind the person about a work item later",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
     ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
@@ -634,6 +640,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/publish/update", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/publish/activate", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}", ("PATCH",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/access", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/republish", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/revisions/{revision_id}/restore", ("POST",)): (

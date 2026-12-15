@@ -11,7 +11,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory import ask_records, contract, hook_inputs, send_record_contracts, tray, tray_contracts
+from cowork.factory import ask_records, contract, hook_inputs, schemas, send_record_contracts, tray, tray_contracts
 from cowork.factory.events import TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 
@@ -61,6 +61,11 @@ def test_the_mirrored_values():
     assert contract.LAUNCH_SEQ_HEADER == "X-Cowork-Launch-Seq"
     assert contract.KNOWN_EXIT_HEADER == "X-Cowork-Known-Exit"
     assert contract.SESSION_RECORDS_PATH == "/api/v1/factory/sessions/{session_id}/records"
+    assert contract.SESSION_PICKS_PATH == "/api/v1/factory/sessions/{session_id}/picks"
+    assert contract.SESSION_PICKS_LOCKED == "picks_locked"
+    assert contract.SESSION_PICKS_EFFORT_REQUIRED == "effort_required"
+    assert list(schemas.SessionPicksWrite.model_fields) == ["model", "effort", "ultracode"]
+    assert list(schemas.SessionPicks.model_fields) == ["model", "effort", "ultracode"]
     assert contract.FACTORY_RECORDS_PATH == "/api/v1/factory/records"
     assert get_args(contract.RecordsDeleteRefusal) == ("agent_running", "unknown_agent")
     assert contract.PENDING_RECORDS_DELETE_MARKER == ".pending-records-delete"
@@ -1025,9 +1030,10 @@ def test_the_coordinator_values():
     assert list(FactoryCoordinatorStartReceipt.model_fields) == ["proposal_ask_id", "name"]
     assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "lifecycle", "replies", "started"]
     assert list(FactoryCoordinatorSession.model_fields) == [
-        "session_id", "name", "state", "launched_at", "launch_seq", "harness",
+        "session_id", "name", "state", "launched_at", "launch_seq", "harness", "launch_mode",
     ]
     assert get_args(FactoryCoordinatorSession.model_fields["harness"].annotation) == ("claude_code", "codex_tab")
+    assert FactoryCoordinatorSession.model_fields["launch_mode"].annotation == contract.LaunchMode | None
     assert list(FactoryCoordinatorReply.model_fields) == ["id", "sender", "subject", "body", "sent_at"]
     assert list(FactoryCoordinatorStart.model_fields) == [
         "ask_id", "flow_agent", "work_item_id", "work_item_title", "started_at",

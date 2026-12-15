@@ -30,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, NotRequired, TypedDict
 from uuid import uuid4
 
-from sqlalchemy import case, func, update
+from sqlalchemy import and_, case, func, or_, update
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -45,6 +45,7 @@ from cowork.factory.session_launches import (
     active_launch_named_in_transaction,
     agent_names,
     another_users_launch_named,
+    coordinator_notice_session_id_in_transaction,
     open_agents,
     open_session_ids_in_transaction,
 )
@@ -63,6 +64,8 @@ MAX_WAIT_SECONDS = 50.0
 READ_ALL_LIMIT = 100
 
 _PEER_KINDS: frozenset[MailKind] = frozenset({"mail", "peer_message"})
+#: The subject of the notice that tells a coordinator which coordinator it replaced (``hand_off_mail``).
+REPLACED_SUBJECT = "replaced"
 
 #: One message as ``mail_read`` returns it. A message another session wrote
 #: also carries ``PEER_SESSION_MESSAGE``'s trust and instruction.
@@ -428,15 +431,35 @@ def write_notice_in_transaction(
     return mail.id
 
 
+def notify_coordinator_in_transaction(
+    *, session: Session, user_id: str, project_id: str, subject: str, body: str,
+) -> str | None:
+    """Write one notice to the project's coordinator, the current one or else the last one that started
+    (``coordinator_notice_session_id_in_transaction``), in the caller's write, and return its id. A project with no
+    such coordinator gets nothing, and the answer is None. ``write_notice``'s rule holds for the words: a
+    caller fills them only with Cowork's own fields, such as a work item's short id, an outcome, an agent's launch
+    name and ``FLOW_AGENT_LABELS``, never a title or any text that a user or an agent wrote."""
+    to_session = coordinator_notice_session_id_in_transaction(session=session, user_id=user_id, project_id=project_id)
+    if to_session is None:
+        return None
+    return write_notice_in_transaction(
+        session=session, user_id=user_id, project_id=project_id, to_session=to_session, subject=subject, body=body,
+    )
+
+
 def hand_off_mail(
     *, session: Session, owner: str, project_id: str, session_id: str, predecessor_id: str, predecessor_name: str,
 ) -> str:
-    """Transfer unread peer messages and leave a quiet receipt in the same write as the switch."""
+    """Transfer unread peer messages and Cowork's unread notices, and leave a quiet receipt, in the same write as
+    the switch. The successor keeps the project's pages, so it reads each close, drop, reopen and hand-off notice
+    the predecessor never read. An earlier replacement's receipt names the predecessor and stays with it."""
     from cowork.factory.mail_wake import refresh_mail
 
     session.execute(update(MailMessage).where(
         MailMessage.user_id == owner, MailMessage.project_id == project_id, MailMessage.to_session == predecessor_id,
-        col(MailMessage.kind).in_(_PEER_KINDS), col(MailMessage.read_at).is_(None),
+        col(MailMessage.read_at).is_(None),
+        or_(col(MailMessage.kind).in_(_PEER_KINDS),
+            and_(MailMessage.kind == "notice", MailMessage.subject != REPLACED_SUBJECT)),
     ).values(
         original_to_session=func.coalesce(MailMessage.original_to_session, MailMessage.to_session),
         prior_wake_session=case((col(MailMessage.announced_at).is_not(None),
@@ -446,7 +469,7 @@ def hand_off_mail(
     for recipient in (predecessor_id, session_id):
         refresh_mail(session=session, session_id=recipient, user_id=owner, project_id=project_id)
     return write_notice_in_transaction(
-        session=session, user_id=owner, project_id=project_id, to_session=session_id, subject="replaced",
+        session=session, user_id=owner, project_id=project_id, to_session=session_id, subject=REPLACED_SUBJECT,
         body=f"You replaced {predecessor_name} (session {predecessor_id}).",
     )
 

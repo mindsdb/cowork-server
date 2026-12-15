@@ -2,12 +2,15 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 
+from cowork.capability_tokens import SessionScope
 from cowork.factory import coordinator_successors, events
+from cowork.factory import work_item_lifecycle as lifecycle
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, HOSTED_TAB_PATH, KNOWN_EXIT_HEADER, LAUNCH_FAILED_PATH,
     REPLACED_SESSION_HEADER, SESSION_END_PATH, SESSION_RESUME_CONFIRM_PATH, SESSION_RESUME_CONTINUATION_PATH,
@@ -16,12 +19,19 @@ from cowork.factory.contract import (
 from cowork.factory.coordinator_successors import replacement_reservation, successor_id
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.library import write_resume_card
+from cowork.factory.lifecycle_contracts import Confirmation
+from cowork.factory.mail import read_mail
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_items import create_work_item, start_work_item
 from cowork.factory.write_path import read_transaction
 from tests.factory.test_codex_tab import CODEX_CONVERSATION, codex_check, codex_spawn, exit_tab
 from tests.factory.test_coordinator import _start
+from tests.factory.test_coordinator_notices import handoff_notice, lifecycle_notice, notices, started_item
+from tests.factory.test_factory_mcp import launch as launch_agent
 from tests.factory.test_hosted_tab_relaunch import Agent, exited, hook_scope, relaunch, seq_headers, spawn_body, spawned, started, worked
 from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, START_HEADERS, _client, check, store  # noqa: F401
 from tests.factory.test_session_resume import preview, write_note
@@ -109,7 +119,8 @@ async def reserve(client, store, body, *, codex=False, trust_step=False):
                              **({"trust_step": True} if trust_step else {}))
     assert checked.status_code == 200, checked.text
     assert checked.json()["start_line"] == body["start_line"]
-    assert (await panel(client, store))["coordinator"]["session_id"] == body["target_session_id"]
+    held = (await panel(client, store))["coordinator"]
+    assert (held["session_id"], held["launch_mode"]) == (body["target_session_id"], None if codex else "own_login")
     assert (await post_review(client, body)).status_code == 409
     return Agent(session_id=new_id, launch_seq=checked.json()["launch_seq"], conversation=str(uuid4()))
 
@@ -117,6 +128,7 @@ async def reserve(client, store, body, *, codex=False, trust_step=False):
 async def assert_published(client, store, old_id, new_id):
     current = await panel(client, store)
     assert current["coordinator"]["session_id"] == new_id and current.get("lifecycle") is None
+    assert current["coordinator"]["launch_mode"] == (None if current["coordinator"]["harness"] == "codex_tab" else "own_login")
     with read_transaction(db_uri=store.db_uri) as session:
         assert successor_id(session=session, owner=OWNER, project_id=store.project_id, session_id=old_id) == new_id
         assert not replacement_reservation(session=session, owner=OWNER, project_id=store.project_id)
@@ -169,6 +181,67 @@ async def test_only_a_confirmed_spawn_takes_the_coordinators_name_and_address(wi
                                    json=spawn)
         assert receipt.status_code == 204 and receipt.headers[REPLACED_SESSION_HEADER] == old_id
     await assert_published(window, store, old_id, new.session_id)
+
+
+def hand_off(store) -> tuple[str, str, str]:
+    """A Build agent's hand-off to Review on a new work item, and the notice it leaves, addressed to no one yet."""
+    built = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                             item=WorkItemCreate(title="Add retry to the sync job", work_kind="docs"))
+    agent = SessionScope(db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=built.id,
+                         harness="claude_code", flow_agent="build", launch_mode="own_login")
+    seq = launch_agent(agent, "build-session", "build-agent").row.seq
+    start_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=built.id, session_id="build-session",
+                    flow_step="build", launch_id="build-agent", start_line="Read the work item")
+    step_done(session_id="build-session", scope=replace(agent, launch_seq=seq),
+              args=StepDoneInput(summary="Built it", next="review"))
+    return handoff_notice("", name="build-agent", item_id=built.id, step="Build", stop="next: Review")
+
+
+def close(store) -> tuple[str, str, str]:
+    """A work item closed as Done, and the notice it leaves, addressed to no one yet."""
+    closed = started_item(store.db_uri, store.project_id)
+    assert lifecycle.transition(db_uri=store.db_uri, owner=OWNER, ids=[closed.id], action="done",
+                                choice=Confirmation()).closed
+    return lifecycle_notice("", closed.id, "closed: Done")
+
+
+def to(session_id: str, *sent: tuple[str, str, str]) -> list[tuple[str, str, str]]:
+    return [(session_id, subject, body) for _, subject, body in sent]
+
+
+async def test_a_replacement_reads_the_notices_its_predecessor_never_read(window, store):
+    body = await reviewed_replacement(window, store)
+    old_id = body["target_session_id"]
+    closed = close(store)
+    new = await reserve(window, store, body)
+    handed = hand_off(store)
+    assert notices(store.db_uri) == to(old_id, closed, handed)
+
+    receipt = await window.put(HOSTED_TAB_PATH.format(session_id=new.session_id), headers=seq_headers(seq=new.launch_seq),
+                               json=spawn_body(agent=new))
+    assert receipt.status_code == 204 and receipt.headers[REPLACED_SESSION_HEADER] == old_id
+    # The successor keeps the project's pages, so it reads both, with the receipt that names its predecessor.
+    coordinator = SessionScope(db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=None,
+                               harness="claude_code", flow_agent="coordinator", launch_mode="own_login",
+                               launch_seq=new.launch_seq)
+    unread = read_mail(scope=coordinator, session_id=new.session_id, unread_only=True, notices_only=True)
+    assert sorted(view["subject"] for view in unread) == sorted([closed[1], handed[1], "replaced"])
+    assert {to_session for to_session, _, _ in notices(store.db_uri)} == {new.session_id}
+
+
+async def test_a_notice_never_goes_to_a_successor_that_waits_for_its_spawn(window, store):
+    body = await reviewed_replacement(window, store)
+    old_id = body["target_session_id"]
+    new = await reserve(window, store, body)
+    ended = await window.post(SESSION_END_PATH.format(session_id=old_id), headers=DESKTOP, json={"ask_ids": []})
+    assert ended.status_code == 204, ended.text
+    # With no coordinator open, the notice goes to the predecessor, the last coordinator that started.
+    closed = close(store)
+    assert notices(store.db_uri) == to(old_id, closed)
+    late = await window.put(HOSTED_TAB_PATH.format(session_id=new.session_id), headers=seq_headers(seq=new.launch_seq),
+                            json=spawn_body(agent=new))
+    assert late.status_code == 404
+    assert notices(store.db_uri) == to(old_id, closed)
 
 
 async def test_fresh_start_recovers_an_expired_reservation_after_ending_its_predecessor(window, store, monkeypatch):

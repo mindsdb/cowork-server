@@ -58,6 +58,7 @@ NOT_ITEM_IDS: dict[tuple[str, str], str] = {}
 #: Columns in a table a later revision creates, so they hold an item's UUID from their first row, with that revision.
 CREATED_AFTER_THE_REKEY = {
     ("factory_memory_sources", "work_item_id"): "9137e8a10e7d",
+    ("factory_inbox_read_state", "entry_key"): "b4e1d7c2a9f0",
 }
 
 REBUILT_TABLES = sorted({table for table, _ in ITEM_KEYS} | {"factory_branch_leases", "factory_work_item_prompts"})

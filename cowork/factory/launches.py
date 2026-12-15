@@ -69,9 +69,8 @@ from cowork.factory.contract import (
     SideloadAnswer,
     StartHarness,
     supports_launch_mode,
-    waiting_for_served_model_records,
 )
-from cowork.factory.coordinator import coordinator_project
+from cowork.factory.coordinator import CoordinatorProject, coordinator_project
 from cowork.factory.coordinator_successors import AbandonedReplacement, replacement_reservation
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -90,6 +89,7 @@ from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
+from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.notifier import notifier_for
@@ -413,8 +413,9 @@ def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
     return "user" if row.start_request_digest is not None or flow_agent == "start_work" else "flow_step"
 
 
-def _coordinator_name(*, session: Session, row: AskRow) -> str:
-    """The coordinator's launch name. Each user runs one coordinator per project."""
+def _coordinator_project(*, session: Session, row: AskRow) -> CoordinatorProject:
+    """The project the coordinator launches for, with the coordinator's launch name: the project's, or for a
+    replacement its predecessor's. Each user runs one coordinator per project."""
     try:
         project = coordinator_project(session=session, project_id=row.project_id)
     except WorkItemProjectNotFound:
@@ -432,15 +433,15 @@ def _coordinator_name(*, session: Session, row: AskRow) -> str:
         if incumbent is None or incumbent.session_id == previous:
             # The predecessor may be stopped with its process already gone. The
             # continuation rechecked its card and state in this transaction.
-            return session.get(FactorySessionRow, previous).projection["name"]
+            return project.model_copy(update={"name": session.get(FactorySessionRow, previous).projection["name"]})
     if incumbent is not None or binding.get("replacement_ask_id"):
         raise GoRefused(status_code=409, detail=COORDINATOR_RUNNING)
-    return project.name
+    return project
 
 
 #: A go check's refusal whose write commits before its caller raises it: the
 #: go's ask closes, or the Start box's card reopens for a changed kind.
-CommittedRefusal = Literal["go_changed", "go_work_item_closed", "mindshub_cost_records_pending", "coordinator_running"]
+CommittedRefusal = Literal["go_changed", "go_work_item_closed", "coordinator_running"]
 
 
 def _first_agent_refused(
@@ -610,12 +611,35 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     return ApprovedLaunch(row=row, pick=pick, item=work_item)
 
 
+class GoWrite(NamedTuple):
+    """The go check's write: its answer, or a first agent's refusal whose write commits, and the project pages a
+    coordinator's go created, which the caller publishes once the write commits (``library.publish_new_pages_after``)."""
+
+    answer: GoCheckAnswer | CommittedRefusal
+    created_page_ids: list[str]
+
+
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
     library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
+    """The go check's write (``go_write_in_transaction``) for a caller that publishes no project pages: a Codex
+    engine session's go, which ``approved_launch`` never lets launch the coordinator, so it creates none."""
+    return go_write_in_transaction(
+        session=session, request=request, memory_md=memory_md, extra_folders=extra_folders,
+        library_folders=library_folders, auto_memory_directory=auto_memory_directory, released_asks=released_asks,
+    ).answer
+
+
+def go_write_in_transaction(
+    *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
+    library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
+) -> GoWrite:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits.
+
+    A coordinator's go gives the project each of its README, Context, State and Log pages that it lacks
+    (``library.create_project_pages_in_transaction``), so a refusal later in this write takes them back with it.
 
     ``auto_memory_directory`` is the Claude Code memory folder the caller read and checked before the write
     (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none.
@@ -628,11 +652,11 @@ def use_go_in_transaction(
 
         if stale_start(session=session, owner=row.user_id, project_id=row.project_id):
             withdraw_in_transaction(session=session, row=row, reason=COORDINATOR_RUNNING)
-            return COORDINATOR_RUNNING
+            return GoWrite(answer=COORDINATOR_RUNNING, created_page_ids=[])
     if work_item is not None:
         refused = _first_agent_refused(session=session, row=row, proposal=proposal, pick=pick, item=work_item)
         if refused is not None:
-            return refused
+            return GoWrite(answer=refused, created_page_ids=[])
         if work_item.state not in ("draft", "in_progress"):
             raise GoRefused(status_code=409, detail="go_work_item_closed")
     redo_of = (row.handoff or {}).get("redo_of")
@@ -658,7 +682,7 @@ def use_go_in_transaction(
             # approval. Commit a fresh opening before refusing that old go.
             if work_item.state == "draft" and work_item.work_kind is not None:
                 reopen_for_kind(session=session, item=work_item)
-                return "go_changed"
+                return GoWrite(answer="go_changed", created_page_ids=[])
             raise GoRefused(status_code=409, detail="go_changed")
         if row.start_opening is None and not is_original_opening(session=session, row=row):
             # Older starts kept the displayed pick only on a reopened proposal.
@@ -666,14 +690,6 @@ def use_go_in_transaction(
     if row.start_opening is not None:
         opening = StartPrefill.model_validate(row.start_opening)
         prefill, prefill_source = opening.prefill, opening.prefill_source
-
-    if waiting_for_served_model_records(mode=pick.launch_mode):
-        if work_item is None:
-            # The coordinator panel opens a fresh ask for its next Start click.
-            withdraw_in_transaction(session=session, row=row, reason="mindshub_cost_records_pending")
-        else:
-            reopen_launch_ask(session=session, row=row, reason="mindshub_cost_records_pending")
-        return "mindshub_cost_records_pending"
 
     continues = None
     if row.note_continuation is not None:
@@ -699,8 +715,14 @@ def use_go_in_transaction(
         if work_item is not None:
             _join(session=session, row=row, work_item=work_item, pick=pick, session_id=request.session_id)
     session.add(row)
+    created_page_ids: list[str] = []
     if work_item is None:
-        name = _coordinator_name(session=session, row=row)
+        project = _coordinator_project(session=session, row=row)
+        name = project.name
+        created_page_ids = create_project_pages_in_transaction(
+            session=session, owner_user_id=row.user_id, project_id=row.project_id, project_label=project.label,
+            at=datetime.now(UTC),
+        )
     else:
         name = unique_launch_name(
             session=session, user_id=row.user_id, project_id=row.project_id,
@@ -759,7 +781,7 @@ def use_go_in_transaction(
             ) from error
         except TeamSourcesUnreadable as error:
             raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
-    return GoCheckAnswer(
+    return GoWrite(answer=GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         project_id=row.project_id if pick.launch_mode == "mindshub" else None,
@@ -770,7 +792,7 @@ def use_go_in_transaction(
         auto_memory_directory=auto_memory_directory if pick.harness == "claude_code" else None,
         extra_folders=extra_folders, library_folders=library_folders, plugin_skills=plugin_skills,
         sideload_locked=locked,
-    )
+    ), created_page_ids=created_page_ids)
 
 
 def read_sideload(*, db_uri: str, user_id: str, project_id: str | None) -> SideloadAnswer:
@@ -786,7 +808,7 @@ def read_sideload(*, db_uri: str, user_id: str, project_id: str | None) -> Sidel
         )
 
 
-def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
+def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterResponse | None = None) -> GoCheckAnswer:
     """The go check: claim the approved opening, record the launch and answer
     its picks in one write. Raises ``GoRefused``, having written nothing,
     otherwise. A hosted hand-off advances its work item when the desktop
@@ -822,16 +844,17 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
     extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
     library_folders = [str(folder) for folder in desktop_library_folders(db_uri=db_uri)]
     released_asks: list[str] = []
-    answer: GoCheckAnswer | CommittedRefusal | None = None
+    written: GoWrite | None = None
 
     def consume() -> None:
-        nonlocal answer
+        nonlocal written
         with write_transaction(db_uri=db_uri) as db:
-            answer = use_go_in_transaction(
+            written = go_write_in_transaction(
                 session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
                 library_folders=library_folders, auto_memory_directory=auto_memory_directory,
                 released_asks=released_asks,
             )
+            # Raised inside the write, so it rolls back, the project pages it created included.
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                 raise GoRefused(status_code=503, detail="go_check_late")
 
@@ -846,15 +869,16 @@ def use_go(*, db_uri: str, request: GoCheckRequest) -> GoCheckAnswer:
                 consume()
     except BaseException:
         # The yes rolled back, so no launch holds the skill snapshot it resolved.
-        if isinstance(answer, GoCheckAnswer):
+        if written is not None and isinstance(written.answer, GoCheckAnswer):
             hosted_skill_runtime().cleanup(request.session_id)
         raise
     if released_asks:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released_asks)
     notifier_for(db_uri=db_uri).publish()
-    if not isinstance(answer, GoCheckAnswer):
-        raise GoRefused(status_code=409, detail=answer)
-    return answer
+    publish_new_pages_after(db_uri=db_uri, page_ids=written.created_page_ids, after_response=after_response)
+    if not isinstance(written.answer, GoCheckAnswer):
+        raise GoRefused(status_code=409, detail=written.answer)
+    return written.answer
 
 
 def fail_launch(
