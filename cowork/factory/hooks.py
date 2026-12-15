@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, perf_counter
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, Request
@@ -27,6 +27,9 @@ from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest
 from cowork.factory.mcp import router as mcp_router
 from cowork.factory.mcp_hooks import router as mcp_hooks_router
 from cowork.streaming.disconnect import DisconnectWatch
+
+if TYPE_CHECKING:
+    from cowork.factory.hook_timings import HookTimingWriter
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +108,7 @@ class HookReceiver:
         self, *, permission_handler: PermissionHandler | None = None,
         consumer: Callable[[ReceivedHook], bool | tuple[bool, HookWait | None]] | None = None,
         admit_feedback: Callable[[ReceivedHook], bool] | None = None,
+        timing_writer: HookTimingWriter | None = None,
     ) -> None:
         self._admit_feedback = admit_feedback
         self._feedback: dict[tuple[str, int], tuple[asyncio.Event, asyncio.Task[None]]] = {}
@@ -120,6 +124,8 @@ class HookReceiver:
         # Only timing data crosses into the summary. Its consumer can drain the
         # samples independently of the adapter and the permission handler.
         self.timings: deque[HookTiming] = deque(maxlen=16_384)
+        #: Keeps each timing in the store after the hook's answer; None keeps them in memory only.
+        self._timing_writer = timing_writer
 
     async def next_hook(self) -> ReceivedHook:
         """Take the oldest admitted, nonduplicate hook across all sessions."""
@@ -178,6 +184,11 @@ class HookReceiver:
             observed.set()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop_timings(self) -> None:
+        """Write the queued timings, for a bounded time, before the store closes."""
+        if self._timing_writer is not None:
+            await self._timing_writer.stop()
 
     async def _drain(self) -> None:
         # Each HTTP request waits for its own write. A bad write leaves the
@@ -300,7 +311,10 @@ class HookReceiver:
 
         # The person can take hours to decide. This records the sidecar's work
         # to validate and queue the hook, independently of that wait.
-        self.timings.append(HookTiming(received_at, payload.hook_event_name, (perf_counter() - started) * 1000))
+        timing = HookTiming(received_at, payload.hook_event_name, (perf_counter() - started) * 1000)
+        self.timings.append(timing)
+        if self._timing_writer is not None:
+            self._timing_writer.record(timing)
         handler = self.permission_handler
         if wait is not None:
             response = _held_answer(wait)
@@ -344,13 +358,19 @@ async def _read_hook_body(request: Request) -> bytearray:
     return body
 
 
-def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None, account_home: Path | None = None) -> FastAPI:
-    """Mount only the private capability routes. Bind this app to the checked Unix socket."""
+def create_hook_app(
+    *, db_uri: str, receiver: HookReceiver | None = None, account_home: Path | None = None, keep_timings: bool = False,
+) -> FastAPI:
+    """Mount only the private capability routes. Bind this app to the checked Unix socket.
+
+    ``keep_timings`` gives the receiver this function makes a writer that keeps
+    each hook's timing in ``db_uri``, whose factory lineage must have run."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     if receiver is None:
         from cowork.factory.claude_hook_adapter import store_hook_with_permissions
         from cowork.factory.claude_mail_feedback import admit_feedback
         from cowork.factory.codex_hook_adapter import store_hook as store_codex_hook
+        from cowork.factory.hook_timings import HookTimingWriter
 
         permissions = ClaudePermissions(db_uri)
 
@@ -359,7 +379,10 @@ def create_hook_app(*, db_uri: str, receiver: HookReceiver | None = None, accoun
                 return store_codex_hook(hook=hook), None
             return store_hook_with_permissions(hook, permissions=permissions)
 
-        receiver = HookReceiver(consumer=store, admit_feedback=admit_feedback)
+        receiver = HookReceiver(
+            consumer=store, admit_feedback=admit_feedback,
+            timing_writer=HookTimingWriter(db_uri=db_uri) if keep_timings else None,
+        )
     hook_receiver = receiver
     app.state.hook_receiver = hook_receiver
     app.add_middleware(SocketCapabilityMiddleware, db_uri=db_uri)

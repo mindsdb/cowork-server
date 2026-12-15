@@ -1803,3 +1803,18 @@ class FactoryPromptSubmission(FactoryModel, table=True):
     at: datetime = Field(sa_type=UTCDateTime)
     prompt: str
     spans: list[dict] = Field(sa_type=sa.JSON)
+
+
+class FactoryHookTimingRow(FactoryModel, table=True):
+    """How long the sidecar took to validate and queue one hook it handled
+    (``cowork.factory.hook_timings``). A row names the hook's event and none
+    of its session, user or text, so it outlives a records delete."""
+
+    __tablename__ = "factory_hook_timings"
+    __table_args__ = (sa.CheckConstraint("handling_ms >= 0", name="ck_factory_hook_timings_handling_ms"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    received_at: datetime = Field(sa_type=UTCDateTime, index=True)  # type: ignore[call-overload]
+    #: The hook's event name, such as ``PostToolUse``.
+    kind: str
+    handling_ms: float

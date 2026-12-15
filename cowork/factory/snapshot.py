@@ -571,6 +571,7 @@ def _read_snapshot(
         rows = read_session_rows(session=session)
         owed = start_lines_owed_in_transaction(session=session, rows=rows)
         pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
+        costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch,
             open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
@@ -585,8 +586,11 @@ def _read_snapshot(
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),
             unread=read_unread(session=session, user_id=owner_user_id) if owner_user_id is not None else [],
-            session_costs=read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id),
-            today=read_today(session=session, owner_user_id=owner_user_id, since=local_midnight(now=now)),
+            session_costs=costs,
+            today=read_today(
+                session=session, owner_user_id=owner_user_id, since=local_midnight(now=now),
+                agents_without_cost=sum(cost.cost_unavailable for cost in costs),
+            ),
         )
 
 

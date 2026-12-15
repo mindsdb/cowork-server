@@ -10,7 +10,8 @@ import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory import measurement_rollup_tables as tables
-from cowork.factory.models import FactoryEventRow, FactoryRequestRecordRow, FactorySessionRecordRow, MeasurementClock
+from cowork.factory.coverage import TELEMETRY_OFF, telemetry_states
+from cowork.factory.models import FactoryRequestRecordRow, FactorySessionRecordRow, MeasurementClock
 from cowork.factory.schemas import SessionCost, TodayTotals
 from cowork.factory.session_state import SessionRow
 
@@ -45,26 +46,26 @@ def _served_by(*, session: Session) -> dict[str, list[str]]:
     }
 
 
-def read_session_costs(*, session: Session, rows: list[SessionRow], owner_user_id: str | None) -> list[SessionCost]:
+def read_session_costs(
+    *, session: Session, rows: list[SessionRow], owner_user_id: str | None, now: datetime,
+) -> list[SessionCost]:
     """The cost of each of ``rows``' agents that ``owner_user_id`` launched and
     that has a run rollup, which every session record gets at its launch. As
     with ``read_today``, another owner's agents carry none, and without an
-    owner no agent does."""
+    owner no agent does.
+
+    An agent's cost is unavailable while its telemetry state at ``now``
+    (``coverage.telemetry_states``) is off or not arriving, or while its row's
+    ``watch_codes`` hold ``cost_unavailable``."""
     if owner_user_id is None:
         return []
-    runs, event, record = tables.runs, FactoryEventRow, FactorySessionRecordRow
-    user_exporter = sa.exists().where(
-        col(event.session_id) == runs.c.session_id,
-        event.kind == "session.launching",
-        event.source == "launcher",
-        col(event.data)["telemetry"].as_string() == "user_exporter",
-    )
+    runs, record = tables.runs, FactorySessionRecordRow
     totals = {
         total.session_id: total
         for total in session.execute(
             sa.select(
                 runs.c.session_id, runs.c.usd_priced, runs.c.unpriced_requests, runs.c.usd_list,
-                runs.c.working_seconds, user_exporter.label("user_exporter"),
+                runs.c.working_seconds,
             )
             .select_from(runs)
             .join(record, col(record.session_id) == runs.c.session_id)
@@ -72,6 +73,7 @@ def read_session_costs(*, session: Session, rows: list[SessionRow], owner_user_i
         ).all()
     }
     served_by = _served_by(session=session)
+    states = telemetry_states(session=session, session_ids=list(totals), now=now)
     costs = []
     for row in rows:
         total = totals.get(row.session_id)
@@ -81,12 +83,15 @@ def read_session_costs(*, session: Session, rows: list[SessionRow], owner_user_i
             session_id=row.session_id, usd_priced=total.usd_priced, unpriced_requests=total.unpriced_requests,
             usd_list=total.usd_list, working_seconds=total.working_seconds,
             served_by=served_by.get(row.session_id, []),
-            cost_unavailable=bool(total.user_exporter) or "cost_unavailable" in row.watch_codes,
+            cost_unavailable=states.get(row.session_id) in TELEMETRY_OFF
+            or "cost_unavailable" in row.watch_codes,
         ))
     return costs
 
 
-def read_today(*, session: Session, owner_user_id: str | None, since: datetime) -> TodayTotals:
+def read_today(
+    *, session: Session, owner_user_id: str | None, since: datetime, agents_without_cost: int,
+) -> TodayTotals:
     """The owner's agents' cost by each request's start, and their working
     time by each turn's start, from ``since`` on.
 
@@ -96,6 +101,8 @@ def read_today(*, session: Session, owner_user_id: str | None, since: datetime) 
     turns began after ``since`` its time here equals its ``working_seconds``
     in ``session_costs``. A turn with no clock holds no working time
     (``measurement_intervals.claim`` credits none), so the join drops nothing.
+    ``agents_without_cost`` is the count of ``read_session_costs``' agents whose
+    cost is unavailable, which the total names beside its sum.
     """
     if owner_user_id is None:
         return TodayTotals(since=since)
@@ -114,4 +121,7 @@ def read_today(*, session: Session, owner_user_id: str | None, since: datetime) 
         .join(record, col(record.session_id) == turns.c.session_id)
         .where(record.user_id == owner_user_id, col(clock.began_at) >= since)
     ).scalar_one()
-    return TodayTotals(since=since, usd_priced=usd_priced, unpriced_requests=requests - priced, working_seconds=working)
+    return TodayTotals(
+        since=since, usd_priced=usd_priced, unpriced_requests=requests - priced, working_seconds=working,
+        agents_without_cost=agents_without_cost,
+    )

@@ -1,6 +1,5 @@
-"""The coverage route's body, fixed before the route exists so Factory health
-and the route read one shape. cowork's
-src/renderer/cowork/factory/health/coverage.ts mirrors these values."""
+"""The coverage route's body, so Factory health and the route read one shape.
+cowork's src/renderer/cowork/factory/health/coverage.ts mirrors these values."""
 
 from __future__ import annotations
 
@@ -33,6 +32,7 @@ def test_the_mirrored_literals_and_path_hold_their_values():
     )
     assert get_args(schemas.EngineerHarness) == ("claude_code", "codex", "anton")
     assert schemas.EngineerCount.model_fields["harness"].annotation == schemas.EngineerHarness
+    assert get_args(schemas.AntonPayer) == ("mindshub",)
 
 
 def test_a_full_body_round_trips():
@@ -48,6 +48,9 @@ def test_a_full_body_round_trips():
                 "turns_with_requests": 0,
                 "incomplete_turns": 1,
                 "requests_by_maker": {},
+                "priced_requests": 0,
+                "unpriced_requests_by_reason": {},
+                "anton_requests_by_payer": {},
             },
             {
                 "agent": "claude_code",
@@ -59,6 +62,23 @@ def test_a_full_body_round_trips():
                 "turns_with_requests": 10,
                 "incomplete_turns": 0,
                 "requests_by_maker": {"session": 31, "subagent": 6},
+                "priced_requests": 35,
+                "unpriced_requests_by_reason": {"no_row": 1, "fast_tier": 1},
+                "anton_requests_by_payer": {},
+            },
+            {
+                "agent": "anton",
+                "launch_path": "anton",
+                "harness_version": None,
+                "user_id": "user-1",
+                "source": "anton",
+                "turns": 2,
+                "turns_with_requests": 2,
+                "incomplete_turns": 0,
+                "requests_by_maker": {"session": 3},
+                "priced_requests": 3,
+                "unpriced_requests_by_reason": {},
+                "anton_requests_by_payer": {"mindshub": 3},
             },
         ],
         "engineers": [{"harness": "codex", "engineers": 1, "per_path": {"codex_engine": 1, "codex_tab": 0}}],
@@ -66,6 +86,13 @@ def test_a_full_body_round_trips():
     }
 
     assert schemas.FactoryCoverage.model_validate(body).model_dump(mode="json") == body
+
+
+def test_an_unknown_unpriced_reason_or_payer_is_refused():
+    with pytest.raises(ValidationError):
+        _group(turns=0, turns_with_requests=0, incomplete_turns=0, unpriced_requests_by_reason={"free": 1})
+    with pytest.raises(ValidationError):
+        _group(turns=0, turns_with_requests=0, incomplete_turns=0, anton_requests_by_payer={"own_key": 1})
 
 
 def test_an_empty_body_reads_as_no_groups():
