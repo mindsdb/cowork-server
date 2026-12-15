@@ -31,9 +31,13 @@ def canonical_model_id(model: str) -> str:
 
 
 def refuse_router_model(model: str | None, routers: Collection[str]) -> None:
-    """Raise ValueError for a router model (Auto): Code runs one fixed model."""
-    if model and model in routers:
-        raise ValueError(f"{model} picks a model per request, so Code can't run on it. Choose a fixed model.")
+    """Raise ValueError for a router model (Auto), with or without ``latest:``: Code runs one fixed model."""
+    bare = model.removeprefix("latest:") if model else model
+    if bare and bare in routers:
+        raise ValueError(
+            f"{bare} picks a model per request, so Code can't run on it. "
+            "Choose a fixed model for the task, its project or Code's model in Settings."
+        )
 
 
 def _valid_environment_name(name: str) -> bool:

@@ -695,6 +695,17 @@ def test_refuse_router_model_names_only_routers():
     refuse_router_model("gpt", frozenset({AUTO}))
     refuse_router_model(AUTO, frozenset())
     refuse_router_model(None, frozenset({AUTO}))
+    with pytest.raises(ValueError, match="Code can't run on it"):
+        refuse_router_model(f"latest:{AUTO}", frozenset({AUTO}))
+
+
+def test_a_router_only_the_cached_listing_names_is_refused_for_code(session, monkeypatch):
+    from fastapi import HTTPException
+
+    # Nothing stored yet: the cached listing alone marks `auto` as a router.
+    monkeypatch.setattr(providers, "cached_minds_models", lambda *a, **k: _listing_with_router())
+    with pytest.raises(HTTPException):
+        asyncio.run(ep._reject_router_for_code(LOCAL_SCOPE, {"coding_agent_model": AUTO}))
 
 
 @pytest.fixture()

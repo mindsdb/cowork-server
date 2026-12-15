@@ -31,13 +31,13 @@ from cowork.api.v1.permissions import (
     WindowProof,
     require,
 )
+from cowork.coding.project_models import canonical_model_id, refuse_router_model
 from cowork.common.paths import cowork_home
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
 from cowork.db.units import run_db
 from cowork.handlers.jev_route import is_web_address
 from cowork.principal import Principal, caller_bearer, can_manage_org, get_principal
-from cowork.coding.project_models import canonical_model_id, refuse_router_model
 from cowork.schemas.base import CamelRequest
 from cowork.schemas.settings import (
     ProviderPingResponse,
