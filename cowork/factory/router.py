@@ -96,6 +96,7 @@ from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkI
 from cowork.factory.work_items import (
     PrFixNeedsStart, RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item,
 )
+from cowork.factory.worktree_file_routes import router as worktree_file_router
 from cowork.factory.worktree_folder_routes import router as worktree_folder_router
 from cowork.factory.worktree_routes import router as worktree_router
 from cowork.services.projects import ProjectNotFoundError
@@ -128,6 +129,7 @@ router.include_router(session_end_router)
 router.include_router(session_resume_router)
 router.include_router(agent_view_router)
 router.include_router(records_delete_router)
+router.include_router(worktree_file_router)
 router.include_router(work_item_event_router)
 router.include_router(next_agent_router)
 router.include_router(repository_memory_router)

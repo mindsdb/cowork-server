@@ -63,7 +63,9 @@ from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.launch_frame import agent_frame
 from cowork.factory.library import write_page
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryWorkItemRow
+from cowork.factory.models import (
+    AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow,
+)
 from cowork.factory.records import (
     LibraryUpdateSessionRecord,
     NextAgentSessionRecord,
@@ -683,6 +685,45 @@ async def test_a_failed_launch_reopens_the_go_and_a_retry_answers_yes(store, rea
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
     assert item.state == "in_progress" and item.session_ids == [first, second]
     assert [(prompt.text, prompt.session_id) for prompt in item.prompts] == [(START_LINE, first), (START_LINE + " again", second)]
+
+
+@pytest.mark.parametrize("reason", ["go_check_unanswered", "spawn_failed"])
+async def test_a_failed_launch_keeps_the_go_answered_once_its_item_closed(store, reason):
+    """The work item closed while its agent was starting, so no go on it can start again: the failure ends the launch
+    and binds its cancellation, and the go's ask stays answered rather than reopening a Start the item can't take."""
+    recorded_go(store)
+    session = _session()
+    async with _client() as client:
+        assert (await check(client, session_id=session)).status_code == 200
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get(FactoryWorkItemRow, store.work_item_id).state = "dropped"
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=session), headers=DESKTOP, json={"reason": reason})
+        assert failed.status_code == 204
+    row = stored_ask(store)
+    assert (row.state, row.launch_session_id) == ("answered", session)
+    snapshot = read_factory_state(db_uri=store.db_uri)
+    assert [ask.ask_id for ask in snapshot.open_asks] == []
+    (agent,) = snapshot.sessions
+    assert (agent.session_id, agent.state) == (session, "failed")
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.get(FactoryLaunchCancellation, session).ask_id == ASK
+
+
+@pytest.mark.parametrize("state", ["draft", "done", "dropped", "combined"])
+async def test_a_lost_checks_fence_reopens_the_go_only_while_its_item_is_open(store, state):
+    """A fence for a go check that never answered binds its cancellation whatever the item's state. The go's ask
+    reopens for a new click on an open item and stays answered on a closed one."""
+    recorded_go(store)
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).state = state
+    attempt = _session()
+    async with _client() as client:
+        fence = await client.post(LAUNCH_FAILED_PATH.format(session_id=attempt), headers=DESKTOP,
+                                  json={"reason": "go_check_unanswered", "ask_id": ASK})
+    assert fence.status_code == 204
+    assert stored_ask(store).state == ("open" if state == "draft" else "answered")
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.get(FactoryLaunchCancellation, attempt).ask_id == ASK
 
 
 async def test_a_launch_failure_after_a_hook_ended_the_session_is_404(store):

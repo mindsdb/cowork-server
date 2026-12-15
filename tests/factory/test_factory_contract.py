@@ -38,6 +38,8 @@ def test_the_mirrored_values():
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
     assert contract.SESSION_CLOSE_CHECK_PATH == "/api/v1/factory/sessions/{session_id}/close-check"
     assert contract.SESSION_CLOSE_KEEP_PATH == "/api/v1/factory/sessions/{session_id}/close-request/keep"
+    assert contract.SESSION_WORKTREE_FILE_PATH == "/api/v1/factory/sessions/{session_id}/worktree-file"
+    assert contract.WORKTREE_FILE_NOT_FOUND == "worktree_file_not_found"
     assert contract.FACTORY_NOTIFIER_CURSOR_PATH == "/api/v1/factory/notifier/cursor"
     assert list(contract.NotifierCursor.model_fields) == ["epoch", "last_notified_seq"]
     assert contract.REPLACED_SESSION_HEADER == "X-Factory-Replaced-Session"
@@ -74,6 +76,20 @@ def test_the_change_card_values():
     assert contract.WORK_ITEM_CHANGE_REFUSALS == ("work_kind_fixed", "combine_unavailable", "split_unavailable")
     assert contract.CARD_CHANGED == "card_changed"
     assert contract.WORK_ITEM_CHANGES_PER_CARD == 20
+
+
+def test_the_mirrored_anton_refusal_values():
+    """The go check's and prepare's Anton refusals, which cowork's src/shared/factory-contract.ts reads under the
+    same names."""
+    from cowork.factory import anton_launch
+
+    assert anton_launch.ANTON_INSTALLED_HEADER == "X-Cowork-Anton-Installed"
+    assert anton_launch.ANTON_REQUIRED_HEADER == "X-Cowork-Anton-Required"
+    assert anton_launch.ANTON_PROBLEM_HEADER == "X-Cowork-Anton-Problem"
+    assert get_args(anton_launch.AntonProblem) == ("not_installed", "too_old", "missing_support")
+    assert anton_launch.ANTON_START_UNCONFIRMED == "anton_start_unconfirmed"
+    # The go check answers it with 503, so it is no GoRefusal, which desktop main reads from a 404 or 409.
+    assert anton_launch.ANTON_START_UNCONFIRMED not in get_args(contract.GoRefusal)
 
 
 def test_every_save_refusal_has_its_status():
@@ -667,7 +683,9 @@ def test_the_launch_routes_and_codes():
     assert contract.SESSION_END_PATH == "/api/v1/factory/sessions/{session_id}/end"
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_auto_skips_asks", "go_unsupported", "go_invalid_origin",
-        "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "engine_worktree_not_ready",
+        "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "anton_too_old",
+        "anton_git_source_unwritable", "anton_port_name_not_supported", "anton_worktree_not_ready",
+        "anton_start_failed", "engine_worktree_not_ready",
         "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
         "mindshub_cost_records_pending", "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable",
     )

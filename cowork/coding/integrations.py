@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import re
 import socket
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Callable
@@ -47,6 +48,38 @@ from cowork.services.connectors.developer_validation import (
 
 def code_provider_mcp_url(provider: str) -> str | None:
     return mcp_server_url(provider) if provider in {"github", "linear"} else None
+
+
+#: Where a GitHub or Linear connection keeps its credential, in the order the
+#: provider tools read them. The first one set is the bearer the provider's
+#: API and its hosted MCP server take.
+CREDENTIAL_FIELDS: dict[str, tuple[str, ...]] = {
+    "github": ("access_token", "personal_access_token", "token", "api_key"),
+    "linear": ("access_token", "api_key", "token"),
+}
+
+
+def credential_field(*, provider: str, fields: Mapping[str, Any]) -> str | None:
+    """The name of the field that holds a GitHub or Linear connection's
+    credential (CREDENTIAL_FIELDS), or None when the connection holds none."""
+    return next((name for name in CREDENTIAL_FIELDS[provider] if isinstance(fields.get(name), str) and fields[name]), None)
+
+
+def github_base_url(*, fields: Mapping[str, Any]) -> str:
+    """A GitHub connection's base URL, github.com when it names none."""
+    return str(fields.get("base_url") or fields.get("url") or "https://github.com").rstrip("/")
+
+
+def github_host(*, fields: Mapping[str, Any]) -> str | None:
+    """The host of a GitHub connection's base URL, or None when that isn't a
+    valid HTTPS URL. Any host but github.com is a GitHub Enterprise Server,
+    which has no hosted MCP server."""
+    try:
+        parsed = urlparse(github_base_url(fields=fields))
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").casefold()
+    return host if parsed.scheme == "https" and host else None
 
 
 class DeveloperRequestRefused(WorkspaceError):
@@ -152,7 +185,7 @@ class DeveloperIntegrationService:
         """The credential for the provider's own hosted MCP server, or None when it cannot reach one."""
         _, fields = self._connection(project, connection.provider, connection.name)
         if connection.provider == "linear":
-            return self._secret(fields, "access_token", "api_key", "token")
+            return self._secret(fields, *CREDENTIAL_FIELDS["linear"])
         if connection.provider == "github":
             _, token, host = self._github_credentials(fields)
             # GitHub hosts its server for github.com only, not Enterprise Server.
@@ -818,15 +851,14 @@ class DeveloperIntegrationService:
         raise WorkspaceError("This connection is missing its authentication credential; reconnect it")
 
     def _github_credentials(self, fields: dict[str, Any]) -> tuple[str, str, str]:
-        base = str(fields.get("base_url") or fields.get("url") or "https://github.com").rstrip("/")
-        parsed = urlparse(base)
-        host = (parsed.hostname or "").casefold()
-        if parsed.scheme != "https" or not host:
+        base = github_base_url(fields=fields)
+        host = github_host(fields=fields)
+        if host is None:
             raise WorkspaceError("The GitHub connection URL must be a valid HTTPS URL; reconnect it")
         if host != "github.com":
             self._egress.pin(host)
         api = "https://api.github.com" if base == "https://github.com" else f"{base}/api/v3"
-        token = self._secret(fields, "access_token", "personal_access_token", "token", "api_key")
+        token = self._secret(fields, *CREDENTIAL_FIELDS["github"])
         return api, token, host
 
     @staticmethod

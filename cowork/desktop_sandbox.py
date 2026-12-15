@@ -124,7 +124,8 @@ def _runtime_dirs() -> list[Path]:
 
 
 def build_seatbelt_sandbox(
-    *, project_dir: Path, read_only_dirs: Iterable[Path] = (), attachment_dirs: Iterable[Path] = ()
+    *, project_dir: Path, read_only_dirs: Iterable[Path] = (), attachment_dirs: Iterable[Path] = (),
+    worktree_dirs: tuple[Path, ...] = (),
 ) -> SeatbeltSandbox | None:
     """The sandbox one session's agent code runs under, or None when it is off.
 
@@ -159,6 +160,7 @@ def build_seatbelt_sandbox(
         denied_roots=tuple(denied),
         read_only_dirs=tuple(read_only),
         attachment_dirs=tuple(attachments),
+        **({"worktree_dirs": worktree_dirs} if worktree_dirs else {}),
     )
 
 

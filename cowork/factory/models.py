@@ -231,7 +231,7 @@ class FactoryEventRow(FactoryModel, table=True):
     source_event_id: str | None = Field(default=None, max_length=512)
     prompt_id: str | None = Field(default=None, max_length=255)
     data: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
-    #: On hosted launcher events, the digest of bundle.json, or "" for an intentional launch without
+    #: On hosted or Anton launcher events, the digest of bundle.json, or "" for an intentional launch without
     #: project skills. Earlier events carry no receipt. This stays out of the public event data.
     skill_bundle_digest: str | None = Field(default=None, max_length=64, exclude=True)
     #: Work item fields the stream could only preview, or the fields of a ``turn.started``, ``turn.ended`` or

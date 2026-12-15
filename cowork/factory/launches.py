@@ -113,6 +113,7 @@ from cowork.factory.start_box import (
     NotStarted,
     coordinator_proposal_starts,
     first_agent_may_start,
+    go_item_closed,
     notify_proposer_in_transaction,
 )
 from cowork.factory.starter_skills import AGENT_SKILLS, launch_skills_instruction
@@ -137,12 +138,14 @@ logger = logging.getLogger(__name__)
 
 
 class GoRefused(Exception):
-    """The go check's no. ``detail`` is the contract's ``GoRefusal``, or
-    another code for a request desktop main should never send. ``headers``
-    go on the answer, as ``skill_refusal_headers`` for ``skill_unavailable``."""
+    """The go check's no. ``detail`` is the contract's ``GoRefusal``, a 503's
+    ``go_check_late`` or ``anton_start_unconfirmed``, or another code for a
+    request desktop main should never send. ``headers`` go on the answer, as
+    ``skill_refusal_headers`` for ``skill_unavailable``."""
 
     def __init__(
-        self, *, status_code: int, detail: GoRefusal | Literal["session_launched", "work_item_not_found", "go_check_late"],
+        self, *, status_code: int,
+        detail: GoRefusal | Literal["session_launched", "work_item_not_found", "go_check_late", "anton_start_unconfirmed"],
         headers: dict[str, str] | None = None,
     ):
         self.status_code = status_code
@@ -675,7 +678,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
         proposal = Proposal.model_validate(row.proposal)
         if not _checkouts_ready(proposal, work_item):
             raise CheckoutChanged(row.opened_seq)
-    if row.handoff is not None or pick.harness == "codex_engine":
+    if row.handoff is not None or pick.harness in ("codex_engine", "anton"):
         from cowork.factory.worktrees import worktree_role_supported
 
         if not worktree_role_supported(flow_agent=pick.flow_agent):
@@ -884,6 +887,7 @@ def go_write_in_transaction(
     launched = append_in_transaction(session=session, event=SessionLaunching(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
+        harness_session_id=request.session_id if pick.harness == "anton" else None,
     ))
     if pick.harness in HOSTED_HARNESSES:
         launched.row.skill_bundle_digest = bundle_digest
@@ -1003,8 +1007,9 @@ def fail_launch(
     abandoned_replacement: bool = False,
 ) -> None:
     """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
-    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A hosted
-    launch's skill snapshot goes once the cancellation commits, since every relaunch of a cancelled launch
+    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A go whose
+    work item is gone or closed (``go_item_closed``) keeps its answered ask, since no go on that item can start. A
+    hosted or Anton launch's skill snapshot goes once the cancellation commits, since every relaunch of a cancelled launch
     refuses (``relaunch._relaunch_in_transaction``).
 
     ``harnesses`` names the harnesses the caller launches: the launch-failed route's hosted tabs by default,
@@ -1018,7 +1023,7 @@ def fail_launch(
             # This cancellation is already durable. A retry can finish disk cleanup
             # if the sidecar quit after committing the cancellation.
             latest = last_launch_state_in_transaction(session=db, session_id=session_id)
-            if latest and latest[0].harness in HOSTED_HARNESSES and latest[0].harness in harnesses:
+            if latest and latest[0].harness in (*HOSTED_HARNESSES, "anton") and latest[0].harness in harnesses:
                 remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)
             return
 
@@ -1038,12 +1043,21 @@ def fail_launch(
                 reopen = review is not None and review.state == "open"
             elif not active or db.get(FactoryHostedTab, session_id) is not None or db.get(FactoryHostedExit, session_id) is not None:
                 raise LaunchNotFound(session_id)
-            # Hosted snapshots belong to the launch. An engine snapshot belongs to its Code task.
-            snapshot_owned = launch.harness in HOSTED_HARNESSES
+            if launch.harness == "anton" and reason == "go_check_unanswered":
+                # A check that already committed owns the first turn. A lost HTTP answer
+                # must not turn that launch into a second chat or release its folders.
+                return
+            # An engine snapshot belongs to its Code task.
+            snapshot_owned = launch.harness in (*HOSTED_HARNESSES, "anton")
             if go.handoff is not None:
                 from cowork.factory.handoffs import current_flow_session
 
                 item = get_work_item_in_transaction(session=db, owner_user_id=go.user_id, work_item_id=go.work_item_id)
+                if launch.harness == "anton" and go.go_used_at is None:
+                    # Anton advanced the role when it bound the chat. Its first question
+                    # failed, so restore that handoff in the same write that reopens it.
+                    go.go_used_at = launch.at
+                    db.flush()
                 current = current_flow_session(session=db, item=item)
                 pending = go.go_used_at is None
                 reopen = item.state == "in_progress" and current == (go.session_id if pending else session_id)
@@ -1058,6 +1072,10 @@ def fail_launch(
                     col(AskRow.handoff).is_not(None), AskRow.state == "open",
                 )).all():
                     finish_in_transaction(session=db, row=dependent, state="withdrawn", source="sidecar", reason=reason)
+            if launch.harness == "anton":
+                from cowork.factory.anton_launch import discard_empty_anton_chat
+
+                discard_empty_anton_chat(session=db, session_id=session_id)
             append_in_transaction(session=db, event=SessionEnded(
                 user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
                 work_item_id=launch.work_item_id, harness=launch.harness, source="launcher",
@@ -1079,7 +1097,8 @@ def fail_launch(
             withdraw_in_transaction(session=db, row=go, reason=reason)
             go.launch_session_id = None
         if (reopen and go.state == "answered" and go.decision == GO_DECISION and go.launch_session_id in (None, session_id)
-                and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)):
+                and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)
+                and not go_item_closed(session=db, row=go)):
             proposal = proposal_of(row=go)
             if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
