@@ -23,6 +23,7 @@ from cowork import app_secret
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.factory.ask_answers import AskError
+from cowork.factory.auto_mode import AUTO_DECLINED
 from cowork.factory.branch_names import is_valid_prefix, normalize_prefix, proposed_name
 from cowork.factory.branch_prefix import read_branch_prefix, save_branch_prefix, stored_branch_prefix
 from cowork.factory.contract import ASK_ID_MAX_CHARS
@@ -96,6 +97,12 @@ class AskChangedRefusal(BaseModel):
 
 class WorktreeUnavailableRefusal(BaseModel):
     error: Literal["code_worktree_unavailable"]
+
+
+class AutoDeclinedRefusal(BaseModel):
+    """Auto's start of an ask its rules don't cover, which waits on the user's Start (``cowork.factory.auto_mode``)."""
+
+    error: Literal["auto_declined"]
 
 
 class NoRepositoryRefusal(BaseModel):
@@ -182,7 +189,7 @@ async def post_branch_check(
 @router.post(
     "/work-items/{work_item_id}/branch", dependencies=_GIT_ROUTE, response_model=BranchResult,
     responses={
-        404: {"model": BranchRefusal}, 409: {"model": BranchBlockedRefusal | NoRepositoryRefusal | AskChangedRefusal | WorktreeUnavailableRefusal},
+        404: {"model": BranchRefusal}, 409: {"model": BranchBlockedRefusal | NoRepositoryRefusal | AskChangedRefusal | WorktreeUnavailableRefusal | AutoDeclinedRefusal},
         422: {"model": BranchRefusal}, 503: {"model": GitFailedRefusal},
     },
 )
@@ -205,7 +212,7 @@ async def post_branch(
     except AskError as error:
         reason = error.body.get("reason")
         return JSONResponse(status_code=error.status_code, content={
-            "error": "code_worktree_unavailable" if reason == "code_worktree_unavailable" else "ask_changed",
+            "error": reason if reason in ("code_worktree_unavailable", AUTO_DECLINED) else "ask_changed",
         })
     except AskChanged:
         return JSONResponse(status_code=409, content=AskChangedRefusal(error="ask_changed").model_dump())

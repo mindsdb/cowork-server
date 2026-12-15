@@ -29,6 +29,7 @@ from cowork.factory.models import (
     FactoryRequestRecordRow,
     FactorySessionRecordRow,
     FactoryTurnRecordDataRow,
+    FactoryTurnRecordRow,
     FactoryWorkItemMember,
     FactoryWorkItemRow,
     MeasurementClock,
@@ -659,7 +660,7 @@ def _slices(session: Session, scope: dict) -> list[Slice]:
     return [_dimension(Slice, row) for row in session.execute(query).mappings()]
 
 
-def _unattributed_during(*, session: Session, turn: FactoryTurnRecordDataRow) -> bool:
+def _unattributed_during(*, session: Session, turn: FactoryTurnRecordRow) -> bool:
     """An unattributed attempt could account for some of the vendor's estimate only if its times overlap."""
     request = FactoryRequestRecordRow
     candidates = sa.select(request.began_at, request.latency_ms).where(
@@ -687,7 +688,8 @@ def get_turn_rollup(*, session: Session, session_id: str, turn_index: int) -> Tu
     )
     if totals.vendor_turn_usd is None or not slices or any(part.unpriced_requests for part in slices):
         return totals
-    turn = session.get(FactoryTurnRecordDataRow, (session_id, turn_index))
+    # The view includes gaps reported after the turn closed.
+    turn = session.get(FactoryTurnRecordRow, (session_id, turn_index))
     if turn is None or not turn.complete:
         return totals
     conversation = session.get(FactoryConversationRecordRow, (session_id, turn.conversation_index))

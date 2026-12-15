@@ -17,6 +17,7 @@ from cowork.factory.contract import StartHarness
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.kind_of_work import (
     SHIPPED_PICKS, EngineStartEfforts, kind_row_for_edit, list_kind_of_work, resolve_start_prefill, save_kind_of_work,
+    starting_mode,
 )
 from cowork.factory.kind_pick_contract import (
     FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH, FACTORY_START_PREFILL_PATH,
@@ -53,10 +54,14 @@ def kind_of_work_rows(project_id: UUID | None = None) -> list[KindOfWorkPick]:
 def start_prefill(
     work_kind: WorkKind | None = None, project_id: UUID | None = None, harness: StartHarness | None = None,
 ) -> StartPrefill:
+    owner = _owner()
+    project = str(project_id) if project_id else None
     with read_transaction(db_uri=get_app_settings().database.uri) as session:
         try:
-            return resolve_start_prefill(session=session, owner=_owner(), project_id=str(project_id) if project_id else None,
-                                         work_kind=work_kind, harness=harness)
+            # The mode the Start's work item starts in, which the Start reads the same way (``start_box``).
+            mode = starting_mode(session=session, owner=owner, project_id=project, work_kind=work_kind)
+            return resolve_start_prefill(session=session, owner=owner, project_id=project, work_kind=work_kind,
+                                         mode=mode, harness=harness)
         except ProjectNotFoundError:
             raise HTTPException(status_code=404, detail="project_not_found") from None
 

@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.coding.control_errors import EngineRecordsDeleted
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.agent_view_routes import router as agent_view_router
 from cowork.factory.agents_preferences import router as agents_preferences_router
@@ -26,8 +27,13 @@ from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
 from cowork.factory.contract import (
+    CONTINUE_NOT_DUE,
+    CONTINUE_ON_ITS_WAY,
+    CONTINUE_UNAVAILABLE,
+    ERROR_CODE_HEADER,
     FACTORY_PROJECT_EXTRA_FOLDERS_PATH,
     FACTORY_SIGNED_IN_HEADER,
+    SESSION_CONTINUE_PATH,
     SESSION_EVENTS_DEFAULT_LIMIT,
     SESSION_EVENTS_MAX_LIMIT,
     SESSION_EVENTS_PATH,
@@ -36,6 +42,8 @@ from cowork.factory.contract import (
     SESSION_PICKS_PATH,
     ExtraFolders,
     ExtraFoldersWrite,
+    SessionContinue,
+    SessionContinueSent,
     SessionIdText,
 )
 from cowork.factory.coverage_routes import router as coverage_router
@@ -84,6 +92,13 @@ from cowork.factory.schemas import FactoryState, FactoryVersion, SessionPicks, S
 from cowork.factory.session_end_routes import router as session_end_router
 from cowork.factory.session_picks import EffortRequired, PicksLocked, save_session_picks
 from cowork.factory.session_resume_routes import router as session_resume_router
+from cowork.factory.sign_off_line import (
+    ContinueNotDue,
+    ContinueOnItsWay,
+    ContinueUnavailable,
+    continue_due,
+    send_continue_line,
+)
 from cowork.factory.skill_layer_routes import router as skill_layer_router
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.standards_routes import router as standards_router
@@ -98,6 +113,7 @@ from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkI
 from cowork.factory.work_items import (
     PrFixNeedsStart, RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item,
 )
+from cowork.factory.work_settings_routes import router as work_settings_router
 from cowork.factory.worktree_file_routes import router as worktree_file_router
 from cowork.factory.worktree_folder_routes import router as worktree_folder_router
 from cowork.factory.worktree_routes import router as worktree_router
@@ -127,6 +143,7 @@ router.include_router(worktree_router)
 router.include_router(launch_router)
 router.include_router(branch_router)
 router.include_router(new_work_coordinator_router)
+router.include_router(work_settings_router)
 router.include_router(session_end_router)
 router.include_router(session_resume_router)
 router.include_router(agent_view_router)
@@ -384,3 +401,62 @@ async def put_session_picks(
         raise HTTPException(status_code=409, detail=SESSION_PICKS_LOCKED) from None
     except EffortRequired:
         raise HTTPException(status_code=422, detail=SESSION_PICKS_EFFORT_REQUIRED) from None
+
+
+def _continue_refusal(*, status_code: int, code: str) -> HTTPException:
+    """A refusal of Continue's ``POST``, whose code goes both as the ``detail`` and in ``ERROR_CODE_HEADER``."""
+    return HTTPException(status_code=status_code, detail=code, headers={ERROR_CODE_HEADER: code})
+
+
+@router.get(
+    factory_route(SESSION_CONTINUE_PATH), response_model=SessionContinue, dependencies=[Depends(require_single_user)],
+    responses={
+        401: {"description": "signed_in_account_required: no signed-in account owns the window"},
+        404: {"description": "session_not_found: the session isn't one of the signed-in account's agents"},
+    },
+)
+async def get_session_continue(
+    *, session_id: SessionIdText, owner: Annotated[str, Depends(require_factory_owner)],
+) -> SessionContinue:
+    """Whether Continue's line is due for the agent, and the answered sign-off it carries
+    (``cowork.factory.sign_off_line.continue_due``). It writes nothing, so it needs no window proof."""
+    try:
+        return await asyncio.to_thread(continue_due, db_uri=_db_uri(), owner=owner, session_id=session_id)
+    except UnknownSession:
+        raise HTTPException(status_code=404, detail="session_not_found") from None
+
+
+@router.post(
+    factory_route(SESSION_CONTINUE_PATH), response_model=SessionContinueSent,
+    dependencies=[Depends(require(WindowProof))],
+    responses={
+        401: {"description": "signed_in_account_required: no signed-in account owns the window"},
+        403: {"description": f"{WindowProof.REFUSAL}: the caller didn't prove it is the window"},
+        404: {"description": "session_not_found: the session isn't one of the signed-in account's agents"},
+        409: {"description": (
+            f"{CONTINUE_NOT_DUE}: the line is no longer due; "
+            f"{CONTINUE_ON_ITS_WAY}: a hosted tab's line is still on its way; "
+            f"{EngineRecordsDeleted.code}: Code deleted the Codex engine agent's task"
+        )},
+        503: {"description": f"{CONTINUE_UNAVAILABLE}: the sidecar can't give the Codex engine agent its line now"},
+    },
+)
+async def post_session_continue(
+    *, session_id: SessionIdText, owner: Annotated[str, Depends(start_owner)],
+) -> SessionContinueSent:
+    """The person's Continue on the agent's page, checked again at the click
+    (``cowork.factory.sign_off_line.send_continue_line``). A hosted tab's line
+    is re-armed for the window to queue, and a Codex engine agent's line goes
+    to Code from here."""
+    try:
+        return await asyncio.to_thread(send_continue_line, db_uri=_db_uri(), owner=owner, session_id=session_id)
+    except UnknownSession:
+        raise HTTPException(status_code=404, detail="session_not_found") from None
+    except ContinueNotDue:
+        raise _continue_refusal(status_code=409, code=CONTINUE_NOT_DUE) from None
+    except ContinueOnItsWay:
+        raise _continue_refusal(status_code=409, code=CONTINUE_ON_ITS_WAY) from None
+    except EngineRecordsDeleted:
+        raise _continue_refusal(status_code=409, code=EngineRecordsDeleted.code) from None
+    except ContinueUnavailable:
+        raise _continue_refusal(status_code=503, code=CONTINUE_UNAVAILABLE) from None

@@ -13,9 +13,11 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlmodel import SQLModel
 
 from cowork import app_secret, capability_tokens
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db import session as db_session
 from cowork.factory import events
 from cowork.factory.contract import DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
@@ -26,6 +28,7 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryHostedTab
 from cowork.factory.records import launch_pick
 from cowork.factory.write_path import write_transaction
+from cowork.models.setting import Setting
 from cowork.server import create_app
 
 pytestmark = pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="Unix desktop socket")
@@ -66,6 +69,9 @@ def sidecar(factory_home, monkeypatch, loopback_server, request):
     monkeypatch.setattr(capability_tokens, "_records", {})
     get_app_settings.cache_clear()
     run_factory_migrations(db_uri=factory_home.db_uri)
+    # A sidecar's database holds the app's settings table beside the Factory's own. The snapshot reads the
+    # person's "Suggest each agent's picks" setting there for each open plan of a Claude Code agent.
+    SQLModel.metadata.create_all(db_session.get_engine(factory_home.db_uri), tables=[Setting.__table__])
     pick = events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")
     append_event(db_uri=factory_home.db_uri, event=events.SessionLaunching(
         user_id="owner", project_id="project", session_id=SESSION, work_item_id="item",

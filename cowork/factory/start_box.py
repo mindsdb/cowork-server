@@ -42,6 +42,7 @@ from cowork.factory.first_start import (
 from cowork.factory.go_records import (
     GoAskClosed, GoPick, GoPickInvalid, claude_command_line, record_go_in_transaction, valid_start_line,
 )
+from cowork.factory.kind_of_work import starting_mode
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import LibraryError, publish_pending_page, save_note_text_in_transaction
 from cowork.factory.library_contracts import PageId
@@ -124,9 +125,11 @@ class FactoryStartRequest(BaseModel):
     @field_validator("opening")
     @classmethod
     def _launchable_opening(cls, value: StartPrefill | None) -> StartPrefill | None:
+        # The opening's mode is the one the prefill reported for the work item. The work item's own mode comes
+        # from ``starting_mode`` in the Start's write, never from the opening.
         if value is not None:
             pick = value.prefill
-            if (pick.harness not in get_args(StartHarness) or pick.mode != "manual"
+            if (pick.harness not in get_args(StartHarness)
                     or not supports_launch_mode(harness=pick.harness, mode=pick.launch_mode)):
                 raise ValueError("the opening must be a supported first Start pick")
             displayed_pick(pick.model_dump())
@@ -449,15 +452,16 @@ def _record_click(
     except TeamSourcesUnreadable as error:
         raise AskError(status_code=409, body={"reason": "team_sources_unreadable"}) from error
     start_line = proposal.start_line
-    if not coordinator and not by_coordinator and pick.harness != proposal.harness:
+    item = _proposal_item(session=session, row=row)
+    if not coordinator and not by_coordinator and pick.harness != proposal.harness and item is not None:
         # The Start box's line names its first agent's skills for the harness the box showed, and the box never
         # lets the user edit it, so a click on another harness records the line for that harness.
-        item = _proposal_item(session=session, row=row)
-        if item is not None:
-            start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
+        start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
     try:
+        # A coordinator runs on no work item, so its start has no mode to keep.
         return record_go_in_transaction(
-            db=session, ask_id=row.ask_id, pick=pick.go_pick(flow_agent=proposal.flow_agent),
+            db=session, ask_id=row.ask_id,
+            pick=pick.go_pick(flow_agent=proposal.flow_agent, mode=item.mode if item is not None else "manual"),
             start_line=start_line, memory_level=memory_level, go_by="click",
         )
     except GoAskClosed:
@@ -469,6 +473,7 @@ def _record_click(
 
 def _start_todo(
     *, session: Session, owner: str, request: FactoryStartRequest, draft: WorkItemCreate, pr: PrFixTarget | None,
+    mode: Literal["manual", "auto"],
 ) -> WorkItem:
     """Make the request's Draft to-do the work item a new Start would create, keeping the to-do's title, and save
     the Start's text as the note's new version by the user, on the note version the Start box read, when the person
@@ -481,6 +486,7 @@ def _start_todo(
         item = start_todo_in_transaction(
             session=session, owner_user_id=owner, work_item_id=request.work_item_id,
             project_id=str(request.project_id), item=draft, require_checkout=True, branch=pr.head if pr else None,
+            mode=mode,
         )
     except WorkItemNotFound:
         raise AskError(status_code=404, body={"detail": "work_item_not_found"}) from None
@@ -528,13 +534,16 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                 page_id=request.update_page_id, text=request.text,
             )
             draft = _draft(text=request.text, kind=request.work_kind, pr=pr)
+            mode = starting_mode(
+                session=session, owner=owner, project_id=str(request.project_id), work_kind=request.work_kind,
+            )
             if request.work_item_id is None:
                 item = create_work_item_in_transaction(
                     session=session, owner_user_id=owner, project_id=str(request.project_id), item=draft,
-                    require_checkout=True, branch=pr.head if pr else None,
+                    require_checkout=True, branch=pr.head if pr else None, mode=mode,
                 )
             else:
-                item = _start_todo(session=session, owner=owner, request=request, draft=draft, pr=pr)
+                item = _start_todo(session=session, owner=owner, request=request, draft=draft, pr=pr, mode=mode)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             _record_click(
                 session=session, row=row, proposal=proposal, pick=request.pick, memory_level=request.memory_level,
