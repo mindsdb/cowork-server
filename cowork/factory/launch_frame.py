@@ -5,8 +5,8 @@ frame opens ``memory.md`` on Claude Code at the go and at every relaunch, and th
 Codex engine, in every Memory mode. The coordinator has no stops and gets no frame.
 
 An Anton turn registers Cowork's Factory tools as built-in Anton tools (``cowork.factory.anton_bridge``), but Cowork
-starts no Anton turn at a plan go or a Sign off. So an Anton agent's frame has it work from the start line and ask for
-its plan go with Anton's own ``ask_user``. Start work, Build and Debug sign off with ``step_done``, as their start line
+starts no Anton turn at a plan go or a Sign off. So an Anton agent's frame has it read the work item with
+``work_item_get``, which the bridge serves, and ask for its plan go with Anton's own ``ask_user``. Start work, Build and Debug sign off with ``step_done``, as their start line
 and skills say, since their Sign off offers the next agent and needs no turn of theirs after it. Review and PR review go
 on after Sign off, so they ask for it with ``ask_user`` and hand off in the chat when the person ends them, and Answer,
 which has no sign-off, hands off in the chat too (``_signs_off_in_chat``).
@@ -257,7 +257,7 @@ def _part_lines(
     short_id = short_work_item_id(work_item_id=item.id)
     identity = f"You are part \"{part_label}\" of Build on work item {short_id} ({kind}), \"{title}\"."
     owner = "You have no stops and no hand-off: the parent Build owns the plan go, Your sign-off and the hand-off. "
-    read = "Work from the start line below." if harness == "anton" else f"Read it with `work_item_get` for {item.id}."
+    read = f"Read it with `work_item_get` for {item.id}."
     return [
         f"{identity} {read} Your job skill is {skill}: follow its part section.",
         f"{owner}Commit on your part's branch and run its checks, then message the parent Build with `mail_send`, "
@@ -288,9 +288,9 @@ def agent_frame(
         lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill, harness=harness)
     else:
         if harness == "anton":
-            work = ("Work from the start line below and the ticket pasted into it, and if the ticket isn't there, ask "
-                    "the person to paste it. Follow your kind's skill and your job skill, and choose the files, checks "
-                    "and order of investigation within each approved step.")
+            work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
+                    "Follow your kind's skill and your job skill, and choose the files, checks and order of "
+                    "investigation within each approved step.")
         else:
             work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
                     "Follow your kind's skill and your job skill, and honor the picks and gates Cowork records. Choose "

@@ -1392,8 +1392,10 @@ def _factory_project_paragraph(
     return (
         f"You are operating in the project {label} as a Factory agent. Your checkout is {folders[0]}{others}. "
         "Read and change the work item's files there. "
-        f"The Project folder at {base} is the user's own checkout, which you must not read or change {exceptions}. "
+        # Before the Project sentence: anton caches the rules after "are the exceptions)." for every chat, and moves a
+        # later paragraph that names a path, such as this conversation's folder, to the per-chat tail whole.
         f"You may also read the copies of the files attached to this conversation under `{attachments}`. "
+        f"The Project folder at {base} is the user's own checkout, which you must not read or change {exceptions}. "
     )
 
 

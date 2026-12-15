@@ -135,11 +135,13 @@ async def test_a_factory_prompt_gives_every_checkout_and_no_project_source_path(
 
     assert (
         f"You are operating in the project alpha as a Factory agent. Your checkout is {first}, and your other "
-        f"repositories are {second}, {third}. Read and change the work item's files there. The Project folder at "
-        f"{project} is the user's own checkout, which you must not read or change (the artifacts under "
-        f"`{project}/.anton/artifacts`, the skill drafts under `{project}/.anton/skill_drafts` and the output folder "
-        f"`{project}/.anton/output` are the exceptions). You may also read the copies of the files attached to this "
-        f"conversation under `{project}/conversations/"
+        f"repositories are {second}, {third}. Read and change the work item's files there. You may also read the "
+        f"copies of the files attached to this conversation under `{project}/conversations/"
+    ) in suffix
+    assert (
+        f"`. The Project folder at {project} is the user's own checkout, which you must not read or change (the "
+        f"artifacts under `{project}/.anton/artifacts`, the skill drafts under `{project}/.anton/skill_drafts` and the "
+        f"output folder `{project}/.anton/output` are the exceptions). Everything else in .anton/ is off limits."
     ) in suffix
     assert (
         f"You may read and write the files in every folder assigned to you: {first}, {second}, {third}. The only other "
