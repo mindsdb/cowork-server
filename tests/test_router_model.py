@@ -1,8 +1,7 @@
 """MindsHub's smart router (`auto`, `kind: "router"`) in Cowork's model catalog.
 
 MindsHub lists routers only under ``?kind=router``. Cowork offers an enabled one
-to the planning and coding roles and the composer, and never to the summarization
-role, nor to any default or fallback.
+to every chat role and the composer, and never to any default or fallback.
 """
 from __future__ import annotations
 

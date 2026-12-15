@@ -584,7 +584,7 @@ def test_an_unset_or_empty_router_effort_is_omitted(build, router_effort):
 
 
 def test_a_saved_router_summary_model_takes_no_effort(build):
-    # The gate runs the summary model here, so only the router check keeps the effort off.
+    # openai_compatible only so the gate runs the summary model; then only the router check keeps the effort off.
     settings = UserSettings(
         planning_provider=Provider.OPENAI_COMPATIBLE,
         coding_provider=Provider.OPENAI_COMPATIBLE,
