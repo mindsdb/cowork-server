@@ -565,9 +565,8 @@ class TrayReopenRequest(BaseModel):
 
 
 class TrayReopenAnswer(BaseModel):
-    """How to start the reopened writer's process, and its send. Claude Code takes the send's message as the
-    prompt after ``--`` (``delivered`` ``proposed``). A Codex tab's send is ``queued``, for desktop main's queue to
-    type once the writer is idle."""
+    """How to start the reopened writer's process, and its send, ``delivered`` ``proposed``: Claude Code takes the
+    send's message as the prompt after ``--``, and a Codex tab as ``codex resume``'s prompt."""
 
     launch: RelaunchAnswer
     send: TraySendAnswer

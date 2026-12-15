@@ -933,21 +933,13 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
 
 def reopen_send_in_transaction(*, session: Session, send: LibraryTraySendRow) -> TraySendAnswer:
     """The answer of the Proposed ``send`` whose go a reopen of its hosted writer just used
-    (``tray_reopen.claim_reopen_go``), in that reopen's write. A Codex tab's send moves to ``queued`` with
-    ``no_input_state``, so desktop main's queue types it once the reopened writer is idle. A Claude Code writer
-    takes the message as its relaunch's prompt, so the send stays ``proposed`` until that prompt reads it
-    (``tray_joins._read``)."""
-    if send.state == "proposed" and send.harness == "codex_tab":
-        now = datetime.now(UTC)
-        send.state, send.reason, send.updated_at = "queued", "no_input_state", now
-        queue_check(send=send, now=now)
-        session.add(send)
-        session.flush()
-        append_in_transaction(session=session, event=send_changed(session=session, send=send, source="sidecar"))
+    (``tray_reopen.claim_reopen_go``), in that reopen's write. The writer takes the message as its relaunch's
+    prompt, Claude Code after ``--`` and Codex as ``codex resume``'s prompt, so the send stays ``proposed`` until
+    that prompt reads it (``tray_joins._read``). A resumed Codex runs no hook before its first prompt, so its row
+    never reads as taking input until then, and a send queued for it would never type."""
     return TraySendAnswer(
         send_id=send.send_id, session_id=send.session_id, agent_name=send.agent_name, harness=send.harness,
-        delivered="queued" if send.state == "queued" else "proposed", reason=send.reason,
-        parts=_stored_parts(send=send), inline=send.inline,
+        delivered="proposed", reason=None, parts=_stored_parts(send=send), inline=send.inline,
     )
 
 

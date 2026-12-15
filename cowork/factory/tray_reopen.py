@@ -73,8 +73,10 @@ def _reopen_ask(*, session: Session, send: LibraryTraySendRow) -> AskRow | None:
 
 
 def reopen_of(*, session: Session, send: LibraryTraySendRow) -> TrayReopen | None:
-    """The reopen a ``proposed`` send offers, or None for a send in any other state. Reopen is off while the
-    writer's Claude Code transcript is gone and its go is still unused."""
+    """The reopen a ``proposed`` send offers, or None for a send in any other state. Reopen is off once this
+    send's own Reopen found the writer's Claude Code transcript gone: its go is recorded, not yet used, and desktop
+    main's check marked the row. A later send offers Reopen again, and its Reopen checks the transcript again, so a
+    transcript that came back reopens."""
     if send.state != "proposed":
         return None
     ask = _reopen_ask(session=session, send=send)
@@ -84,7 +86,7 @@ def reopen_of(*, session: Session, send: LibraryTraySendRow) -> TrayReopen | Non
     row = session.get(FactorySessionRow, send.session_id)
     gone = row is not None and row.user_id == send.owner_user_id and row.projection.get("line_code") == "transcript_missing"
     return TrayReopen(ask_id=ask.ask_id, opened_seq=ask.opened_seq, go=go,
-                      off="transcript_missing" if gone and go != "used" else None)
+                      off="transcript_missing" if gone and go == "recorded" else None)
 
 
 def reopen_go_used(*, session: Session, send: LibraryTraySendRow) -> bool:
@@ -152,8 +154,8 @@ def record_reopen_go(*, db_uri: str, owner: str, ask_id: str, body: object) -> A
 def claim_reopen_go(*, session: Session, owner: str, send_id: str, session_id: str, replay: bool) -> LibraryTraySendRow:
     """Use the recorded go of the owner's Proposed send ``send_id`` for the launch that reopens its ended writer
     ``session_id``, in that launch's write, and answer the send. ``replay`` is a retry of a reopen whose answer
-    desktop main lost, which left its own launch open with no process: its go is already used, by that launch,
-    and a Codex tab's send already ``queued``. Raises ``ReopenRefused``, having written nothing."""
+    desktop main lost, which left its own launch open with no process: its go is already used, by that launch.
+    Raises ``ReopenRefused``, having written nothing."""
     send = session.get(LibraryTraySendRow, send_id)
     if send is None or send.owner_user_id != owner or send.session_id != session_id:
         raise ReopenRefused("reopen_unavailable")
@@ -162,7 +164,7 @@ def claim_reopen_go(*, session: Session, owner: str, send_id: str, session_id: s
         raise ReopenRefused("reopen_unavailable")
     if ask.go_used_at is not None and not replay:
         raise ReopenRefused("go_used")
-    if not (send.state == "proposed" or (replay and send.state == "queued" and send.harness == "codex_tab")):
+    if send.state != "proposed":
         raise ReopenRefused("reopen_unavailable")
     if ask.go_used_at is None:
         ask.go_used_at = datetime.now(UTC)

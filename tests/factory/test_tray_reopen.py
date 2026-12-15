@@ -23,18 +23,22 @@ from cowork.factory.contract import (
     FACTORY_TRAY_SEND_PATH,
     FACTORY_TRAY_SENDS_PATH,
     FACTORY_TRAY_TAKE_BACK_PATH,
+    HOSTED_TAB_PATH,
     HOSTED_TAB_REOPEN_PATH,
     SESSION_END_PATH,
     SESSION_RESUME_MISSING_TRANSCRIPT_PATH,
     SESSION_RESUME_PATH,
 )
+from cowork.factory.codex_hook_adapter import store_hook
+from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.hooks import ReceivedHook
 from cowork.factory.library import write_page
 from cowork.factory.models import AskRow, FactorySessionRow, LibraryTraySendRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_reopen import REOPEN_WITHDRAW_REASON, reopen_go_recorded, reopen_pending
 from cowork.factory.write_path import read_transaction, write_transaction
-from tests.factory.test_codex_tab import codex_launched, exit_tab
+from tests.factory.test_codex_tab import CODEX_CONVERSATION, codex_launched, codex_spawn, exit_tab, telemetry_started
 from tests.factory.test_hosted_tab_relaunch import Agent, exited, launched, relaunch, seq_headers, spawned, started
 from tests.factory.test_launch_go import (  # noqa: F401
     DESKTOP, HANDOFF, HARNESS_VERSION, OWNER, START_HEADERS, Store, _client, launches_of, store,
@@ -215,7 +219,7 @@ async def test_desktop_main_reads_the_ended_writers_conversation_while_its_reope
         assert (await client.get(path, params={"reopen": "true"}, headers=START_HEADERS)).status_code == 409
 
 
-async def test_a_missing_transcript_at_reopen_marks_the_ended_row_and_turns_reopen_off(store):
+async def test_a_missing_transcript_at_reopen_marks_the_ended_row_and_turns_that_sends_reopen_off(store):
     async with _client() as client:
         agent, page_id = await ended_writer(client=client, store=store)
         path = SESSION_RESUME_MISSING_TRANSCRIPT_PATH.format(session_id=agent.session_id)
@@ -225,6 +229,8 @@ async def test_a_missing_transcript_at_reopen_marks_the_ended_row_and_turns_reop
         assert (early.status_code, early.json()["detail"]) == (409, "resume_changed")
         note = await add_note(client=client, page_id=page_id)
         answer = (await send_notes(client=client, page_id=page_id, notes=[note])).json()
+        # The window's Reopen records the go, then desktop main's check finds the transcript gone.
+        assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
         for _ in range(2):
             marked = await client.post(path, json=evidence, headers=START_HEADERS)
             assert marked.status_code == 204, marked.text
@@ -233,10 +239,13 @@ async def test_a_missing_transcript_at_reopen_marks_the_ended_row_and_turns_reop
             "done", "transcript_missing", None,
         )
         (row,) = await listed_sends(client=client, page_id=page_id)
-        assert row["reopen"] == {**answer["reopen"], "off": "transcript_missing"}
-        # A later send to the same writer is Proposed with Reopen off from the start.
-        again = await send_notes(client=client, page_id=page_id, notes=[await add_note(client=client, page_id=page_id)])
-        assert again.json()["reopen"]["off"] == "transcript_missing"
+        assert row["reopen"] == {**answer["reopen"], "go": "recorded", "off": "transcript_missing"}
+        # A later send offers Reopen, so a transcript that came back reopens; its own Reopen checks again.
+        again = (await send_notes(client=client, page_id=page_id, notes=[await add_note(client=client, page_id=page_id)])).json()
+        assert again["reopen"].get("off") is None
+        assert (await give_go(client=client, store=store, ask_id=again["reopen"]["ask_id"])).status_code == 200
+        later = next(sent for sent in await listed_sends(client=client, page_id=page_id) if sent["send_id"] == again["send_id"])
+        assert later["reopen"]["off"] == "transcript_missing"
 
 
 async def reopened(*, client: httpx.AsyncClient, store: Store, agent: Agent) -> int:
@@ -451,9 +460,21 @@ async def test_the_trays_reopen_leaves_an_ended_hosted_writer_to_desktop_main(st
         assert _row(store=store, session_id=agent.session_id).projection["state"] == "done"
 
 
-async def test_a_codex_tab_reopen_queues_the_send_for_desktop_mains_queue(store):
+def codex_hook(*, store: Store, session_id: str, seq: int, name: str, **fields) -> None:
+    """One Codex hook from the writer's launch ``seq``, through the hook adapter, in its conversation."""
+    assert store_hook(hook=ReceivedHook(
+        capability=hook_capability(db_uri=store.db_uri, seq=seq, session_id=session_id),
+        payload=CODEX_HOOK_INPUT.validate_python({"session_id": CODEX_CONVERSATION, "hook_event_name": name, **fields}),
+        received_at=datetime.now(UTC),
+    ))
+
+
+async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_prompt_reads_them(store):
+    """A resumed Codex runs no hook before its first prompt, so its row never reads as taking input until then:
+    the notes ride ``codex resume`` as that prompt, and the send stays Proposed until the prompt reads it."""
     async with _client() as client:
         session_id, seq = await codex_launched(client, store)
+        codex_hook(store=store, session_id=session_id, seq=seq, name="SessionStart", source="startup")
         page = write_page(
             db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id, session_id=session_id,
             flow_agent="start_work", harness="codex_tab", work_item_id=store.work_item_id, kind="findings",
@@ -467,10 +488,17 @@ async def test_a_codex_tab_reopen_queues_the_send_for_desktop_mains_queue(store)
         assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
         reopened_answer = await reopen_writer(client=client, session_id=session_id, seq=seq, send_id=answer["send_id"])
         assert reopened_answer.status_code == 200, reopened_answer.text
-        send = reopened_answer.json()["send"]
-        assert (reopened_answer.json()["launch"]["harness"], send["delivered"], send["reason"]) == (
-            "codex_tab", "queued", "no_input_state",
-        )
-        assert send["parts"]
-        stored = _send(store=store, send_id=answer["send_id"])
-        assert (stored.state, stored.reason) == ("queued", "no_input_state")
+        launch, send = reopened_answer.json()["launch"], reopened_answer.json()["send"]
+        assert (launch["harness"], launch["harness_session_id"]) == ("codex_tab", CODEX_CONVERSATION)
+        assert (send["delivered"], send["reason"]) == ("proposed", None)
+        message = "".join(part["text"] for part in send["parts"])
+        assert message.startswith(answer["send_id"] + ":")
+        assert _send(store=store, send_id=answer["send_id"]).state == "proposed"
+        reopen_seq = launch["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=reopen_seq),
+                               json=codex_spawn())
+        assert put.status_code == 204, put.text
+        telemetry_started(store, session_id=session_id, seq=reopen_seq)
+        codex_hook(store=store, session_id=session_id, seq=reopen_seq, name="UserPromptSubmit", turn_id="turn-1",
+                   prompt=message)
+        assert _send(store=store, send_id=answer["send_id"]).state == "read"
