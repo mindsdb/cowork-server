@@ -1,23 +1,25 @@
-"""Keep each handled hook's handling time in ``factory_hook_timings``, off the hook's answer.
+"""Keep each handled hook's handling time in ``factory_hook_timings``, off the hook's response path.
 
 ``HookReceiver.handle`` hands each ``HookTiming`` to ``HookTimingWriter.record``,
 which only queues it. A task writes the queued samples in batches on a worker
 thread through ``write_path.write_transaction``, so no hook waits for the
-insert. The task holds the first sample of a burst for ``FLUSH_DELAY_SECONDS``
+insert, and a held PermissionRequest's row can land before its answer. The
+task holds the first sample of a burst for ``FLUSH_DELAY_SECONDS``
 so the burst shares one write, since each write takes the store's one writer,
 which the hook adapter's own writes wait for. At shutdown,
 ``HookTimingWriter.stop`` writes what is queued, for at most
-``STOP_TIMEOUT_SECONDS``.
+``STOP_TIMEOUT_SECONDS``. A sample that Settings' Delete all of its owner's
+records caught in the queue is dropped at its write.
 """
 
 import asyncio
 import contextlib
 import logging
-import math
 from collections.abc import Sequence
 
 from cowork.factory.hooks import HookTiming
 from cowork.factory.models import FactoryHookTimingRow
+from cowork.factory.records_delete import hook_times_deleted_through
 from cowork.factory.write_path import write_transaction
 
 logger = logging.getLogger(__name__)
@@ -34,12 +36,26 @@ STOP_TIMEOUT_SECONDS = 2.0
 
 
 def write_hook_timings(*, db_uri: str, timings: Sequence[HookTiming]) -> None:
-    """Insert ``timings`` in one write transaction. Call it from a worker thread."""
+    """Insert ``timings`` in one write transaction. Call it from a worker thread.
+
+    A sample received at or before Settings' Delete all of its owner's
+    records is dropped, since that delete removed the owner's hook times
+    (``records_delete.hook_times_deleted_through``). The check runs inside the
+    write, which the store's one writer runs after the delete's commit."""
     with write_transaction(db_uri=db_uri) as session:
         session.add_all(
-            FactoryHookTimingRow(received_at=timing.received_at, kind=timing.kind, handling_ms=timing.handling_ms)
+            FactoryHookTimingRow(
+                received_at=timing.received_at, user_id=timing.user_id, harness=timing.harness, kind=timing.kind,
+                handling_ms=timing.handling_ms,
+            )
             for timing in timings
+            if not _deleted(db_uri=db_uri, timing=timing)
         )
+
+
+def _deleted(*, db_uri: str, timing: HookTiming) -> bool:
+    through = hook_times_deleted_through(db_uri=db_uri, user_id=timing.user_id)
+    return through is not None and timing.received_at <= through
 
 
 class HookTimingWriter:
@@ -94,17 +110,3 @@ class HookTimingWriter:
             task.cancel()
             logger.warning("factory_hook_timings_stop_timed_out", extra={"queued": self._queue.qsize()})
 
-
-def percentile(values: Sequence[float], p: float) -> float:
-    """The ``p``th percentile, 0 to 100, of ``values``, interpolated linearly
-    between the two closest ranks, as ``statistics.quantiles`` with
-    ``method="inclusive"`` cuts them. Raises ``ValueError`` for no values."""
-    if not values:
-        raise ValueError("a percentile needs at least one value")
-    if not 0 <= p <= 100:
-        raise ValueError("a percentile is between 0 and 100")
-    ordered = sorted(values)
-    rank = (len(ordered) - 1) * p / 100
-    low = math.floor(rank)
-    high = min(low + 1, len(ordered) - 1)
-    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)

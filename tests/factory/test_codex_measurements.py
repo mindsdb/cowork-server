@@ -12,12 +12,14 @@ from unittest.mock import patch
 
 import pytest
 
+from cowork.factory import coverage_routes, snapshot
 from cowork.factory.codex_health import expire_due
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.measurement_writer import flush_due_requests
 from cowork.factory.notifier import notifier_for
 from cowork.factory.price_refresh import seed_prices
 from tests.factory.test_codex_hook_adapter import FIXTURES, SESSION, capture, hook, launch, post, replay, sidecar  # noqa: F401
+from tests.factory.test_engine_ask_replay import later_clock
 from tests.factory.test_factory_hooks_transport import BEARER
 from tests.factory.test_otlp_receiver import PRIVATE, _batch, _export, _log, _register
 
@@ -26,6 +28,8 @@ HOOKS = capture("subagent_and_compact")
 MAIN = HOOKS[0]["session_id"]
 TURN = next(row["turn_id"] for row in HOOKS if row["hook_event_name"] == "UserPromptSubmit")
 MODEL = "gpt-6-luna"
+#: How far on ``settle`` runs the Codex timers, past their 30-second deadlines.
+SETTLE_AFTER = timedelta(seconds=40)
 
 
 @pytest.fixture(autouse=True)
@@ -34,7 +38,7 @@ def installed_prices(factory_home):
 
 
 def settle(home):
-    now = datetime.now(UTC) + timedelta(seconds=40)
+    now = datetime.now(UTC) + SETTLE_AFTER
     expire_due(db_uri=home.db_uri, now=now)
     flush_due_requests(db_uri=home.db_uri, now=now)
 
@@ -178,6 +182,9 @@ async def test_live_coverage_tracks_a_gap_while_settled_mixed_spend_remains_visi
         await attempt(server, request_id="awaiting-telemetry")
         await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
         settle(factory_home)
+        # The routes read at the moment settle stood in for, after the gap's deadline.
+        monkeypatch.setattr(coverage_routes, "datetime", later_clock(SETTLE_AFTER))
+        monkeypatch.setattr(snapshot, "datetime", later_clock(SETTLE_AFTER))
 
         async def assert_live_coverage(*, missing):
             coverage = await server.api.get("/api/v1/factory/coverage", headers=BEARER)
@@ -189,6 +196,7 @@ async def test_live_coverage_tracks_a_gap_while_settled_mixed_spend_remains_visi
             cost = next(row for row in snapshot["session_costs"] if row["session_id"] == SESSION)
             assert live["telemetry"] == ("codex_not_arriving" if missing else "on")
             assert agent["codex_telemetry_missing"] is missing
+            # The pane warns, and the Agents row keeps the settled spend in view beside the warning.
             assert not cost["cost_unavailable"]
             assert (cost["usd_priced"], cost["unpriced_requests"], cost["usd_list"]) == (13, 1, None)
 
@@ -208,7 +216,8 @@ async def test_worker_restart_keeps_unattributed_attempt_and_late_match_immutabl
         settle(factory_home)
         # A timer-created usage event reaches idle listeners.
         published.assert_called_once()
-    assert factory_home.rows(sql="SELECT due_at FROM factory_codex_telemetry_gaps") == [(None,)]
+    # The gap's timer fired, and the gap keeps the moment its warning began.
+    assert factory_home.rows(sql="SELECT fired, due_at IS NOT NULL FROM factory_codex_telemetry_gaps") == [(1, 1)]
     async with sidecar() as restarted:
         await _register(server=restarted, session=SESSION)
         with caplog.at_level("INFO", logger="cowork.factory.codex_measurements"):

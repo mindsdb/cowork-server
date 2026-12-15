@@ -88,7 +88,7 @@ def test_unknown_turn_preserves_mixed_spend_and_identity_after_relaunch(tab):
         assert latest_conversation_empty_in_transaction(session=db, session_id="tab")
         run = get_run_rollup(session=db, session_id="tab")
         work = get_work_item_rollup(session=db, work_item_id=item.id)
-        today = read_today(session=db, owner_user_id="owner", since=START, agents_without_cost=0)
+        today = read_today(session=db, owner_user_id="owner", since=START, unavailable=[])
         assert (run.turns, run.slices[0].requests, work.slices[0].requests) == (0, 3, 3)
         for total in (run, work, today):
             assert (total.usd_priced, total.unpriced_requests) == (1, 2)

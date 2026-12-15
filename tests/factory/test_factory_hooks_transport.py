@@ -78,7 +78,8 @@ def sidecar(factory_home, monkeypatch, loopback_server, request):
     @asynccontextmanager
     async def running():
         app = create_app()
-        listener = await start_hook_listener(app)
+        # The lifespan starts the listener on its factory store, where the receiver keeps each hook's time.
+        listener = await start_hook_listener(app, factory_store=factory_home.db_uri)
         assert listener is not None
         try:
             # Discover the endpoint just as a helper does, including long home paths.
@@ -90,6 +91,7 @@ def sidecar(factory_home, monkeypatch, loopback_server, request):
                     yield Sidecar(api, hooks, app.state.hook_receiver, path)
         finally:
             await listener.stop()
+            await app.state.hook_receiver.stop_timings()
 
     return running
 
@@ -173,7 +175,12 @@ async def test_retries_body_limit_and_independent_permission_responses(sidecar, 
         assert factory_home.rows(sql="SELECT kind FROM factory_events WHERE source='hook' ORDER BY seq") == [
             ("tool.used",), *[("ask.opened",)] * 3, ("turn.ended",), *[("ask.answered",)] * 3,
         ]
-        assert [sample.kind for sample in server.receiver.timings].count("PermissionRequest") == 3
+        # Each PermissionRequest keeps its time, the two held ones' included.
+        await server.receiver.stop_timings()
+        assert factory_home.rows(
+            sql="SELECT user_id, harness, count(*) FROM factory_hook_timings WHERE kind = 'PermissionRequest'"
+                " GROUP BY user_id, harness",
+        ) == [("owner", "claude_code", 3)]
 
 
 async def test_restart_reclaims_a_stale_socket_and_requires_reregistration(sidecar, monkeypatch):

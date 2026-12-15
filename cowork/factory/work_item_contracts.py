@@ -365,6 +365,14 @@ def canonical_work_item_id(*, work_item_id: str) -> str | None:
     return work_item_id
 
 
+#: A work item's ID as ``new_work_item_id`` mints it and ``canonical_work_item_id`` accepts it, for a field
+#: that holds one.
+WORK_ITEM_ID_TEXT_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+#: A GitHub repository's ``owner/name``, the only repository a Project's GitHub reads name
+#: (``connector_reads.project_github_repository``).
+GITHUB_REPOSITORY_PATTERN = r"^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$"
+
+
 #: The characters of a work item's ID that people read. Mirrored as SHORT_WORK_ITEM_ID_CHARS, which
 #: shortWorkItemId slices by, in cowork's src/shared/factory-worktree.ts.
 SHORT_WORK_ITEM_ID_CHARS = 8

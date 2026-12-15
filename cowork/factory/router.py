@@ -25,8 +25,6 @@ from cowork.factory.agents_preferences import router as agents_preferences_route
 from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
-from cowork.factory.coverage_routes import router as coverage_router
-from cowork.factory.usage_summary_routes import router as usage_summary_router
 from cowork.factory.contract import (
     FACTORY_PROJECT_EXTRA_FOLDERS_PATH,
     FACTORY_SIGNED_IN_HEADER,
@@ -40,6 +38,7 @@ from cowork.factory.contract import (
     ExtraFoldersWrite,
     SessionIdText,
 )
+from cowork.factory.coverage_routes import router as coverage_router
 from cowork.factory.environment import factory_desktop_owner, factory_owner_user_id, require_factory_owner
 from cowork.factory.event_stream import (
     SessionEventsPage,
@@ -92,6 +91,7 @@ from cowork.factory.start_routes import router as start_router, start_owner
 from cowork.factory.todo_routes import router as todo_router
 from cowork.factory.token_routes import router as token_router
 from cowork.factory.tray_routes import router as tray_router
+from cowork.factory.usage_summary_routes import router as usage_summary_router
 from cowork.factory.work_item_contracts import WorkItem, WorkItemPatch
 from cowork.factory.work_item_event_routes import router as work_item_event_router
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
