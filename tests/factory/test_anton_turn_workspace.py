@@ -110,9 +110,9 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_and_ports(
                 assert turn.turn_scratch_dir.parent == factory_home.home / "tmp"
 
 
-def workspace_observer(conversation_id):
+def workspace_observer(conversation_id, *, committed=True):
     return SimpleNamespace(launch=SimpleNamespace(scope=SimpleNamespace(session_id=conversation_id)),
-                           usage_context=nullcontext)
+                           usage_context=nullcontext, wait_for_opener=lambda: committed)
 
 
 @pytest.mark.parametrize("failure", [False, True], ids=["completed", "failed"])
@@ -201,13 +201,13 @@ async def test_a_factory_turn_hands_the_formatter_its_sessions_working_folders(t
     assert context.working_folders == expected
 
 
-@pytest.mark.parametrize("owner", [None, "another-chat"], ids=["no-observer", "another-turns-observer"])
+@pytest.mark.parametrize("owner", [None, "another-chat", "conv-1"], ids=["no-observer", "another-turn", "uncommitted"])
 async def test_factory_turn_without_its_usage_observer_retries_before_provider_construction(
     turns, factory_home, monkeypatch, owner,
 ):
     released = []
     monkeypatch.setattr(anton_events, "registered_anton_store", lambda: factory_home.db_uri)
-    monkeypatch.setattr(anton_events, "turn_observer", lambda: workspace_observer(owner) if owner else None)
+    monkeypatch.setattr(anton_events, "turn_observer", lambda: workspace_observer(owner, committed=False) if owner else None)
 
     @contextmanager
     def workspace(**kwargs):

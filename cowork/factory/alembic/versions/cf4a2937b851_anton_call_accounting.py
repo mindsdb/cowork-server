@@ -38,9 +38,10 @@ def downgrade() -> None:
     # Preserve a store containing such records instead of dropping its per-call accounting.
     if db.exec_driver_sql("""
         SELECT 1 FROM factory_request_records WHERE payer IS NOT NULL OR NOT usage_known
+            OR unpriced_reason = 'cost_out_of_range'
         UNION ALL SELECT 1 FROM factory_pending_requests WHERE json_extract(payload, '$.route') = 'provider_key'
             OR json_type(payload, '$.anton_role') IS NOT NULL OR json_type(payload, '$.gateway_session_id') IS NOT NULL
-            OR json_type(payload, '$.usage_known') IS NOT NULL
+            OR json_type(payload, '$.usage_known') IS NOT NULL OR json_type(payload, '$.anton_attempt_id') IS NOT NULL
         UNION ALL SELECT 1 FROM factory_session_records WHERE anton_mindshub_used
         LIMIT 1
     """).first():

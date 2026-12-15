@@ -6,7 +6,7 @@ import json
 import logging
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -25,6 +25,7 @@ from anton.core.session import (
 from anton.core.tools.tool_handlers import _confirm_single_candidate, build_ask_request
 from anton.core.utils.scratchpad import _refusal
 from anton.core.utils.write_check import CellWrites
+from sqlalchemy.exc import OperationalError
 from sqlmodel import col, select
 
 from cowork.factory import anton_events, ask_records, events
@@ -1799,7 +1800,7 @@ def provider_call(request_id, *, model=MODEL, **changes):
     fields = dict(provider="anthropic", role="planning", served_model=None, status="ok", latency_ms=40,
                   timestamp=datetime.now(UTC), input_tokens=1000, output_tokens=10, cache_read_tokens=0,
                   cache_creation_tokens=0, reasoning_tokens=0, image_input_tokens=0, image_output_tokens=0,
-                  web_search_requests=0, gateway_session_id=None)
+                  web_search_requests=0, gateway_session_id=None, attempt_id=f"fixture-{request_id}", agent_id=None)
     return SimpleNamespace(request_id=request_id, model=model, **(fields | changes))
 
 
@@ -1915,6 +1916,39 @@ async def test_twenty_paid_calls_keep_one_turns_tools_compaction_and_two_minute_
         assert sum(closed.compactions.values()) == 1
         rollup = get_turn_rollup(session=reader, session_id=agent, turn_index=1)
         assert rollup.tool_calls == {"scratchpad": 1, "ask_user": 1}
+
+
+async def test_opener_and_receipt_survive_a_busy_sqlite_commit_once(store, adapter, factory_work_item_project, monkeypatch):
+    agent = launch_anton(store=store, project=factory_work_item_project)
+    turn = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    failures = []
+
+    @contextmanager
+    def busy_once(*, db_uri):
+        with write_transaction(db_uri=db_uri) as session:
+            yield session
+            if failures:
+                failures.pop()
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise OperationalError(None, None, error)
+
+    monkeypatch.setattr(anton_events, "write_transaction", busy_once)
+    failures.append("opener")
+    turn.feed(frames=await turn.frames())
+    assert await asyncio.to_thread(turn.observer.wait_for_opener)
+    failures.append("receipt")
+    receipt = provider_call("one-paid-call")
+    turn.observer.record_usage(receipt)
+    turn.observer.record_usage(receipt)
+    turn.end()
+    assert not failures
+    flush_due_requests(db_uri=store.db_uri, now=datetime.now(UTC) + timedelta(minutes=5))
+    with read_transaction(db_uri=store.db_uri) as reader:
+        assert reader.exec(select(FactoryRequestRecordRow.request_id, FactoryRequestRecordRow.turn_index)).all() == [
+            ("one-paid-call", 1),
+        ]
+        assert len(reader.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "turn.started")).all()) == 1
 
 
 async def test_gateway_dispatch_marks_the_agent_even_if_all_usage_is_lost(store, adapter, factory_work_item_project):

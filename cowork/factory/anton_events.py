@@ -35,6 +35,7 @@ only for conversations a live observer follows.
 """
 
 import logging
+import sqlite3
 import threading
 from collections import Counter, deque
 from collections.abc import Callable
@@ -45,6 +46,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -103,6 +105,7 @@ class AntonLaunch:
     #: The scope the agent's Factory tools act under (``cowork.factory.anton_bridge``).
     tool_scope: SessionScope
     skill_bundle_digest: str | None = None
+    usage_after: datetime | None = None
 
 
 def read_anton_launch(*, db: Session, db_uri: str, session_id: str) -> AntonLaunch | None:
@@ -121,6 +124,7 @@ def read_anton_launch(*, db: Session, db_uri: str, session_id: str) -> AntonLaun
                          session_id=session_id),
         launch_seq=launch.seq, model=SessionLaunchingData.model_validate(launch.data).model,
         tool_scope=launch_scope(db_uri=db_uri, launch=launch), skill_bundle_digest=launch.skill_bundle_digest,
+        usage_after=record.anton_usage_after,
     )
 
 
@@ -488,7 +492,21 @@ class AntonEventWriter:
             self._stopped = True
             dropped = len(self._queued)
             self._queued.clear()
+            self._ready.notify_all()
         _log_dropped(count=dropped)
+
+    def retry_accounting(self, work: Callable[[], None]) -> None:
+        """Keep the head of the FIFO until its accounting transaction commits or shutdown expires."""
+        while True:
+            try:
+                work()
+                return
+            except OperationalError as exc:
+                if getattr(exc.orig, "sqlite_errorcode", 0) & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                with self._ready:
+                    if self._ready.wait_for(lambda: self._stopped, timeout=0.1):
+                        raise
 
     def _run(self) -> None:
         while True:
@@ -546,7 +564,7 @@ class _AnswerNotes:
 
 
 class AntonTurnObserver:
-    """Follows one Anton agent's turn on the event loop. Never blocks, never raises."""
+    """Queue one agent's frames on the event loop. The harness waits for admission on a worker thread."""
 
     frame_types = CAPTURED_FRAME_TYPES
 
@@ -563,26 +581,50 @@ class AntonTurnObserver:
         #: The code of a ``response.failed`` that came before any ``response.created``.
         self._unstarted_failure: str | None = None
         self._followed = True
+        self._opener_finished = threading.Event()
+        self._opener_committed = False
         _turn_observers[context.run_id] = self
 
     @property
     def launch(self) -> AntonLaunch:
         return self._turn.launch
 
+    def wait_for_opener(self) -> bool:
+        """Called off-loop before the harness can dispatch its first paid request."""
+        return self._opener_finished.wait(timeout=15.0) and self._opener_committed
+
+    def _open(self, work: Callable[..., None]) -> None:
+        def commit() -> None:
+            try:
+                self._adapter._commit(launch=self.launch, apply=work, opening=True)
+            except OperationalError:
+                # start() assigns these inside the transaction. Rollback must also reset its in-memory result.
+                self._turn.turn_index = self._turn.turn_seq = None
+                self._turn.effort = None
+                self._turn.reads_tray = False
+                raise
+
+        try:
+            self._adapter.writer.retry_accounting(commit)
+            self._opener_committed = self._turn.turn_seq is not None
+        finally:
+            self._opener_finished.set()
+
     def usage_context(self):
         from anton.core.llm.provider import observe_usage
 
-        return observe_usage(self.record_usage, disable_model_failover=True,
-                             on_gateway_request=self.gateway_request)
+        if self.launch.usage_after is not None:
+            return observe_usage(self.record_usage, disable_model_failover=True, on_gateway_attempt=self.gateway_request)
+        return observe_usage(self.record_usage, disable_model_failover=True, on_gateway_request=self.gateway_request)
 
-    def gateway_request(self, session_id: str) -> None:
+    def gateway_request(self, session_id: str, trace_id: str | None = None) -> None:
         """Mark an actual tagged gateway request, even if its response never reaches the usage sink."""
         if session_id != self._conversation_id:
             return
         from cowork.factory.mindshub_reads import mark_anton_mindshub_source
 
         def mark(*, write: _Write) -> None:
-            mark_anton_mindshub_source(session=write.db, session_id=session_id)
+            mark_anton_mindshub_source(session=write.db, session_id=session_id, trace_id=trace_id)
             write.changed = True
 
         self._adapter.submit_usage(turn=self._turn, work=mark)
@@ -624,9 +666,11 @@ class AntonTurnObserver:
         note = None
         if isinstance(capture, AntonAskAnswered):
             note = self._adapter.notes.pop(conversation_id=self._conversation_id, question_id=capture.question_id)
-        self._adapter.submit(turn=self._turn, work=partial(
-            self._turn.apply, capture=capture, note=note, at=datetime.now(UTC),
-        ))
+        work = partial(self._turn.apply, capture=capture, note=note, at=datetime.now(UTC))
+        if isinstance(capture, AntonCreated):
+            self._adapter.writer.submit(work=partial(self._open, work))
+        else:
+            self._adapter.submit(turn=self._turn, work=work)
 
     def on_end(self, *, outcome: TurnOutcome) -> None:
         _turn_observers.pop(self._turn.run_id, None)
@@ -729,7 +773,8 @@ class AntonEvents:
                 return
             work(write=write)
 
-        self.writer.submit(work=partial(self._commit, launch=None, apply=apply))
+        commit = partial(self._commit, launch=None, apply=apply)
+        self.writer.submit(work=partial(self.writer.retry_accounting, commit))
 
     def chat_deleted(self, conversation_id: str) -> None:
         """End the agent whose chat was deleted, which withdraws its open asks."""
@@ -756,12 +801,13 @@ class AntonEvents:
 
         release_ended_anton(db_uri=self.db_uri, session_id=session_id)
 
-    def _commit(self, *, launch: AntonLaunch | None, apply: Callable[..., None]) -> None:
+    def _commit(self, *, launch: AntonLaunch | None, apply: Callable[..., None], opening: bool = False) -> None:
         """Run ``apply`` in one write transaction. With ``launch``, only while it is the session's active launch."""
         with write_transaction(db_uri=self.db_uri) as db:
             if launch is not None:
                 current = read_anton_launch(db=db, db_uri=self.db_uri, session_id=launch.scope.session_id)
-                if current is None or current.launch_seq != launch.launch_seq:
+                if (current is None or current.launch_seq != launch.launch_seq
+                        or (opening and current.usage_after != launch.usage_after)):
                     return
             write = _Write(db=db)
             apply(write=write)

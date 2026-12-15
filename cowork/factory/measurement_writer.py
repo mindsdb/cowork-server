@@ -142,8 +142,15 @@ def record_request_in_transaction(*, session: Session, request: RequestInput, no
                                   completed_at: datetime | None = None) -> queue.QueueResult:
     """Use the caller's transaction for both attribution and admission to the settlement queue."""
     owner = _session_record(session=session, session_id=request.session_id)
-    return queue.submit_request(session=session, owner=owner, request=request, now=now, settle=_settle,
-                                completed_at=completed_at)
+    result = queue.submit_request(session=session, owner=owner, request=request, now=now, settle=_settle,
+                                  completed_at=completed_at)
+    if (result.admitted and owner.anton_mindshub_used and request.source == "anton" and request.route == "mindshub"
+            and request.gateway_session_id == request.session_id and request.model != "jev"):
+        # Invalidates a comparison that already took a snapshot, including while this receipt is pending.
+        from cowork.factory.mindshub_reads import mark_read_due
+
+        mark_read_due(session=session, session_id=request.session_id)
+    return result
 
 
 def enrich_codex_request(*, session: Session, session_id: str, request_id: str, attempt: int | None,

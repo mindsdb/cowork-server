@@ -231,6 +231,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_turn_record_facts",
     "factory_turn_clocks",
     "factory_pending_requests",
+    "factory_anton_gateway_dispatches",
     "factory_unclaimed_work",
     "factory_measurement_ask_windows",
     "factory_measurement_gaps",
@@ -689,7 +690,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
         ensure_session_rollups(session=session, session_id=session_id)
         work_item_ids.add(measurement_work_item_id(session=session, session_id=session_id))
         if kept_launch.harness == "anton":
-            # Later calls use the same chat ID. Its gateway read must exclude every previously deleted charge.
+            # The chat retains its gateway ID. A new observer records unique dispatch traces for this generation.
             session.get(FactorySessionRecordRow, session_id).anton_usage_after = datetime.now(UTC)
         if deleted_mark_seq is not None:
             number_past_deleted_mark(session=session, session_id=session_id, deleted_mark_seq=deleted_mark_seq)

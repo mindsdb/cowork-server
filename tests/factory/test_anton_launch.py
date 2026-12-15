@@ -646,10 +646,12 @@ def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability
     from anton.core import session as anton
     from anton.core.llm import provider
 
-    def capable(sink, *, disable_model_failover, on_gateway_request):
+    def capable(sink, *, disable_model_failover, on_gateway_request, on_gateway_attempt):
         pass
 
     monkeypatch.setattr(provider, "observe_usage", capable, raising=False)
+    record = SimpleNamespace(model_fields={"attempt_id": None, "agent_id": None})
+    monkeypatch.setattr(provider, "ProviderUsageRecord", record, raising=False)
     monkeypatch.setattr(anton_launch, "version", lambda _: "intermediate")
     monkeypatch.setattr(anton, "ChatSessionConfig", SimpleNamespace(__dataclass_fields__={"cell_working_directory": None}))
     monkeypatch.setattr(anton, "ChatSession", SimpleNamespace())
@@ -661,6 +663,11 @@ def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability
         anton_launch.installed_anton_version()
     monkeypatch.setattr(anton.ChatSessionConfig, "__dataclass_fields__", {"cell_working_directory": None, "worktree_dirs": None})
     assert anton_launch.installed_anton_version() == "intermediate"
+    with monkeypatch.context() as old_receipt:
+        old_receipt.setattr(record, "model_fields", {"request_id": None})
+        with pytest.raises(AntonTooOld) as missing_identity:
+            anton_launch.installed_anton_version()
+        assert missing_identity.value.problem == "missing_support"
     monkeypatch.setattr(provider, "observe_usage", lambda sink: None)
     with pytest.raises(AntonTooOld) as missing_failover:
         anton_launch.installed_anton_version()
@@ -691,8 +698,12 @@ def test_the_version_refusal_names_what_keeps_anton_from_factory(monkeypatch, in
     from anton.core import session as anton
     from anton.core.llm import provider
 
-    monkeypatch.setattr(provider, "observe_usage", lambda sink, *, disable_model_failover, on_gateway_request: None,
-                        raising=False)
+    def capable(sink, *, disable_model_failover, on_gateway_request, on_gateway_attempt):
+        pass
+
+    monkeypatch.setattr(provider, "observe_usage", capable, raising=False)
+    monkeypatch.setattr(provider, "ProviderUsageRecord",
+                        SimpleNamespace(model_fields={"attempt_id": None, "agent_id": None}), raising=False)
 
     def package_version(_name):
         if installed is None:

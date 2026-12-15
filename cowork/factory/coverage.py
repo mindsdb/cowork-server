@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, get_args
 
 import sqlalchemy as sa
 from sqlmodel import Session, col
@@ -17,6 +17,7 @@ from sqlmodel import Session, col
 from cowork.factory.ask_records import Harness
 from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.events import LaunchPick
+from cowork.factory.measurement_contracts import CoverageUnpricedReason
 from cowork.factory.models import (
     FactoryEventRow,
     FactoryRequestRecordRow,
@@ -46,6 +47,7 @@ NOTHING_ARRIVING_AFTER = timedelta(seconds=30)
 #: records: the Agents list reads their cost as unavailable, and the usage
 #: summary counts them as telemetry off.
 TELEMETRY_OFF: frozenset[TelemetryState] = frozenset({"off_user_exporter", "off_nothing_arriving", "codex_not_arriving"})
+_COVERAGE_REASONS = frozenset(get_args(CoverageUnpricedReason))
 
 #: The launch paths each harness counts its engineers over.
 ENGINEER_PATHS: dict[EngineerHarness, tuple[LaunchPath, ...]] = {
@@ -191,27 +193,30 @@ def read_factory_coverage(*, session: Session, user_id: str, now: datetime) -> F
         group.incomplete_turns += incomplete
 
     unpriced = col(request.usd_list).is_(None)
-    for session_id, source, maker, is_unpriced, reason, requests in session.execute(
+    for session_id, source, maker, payer, is_unpriced, reason, requests in session.execute(
         sa.select(
-            col(request.session_id), col(turn.source), col(request.maker), unpriced, col(request.unpriced_reason),
-            sa.func.count(),
+            col(request.session_id), col(turn.source), col(request.maker), col(request.payer),
+            unpriced, col(request.unpriced_reason), sa.func.count(),
         )
         .join(turn, sa.and_(
             col(turn.session_id) == col(request.session_id), col(turn.turn_index) == col(request.turn_index),
         ))
         .join(record, col(record.session_id) == col(request.session_id))
         .where(record.user_id == user_id)
-        .group_by(col(request.session_id), col(turn.source), col(request.maker), unpriced, col(request.unpriced_reason))
+        .group_by(col(request.session_id), col(turn.source), col(request.maker), col(request.payer),
+                  unpriced, col(request.unpriced_reason))
     ):
         key = sessions[session_id]
         group = counts[key, source]
         group.requests_by_maker[maker] += requests
-        if is_unpriced:
+        # The shipping Health client checks a closed set of breakdown keys. All receipts
+        # count above. The daily export carries all recorded reasons and payers.
+        if is_unpriced and reason in _COVERAGE_REASONS:
             group.unpriced_requests_by_reason[reason] += requests
-        else:
+        elif not is_unpriced:
             group.priced_requests += requests
-        if key.agent == "anton":
-            group.anton_requests_by_payer["mindshub"] += requests
+        if key.agent == "anton" and payer == "mindshub":
+            group.anton_requests_by_payer[payer] += requests
 
     groups = [
         CoverageGroup(

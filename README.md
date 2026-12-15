@@ -72,7 +72,9 @@ The coordinator proposes changes to work items with `work_item_propose`: a kind 
 
 Factory records each model call from an Anton work item under the turn that started it. This includes scratchpad calls, Jev checks, image generation, artifact planning and coding, and memory work that finishes after the turn. The turn also records time spent waiting for a person, tool calls, and automatic context compactions. For a project coordinator backed by Anton, these records belong to the coordinator's own session. See the [request mapping](cowork/factory/anton_usage.py) and [turn events](cowork/factory/anton_events.py).
 
-Factory prices calls using the model that served them and the catalog rate for MindsHub or the user's provider key. A missing rate or a MindsHub stream that drops before final usage leaves the request unpriced. At a stop, handoff, or end, Factory checks the count of session-tagged MindsHub calls against the gateway, excluding Jev. Plan coverage can reduce the gateway's paid tokens below the full usage Anton records for the same calls. Key-only sessions skip this read. See the [MindsHub usage comparison](cowork/factory/mindshub_reads.py).
+Factory prices calls using the served model and the catalog rate for MindsHub or the user's provider key. Unknown service, incomplete usage and an unrepresentable estimate leave the receipt unpriced. Separate dispatches count even when the provider repeats a reply ID. The daily usage export breaks down recorded payers and unpriced reasons. Factory Health counts all requests and shows the payer and reason categories supported by the installed desktop.
+
+At a stop, handoff, or end, Factory checks the count of session-tagged MindsHub calls against the gateway, excluding Jev. A short gateway read gets another chance to catch up. Plan coverage can reduce the paid tokens below the full usage Anton records for the same calls. Key-only sessions skip this read. After a live chat's records are deleted, Factory publishes a new paid subtotal only when the gateway identifies that generation's dispatches. [MindsHub usage comparison](cowork/factory/mindshub_reads.py)
 
 ## Factory work item outcomes
 

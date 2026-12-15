@@ -33,6 +33,7 @@ from cowork.factory.cost_line_contracts import CostLines
 from cowork.factory.coverage import ENGINEER_PATHS, TELEMETRY_OFF, launch_path, telemetry_states
 from cowork.factory.events import MemoryLevel
 from cowork.factory.hook_timings import percentile
+from cowork.factory.measurement_contracts import AntonPayer, UnpricedReason
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
@@ -41,8 +42,7 @@ from cowork.factory.models import (
     FactorySessionRecordRow,
     FactoryTurnRecordRow,
 )
-from cowork.factory.prices import UnpricedReason
-from cowork.factory.schemas import AntonPayer, EngineerHarness, LaunchPath, Maker
+from cowork.factory.schemas import EngineerHarness, LaunchPath, Maker
 
 #: The usage summary route, under the factory router.
 FACTORY_USAGE_SUMMARY_PATH = "/usage-summary"
@@ -255,9 +255,9 @@ def _path_counts(
         counts.turns += 1
         counts.turns_with_requests += bool(with_requests)
 
-    for session_id, began_at, maker, usd_list, reason in session.execute(
-        sa.select(col(request.session_id), col(request.began_at), col(request.maker), col(request.usd_list),
-                  col(request.unpriced_reason))
+    for session_id, began_at, maker, payer, usd_list, reason in session.execute(
+        sa.select(col(request.session_id), col(request.began_at), col(request.maker), col(request.payer),
+                  col(request.usd_list), col(request.unpriced_reason))
         .join(record, col(record.session_id) == col(request.session_id))
         .where(record.user_id == user_id)
     ):
@@ -269,9 +269,8 @@ def _path_counts(
             counts.unpriced_requests_by_reason[reason] += 1
         else:
             counts.priced_requests += 1
-        if owner.agent == "anton":
-            # An Anton launch records no MindsHub-or-key choice: every Anton agent runs on MindsHub today.
-            counts.anton_requests_by_payer["mindshub"] += 1
+        if owner.agent == "anton" and payer is not None:
+            counts.anton_requests_by_payer[payer] += 1
     return days
 
 

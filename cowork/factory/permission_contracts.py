@@ -12,11 +12,14 @@ A Claude Code agent takes its setting from the Claude settings files, some of
 them in the folder it works in, so the ask names that folder (``AgentFolder``)
 for the desktop to read them.
 
+An Anton agent asks before a write only through Anton's write approval, a
+setting of the whole server, so the ask carries it (``AntonWriteApproval``).
+
 These models import no database or service code, so the ask records can
 carry them.
 """
 
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -39,6 +42,31 @@ class EnginePermission(BaseModel):
     #: Whether the Inbox would get no permission asks from the agent on the Codex engine. Auto must not start
     #: such an agent by itself.
     skips_asks: bool
+
+
+#: The values of ANTON_WRITE_APPROVAL_UNCHECKED, as anton's ``anton.core.settings.UncheckedMode`` names them.
+UncheckedMode = Literal["all", "own", "off"]
+
+
+class AntonWriteApproval(BaseModel):
+    """How this server's Anton turns hold a write for the person's approval, as anton's own settings read it: the
+    settings each turn builds, whose write gate reads them (``anton_harness.settings.anton_write_approval``).
+    Mirrored in cowork's src/renderer/cowork/factory/asks/types.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: ANTON_WRITE_APPROVAL: whether a cell that writes waits on a card the person approves.
+    on: bool
+    #: ANTON_WRITE_APPROVAL_UNCHECKED: which cells whose code the write check can't read wait on a card. Only
+    #: ``all`` holds each of them, and ``own`` and ``off`` let some writes run with no card. None for an anton
+    #: without the setting.
+    unchecked: UncheckedMode | None
+
+    @property
+    def holds_every_write(self) -> bool:
+        """Whether no write of an Anton turn runs without a card the person approves. Auto starts an Anton agent
+        that writes code only then."""
+        return self.on and self.unchecked == "all"
 
 
 class AgentFolder(BaseModel):

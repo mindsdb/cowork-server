@@ -31,6 +31,10 @@ TurnSource = Literal["hook", "engine", "anton", "agent_view"]
 Maker = Literal["session", "subagent", "workflow"]
 ProxyMiss = Literal["served_unknown", "not_proxied"]
 ClaudeProxyOutcome = Literal["served", "error"] | ProxyMiss
+CoverageUnpricedReason = Literal[
+    "no_row", "price_ambiguous", "fast_tier", "tier_unknown", "served_unknown", "not_proxied",
+]
+UnpricedReason = CoverageUnpricedReason | Literal["usage_unknown", "cost_out_of_range"]
 
 #: What a request was for: the main conversation, a subagent, a compaction, or anything else.
 QuerySource = Literal["main", "subagent", "compaction", "other"]
@@ -159,7 +163,7 @@ class RequestRecord(_RequestFields):
     price_source: Literal["vendor_estimate", "mindshub_catalog", "provider_page", "unpriced"]
     price_source_url: str | None = Field(default=None, exclude_if=lambda v: v is None)
     price_effective_from: date | None = Field(default=None, exclude_if=lambda v: v is None)
-    unpriced_reason: Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown", "usage_unknown"] | ProxyMiss | None = None
+    unpriced_reason: UnpricedReason | None = None
 
 
 class RequestInput(_RequestFields):
@@ -171,12 +175,16 @@ class RequestInput(_RequestFields):
     # Only the hosted Claude receiver supplies this evidence. It survives deferred settlement.
     claude_proxy: ClaudeProxyOutcome | None = Field(default=None, exclude_if=lambda value: value is None)
     source_event_id: str | None = None
+    # The SDK's dispatch identity is stable on replay, even if a provider reuses its own request_id.
+    anton_attempt_id: NonemptyText | None = Field(default=None, exclude_if=lambda value: value is None)
     prompt_id: str | None = None
 
     @model_validator(mode="after")
     def _turn_attribution(self) -> Self:
         if self.turn_index is None and self.route != "codex_own_sign_in":
             raise ValueError("only a Codex tab can report usage outside an identified turn")
+        if self.anton_attempt_id is not None and self.source != "anton":
+            raise ValueError("only an Anton receipt carries an Anton dispatch identity")
         return self
 
     @field_validator("source", mode="before")
@@ -191,14 +199,17 @@ class RequestInput(_RequestFields):
     def pricing_request(self) -> PricingRequest:
         from cowork.factory.prices import PricingRequest
 
+        served = None if self.source == "anton" and self.model == "unknown" else self.model
         return PricingRequest(
-            route=self.route, model=self.model, requested_model=self.requested_model, tokens=self.tokens,
+            route=self.route, model=served, requested_model=self.requested_model, tokens=self.tokens,
             cost_usd=self.cost_usd, speed=self.speed, effort=self.effort, search_calls=self.search_calls,
             claude_proxy=self.claude_proxy, status=self.status, provider=self.provider, usage_known=self.usage_known,
         )
 
     def settled(self, *, working_seconds: float, price: RequestPrice) -> RequestRecord:
-        fields = self.model_dump(exclude={"route", "cost_usd", "source_event_id", "prompt_id", "claude_proxy"})
+        fields = self.model_dump(exclude={
+            "route", "cost_usd", "source_event_id", "anton_attempt_id", "prompt_id", "claude_proxy",
+        })
         if self.source == "anton" and self.route in ("mindshub", "provider_key"):
             fields["payer"] = self.route
         return RequestRecord(**fields, working_seconds=working_seconds, **price.model_dump())

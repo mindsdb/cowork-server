@@ -34,7 +34,7 @@ from sqlmodel import Session, select
 
 from cowork.coding.inference_proxy import inference_url
 from cowork.factory import measurement_rollup_tables as tables
-from cowork.factory.measurement_contracts import RequestInput, Tokens
+from cowork.factory.measurement_contracts import RequestInput
 from cowork.factory.measurement_rollups import measurement_work_item_id
 from cowork.factory.models import FactoryRequestRecordRow, PendingMeasurement
 from cowork.factory.work_item_cost import save_cost_line
@@ -96,16 +96,6 @@ class AntonUsageCounts:
     cache_write_tokens: int = 0
     unknown_requests: int = 0
 
-    def observe(self, usage: Tokens, known: bool) -> None:
-        self.requests += 1
-        if known:
-            self.input_tokens += usage.input_uncached
-            self.output_tokens += usage.output
-            self.cached_input_tokens += usage.cache_read
-            self.cache_write_tokens += usage.cache_writes
-        else:
-            self.unknown_requests += 1
-
     @property
     def token_counts(self) -> tuple[int, int, int, int]:
         return self.input_tokens, self.output_tokens, self.cached_input_tokens, self.cache_write_tokens
@@ -118,22 +108,52 @@ def anton_local_counts(*, session: Session, session_id: str) -> AntonUsageCounts
     An untagged background call, a key-paid call, and Jev each have a local
     price but cannot contribute to the chat's gateway comparison.
     """
-    observed = AntonUsageCounts()
-    row = FactoryRequestRecordRow
-    settled = select(row.tokens, row.usage_known).where(
-        row.session_id == session_id, row.source == "anton", row.payer == "mindshub",
-        row.gateway_session_id == session_id, row.model != "jev",
-    )
-    for tokens, known in session.exec(settled):
-        observed.observe(Tokens.model_validate(tokens), known)
-    pending = select(PendingMeasurement.payload).where(
-        PendingMeasurement.session_id == session_id, PendingMeasurement.source == "anton_stream",
-    )
-    for payload in session.exec(pending):
-        request = RequestInput.model_validate(payload)
-        if request.route == "mindshub" and request.gateway_session_id == session_id and request.model != "jev":
-            observed.observe(request.tokens, request.usage_known)
-    return observed
+    calls = """
+        WITH calls(tokens, known) AS (
+            SELECT tokens, usage_known FROM factory_request_records
+            WHERE session_id = :sid AND source = 'anton' AND payer = 'mindshub'
+              AND gateway_session_id = :sid AND model != 'jev'
+            UNION ALL
+            SELECT json_extract(payload, '$.tokens'), coalesce(json_extract(payload, '$.usage_known'), 1)
+            FROM factory_pending_requests
+            WHERE session_id = :sid AND source = 'anton_stream' AND json_extract(payload, '$.route') = 'mindshub'
+              AND json_extract(payload, '$.gateway_session_id') = :sid AND json_extract(payload, '$.model') != 'jev'
+        ), lanes AS (
+            SELECT known, coalesce(json_extract(tokens, '$.input_uncached'), 0) AS input_tokens,
+                   coalesce(json_extract(tokens, '$.output'), 0) AS output_tokens,
+                   coalesce(json_extract(tokens, '$.cache_read'), 0) AS cached_input_tokens,
+                   coalesce(json_extract(tokens, '$.cache_write_5m'), 0)
+                   + coalesce(json_extract(tokens, '$.cache_write_1h'), 0)
+                   + coalesce(json_extract(tokens, '$.cache_write_unsplit'), 0) AS cache_write_tokens
+            FROM calls
+        )
+    """
+    aggregate = """
+        SELECT count(*), coalesce(sum(input_tokens) FILTER (WHERE known), 0),
+               coalesce(sum(output_tokens) FILTER (WHERE known), 0),
+               coalesce(sum(cached_input_tokens) FILTER (WHERE known), 0),
+               coalesce(sum(cache_write_tokens) FILTER (WHERE known), 0), count(*) FILTER (WHERE NOT known)
+        FROM lanes
+    """
+    parameters = {"sid": session_id}
+    try:
+        return AntonUsageCounts(*session.execute(sa.text(calls + aggregate), parameters).one())
+    except sa.exc.OperationalError as error:
+        if str(error.orig) != "integer overflow":
+            raise
+    # Each receipt fits SQLite, but the lifetime sum of several valid receipts need not.
+    # This exceptional reader-only path retains exact integer precision and streams the same filtered rows.
+    result = AntonUsageCounts()
+    for row in session.execute(sa.text(calls + "SELECT * FROM lanes"), parameters):
+        result.requests += 1
+        if row.known:
+            result.input_tokens += row.input_tokens
+            result.output_tokens += row.output_tokens
+            result.cached_input_tokens += row.cached_input_tokens
+            result.cache_write_tokens += row.cache_write_tokens
+        else:
+            result.unknown_requests += 1
+    return result
 
 
 class MindshubTotal(BaseModel):
@@ -265,7 +285,7 @@ def keep_previous_total(usd_micros: int | None, unpriced_requests: int | None, t
 
 
 def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTotal,
-                         from_payer_subtotals: bool = False) -> StoreOutcome:
+                         from_payer_subtotals: bool = False, short_read: bool = False) -> StoreOutcome:
     """Overwrite the run rollup's MindsHub figures with a newer read.
 
     A read never lowers a priced total while it counts more unpriced requests
@@ -285,6 +305,9 @@ def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTo
         total.usd_micros, total.unpriced_requests, total.truncated, total.included_requests,
     ):
         return "unchanged"
+    if (short_read and stored.usd_mindshub_total is not None and total.usd_micros is not None
+            and total.usd_micros < stored.usd_mindshub_total):
+        return "kept"
     if not from_payer_subtotals and keep_previous_total(
         stored.usd_mindshub_total, stored.mindshub_unpriced_requests, total,
     ):
@@ -323,13 +346,12 @@ def read_mindshub_total(*, minds_url: str, langfuse_ids: Sequence[str], api_key:
     return MindshubTotal.from_reads(reads=reads) if reads else None
 
 
-def anton_usage_since(*, usage: MindshubSessionUsage, after: datetime | None) -> MindshubSessionUsage:
-    """Rebuild the gateway's subtotal for a live chat whose previous Factory records were deleted."""
-    if after is None:
-        return usage
-    if usage.truncated or any(row.timestamp is None or row.timestamp.utcoffset() is None for row in usage.requests):
-        raise MindshubUsageUnavailable("incomplete timestamps or requests across a Factory records deletion")
-    rows = [row for row in usage.requests if row.timestamp is not None and row.timestamp > after]
+def anton_usage_for_dispatches(*, usage: MindshubSessionUsage, trace_ids: frozenset[str]) -> MindshubSessionUsage:
+    """Keep only this record generation's positively identified paid rows; clocks cannot establish ownership."""
+    rows = [row for row in usage.requests if row.id in trace_ids]
+    if (not trace_ids or usage.truncated or len(rows) != len(trace_ids)
+            or {row.id for row in rows} != trace_ids):
+        raise MindshubUsageUnavailable("gateway did not identify every post-deletion dispatch exactly once")
     priced = [Decimal(str(row.estimated_cost_usd)) for row in rows if row.estimated_cost_usd is not None]
     return usage.model_copy(update={
         "requests": rows,

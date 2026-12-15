@@ -32,16 +32,17 @@ async def observed_events(*, events: AsyncGenerator[_Event, None], observer: Ant
 
 
 def measurement(*, record: ProviderUsageRecord, session_id: str, turn_index: int, effort: str | None) -> RequestInput:
-    served = record.served_model or record.model
+    served = record.served_model or "unknown"
     artifact = record.role in {"artifact_planning", "artifact_coding"}
     return RequestInput(
         session_id=session_id, harness_session_id=session_id, turn_index=turn_index,
-        model=served, requested_model=record.model if served != record.model else None,
-        request_id=record.request_id, source_event_id=f"provider:{record.request_id}",
+        model=served, requested_model=record.model if record.served_model != record.model else None,
+        request_id=record.request_id, anton_attempt_id=record.attempt_id,
         began_at=record.timestamp, latency_ms=record.latency_ms, effort=effort,
         provider=record.provider if record.provider != "mindshub" else None,
         route="mindshub" if record.provider == "mindshub" else "provider_key",
         maker="subagent" if artifact else "session", agent_type="generate_artifact" if artifact else None,
+        agent_id=record.agent_id if artifact else None,
         source="anton", anton_role=record.role, gateway_session_id=record.gateway_session_id,
         status=record.status, usage_known=record.status != "error", search_calls=record.web_search_requests,
         tokens=Tokens(input_uncached=record.input_tokens, output=record.output_tokens,
@@ -61,7 +62,7 @@ def addon_usage(*, observer: AntonTurnObserver, body: dict, mindshub: bool, mode
     known = all(type(count) is int and 0 <= count <= SQLITE_MAX for count in counts)
     observer.record_usage(ProviderUsageRecord(
         role="jev_addon", provider="mindshub" if mindshub else "openai-compatible",
-        model="jev" if mindshub else model, served_model="jev" if mindshub else body.get("model") or model,
+        model="jev" if mindshub else model, served_model="jev" if mindshub else body.get("model"),
         request_id=body.get("id"), timestamp=began_at, latency_ms=latency_ms,
         status="ok" if known else "error", input_tokens=counts[0] if known else 0,
         output_tokens=counts[1] if known else 0,

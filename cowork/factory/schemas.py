@@ -16,8 +16,7 @@ from cowork.factory.event_stream import FactoryEventFrame
 from cowork.factory.go_records import GoPick
 from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
-from cowork.factory.measurement_contracts import Effort, Maker, TurnSource
-from cowork.factory.prices import UnpricedReason
+from cowork.factory.measurement_contracts import CoverageUnpricedReason, Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
 
@@ -176,6 +175,18 @@ class SnapshotSessionRow(SessionRow):
     #: on every row of a snapshot read with no owner. cowork shows it on an
     #: Anton agent's row.
     latest_page: LatestPage | None
+    #: An approval of the agent's own plan holds the process of the launch
+    #: ``launch_seq`` names (``plan_picks.holds_launch``): the newest plan ask
+    #: the agent opened since that launch closed as answered with a held
+    #: approval. The window ends that process and starts the agent again when it
+    #: reads true here, and the relaunch answers ``held_plan_go``. False once a
+    #: later launch is on record, so no process that carries the go is ended for
+    #: it, when the hold was discarded or the terminal's answer won, and on
+    #: every other row. A start again that failed leaves the row false while the
+    #: agent's next relaunch still answers ``held_plan_go``
+    #: (``contract.ClaudeRelaunchAnswer``).
+    #: Mirrored in cowork's src/shared/factory-contract.ts.
+    plan_go_held: bool = False
 
 
 class SessionCost(BaseModel):
@@ -454,9 +465,7 @@ LaunchPath = Literal["claude_own_login", "claude_mindshub", "codex_tab", "codex_
 #: as one harness.
 EngineerHarness = Literal["claude_code", "codex", "anton"]
 
-#: Who pays for an Anton request. An Anton launch records no MindsHub-or-key
-#: choice, so every Anton session's requests count under ``mindshub``; a
-#: per-request payer arrives with the call records of key-paid Anton calls.
+#: The shipping desktop coverage parser accepts only the MindsHub payer bucket.
 AntonPayer = Literal["mindshub"]
 
 
@@ -486,10 +495,9 @@ class CoverageGroup(BaseModel):
     requests_by_maker: dict[Maker, NonNegativeInt] = Field(default_factory=dict)
     #: Requests with a list price.
     priced_requests: NonNegativeInt = 0
-    #: Requests with no list price (``usd_list`` empty, as the rollups count
-    #: ``unpriced_requests``), by the ``unpriced_reason`` the pricing gave.
-    unpriced_requests_by_reason: dict[UnpricedReason, NonNegativeInt] = Field(default_factory=dict)
-    #: An Anton group's requests by payer; empty for every other harness.
+    #: Unpriced requests whose reason has a bucket on the shipping desktop.
+    unpriced_requests_by_reason: dict[CoverageUnpricedReason, NonNegativeInt] = Field(default_factory=dict)
+    #: Anton requests positively attributed to a payer this version of Health can display.
     anton_requests_by_payer: dict[AntonPayer, NonNegativeInt] = Field(default_factory=dict)
 
     @model_validator(mode="after")

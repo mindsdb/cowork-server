@@ -60,7 +60,7 @@ from cowork.factory.mindshub_reads import (
     mark_unread_activity_due,
     read_next_due,
 )
-from cowork.factory.mindshub_usage import InferenceCredential, MindshubTotal, store_mindshub_total
+from cowork.factory.mindshub_usage import InferenceCredential, MindshubTotal, anton_local_counts, store_mindshub_total
 from cowork.factory.models import FactoryClaudeUsagePeriod, FactoryMindshubRead, FactorySessionRecordRow, FactoryWorkItemRow
 from cowork.factory.pr_records import apply_pr_observations
 from cowork.factory.records import launch_pick, read_session_record
@@ -1331,6 +1331,61 @@ def test_anton_compares_chat_tagged_gateway_calls_on_a_complete_read(
     with read_transaction(db_uri=store.db_uri) as session:
         assert get_run_rollup(session=session, session_id=sid).mindshub_included_requests == body["included_requests"]
 
+    if local_count > remote_count:
+        retry = _mark(store=store, session_id=sid)
+        assert retry.due_at is not None and retry.attempts == 1
+        body["requests"].append(dict(rows[-1], id="formerly-delayed"))
+        body["estimated_cost_usd"] += rows[-1]["estimated_cost_usd"]
+        mindshub.answer(sid, body=body)
+        read_next_due(db_uri=store.db_uri, now=retry.due_at)
+        assert _mark(store=store, session_id=sid).due_at is None
+        assert _mindshub_columns(store=store, session_id=sid)[0] == round(body["estimated_cost_usd"] * 1_000_000)
+
+
+def test_preexisting_anton_turns_have_partial_local_history_and_keep_the_lifetime_paid_total(
+    priced_store, factory_work_item_project, mindshub, minds_key, caplog,
+):
+    from tests.factory.test_measurement_recovery import previous_measurement_schema
+
+    store, sid = priced_store, "anton-history"
+    item = _item(store=store, project=factory_work_item_project)
+    turn = _launch(store=store, item=item, session_id=sid, agent="build", harness="anton", first=True)
+    _end(store=store, turn=turn)
+    with previous_measurement_schema(store, revision="cf4a2937b851"):
+        pass
+    with write_transaction(db_uri=store.db_uri) as session:
+        assert session.get(FactorySessionRecordRow, sid).anton_partial_history
+        mark_anton_mindshub_source(session=session, session_id=sid)
+    _submit(store=store, turn=turn, request_id="after-upgrade", seconds=10, model="gpt-6.1-sol",
+            tokens=Tokens(output=1), route="mindshub", gateway_session_id=sid)
+    rows = [{"id": str(i), "model": "gpt-6.1-sol", "estimated_cost_usd": 0.1} for i in range(6)]
+    mindshub.answer(sid, body=_answer(session_id=sid, estimated_cost_usd=0.6, requests=rows))
+    with caplog.at_level(logging.INFO, logger=mindshub_reads.__name__):
+        read_next_due(db_uri=store.db_uri, now=_mark(store=store, session_id=sid).due_at)
+    (event,) = [r for r in caplog.records if getattr(r, "event", None) == "factory_anton_usage_comparison"]
+    assert (event.outcome, event.local_requests, event.gateway_requests) == ("partial_local_history", 1, 6)
+    assert _mark(store=store, session_id=sid).due_at is None
+    assert _mindshub_columns(store=store, session_id=sid) == (600_000, 0, False)
+
+
+def test_comparison_preserves_integer_precision_above_the_sqlite_sum_limit(priced_store, factory_work_item_project):
+    store, sid = priced_store, "large-counts"
+    item = _item(store=store, project=factory_work_item_project)
+    turn = _launch(store=store, item=item, session_id=sid, agent="build", harness="anton", first=True)
+    for i in range(2):
+        _submit(store=store, turn=turn, request_id=f"call-{i}", seconds=i, model="gpt-6.1-sol",
+                tokens=Tokens(output=1), route="mindshub", gateway_session_id=sid)
+    # A settled and a pending receipt each have valid counts. Their sum exceeds a signed SQLite integer.
+    from sqlalchemy import text
+
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.execute(text("UPDATE factory_request_records SET tokens = json_set(tokens, '$.output', :n) "
+                             "WHERE session_id = :sid"), {"n": 2**63 - 1, "sid": sid})
+        session.execute(text("UPDATE factory_pending_requests SET payload = json_set(payload, '$.tokens.output', :n) "
+                             "WHERE session_id = :sid"), {"n": 2**63 - 1, "sid": sid})
+    with read_transaction(db_uri=store.db_uri) as session:
+        assert anton_local_counts(session=session, session_id=sid).output_tokens == 2 * (2**63 - 1)
+
 
 def test_anton_unavailable_and_truncated_reads_preserve_the_settled_baseline(
     priced_store, factory_work_item_project, mindshub, minds_key, caplog, monkeypatch,
@@ -1368,7 +1423,7 @@ def test_anton_unavailable_and_truncated_reads_preserve_the_settled_baseline(
             assert _mark(store=store, session_id=sid).due_at == now + RETRY_DELAY
 
 
-def test_reseeded_anton_chat_reads_only_gateway_rows_since_records_were_deleted(
+def test_reseeded_anton_chat_reads_only_gateway_rows_from_retained_dispatches(
     priced_store, factory_work_item_project, mindshub, minds_key,
 ):
     store, sid = priced_store, "anton-reseed"
@@ -1381,20 +1436,30 @@ def test_reseeded_anton_chat_reads_only_gateway_rows_since_records_were_deleted(
         record = session.get(FactorySessionRecordRow, sid)
         cutoff = record.anton_usage_after
         assert cutoff is not None and not record.anton_mindshub_used
-        mark_anton_mindshub_source(session=session, session_id=sid)
-    old = {"id": "before-delete", "timestamp": (cutoff - timedelta(seconds=1)).isoformat(), "estimated_cost_usd": 4.5}
-    new = {"id": "after-delete", "timestamp": (cutoff + timedelta(seconds=1)).isoformat(), "estimated_cost_usd": 0.5}
+        fresh_trace = uuid4().hex
+        mark_anton_mindshub_source(session=session, session_id=sid, trace_id=fresh_trace)
+    # The deleted streaming call's row is created AFTER deletion, and the gateway clock may differ from ours.
+    old = {"id": uuid4().hex, "timestamp": (cutoff + timedelta(seconds=1)).isoformat(), "estimated_cost_usd": 4.5}
+    new = {"id": fresh_trace, "estimated_cost_usd": 0.5}
     mindshub.answer(sid, body=_answer(session_id=sid, estimated_cost_usd=5, requests=[old, new]))
     now = _mark(store=store, session_id=sid).due_at
     read_next_due(db_uri=store.db_uri, now=now)
     assert _mindshub_columns(store=store, session_id=sid) == (500_000, 0, False)
 
-    for req in (dict(old, timestamp=None), dict(old, timestamp="2026-11-01T12:00:00")):
+    for rows in ([old], [old, new, new]):
         _mark_due(store=store, session_id=sid, now=now)
         now += READ_DELAY
-        mindshub.answer(sid, body=_answer(session_id=sid, estimated_cost_usd=5, requests=[req, new]))
+        mindshub.answer(sid, body=_answer(session_id=sid, estimated_cost_usd=5, requests=rows))
         read_next_due(db_uri=store.db_uri, now=now)
         assert _mindshub_columns(store=store, session_id=sid) == (500_000, 0, False)
+        assert _mark(store=store, session_id=sid).attempts == 1
+
+    # Existing upstream tracing can make a later dispatch impossible to identify on this gateway.
+    with write_transaction(db_uri=store.db_uri) as session:
+        mark_anton_mindshub_source(session=session, session_id=sid)
+    assert _mindshub_columns(store=store, session_id=sid) == (None, None, False)
+    read_next_due(db_uri=store.db_uri, now=_mark(store=store, session_id=sid).due_at)
+    assert _mindshub_columns(store=store, session_id=sid) == (None, None, False)
 
     # A fresh dispatch and its paid read are records even if its usage callback never arrives.
     # The second delete must advance the cutoff and empty that aggregate too.

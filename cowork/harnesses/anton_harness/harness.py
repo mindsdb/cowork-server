@@ -1675,6 +1675,8 @@ class AntonHarness:
                 # The registry can time out reading the launch. The independent workspace check above
                 # still knows this is a Factory agent. Retry before starting any paid model request.
                 raise DatabaseBusy("Factory could not open this agent's turn records")
+            if observer is not None and not await run_on_unit_threads(observer.wait_for_opener):
+                raise DatabaseBusy("Factory could not commit this agent's turn records")
             with observer.usage_context() if observer is not None else nullcontext():
                 built = await self._build_chat_session(
                     conversation,

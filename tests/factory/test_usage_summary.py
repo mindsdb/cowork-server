@@ -281,6 +281,21 @@ def test_the_file_holds_no_text_and_names_a_repository_only_inside_a_cost_line(s
     assert "org/repo" not in json.dumps(body) and "ENG-1" not in json.dumps(body)
 
 
+def test_daily_anton_payers_and_reasons_follow_the_receipts(store):
+    _launch(store, "agent", harness="anton", at=START)
+    _turn_row(store=store, session_id="agent", index=0, source="anton")
+    _request_row(store=store, session_id="agent", request_id="mh", turn=0, payer="mindshub")
+    _request_row(store=store, session_id="agent", request_id="key", turn=0, payer="provider_key",
+                 usd=None, reason="usage_unknown")
+    _request_row(store=store, session_id="agent", request_id="legacy", turn=0)
+
+    path = _path(_summary(store, now=START + timedelta(hours=1)), date(2026, 11, 2), "anton")
+
+    assert (path.requests_by_maker, path.priced_requests) == ({"session": 3}, 2)
+    assert path.anton_requests_by_payer == {"mindshub": 1, "provider_key": 1}
+    assert path.unpriced_requests_by_reason == {"usage_unknown": 1}
+
+
 def test_the_cost_lines_equal_work_items_and_cost_per_task_reads_the_zip_as_saved(store, tmp_path, capsys):
     item = store.item()
     store.agent("build", item, "build", model="glm-flash-5-3")

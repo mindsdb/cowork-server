@@ -10,12 +10,13 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
 from sqlmodel import Session
 
-from cowork.factory.measurement_contracts import ClaudeProxyOutcome, Effort, PriceRoute, ProxyMiss, RequestSpeed, RequestStatus, Tokens
+from cowork.factory.measurement_contracts import (
+    SQLITE_MAX, ClaudeProxyOutcome, Effort, PriceRoute, RequestSpeed, RequestStatus, Tokens, UnpricedReason,
+)
 from cowork.factory.price_catalog import CODEX_PROVIDER_PRICES, PriceEntry, ProviderPagePrice
 from cowork.factory.price_store import current_prices
 
 CONCEALED_TIERS = frozenset({"mindshub_air", "mindshub_blaze", "jev"})
-UnpricedReason = Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown", "usage_unknown"] | ProxyMiss
 
 
 class PricingRequest(BaseModel):
@@ -93,8 +94,11 @@ def _catalog_cost(*, tokens: Tokens, entry: PriceEntry, native_search_calls: int
             if rate is None:
                 return _unpriced(reason="no_row")
             micros += count * rate
+    rounded = micros.to_integral_value(rounding=ROUND_HALF_UP)
+    if rounded > SQLITE_MAX:
+        return _unpriced(reason="cost_out_of_range")
     return RequestPrice(
-        usd_list=int(micros.to_integral_value(rounding=ROUND_HALF_UP)),
+        usd_list=int(rounded),
         price_source=entry.source,
         price_source_url=entry.source_url if isinstance(entry, ProviderPagePrice) else None,
         price_effective_from=entry.effective_from if isinstance(entry, ProviderPagePrice) else None,
