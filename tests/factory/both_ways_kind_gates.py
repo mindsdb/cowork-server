@@ -31,7 +31,8 @@ routes reach it):
 - ``Trace.store_pick`` writes an agent's pick of the kind that isn't fixed yet, as the head's Start work leaves it
   with its sign-off. The base's ``step_done`` takes no ``work_kind``, so the pick can't arrive there over MCP.
 - ``Trace.advance`` starts the agent after Start work with ``launch_work_item_in_transaction(advance=True)``, the
-  write both real callers make, as tests/factory/test_no_kind_start.py does.
+  write both real callers make, as tests/factory/test_no_kind_start.py does. It passes the clicked mode only where
+  the function takes one, as the base's does.
 - A Codex · MindsHub go binds with ``use_go_in_transaction``, as ``engine_launch.launch_engine`` does before its
   engine's task starts.
 
@@ -42,6 +43,7 @@ file, with KIND_GATES_BOTH_WAYS_CAPTURE naming the fixture's path and KIND_GATES
 (``KindGatesColumn``): each text, run of steps and end state once, and each cell by its places in them.
 """
 
+import inspect
 import json
 import os
 from collections.abc import Awaitable, Callable, Iterator
@@ -389,12 +391,19 @@ def _hand_off_cells() -> Iterator[KindGateCell]:
                 yield KindGateCell(gate="hand_off", scenario=scenario, agent=agent, kind=kind, value=pick)
 
 
+#: The first step each agent reports as ordinary progress.
+FIRST_STEP: dict[FlowAgent, str] = {
+    "start_work": "draft", "build": "plan", "debug": "reproduce", "review": "fix_plan",
+    "pr_review": "read_ask", "answer": "answer",
+}
+
+
 def _step_done_arguments(cell: KindGateCell) -> dict:
     assert cell.agent is not None
     shape = _shape(cell.scenario)
     sent = {} if cell.value is None else {"work_kind": cell.value}
     if shape.startswith("progress"):
-        return {"agent_step": "picks", **sent}
+        return {"agent_step": FIRST_STEP[cell.agent], **sent}
     flow_kind = cell.kind or (cell.value if shape.endswith("_kind") and cell.value != "null" else None)
     following = {"next": _after(flow_kind or "feature", cell.agent)}
     if shape.startswith("sign_off_next"):
@@ -605,10 +614,13 @@ class Trace:
 
     def advance(self, agent: FlowAgent) -> None:
         session_id = f"{agent}-{uuid4()}"
+        # The base's launch takes the clicked mode and sets it on the work item. The head's takes none, since a
+        # start never changes a work item's mode.
+        clicked = {"mode": "manual"} if "mode" in inspect.signature(launch_work_item_in_transaction).parameters else {}
         with write_transaction(db_uri=self.bench.db_uri) as db:
             launch_work_item_in_transaction(
                 session=db, owner_user_id=OWNER, work_item_id=self.item_id, session_id=session_id,
-                flow_step=agent, launch_id=session_id, start_line="Start the next agent", mode="manual", advance=True,
+                flow_step=agent, launch_id=session_id, start_line="Start the next agent", advance=True, **clicked,
             )
 
     def draft(self, kind: WorkKind | None) -> None:

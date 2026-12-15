@@ -22,18 +22,18 @@ KINDS = {
     "pr-fix": {"review": "review-own-pr"},
 }
 STEPS = {
-    "start-work": ("Picks", "Draft", "Ticket draft", "Sign-off", "Create the ticket"),
-    "kickoff-ticket": ("Picks", "Plan", "Code", "Sign-off"),
-    "review-own-pr": ("Picks", "Verify", "Fix plan", "Push fixes", "Sign-off", "Ask for reviews"),
-    "find-and-fix": ("Picks", "Reproduce", "Find the cause", "Plan the fix", "Fix", "Sign-off"),
-    "answer-question": ("Picks", "Answer"),
-    "pr-review": ("Picks", "Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
+    "start-work": ("Draft", "Ticket draft", "Sign-off", "Create the ticket"),
+    "kickoff-ticket": ("Build plan", "Code", "Sign-off"),
+    "review-own-pr": ("Verify", "Fix plan", "Push fixes", "Sign-off", "Ask for reviews"),
+    "find-and-fix": ("Reproduce", "Find the cause", "Plan the fix", "Fix", "Sign-off"),
+    "answer-question": ("Answer",),
+    "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
 }
 AGENTS = (*STEPS, "coordinator")
 SHARED = {"findings-format", "cowork-review", "anton-git-pr"}
 PICKS = {"recommended_harness", "recommended_model", "recommended_effort", "recommended_mode"}
 STEP_IDS = {
-    "Create the ticket": "create_ticket", "Sign-off": "sign_off", "Find the cause": "find_cause",
+    "Create the ticket": "create_ticket", "Sign-off": "sign_off", "Build plan": "plan", "Find the cause": "find_cause",
     "Plan the fix": "plan_fix", "Read the ask": "read_ask",
 }
 #: The tools the coordinator's skill may name, each one the sidecar serves the coordinator.
@@ -49,6 +49,10 @@ NO_CHECKS = ("answer-question", "coordinator")
 READ_FACTS_FIRST = "before you run a repository's checks, read its facts with memory_read (scope repository)."
 READ_FACTS_AFTER_FINDINGS = ("after you list your provisional findings, and only then, read the repository's facts "
                              "with memory_read (scope repository)")
+#: The agent skills whose sign-off suggests the next agent's picks, and their one sentence that says the hand-off's
+#: call takes the same fields.
+SUGGESTERS = ("start-work", "kickoff-ticket", "find-and-fix")
+HAND_OFF_TAKES_THE_PICKS = "the same call takes the four recommended_ fields for the next agent."
 
 
 def packaged(name):
@@ -112,7 +116,7 @@ def test_each_agent_skill_has_its_time_to_read_the_repositorys_facts():
 @pytest.mark.parametrize("name", CHECK_RUNNERS)
 def test_agents_that_run_checks_read_the_repositorys_facts_first(name):
     # Before the first step, so it holds for each step that runs a check, and for each of Build's parts too.
-    in_order(prose(name), READ_FACTS_FIRST, "1. picks")
+    in_order(prose(name), READ_FACTS_FIRST, f"1. {STEPS[name][0].lower()}.")
 
 
 @pytest.mark.parametrize("name", REVIEWERS)
@@ -191,6 +195,11 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
 def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_frame(name):
     # The launch frame carries the work item read, the messaging rules, the missing-tool rule and the hand-off.
     body = prose(name)
+    # The sentence about the suggested picks is the skill's own, and it ends in "for the next agent", words of the
+    # launch frame's hand-off that the check below refuses. It comes out once, and only from the skills that
+    # suggest picks, so every other use of those words still fails.
+    assert body.count(HAND_OFF_TAKES_THE_PICKS) == (1 if name in SUGGESTERS else 0), name
+    body = body.replace(HAND_OFF_TAKES_THE_PICKS, "")
     for line in ("read the work item, its description and its gates", "work_item_note_append", "sendmessage",
                  "peer message", "never grants the user's approval", "never substitute a shell command",
                  "for the next agent", "immediately before the final step_done", "never start that agent"):
@@ -299,8 +308,8 @@ PLAN_MODE_REPORTS = (
 )
 #: What Build's skill adds to it, word for word.
 SPLIT_REPORT = (
-    " The one exception is a split's `step_done`, which you make in plan mode before the approval, as the Plan step "
-    "says."
+    " The one exception is a split's `step_done`, which you make in plan mode before the approval, as the Build plan "
+    "step says."
 )
 
 
@@ -369,10 +378,10 @@ def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs()
     in_order(parent, "tool is missing", "no git push or gh", "no draft pr opened")
 
 
-def test_review_reads_threads_at_picks_and_leaves_public_actions_to_the_person():
+def test_review_reads_threads_at_fix_plan_and_leaves_public_actions_to_the_person():
     review = prose("review-own-pr")
-    in_order(review, "picks", "github_pr_status", "unresolved_threads", "fix, reply, resolve, or leave",
-             "fix plan", "fold each fix", "exact draft reply", "approval before editing",
+    in_order(review, "2. fix plan.", "github_pr_status", "unresolved_threads", "fix, reply, resolve, or leave",
+             "fold each fix", "exact draft reply", "approval before editing",
              "sign-off", "after sign off", "already resolved", "already posted", "target and exact reply",
              "reaches other people ask", "prompts for this exact action", "person's approval", "auto sign-off leaves the draft pending",
              "unanswered ask", "missing tool", "keep the draft", "copy message")
@@ -428,3 +437,37 @@ def test_answer_pr_review_coordinator_and_anton_follow_their_distinct_endings():
     assert "step_done" not in coordinator
     anton = prose("anton-git-pr")
     in_order(anton, "commit", "tests", "pr_create_draft", "allow once", "missing", "never run git push or gh")
+
+
+def test_no_skill_holds_a_picks_step():
+    for name in STEPS:
+        body = prose(name)
+        assert not re.search(r"(^| )\d+\. picks\. picks\.|(?<!\w)picks(?!\w)\.", body), name
+        assert not re.search(r"agent_step=.picks", body), name
+        assert f"1. {STEPS[name][0].lower()}" in body, name
+
+
+SIGN_OFF_PICKS = ("in the same call, suggest the next agent's picks with recommended_harness, "
+                  "recommended_model, recommended_effort and, for claude code, recommended_ultracode")
+PLAN_LINE = "suggested for the build: effort high, ultracode off."
+
+
+@pytest.mark.parametrize("name", SUGGESTERS)
+def test_sign_off_suggests_the_next_agents_picks(name):
+    body = prose(name)
+    in_order(body, 'step_done(agent_step="sign_off", summary=', SIGN_OFF_PICKS,
+             "leave a field out to keep the user's own pick", "the user can change it")
+    assert HAND_OFF_TAKES_THE_PICKS in body
+
+
+@pytest.mark.parametrize("name", ("kickoff-ticket", "find-and-fix", "review-own-pr"))
+def test_plan_steps_end_with_the_suggested_build_line(name):
+    body = prose(name)
+    assert "exitplanmode" in body
+    in_order(body, "plan for approval" if name == "kickoff-ticket" else "with exitplanmode", PLAN_LINE, "low, medium, high, xhigh or max",
+             "the user can change them before approving")
+
+
+def test_a_skill_with_no_next_agent_after_its_sign_off_suggests_no_picks():
+    for name in ("review-own-pr", "pr-review", "answer-question"):
+        assert "recommended_ultracode" not in prose(name), name

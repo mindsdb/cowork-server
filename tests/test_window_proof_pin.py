@@ -227,6 +227,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/sessions/{session_id}/picks", ("PUT",)): (
         "change the model and effort a running agent takes at its next resume"
     ),
+    ("/api/v1/factory/sessions/{session_id}/continue", ("POST",)): (
+        "carry the person's Sign off to an agent again, so its after-sign-off work runs"
+    ),
     ("/api/v1/factory/records", ("DELETE",)): "deletes the person's records, which only the person decides",
     ("/api/v1/factory/asks/{ask_id}/undo", ("POST",)): "restore the saved memory from a Factory rule card",
     ("/api/v1/factory/asks/{ask_id}/more-time", ("POST",)): (
@@ -344,6 +347,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
         "decide whether the person's next Start also starts or resumes the project's coordinator"
+    ),
+    ("/api/v1/factory/work-settings", ("PUT",)): (
+        "turn on Auto for the person's new work items, or decide whether each agent's suggested picks open its asks"
     ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"

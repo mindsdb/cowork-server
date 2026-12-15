@@ -2,8 +2,9 @@
 and the lines the sidecar writes for it. A change to a mirrored value needs
 the same change there."""
 
+import ast
 from datetime import timedelta
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import get_args
 
 import pytest
@@ -140,6 +141,26 @@ def test_every_snapshot_agent_row_says_whether_its_launch_owes_the_start_line():
     assert (field.annotation, field.is_required()) == (bool, True)
     assert field.alias is None and field.serialization_alias is None
     assert FactoryState.model_fields["sessions"].annotation == list[SnapshotSessionRow]
+
+
+def test_every_snapshot_agent_row_says_whether_a_held_plan_approval_waits_for_its_start_again():
+    """cowork's window reads ``plan_go_held`` to start a Claude Code writer again once the agent has a held
+    approval of its plan, and the relaunch then answers ``held_plan_go`` with the line and the approval's note
+    to type. A renamed or dropped field would read as false on every row and leave the agent waiting in plan
+    mode."""
+    from cowork.factory.schemas import SnapshotSessionRow
+
+    field = SnapshotSessionRow.model_fields["plan_go_held"]
+    assert (field.annotation, field.default) == (bool, False)
+    assert field.alias is None and field.serialization_alias is None
+    assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
+    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
+    note = contract.HeldPlanGo.model_fields["note"]
+    assert (note.annotation, note.default) == (str | None, None)
+    go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)
+    assert go.model_dump() == {"permission_mode": "default", "line": "Your plan is approved. Go on to Code.", "note": None}
+    with pytest.raises(ValidationError):
+        contract.HeldPlanGo(permission_mode="plan", line=contract.PLAN_GO_LINE)
 
 
 def test_the_mirrored_tray_values():
@@ -319,6 +340,25 @@ def test_the_tray_literals_and_bodies():
         tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04"})
 
 
+def test_every_literal_over_the_harnesses_lists_them_in_one_order():
+    """typing caches ``X | None`` by the set of a Literal's values, so a field typed with one harness Literal can
+    take the order of a same-valued Literal that another module made first. An MCP tool's input schema then lists
+    the harnesses in an order that depends on what the process imported before it. One order everywhere keeps each
+    schema the same in every process."""
+    harnesses = get_args(ask_records.Harness)
+    package = Path(ask_records.__file__).resolve().parents[1]
+    found: dict[str, tuple[str, ...]] = {}
+    for path in sorted(package.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "Literal":
+                elements = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+                values = tuple(element.value for element in elements if isinstance(element, ast.Constant))
+                if set(values) == set(harnesses):
+                    found[f"{path.relative_to(package.parent)}:{node.lineno}"] = values
+    assert len(found) >= 2, found
+    assert {place: values for place, values in found.items() if values != harnesses} == {}
+
+
 def test_the_queue_s_tray_bodies():
     """A removed report names why desktop main took the send out of its
     queue, a queued one keeps desktop main's queued reasons, Send now rides
@@ -476,6 +516,34 @@ def test_end_agents_window_routes_serve_the_mirrored_paths():
     }
     assert (contract.SESSION_CLOSE_CHECK_PATH, "GET") in served
     assert (contract.SESSION_CLOSE_KEEP_PATH, "POST") in served
+
+
+def test_the_session_continue_route_and_bodies():
+    """The agent page's Continue reads and posts at the contract's path, with the answers, the delivery values and the
+    refusal codes cowork's contract mirrors. A Codex engine agent whose task Code deleted gets Code's own code."""
+    from fastapi.routing import APIRoute
+
+    from cowork.coding.control_errors import EngineRecordsDeleted
+    from cowork.factory.launch_routes import FACTORY_PREFIX
+    from cowork.factory.router import router
+
+    assert contract.SESSION_CONTINUE_PATH == "/api/v1/factory/sessions/{session_id}/continue"
+    assert (contract.CONTINUE_NOT_DUE, contract.CONTINUE_ON_ITS_WAY, contract.CONTINUE_UNAVAILABLE) == (
+        "continue_not_due", "continue_on_its_way", "continue_unavailable",
+    )
+    assert EngineRecordsDeleted.code == "records_deleted"
+    assert get_args(contract.ContinueDelivery) == ("window", "sent")
+    assert list(contract.SessionContinue.model_fields) == ["due", "ask_id"]
+    assert list(contract.SessionContinueSent.model_fields) == ["delivery", "ask_id"]
+    routes = {
+        method: route for route in router.routes if isinstance(route, APIRoute)
+        and FACTORY_PREFIX + route.path == contract.SESSION_CONTINUE_PATH for method in route.methods
+    }
+    assert sorted(routes) == ["GET", "POST"]
+    assert routes["GET"].response_model is contract.SessionContinue
+    assert routes["POST"].response_model is contract.SessionContinueSent
+    assert sorted(routes["GET"].responses) == [401, 404]
+    assert sorted(routes["POST"].responses) == [401, 403, 404, 409, 503]
 
 
 def test_the_next_agent_route_and_bodies():
@@ -883,10 +951,13 @@ def test_the_relaunch_bodies():
         "plugin_skills_next", "tab_open", "ports", "sideload_locked", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
-        extra = ["launch_mode", "project_id", "claude_config_dir"] if model is contract.ClaudeRelaunchAnswer else []
+        extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
+    assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
@@ -1031,7 +1102,7 @@ def test_the_coordinator_values():
     ]
     assert PrepareRequest.model_fields["work_item_id"].is_required()
     assert list(HandoffStart.model_fields) == [
-        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal",
+        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal", "by_auto",
     ]
     assert list(CoordinatorProposalLink.model_fields) == ["ask_id", "opened_seq"]
 
@@ -1065,7 +1136,9 @@ def test_the_start_pick_and_engine_permission():
     assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
     with pytest.raises(ValidationError):
         AgentFolder(path=None, base_ref="main")
-    assert list(OpenAsk.model_fields)[-3:] == ["permission", "agent_folder", "claude_mindshub_skips_asks"]
+    assert list(OpenAsk.model_fields)[-6:] == [
+        "permission", "agent_folder", "claude_mindshub_skips_asks", "anton_write_approval", "plan_picks", "auto",
+    ]
     legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
     own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")
     assert legacy.model_dump() == own.model_dump()

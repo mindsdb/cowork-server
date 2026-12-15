@@ -1,38 +1,61 @@
 """The usage summary: every local day's counts of one person's Factory records,
 and each work item's cost line, in one typed file the person sends by choice.
 
-The summary holds counts, times, versions and the cost lines alone. No field
-takes free text: each count's key is a literal, a hook kind must look like a
-hook event's name, and a window's version must look like a version, so no
-prompt, reply, title, branch, path, session id or user id can reach the file.
-A repository and a ticket show only inside a cost line, which
-``work_item_cost`` builds without text of its own.
+The summary holds counts, times, versions and the cost lines alone. None of
+the summary's own fields takes free text: each count's key is a literal, a
+hook kind is one of the hook events' names or ``other``, and a version must
+look like a version, so no prompt, reply, title, branch, path, session id or
+user id can reach the file. The hook times are the person's own, per harness
+and kind. A repository and a ticket show only inside a cost
+line. Its keys, work item id, ticket refs and PR repos are constrained to the
+shapes their producers write (``cost_line_contracts``). Its ``model`` is the
+model its Build or Debug agent launched on (the person's pick), ``harness
+default``, or the served model with the most spend or tokens, and its served
+and other models are the names the harness or the proxy reported.
 
 A day is the sidecar's local calendar day. Each read is set-based, never one
-per session; the telemetry states run once per day, so a day's count of agents
-with telemetry off reads the same states Factory health shows.
+per session or per day: SQL groups the records by session and local day, and
+one read of the telemetry states takes every day's agents at once, so a day's
+count of agents with telemetry off reads the same states Factory health shows.
+A day's count of agents with no request records reads the request records
+alone, not the telemetry states, and Factory health shows no figure it must
+match.
 """
 
 import io
+import itertools
 import json
+import math
+import operator
 import re
 import statistics
 import zipfile
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta
-from typing import Annotated, Literal
+from datetime import date, datetime, timedelta
+from typing import Annotated, Any, Literal, get_args
 
 import sqlalchemy as sa
 from pydantic import AwareDatetime, BaseModel, ConfigDict, NonNegativeFloat, NonNegativeInt, StringConstraints
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, col
 
+from cowork.factory.agent_costs import day_start, local_day
 from cowork.factory.ask_records import Harness
+from cowork.factory.contract import HostedHarness
 from cowork.factory.cost_line_contracts import CostLines
-from cowork.factory.coverage import ENGINEER_PATHS, TELEMETRY_OFF, launch_path, telemetry_states
+from cowork.factory.coverage import (
+    ENGINEER_PATHS,
+    TELEMETRY_OFF,
+    RequestTally,
+    SessionKey,
+    SessionMoment,
+    first_launches,
+    owned_sessions,
+    telemetry_states_at,
+)
 from cowork.factory.events import MemoryLevel
-from cowork.factory.hook_timings import percentile
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
@@ -40,24 +63,50 @@ from cowork.factory.models import (
     FactoryRequestRecordRow,
     FactorySessionRecordRow,
     FactoryTurnRecordRow,
+    MeasurementClock,
+    PendingMeasurement,
 )
-from cowork.factory.prices import UnpricedReason
-from cowork.factory.schemas import AntonPayer, EngineerHarness, LaunchPath, Maker
+from cowork.factory.schemas import (
+    FACTORY_API_MARKER_MAX_CHARS,
+    FACTORY_API_MARKER_PATTERN,
+    FACTORY_COMMIT_PATTERN,
+    AntonPayer,
+    CountedUnpricedReason,
+    EngineerHarness,
+    LaunchPath,
+    Maker,
+    TelemetryState,
+)
 
-#: The usage summary route, under the factory router.
-FACTORY_USAGE_SUMMARY_PATH = "/usage-summary"
-
-#: A version the window read: digits and dots, with an optional pre-release
-#: or build tail, such as ``2.1.322`` or ``0.170.0-alpha.3``.
-VERSION_PATTERN = r"^\d{1,6}(\.\d{1,6}){0,3}([-+][0-9A-Za-z.]{1,24})?$"
+#: A version as each source writes it, in ASCII digits with no word-shaped
+#: tail: a CalVer of up to six parts, such as the app's ``2.26.12.14.1``; a
+#: Python release or pre-release, such as Anton's ``2.26.12.15.1rc2``; a
+#: hatch-vcs dev build, such as the sidecar's
+#: ``0.26.12.10.1rc11.dev302+g4ce9ed78f.d20261214``; a ``git describe`` build,
+#: such as the app's ``2.26.12.14.1-817-ge6a0d15f8``; and a CLI's
+#: ``0.170.0-alpha.3``.
+VERSION_PATTERN = (
+    r"^[0-9]{1,6}(?:\.[0-9]{1,6}){0,5}(?:(?:a|b|rc)[0-9]{1,4})?(?:\.post[0-9]{1,6})?(?:\.dev[0-9]{1,6})?"
+    r"(?:\+g[0-9a-f]{7,40}(?:\.d[0-9]{8})?)?"
+    r"(?:-(?:alpha|beta|rc|canary|nightly)(?:\.[0-9]{1,4})?|-[0-9]{1,6}-g[0-9a-f]{7,40})?$"
+)
 Version = Annotated[str, StringConstraints(pattern=VERSION_PATTERN)]
-#: A hook event's name, such as ``PreToolUse``. Anything else counts as ``other``.
-HOOK_KIND_PATTERN = r"^[A-Za-z][A-Za-z0-9_]{0,47}$"
-HookKind = Annotated[str, StringConstraints(pattern=HOOK_KIND_PATTERN)]
-OTHER_HOOK_KIND = "other"
-#: A full or short commit SHA.
-Commit = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{7,64}$")]
-ApiMarker = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")]
+#: The hook events' names, Claude Code's (``hook_inputs.ClaudeHook``) and a
+#: Codex tab's (``codex_hook_inputs.CodexHook``), and ``other`` for a stored
+#: kind that is neither.
+HookKind = Literal[
+    "Elicitation", "Interrupt", "Notification", "PermissionRequest", "PostCompact", "PostModelRequest",
+    "PostModelSwitch", "PostToolUse", "PostToolUseFailure", "PreCompact", "PreModelRequest", "PreToolUse",
+    "SessionEnd", "SessionStart", "Stop", "StopFailure", "SubagentStart", "SubagentStop", "UserPromptSubmit",
+    "other",
+]
+_HOOK_KINDS: frozenset[str] = frozenset(get_args(HookKind))
+OTHER_HOOK_KIND: HookKind = "other"
+#: The sidecar checkout's commit, as ``FactoryVersion.commit`` carries it.
+Commit = Annotated[str, StringConstraints(pattern=FACTORY_COMMIT_PATTERN)]
+ApiMarker = Annotated[
+    str, StringConstraints(pattern=FACTORY_API_MARKER_PATTERN, max_length=FACTORY_API_MARKER_MAX_CHARS),
+]
 
 #: The ``adapter.degraded`` reasons that mean the agent's hooks aren't trusted.
 UNTRUSTED_HOOK_REASONS = ("trust_declined", "trust_step")
@@ -77,12 +126,16 @@ class _Fields(BaseModel):
 class SummaryVersions(_Fields):
     """The versions Factory health's readout shows, with no branch name."""
 
+    #: The installed cowork-server, as ``/health``'s ``server_version`` reads
+    #: it, or None when it's missing or doesn't look like a version.
+    server: Version | None
     #: The sidecar checkout's commit, or None outside a checkout.
     server_commit: Commit | None
     #: ``factory_api_digest`` of ``api_markers``.
     api_digest: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
     api_markers: list[ApiMarker]
-    #: The installed anton-agent, or None when it's missing or too old.
+    #: The installed anton-agent, as ``/health``'s ``anton_version`` reads it,
+    #: or None when it's missing or doesn't look like a version.
     anton: Version | None
     #: The ones only the window reads, kept when each looks like a version.
     app: Version | None
@@ -94,14 +147,22 @@ class PathDay(_Fields):
     """One launch path's agents and records on one day."""
 
     launch_path: LaunchPath
-    #: Agents launched that day, or with a turn that began that day.
+    #: Agents first launched that day (``coverage.first_launches``: a restore,
+    #: a Resume, a reopen or a trust step's Start again starts no new agent),
+    #: with a turn, running or closed, a request record or a request waiting
+    #: to settle that began that day, or that waited on Cowork's hooks being
+    #: trusted that day.
     agents: NonNegativeInt
     #: Of ``agents``, those whose telemetry state at the day's end, or at the
     #: export for today, is off or not arriving (``coverage.TELEMETRY_OFF``).
     telemetry_off: NonNegativeInt
-    #: Of ``agents``, those that waited on Cowork's hooks being trusted that day.
+    #: Of ``agents``, those that waited on Cowork's hooks being trusted that
+    #: day, such as a Codex tab that a restore held at its trust step.
     untrusted_hooks: NonNegativeInt
-    #: Of ``agents``, those with no request record that began that day.
+    #: Of ``agents``, those with no request, settled or waiting to settle,
+    #: that began that day or belongs to a turn, running or closed, that began
+    #: that day. A turn that runs past midnight counts its requests on both
+    #: days.
     no_request_records: NonNegativeInt
     #: Turns that began that day: complete ones, those of them with a request
     #: record, and incomplete ones apart.
@@ -111,7 +172,8 @@ class PathDay(_Fields):
     #: Requests that began that day.
     requests_by_maker: dict[Maker, NonNegativeInt]
     priced_requests: NonNegativeInt
-    unpriced_requests_by_reason: dict[UnpricedReason, NonNegativeInt]
+    #: As the coverage groups count them (``coverage.counted_unpriced_reason``).
+    unpriced_requests_by_reason: dict[CountedUnpricedReason, NonNegativeInt]
     anton_requests_by_payer: dict[AntonPayer, NonNegativeInt]
 
 
@@ -124,39 +186,79 @@ class HarnessDay(_Fields):
 
 
 class RuleCardCounts(_Fields):
-    #: Rule items that went onto a card (``memory.proposed`` result ``pending``).
+    #: The items on the rule cards that opened that day. A proposal of an item
+    #: already on its turn's card adds none.
     proposals: NonNegativeInt
+    #: The items saved, edited or dropped that day, each by its own click.
     saves: NonNegativeInt
     edits: NonNegativeInt
     drops: NonNegativeInt
+    #: The saved or edited items an Undo took back that day, one per item, as
+    #: the saves, edits and drops count, so an Undo of a card with two saved
+    #: items counts two. They count apart: an undo never takes a save or an
+    #: edit back from its own count.
     undos: NonNegativeInt
-    #: The median wait from a card's opening to its save, edit or drop.
+    #: Proposals Autopilot saved that day with no card (``memory.proposed``
+    #: result ``saved``), apart from ``saves``.
+    autosaves: NonNegativeInt
+    #: The median, over the cards first answered that day, of the wait from a
+    #: card's opening to its first save, edit or drop: one wait per card,
+    #: however many items it holds.
     median_answer_seconds: NonNegativeFloat | None
 
 
 class RuleCardDay(_Fields):
-    """One day's rule cards: the agents' proposals, and Anton's lessons apart."""
+    """One day's rule cards: the agents' proposals, and Anton's lessons (the
+    items whose ``learned_by_anton`` is true) apart. No writer marks an item
+    ``learned_by_anton`` yet (``rule_proposals`` opens every item with it
+    false), so ``anton_lessons`` holds zeros until Anton proposes its
+    lessons on a card."""
 
     cards: RuleCardCounts
+    #: ``cards.proposals`` by the harness of the agent whose card it is.
     proposals_by_harness: dict[Harness, NonNegativeInt]
     anton_lessons: RuleCardCounts
 
 
 class NextAgentDay(_Fields):
-    """One day's answered next-agent asks, by the memory level each showed."""
+    """One day's answered next-agent asks, by where each came from and the
+    memory level its card showed. A card that a Resume's note continues
+    (``AskRow.note_continuation``) counts nowhere: its go repeats the level of
+    the card it continues."""
 
     #: A hand-off's next-agent asks, answered that day.
     answered_by_level: dict[MemoryLevel, NonNegativeInt]
-    #: Of those, the ones answered Start.
+    #: Of those, the ones whose Start recorded a go, so an agent started. An
+    #: ended card's Start counts as an answer and not as a Start: it opens the
+    #: next agent's card, whose own Start starts that agent. So does a go that
+    #: the go check withdrew, such as one on an item closed before the launch.
     starts_by_level: dict[MemoryLevel, NonNegativeInt]
+    #: A coordinator's proposals of a later agent (``session_propose``),
+    #: answered that day. A proposal that a hand-off's Start answered with it
+    #: counts once, as that hand-off's answer, while the hand-off's go names
+    #: it.
+    coordinator_proposals_answered_by_level: dict[MemoryLevel, NonNegativeInt]
+    #: Of those, the ones whose Start recorded a go.
+    coordinator_proposal_starts_by_level: dict[MemoryLevel, NonNegativeInt]
     #: The Start box's first agents started that day.
     start_box_starts_by_level: dict[MemoryLevel, NonNegativeInt]
-    #: Every Start that day, hand-off or Start box, at warning or critical.
+    #: The coordinators a Project's Start started that day.
+    coordinator_starts_by_level: dict[MemoryLevel, NonNegativeInt]
+    #: Every Start above that day at warning or critical.
     starts_under_pressure: NonNegativeInt
+    #: Next-agent asks answered that day, a Start box's Start included, whose
+    #: answer carried no memory level, so no count above holds them: a window
+    #: that read no level, or the work item page's Start that settles an
+    #: ended card.
+    answered_without_level: NonNegativeInt
 
 
 class HookTimes(_Fields):
-    """One hook kind's handling time on one day, in milliseconds."""
+    """One harness's hooks of one kind on one day, and their handling time in
+    milliseconds: from each hook's receipt to its stored commit, including its
+    wait behind the session's earlier hooks and the store's lock, and before any
+    wait for a person (``FactoryHookTimingRow.handling_ms``). A Codex
+    SessionStart's time also holds the build of its memory."""
 
     hooks: NonNegativeInt
     p50_ms: NonNegativeFloat
@@ -171,7 +273,8 @@ class SummaryDay(_Fields):
     next_agent_asks: NextAgentDay
     #: Cowork projects whose Library file watcher stopped at its file limit.
     library_watchers_stopped: NonNegativeInt
-    hook_times: dict[HookKind, HookTimes]
+    #: The person's hooks that day, by the harness that sent them and then by kind.
+    hook_times: dict[HostedHarness, dict[HookKind, HookTimes]]
 
 
 class UsageSummary(_Fields):
@@ -183,112 +286,123 @@ class UsageSummary(_Fields):
     #: The sidecar's offset from UTC at the export, in minutes.
     utc_offset_minutes: int
     versions: SummaryVersions
-    #: Every local day with a record, oldest first.
+    #: Every local day from the first with a record through the export's day,
+    #: oldest first. A day with no record holds zero counts.
     days: list[SummaryDay]
     cost_lines: CostLines
 
 
-def local_day(moment: datetime) -> date:
-    return moment.astimezone().date()
-
-
-def _day_bounds(day: date) -> tuple[datetime, datetime]:
-    start = datetime.combine(day, time()).astimezone(UTC)
-    return start, datetime.combine(day + timedelta(days=1), time()).astimezone(UTC)
+def _local_date(column: Any) -> sa.ColumnElement[str]:
+    """``column``'s local date in SQL, as ``agent_costs.local_day`` reads it.
+    The store keeps naive UTC text (``models.UTCDateTime``), which SQLite's
+    ``localtime`` turns into the sidecar's own zone."""
+    return sa.func.date(sa.func.substr(column, 1, 19), "localtime")
 
 
 @dataclass
 class _PathCounts:
     agents: set[str] = field(default_factory=set)
+    with_requests: set[str] = field(default_factory=set)
+    untrusted: set[str] = field(default_factory=set)
     turns: int = 0
     turns_with_requests: int = 0
     incomplete_turns: int = 0
-    with_requests: set[str] = field(default_factory=set)
-    requests_by_maker: Counter[str] = field(default_factory=Counter)
-    priced_requests: int = 0
-    unpriced_requests_by_reason: Counter[str] = field(default_factory=Counter)
-    anton_requests_by_payer: Counter[str] = field(default_factory=Counter)
-
-
-@dataclass(frozen=True)
-class _Agent:
-    agent: Harness
-    launch_path: LaunchPath
-
-
-def _agents(*, session: Session, user_id: str) -> dict[str, _Agent]:
-    record = FactorySessionRecordRow
-    return {
-        row.session_id: _Agent(agent=row.agent, launch_path=launch_path(agent=row.agent, launch=row.launch))
-        for row in session.execute(
-            sa.select(record.session_id, record.agent, record.launch).where(record.user_id == user_id)
-        )
-    }
+    requests: RequestTally = field(default_factory=RequestTally)
 
 
 def _path_counts(
-    *, session: Session, user_id: str, agents: dict[str, _Agent],
+    *, session: Session, user_id: str, sessions: dict[str, SessionKey],
 ) -> dict[date, dict[LaunchPath, _PathCounts]]:
+    """Each day's agents, turns and requests per launch path, which SQL groups
+    by session and local day."""
     days: dict[date, dict[LaunchPath, _PathCounts]] = defaultdict(lambda: defaultdict(_PathCounts))
-    event, record, turn, request = FactoryEventRow, FactorySessionRecordRow, FactoryTurnRecordRow, FactoryRequestRecordRow
-
-    for session_id, at in session.execute(
-        sa.select(col(event.session_id), col(event.at))
-        .where(event.kind == "session.launching", event.source == "launcher", event.user_id == user_id,
-               col(event.session_id).in_(sa.select(record.session_id).where(record.user_id == user_id)))
-    ):
-        days[local_day(at)][agents[session_id].launch_path].agents.add(session_id)
-
-    has_request = sa.exists().where(
-        col(request.session_id) == col(turn.session_id), col(request.turn_index) == col(turn.turn_index),
+    record, turn, clock, request, pending, event = (
+        FactorySessionRecordRow, FactoryTurnRecordRow, MeasurementClock, FactoryRequestRecordRow,
+        PendingMeasurement, FactoryEventRow,
     )
-    for session_id, began_at, complete, with_requests in session.execute(
-        sa.select(col(turn.session_id), col(turn.began_at), col(turn.complete), has_request)
-        .join(record, col(record.session_id) == col(turn.session_id))
-        .where(record.user_id == user_id)
-    ):
-        counts = days[local_day(began_at)][agents[session_id].launch_path]
-        counts.agents.add(session_id)
-        if not complete:
-            counts.incomplete_turns += 1
-            continue
-        counts.turns += 1
-        counts.turns_with_requests += bool(with_requests)
+    owned = sa.select(record.session_id).where(record.user_id == user_id)
 
-    for session_id, began_at, maker, usd_list, reason in session.execute(
-        sa.select(col(request.session_id), col(request.began_at), col(request.maker), col(request.usd_list),
-                  col(request.unpriced_reason))
-        .join(record, col(record.session_id) == col(request.session_id))
-        .where(record.user_id == user_id)
-    ):
-        owner = agents[session_id]
-        counts = days[local_day(began_at)][owner.launch_path]
-        counts.with_requests.add(session_id)
-        counts.requests_by_maker[maker] += 1
-        if usd_list is None:
-            counts.unpriced_requests_by_reason[reason] += 1
-        else:
-            counts.priced_requests += 1
-        if owner.agent == "anton":
-            # An Anton launch records no MindsHub-or-key choice: every Anton agent runs on MindsHub today.
-            counts.anton_requests_by_payer["mindshub"] += 1
-    return days
+    def counts(day: date | str, session_id: str) -> _PathCounts:
+        group = days[day if isinstance(day, date) else date.fromisoformat(day)][sessions[session_id].launch_path]
+        group.agents.add(session_id)
+        return group
 
+    for session_id, at in session.execute(first_launches(session_ids=owned)):
+        counts(local_day(at), session_id)
 
-def _untrusted(*, session: Session, user_id: str) -> dict[date, set[str]]:
-    event = FactoryEventRow
-    days: dict[date, set[str]] = defaultdict(set)
-    for session_id, at in session.execute(
-        sa.select(col(event.session_id), col(event.at)).where(
-            event.user_id == user_id, col(event.session_id).is_not(None),
+    # A later launch starts no agent, so an agent that a restore or a reopen held at Cowork's hooks being trusted
+    # counts on the day it waited.
+    waited = _local_date(col(event.at))
+    for session_id, day in session.execute(
+        sa.select(col(event.session_id), waited).where(
+            col(event.session_id).in_(owned),
             sa.or_(
                 event.kind == "session.trust_pending",
                 sa.and_(event.kind == "adapter.degraded",
                         col(event.data)["reason"].as_string().in_(UNTRUSTED_HOOK_REASONS)),
             ),
-        )
+        ).distinct()
     ):
-        days[local_day(at)].add(session_id)
+        counts(day, session_id).untrusted.add(session_id)
+
+    began = _local_date(col(turn.began_at))
+    complete = col(turn.complete)
+    has_request = sa.exists().where(
+        col(request.session_id) == col(turn.session_id), col(request.turn_index) == col(turn.turn_index),
+    )
+    for session_id, day, turns, with_requests, incomplete in session.execute(
+        sa.select(
+            col(turn.session_id), began,
+            sa.func.sum(sa.case((complete, 1), else_=0)),
+            sa.func.sum(sa.case((sa.and_(complete, has_request), 1), else_=0)),
+            sa.func.sum(sa.case((complete, 0), else_=1)),
+        )
+        .where(col(turn.session_id).in_(owned))
+        .group_by(col(turn.session_id), began)
+    ):
+        group = counts(day, session_id)
+        group.turns += turns
+        group.turns_with_requests += with_requests
+        group.incomplete_turns += incomplete
+
+    # The turn records hold closed turns alone, and a turn's clock holds every turn, so a turn still running at the
+    # export marks the day it began too.
+    began = _local_date(col(clock.began_at))
+    arrived = sa.or_(
+        sa.exists().where(
+            col(request.session_id) == col(clock.session_id), col(request.turn_index) == col(clock.turn_index),
+        ),
+        sa.exists().where(
+            col(pending.session_id) == col(clock.session_id), col(pending.turn_index) == col(clock.turn_index),
+        ),
+    )
+    for session_id, day, any_arrived in session.execute(
+        sa.select(col(clock.session_id), began, sa.func.max(sa.case((arrived, 1), else_=0)))
+        .where(col(clock.session_id).in_(owned))
+        .group_by(col(clock.session_id), began)
+    ):
+        group = counts(day, session_id)
+        if any_arrived:
+            group.with_requests.add(session_id)
+
+    began = _local_date(col(request.began_at))
+    priced = col(request.usd_list).is_not(None)
+    for session_id, day, maker, is_priced, reason, requests in session.execute(
+        sa.select(col(request.session_id), began, col(request.maker), priced, col(request.unpriced_reason),
+                  sa.func.count())
+        .where(col(request.session_id).in_(owned))
+        .group_by(col(request.session_id), began, col(request.maker), priced, col(request.unpriced_reason))
+    ):
+        group = counts(day, session_id)
+        group.with_requests.add(session_id)
+        group.requests.add(agent=sessions[session_id].agent, maker=maker, priced=is_priced, reason=reason,
+                           requests=requests)
+
+    began = _local_date(col(pending.began_at))
+    for session_id, day in session.execute(
+        sa.select(col(pending.session_id), began).where(col(pending.session_id).in_(owned)).distinct()
+    ):
+        counts(day, session_id).with_requests.add(session_id)
     return days
 
 
@@ -300,38 +414,71 @@ def _median(values: list[float]) -> float | None:
 class _RuleCounts:
     proposals: int = 0
     decisions: Counter[str] = field(default_factory=Counter)
+    autosaves: int = 0
     waits: list[float] = field(default_factory=list)
 
     def model(self) -> RuleCardCounts:
         return RuleCardCounts(
             proposals=self.proposals, saves=self.decisions["save"], edits=self.decisions["edit"],
-            drops=self.decisions["drop"], undos=self.decisions["undo"], median_answer_seconds=_median(self.waits),
+            drops=self.decisions["drop"], undos=self.decisions["undo"], autosaves=self.autosaves,
+            median_answer_seconds=_median(self.waits),
         )
 
 
 def _rule_cards(*, session: Session, user_id: str) -> dict[date, RuleCardDay]:
-    event = FactoryEventRow
+    """Each day's rule cards. The proposals are the items on the cards that
+    opened that day, so a proposal of an item already on its turn's draft adds
+    none (``rule_proposals._join_card``). An item counts as Anton's lesson when
+    its ``learned_by_anton`` is true, and its decisions do too, since the
+    decision writer stamps their ``origin`` from the item
+    (``rule_decisions._decision_event``)."""
+    ask, event = AskRow, FactoryEventRow
     cards: dict[date, _RuleCounts] = defaultdict(_RuleCounts)
     anton: dict[date, _RuleCounts] = defaultdict(_RuleCounts)
     by_harness: dict[date, Counter[str]] = defaultdict(Counter)
-    data = col(event.data)
-    for kind, at, harness, origin, result, decision, waited in session.execute(
-        sa.select(
-            col(event.kind), col(event.at), col(event.harness), data["origin"].as_string(), data["result"].as_string(),
-            data["decision"].as_string(), data["waited_seconds"].as_float(),
-        ).where(event.user_id == user_id, col(event.kind).in_(("memory.proposed", "memory.decision")))
+
+    def counts(day: date | str, learned_by_anton: bool) -> _RuleCounts:
+        day = day if isinstance(day, date) else date.fromisoformat(day)
+        return anton[day] if learned_by_anton else cards[day]
+
+    item = sa.func.json_each(col(ask.rules)).table_valued("value")
+    learned = sa.func.coalesce(sa.func.json_extract(item.c.value, "$.learned_by_anton"), 0) == 1
+    opened = _local_date(col(ask.opened_at))
+    for day, harness, is_anton, items in session.execute(
+        sa.select(opened, col(ask.harness), learned, sa.func.count())
+        .select_from(ask).join(item, sa.true())
+        .where(ask.user_id == user_id, ask.kind == "rule_proposal")
+        .group_by(opened, col(ask.harness), learned)
     ):
-        day = local_day(at)
-        counts = anton[day] if origin == "learned_by_anton" else cards[day]
-        if kind == "memory.proposed":
-            if result == "pending":
-                counts.proposals += 1
-                if origin != "learned_by_anton" and harness is not None:
-                    by_harness[day][harness] += 1
-            continue
-        counts.decisions[decision] += 1
-        if decision != "undo" and waited is not None:
-            counts.waits.append(waited)
+        counts(day, is_anton).proposals += items
+        if not is_anton and harness is not None:
+            by_harness[date.fromisoformat(day)][harness] += items
+
+    data = col(event.data)
+    from_anton = data["origin"].as_string() == "learned_by_anton"
+    decision = data["decision"].as_string()
+    at = _local_date(col(event.at))
+    for day, is_anton, decided, clicks in session.execute(
+        sa.select(at, from_anton, decision, sa.func.count())
+        .where(event.user_id == user_id, event.kind == "memory.decision")
+        .group_by(at, from_anton, decision)
+    ):
+        counts(day, is_anton).decisions[decided] += clicks
+    for day, is_anton, saved in session.execute(
+        sa.select(at, from_anton, sa.func.count())
+        .where(event.user_id == user_id, event.kind == "memory.proposed", data["result"].as_string() == "saved")
+        .group_by(at, from_anton)
+    ):
+        counts(day, is_anton).autosaves += saved
+    # A card's first answer has its shortest wait, since every wait runs from the card's opening.
+    ask_id = data["ask_id"].as_string()
+    for is_anton, first_at, waited in session.execute(
+        sa.select(from_anton, sa.func.min(col(event.at)), sa.func.min(data["waited_seconds"].as_float()))
+        .where(event.user_id == user_id, event.kind == "memory.decision", decision != "undo",
+               data["waited_seconds"].as_float().is_not(None))
+        .group_by(ask_id, from_anton)
+    ):
+        counts(local_day(first_at), is_anton).waits.append(waited)
     return {
         day: RuleCardDay(cards=cards[day].model(), proposals_by_harness=dict(by_harness[day]),
                          anton_lessons=anton[day].model())
@@ -341,67 +488,140 @@ def _rule_cards(*, session: Session, user_id: str) -> dict[date, RuleCardDay]:
 
 @dataclass
 class _AskCounts:
-    answered: Counter[str] = field(default_factory=Counter)
-    starts: Counter[str] = field(default_factory=Counter)
-    start_box: Counter[str] = field(default_factory=Counter)
+    """One day's answered next-agent asks by origin (``_next_agent_asks``) and memory level."""
+
+    answered: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
+    starts: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
+    without_level: int = 0
+
+    def model(self) -> NextAgentDay:
+        return NextAgentDay(
+            answered_by_level=dict(self.answered["handoff"]), starts_by_level=dict(self.starts["handoff"]),
+            coordinator_proposals_answered_by_level=dict(self.answered["coordinator_proposal"]),
+            coordinator_proposal_starts_by_level=dict(self.starts["coordinator_proposal"]),
+            start_box_starts_by_level=dict(self.starts["start_box"]),
+            coordinator_starts_by_level=dict(self.starts["coordinator_start"]),
+            starts_under_pressure=sum(
+                starts[level] for starts in self.starts.values() for level in ("warning", "critical")
+            ),
+            answered_without_level=self.without_level,
+        )
 
 
 def _next_agent_asks(*, session: Session, user_id: str) -> dict[date, NextAgentDay]:
+    """Each answer stores the level its card showed before it settles: a
+    Start's go (``go_records.record_go_in_transaction``), and a Not now or an
+    ended card's answer (``handoff_answers``, ``start_box.answer_first_proposal``).
+
+    An ask's origin: a hand-off's ask holds ``handoff``; the Start box's first
+    agent and a Project's coordinator Start hold ``start_request_digest``,
+    told apart by the proposal's ``flow_agent``, and count their Starts alone;
+    a coordinator's proposal names its ``proposed_by_session_id``. A
+    coordinator's proposal that a hand-off's Start answered with it
+    (``AskRow.go_proposal_ask_id``) counts once, as that hand-off's answer.
+
+    A Start counts as one only when it recorded a go, as every Start that
+    starts an agent does. An ended card's Start records none: it opens the
+    next agent's card, whose own Start starts that agent. A hand-off's or a
+    coordinator proposal's go that the go check withdrew, such as one on an
+    item that closed before the launch, counts as an answer at its level and
+    not as a Start: the withdrawal keeps the ask's answer time and level and
+    clears its decision (``ask_broker.finish_in_transaction``). A Start box's
+    or a Project's coordinator Start that the go check withdrew counts
+    nowhere, since those count only their Starts."""
     ask = AskRow
+    linking = aliased(AskRow)
+    linked = sa.select(col(linking.go_proposal_ask_id)).where(col(linking.go_proposal_ask_id).is_not(None))
+    proposal = col(ask.proposal)
+    origin = sa.case(
+        (col(ask.note_continuation).is_not(None), "note"),
+        (sa.and_(col(ask.start_request_digest).is_not(None), proposal["flow_agent"].as_string() == "coordinator"),
+         "coordinator_start"),
+        (col(ask.start_request_digest).is_not(None), "start_box"),
+        (sa.and_(col(ask.handoff).is_(None), proposal["proposed_by_session_id"].as_string().is_not(None)),
+         "coordinator_proposal"),
+        else_="handoff",
+    )
+    started = sa.and_(col(ask.decision) == "start", col(ask.go_recorded_at).is_not(None))
+    answered = _local_date(col(ask.answered_at))
     days: dict[date, _AskCounts] = defaultdict(_AskCounts)
-    for answered_at, level, decision, from_start_box in session.execute(
-        sa.select(col(ask.answered_at), col(ask.memory_level), col(ask.decision),
-                  col(ask.start_request_digest).is_not(None))
+    for day, came_from, is_start, level, asks in session.execute(
+        sa.select(answered, origin, started, col(ask.memory_level), sa.func.count())
         .where(ask.user_id == user_id, ask.kind == "next_agent", col(ask.answered_at).is_not(None),
-               col(ask.memory_level).is_not(None))
+               col(ask.ask_id).not_in(linked))
+        .group_by(answered, origin, started, col(ask.memory_level))
     ):
-        counts = days[local_day(answered_at)]
-        if from_start_box:
-            if decision == "start":
-                counts.start_box[level] += 1
+        if came_from == "note" or (came_from in ("start_box", "coordinator_start") and not is_start):
             continue
-        counts.answered[level] += 1
-        if decision == "start":
-            counts.starts[level] += 1
-    return {
-        day: NextAgentDay(
-            answered_by_level=dict(counts.answered), starts_by_level=dict(counts.starts),
-            start_box_starts_by_level=dict(counts.start_box),
-            starts_under_pressure=sum(
-                counts.starts[level] + counts.start_box[level] for level in ("warning", "critical")
-            ),
-        )
-        for day, counts in days.items()
-    }
+        counts = days[date.fromisoformat(day)]
+        if level is None:
+            counts.without_level += asks
+            continue
+        counts.answered[came_from][level] += asks
+        if is_start:
+            counts.starts[came_from][level] += asks
+    return {day: counts.model() for day, counts in days.items()}
 
 
 def _watchers_stopped(*, session: Session, user_id: str) -> dict[date, int]:
     event = FactoryEventRow
-    projects: dict[date, set[str]] = defaultdict(set)
-    for at, project_id in session.execute(
-        sa.select(col(event.at), col(event.data)["project_id"].as_string())
-        .where(event.kind == "library.watcher_stopped", event.user_id == user_id)
-    ):
-        projects[local_day(at)].add(project_id)
-    return {day: len(ids) for day, ids in projects.items()}
-
-
-def _hook_times(*, session: Session) -> dict[date, dict[str, HookTimes]]:
-    """The hook timings carry no session or user: every hook this laptop's sidecar answered."""
-    timing = FactoryHookTimingRow
-    samples: dict[date, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    for received_at, kind, handling_ms in session.execute(
-        sa.select(col(timing.received_at), col(timing.kind), col(timing.handling_ms))
-    ):
-        name = kind if re.fullmatch(HOOK_KIND_PATTERN, kind) else OTHER_HOOK_KIND
-        samples[local_day(received_at)][name].append(handling_ms)
+    day = _local_date(col(event.at))
     return {
-        day: {
-            kind: HookTimes(hooks=len(values), p50_ms=percentile(values, 50), p95_ms=percentile(values, 95))
-            for kind, values in sorted(kinds.items())
-        }
-        for day, kinds in samples.items()
+        date.fromisoformat(at): projects
+        for at, projects in session.execute(
+            sa.select(day, sa.func.count(sa.distinct(col(event.data)["project_id"].as_string())))
+            .where(event.kind == "library.watcher_stopped", event.user_id == user_id)
+            .group_by(day)
+        )
     }
+
+
+def percentile(values: Sequence[float], p: float) -> float:
+    """The ``p``th percentile, 0 to 100, of ``values``, interpolated linearly
+    between the two closest ranks, as ``statistics.quantiles`` with
+    ``method="inclusive"`` cuts them. Raises ``ValueError`` for no values."""
+    if not values:
+        raise ValueError("a percentile needs at least one value")
+    if not 0 <= p <= 100:
+        raise ValueError("a percentile is between 0 and 100")
+    ordered = sorted(values)
+    rank = (len(ordered) - 1) * p / 100
+    low = math.floor(rank)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+#: How many hook times one fetch from the store holds.
+HOOK_TIMES_PER_FETCH = 10_000
+
+
+def hook_times_query(*, user_id: str) -> sa.Select[Any]:
+    """``user_id``'s hook times, each with its local day, harness and kind, a
+    kind outside ``HookKind`` read as ``other``. The owner's index
+    (``ix_factory_hook_timings_user_received_at``) finds the rows, and SQL sorts
+    them into one run per day, harness and kind, each in ascending order."""
+    timing = FactoryHookTimingRow
+    day = _local_date(col(timing.received_at))
+    kind = sa.case((col(timing.kind).in_(sorted(_HOOK_KINDS)), col(timing.kind)), else_=OTHER_HOOK_KIND)
+    return (
+        sa.select(day, col(timing.harness), kind, col(timing.handling_ms))
+        .where(col(timing.user_id) == user_id)
+        .order_by(day, col(timing.harness), kind, col(timing.handling_ms))
+    )
+
+
+def _hook_times(*, session: Session, user_id: str) -> dict[date, dict[str, dict[str, HookTimes]]]:
+    """``user_id``'s hook times per local day, harness and kind. The read
+    holds one run's times at a time (``hook_times_query``), and each
+    percentile's sort finds them in order."""
+    rows = session.execute(hook_times_query(user_id=user_id).execution_options(yield_per=HOOK_TIMES_PER_FETCH))
+    times: dict[date, dict[str, dict[str, HookTimes]]] = defaultdict(lambda: defaultdict(dict))
+    for (on, harness, name), run in itertools.groupby(rows, key=operator.itemgetter(0, 1, 2)):
+        ordered = [handling_ms for *_, handling_ms in run]
+        times[date.fromisoformat(on)][harness][name] = HookTimes(
+            hooks=len(ordered), p50_ms=percentile(ordered, 50), p95_ms=percentile(ordered, 95),
+        )
+    return times
 
 
 def _harnesses(paths: Iterable[PathDay]) -> list[HarnessDay]:
@@ -413,50 +633,65 @@ def _harnesses(paths: Iterable[PathDay]) -> list[HarnessDay]:
     ]
 
 
+def _day_end(day: date, *, now: datetime) -> datetime:
+    """The moment a day's telemetry states are read at: its end, or ``now`` for today."""
+    return min(day_start(day + timedelta(days=1)), now)
+
+
 def _path_days(
-    *, session: Session, day: date, counts: dict[LaunchPath, _PathCounts], untrusted: Collection[str], now: datetime,
+    *, counts: dict[LaunchPath, _PathCounts], states: Mapping[SessionMoment, TelemetryState], end: datetime,
 ) -> list[PathDay]:
-    """One day's paths. The telemetry states run as of the day's end, or now for today."""
-    ids = set().union(*(path.agents for path in counts.values()))
-    states = telemetry_states(session=session, session_ids=ids, now=min(_day_bounds(day)[1], now))
+    """One day's paths, with each agent's telemetry state at ``end``, the day's end."""
     return [
         PathDay(
             launch_path=path, agents=len(group.agents),
-            telemetry_off=sum(states.get(agent) in TELEMETRY_OFF for agent in group.agents),
-            untrusted_hooks=len(group.agents & set(untrusted)),
+            telemetry_off=sum(states.get(SessionMoment(session_id=agent, at=end)) in TELEMETRY_OFF
+                              for agent in group.agents),
+            untrusted_hooks=len(group.untrusted),
             no_request_records=len(group.agents - group.with_requests),
             turns=group.turns, turns_with_requests=group.turns_with_requests, incomplete_turns=group.incomplete_turns,
-            requests_by_maker=dict(group.requests_by_maker), priced_requests=group.priced_requests,
-            unpriced_requests_by_reason=dict(group.unpriced_requests_by_reason),
-            anton_requests_by_payer=dict(group.anton_requests_by_payer),
+            requests_by_maker=dict(group.requests.by_maker), priced_requests=group.requests.priced,
+            unpriced_requests_by_reason=dict(group.requests.unpriced_by_reason),
+            anton_requests_by_payer=dict(group.requests.anton_by_payer),
         )
         for path, group in sorted(counts.items())
     ]
 
 
+def _every_day(*, recorded: set[date], now: datetime) -> list[date]:
+    """Every day from the first of ``recorded`` through ``now``'s, or none when nothing is recorded."""
+    if not recorded:
+        return []
+    first, last = min(recorded), max(*recorded, local_day(now))
+    return [first + timedelta(days=offset) for offset in range((last - first).days + 1)]
+
+
 def read_usage_summary(
     *, session: Session, user_id: str, now: datetime, versions: SummaryVersions, cost_lines: CostLines,
 ) -> UsageSummary:
-    """``user_id``'s summary of every local day up to ``now``. The hook times
-    count every hook the sidecar answered, since they carry no user."""
-    agents = _agents(session=session, user_id=user_id)
-    paths = _path_counts(session=session, user_id=user_id, agents=agents)
-    untrusted = _untrusted(session=session, user_id=user_id)
+    """``user_id``'s summary of every local day from the first with a record
+    through ``now``'s."""
+    sessions = owned_sessions(session=session, user_id=user_id)
+    paths = _path_counts(session=session, user_id=user_id, sessions=sessions)
+    # One read takes every day's agents' states, each at its own day's end.
+    states = telemetry_states_at(session=session, moments=[
+        SessionMoment(session_id=agent, at=_day_end(day, now=now))
+        for day, groups in paths.items() for group in groups.values() for agent in group.agents
+    ])
     rules = _rule_cards(session=session, user_id=user_id)
     asks = _next_agent_asks(session=session, user_id=user_id)
     watchers = _watchers_stopped(session=session, user_id=user_id)
-    hooks = _hook_times(session=session)
-    no_rules = RuleCardCounts(proposals=0, saves=0, edits=0, drops=0, undos=0, median_answer_seconds=None)
+    hooks = _hook_times(session=session, user_id=user_id)
+    no_rules = RuleCardCounts(
+        proposals=0, saves=0, edits=0, drops=0, undos=0, autosaves=0, median_answer_seconds=None,
+    )
     days = []
-    for day in sorted(set(paths) | set(rules) | set(asks) | set(watchers) | set(hooks)):
-        path_days = _path_days(session=session, day=day, counts=paths.get(day, {}), untrusted=untrusted.get(day, ()),
-                               now=now)
+    for day in _every_day(recorded=set(paths) | set(rules) | set(asks) | set(watchers) | set(hooks), now=now):
+        path_days = _path_days(counts=paths.get(day, {}), states=states, end=_day_end(day, now=now))
         days.append(SummaryDay(
             date=day, paths=path_days, harnesses=_harnesses(path_days),
             rule_cards=rules.get(day) or RuleCardDay(cards=no_rules, proposals_by_harness={}, anton_lessons=no_rules),
-            next_agent_asks=asks.get(day) or NextAgentDay(
-                answered_by_level={}, starts_by_level={}, start_box_starts_by_level={}, starts_under_pressure=0,
-            ),
+            next_agent_asks=asks.get(day) or _AskCounts().model(),
             library_watchers_stopped=watchers.get(day, 0), hook_times=hooks.get(day, {}),
         ))
     offset = now.astimezone().utcoffset() or timedelta()

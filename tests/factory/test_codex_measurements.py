@@ -12,12 +12,14 @@ from unittest.mock import patch
 
 import pytest
 
+from cowork.factory import coverage_routes, snapshot
 from cowork.factory.codex_health import expire_due
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.measurement_writer import flush_due_requests
 from cowork.factory.notifier import notifier_for
 from cowork.factory.price_refresh import seed_prices
-from tests.factory.test_codex_hook_adapter import FIXTURES, SESSION, capture, hook, launch, post, replay, sidecar  # noqa: F401
+from tests.factory.test_codex_hook_adapter import FIXTURES, NEXT, SESSION, capture, hook, launch, post, replay, sidecar  # noqa: F401
+from tests.factory.test_engine_ask_replay import later_clock
 from tests.factory.test_factory_hooks_transport import BEARER
 from tests.factory.test_otlp_receiver import PRIVATE, _batch, _export, _log, _register
 
@@ -26,6 +28,8 @@ HOOKS = capture("subagent_and_compact")
 MAIN = HOOKS[0]["session_id"]
 TURN = next(row["turn_id"] for row in HOOKS if row["hook_event_name"] == "UserPromptSubmit")
 MODEL = "gpt-6-luna"
+#: How far on ``settle`` runs the Codex timers, past their 30-second deadlines.
+SETTLE_AFTER = timedelta(seconds=40)
 
 
 @pytest.fixture(autouse=True)
@@ -34,13 +38,41 @@ def installed_prices(factory_home):
 
 
 def settle(home):
-    now = datetime.now(UTC) + timedelta(seconds=40)
+    now = datetime.now(UTC) + SETTLE_AFTER
     expire_due(db_uri=home.db_uri, now=now)
     flush_due_requests(db_uri=home.db_uri, now=now)
 
 
 def saved(home, columns):
     return home.rows(sql=f"SELECT {columns} FROM factory_request_records ORDER BY began_at,attempt")
+
+
+async def test_distinct_compact_after_failed_retries_starts_its_own_clock(sidecar, factory_home):
+    compact = next(h for h in HOOKS if h["hook_event_name"] == "PreCompact" and h["trigger"] == "manual")
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await post(server, HOOKS[0])
+        for turn, statuses in (("first", ("failed", "failed")), ("second", ("failed", "completed"))):
+            await post(server, {**compact, "turn_id": turn})
+            for attempt_number, status in enumerate(statuses, start=1):
+                request = {"session_id": MAIN, "thread_id": MAIN, "turn_id": turn, "request_id": turn,
+                           "attempt_number": attempt_number, "kind": "foreground_compaction", "model": MODEL}
+                await post(server, {**request, "hook_event_name": "PreModelRequest"})
+                await post(server, {**request, "hook_event_name": "PostModelRequest", "status": status})
+    settle(factory_home)
+    assert saved(factory_home, "turn_index,attempt,status") == [
+        (1, 1, "error"), (1, 2, "error"), (2, 1, "error"), (2, 2, "ok")]
+    assert factory_home.rows(sql="""
+        SELECT turn_index, json_extract(compactions, '$.manual'), ended_at
+        FROM factory_turn_records ORDER BY turn_index
+    """) == [
+        (i, 1, at) for i, (at,) in enumerate(factory_home.rows(sql="""
+            SELECT max(at) FROM factory_events WHERE kind = 'model_request.observed'
+            AND prompt_id IN ('first', 'second') GROUP BY prompt_id ORDER BY prompt_id
+        """), start=1)
+    ]
+    assert factory_home.rows(sql="SELECT turns FROM factory_conversation_records") == [(0,)]
 
 
 def start():
@@ -70,23 +102,40 @@ async def test_recorded_retries_compaction_and_child_requests(sidecar, factory_h
     async with sidecar() as server:
         await _register(server=server, session=SESSION)
         await post(server, HOOKS[0])
-        # Put the recorded batch on this replay's clock, after its SessionStart trusted the hook channel.
-        instant = time.time_ns()
-        for seq, record in enumerate(records):
-            record["timeUnixNano"] = str(instant + 1000 * seq)
+        # Keep the recording's native completions within their corresponding turn in this wall-clock replay.
+        completions = {}
+        starts = {}
+        for record in records:
+            attrs = {a["key"]: next(iter(a["value"].values())) for a in record["attributes"]}
+            if attrs["event.name"] == "codex.conversation_starts":
+                starts[attrs["conversation.id"]] = record
+            else:
+                completions[attrs["conversation.id"], int(attrs["input_token_count"])] = record
+        await _export(server=server, session=SESSION, batch=_batch(starts[MAIN]))
+        for payload in HOOKS[1:]:
+            if payload["hook_event_name"] == "SubagentStart":
+                child = payload["agent_id"]
+                warmup = completions.pop((child, 2))
+                warmup["timeUnixNano"] = str(time.time_ns())
+                await _export(server=server, session=SESSION, batch=_batch(starts[child], warmup))
+            elif payload.get("token_usage"):
+                wire = completions.pop((payload["thread_id"], payload["token_usage"]["input_tokens"]))
+                wire["timeUnixNano"] = str(time.time_ns())
+                await _export(server=server, session=SESSION, batch=_batch(wire))
+            await post(server, payload)
+        assert not completions
         await _export(server=server, session=SESSION, batch=_batch(*records))
-        await _export(server=server, session=SESSION, batch=_batch(*records))
-        await replay(server, HOOKS[1:])
     settle(factory_home)
     rows = saved(factory_home, "status,attempt,turn_index,kind,maker,agent_type,effort,usd_list,latency_ms,request_id")
-    assert len(rows) == 19
+    assert len(rows) == 20
     failed = [r for r in rows if r[0] == "error"]
     assert [r[1] for r in failed] == list(range(1, 13))
     assert {r[7] for r in failed} == {0}
     succeeded = [r for r in rows if r[0] == "ok"]
-    assert all(r[6] == "low" and r[7] is not None and r[8] is not None for r in succeeded)
+    assert all(r[6] == "low" and r[7] is not None for r in succeeded)
+    assert sum(r[8] is not None for r in succeeded) == 7  # The eighth completion is the hookless warm-up.
     assert {r[9] for r in failed} == {next(r[9] for r in succeeded if r[1] == 13)}
-    assert [(r[2], r[5]) for r in rows if r[4] == "subagent"] == [(2, "default"), (2, "default")]
+    assert [(r[2], r[5]) for r in rows if r[4] == "subagent"] == [(2, "default")] * 3
     assert [(r[2], r[3]) for r in rows if r[3] == "foreground_compaction"] == [(3, "foreground_compaction")]
     assert factory_home.rows(sql="SELECT turns FROM factory_conversation_records") == [(2,)]
     assert factory_home.rows(sql="SELECT opened_by,json_extract(compactions,'$.manual') FROM factory_turn_records "
@@ -178,6 +227,9 @@ async def test_live_coverage_tracks_a_gap_while_settled_mixed_spend_remains_visi
         await attempt(server, request_id="awaiting-telemetry")
         await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
         settle(factory_home)
+        # The routes read at the moment settle stood in for, after the gap's deadline.
+        monkeypatch.setattr(coverage_routes, "datetime", later_clock(SETTLE_AFTER))
+        monkeypatch.setattr(snapshot, "datetime", later_clock(SETTLE_AFTER))
 
         async def assert_live_coverage(*, missing):
             coverage = await server.api.get("/api/v1/factory/coverage", headers=BEARER)
@@ -189,6 +241,7 @@ async def test_live_coverage_tracks_a_gap_while_settled_mixed_spend_remains_visi
             cost = next(row for row in snapshot["session_costs"] if row["session_id"] == SESSION)
             assert live["telemetry"] == ("codex_not_arriving" if missing else "on")
             assert agent["codex_telemetry_missing"] is missing
+            # The pane warns, and the Agents row keeps the settled spend in view beside the warning.
             assert not cost["cost_unavailable"]
             assert (cost["usd_priced"], cost["unpriced_requests"], cost["usd_list"]) == (13, 1, None)
 
@@ -208,7 +261,8 @@ async def test_worker_restart_keeps_unattributed_attempt_and_late_match_immutabl
         settle(factory_home)
         # A timer-created usage event reaches idle listeners.
         published.assert_called_once()
-    assert factory_home.rows(sql="SELECT due_at FROM factory_codex_telemetry_gaps") == [(None,)]
+    # The gap's timer fired, and the gap keeps the moment its warning began.
+    assert factory_home.rows(sql="SELECT fired, due_at IS NOT NULL FROM factory_codex_telemetry_gaps") == [(1, 1)]
     async with sidecar() as restarted:
         await _register(server=restarted, session=SESSION)
         with caplog.at_level("INFO", logger="cowork.factory.codex_measurements"):
@@ -225,6 +279,11 @@ async def test_tel_first_orders_equal_counts_by_thread_then_native_time(sidecar,
     async with sidecar() as server:
         await _register(server=server, session=SESSION)
         await hook(server, "UserPromptSubmit", conversation=MAIN, turn_id=TURN, prompt="open")
+        # Both attempts began while the prompt was open. Their completion batch beats both Post hooks.
+        for request_id in ("first", "second"):
+            await post(server, {"hook_event_name": "PreModelRequest", "session_id": MAIN, "thread_id": MAIN,
+                                "turn_id": TURN, "model": MODEL, "request_id": request_id, "attempt_number": 1,
+                                "kind": "sampling"})
         when = datetime.now(UTC)
         low = completion(when=when, model_reasoning_effort="low")
         high = completion(when=when + timedelta(microseconds=1), model_reasoning_effort="high")
@@ -235,7 +294,7 @@ async def test_tel_first_orders_equal_counts_by_thread_then_native_time(sidecar,
         await attempt(server, request_id="second")
         await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
     settle(factory_home)
-    assert saved(factory_home, "turn_index,effort") == [(1, "low"), (1, "high")]
+    assert saved(factory_home, "turn_index,effort") == [(1, "low"), (1, "high"), (None, "max")]
 
 
 async def test_failed_attempt_waits_for_proof_and_ends_at_the_failed_hook(sidecar, factory_home):
@@ -315,3 +374,183 @@ async def test_vendor_estimate_joins_a_proven_turn_in_either_order(sidecar, fact
     from cowork.factory import measurement_rollup_tables
 
     assert factory_home.rows(sql=f"SELECT vendor_turn_usd FROM {measurement_rollup_tables.turns.name}") == [(13,)]
+
+
+@pytest.mark.parametrize("settled_first", (False, True))
+async def test_recovered_prompt_keeps_a_distinct_equal_count_completion(sidecar, factory_home, settled_first):
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await _export(server=server, session=SESSION, batch=_batch(start(), completion()))
+        if settled_first:
+            settle(factory_home)
+        await hook(server, "UserPromptSubmit", conversation=MAIN, turn_id=TURN, prompt="new turn")
+        await attempt(server, request_id="new-request")
+        await _export(server=server, session=SESSION, batch=_batch(completion()))
+        await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
+    settle(factory_home)
+    assert saved(factory_home, "turn_index,usd_list") == [(None, 13), (1, 13)]
+
+
+async def test_hooks_first_orders_equal_counts_by_native_time(sidecar, factory_home):
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await attempt(server, request_id="first")
+        first = completion(model_reasoning_effort="low")
+        await attempt(server, request_id="second")
+        second = completion(model_reasoning_effort="high", service_tier="priority")
+        await _export(server=server, session=SESSION, batch=_batch(second, first))
+    settle(factory_home)
+    assert saved(factory_home, "effort,usd_list") == [("low", 13), ("high", None)]
+
+
+@pytest.mark.parametrize("usage", (None, {"input_tokens": 300, "output_tokens": 10}))
+async def test_an_older_match_preserves_the_newer_hooks_deadline(sidecar, factory_home, usage):
+    from tests.factory.test_codex_telemetry_health import _warning
+
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await attempt(server, request_id="first")
+        first = completion()
+        await attempt(server, request_id="second", token_usage=usage)
+        await _export(server=server, session=SESSION, batch=_batch(first))
+    settle(factory_home)
+    assert _warning(db_uri=factory_home.db_uri, now=datetime.now(UTC) + timedelta(seconds=50))
+
+
+async def test_a_distinct_telemetry_thread_has_its_own_conversation(sidecar, factory_home):
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await _export(server=server, session=SESSION, batch=_batch(start(), completion()))
+        await _export(server=server, session=SESSION, batch=_batch(
+            _log(name="codex.conversation_starts", **{"conversation.id": NEXT}), completion(**{"conversation.id": NEXT})))
+    settle(factory_home)
+    assert saved(factory_home, "harness_session_id,maker,usd_list") == [(MAIN, "session", 13), (NEXT, "session", 13)]
+
+
+async def test_buffered_completion_uses_the_previous_native_conversation(sidecar, factory_home):
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await _export(server=server, session=SESSION, batch=_batch(start()))
+        old = completion()
+        await hook(server, "SessionStart", conversation=NEXT, source="clear")
+        await _export(server=server, session=SESSION, batch=_batch(old))
+    settle(factory_home)
+    assert saved(factory_home, "harness_session_id,maker,usd_list") == [(MAIN, "session", 13)]
+
+
+async def test_previous_launch_without_a_start_preserves_the_live_conversation(sidecar, factory_home):
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await _export(server=server, session=SESSION, batch=_batch(completion()))
+    seq = launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION, launch_seq=seq)
+        await _export(server=server, session=SESSION, launch_seq=seq, batch=_batch(
+            _log(name="codex.conversation_starts", **{"conversation.id": NEXT}), completion(**{"conversation.id": NEXT})))
+    settle(factory_home)
+    assert saved(factory_home, "harness_session_id,maker,usd_list") == [(MAIN, "session", 13), (NEXT, "session", 13)]
+    assert factory_home.rows(sql="SELECT harness_session_id FROM factory_conversation_records WHERE ended_at IS NULL") == [(NEXT,)]
+    assert factory_home.rows(sql="SELECT count(*) FROM factory_conversation_records WHERE ended_at < started_at") == [(0,)]
+
+
+async def test_counted_completion_without_model_hook_belongs_to_its_open_turn(sidecar, factory_home):
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "UserPromptSubmit", conversation=MAIN, turn_id=TURN, prompt="open")
+        await _export(server=server, session=SESSION, batch=_batch(completion()))
+        await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
+    settle(factory_home)
+    assert saved(factory_home, "turn_index,usd_list") == [(1, 13)]
+
+
+async def test_upgrade_recovers_only_unsettled_legacy_completions(sidecar, factory_home):
+    from alembic import command
+
+    from cowork.factory import lineage
+    from cowork.factory.connection_rules import migration_engine
+
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await _export(server=server, session=SESSION, batch=_batch(start(), completion()))
+        settle(factory_home)
+        await _export(server=server, session=SESSION, batch=_batch(completion(**{"conversation.id": NEXT})))
+        await hook(server, "UserPromptSubmit", conversation=MAIN, turn_id=TURN, prompt="open")
+        await attempt(server, request_id="pending-on-upgrade", token_usage={"input_tokens": 300, "output_tokens": 10})
+        await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            command.downgrade(config, "1eba17b9e5f5")
+            # Once it had seen a hook, the previous receiver skipped the deadline and assumed the live writer was the parent.
+            db.exec_driver_sql("""
+                UPDATE factory_codex_observations SET due_at = NULL,
+                    payload = json_set(payload, '$.main', ?, '$.conversation_index', 1, '$.telemetry_only', 0)
+                WHERE source = 'completion' AND thread_id = ?
+            """, (MAIN, NEXT))
+            command.upgrade(config, "heads")
+            assert db.exec_driver_sql("""
+                SELECT thread_id FROM factory_codex_observations WHERE due_at IS NOT NULL
+            """).all() == [(NEXT,)]
+            assert db.exec_driver_sql("""
+                SELECT h.match_from = pre.at FROM factory_codex_observations AS h
+                JOIN factory_events AS pre ON pre.session_id = h.session_id
+                  AND pre.kind = 'model_request.observed' AND json_extract(pre.data, '$.phase') = 'started'
+                WHERE h.source = 'hook'
+            """).one() == (1,)
+    finally:
+        engine.dispose()
+    settle(factory_home)
+    settle(factory_home)
+    assert saved(factory_home, "harness_session_id,source,usd_list") == [
+        (MAIN, "otel", 13), (NEXT, "otel", 13), (MAIN, "hook", None),
+    ]
+
+
+async def test_legacy_child_receipt_uses_its_own_launch_parent(sidecar, factory_home):
+    launch(factory_home, model=MODEL)
+    child = next(payload for payload in HOOKS if payload["hook_event_name"] == "SubagentStart")
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "UserPromptSubmit", conversation=MAIN, turn_id=TURN, prompt="open")
+        await _export(server=server, session=SESSION, batch=_batch(completion(**{"conversation.id": child["agent_id"]})))
+        await post(server, child)
+        await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
+    seq = launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION, launch_seq=seq)
+        await _export(server=server, session=SESSION, launch_seq=seq, batch=_batch(
+            _log(name="codex.conversation_starts", **{"conversation.id": NEXT})))
+    with factory_home.connect() as db:
+        db.execute("UPDATE factory_codex_observations SET payload = json_remove(payload, '$.main', '$.agent_type') "
+                   "WHERE source = 'child'")
+    settle(factory_home)
+    assert saved(factory_home, "harness_session_id,turn_index,maker,agent_type") == [(MAIN, 1, "subagent", "default")]
+
+
+@pytest.mark.parametrize("buffered_first", (False, True))
+async def test_pre_model_boundary_keeps_an_earlier_equal_count_attempt_in_the_same_turn(sidecar, factory_home, buffered_first):
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "UserPromptSubmit", conversation=MAIN, turn_id=TURN, prompt="open")
+        old = completion(model_reasoning_effort="low")
+        if not buffered_first:
+            await _export(server=server, session=SESSION, batch=_batch(old))
+        await attempt(server, request_id="new-request")
+        fast = completion(model_reasoning_effort="high", service_tier="priority")
+        await _export(server=server, session=SESSION, batch=_batch(old, fast) if buffered_first else _batch(fast))
+        await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
+    settle(factory_home)
+    assert saved(factory_home, "source,turn_index,effort,usd_list") == [
+        ("otel", 1, "low", 13), ("hook", 1, "high", None),
+    ]

@@ -146,7 +146,7 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
             launch_work_item_in_transaction(
                 session=db, owner_user_id=go.user_id, work_item_id=item.id, session_id=session_id,
                 flow_step=go.go_pick["flow_agent"], launch_id=go.ask_id, start_line=go.go_start_line,
-                mode=go.go_pick["mode"], advance=True,
+                advance=True,
             )
             # The exit can arrive before the spawn receipt. Its projection ran
             # while the predecessor still owned the item; now it can open recovery.

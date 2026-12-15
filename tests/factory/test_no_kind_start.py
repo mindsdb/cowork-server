@@ -305,7 +305,7 @@ async def test_an_agents_pick_is_fixed_once_the_agent_after_start_work_starts(ca
         with write_transaction(db_uri=scope.db_uri) as db:
             launch_work_item_in_transaction(
                 session=db, owner_user_id=scope.user_id, work_item_id=item.id, session_id="build-1", flow_step="build",
-                launch_id="build-1", start_line="Build it", mode="manual", advance=True,
+                launch_id="build-1", start_line="Build it", advance=True,
             )
         assert (_item(scope).flow_step, _item(scope).work_kind_fixed) == ("build", True)
         refused = await _patch_kind(web, item.id, "general")
@@ -320,7 +320,7 @@ async def test_a_pick_that_isnt_fixed_still_takes_the_users_change(caller, facto
         # Start work running again keeps the pick open to the user's Change.
         launch_work_item_in_transaction(
             session=db, owner_user_id=scope.user_id, work_item_id=item.id, session_id="start-2",
-            flow_step="start_work", launch_id="start-2", start_line="Revise it", mode="manual", advance=True,
+            flow_step="start_work", launch_id="start-2", start_line="Revise it", advance=True,
         )
     assert _item(scope).work_kind_fixed is False
     async with api as web:

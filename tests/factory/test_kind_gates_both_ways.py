@@ -212,7 +212,8 @@ GROUPS: list[ExpectedChange] = [
     # The kind PATCH.
     ExpectedChange(
         reason="New allow: the base refused a Start request with no kind; at the head the draft exists and takes the "
-               "PATCH, also once dropped, which Reopen returns to a Draft, and once dropped and reopened.",
+               "PATCH, a null kind that changes nothing too, also once dropped, which Reopen returns to a Draft, and "
+               "once dropped and reopened.",
         cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
                for cell in _patch(state, [None], lambda kind: ("general", "pr_review", "title", "null"))],
     ),
@@ -367,7 +368,10 @@ async def test_the_head_changes_only_the_expected_cells(
 ):
     async with api as web:
         bench = Bench(caller=caller, project=factory_work_item_project, web=web, db_uri=factory_home.db_uri)
-        found = changes(BASE_OUTCOMES, await run_gate(bench, gate))
+        head = await run_gate(bench, gate)
+    # A cell that crashed ran no gate: its outcome is the bench's error, which would pass as an expected change.
+    assert [cell_id(record.cell) for record in head if any(step.step == "crash" for step in record.outcome.steps)] == []
+    found = changes(BASE_OUTCOMES, head)
     changed = {cell_id(change.cell) for change in found}
     expected = {cell for cell in EXPECTED if cell.startswith(f"{gate}:")}
     assert (sorted(changed - expected), sorted(expected - changed)) == ([], [])
