@@ -686,6 +686,30 @@ def test_a_dialogs_hook_takes_over_the_lists_card_with_its_questions_or_plan_and
     assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened", "ask.sent"]
 
 
+def test_a_question_only_the_tab_answers_takes_over_the_lists_card_with_its_questions_and_no_hold(home):
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    card, = asks(home)
+    # A multi-select answer joins its labels with ", ", so a label holding it keeps the question in the tab.
+    tool_input = {"questions": [{"question": "Which checks run?", "multiSelect": True,
+                                 "options": [{"label": "Lint, format"}, {"label": "Tests"}]}]}
+    assert hook(home, seq, 11, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="AskUserQuestion",
+                tool_input=tool_input, started_at=at(4).isoformat()) is None
+    adopted, = asks(home)
+    assert (adopted.ask_id, adopted.source, adopted.kind, adopted.summary, adopted.answerable_in) == (
+        card.ask_id, "hook", "question", "AskUserQuestion", ["tab"],
+    )
+    assert [(question["text"], [option["label"] for option in question["options"]]) for question in adopted.questions] == [
+        ("Which checks run?", ["Lint, format", "Tests"]),
+    ]
+    assert not get_ask_broker(db_uri=home.db_uri).holding(ask_id=card.ask_id)
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened"]
+
+
 def test_an_allow_that_leaves_the_prompt_showing_sends_the_tool_back_to_the_terminal(home, monkeypatch):
     seq = launch(home)
     permissions = ClaudePermissions(home.db_uri)

@@ -214,7 +214,7 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     body = route["requestBody"]
     content = body["content"]["application/json"]
     (permission, question, draft_pr, claude_plan, handoff, plan, first, not_now, proposal, rules, retry,
-     memory) = content["schema"]["anyOf"]
+     memory, changes) = content["schema"]["anyOf"]
     # A draft PR ask takes Allow once or Deny, with no note, though the body names the other decision its kind has.
     assert draft_pr["required"] == ["decision"] and set(draft_pr["properties"]) == {"decision", "note"}
     assert draft_pr["properties"]["decision"]["enum"] == ["allow_once", "deny", "send_back"]
@@ -240,6 +240,8 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     assert not_now["required"] == ["decision", "opened_seq"]
     assert not_now["properties"]["decision"]["const"] == "not_now"
     assert rules["properties"]["items"]["items"]["required"] == ["index", "decision"]
+    assert changes["required"] == ["items"] and changes["additionalProperties"] is False
+    assert changes["properties"]["items"]["items"]["required"] == ["index", "apply"]
     assert retry["required"] == ["retry"] and retry["properties"]["retry"]["const"] is True
     assert question["required"] == ["answers"]
     item = question["properties"]["answers"]["items"]

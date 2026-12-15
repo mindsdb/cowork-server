@@ -160,6 +160,15 @@ def claude_dialog(*, row: AskRow) -> bool:
             and row.kind in CLAUDE_DIALOG_KINDS)
 
 
+def hook_question_texts(*, row: AskRow) -> list[str] | None:
+    """The question texts of a Claude Code agent's own question, its AskUserQuestion, for a close confirm to name it
+    as its card does, or None for every other ask. An MCP server's form is a Claude Code question that holds no
+    questions, so it keeps its summary."""
+    if not (claude_dialog(row=row) and row.kind == "question" and row.questions):
+        return None
+    return [AskQuestion.model_validate(question).text for question in row.questions]
+
+
 def hook_plan(*, row: AskRow) -> bool:
     """Whether the stored ask is a Claude Code agent's own plan, its ExitPlanMode. Cowork's own plan asks carry a
     hand-off and take their answer on the hand-off route (``cowork.factory.handoff_answers``)."""

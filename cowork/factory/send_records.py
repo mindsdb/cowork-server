@@ -33,8 +33,9 @@ writer's last turn end) needs attention as ``queued_too_long``, unless it
 waits on the user's dialog (``needs_you``). The background worker settles
 both checks (``tray_checks``). A Stop that ends the reading turn answers a
 Chat record with its reply, and a coordinator-panel record when the writer
-sent the user a message in the turn (``mail_send`` to ``"user"``); a Stop
-without that answer leaves it ``finished_unanswered``. Every other end of
+sent the user a message in the turn (``mail_send`` to ``"user"``) or the
+Stop opened its change card; a Stop without that answer leaves it
+``finished_unanswered``. Every other end of
 the reading turn, the launch's end and an app quit move it to
 ``needs_attention`` (``tray_joins.end_outcome``). A record keeps its text
 until it is ``answered`` or ``resolved``, so the user's Retry or Ask again,
@@ -732,7 +733,8 @@ def _writer_records(
     ).order_by(col(record.created_at), col(record.record_id))).all())
 
 
-def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
+def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: FactoryEventRow,
+                               opened_change_card: bool) -> None:
     """At the writer's turn end ``end``, stored as ``row``: move the queue
     check of each ``queued`` record that has one on to count from the end
     when that is later than its queuing, start the submit check of each
@@ -741,10 +743,12 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
     tray's outcome of that end (``tray_joins.end_outcome``). A Stop answers a
     Chat record when it ends the reading turn as its own with a reply, and
     a coordinator-panel record when the writer sent the user a message in
-    the reading turn (``tray_joins.mailed_user``); a Stop without that
-    answer leaves the record ``finished_unanswered``, and every other end
-    moves it to ``needs_attention``. Runs in the transaction that stores
-    ``end``, after it is stored (``tray_joins.read_drained_sends``)."""
+    the reading turn (``tray_joins.mailed_user``) or the Stop opened the
+    writer's change card (``opened_change_card``), which waits on the user
+    as the turn's answer; a Stop without that answer leaves the record
+    ``finished_unanswered``, and every other end moves it to
+    ``needs_attention``. Runs in the transaction that stores ``end``, after
+    it is stored (``tray_joins.read_drained_sends``)."""
     if end.session_id is None:
         return
     record = FactorySendRecordRow
@@ -806,6 +810,8 @@ def settle_records_at_turn_end(*, session: Session, end: FactoryEvent, row: Fact
                 _answer_record(record=found, at=row.at)
             elif mailed is not None:
                 _answer_record(record=found, at=mailed)
+            elif found.box == "dock" and opened_change_card:
+                _answer_record(record=found, at=row.at)
             else:
                 found.state = "finished_unanswered"
                 found.reason = None

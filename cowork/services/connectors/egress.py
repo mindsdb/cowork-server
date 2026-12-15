@@ -218,6 +218,9 @@ class PinnedResponse:
     reason_phrase: str
     body: bytes
     truncated: bool
+    #: A redirect's ``Location`` header as sent, "" otherwise. pinned_get never
+    #: follows one; a caller that may (the image proxy) vets the next hop itself.
+    location: str = ""
 
 
 def _with_params(path: str, params: Sequence[tuple[str, str]]) -> str:
@@ -247,7 +250,8 @@ async def _read_capped(response: httpx.Response, max_body_bytes: int) -> PinnedR
         if len(body) >= max_body_bytes:
             truncated = True
             break
-    return PinnedResponse(response.status_code, response.reason_phrase, bytes(body), truncated)
+    location = response.headers.get("location", "") if 300 <= response.status_code < 400 else ""
+    return PinnedResponse(response.status_code, response.reason_phrase, bytes(body), truncated, location)
 
 
 async def pinned_get(

@@ -30,9 +30,9 @@ def test_downgrade_waits_for_hosted_evidence_and_converts_personal_queues(priced
         with engine.begin() as db:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = db
-            # A project's own Library folder rolls back first, as FACTORY.md says: its join 56c72897ef33 builds on
-            # the work item comments' revision, which builds on the Claude usage's join, so the metering rollback
-            # alone would leave the Library folder's revision bd938e5909bb as a head.
+            # A project's own Library folder rolls back first, as FACTORY.md says: its join d22d2fcd2368 builds on
+            # the change turns' revision, which builds on the Claude usage's join, so the metering rollback alone
+            # would leave the Library folder's revision bd938e5909bb as a head.
             # A refused metering rollback undoes it too, in the same write.
             command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
             command.downgrade(config, "c6835d42ea91@a6e9c78b1510")

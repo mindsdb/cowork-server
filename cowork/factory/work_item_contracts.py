@@ -328,17 +328,20 @@ class WorkItemComments(WorkItemFields):
 
 
 class WorkItemPatch(WorkItemFields):
+    """The fields a PATCH sets; an absent field stays as it is. ``"due": null`` clears the due date, and
+    ``"work_kind": null`` clears the kind of a work item no agent has started (``work_items.patch_work_item``)."""
+
     title: Annotated[NonemptyText, Field(pattern=r"\S")] | None = None
     work_kind: WorkKind | None = None
     repositories: list[RepositorySelection] | None = None
     priority: Priority | None = None
     due: CalendarDate | None = None
 
-    @field_validator("title", "work_kind", "repositories", "priority", mode="before")
+    @field_validator("title", "repositories", "priority", mode="before")
     @classmethod
     def require_value_when_present(cls, value: object) -> object:
         if value is None:
-            raise ValueError("only the due date can be cleared with null")
+            raise ValueError("only the due date and the kind of work can be cleared with null")
         return value
 
 

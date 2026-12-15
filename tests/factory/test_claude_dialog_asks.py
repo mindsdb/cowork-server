@@ -5,12 +5,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from cowork import capability_tokens
+from cowork.coding.redaction import REDACTED
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask
 from cowork.factory.claude_hook_decisions import KEEP_PLANNING
 from cowork.factory.claude_permission_asks import HookWait, go_mode
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS
+from cowork.factory.event_stream import events_after
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryHostedTab
 from cowork.factory.work_item_contracts import FlowAgent
@@ -29,6 +31,9 @@ QUESTIONS = {"questions": [
      "options": [{"label": "parser"}, {"label": "cookie read"}, {"label": "fixture"}]},
 ]}
 PLAN = {"plan": "# Plan\n\n1. Split the parser.\n2. Keep the cookie read."}
+#: A multi-select question whose label holds ", ", which a multi-select answer would read as two labels.
+CHECKS = {"questions": [{"question": "Which checks run?", "header": "Checks", "multiSelect": True,
+                         "options": [{"label": "Lint, format"}, {"label": "Tests"}]}]}
 
 
 def at(seconds: float) -> datetime:
@@ -97,6 +102,54 @@ def test_a_question_opens_in_the_inbox_and_its_picks_reach_the_agent(home):
     }}
     sent, = asks(home)
     assert sent.sent_at is not None and sent.answer_chars is None
+
+
+def opened_questions(home, ask_id: str) -> list[dict]:
+    """The questions the ask's ``ask.opened`` event carries, which desktop main's banner reads."""
+    opened, = [event.data for event in events_after(db_uri=home.db_uri, after=0)
+               if event.kind == "ask.opened" and event.data["ask_id"] == ask_id]
+    return opened["questions"]
+
+
+@pytest.mark.parametrize(("tool_input", "answerable_in"), [
+    (QUESTIONS, ["inbox", "tab"]),
+    # Inputs no answer can key on: a multi-select label holding ", ", and a blank text.
+    (CHECKS, ["tab"]),
+    ({"questions": [{**QUESTIONS["questions"][0], "question": " "}]}, ["tab"]),
+])
+def test_a_question_keeps_its_questions_on_the_card_whoever_answers_it(home, tool_input, answerable_in):
+    agent = Agent(home)
+    agent.start()
+    wait = agent.request("AskUserQuestion", tool_input)
+    ask, = asks(home)
+    assert (ask.kind, ask.summary, ask.answerable_in) == ("question", "AskUserQuestion", answerable_in)
+    sent = [(question["question"], [option["label"] for option in question["options"]])
+            for question in tool_input["questions"]]
+    assert [(question.text, [option.label for option in question.options]) for question in ask.questions] == sent
+    assert [(question["text"], [option["label"] for option in question["options"]])
+            for question in opened_questions(home, ask.ask_id)] == sent
+    # Only a question the Inbox answers holds the hook's request.
+    assert (wait is not None) == get_ask_broker(db_uri=home.db_uri).holding(ask_id=ask.ask_id) == ("inbox" in answerable_in)
+    if "inbox" not in answerable_in:
+        with pytest.raises(AskError) as refused:
+            answer(home, {"answers": [{"index": 0, "values": ["Tests"]}]})
+        assert refused.value.status_code == 409
+        still, = asks(home)
+        assert (still.state, still.sent_at) == ("open", None)
+
+
+def test_a_question_only_the_tab_answers_shows_its_questions_redacted(home):
+    agent = Agent(home)
+    agent.start()
+    secret = "abcd1234abcd1234abcd"
+    checks, = CHECKS["questions"]
+    assert agent.request("AskUserQuestion", {"questions": [{**checks, "question": f"Use token={secret}?"}]}) is None
+    ask, = asks(home)
+    assert ask.answerable_in == ["tab"]
+    assert REDACTED in ask.questions[0].text and [option.label for option in ask.questions[0].options] == [
+        "Lint, format", "Tests",
+    ]
+    assert secret not in stored_ask_text(db_uri=home.db_uri)
 
 
 def test_a_typed_answer_keeps_only_its_length(home):

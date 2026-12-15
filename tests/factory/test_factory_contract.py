@@ -100,6 +100,13 @@ def test_every_worktrees_folder_pick_refusal_is_raised_and_no_other_code_is():
     assert raised == set(get_args(contract.WorktreesFolderRefusal))
 
 
+def test_the_change_card_values():
+    assert get_args(contract.WorkItemChangeOutcome) == ("applied", "refused", "skipped")
+    assert contract.WORK_ITEM_CHANGE_REFUSALS == ("work_kind_fixed", "combine_unavailable", "split_unavailable")
+    assert contract.CARD_CHANGED == "card_changed"
+    assert contract.WORK_ITEM_CHANGES_PER_CARD == 20
+
+
 def test_every_save_refusal_has_its_status():
     from cowork.factory.library_routes import _SAVE_REFUSALS
 

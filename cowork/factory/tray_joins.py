@@ -942,15 +942,17 @@ def _edit_tool_version(
     ), None)
 
 
-def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEventRow) -> None:
+def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEventRow, opened_change_card: bool) -> None:
     """At a turn end of the recipient's, stored as ``row``, read each
     ``next_step`` send whose whole message a queued prompt holds, once that
     prompt's queue drained, at the time it drained (``_read_drained``), then
     settle each ``read`` send whose reading turn the end ended
     (``_settle_ended_reads``) and move the writer's sends' checks on
     (``_move_checks``), and then do the same for the writer's text send
-    records (``send_records.settle_records_at_turn_end``). Runs in the
-    transaction that stores ``end``, after it is stored."""
+    records (``send_records.settle_records_at_turn_end``), which
+    ``opened_change_card`` says whether the end opened the writer's change
+    card for. Runs in the transaction that stores ``end``, after it is
+    stored."""
     _read_drained_at_end(session=session, end=end)
     with _join(session=session, join="turn_end"):
         _move_checks(session=session, end=end, at=row.at)
@@ -960,7 +962,7 @@ def read_drained_sends(*, session: Session, end: FactoryEvent, row: FactoryEvent
     from cowork.factory.send_records import settle_records_at_turn_end
 
     with _join(session=session, join="send_record_turn_end"):
-        settle_records_at_turn_end(session=session, end=end, row=row)
+        settle_records_at_turn_end(session=session, end=end, row=row, opened_change_card=opened_change_card)
 
 
 def _read_drained_at_end(*, session: Session, end: FactoryEvent) -> None:

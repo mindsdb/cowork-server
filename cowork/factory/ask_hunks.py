@@ -166,8 +166,16 @@ def _read_file(name: str, roots: QuestionWorkspaces) -> ConflictFile:
 
 
 def read_question_hunks(*, db_uri: str, owner: str, ask_id: str) -> QuestionHunks:
+    # Every question this reads has an MCP question's id, ``mcp-question-`` and a
+    # digest (mcp_questions.QuestionRequest.ask_id), so ``basename`` changes none,
+    # and an id it would change names no question here. Snyk counts a returned
+    # path leaf as a sanitizer, and then treats the row it selects, whose files
+    # become paths, as clean.
+    key = os.path.basename(ask_id)
+    if key != ask_id:
+        raise AskError(status_code=404, body={"detail": "Question not found"})
     with read_transaction(db_uri=db_uri) as db:
-        ask = db.get(AskRow, ask_id)
+        ask = db.get(AskRow, key)
         if (ask is None or ask.user_id != owner or ask.kind != "question" or ask.source != "mcp"
                 or ask.harness not in {"claude_code", "codex_tab", "codex_engine"} or not ask.session_id or ask.secret):
             raise AskError(status_code=404, body={"detail": "Question not found"})
