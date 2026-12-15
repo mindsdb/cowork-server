@@ -1,0 +1,292 @@
+"""Start while the project's coordinator prepares new work: the Draft and its first agent's card with no go, the
+user's Start on that card as the go, the refusal with no coordinator at all, the window's model menu, and the
+suggestion a start records as the proposer's picks."""
+
+from uuid import uuid4
+
+import pytest
+from sqlmodel import Session, func, select
+
+from cowork.db import session as db_session
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory import events
+from cowork.factory.contract import FACTORY_MODEL_MENU_PATH, FACTORY_WORK_ITEMS_PATH
+from cowork.factory.coordinator_suggestions import store_suggestion, suggested_recommendation
+from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.events import HarnessPick
+from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
+from cowork.factory.model_menu import FactoryModelMenu, model_menu, record_model_menu
+from cowork.factory.models import AskRow, FactorySendRecordRow, FactoryWorkItemRow
+from cowork.factory.records import read_session_record
+from cowork.factory.snapshot import read_factory_state
+from cowork.factory.start_box import FactoryStartRequest
+from cowork.factory.work_settings import FactoryWorkSettings, write_work_settings
+from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory import test_start_box
+from tests.factory.test_launch_go import BEARER, OWNER, WINDOW, check
+from tests.factory.test_start_box import START
+
+api = test_start_box.api
+body = test_start_box.body
+
+OPUS = "claude-opus-5-5"
+SONNET = "claude-sonnet-5-5"
+COORDINATOR = "coord-session"
+REASON = "One flaky test in one fixture: a short ticket and a short plan."
+
+
+def _launch_coordinator(db_uri: str, project_id: str, session_id: str = COORDINATOR) -> None:
+    append_event(db_uri=db_uri, event=events.SessionLaunching(
+        user_id=OWNER, project_id=project_id, session_id=session_id, harness="claude_code", source="launcher",
+        data=events.SessionLaunchingData(name="coord-alpha", mode="manual", flow_agent="coordinator",
+                                         launch_mode="own_login"),
+    ))
+
+
+def _kinds(home) -> list[str]:
+    return [event.kind for event in events_after(db_uri=home.db_uri, after=0)]
+
+
+def _count(home, model) -> int:
+    with read_transaction(db_uri=home.db_uri) as session:
+        return session.exec(select(func.count()).select_from(model)).one()
+
+
+def _suggest(home, project_id: str, work_item_id: str, **fields) -> None:
+    store_suggestion(db_uri=home.db_uri, owner=OWNER, project_id=project_id, session_id=COORDINATOR,
+                     work_item_id=work_item_id, **{"work_kind": None, "model": None, "depth": None, "reason": REASON,
+                                                    **fields})
+
+
+def _suggest_picks_off(home) -> None:
+    with Session(db_session.get_engine(home.db_uri)) as session:
+        write_work_settings(ScopedSession(session, LOCAL_SCOPE),
+                            settings=FactoryWorkSettings(suggest_picks=False, new_work_item_mode="manual"))
+
+
+async def _opening(client, project_id: str, kind: str) -> dict:
+    result = await client.get(FACTORY_START_PREFILL_PATH, headers=START,
+                              params={"work_kind": kind, "project_id": project_id, "harness": "claude_code"})
+    assert result.status_code == 200, result.text
+    return result.json()
+
+
+async def _todo(client, project_id: str, title: str = "Fix the flaky signup test") -> dict:
+    captured = await client.post(f"{FACTORY_WORK_ITEMS_PATH}/todos", headers=START,
+                                 json={"title": title, "project_id": project_id})
+    assert captured.status_code == 201, captured.text
+    return captured.json()
+
+
+async def test_a_start_the_coordinator_prepares_opens_start_works_card_with_no_go_and_its_start_is_the_go(
+    api, body, factory_home,
+):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    before = len(_kinds(factory_home))
+    request = {**body, "coordinator_prepares": True}
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        assert _kinds(factory_home)[before:] == ["work_item.created", "ask.opened"]
+        # The receipt's seq is the card's opening, the create's last event.
+        assert receipt["last_seq"] == events_after(db_uri=factory_home.db_uri, after=0)[-1].seq
+        replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert replay.json() == receipt
+        # The same request asking for the go at once is another click.
+        conflict = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": False})
+        assert (conflict.status_code, conflict.json()["reason"]) == (409, "start_request_conflict")
+        stage = (await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{receipt['id']}/first-start", headers=START)).json()
+        assert (stage["state"], stage["flow_agent"]) == ("open", "start_work")
+        # No go is recorded, so the launcher has nothing to start.
+        assert (await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])).status_code == 404
+        card, = (ask for ask in read_factory_state(db_uri=factory_home.db_uri).open_asks
+                 if ask.ask_id == receipt["proposal_ask_id"])
+        assert (card.work_item_id, card.proposal.flow_agent) == (receipt["id"], "start_work")
+        # The sidecar types nothing: desktop main sends the prepare line, and only a send record makes one.
+        assert _count(factory_home, FactorySendRecordRow) == 0
+        started = await client.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
+            "decision": "start", "opened_seq": card.opened_seq, "pick": body["pick"], "memory_level": None,
+        })
+        assert started.status_code == 200, started.text
+        session_id = str(uuid4())
+        launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+        assert launch.json()["flow_agent"] == "start_work"
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert session.get(FactoryWorkItemRow, receipt["id"]).state == "in_progress"
+    assert read_session_record(db_uri=factory_home.db_uri, session_id=session_id).started_by == "user"
+
+
+@pytest.mark.parametrize("prepares", [True, False])
+async def test_a_start_that_asks_for_no_go_is_refused_where_the_project_has_no_coordinator(
+    api, body, factory_home, prepares,
+):
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": prepares})
+        if prepares:
+            assert (posted.status_code, posted.json()) == (409, {"reason": "no_coordinator"})
+            assert (_kinds(factory_home), _count(factory_home, FactoryWorkItemRow), _count(factory_home, AskRow)) == (
+                [], 0, 0)
+            # Once the project has a coordinator, the same request waits for it.
+            _launch_coordinator(factory_home.db_uri, body["project_id"])
+            posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": True})
+            assert posted.status_code == 201, posted.text
+            assert "ask.answered" not in _kinds(factory_home)
+        else:
+            # Without a coordinator, a Start that records the go starts at once, as it always has.
+            assert posted.status_code == 201, posted.text
+            assert _kinds(factory_home) == ["work_item.created", "ask.opened", "ask.answered"]
+
+
+async def test_a_start_from_an_older_window_hashes_as_one_that_records_the_go(api, body, factory_home):
+    # The digest leaves the field out at its default, as an older window's stored request never held it.
+    assert "coordinator_prepares" not in FactoryStartRequest.model_validate(body).model_dump_json()
+    assert '"coordinator_prepares":true' in FactoryStartRequest.model_validate(
+        {**body, "coordinator_prepares": True}).model_dump_json()
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
+        assert posted.status_code == 201, posted.text
+        replay = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "coordinator_prepares": False})
+        assert (replay.status_code, replay.json()) == (201, posted.json())
+        for refused in ("true", 1, None):
+            bad = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                                    json={**body, "request_id": str(uuid4()), "coordinator_prepares": refused})
+            assert bad.status_code == 422, refused
+
+
+@pytest.mark.parametrize(("case", "suggestion", "pick", "recommended", "ultracode", "took"), [
+    # Small fix's row is Sonnet 5.5 at medium. Lean opens it at low, and Start on that takes the suggestion.
+    ("lean, unchanged", {"work_kind": "small_fix", "depth": "lean"}, {"model": SONNET, "effort": "low"},
+     {"model": SONNET, "effort": "low"}, False, "recommendation"),
+    ("lean, model changed", {"work_kind": "small_fix", "depth": "lean"}, {"model": OPUS, "effort": "low"},
+     {"model": SONNET, "effort": "low"}, False, "own_pick"),
+    # A suggested model with Thorough opens at the row's effort.
+    ("thorough with a model", {"model": OPUS, "depth": "thorough"}, {"model": OPUS, "effort": "medium"},
+     {"model": OPUS, "effort": "medium"}, False, "recommendation"),
+    # With no depth, the box opens at the row's effort and Ultracode, which is the row itself.
+    ("no depth", {"work_kind": "small_fix"}, {"model": SONNET, "effort": "medium"},
+     {"model": SONNET, "effort": "medium"}, False, "prefill"),
+])
+async def test_a_todo_with_a_suggestion_starts_at_once_and_records_the_suggestion_as_the_proposers(
+    api, body, factory_home, case, suggestion, pick, recommended, ultracode, took,
+):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER,
+                      menu=FactoryModelMenu(harness="claude_code", models=[OPUS, SONNET]))
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        _suggest(factory_home, body["project_id"], todo["id"], **suggestion)
+        opening = await _opening(client, body["project_id"], "small_fix")
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_item_id": todo["id"], "text": todo["title"], "work_kind": "small_fix", "opening": opening,
+            "pick": {**pick, "ultracode": False},
+        })
+        assert posted.status_code == 201, posted.text
+        assert _kinds(factory_home)[-1] == "ask.answered"
+        session_id = str(uuid4())
+        launch = await check(client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.prefill.model, record.launch.prefill.effort, record.launch.prefill_source) == (
+        SONNET, "medium", "kind_of_work_table")
+    assert record.launch.recommended.model_dump() == recommended
+    assert (record.launch.recommended_ultracode, record.launch.took) == (ultracode, took)
+
+
+async def test_with_suggestions_off_a_start_records_no_suggestion(api, body, factory_home):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        _suggest(factory_home, body["project_id"], todo["id"], work_kind="small_fix", depth="lean")
+        _suggest_picks_off(factory_home)
+        opening = await _opening(client, body["project_id"], "small_fix")
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_item_id": todo["id"], "text": todo["title"], "work_kind": "small_fix", "opening": opening,
+            "pick": {"model": SONNET, "effort": "low", "ultracode": False},
+        })
+        assert posted.status_code == 201, posted.text
+        session_id = str(uuid4())
+        assert (await check(client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"])).status_code == 200
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.recommended, record.launch.recommended_ultracode, record.launch.took) == (
+        None, None, "own_pick")
+
+
+async def test_the_cards_start_records_a_suggestion_that_arrived_after_the_box_start(api, body, factory_home):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    async with api as client:
+        opening = await _opening(client, body["project_id"], "small_fix")
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "opening": opening, "coordinator_prepares": True,
+        })
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        # The coordinator prepares the work item after the Start, and the card's Start reads its suggestion.
+        _suggest(factory_home, body["project_id"], receipt["id"], depth="lean")
+        card, = (ask for ask in read_factory_state(db_uri=factory_home.db_uri).open_asks
+                 if ask.ask_id == receipt["proposal_ask_id"])
+        started = await client.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
+            "decision": "start", "opened_seq": card.opened_seq, "memory_level": None,
+            "pick": {"model": SONNET, "effort": "low", "ultracode": False},
+        })
+        assert started.status_code == 200, started.text
+        session_id = str(uuid4())
+        assert (await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])).status_code == 200
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.prefill_source, record.launch.recommended.model_dump(), record.launch.took) == (
+        "kind_of_work_table", {"model": SONNET, "effort": "low"}, "recommendation")
+
+
+#: Rows of two harnesses: Feature on Claude Code at high, Architecture at xhigh with Ultracode, and a Codex tab.
+FEATURE = HarnessPick(harness="claude_code", launch_mode="own_login", model=OPUS, effort="high", mode="manual")
+ARCHITECTURE = FEATURE.model_copy(update={"effort": "xhigh", "ultracode": True})
+CODEX_TAB = HarnessPick(harness="codex_tab", model="gpt-sol-6-1", effort="ultra", mode="manual")
+
+
+@pytest.mark.parametrize(("case", "row", "model", "depth", "expected"), [
+    ("lean on Claude Code", ARCHITECTURE, None, "lean", (OPUS, "low", False)),
+    ("thorough keeps the row's effort and Ultracode", ARCHITECTURE, None, "thorough", (OPUS, "xhigh", True)),
+    ("no depth is the row", ARCHITECTURE, None, None, (OPUS, "xhigh", True)),
+    ("thorough with another model", FEATURE, SONNET, "thorough", (SONNET, "high", False)),
+    ("lean on a Codex tab", CODEX_TAB, None, "lean", ("gpt-sol-6-1", "low", False)),
+    ("thorough on a Codex tab", CODEX_TAB, None, "thorough", ("gpt-sol-6-1", "ultra", False)),
+    # A model the Claude Code menu lists moves a Codex row to Claude Code, where ultra becomes the highest below it.
+    ("a Claude model over a Codex row", CODEX_TAB, SONNET, "thorough", (SONNET, "max", False)),
+])
+def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project, case, row, model, depth, expected):
+    _launch_coordinator(factory_home.db_uri, factory_work_item_project)
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER,
+                      menu=FactoryModelMenu(harness="claude_code", models=[OPUS, SONNET]))
+    from cowork.factory.work_item_contracts import WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="Split the auth module"))
+    _suggest(factory_home, factory_work_item_project, item.id, model=model, depth=depth)
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        recommendation = suggested_recommendation(
+            session=session, db_uri=factory_home.db_uri, owner=OWNER, work_item_id=item.id, opening=row,
+        )
+    assert tuple(recommendation) == expected
+
+
+async def test_the_window_names_the_default_harness_model_menu(api, factory_home):
+    menu = {"harness": "claude_code", "models": [OPUS, SONNET]}
+    async with api as client:
+        stored = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json=menu)
+        assert (stored.status_code, stored.content) == (204, b"")
+        assert model_menu(db_uri=factory_home.db_uri, owner=OWNER) == FactoryModelMenu.model_validate(menu)
+        newer = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json={"harness": "codex_tab", "models": []})
+        assert newer.status_code == 204
+        assert model_menu(db_uri=factory_home.db_uri, owner=OWNER) == FactoryModelMenu(harness="codex_tab", models=[])
+        for bad in ({}, {"harness": "claude_code"}, {"models": [OPUS]}, {"harness": "gpt", "models": [OPUS]},
+                    {"harness": "claude_code", "models": OPUS}, {"harness": "claude_code", "models": ["-not a model"]},
+                    {"harness": "claude_code", "models": [OPUS] * 201}, {**menu, "extra": 1},
+                    {"harness": "claude_code", "models": [7]}):
+            refused = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json=bad)
+            assert refused.status_code == 422, bad
+        # Without the window's proof, or without a signed-in account, nothing is kept.
+        assert (await client.put(FACTORY_MODEL_MENU_PATH, headers=BEARER, json=menu)).status_code == 403
+        assert (await client.put(FACTORY_MODEL_MENU_PATH, headers=WINDOW, json=menu)).status_code == 401
+        assert model_menu(db_uri=factory_home.db_uri, owner=OWNER) == FactoryModelMenu(harness="codex_tab", models=[])

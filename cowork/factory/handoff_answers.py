@@ -439,7 +439,9 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
             if row is None or row.user_id != owner:
                 raise AskError(status_code=404, body={"detail": "ask_not_found"})
             if row.handoff is None:
-                ask = answer_first_proposal(session=session, row=row, answer=_PROPOSAL_ANSWER.validate_python(body))
+                ask = answer_first_proposal(
+                    session=session, db_uri=db_uri, row=row, answer=_PROPOSAL_ANSWER.validate_python(body),
+                )
             else:
                 handoff = Handoff.model_validate(row.handoff)
                 if not _answerable_handoff(row=row, handoff=handoff):

@@ -18,15 +18,36 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 
 from cowork.factory.contract import ASK_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, TRAY_TYPED_MAX_CHARS
 from cowork.factory.tray_contracts import TrayPrompt, TrayScreenRead, TraySendRow
+from cowork.factory.work_item_contracts import canonical_work_item_id, short_work_item_id
 
-#: The box a text send came from: Chat or the coordinator's panel, a Deliver now or Continue click on held mail, or a
-#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``).
-SendBox = Literal["chat_view", "dock", "mail_delivery", "sign_off_delivery"]
+#: The box a text send came from: Chat or the coordinator's panel, a Deliver now or Continue click on held mail, a
+#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``), or the Start box's Start and
+#: Capture's Add or Start work, which ask the project's coordinator to prepare a new work item or to suggest picks for
+#: a new to-do (``cowork.factory.coordinator_suggestions``).
+SendBox = Literal[
+    "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
+]
+#: The boxes whose fixed line names a work item or a to-do by its short id (``coordinator_line``).
+COORDINATOR_LINE_BOXES = ("coordinator_prepare", "coordinator_suggest")
 #: Mirrors the fixed manual delivery text in the desktop send queue.
 FACTORY_MAIL_DELIVERY_TEXT = "Read your new messages with mail_read."
 #: The fixed line a Sign off sends an agent whose own work goes on after its sign-off. Mirrored in cowork's
 #: src/shared/factory-send-queue.ts.
 SIGN_OFF_LINE = "Sign off is recorded. Read sign_off with work_item_get and go on."
+#: The fixed line the Start box's Start types into the project's coordinator, box ``coordinator_prepare``, with the
+#: work item's short id (``work_item_contracts.short_work_item_id``). Mirrored in cowork's
+#: src/shared/factory-send-queue.ts.
+COORDINATOR_PREPARE_LINE = "Prepare work item {short_id} for Start work"
+#: The fixed line Capture's Add and Start work type into the project's coordinator, box ``coordinator_suggest``, with
+#: the to-do's short id. Mirrored in cowork's src/shared/factory-send-queue.ts.
+COORDINATOR_SUGGEST_LINE = "Suggest a kind of work, a model and a depth for to-do {short_id}"
+
+
+def coordinator_line(*, box: str, work_item_id: str) -> str:
+    """The fixed line of a ``COORDINATOR_LINE_BOXES`` box for a work item or a to-do: its template with the id's short
+    form, the first eight characters."""
+    template = COORDINATOR_PREPARE_LINE if box == "coordinator_prepare" else COORDINATOR_SUGGEST_LINE
+    return template.format(short_id=short_work_item_id(work_item_id))
 
 #: The states desktop main writes. ``queued`` waits in desktop main's queue
 #: and keeps its text; ``written`` is typed and entered; ``tab_gone`` and
@@ -134,6 +155,9 @@ class SendRecordWrite(BaseModel):
     #: The answered sign-off whose line a ``sign_off_delivery`` record types: required with a queued write of that
     #: box, and refused otherwise.
     ask_id: str | None = Field(default=None, min_length=1, max_length=ASK_ID_MAX_CHARS)
+    #: The work item or to-do whose short id a ``COORDINATOR_LINE_BOXES`` record's fixed line names, as a canonical
+    #: UUID: required with a queued write of those boxes, and refused otherwise.
+    work_item_id: str | None = None
     #: The text to type, required with ``queued`` and refused otherwise.
     text: str | None = Field(default=None, min_length=1, max_length=SEND_RECORD_TEXT_MAX_CHARS)
     #: Why desktop main took the record out of its queue: required with
@@ -174,6 +198,15 @@ class SendRecordWrite(BaseModel):
             raise ValueError("a sign-off's ask comes with a queued sign-off delivery, and only with it")
         if self.box == "sign_off_delivery" and self.state == "queued" and self.text != SIGN_OFF_LINE:
             raise ValueError("a sign-off delivery requires its fixed line")
+        coordinator_line_write = self.state == "queued" and self.box in COORDINATOR_LINE_BOXES
+        if (self.work_item_id is not None) != coordinator_line_write:
+            raise ValueError("a work item comes with a queued coordinator line, and only with it")
+        if coordinator_line_write:
+            assert self.work_item_id is not None
+            if canonical_work_item_id(work_item_id=self.work_item_id) is None:
+                raise ValueError("a coordinator line names its work item by its full id")
+            if self.text != coordinator_line(box=self.box, work_item_id=self.work_item_id):
+                raise ValueError("a coordinator line requires its fixed line for its work item")
         if (self.state == "removed") != (self.reason is not None):
             raise ValueError("a reason comes with a removed write, and only with it")
         if self.reason is not None and self.reason not in _REMOVED_REASONS:

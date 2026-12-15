@@ -99,6 +99,7 @@ NOT_THE_COORDINATORS = {"step_done"}
 
 COORDINATOR_TOOL_FIELDS = {
     "work_item_list": {"state", "limit"},
+    "work_item_suggest": {"work_item_id", "work_kind", "model", "depth", "reason"},
     "work_item_propose": {"action", "work_item_id", "target_id", "value", "reason"},
     "session_propose": {
         "flow_agent", "work_item_id", "start_line", "recommended_harness", "recommended_model", "recommended_effort",
@@ -438,12 +439,12 @@ async def test_work_item_reads_follow_membership_and_the_coordinators_project(
     member = credential("member", work_item_id=item.id)
     coordinator = credential("coord", flow_agent="coordinator", work_item_id=None)
     expected = {
-        "id": item.id, "title": item.title, "state": "draft", "flow_step": "start_work",
+        "id": item.id, "item_type": "work_item", "title": item.title, "state": "draft", "flow_step": "start_work",
         "agent_step": None, "work_kind": "tests", "mode": "manual", "note": {"version": 1, "markdown": original},
         "gates": {"start_work": "ask_me", "build": "ask_me", "review": "ask_me"},
         "sources": [source.model_dump()], "branch": None, "parts": [], "prs": [],
         "repositories": [{"resource_id": "remote", "repo": "example/repository", "base_branch": "staging"}],
-        "combined_from": [],
+        "combined_from": [], "suggestion": None,
     }
     assert await read(member, item.id) == (False, expected)
     assert await read(coordinator, item.id) == (False, expected)
@@ -1332,6 +1333,7 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         "session_list": {}, "work_item_list": {},
         "session_propose": {"flow_agent": "build", "work_item_id": item.id, "start_line": "Build the fix."},
         "work_item_propose": {"action": "set_priority", "work_item_id": item.id, "value": 3, "reason": "Blocks others."},
+        "work_item_suggest": {"work_item_id": item.id, "depth": "lean", "reason": "A short fix."},
     }
     outcomes = {}
     for agent in get_args(FlowAgent):
@@ -1358,8 +1360,9 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
     allowed = {key for key, outcome in outcomes.items() if outcome == "allowed"}
     assert allowed == {(agent, "session_list") for agent in get_args(FlowAgent)} | {
         ("coordinator", "work_item_list"), ("coordinator", "session_propose"), ("coordinator", "work_item_propose"),
+        ("coordinator", "work_item_suggest"),
     }
-    assert (len(allowed), len(outcomes) - len(allowed)) == (10, 18)
+    assert (len(allowed), len(outcomes) - len(allowed)) == (11, 24)
 
 
 async def test_the_coordinators_tool_schemas(caller):
@@ -1547,8 +1550,9 @@ async def test_work_item_list_reads_the_project_newest_first_with_open_asks(
     listed = (await call(client, coordinator, "work_item_list"))["work_items"]
     assert [row["title"] for row in listed] == ["Third", "Second", "First"]
     assert listed[2] == {
-        "id": items[0].id, "title": "First", "state": "in_progress",
+        "id": items[0].id, "item_type": "work_item", "title": "First", "state": "in_progress",
         "flow_step": "start_work", "agent_step": "code", "work_kind": "docs", "priority": 1, "open_asks": 2,
+        "suggested": False,
     }
     assert [row["open_asks"] for row in listed[:2]] == [0, 0]
     assert [row["agent_step"] for row in listed[:2]] == [None, None]

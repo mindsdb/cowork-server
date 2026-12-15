@@ -63,6 +63,7 @@ from cowork.factory.events import (
     PromptSpan,
     SendRecordChanged,
     SendRecordChangedData,
+    SessionLaunchingData,
     TurnEnded,
     TurnStarted,
 )
@@ -71,6 +72,7 @@ from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
 from cowork.factory.notifier import notifier_for
 from cowork.factory.send_record_contracts import (
+    COORDINATOR_LINE_BOXES,
     SEND_RECORD_AFTER_STATES,
     SEND_RECORD_RETRY_STATES,
     QueuedSends,
@@ -113,12 +115,13 @@ from cowork.factory.tray_turns import (
     launch_of,
     typing_reads,
 )
+from cowork.factory.work_items import owned_work_item_id
 from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The harnesses whose hosted tab a text send types into.
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
 #: The boxes whose text is a fixed line that desktop main supplies, which no box takes back once it closed unsent.
-_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery")
+_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery", *COORDINATOR_LINE_BOXES)
 
 
 class SendRecordError(Exception):
@@ -225,6 +228,19 @@ def _acknowledge_written_mail(*, session: Session, record: FactorySendRecordRow)
     refresh_mail(session=session, session_id=record.session_id, user_id=record.owner_user_id, project_id=record.project_id)
 
 
+def _check_coordinator_line(*, session: Session, owner: str, launch: FactoryEventRow, write: SendRecordWrite) -> None:
+    """Refuse a coordinator line (``COORDINATOR_LINE_BOXES``) for another tab than a coordinator's, with
+    ``invalid_argument``, and one whose work item or to-do isn't the owner's in the coordinator's project, with
+    ``not_found``. ``SendRecordWrite`` checked that the text is the box's line for that id."""
+    assert write.work_item_id is not None
+    if SessionLaunchingData.model_validate(launch.data).flow_agent != "coordinator":
+        raise SendRecordError(code="invalid_argument")
+    if owned_work_item_id(
+        session=session, owner_user_id=owner, work_item_id=write.work_item_id, project_id=launch.project_id,
+    ) is None:
+        raise SendRecordError(code="not_found")
+
+
 def write_send_record(
     *, db_uri: str, owner_user_id: str, record_id: str, write: SendRecordWrite,
 ) -> SendRecordAnswer:
@@ -295,6 +311,8 @@ def write_send_record(
                 if not claim_typed_line(session=session, owner=owner_user_id, project_id=launch.project_id,
                                         ask_id=write.ask_id, session_id=write.session_id):
                     raise SendRecordError(code="send_record_closed")
+            if write.box in COORDINATOR_LINE_BOXES:
+                _check_coordinator_line(session=session, owner=owner_user_id, launch=launch, write=write)
             names = agent_names(
                 session=session, user_id=owner_user_id, project_id=launch.project_id, session_ids=[write.session_id],
             )

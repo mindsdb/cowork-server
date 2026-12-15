@@ -1,9 +1,13 @@
 """Settings › Factory › Work: "Suggest each agent's picks" and "Mode for new work items", set only from the window."""
 
 import pytest
+from sqlmodel import Session
 
 from cowork import app_secret
+from cowork.common.settings.user_settings import UserSettings
+from cowork.db import session as db_session
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH as PATH
+from cowork.models.setting import Setting
 from tests._launch_handoff import PROOF
 from tests.factory.test_branch_prefix import client  # noqa: F401 - the settings store's HTTP fixture.
 
@@ -53,3 +57,20 @@ def test_setting_them_takes_the_windows_proof(client, factory_home):
 def test_a_bad_body_is_refused_and_stores_nothing(client, factory_home, body):
     assert client.put(PATH, headers=WINDOW, json=body).status_code == 422
     assert stored(factory_home) == {}
+
+
+@pytest.mark.parametrize("value", ["False", "True", "not a bool"])
+def test_a_store_that_kept_the_retired_coordinator_setting_still_loads(client, factory_home, value):
+    """"Use a coordinator for new work" is gone: a row an older build stored is read past, so every settings read
+    still loads, and its route is gone."""
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        session.add(Setting(key="factory_new_work_coordinator", value=value))
+        session.commit()
+    assert "factory_new_work_coordinator" not in UserSettings.model_fields
+    assert client.get(PATH).json() == DEFAULTS
+    listed = client.get("/api/v1/settings/")
+    assert listed.status_code == 200, listed.text
+    assert "factory_new_work_coordinator" not in {setting["key"] for setting in listed.json()}
+    assert client.get("/api/v1/factory/new-work-coordinator").status_code == 404
+    assert client.put("/api/v1/factory/new-work-coordinator", headers=WINDOW,
+                      json={"use_coordinator": False}).status_code == 404

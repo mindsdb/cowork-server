@@ -710,6 +710,26 @@ class FactoryWorkItemCommentRow(FactoryModel, table=True):
     created_at: datetime = Field(sa_type=UTCDateTime)
 
 
+class FactoryCoordinatorSuggestionRow(FactoryModel, table=True):
+    """The project coordinator's newest suggestion for a work item or a to-do: a kind of work, a model and a depth,
+    each None where it equals the kind's row, with its reason. A newer suggestion replaces the row, and the row goes
+    with its work item by its foreign key (``cowork.factory.coordinator_suggestions``)."""
+
+    __tablename__ = "factory_coordinator_suggestions"
+    __table_args__ = (
+        sa.CheckConstraint("depth IS NULL OR depth IN ('lean', 'thorough')", name="ck_factory_coordinator_suggestion_depth"),
+    )
+
+    work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", primary_key=True)
+    work_kind: str | None = None
+    model: str | None = None
+    depth: str | None = None
+    reason: str
+    #: The coordinator session that stored it.
+    session_id: str
+    stored_at: datetime = Field(sa_type=UTCDateTime)
+
+
 class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
     """An ordered snapshot of a Project repository as selected on this work item."""
 
