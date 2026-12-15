@@ -16,12 +16,13 @@ import time
 from collections.abc import Callable, Coroutine
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
 from cowork import app_secret
+from cowork.agent_warmup import request_agent_warmup
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
 from cowork.factory.contract import (
@@ -56,8 +57,8 @@ from cowork.factory.contract import (
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.stop_commands import (
-    WRAP_UP_UNSUPPORTED, InvalidObservation, NoSuchAgent, StaleObservation, StopAllRequest, StopBatch, StopObservation,
-    StopRequest, WrapUpUnsupported, observe_stop, request_stops,
+    InvalidObservation, NoSuchAgent, StaleObservation, StopAllRequest, StopBatch, StopObservation, StopRequest,
+    observe_stop, request_stops,
 )
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
@@ -149,14 +150,14 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
     )},
     503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
 })
-def check_go(body: GoCheckRequest, db_uri: RegistrationStore) -> GoCheckAnswer:
+def check_go(body: GoCheckRequest, db_uri: RegistrationStore, background: BackgroundTasks) -> GoCheckAnswer:
     """Claim the user's click for this launch. A hosted hand-off advances at spawn."""
     try:
         if body.harness == "codex_engine":
             deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
             refuse_code_mode_in_sandbox()
             return launch_engine(db_uri=db_uri, request=body, create_task=engine_task_creator(db_uri=db_uri), deadline=deadline)
-        return use_go(db_uri=db_uri, request=body)
+        return use_go(db_uri=db_uri, request=body, after_response=background.add_task)
     except CheckoutChanged as refusal:
         refresh_changed_checkout(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
@@ -312,13 +313,14 @@ def list_restorable_tabs(db_uri: RegistrationStore, include_stopped: bool = Fals
     )},
 })
 def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, request: Request, db_uri: RegistrationStore,
-                        launch_seq: LaunchSequence = None) -> RelaunchAnswer:
+                        background: BackgroundTasks, launch_seq: LaunchSequence = None) -> RelaunchAnswer:
     """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
     tab's trust step, and answer how to start its process."""
     if body.launch_mode is not None and not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
         raise WindowProof.refusal(request=request)
     try:
-        return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq)
+        return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
+                        after_response=background.add_task)
     except RelaunchRefused as refusal:
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except StaleRelaunch as stale:
@@ -329,30 +331,30 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
         raise _extra_folder_unavailable(unavailable) from None
 
 
-@router.post(factory_route(STOP_NOW_PATH), responses={
-    422: {"description": "WRAP_UP_UNSUPPORTED: a Stop (how wrap_up) for an Anton agent, which takes only Stop now"},
-})
-def stop_agent(body: StopRequest, db_uri: RegistrationStore, launch_seq: LaunchSequence = None) -> StopBatch:
+@router.post(factory_route(STOP_NOW_PATH))
+def stop_agent(body: StopRequest, request: Request, db_uri: RegistrationStore,
+               launch_seq: LaunchSequence = None) -> StopBatch:
     try:
-        return request_stops(db_uri=db_uri, owner=_owner(), request=body, expected_seq=launch_seq)
+        return request_stops(db_uri=db_uri, owner=_owner(), request=body, expected_seq=launch_seq,
+                             agent_warmup=request_agent_warmup(request=request))
     except LaunchSequenceError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from None
     except NoSuchAgent:
         raise HTTPException(status_code=404, detail="unknown_agent") from None
-    except WrapUpUnsupported:
-        raise HTTPException(status_code=422, detail=WRAP_UP_UNSUPPORTED) from None
 
 
 @router.post(factory_route(STOP_ALL_NOW_PATH))
-def stop_all_agents(db_uri: RegistrationStore, body: StopAllRequest | None = None) -> StopBatch:
+def stop_all_agents(request: Request, db_uri: RegistrationStore, body: StopAllRequest | None = None) -> StopBatch:
     """Stop all. An empty body is Stop now's stop-everyone-now call; ``{"how": "wrap_up"}`` is the dialog's main
-    button, which has every listed agent write its note, then stop, and stops an Anton agent now."""
-    return request_stops(db_uri=db_uri, owner=_owner(), how=body.how if body is not None else "now")
+    button, which has every listed agent write its note, then stop."""
+    return request_stops(db_uri=db_uri, owner=_owner(), how=body.how if body is not None else "now",
+                         agent_warmup=request_agent_warmup(request=request))
 
 
 @router.post(factory_route(STOP_READY_PATH))
-def ready_stops(db_uri: RegistrationStore) -> StopBatch:
-    return request_stops(db_uri=db_uri, owner=_owner(), ready_only=True)
+def ready_stops(request: Request, db_uri: RegistrationStore) -> StopBatch:
+    return request_stops(db_uri=db_uri, owner=_owner(), ready_only=True,
+                         agent_warmup=request_agent_warmup(request=request))
 
 
 @router.post(factory_route(STOP_OBSERVATION_PATH), status_code=204)

@@ -2,12 +2,13 @@
 
 The suffixes, ``FACTORY_NEWER_REFUSAL``, ``RestoreMarker``, the redirect
 route's path and its two bodies, the Library size limits, both
-Library creation paths, End agent's close check and keep paths, the work
-item events route's path and page limits, the work item page's Start path
-and its refusal codes, the tray's
-routes and limits, the records routes with their refusals' statuses, their
-cleanup failure's detail and their marker, the store layout's folder names,
-the quarantine bucket's prefix and the variable that names the process's own
+Library creation paths, End agent's close check and keep paths, the session
+events route's path, page limits and kinds, the session picks route's path
+and its two refusals, the work item events route's path and page limits, the
+work item page's Start path and its refusal codes, the tray's routes and
+limits, the records routes with their refusals' statuses, their cleanup
+failure's detail and their marker, the store layout's folder names, the
+quarantine bucket's prefix and the variable that names the process's own
 bucket are mirrored, under the same names, in cowork's
 ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
@@ -63,12 +64,15 @@ PastedImageRefusal = Literal[
 
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask
 #: that no one answered: the engine's own closes, a Stop, a quit, a lost
-#: hold, and the session events that end the agent's wait. The desktop
-#: labels each one.
+#: hold, and the session events that end the agent's wait. It also writes
+#: the last one when ``pr_create_draft`` withdraws a Claude Code tab's hook
+#: ask that a newer ask for the same draft PR replaces. The answer history
+#: reports only these reasons, and the desktop labels each one.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 EngineWithdrawal = Literal[
     "Agent withdrew the request", "Approval could not start", "Agent withdrew the question", "Agent interrupted",
     "Cowork restarted", "Hold lost", "Agent ended", "Agent relaunched", "Agent failed",
+    "Superseded by a newer request",
 ]
 
 #: The backup sits beside the database as its file name plus this suffix, so
@@ -411,6 +415,10 @@ NextAgentRefusalCode = Literal[
     "agent_running",
     # Start work's following agent waits for its signed draft.
     "sign_off_required",
+    # The current agent was signed off with its draft PR due
+    # (``handoffs.sign_off_successor``) and hasn't handed off since, so the
+    # agent after it waits for that hand-off.
+    "draft_pr_due",
 ]
 
 #: The coordinator's panel: POST starts the Cowork project's coordinator from
@@ -489,6 +497,58 @@ SESSION_RESUME_RECEIPT_PATH = SESSION_RESUME_PATH + "/receipt"
 #: The user's Cancel on an agent's own request to end: the agent keeps running.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_CLOSE_KEEP_PATH = "/api/v1/factory/sessions/{session_id}/close-request/keep"
+
+#: What an agent's Chat reads: the session's stored events of
+#: ``SESSION_EVENT_KINDS`` after ``?after=<seq>``, up to ``?limit=`` of them,
+#: as ``cowork.factory.event_stream.SessionEventsPage``. Each item is the body the
+#: stream's frame carries for the event. It answers 403 on a shared deployment,
+#: 401 ``signed_in_account_required`` while the Factory desktop's window is
+#: signed out, and 404 ``session_not_found`` for a session that isn't one of
+#: the signed-in account's agents. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+SESSION_EVENTS_PATH = "/api/v1/factory/sessions/{session_id}/events"
+
+#: The page size ``SESSION_EVENTS_PATH`` serves when ``?limit=`` is left out,
+#: and the largest ``?limit=`` it takes. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+SESSION_EVENTS_DEFAULT_LIMIT = 200
+SESSION_EVENTS_MAX_LIMIT = 500
+
+#: The event kinds ``SESSION_EVENTS_PATH`` serves. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+SESSION_EVENT_KINDS = ("turn.started", "turn.ended", "tool.used", "compacted", "conversation.started")
+
+#: Where a hosted Claude Code agent's composer saves its model and effort
+#: picks, as ``cowork.factory.schemas.SessionPicksWrite``, for the agent
+#: to take at its next resume as ``--model`` and ``--effort``, with Ultracode
+#: beside the effort. The composer sends its whole pick: a null ``model``
+#: keeps the agent's model, and a null ``effort`` picks Default effort, which
+#: passes no ``--effort``. A ``PUT`` answers the saved picks
+#: (``cowork.factory.schemas.SessionPicks``). It answers 401
+#: ``signed_in_account_required`` without a signed-in account, 403
+#: ``WindowProof.REFUSAL`` without the window proof, 404 ``session_not_found``
+#: for a session that isn't one of the signed-in account's agents, 409
+#: ``SESSION_PICKS_LOCKED`` for an agent whose picks the window can't change,
+#: 422 ``SESSION_PICKS_EFFORT_REQUIRED`` for Ultracode with no level to ride
+#: on, and the standard 422 for a body the model refuses.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_PICKS_PATH = "/api/v1/factory/sessions/{session_id}/picks"
+
+#: The 409 ``detail`` of ``SESSION_PICKS_PATH`` for a Codex tab, a Codex
+#: engine agent or an Anton agent, whose picks keep their own paths, for a Done
+#: agent, whose row takes no event, for a Claude Code agent whose newest
+#: launch's process hasn't registered, whose spawn would replace the saved
+#: effort with the launch's own, and for a coordinator whose newest launch is
+#: open, whose picks stay as they are while it runs.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_PICKS_LOCKED = "picks_locked"
+
+#: The 422 ``detail`` of ``SESSION_PICKS_PATH`` for a write that turns on or
+#: keeps Ultracode while the resume would pass no ``--effort``: desktop main
+#: passes Ultracode only beside ``--effort``, so the pick would show an
+#: Ultracode the agent never gets. The window asks the user to pick an effort.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_PICKS_EFFORT_REQUIRED = "effort_required"
 
 #: More time on an Anton question's card: Anton waits five more minutes, and
 #: the ask's ``expires_at`` moves with it. Answers the new deadline, or 409
@@ -661,7 +721,8 @@ STOP_SESSION_ID_MAX_CHARS = 255
 #: running turn end, then has the agent write its resume card before it stops. Mirrored as STOP_HOWS in cowork's
 #: src/shared/factory-contract.ts.
 StopHow = Literal["now", "wrap_up"]
-#: The fixed text Stop types into an agent once its running turn ends, and queues for a Code mode engine agent.
+#: The fixed text Stop types into an agent once its running turn ends, queues for a Code mode engine agent, and sends
+#: as an Anton agent's next turn.
 #: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.
 #: Mirrored as WRAP_UP_TEXT in cowork's src/shared/factory-contract.ts.
 WRAP_UP_TEXT = "Write your resume card, then stop."
@@ -803,13 +864,23 @@ MCP_TOKEN_KEY = "mcp"
 #: src/shared/factory-contract.ts.
 COWORK_MCP_SERVER = "cowork"
 
+#: The Cowork MCP tool that pushes a work item's branch and opens its draft PR.
+#: ``mcp_bridge`` keeps its own literal, since it runs on the standard library
+#: alone, and a test pins it to this one.
+DRAFT_PR_TOOL = "pr_create_draft"
+
 #: Cowork's MCP tools that write outside Cowork, to GitHub or Linear. Each opens
 #: its own Reaches other people ask. A hosted session's settings also ask before
 #: each one and allow every other Cowork tool, and an engine session's Codex
 #: config approves every Cowork tool, so a test fails when a tool in
 #: ``mcp_tools.TOOLS`` can write outside Cowork, or destroy, and is missing
-#: here. Mirrored in cowork's src/shared/factory-contract.ts.
-COWORK_WRITE_TOOLS = ("pr_create_draft", "linear_issue_create")
+#: here. An Anton agent gets each tool its scope allows through
+#: ``cowork.factory.anton_bridge``, with no ask of its own and no MCP request,
+#: so, as for an engine session, the tool's own ask is the only control.
+#: ``pr_create_draft`` is left off Anton (``mcp_tools.PR_CREATE_DRAFT``), since
+#: its ask holds the call's MCP request.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, "linear_issue_create")
 
 #: Where a hosted session's OTLP exporter sends, which adds ``/v1/logs`` and
 #: ``/v1/metrics``. Mirrored in cowork's src/shared/factory-contract.ts.
@@ -1072,6 +1143,21 @@ GO_CHECK_TIMEOUT_SECONDS = 15
 #: changes the hook's behavior, after the checks run on it. Desktop main warns at
 #: launch below it. Mirrored in cowork's src/shared/factory-contract.ts.
 CLAUDE_CODE_INBOX_ANSWERS_VERSION = "2.1.337"
+
+#: The oldest Codex release whose permission asks the Inbox answers. On it, a
+#: ``permission_request`` reply's allow or deny decides the ask, an empty reply
+#: leaves Codex's own prompt, and a reply after the tab's answer changes
+#: nothing. Below it, a Codex tab's permission ask is answered in the tab only.
+#: A prerelease of it, such as 0.173.0-alpha.1, is below it. Desktop main warns
+#: at launch below it. Mirrored in cowork's src/shared/factory-cli.ts
+#: (``MIN_RECORDED_CODEX_VERSION``).
+CODEX_TAB_INBOX_ANSWERS_VERSION = "0.173.0"
+
+#: How long a Codex tab's ``permission_request`` call waits for the Inbox's
+#: answer before it returns no decision and Codex shows its own prompt. It
+#: stays below Codex's MCP tool timeout (``tool_timeout_sec``, 300 by default),
+#: so the tab never shows a failed hook.
+CODEX_PERMISSION_HOLD_SECONDS = 30
 
 
 #: Whether the launch writes Cowork's telemetry block into the session's

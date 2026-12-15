@@ -480,6 +480,11 @@ def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: 
     if held is not None and handoff is not None:
         return _settle_ended_card(session=session, held=held, handoff=handoff, item=item, again=again)
     if not again:
+        if handoffs.hand_off_due_after_sign_off(session=session, item=item, subject_session_id=subject):
+            # The current agent's Sign off left its draft PR due (``handoffs.sign_off_successor``), and the agent
+            # hands off itself once the PR is open. An ask opened here could start the agent after it before the
+            # PR and the agent's report exist, and a go on it would then refuse that hand-off with gate_open.
+            raise NextAgentRefused("draft_pr_due")
         # The gate's own opening: Start work's following agent still needs the signed draft, and a running
         # agent's step_done joins the empty ask it opens.
         opened = handoffs.open_manual_gate_in_transaction(

@@ -11,8 +11,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import col, select
 
-from cowork.factory import events as ev, work_item_events, write_path
-from cowork.factory.contract import WORK_ITEM_EVENTS_DEFAULT_LIMIT, WORK_ITEM_EVENTS_PATH
+from cowork.factory import event_stream, events as ev, work_item_events, write_path
+from cowork.factory.contract import SESSION_EVENT_KINDS, WORK_ITEM_EVENTS_DEFAULT_LIMIT, WORK_ITEM_EVENTS_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, sse_frame, stream_position
 from cowork.factory.models import STREAM_ROW_ID, FactoryEventRow, FactoryStreamState
@@ -111,15 +111,17 @@ def test_the_page_holds_the_items_events_and_its_member_agents_unnamed_ones_as_t
         _stored(db_uri=db_uri, kind=kind, session_id=MEMBER, work_item_id=None)
         _stored(db_uri=db_uri, kind=kind, session_id=MEMBER, work_item_id=items["mine"])
     report = _stored(db_uri=db_uri, kind="report.written", session_id=MEMBER, work_item_id=None)
+    # A move of a text send's record to a member agent counts, since an agent's Chat read never serves it.
+    record_moved = _stored(db_uri=db_uri, kind="send_record.changed", session_id=MEMBER, work_item_id=None)
 
     response = library_api.get(_path(items["mine"]))
 
     assert response.status_code == 200, response.text
     body = response.json()
-    expected = [*created_and_joined, member_failure, named_failure, report]
+    expected = [*created_and_joined, member_failure, named_failure, report, record_moved]
     assert [item["seq"] for item in body["items"]] == expected
     assert [item["kind"] for item in body["items"]] == [
-        "work_item.created", "work_item.changed", "failed", "failed", "report.written",
+        "work_item.created", "work_item.changed", "failed", "failed", "report.written", "send_record.changed",
     ]
     assert body["items"] == _frame_data(db_uri=db_uri, seqs=expected)
     position = stream_position(db_uri=db_uri)
@@ -129,6 +131,8 @@ def test_the_page_holds_the_items_events_and_its_member_agents_unnamed_ones_as_t
 def test_the_left_out_kinds_are_the_usage_and_chat_kinds_of_the_event_union():
     kinds = {get_args(model.model_fields["kind"].annotation)[0] for model in get_args(get_args(ev.FactoryEvent)[0])}
     assert set(WORK_ITEM_EVENTS_LEFT_OUT) <= kinds
+    # The chat kinds left out are exactly the ones an agent's Chat reads by its session.
+    assert WORK_ITEM_EVENTS_LEFT_OUT == ("usage.request", *SESSION_EVENT_KINDS)
     assert set(WORK_ITEM_EVENTS_LEFT_OUT) == {
         "usage.request", "turn.started", "turn.ended", "tool.used", "compacted", "conversation.started",
     }
@@ -162,6 +166,44 @@ def test_pages_follow_after_and_limit_and_say_when_more_follow(factory_home, lib
     # From the newest event, the page is empty and still names the stream's position.
     newest = library_api.get(_path(items["mine"]), params={"after": position.last_seq}).json()
     assert newest == {"items": [], "as_of_seq": position.last_seq, "epoch": position.epoch, "more": False}
+
+
+def test_a_page_stops_before_the_item_that_would_pass_its_byte_cap(factory_home, library_api, items, monkeypatch):
+    """The page caps its JSON as an agent's page does (``event_stream.page_frames``), and the route builds that
+    JSON on a worker thread and answers it as it is."""
+    db_uri = factory_home.db_uri
+    seqs = _item_seqs(db_uri=db_uri, work_item_id=items["mine"])
+    seqs += [_failed(db_uri=db_uri, session_id=MEMBER) for _ in range(2)]
+    whole = work_item_events.read_work_item_events(
+        db_uri=db_uri, owner_user_id=OWNER, work_item_id=items["mine"], after=0, limit=10, epoch=None,
+    )
+    assert [item.seq for item in whole.items] == seqs
+    first, second = (len(item.model_dump_json().encode()) for item in whole.items[:2])
+
+    monkeypatch.setattr(event_stream, "SESSION_EVENTS_PAGE_BYTES", first + second)
+    response = library_api.get(_path(items["mine"]))
+    assert response.headers["content-type"] == "application/json"
+    assert ([item["seq"] for item in response.json()["items"]], response.json()["more"]) == (seqs[:2], True)
+
+    monkeypatch.setattr(event_stream, "SESSION_EVENTS_PAGE_BYTES", first + second - 1)
+    page = library_api.get(_path(items["mine"])).json()
+    assert ([item["seq"] for item in page["items"]], page["more"]) == (seqs[:1], True)
+
+    # A cap below one item still serves one item a page, so the reader moves on.
+    monkeypatch.setattr(event_stream, "SESSION_EVENTS_PAGE_BYTES", 1)
+    pages, after = [], 0
+    while not pages or pages[-1]["more"]:
+        pages.append(library_api.get(_path(items["mine"]), params={"after": after}).json())
+        after = pages[-1]["items"][-1]["seq"]
+    assert [[item["seq"] for item in page["items"]] for page in pages] == [[seq] for seq in seqs]
+
+
+def test_the_routes_answer_keeps_the_page_model_in_its_openapi_shape(library_api):
+    responses = library_api.get("/openapi.json").json()["paths"][WORK_ITEM_EVENTS_PATH]["get"]["responses"]
+
+    assert responses["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/WorkItemEventsPage",
+    }
 
 
 def test_a_page_read_with_no_limit_holds_the_default_limit_of_events(factory_home, library_api, items):

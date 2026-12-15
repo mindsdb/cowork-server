@@ -147,6 +147,7 @@ from cowork.handlers.turn_errors import (
     TURN_LOST_CODE,
     TURN_LOST_MESSAGE,
     WINDOW_ALLOWANCE_EXHAUSTED_CODE,
+    ZDR_RESTRICTED_CODE,
     auth_error_detail,
     friendly_turn_error,
     gate_budget_model,
@@ -189,6 +190,7 @@ from cowork.services.product_permissions import (
     ProductPermissionDenied, ProductPermissionUnavailable, require_product_permission,
 )
 from cowork.services import mindshub_zdr
+from cowork.services import model_list_refresh
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.memory_compaction import start_compaction
@@ -1012,6 +1014,8 @@ class ResponsesHandler:
     ui_locale: str | None = None
     schedule_id: str | None = None
     schedule_timezone: str | None = None
+    wrap_up_attempt_id: str | None = None
+    adopt_missing_conversation: bool = True
 
     def __init__(
         self,
@@ -1022,6 +1026,8 @@ class ResponsesHandler:
         ui_locale: str | None = None,
         schedule_id: str | None = None,
         schedule_timezone: str | None = None,
+        wrap_up_attempt_id: str | None = None,
+        adopt_missing_conversation: bool = True,
     ) -> None:
         self.principal = principal
         # The app's language, normalized from X-Cowork-UI-Locale
@@ -1056,6 +1062,18 @@ class ResponsesHandler:
         # The run's schedule's time zone, so the turn is told the task's
         # local date and time. Set by the scheduler only, like schedule_id.
         self.schedule_timezone = schedule_timezone
+        # The Factory Stop wrap-up whose turn this is. Set by the sidecar's
+        # own wrap-up start only (cowork.factory.anton_wrap_up), never read
+        # from the request: the turn's observers mark the turn the wrap-up's
+        # from it (TurnLifecycle.wrap_up_attempt_id), and it goes straight
+        # to the agent, whose tools write the note.
+        self.wrap_up_attempt_id = wrap_up_attempt_id
+        # Whether a request that names a conversation id no conversation has
+        # creates the conversation under that id (_read_turn_start), as the
+        # composer's first send needs. The sidecar's wrap-up start
+        # (cowork.factory.anton_wrap_up) turns it off, so a chat the person
+        # deleted refuses the start with 404 and doesn't come back.
+        self.adopt_missing_conversation = adopt_missing_conversation
         # The instant first take, started beside the gate by
         # _route_request and handed to the turn's producer if it delegates.
         self.first_take: FirstTake | None = None
@@ -1204,6 +1222,7 @@ class ResponsesHandler:
                     has_files=has_files,
                     is_comparison_side=start.comparison_pin is not None,
                     is_pinned_schedule=self.schedule_id is not None and request.model is not None,
+                    is_wrap_up=self.wrap_up_attempt_id is not None,
                     trace_metadata=trace_metadata,
                     first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
@@ -1343,6 +1362,7 @@ class ResponsesHandler:
                     harness=self.harness_name,
                     picks=start.picks,
                     zdr=self.turn_zdr,
+                    wrap_up_attempt_id=self.wrap_up_attempt_id,
                 )
 
                 def delegated(buffer: StreamBuffer, metadata: dict[str, str]):
@@ -1492,7 +1512,9 @@ class ResponsesHandler:
             if conv_id is not None:
                 try:
                     conversation = conversation_service.get_conversation(conv_id)
-                except ValueError:
+                except ValueError as missing:
+                    if not self.adopt_missing_conversation:
+                        raise HTTPException(status_code=404, detail="Conversation not found") from missing
                     # Unknown UUID — the composer allocates a conversation id
                     # up front so attachments can be uploaded against it before
                     # the first stream. Adopt it, otherwise those uploads strand
@@ -1590,6 +1612,7 @@ class ResponsesHandler:
             has_disabled_connections=has_disabled_connections,
             is_comparison_side=comparison_pin is not None,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
+            is_wrap_up=self.wrap_up_attempt_id is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
         ) is None
         attached_files = False
@@ -1748,6 +1771,7 @@ class ResponsesHandler:
         has_files: bool = False,
         is_comparison_side: bool = False,
         is_pinned_schedule: bool = False,
+        is_wrap_up: bool = False,
         trace_metadata: dict[str, str] | None = None,
         first_take: bool = False,
         has_doc: bool = False,
@@ -1780,6 +1804,7 @@ class ResponsesHandler:
             has_disabled_connections=has_disabled_connections,
             is_comparison_side=is_comparison_side,
             is_pinned_schedule=is_pinned_schedule,
+            is_wrap_up=is_wrap_up,
             has_doc=has_doc,
         )
         if reason:
@@ -2128,16 +2153,18 @@ class ResponsesHandler:
                 or provider_api_key(settings, Provider.MINDS_CLOUD) is not None):
             return None, None
         from anton.core.llm.openai import OpenAIProvider
-        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model
+        from cowork.turnqueue.producer import mint_turn_llm, turn_coding_model, turn_zdr_blocked
 
         corr = str(uuid4())
+        zdr_blocked = turn_zdr_blocked(settings, self.scope.org_id)
         gate = await mint_turn_llm(
             org_id=self.scope.org_id,
             user_id=self.scope.user_id,
             correlation_id=corr,
             settings=TurnQueueSettings(),
             workspace_id=getattr(settings, "hub_workspace_id", "") or None,
-            coding_model=turn_coding_model(settings, self.scope.org_id),
+            coding_model=turn_coding_model(settings, self.scope.org_id, zdr_blocked),
+            zdr_blocked=zdr_blocked,
         )
         provider = OpenAIProvider(
             api_key=gate.block["api_key"],
@@ -2234,7 +2261,7 @@ class ResponsesHandler:
         # turn_id comes from handle(): same numbering as the delegated path.
         lifecycle = TurnLifecycle(
             identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
-            harness=self.harness_name, picks=picks, zdr=self.turn_zdr,
+            harness=self.harness_name, picks=picks, zdr=self.turn_zdr, wrap_up_attempt_id=self.wrap_up_attempt_id,
         )
         handle = await registry.start(
             conversation_id=str(conversation_id),
@@ -4182,6 +4209,9 @@ class ResponsesHandler:
         except _RemoteTurnFailed:
             message = failure.get("message") or GENERIC_TURN_ERROR_MESSAGE
             code = failure.get("code") or GENERIC_TURN_ERROR_CODE
+            if code == ZDR_RESTRICTED_CODE:
+                # The saved list still offers the refused model; refresh it for the next turn.
+                model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
             # At WARNING because that is the floor the deployed environments
             # run at: the id below is what the client shows the user as a
             # Reference, so a line carrying it has to survive prod's log level
@@ -4608,6 +4638,9 @@ class ResponsesHandler:
                     "[responses] turn failed",
                     extra=log_context(request_id=corr, conversation_id=conv_id),
                 )
+            if code == ZDR_RESTRICTED_CODE:
+                # The saved list still offers the refused model; refresh it for the next turn.
+                model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
             # For an auth failure, tell the client which provider failed so it
             # offers the right action: "Reconnect" only for MindsHub (we can
             # re-provision the key in place), "Open Settings" for a BYOK key the
@@ -4934,6 +4967,9 @@ class ResponsesHandler:
                     "[responses] user-facing turn error: %s", exc,
                     extra={"request_id": corr},
                 )
+                if code == ZDR_RESTRICTED_CODE:
+                    # The saved list still offers the refused model; refresh it for the next turn.
+                    model_list_refresh.schedule_refresh_after_zdr_refusal(self.scope)
                 if code in CONTENT_REPAIR_CODES:
                     # ENG-1992: see the streaming path's twin for the full
                     # rationale — repair the conversation's stored history

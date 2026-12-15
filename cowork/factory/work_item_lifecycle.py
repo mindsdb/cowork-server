@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,12 +16,14 @@ from sqlmodel import Session, col, select
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
+from cowork.factory.ask_records import draft_pr_of
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.lifecycle_contracts import (
     Action, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
 )
 from cowork.factory.lifecycle_wake import cleanup_wake
+from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_rollups import ensure_work_item_rollup, set_work_item_outcome
 from cowork.factory.models import (
     AskRow, FactoryBranchWorktree, FactoryLifecycleOperation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
@@ -29,7 +32,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
-from cowork.factory.work_item_contracts import WorkItem
+from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import _change_in_transaction, _owned_row, _read, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -105,7 +108,8 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
     for check in checks:
         item_id = check.item.id
         asks = [a for a in check.asks if action == "done" and not _lifecycle_ask(a)]
-        result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary) for a in asks)
+        result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary,
+                                        draft_pr=draft_pr_of(row=a)) for a in asks)
         result.running_agents.extend(_running(item_id, agent) for agent in check.agents)
         targets = []
         if check.inventory is not None:
@@ -188,6 +192,22 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
     for ask in check.asks:
         withdraw_in_transaction(session=db, row=ask, reason="withdrawn at close" if action == "done" else "work item dropped")
     return result
+
+
+#: The outcome words of each action in the notice that tells the coordinator a work item closed or reopened.
+_NOTICE_OUTCOMES: dict[Action, str] = {"done": "closed: Done", "drop": "closed: dropped", "reopen": "reopened"}
+
+
+def _notify_coordinators(*, session: Session, items: Sequence[WorkItem], action: Action) -> None:
+    """Tell the project's coordinator (``notify_coordinator_in_transaction``), in the caller's write, that each of
+    ``items`` closed or reopened. The notice names only the work item's ids and the outcome, never its title."""
+    outcome = _NOTICE_OUTCOMES[action]
+    for item in items:
+        short_id = short_work_item_id(work_item_id=item.id)
+        notify_coordinator_in_transaction(
+            session=session, user_id=item.owner_user_id, project_id=item.project_id,
+            subject=f"Work item {short_id} {outcome}", body=f"Work item {short_id} ({item.id}) {outcome}.",
+        )
 
 
 def _cleanup_locked(*, db_uri: str, owner: str, item_id: str) -> None:
@@ -390,6 +410,12 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             result.results = [_commit(db, check=check, action=action, group=group, when=when,
                                       selection=selection, confirmed=choice.confirmation_token,
                                       operation_id=choice.operation_id) for check in checks]
+            # A deferred cleanup's commit changes no work item's state, so it tells the coordinator nothing. A
+            # replay returns its receipt (``_replay``, ``_receipt``) earlier in this function, before any commit,
+            # so it never tells the coordinator twice.
+            _notify_coordinators(
+                session=db, items=[check.item for check in checks if not check.cleanup_only], action=action,
+            )
             if cleanup_only:
                 # An already settled sibling only receives this selection's replay receipt.
                 # Preserve its original Drop group, state, timestamps and asks.

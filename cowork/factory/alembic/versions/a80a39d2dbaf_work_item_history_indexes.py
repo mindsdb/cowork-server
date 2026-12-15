@@ -2,11 +2,11 @@
 history, and keep the words each send carried for each of its notes.
 
 A link written before this revision takes its note's words as the tray holds
-them now, the only words the store kept. It follows factory-m0's head
-``46665f173d78``, which descends from the send checks' revision
-``ef7e5a025404``. That revision also adds a column to
-``library_tray_send_notes`` and fills it, so every store rewrites that table
-in one order."""
+them now, the only words the store kept. It follows ``46665f173d78``, which
+descends from the send checks' revision ``ef7e5a025404``. That revision also
+adds a column to ``library_tray_send_notes`` and fills it, so every store
+rewrites that table in one order. The join ``db28220a71ff`` names it beside
+its siblings."""
 
 import sqlalchemy as sa
 from alembic import op

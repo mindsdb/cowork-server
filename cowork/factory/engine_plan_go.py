@@ -310,7 +310,7 @@ def desktop_credentials() -> EngineCredentials:
     from cowork.common.settings.user_settings import get_user_settings
     from cowork.db.scoped import LOCAL_SCOPE
 
-    return engine_credentials(get_user_settings(LOCAL_SCOPE))
+    return engine_credentials(get_user_settings(LOCAL_SCOPE), LOCAL_SCOPE)
 
 
 def reconcile_writer_now(*, db_uri: str, session_id: str) -> None:

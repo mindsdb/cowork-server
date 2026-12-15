@@ -20,7 +20,7 @@ from cowork.factory.write_path import dispose_engines, write_transaction
 from tests._launch_handoff import PROOF
 from tests.factory.test_ask_broker import Hold
 from tests.factory.test_pr_records import REPO, START, _confirm, _launch, _pr, scope
-from tests.factory.test_session_end import Store, ask_row, launch, open_ask
+from tests.factory.test_session_end import DRAFT_PR, Store, ask_row, launch, open_ask
 from tests.factory.test_stop_commands import HEADERS as PROCESS_HEADERS, agent, desktop
 from tests.factory.test_work_item_patch import work_item_api
 
@@ -116,6 +116,23 @@ def test_group_confirmation_withdraws_held_asks_and_keeps_rules(work_item_api, f
     record = read_session_record(db_uri=db_uri, session_id=agent_id)
     assert (record.outcome, record.outcome_source) == ("accepted", "work_item")
     assert record.finished_at
+
+
+def test_the_close_check_names_a_draft_pr_asks_push_and_pr_for_the_window_to_word(work_item_api, factory_home):
+    client, item = work_item_api
+    running(factory_home.db_uri, item.id)
+    store = Store(factory_home.db_uri, item.project_id, item.id)
+    agent_id, _ = launch(store)
+    join_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id, session_id=agent_id)
+    draft_pr = open_ask(store, agent_id, "reaches_people", draft_pr=DRAFT_PR)
+    permission = open_ask(store, agent_id, "permission")
+    check = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()
+    assert check["needs_confirm"]
+    named = {ask["ask_id"]: ask for ask in check["open_asks"]}
+    assert named[draft_pr] == {"work_item_id": item.id, "ask_id": draft_pr, "summary": "The reaches_people ask",
+                               "draft_pr": DRAFT_PR.model_dump(mode="json")}
+    # Every other ask leaves the field off.
+    assert named[permission] == {"work_item_id": item.id, "ask_id": permission, "summary": "The permission ask"}
 
 
 def test_rule_and_ordinary_handoff_close_silently(work_item_api, factory_home):

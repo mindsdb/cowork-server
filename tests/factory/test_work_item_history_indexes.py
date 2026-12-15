@@ -17,7 +17,7 @@ from cowork.factory.work_item_events import work_item_events_query
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 REVISION = "a80a39d2dbaf"
-#: factory-m0's head. It descends from the send checks' revision
+#: The revision this one follows. It descends from the send checks' revision
 #: ``ef7e5a025404``, which also rewrites ``library_tray_send_notes``, so this
 #: revision follows that one rather than standing beside it as a sibling.
 PREVIOUS = "46665f173d78"

@@ -15,9 +15,9 @@ work item. The run then sends the action once and reads the store: the action's 
 asks on the work item, the most open on one session, the asks the action opened, whether an ask that can start the
 wanted agent is open, and whether the action wrote anything.
 
-The module imports only what 2721856a3 had, which has no next-agent route, so a Start there answers the router's
+The module imports only what 39090ea71 had, which has no next-agent route, so a Start there answers the router's
 404. test_next_agent_both_ways.py runs it at the head and compares each cell with
-fixtures/next_agent_both_ways_2721856a3.json, which the same module captured in an export of 2721856a3: run there
+fixtures/next_agent_both_ways_39090ea71.json, which the same module captured in an export of 39090ea71: run there
 as a test file, with NEXT_AGENT_BOTH_WAYS_CAPTURE naming the fixture's path and NEXT_AGENT_BOTH_WAYS_COMMIT the
 full commit, ``test_capture_cells`` runs every group of cells (``GROUPS``), each in a store of its own, and writes
 the fixture once all of them ran.
@@ -57,7 +57,7 @@ from tests.factory.test_worktrees import make_repository
 api = test_start_box.api
 
 KIND: WorkKind = "feature"
-#: The page's Start. The head names it ``WORK_ITEM_NEXT_AGENT_PATH``; 2721856a3 has no such route.
+#: The page's Start. The head names it ``WORK_ITEM_NEXT_AGENT_PATH``; 39090ea71 has no such route.
 NEXT_AGENT_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/next-agent"
 GATE_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/gate"
 WORKTREES_PATH = "/api/v1/factory/worktrees"
@@ -68,8 +68,8 @@ CAPTURE_PATH_VAR = "NEXT_AGENT_BOTH_WAYS_CAPTURE"
 CAPTURE_COMMIT_VAR = "NEXT_AGENT_BOTH_WAYS_COMMIT"
 
 Wait = Literal[
-    "first_go_pending", "running", "not_now", "not_now_ended", "next_open", "sign_off_open", "ended_card",
-    "plan_open", "go_pending", "ended",
+    "first_go_pending", "running", "not_now", "not_now_ended", "next_open", "sign_off_open", "draft_pr_due",
+    "ended_card", "plan_open", "go_pending", "ended",
 ]
 Action = Literal["start_next", "run_again", "sign_off"]
 
@@ -83,6 +83,8 @@ Action = Literal["start_next", "run_again", "sign_off"]
 #:   is a next-agent ask (``handoffs.agent_ended``).
 #: - ``next_open``: the next agent's ask open; on Review, the feature kind's last agent, its final ask.
 #: - ``sign_off_open``: the agent's own sign-off open.
+#: - ``draft_pr_due``: the user's Sign off on a writer whose draft PR is due, which opens no next-agent ask and
+#:   carries Cowork's line to the agent (``continue_line``), the agent still running and not handed off yet.
 #: - ``ended_card``: End agent with no hand-off, which opens the ended card.
 #: - ``plan_open``: the writer's Plan ask open: Build's split plan on Claude Code, Review's Fix plan on a Codex tab.
 #: - ``go_pending``: Start on the next ask recorded and its tab not started; on Review, a Rerun's.
@@ -90,7 +92,8 @@ Action = Literal["start_next", "run_again", "sign_off"]
 WAITS: dict[FlowAgent, tuple[Wait, ...]] = {
     "start_work": ("running", "not_now", "not_now_ended", "next_open", "sign_off_open", "ended_card", "go_pending"),
     "build": (
-        "running", "not_now", "not_now_ended", "next_open", "sign_off_open", "ended_card", "plan_open", "go_pending",
+        "running", "not_now", "not_now_ended", "next_open", "sign_off_open", "draft_pr_due", "ended_card", "plan_open",
+        "go_pending",
     ),
     "review": ("running", "next_open", "sign_off_open", "ended_card", "plan_open", "go_pending"),
 }
@@ -391,6 +394,31 @@ async def _signed_off(*, desk: Desk, item: Item) -> None:
     await _answer(desk=desk, ask_id=ask_id, decision="sign_off")
 
 
+def _draft_pr_due(*, desk: Desk, item: Item) -> bool:
+    """Whether the user's Sign off on the current agent opened no next-agent ask, as a writer's does while its draft
+    PR is due. Such a Sign off carries Cowork's line to the agent (``continue_line``)."""
+    assert item.agent is not None
+    asks = _asks(desk=desk, item_id=item.item_id).values()
+    if any(row.state == "open" and row.handoff and row.handoff["kind"] == "next" for row in asks):
+        return False
+    signed, = (row for row in asks if row.state == "answered" and row.handoff
+               and row.handoff["kind"] == "sign_off" and row.session_id == item.agent.session_id)
+    assert signed.handoff.get("continue_line"), signed.handoff
+    return True
+
+
+async def _handed_off(*, desk: Desk, item: Item) -> AskRow:
+    """The current agent's sign-off, the user's Sign off on it, and the following agent's ask it leads to. A writer
+    whose draft PR is due goes on to its draft PR after Sign off, which then opens no ask (``_draft_pr_due``). Here
+    the agent then hands off itself, as it would once its draft PR is open, and the harness opens no draft PR."""
+    assert item.flow_agent is not None
+    await _signed_off(desk=desk, item=item)
+    if _draft_pr_due(desk=desk, item=item):
+        await _step_done(desk=desk, item=item, summary=SUMMARIES[item.flow_agent],
+                         next=following_agent(work_kind=KIND, flow_agent=item.flow_agent))
+    return _open_handoff(desk=desk, item_id=item.item_id, kind="next")
+
+
 async def _end_agent(*, desk: Desk, session_id: str) -> None:
     """The user's End agent."""
     ended = await desk.client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)
@@ -437,8 +465,7 @@ async def _launched(*, desk: Desk, agent: FlowAgent, tools: Literal["flags", "no
     item.launched(flow_agent="start_work",
                   agent=await _go(desk=desk, item=item, ask=card, tools=tools if first else "flags"))
     for successor in AGENTS[1:AGENTS.index(agent) + 1]:
-        await _signed_off(desk=desk, item=item)
-        ask = _open_handoff(desk=desk, item_id=item.item_id, kind="next")
+        ask = await _handed_off(desk=desk, item=item)
         assert ask.proposal["flow_agent"] == successor
         last = successor == agent
         if codex and last:
@@ -461,6 +488,9 @@ async def _waiting(*, desk: Desk, agent: FlowAgent, wait: Wait) -> Item:
         pass
     elif wait == "sign_off_open":
         await _step_done(desk=desk, item=item, agent_step="sign_off", summary=SUMMARIES[agent])
+    elif wait == "draft_pr_due":
+        await _signed_off(desk=desk, item=item)
+        assert _draft_pr_due(desk=desk, item=item)
     elif wait == "ended_card":
         await _end_agent(desk=desk, session_id=session_id)
     elif wait == "plan_open" and agent == "build":
@@ -478,9 +508,8 @@ async def _waiting(*, desk: Desk, agent: FlowAgent, wait: Wait) -> Item:
         await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun")
         await _start(desk=desk, item=item, ask=_open_handoff(desk=desk, item_id=item.item_id, kind="next"))
     elif wait in ("next_open", "go_pending", "not_now", "not_now_ended"):
-        # The user's Sign off opens the following agent's ask.
-        await _signed_off(desk=desk, item=item)
-        ask = _open_handoff(desk=desk, item_id=item.item_id, kind="next")
+        # The user's Sign off leads to the following agent's ask.
+        ask = await _handed_off(desk=desk, item=item)
         if wait == "go_pending":
             await _start(desk=desk, item=item, ask=ask)
         elif wait != "next_open":

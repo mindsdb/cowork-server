@@ -12,7 +12,9 @@ rows through ``ix_factory_events_work_item_seq`` from ``after`` on, never
 through the owner's whole history. Each item is the body the stream's
 frame carries for the owner's own event (``event_stream.frame_body``), so
 the page and the live stream share one shape. The page leaves out the
-kinds in ``WORK_ITEM_EVENTS_LEFT_OUT``.
+kinds in ``WORK_ITEM_EVENTS_LEFT_OUT``, and it stops before the item that
+would take its JSON past ``event_stream.SESSION_EVENTS_PAGE_BYTES``, as an
+agent's page does (``event_stream.page_frames``).
 
 The page is read from the stored events alone, so a sidecar that starts
 again on the same store answers the same history.
@@ -25,7 +27,8 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col, select
 
-from cowork.factory.event_stream import EventCursor, frame_body, read_stream_position
+from cowork.factory.contract import SESSION_EVENT_KINDS
+from cowork.factory.event_stream import EventCursor, page_frames, read_stream_position
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.schemas import WorkItemEventsPage
 from cowork.factory.snapshot import joined_member, named_by_work_item, with_members
@@ -33,11 +36,11 @@ from cowork.factory.work_items import WorkItemNotFound, owned_work_item_id
 from cowork.factory.write_path import read_transaction
 
 #: The event kinds a work item's history leaves out: each model request's
-#: usage, and the chat kinds an agent's Chat reads by its session. Every
-#: other kind of the item's events counts.
-WORK_ITEM_EVENTS_LEFT_OUT = (
-    "usage.request", "turn.started", "turn.ended", "tool.used", "compacted", "conversation.started",
-)
+#: usage, and the chat kinds an agent's Chat reads by its session
+#: (``SESSION_EVENT_KINDS``). Every other kind of the item's events counts,
+#: ``send_record.changed`` among them: the Chat read never serves it, and it
+#: carries a send's state and reason with no text.
+WORK_ITEM_EVENTS_LEFT_OUT = ("usage.request", *SESSION_EVENT_KINDS)
 
 
 class CursorStale(LookupError):
@@ -69,7 +72,8 @@ def read_work_item_events(
 ) -> WorkItemEventsPage:
     """Up to ``limit`` of the owner's work item's events with ``seq`` above
     ``after``, in ``seq`` order, read with the stream's position in one
-    snapshot.
+    snapshot. The page stops sooner, with at least one item, once its items'
+    JSON passes ``SESSION_EVENTS_PAGE_BYTES`` (``page_frames``).
 
     Every row the snapshot holds has a ``seq`` at or below its ``last_seq``,
     since ``_store_event`` raises ``last_seq`` in the row's own transaction.
@@ -88,7 +92,7 @@ def read_work_item_events(
         rows = session.exec(work_item_events_query(
             owner_user_id=owner_user_id, work_item_id=stored_id, after=after, limit=limit + 1,
         )).all()
-        return WorkItemEventsPage(
-            items=[frame_body(row=row) for row in rows[:limit]], as_of_seq=position.last_seq,
-            epoch=position.epoch, more=len(rows) > limit,
-        )
+    items = page_frames(rows=rows, limit=limit)
+    return WorkItemEventsPage(
+        items=items, as_of_seq=position.last_seq, epoch=position.epoch, more=len(rows) > len(items),
+    )

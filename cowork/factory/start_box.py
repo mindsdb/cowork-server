@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
@@ -46,7 +47,7 @@ from cowork.factory.library import publish_pending_page
 from cowork.factory.library_contracts import PageId
 from cowork.factory.library_update import check_update_page
 from cowork.factory.mail import write_notice_in_transaction
-from cowork.factory.models import AskRow
+from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.work_item_contracts import (
@@ -131,6 +132,8 @@ class FactoryStartReceipt(BaseModel):
 
     id: str
     proposal_ask_id: str
+    #: The seq of the create's last event, through which the window writes the open.
+    last_seq: int
 
 
 class FactoryCoordinatorStartRequest(BaseModel):
@@ -470,11 +473,16 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
             if row.user_id != owner or row.start_request_digest != digest or row.work_item_id is None:
                 raise AskError(status_code=409, body={"reason": "start_request_conflict"})
             item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
+        # The create's last event is the click's first answer to the proposal. A replay answers that same
+        # seq, whatever a failed launch reopened or stored after it.
+        last_seq = session.exec(select(func.min(FactoryEventRow.seq)).where(
+            FactoryEventRow.kind == "ask.answered", col(FactoryEventRow.data)["ask_id"].as_string() == ask_id,
+        )).one() or row.opened_seq
     notifier_for(db_uri=db_uri).publish()
     # A crash after commit can leave the note pending. Replays finish publication too.
     assert item.notes_page_id is not None
     publish_pending_page(db_uri=db_uri, page_id=item.notes_page_id)
-    return FactoryStartReceipt(id=item.id, proposal_ask_id=ask_id)
+    return FactoryStartReceipt(id=item.id, proposal_ask_id=ask_id, last_seq=last_seq)
 
 
 def answer_first_proposal(

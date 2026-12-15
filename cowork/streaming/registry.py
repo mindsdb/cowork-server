@@ -21,7 +21,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
@@ -103,13 +105,19 @@ SHUTDOWN_FRAME_SECONDS_PAST_GRACE = 1.0
 class TurnInProgress(Exception):
     """A conversation already has a turn answering, so a new question is refused.
 
+    ``turn_id`` is the turn that answers. It is None when a person's send
+    that hasn't started its turn yet holds the conversation
+    (RunRegistry.pending_start). Only a Factory Stop's wrap-up start is
+    refused for such a send.
+
     The app answers it with 409 (cowork.server), which reads ``status_code``.
     """
 
     status_code = 409
 
-    def __init__(self, *, conversation_id: str, turn_id: int) -> None:
-        super().__init__(f"conversation {conversation_id} is still answering turn {turn_id}")
+    def __init__(self, *, conversation_id: str, turn_id: int | None) -> None:
+        holder = f"is still answering turn {turn_id}" if turn_id is not None else "has a send on its way to its turn"
+        super().__init__(f"conversation {conversation_id} {holder}")
         self.conversation_id = conversation_id
         self.turn_id = turn_id
 
@@ -194,6 +202,12 @@ class TurnLifecycle:
 
     ``zdr`` is the org's ZDR state read at the turn's start, so its push needn't ask
     again when it ends; None when the turn couldn't read it.
+
+    ``wrap_up_attempt_id`` names the Factory Stop wrap-up this turn was
+    started for (``ResponsesHandler.wrap_up_attempt_id``), which the turn's
+    observers read. None for every turn an HTTP request starts.
+    ``RunRegistry.start`` refuses such a turn while a person's send into the
+    conversation is pending (``RunRegistry.pending_start``).
     """
 
     discarded: bool = False
@@ -211,6 +225,7 @@ class TurnLifecycle:
     picks: TurnPicks | None = None
     identity: RunIdentity = field(default_factory=RunIdentity)
     zdr: ZdrState | None = None
+    wrap_up_attempt_id: str | None = None
 
     def note_zdr(self, state: ZdrState) -> None:
         """Record the ZDR state the turn read, unless one is recorded already."""
@@ -614,6 +629,19 @@ def _observe_appends(*, buffer: StreamBuffer, observation: TurnObservation) -> N
     buffer.append = observed_append  # type: ignore[method-assign]
 
 
+#: The observation of the turn whose producer runs in this context, set for its task by RunRegistry.start.
+_running_observation: ContextVar[TurnObservation | None] = ContextVar("running_observation", default=None)
+
+
+def running_observation() -> TurnObservation | None:
+    """The observation RunRegistry.start hands the records of the turn whose
+    producer runs in this context, so the producer can act on what the turn's
+    observers pinned at its start. None outside such a producer, and for a
+    turn that runs without observers: one no factory follows, or one whose
+    observers took too long to build."""
+    return _running_observation.get()
+
+
 def _end_observation(*, observation: TurnObservation, lifecycle: TurnLifecycle) -> None:
     """Done callback of an observed turn's task: tell its observers how it
     ended. Never raises, as ``_turn_ended``."""
@@ -651,7 +679,46 @@ class RunRegistry:
         self._by_cid: dict[str, RunHandle] = {}
         self._lock = asyncio.Lock()
         self._start_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # Per conversation, the person's sends that passed the in-flight
+        # check and haven't started their turn yet (pending_start).
+        self._pending_starts: dict[str, int] = {}
         self._closed = False
+
+    @contextmanager
+    def pending_start(self, *, conversation_id: str | None) -> Iterator[None]:
+        """Count a person's send into ``conversation_id`` as pending while
+        the block runs.
+
+        The responses route opens the block once the send passes its
+        in-flight check and closes it once the send's turn has started or
+        the request ended without one, so the count covers the send's reads
+        and its routing gate. A Factory Stop's wrap-up turn, which the
+        sidecar starts in the same chat (cowork.factory.anton_wrap_up), goes
+        after a pending send: the sidecar checks the count before it starts,
+        and start() refuses the wrap-up turn while the count is above zero.
+        Otherwise the wrap-up could register first, and the person's turn
+        would be refused with TurnInProgress.
+
+        None, a send that starts a new conversation, counts nowhere. Runs on
+        the server's event loop, as start() does.
+        """
+        if conversation_id is None:
+            yield
+            return
+        self._pending_starts[conversation_id] = self._pending_starts.get(conversation_id, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._pending_starts.get(conversation_id, 0) - 1
+            if remaining > 0:
+                self._pending_starts[conversation_id] = remaining
+            else:
+                self._pending_starts.pop(conversation_id, None)
+
+    def pending_start_count(self, *, conversation_id: str) -> int:
+        """How many of the person's sends into ``conversation_id`` are
+        pending (pending_start)."""
+        return self._pending_starts.get(conversation_id, 0)
 
     def close(self) -> None:
         """Refuse every later start() with ServerShuttingDown.
@@ -707,12 +774,20 @@ class RunRegistry:
         or the turn index. The last check runs with no await between it and
         the turn's registration, so shutdown() sees every turn that starts.
 
+        Raises TurnInProgress, with no turn number, for a Factory Stop's
+        wrap-up turn (``lifecycle.wrap_up_attempt_id``) while a person's send
+        into the conversation is pending (pending_start). That check runs
+        with the last one, so a send that passed the in-flight check while
+        the wrap-up turn started gets its turn, and the wrap-up goes after it.
+
         A start refused before it opens its buffer creates no buffer and no
         producer coroutine. One refused by that last check has opened an
         empty buffer, which the next start at that number opens clean again,
         and removes the run it published to the turn index. An accepted start
         opens its buffer clear of the records of an earlier turn at the same
-        number (backend.new_buffer).
+        number (backend.new_buffer). Its producer runs with the turn's
+        observation in its context (running_observation), or None when the
+        turn runs unobserved.
 
         On the Redis backend this process's memory is not the whole picture,
         since another replica may run the conversation's turn. After the
@@ -792,7 +867,7 @@ class RunRegistry:
                 observation = await observe_turn(context=TurnContext(
                     conversation_id=conversation_id, turn_id=turn_id, run_id=lifecycle.identity.run_id,
                     interactive=lifecycle.interactive, harness=lifecycle.harness, user_id=user_id, org_id=org_id,
-                    picks=lifecycle.picks,
+                    picks=lifecycle.picks, wrap_up_attempt_id=lifecycle.wrap_up_attempt_id,
                 ))
                 # close() may have run during any await above. No await from this
                 # check to the registration below, so a shutdown that closed the
@@ -801,6 +876,11 @@ class RunRegistry:
                     if published:
                         await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
                     raise self._shutdown_refusal(conversation_id)
+                if lifecycle.wrap_up_attempt_id is not None and self._pending_starts.get(conversation_id):
+                    # A person's send goes before a Factory Stop's wrap-up turn (pending_start).
+                    if published:
+                        await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
+                    raise TurnInProgress(conversation_id=conversation_id, turn_id=None)
             except BaseException as exc:
                 if observation is not None:
                     observation.drop()
@@ -814,10 +894,15 @@ class RunRegistry:
                 raise
             if observation is not None:
                 _observe_appends(buffer=buffer, observation=observation)
-            task = asyncio.create_task(
-                self._run_bounded(produce(buffer), buffer, conversation_id, turn_id, lifecycle, claim=claim),
-                name=f"turn[{conversation_id}/{turn_id}]",
-            )
+            # The producer's task copies this context, so the producer reads the observation (running_observation).
+            observed = _running_observation.set(observation)
+            try:
+                task = asyncio.create_task(
+                    self._run_bounded(produce(buffer), buffer, conversation_id, turn_id, lifecycle, claim=claim),
+                    name=f"turn[{conversation_id}/{turn_id}]",
+                )
+            finally:
+                _running_observation.reset(observed)
             handle = RunHandle(
                 conversation_id=conversation_id,
                 turn_id=turn_id,
@@ -1110,9 +1195,10 @@ class RunRegistry:
         one test stays visible to the next. Deliberately does NOT cancel the
         tasks — the caller owns those, and cancelling here would make a
         cleanup helper a scheduling side effect. Admits starts again after
-        close(), for the same reason.
+        close(), for the same reason. Forgets the pending sends too.
         """
         self._by_cid.clear()
+        self._pending_starts.clear()
         self._closed = False
 
     async def gc_finished(self, max_age_seconds: float = 300.0) -> int:

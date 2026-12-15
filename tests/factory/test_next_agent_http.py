@@ -240,6 +240,53 @@ async def test_the_page_settles_an_ended_card_as_start_for_the_following_agent(
     )
 
 
+@pytest.mark.parametrize("then", ["hands_off", "ends"])
+async def test_the_agent_after_a_writer_whose_draft_pr_is_due_waits_for_the_writers_hand_off(
+    caller, factory_work_item_project, api, then,
+):
+    """Build's Sign off with its draft PR due opens no next-agent ask, and Build hands off itself once the PR is
+    open (``handoffs.sign_off_successor``). Until then the page's Start of Review answers draft_pr_due and opens
+    nothing, so Review can't start before the PR and Build's report, and Build's own hand-off opens Review's one
+    ask. When Build ends instead, its ended card holds the hand-off, and the page's Start settles that card."""
+    item, scope, name, token, client = running(caller, factory_work_item_project, role="build", kind="feature",
+                                               harness="claude_code")
+    async with api as web:
+        receipt = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Checks pass")
+        signed = await _answer(web, _row(scope.db_uri, receipt["gate_ask_id"]), "sign_off")
+        assert (signed.status_code, signed.json().get("continue_line")) == (200, True)
+        assert _handoffs(scope.db_uri, item.id) == []
+        asks_before = _ask_count(scope.db_uri)
+
+        refused = await _next(web, item.id, "review")
+        assert (refused.status_code, refused.json()) == (409, {"error": "draft_pr_due"})
+        refused = await _next(web, item.id, "build")
+        assert (refused.status_code, refused.json()) == (409, {"error": "agent_running"})
+        assert _ask_count(scope.db_uri) == asks_before
+
+        if then == "hands_off":
+            handed = await mcp.library_call(client, token, "step_done", summary="Build is done", next="review")
+            proposed, = _handoffs(scope.db_uri, item.id)
+            assert handed == {"gate_ask_id": proposed.ask_id}
+            assert (proposed.source, proposed.summary, proposed.proposal["flow_agent"]) == (
+                "sidecar", "Build is done", "review",
+            )
+            opened = await _next(web, item.id, "review")
+            assert (opened.status_code, opened.json()) == (200, {"ask_id": proposed.ask_id})
+        else:
+            end_event(scope, name, "end_agent")
+            ended, = _handoffs(scope.db_uri, item.id)
+            assert (ended.handoff["kind"], ended.proposal["flow_agent"]) == ("ended", "review")
+            created = await _next(web, item.id, "review")
+            assert created.status_code == 201, created.text
+            assert (_row(scope.db_uri, ended.ask_id).state, _row(scope.db_uri, ended.ask_id).decision) == (
+                "answered", "start",
+            )
+            row, = _handoffs(scope.db_uri, item.id)
+            assert (row.ask_id, row.source, row.proposal["flow_agent"]) == (
+                created.json()["ask_id"], "window", "review",
+            )
+
+
 async def test_a_rerun_of_an_agent_whose_records_were_deleted_answers_why_and_changes_nothing(
     api, body, factory_home,
 ):

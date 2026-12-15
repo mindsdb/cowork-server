@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, TypeAdapter, field_validator
 
 from cowork.factory.contract import CodexConversationIdText
-from cowork.factory.hook_inputs import HookInput
+from cowork.factory.hook_inputs import HookInput, tool_key
 
 
 class CodexHookInput(HookInput):
@@ -36,7 +37,9 @@ class Tool(CodexHookInput):
 
 class BeforeTool(Tool):
     hook_event_name: Literal["PreToolUse"]
-    # Only this observational matcher belongs here. Permission decisions use MCP.
+    # Only this observational matcher belongs here. Permission decisions use MCP. Mirrored in cowork's
+    # src/shared/factory-contract.ts (``CODEX_QUESTION_TOOL``), the tab's one PreToolUse matcher. The sidecar opens
+    # the Plan question with this name as its summary (``codex_hook_adapter._open_question``), which the desktop reads.
     tool_name: Literal["request_user_input"]
 
 
@@ -108,6 +111,26 @@ CodexHook = Annotated[
 CODEX_HOOK_INPUT = TypeAdapter(CodexHook)
 
 
+def _key(identity: Sequence[str | bool | None]) -> str:
+    return "codex:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def permission_match_key(tool_name: str, tool_input: Mapping[str, JsonValue]) -> str:
+    """The digest that binds a Codex tab's permission ask to the PostToolUse of the call it asked about, kept as the
+    ask's ``HookMatch.input``. Codex 0.173.0's PermissionRequest for a shell call adds the model's ``description``,
+    which the call's PostToolUse lacks, so ``Bash`` keys on its command alone. Every other tool, an MCP tool
+    included, sends both hooks the same input, so it keys on the whole input."""
+    return tool_key(tool_name, {"command": tool_input.get("command")} if tool_name == "Bash" else dict(tool_input))
+
+
+def question_ask_id(*, payload: Tool, launch_seq: int) -> str:
+    """The id of the ask a ``request_user_input`` call opens. The call's PreToolUse and its PostToolUse carry the same
+    ``tool_use_id``, so either hook, and a retry of either, names the same ask. It is a plain id, as the permission
+    asks' ``codex-permission-<sha256>`` is, so the desktop sends it in a URL as it is."""
+    identity = [str(launch_seq), payload.session_id, payload.tool_use_id]
+    return "codex-question-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def hook_key(*, payload: CodexHook, launch_seq: int) -> str:
     """Stable across HTTP retries. Only protocol identifiers participate, never the prompt or an answer."""
     identity = [str(launch_seq), payload.session_id, payload.hook_event_name, payload.turn_id, payload.agent_id]
@@ -133,4 +156,4 @@ def hook_key(*, payload: CodexHook, launch_seq: int) -> str:
                 identity.append(payload.trigger)
             case SessionEnd():
                 identity.append(payload.reason)
-    return "codex:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return _key(identity)

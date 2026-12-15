@@ -16,13 +16,14 @@ from cowork.factory.ask_broker import (
 from cowork.factory.ask_records import (
     CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row, proposal_of,
 )
-from cowork.factory.contract import LaunchFailedReason, StartHarness
+from cowork.factory.contract import DRAFT_PR_TOOL, LaunchFailedReason, StartHarness
 from cowork.factory.events import END_AGENT_REASON, EventSource, SessionEnded
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import publish_pending_page, save_start_draft
 from cowork.factory.library_update import update_page_of
+from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.mindshub_reads import mark_read_due
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow, LibraryPageRow,
@@ -218,6 +219,20 @@ def latest_sign_off(*, session: Session, item: WorkItem, subject_session_id: str
     return session.exec(_subject_asks(item=item, subject_session_id=subject_session_id).where(
         AskRow.kind == "sign_off", col(AskRow.handoff)["kind"].as_string() == "sign_off",
     ).limit(1)).first()
+
+
+def hand_off_due_after_sign_off(*, session: Session, item: WorkItem, subject_session_id: str) -> bool:
+    """Whether the subject's newest sign-off was answered Sign off while its own work goes on after it
+    (``Handoff.continue_line``), as a writer's draft PR does (``sign_off_successor``), and no next-agent or final
+    ask has opened on the subject since. The agent hands off itself once that work is done."""
+    signed = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
+    if (signed is None or signed.state != "answered" or signed.decision != "sign_off"
+            or not Handoff.model_validate(signed.handoff).continue_line):
+        return False
+    handed_off = session.exec(_subject_asks(item=item, subject_session_id=subject_session_id).where(
+        AskRow.opened_seq > signed.opened_seq, col(AskRow.handoff)["kind"].as_string().in_(("next", "final")),
+    ).limit(1)).first()
+    return handed_off is None
 
 
 def approved_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
@@ -436,7 +451,7 @@ def sign_off_successor(*, item: WorkItem, flow_agent: FlowAgent, harness: Harnes
     """The successor Cowork proposes on approval, once this writer has no separate draft PR action due."""
     from cowork.factory.mcp_tools import TOOLS
 
-    draft_pr = TOOLS.get("pr_create_draft")
+    draft_pr = TOOLS.get(DRAFT_PR_TOOL)
     if flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
         flow_agent=flow_agent, harness=harness, work_item_id=item.id,
     ):
@@ -609,6 +624,31 @@ def _plan_submission(
     return PlanSubmission(ask_id=opened.ask_id, opened=True, is_open=True)
 
 
+def _notify_handoff(
+    *, session: Session, item: WorkItem, launch_name: str, kind: Literal["next", "final", "sign_off"],
+    next_agent: FlowAgent | None,
+) -> None:
+    """Tell the project's coordinator (``notify_coordinator_in_transaction``), in the caller's write, that the agent
+    ``launch_name`` handed off its step on ``item``. The notice names only the agent's launch name, the work item's ids, the step's label
+    and its stop: the next agent's label, ``final`` or ``sign-off``. It never carries the agent's summary or the
+    work item's title."""
+    assert item.flow_step is not None
+    step = FLOW_AGENT_LABELS[item.flow_step]
+    if kind == "next":
+        assert next_agent is not None
+        stop = f"next: {FLOW_AGENT_LABELS[next_agent]}"
+    elif kind == "final":
+        stop = "final"
+    else:
+        stop = "sign-off"
+    short_id = short_work_item_id(work_item_id=item.id)
+    notify_coordinator_in_transaction(
+        session=session, user_id=item.owner_user_id, project_id=item.project_id,
+        subject=f"{launch_name} handed off {step}",
+        body=f"{launch_name} handed off {step} on work item {short_id} ({item.id}). Stop: {stop}.",
+    )
+
+
 def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) -> WorkItem:
     """Apply Start work's pick of the kind, sent with its sign-off, and return the work item as the rest of the call
     reads it. The first kind to arrive stays: a pick on a work item that has a kind changes nothing. A sign-off on a
@@ -625,8 +665,11 @@ def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) ->
 
 
 def _submit(
-    *, session: Session, item: WorkItem, session_id: str, scope: SessionScope, args: StepDoneInput,
+    *, session: Session, item: WorkItem, session_id: str, launch_name: str, scope: SessionScope, args: StepDoneInput,
 ) -> tuple[dict, Literal["event", "refresh"] | None]:
+    """Take the agent's report. Only a hand-off tells the coordinator (``_notify_handoff``): the report that opens a
+    new Next, Final or Sign-off ask, or that fills the one the user opened from the window. ``launch_name`` is the
+    name of the agent's current launch."""
     existing = outstanding_handoff(session=session, item=item, subject_session_id=session_id)
     if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
         raise HandoffError("invalid_argument")
@@ -726,6 +769,7 @@ def _submit(
             )}
             if sign_off_digest:
                 existing.handoff = {**existing.handoff, "report_digest": sign_off_digest}
+            _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
             return {"gate_ask_id": existing.ask_id}, "refresh"
         if kind == "sign_off" and item.flow_step == "start_work" and existing.summary != args.summary:
             raise HandoffError("gate_open", hint="The person is still deciding on the earlier draft shown for sign-off.")
@@ -743,6 +787,7 @@ def _submit(
         report_agent_step(session=session, item=item, agent_step="sign_off")
     opened = _open(session=session, item=item, subject_session_id=session_id, kind=kind, next_agent=target,
                    summary=args.summary, report_digest=sign_off_digest)
+    _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
     return {"gate_ask_id": opened.ask_id}, "event"
 
 
@@ -762,7 +807,8 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
         if (not launch or launch.seq != scope.launch_seq or item.flow_step != scope.flow_agent
                 or session_id != current_flow_session(session=db, item=item)):
             raise HandoffError("wrong_agent")
-        result, notification = _submit(session=db, item=item, session_id=session_id, scope=scope, args=args)
+        result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],
+                                       scope=scope, args=args)
         saved_page = None
         if notification and item.flow_step == "start_work" and args.agent_step == "sign_off" and args.summary:
             ask = db.get(AskRow, result["gate_ask_id"])

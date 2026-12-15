@@ -1,7 +1,7 @@
-"""Both ways for the work item page's Start and sign-off by hand: what each action did at 2721856a3, beside what the
+"""Both ways for the work item page's Start and sign-off by hand: what each action did at 39090ea71, beside what the
 head does with it, cell by cell (both_ways_next_agent.py).
 
-The base column comes from ``FIXTURE``, which the same module captured in an export of 2721856a3, factory-m0's
+The base column comes from ``FIXTURE``, which the same module captured in an export of 39090ea71, factory-m0's
 commit the branch last merged. That commit has no next-agent route, so every Start there answers the router's 404,
 and its sign-off by hand runs its own gate. Each cell is one expectation:
 
@@ -10,10 +10,11 @@ and its sign-off by hand runs its own gate. Each cell is one expectation:
   agent opens a redo. A running Build or Review with no Cowork tools, which can't hand off, takes a sign-off by
   hand. A cell catches when an ask that can start the wanted agent, or the sign-off, is open after the action.
 - Must stay free: a Draft or a closed item, an ask or a go that already holds the hand-off, a run again beside a
-  running agent, a Start of the agent after Start work on an item with no kind yet, and every action without the
-  window's proof. A cell is flagged when the action opens a second open hand-off ask on one session, opens an ask
-  on an item that isn't in progress, writes without the proof, opens a run again beside a running agent, or opens
-  an ask that starts an agent after Start work on an item with no kind yet.
+  running agent, a Start of the agent after Start work on an item with no kind yet, a Start of the agent after a
+  writer whose draft PR is due, and every action without the window's proof. A cell is flagged when the action
+  opens a second open hand-off ask on one session, opens an ask on an item that isn't in progress, writes without
+  the proof, opens a run again beside a running agent, opens an ask that starts an agent after Start work on an
+  item with no kind yet, or opens an ask that starts the agent after a writer whose draft PR is due.
 - Other: the rest, such as a Start while the agent runs and before its sign-off, which the page doesn't offer.
 
 Every cell whose outcome changed names its reason in ``EXPLAINED``, every reason there still names a changed cell,
@@ -45,7 +46,7 @@ from tests.factory.both_ways_next_agent import (  # noqa: F401 - api and desk ar
     run_group,
 )
 
-BASE_COMMIT = "2721856a3a2f9d3712241910f6a8b15d55b31143"
+BASE_COMMIT = "39090ea71ff05e17301e71419880b500f87908b5"
 BASE_SHORT = BASE_COMMIT[:9]
 FIXTURE = Path(__file__).parent / "fixtures" / f"next_agent_both_ways_{BASE_SHORT}.json"
 BASE = CellRuns.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
@@ -60,18 +61,20 @@ CLOSED = "closed"
 RUNNING = "running with no Cowork tools"
 NOT_NOW = "Not now, the agent running"
 NOT_NOW_ENDED = "Not now, then the agent ended"
+DRAFT_PR_DUE = "signed off, its draft PR due"
 HELD = "a hand-off ask open"
 ENDED_CARD = "its ended card open"
 GO_PENDING = "a go recorded and not used"
 #: Each in-progress wait's kind of situation, which a change's reason speaks for.
 WAIT_CLASSES: dict[Wait, str] = {
     "running": RUNNING, "not_now": NOT_NOW, "not_now_ended": NOT_NOW_ENDED, "next_open": HELD,
-    "sign_off_open": HELD, "plan_open": HELD, "ended_card": ENDED_CARD, "go_pending": GO_PENDING,
+    "sign_off_open": HELD, "draft_pr_due": DRAFT_PR_DUE, "plan_open": HELD, "ended_card": ENDED_CARD,
+    "go_pending": GO_PENDING,
 }
 #: The kinds of situation in which an ask or a go already holds the current agent's hand-off.
 HOLDING: frozenset[str] = frozenset({HELD, ENDED_CARD, GO_PENDING})
 #: The waits in which the current agent still runs.
-RUNNING_WAITS: frozenset[Wait] = frozenset({"running", "not_now"})
+RUNNING_WAITS: frozenset[Wait] = frozenset({"running", "not_now", "draft_pr_due"})
 #: The stranded cells a Start or a run again must make startable.
 STRANDED: frozenset[tuple[Action, Wait]] = frozenset({
     ("start_next", "not_now"), ("start_next", "not_now_ended"), ("run_again", "not_now_ended"),
@@ -99,10 +102,17 @@ def _starts_before_kind(*, cell: Cell) -> bool:
     return cell.situation.work_kind is None and cell.action == "start_next"
 
 
+def _starts_before_draft_pr(*, cell: Cell) -> bool:
+    """Whether the cell's Start asks for the agent after a writer whose Sign off left its draft PR due. The writer
+    hands off itself once its draft PR is open (``handoffs.sign_off_successor``)."""
+    return cell.situation.wait == "draft_pr_due" and cell.action == "start_next"
+
+
 def expectation(*, cell: Cell) -> Expectation:
     kind = situation_class(cell=cell)
     wait = cell.situation.wait
-    if kind in (NO_PROOF, DRAFT, CLOSED) or kind in HOLDING or _starts_before_kind(cell=cell):
+    if (kind in (NO_PROOF, DRAFT, CLOSED) or kind in HOLDING or _starts_before_kind(cell=cell)
+            or _starts_before_draft_pr(cell=cell)):
         return "must stay free"
     if cell.action == "run_again" and wait in RUNNING_WAITS:
         return "must stay free"
@@ -133,6 +143,8 @@ def flags(*, run: CellRun) -> list[str]:
         found.append("a run again beside a running agent")
     if run.wanted_open and _starts_before_kind(cell=cell):
         found.append("an ask for the agent after Start work before the item has its kind")
+    if run.wanted_open and _starts_before_draft_pr(cell=cell):
+        found.append("an ask for the agent after a writer before its draft PR's hand-off")
     return found
 
 
@@ -203,6 +215,16 @@ SIGNED_OFF = (
     "second sign-off for work the user had accepted. The head's gate refuses signed_off "
     "(handoffs.open_manual_gate_in_transaction) and opens nothing."
 )
+DRAFT_PR_WAITS = (
+    "The user's Sign off left Build's draft PR due, so it opened no next-agent ask, and Build hands off itself once "
+    "the PR is open (handoffs.sign_off_successor). Start answers draft_pr_due and opens nothing, so Review can't "
+    "start before the PR and Build's report, and the gate never refuses Build's own hand-off."
+)
+SIGNED_OFF_DRAFT_PR_DUE = (
+    f"The user already signed Build off, and its draft PR is due. {BASE_SHORT}'s gate opened a second sign-off for "
+    "work the user had accepted. The head's gate refuses signed_off (handoffs.open_manual_gate_in_transaction) and "
+    "opens nothing."
+)
 HELD_NEXT = (
     "That agent's next-agent ask is already open, so Start answers it with 200 and writes nothing, and the page "
     "opens it."
@@ -256,6 +278,12 @@ EXPLAINED: dict[Change, str] = {
             base=NOT_FOUND, head="201 opened next", reason=REDO_AFTER_END),
     **_each(groups=WITH_FOLLOWING, actions=("sign_off",), situation=NOT_NOW_ENDED,
             base="201 opened sign_off", head="409 signed_off", reason=SIGNED_OFF),
+    **_each(groups=("build",), actions=("start_next",), situation=DRAFT_PR_DUE,
+            base=NOT_FOUND, head="409 draft_pr_due", reason=DRAFT_PR_WAITS),
+    **_each(groups=("build",), actions=("run_again",), situation=DRAFT_PR_DUE,
+            base=NOT_FOUND, head="409 agent_running", reason=STILL_RUNS),
+    **_each(groups=("build",), actions=("sign_off",), situation=DRAFT_PR_DUE,
+            base="201 opened sign_off", head="409 signed_off", reason=SIGNED_OFF_DRAFT_PR_DUE),
     **_each(groups=WITH_FOLLOWING, actions=("start_next",), situation=HELD,
             base=NOT_FOUND, head="200 held next", reason=HELD_NEXT),
     **_each(groups=WITH_FOLLOWING, actions=("run_again",), situation=HELD,

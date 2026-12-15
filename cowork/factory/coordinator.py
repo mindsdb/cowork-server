@@ -166,13 +166,21 @@ def coordinator_name(*, label: str, slug: str) -> str:
 
 
 def coordinator_start_line(*, label: str) -> str:
-    """The coordinator's first prompt, which names its project and its tools."""
+    """The coordinator's first prompt, which names its project, its tools and the project pages it keeps.
+
+    No Factory skill reaches a Codex tab (``factory_skills_reach``), so the line itself carries the project pages'
+    rules for a Codex tab coordinator, and names no skill.
+    """
     project = " ".join(label.split())
     return (
         f'You are the coordinator for the Cowork project "{project}". Answer the user\'s questions about '
         "this project's agents and work items. Read them with session_list, work_item_list and work_item_get. "
         "When an agent should start on a work item, propose it with session_propose, and the user decides "
-        "whether to start it. Start nothing yourself."
+        "whether to start it. Start nothing yourself. You keep the project's State, Log and Context pages: read "
+        "them with library_read as project:state, project:log and project:context. Add one Log entry with "
+        "library_write and kind log for each close, drop, reopen or hand-off, and check work_item_list's done and "
+        "dropped work items against the Log. Keep Context's Repositories section equal to work_item_list's "
+        "project.repositories, and never write the README."
     )
 
 

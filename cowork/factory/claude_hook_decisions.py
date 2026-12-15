@@ -68,7 +68,8 @@ class PermissionRequestOutput(_Output):
 
 
 class HookAnswer(_Output):
-    """The JSON a PermissionRequest hook prints for Claude Code."""
+    """The JSON a PermissionRequest hook prints for Claude Code. Codex 0.173.0 reads the same shape
+    (``cowork.factory.codex_permission_asks.codex_decision``)."""
 
     hook_specific_output: PermissionRequestOutput = Field(alias="hookSpecificOutput")
 

@@ -269,22 +269,46 @@ def tab_only_in_transaction(*, session: Session, row: AskRow) -> None:
     session.add(row)
 
 
-def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime) -> None:
-    """Send a Claude Code ask back to its Terminal, which still shows the prompt after the window's sent allow,
-    in the caller's write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended."""
+def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime,
+                                 source: EventSource = "agent_view") -> None:
+    """Send an ask back to its tab, which still shows the prompt after the window's sent answer, in the caller's
+    write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended."""
     tab_only_in_transaction(session=session, row=row)
     tool = HookMatch.model_validate(row.hook_match).tool if row.hook_match is not None else None
     append_in_transaction(session=session, event=AskReturned(
-        **_scope(row=row), source="agent_view", at=at,
+        **_scope(row=row), source=source, at=at,
         data=AskReturnedData(ask_id=row.ask_id, opened_seq=row.opened_seq or None, tool_name=tool),
     ))
 
 
+def held_by_tool_call(*, row: AskRow | OpenAsk) -> bool:
+    """Whether the agent's own Cowork tool call holds the ask and waits for its answer: an ``ask_user``
+    question, or a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``)."""
+    return row.source == "mcp" and row.kind in ("question", "reaches_people")
+
+
+def awaits_draft_pr_call(*, row: AskRow) -> bool:
+    """Whether the ask is a draft PR ask that a Claude Code tab's hook opened, which the agent's
+    ``pr_create_draft`` call takes over once the tab's own prompt lets the call through."""
+    return row.source == "hook" and row.kind == "reaches_people"
+
+
 def _lose_hold(*, session: Session, row: AskRow) -> None:
+    if awaits_draft_pr_call(row=row):
+        # An answer at the tab's own prompt never counts as the user's. The ask stays open for
+        # the Inbox, the call that the prompt let through takes it over, and the turn's end closes it.
+        return
     # A tab keeps its own prompt, and a Codex engine keeps its own card in the
     # agent's Chat, which the engine's next record closes.
-    tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not (row.source == "mcp" and row.kind == "question")
-    if tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
+    tab_keeps_prompt = row.harness in HOSTED_HARNESSES and not held_by_tool_call(row=row)
+    if row.harness == "codex_tab" and row.source == "hook" and row.sent_at is not None:
+        if row.hook_match is not None and HookMatch.model_validate(row.hook_match).moved_past:
+            # The agent's hooks showed it moved past the card, so no prompt waits in the tab, whichever answer ran.
+            finish_in_transaction(session=session, row=row, state="answered_in_tab", source="sidecar")
+        else:
+            # The bridge never wrote the sent answer to Codex, which shows its own prompt, so the agent waits again.
+            return_to_tab_in_transaction(session=session, row=row, at=datetime.now(UTC), source="sidecar")
+    elif tab_keeps_prompt or (row.harness == "codex_engine" and row.source == "engine"):
         tab_only_in_transaction(session=session, row=row)
     else:
         finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=HOLD_LOST)
@@ -292,6 +316,13 @@ def _lose_hold(*, session: Session, row: AskRow) -> None:
 
 def _from_page(*, row: AskRow | Ask) -> bool:
     return row.kind == "question" and row.page_id is not None
+
+
+def answers_in_any_order(*, row: AskRow) -> bool:
+    """Whether the Inbox answers the ask apart from its agent's other asks: a Codex tab's hook ask. Each held
+    ``permission_request`` call is its own MCP call (``cowork.factory.codex_permission_asks``), and Codex shows no
+    prompt while it waits, so its card neither waits behind the agent's older asks nor holds its later ones."""
+    return row.harness == "codex_tab" and row.source == "hook"
 
 
 def queues_inbox_answers(*, row: AskRow) -> bool:
@@ -302,15 +333,18 @@ def queues_inbox_answers(*, row: AskRow) -> bool:
     may ask again. One that only the agent's own tab or Chat can answer leaves
     the agent's later asks free, so they never wait on a card the Inbox offers
     no answer for. A question on the agent's Library page waits on the user,
-    never the agent, so it holds nothing either. ``AskBroker._reserve`` refuses an
-    answer behind such an ask, and the snapshot marks the asks behind it
-    ``queue_blocked``.
+    never the agent, so it holds nothing either, and neither does an ask the
+    Inbox answers in any order (``answers_in_any_order``). ``AskBroker._reserve``
+    refuses an answer behind such an ask, and the snapshot marks the asks behind
+    it ``queue_blocked``.
     """
+    if answers_in_any_order(row=row):
+        return False
     if row.sent_at is not None and (row.harness, row.source) in (("codex_engine", "engine"), ("claude_code", "hook")):
         # ``AskBroker.answer`` keeps ``sent_at`` past the writer lock only once
         # the harness took the answer, so the agent's later asks no longer wait
-        # on it. The engine's own record, or Claude Code's transcript
-        # (cowork.factory.claude_permission_asks._settle), then closes it.
+        # on it. The engine's own record or Claude Code's transcript
+        # (cowork.factory.claude_permission_asks._settle) then closes it.
         return False
     return row.kind in WAITING_ASK_KINDS and "inbox" in row.answerable_in and not row.secret and not _from_page(row=row)
 
@@ -323,7 +357,7 @@ def _can_expire(*, row: AskRow | OpenAsk) -> bool:
     Anton counts its own deadline too, which More time moves, and its
     stream's ``timeout`` closes the ask.
     """
-    return row.source == "mcp" and row.kind == "question" and row.expiry_effect == "no_answer"
+    return held_by_tool_call(row=row) and row.expiry_effect == "no_answer"
 
 
 def deadline_action(
@@ -670,6 +704,14 @@ class AskBroker:
         """Called under the store's writer lock, once the opening has committed."""
         self._holds[ask_id] = hold
 
+    def replace_hold(self, *, ask_id: str, hold: AskHold) -> None:
+        """Hand an open ask to a new waiter, and release the one that held it. Called under the store's writer
+        lock, once the handover has committed."""
+        previous = self._holds.pop(ask_id, None)
+        if previous is not None and previous is not hold:
+            _release_waiter(previous)
+        self._holds[ask_id] = hold
+
     def holding(self, *, ask_id: str) -> bool:
         """Whether an adapter still waits on this ask in this process. Read it under the store's writer lock."""
         return ask_id in self._holds
@@ -702,7 +744,8 @@ class AskBroker:
         if answers_in_chat(row=row):
             raise _in_chat()
         mcp_question = row.source == "mcp" and row.kind == "question"
-        if mcp_question or row.kind in {"rule_proposal", "memory_change"}:
+        # A draft PR ask's allow pushes with the signed-in account's GitHub connection.
+        if mcp_question or row.kind in {"rule_proposal", "memory_change", "reaches_people"}:
             if owner_for_mcp is None:
                 raise AskError(status_code=401, body={"detail": "signed_in_account_required"})
             if row.user_id != owner_for_mcp():
@@ -751,7 +794,9 @@ class AskBroker:
                 raise _refused(reason="older_ask_open")
         sidecar_settles = _from_page(row=row)
         hold = self._holds.get(ask_id)
-        if not sidecar_settles and hold is None:
+        # A draft PR ask whose hook no longer holds it keeps the window's answer for the
+        # agent's pr_create_draft call, which reads it (cowork.factory.draft_prs).
+        if not sidecar_settles and hold is None and not awaits_draft_pr_call(row=row):
             _lose_hold(session=session, row=row)
             return _Reservation(ask_from_row(row=row), refusal=_lost())
         if hold is not None:
@@ -929,16 +974,20 @@ class AskBroker:
         notifier_for(db_uri=self.db_uri).publish()
         return result
 
-    def release(self, *, ask_id: str) -> Ask:
+    def release(self, *, ask_id: str, hold: AskHold | None = None) -> Ask:
         """Settle an ask whose hold the adapter lost.
 
         A tab's prompt and a Codex engine's card in the agent's Chat both survive it,
         so the ask stays open for that view alone. Any other ask is withdrawn.
+        ``hold`` names the hold that was lost, and the ask stays as it is when another
+        hold holds it now, as when a draft PR call took a tab hook's ask over
+        (``cowork.factory.draft_prs``) before that hook's request ended.
         """
         with writer_lock(db_uri=self.db_uri):
             with write_transaction(db_uri=self.db_uri) as db:
                 row = _require_row(session=db, ask_id=ask_id)
-                if row.state != "open" or _from_page(row=row):
+                replaced = hold is not None and self._holds.get(ask_id) is not hold
+                if row.state != "open" or _from_page(row=row) or replaced:
                     return ask_from_row(row=row)
                 _lose_hold(session=db, row=row)
                 result = ask_from_row(row=row)
@@ -968,7 +1017,9 @@ class AskBroker:
         quit's own marker. Only an engine ask the replay leaves open closes
         here as "Cowork restarted", as after a crash. An Anton agent's
         question waited in the previous process's memory, so it closes here
-        the same way.
+        the same way. A Codex tab's hook ask, a sent one included, turns
+        tab-only, since its call ended with the previous process, unless the
+        agent's hooks showed it moved past a sent one (``_lose_hold``).
         """
         from cowork.factory.engine_events import drain_engine_events
 
@@ -1000,7 +1051,14 @@ class AskBroker:
                             continue
                         tab_only_in_transaction(session=db, row=row)
                         tab_only = True
-                    elif (row.source == "mcp" and row.kind == "question") or (
+                    elif row.harness == "codex_tab" and row.source == "hook" and row.kind in ("permission", "question"):
+                        if row.answerable_in == ["tab"] and row.sent_at is None:
+                            continue
+                        # The previous process's call ended with it, so Codex shows its own prompt. A sent answer
+                        # may never have reached Codex, and only the tab can answer now.
+                        _lose_hold(session=db, row=row)
+                        tab_only = True
+                    elif held_by_tool_call(row=row) or awaits_draft_pr_call(row=row) or (
                         row.harness == "codex_engine" and withdrawable(row=row)
                     ) or (answers_in_chat(row=row) and withdrawable(row=row)):
                         finish_in_transaction(session=db, row=row, state="withdrawn", reason=COWORK_RESTARTED, source="sidecar")
