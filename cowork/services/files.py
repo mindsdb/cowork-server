@@ -277,6 +277,23 @@ def _secure_attachments_dir(conv_dir: Path) -> PinnedDir | None:
         return None
 
 
+def staged_attachment_path(
+    project_path: str | Path, conversation_id: UUID | str, file_id: UUID | str, name: str
+) -> Path | None:
+    """Where ``FileService.stage_conversation_attachments`` puts an attachment
+    in the project: ``<project>/conversations/<conv>/attachments/<file_id>/<name>``.
+    None for an id that isn't one, so no segment can be ``..``."""
+    try:
+        conv_seg = str(UUID(str(conversation_id)))
+        file_seg = str(UUID(str(file_id)))
+    except (ValueError, TypeError):
+        return None
+    leaf = Path(name).name
+    if not leaf or leaf in {".", ".."}:
+        return None
+    return Path(project_path) / "conversations" / conv_seg / "attachments" / file_seg / leaf
+
+
 def _stage_attachment(
     attach: PinnedDir, file_id: str, name: str, src: Path, size: int
 ) -> None:
