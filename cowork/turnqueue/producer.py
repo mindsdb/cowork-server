@@ -129,6 +129,15 @@ class RemoteWorkspace(BaseModel):
     project_name: str | None = None
 
 
+def _multi_file_param() -> dict[str, bool]:
+    """``{"multi_file_artifacts": True}`` while COWORK_MULTI_FILE_ARTIFACTS
+    is on, else nothing: the pod's anton reads it as its own
+    ``multi_file_artifacts`` setting (ENG-5509)."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return {"multi_file_artifacts": True} if getattr(get_app_settings(), "multi_file_artifacts", False) is True else {}
+
+
 def _trace_block(*, user_id: str | None = None, org_id: str | None = None) -> dict[str, str]:
     """Attribution the pod cannot work out for itself, for the job's params.
 
@@ -1834,6 +1843,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # False when ZDR is known on: the pod's scratchpad then has no web_search().
               # A controller that doesn't relay it yet, or an older pod, keeps the helper.
               "web_search": zdr is not ZdrState.ON,
+              # COWORK_MULTI_FILE_ARTIFACTS (ENG-5509): the pod's anton may
+              # build a page as a folder. Sent only while on; a controller
+              # or pod that predates it drops it and builds single-file pages.
+              **_multi_file_param(),
               # The app's language (ENG-4149), read by anton's TurnRequestV1.
               # Absent without one. scratchpad-controller relays it to the pod
               # (mindsdb/scratchpad-controller#124, which merges first).
