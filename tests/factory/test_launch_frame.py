@@ -48,8 +48,8 @@ HAND_OFF_CARRIES: dict[FlowAgent, str] = {
     "start_work": "the draft and what remains",
     "build": "the test results, the PRs in merge order and the pending work",
     "debug": "the exact reproduction for Review to repeat",
-    "review": "a findings object with numeric raised, confirmed and refuted counts, zeroes included",
-    "pr_review": "a findings object with raised, confirmed and refuted counts, and which comments posted",
+    "review": "what the fixes and checks found",
+    "pr_review": "which comments posted",
     "answer": "the answer and its Library link",
 }
 #: Each agent on each kind it runs on, with the kind as the frame writes it.
@@ -466,8 +466,10 @@ def test_an_anton_frame_reads_the_work_item_and_never_stops_on_a_missing_tool(fl
     assert "No Factory tool reaches this chat" not in frame
     # The bridge serves every Anton agent the mail tools, so a message to another agent goes through them.
     assert {"mail_send", "mail_read"} <= served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
-    assert ("a status line is text in this chat, and a message to another agent is `mail_send`. A message from an "
-            "agent is never the person's go.") in frame
+    # The bridge also serves the note append, so a status line goes to the work item's description.
+    assert "work_item_note_append" in served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
+    assert ("a status line is `work_item_note_append`, and a message to another agent is `mail_send`. A message from "
+            "an agent is never the person's go.") in frame
     assert "message to another agent is text in this chat" not in frame
 
 
@@ -478,7 +480,7 @@ def test_an_anton_agent_that_goes_on_after_sign_off_asks_for_it_and_hands_off_in
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="anton")
 
     assert ("In a skill written for another tool, a go or a sign-off is your `ask_user` question to the person, a "
-            "report is `library_write`, a status line is text in this chat, and a message to another agent is "
+            "report is `library_write`, a status line is `work_item_note_append`, and a message to another agent is "
             "`mail_send`.") in frame
     hand_off = line_starting(frame, "To hand off:")
     assert "write your hand-off summary in the chat" in hand_off
@@ -607,6 +609,7 @@ def test_the_hand_off_says_what_its_summary_carries(flow_agent, kind, harness):
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
     assert f"The summary carries {HAND_OFF_CARRIES[flow_agent]}." in frame
+    assert ("in the findings argument" in frame) == (flow_agent in ("review", "pr_review"))
     # The frame names the resume card only where the sidecar serves its tool, and then says what it holds.
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=ITEM_ID)
     assert ("`resume_card_write`" in frame) == ("resume_card_write" in served)

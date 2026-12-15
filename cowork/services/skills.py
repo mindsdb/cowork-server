@@ -83,6 +83,7 @@ from cowork.services.skill_links import (
 # operator command.
 from cowork.shared_skills import SKILL_SHARING_BUSY, SharedSkillsBusyError  # noqa: F401
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills
+from cowork.schemas.skills import FactorySkillFields
 from cowork.services.skill_sharing import (
     BUILTIN_RULE,
     SkillAccessRule,
@@ -2188,6 +2189,7 @@ class SkillService:
         projects: list[str] | None = None,
         *,
         shared: bool = False,
+        factory_fields: FactorySkillFields | None = None,
     ) -> Skill:
         """Create a skill, shared with everyone, read-only, when ``shared``.
 
@@ -2210,6 +2212,8 @@ class SkillService:
 
         metadata = self._build_metadata(label, name, datetime.now(UTC))
         self._apply_metadata_flags(metadata, enabled, projects)
+        if factory_fields is not None:
+            factory_fields.apply_to(metadata)
         self._stamp_creator(metadata)
         skill = Skill(
             name=label,
@@ -2236,6 +2240,8 @@ class SkillService:
         instructions: str | None = None,
         enabled: bool | None = None,
         projects: list[str] | None = None,
+        *,
+        factory_fields: FactorySkillFields | None = None,
     ) -> Skill:
         self._refuse_if_reserved(skill_id)
         skill = self.get_skill(skill_id)
@@ -2253,6 +2259,7 @@ class SkillService:
         )
         metadata = dict(skill.metadata)
         self._apply_metadata_flags(metadata, enabled, projects)
+        factory_changed = factory_fields is not None and factory_fields.apply_to(metadata)
 
         new_slug = skill.name
         if label is not None:
@@ -2287,7 +2294,7 @@ class SkillService:
             candidate.instructions,
             candidate.enabled,
             candidate.projects,
-        ) == original_state:
+        ) == original_state and not factory_changed:
             return skill
 
         # Write the updated content into the current dir first, then rename the

@@ -91,7 +91,7 @@ TOOL_FIELDS = {
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
 DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
 #: What the default caller, a Build agent, sees.
-BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS
+BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.
 NOT_THE_COORDINATORS = {"step_done"}
@@ -114,12 +114,16 @@ RESERVED_KINDS = ("answer", "resume", "context", "state", "log", "source", "read
 EXPECTED_PAGE_KINDS = (set(WRITABLE_KINDS) | set(RESERVED_KINDS)) - {"prompt"}
 
 
-def launch(scope, session_id, name, *, source="launcher"):
+def launch(scope, session_id, name, *, source="launcher", with_record=False):
+    record = {}
+    if with_record:
+        pick = events.HarnessPick(harness=scope.harness, mode="manual")
+        record = {"launch": launch_pick(launched=pick), "started_by": "user"}
     return append_event(db_uri=scope.db_uri, event=events.SessionLaunching(
         user_id=scope.user_id, project_id=scope.project_id, session_id=session_id,
         work_item_id=scope.work_item_id, harness=scope.harness, source=source,
         data=events.SessionLaunchingData(name=name, mode="manual", flow_agent=scope.flow_agent,
-                                         launch_mode=scope.launch_mode),
+                                         launch_mode=scope.launch_mode, **record),
     ))
 
 
@@ -171,9 +175,9 @@ async def library_call(client, token, tool, **arguments):
     return payload
 
 
-def agent_token(scope, session_id, **fields):
+def agent_token(scope, session_id, *, with_record=False, **fields):
     scope = replace(scope, **fields)
-    seq = launch(scope, session_id, session_id).row.seq
+    seq = launch(scope, session_id, session_id, with_record=with_record).row.seq
     return capability_tokens.mint(purpose="mcp", session_id=session_id, scope=replace(scope, launch_seq=seq))
 
 
@@ -192,7 +196,7 @@ async def test_handshake_and_typed_tool(caller):
             assert tools[name]["annotations"] == {}
         elif name in {
             "library_write", "resume_card_write", "work_item_note_append", "session_close", "ask_user", "step_done",
-            "memory_propose",
+            "memory_propose", "estimate_set",
         } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
         elif name in {"mail_read", "mail_who", "mail_wait", "session_list"}:
@@ -1343,8 +1347,10 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
         if coordinator:
             assert tools.keys() == (TOOL_FIELDS.keys() - NOT_THE_COORDINATORS) | COORDINATOR_TOOL_FIELDS.keys()
-        elif agent in {"build", "debug", "review"}:
+        elif agent in {"build", "debug"}:
             assert tools.keys() == BUILD_TOOL_FIELDS.keys()
+        elif agent == "review":
+            assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys()
         else:
             assert tools.keys() == TOOL_FIELDS.keys()
         for name, arguments in calls.items():

@@ -36,7 +36,7 @@ def running(caller, project, *, role="start_work", kind="feature", harness=None)
     name = f"{role}-{short_work_item_id(item.id)}"
     scope = replace(original, project_id=project, work_item_id=item.id, flow_agent=role,
                     harness=harness or original.harness)
-    token = mcp.agent_token(scope, name)
+    token = mcp.agent_token(scope, name, with_record=role in {"review", "pr_review"})
     item = start_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id,
                            session_id=name, flow_step=role, launch_id=name, start_line="Read the work item")
     return item, scope, name, token, client

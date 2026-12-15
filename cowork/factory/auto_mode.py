@@ -3,21 +3,26 @@
 ``auto_answer`` is the whole allow-list. It answers four kinds of ask and every other ask waits on the user:
 
 - a next-agent ask that an agent's hand-off or the sign-off before it opened: Start, on the picks the ask
-  opened on, when they start Claude · MindsHub or Codex · MindsHub and the person's own picks for that agent run
-  on MindsHub too, so a suggestion never moves an Auto start onto other billing. An Anton agent's start waits,
-  and so does an ask opened again after a start that failed or that the person ended;
+  opened on, when they start Claude · MindsHub, Codex · MindsHub or Anton and the person's own picks for that
+  agent run on MindsHub too, so a suggestion never moves an Auto start onto other billing. An Anton writer
+  (Build, Debug or Review) starts only while Anton's write approval holds every write for the person
+  (``AntonWriteApproval.holds_every_write``), as a Codex · MindsHub writer starts only while its writes ask.
+  An ask opened again after a start that failed or that the person ended waits;
 - Build's, Debug's and Review's own Claude Code plan, a split Build plan and a Codex · MindsHub writer's plan:
   the approval, as written, with the effort and Ultracode the plan suggested. Auto restarts an agent for its
   plan's suggestion once, and approves each later plan of that agent for the process as it runs. While an
   approval holds the agent for a start again that has not happened yet, a plan it opens waits on the user;
 - Build's, Debug's and Review's Your sign-off: Sign off;
-- an ``ask_user`` question that names a suggested option: that option.
+- an ``ask_user`` question that names a suggested option: that option. An Anton agent asks with Anton's own
+  ``ask_user`` instead, and only its chat's answer route answers that question or an Anton approval card
+  (``ask_broker.answers_in_chat``), so each waits on the user.
 
 Each holds only while the work item is in Auto, for an ask that opened after the item's mode last changed, and
-only when the agent that asks runs on MindsHub (``runs_on_mindshub``), and for a start the agent it starts too.
-On the user's own Claude or ChatGPT sign-in every ask waits for the click. A plan, a sign-off and a question
-are answered only for the work item's current agent (``handoffs.current_flow_session``): an ask an earlier
-agent of the work item left open waits on the user.
+only when the agent that asks runs on MindsHub (``runs_on_mindshub``: Claude · MindsHub, Codex · MindsHub, or
+Anton while the person's settings run each of its roles on MindsHub), and for a start the agent it starts too.
+On the user's own Claude or ChatGPT sign-in, or Anton on their own provider key, every ask waits for the click.
+A plan, a sign-off and a question are answered only for the work item's current agent
+(``handoffs.current_flow_session``): an ask an earlier agent of the work item left open waits on the user.
 
 The sidecar never sends these answers itself. The snapshot serves each open ask's answer (``OpenAsk.auto``),
 the window sends it through the route a click on the card uses, marked ``by_auto``, and that route calls
@@ -41,7 +46,7 @@ from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick, engine_task_mode
 from cowork.factory.library import LibraryError, append_auto_decision, auto_log_value
 from cowork.factory.models import AskRow, FactoryEventRow
-from cowork.factory.permission_contracts import engine_permission
+from cowork.factory.permission_contracts import AntonWriteApproval, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.plan_picks import (
@@ -49,8 +54,9 @@ from cowork.factory.plan_picks import (
 )
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.suggested_picks import runs_on_mindshub
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent, WorkItem
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
+from cowork.harnesses.anton_harness.settings import anton_write_approval
 
 #: The agents whose Your sign-off Auto gives and whose own plan it approves. Start work's draft, PR review's and
 #: Answer's wait on the user.
@@ -62,10 +68,10 @@ AUTO_DECLINED = "auto_declined"
 #: Why a start Auto recorded did not happen, other than a launch that failed (``contract.LaunchFailedReason``):
 #: the reason its next-agent ask opened again (``ask_broker.reopen_launch_ask``), or the go check's refusal that
 #: closed the ask once its work item closed (``launches.drop_closed_auto_go``). ``end_agent`` is
-#: ``events.END_AGENT_REASON``.
+#: ``events.END_AGENT_REASON``, and the three ``anton_`` reasons are ``anton_launch.AntonReopenReason``.
 NotStartedReason = Literal[
-    "mode_changed", "permission_changed", "repositories_changed", "work_kind_changed", "end_agent",
-    "go_work_item_closed",
+    "mode_changed", "permission_changed", "own_login_changed", "repositories_changed", "work_kind_changed",
+    "end_agent", "go_work_item_closed", "anton_too_old", "anton_git_source_unwritable", "anton_port_name_not_supported",
 ]
 NOT_STARTED_REASONS: tuple[NotStartedReason, ...] = get_args(NotStartedReason)
 
@@ -75,21 +81,31 @@ NOT_STARTED_REASONS: tuple[NotStartedReason, ...] = get_args(NotStartedReason)
 GO_MODE_CHANGED: NotStartedReason = "mode_changed"
 #: Why the ask of a go Auto recorded closed with no start: its work item closed before the go launched.
 GO_WORK_ITEM_CLOSED: NotStartedReason = "go_work_item_closed"
+#: Why a next-agent ask opened again: Auto recorded its go, and before the go launched, the go's harness came to run
+#: on the person's own sign-in or provider key, such as Anton after the person saved their own key
+#: (``launches.reopen_changed_permission``).
+GO_OWN_LOGIN_CHANGED: NotStartedReason = "own_login_changed"
 
 #: The words the decision log gives each reason a start Auto recorded did not happen.
 NOT_STARTED_BECAUSE: dict[NotStartedReason, str] = {
     GO_MODE_CHANGED: "the work item went back to Manual",
     "permission_changed": "its permission settings changed",
+    GO_OWN_LOGIN_CHANGED: "its harness now runs on your own sign-in or key",
     "repositories_changed": "the work item's repositories changed",
     "work_kind_changed": "the work item's kind of work changed",
     "end_agent": "it was ended while it started",
     GO_WORK_ITEM_CLOSED: "the work item closed",
+    "anton_too_old": "the Anton in Cowork's service can't run Factory agents",
+    "anton_git_source_unwritable": "Anton can't stage changes in a repository outside this Project",
+    "anton_port_name_not_supported": "Anton can't pass a configured port to its cells",
 }
 _LAUNCH_FAILED_BECAUSE = "its launch failed"
 
-#: The harnesses Auto starts an agent on, each with the name its decision log gives it. A Codex tab runs on the
-#: person's own sign-in, and an Anton agent's start waits on the user.
-_HARNESS_LABELS: dict[StartHarness, str] = {"claude_code": "Claude · MindsHub", "codex_engine": "Codex · MindsHub"}
+#: The harnesses Auto starts an agent on, each with the name the window's harness menu and the decision log give
+#: it. A Codex tab runs on the person's own sign-in, so its start waits on the user.
+_HARNESS_LABELS: dict[StartHarness, str] = {
+    "claude_code": "Claude · MindsHub", "codex_engine": "Codex · MindsHub", "anton": "Anton",
+}
 
 
 class SkipsAsksRead(Protocol):
@@ -97,6 +113,13 @@ class SkipsAsksRead(Protocol):
     answers it: None when they can't be read."""
 
     def __call__(self, *, project_id: str) -> bool | None: ...
+
+
+class WriteApprovalRead(Protocol):
+    """A read of how Anton's write approval holds an Anton agent's writes for the person, as
+    ``anton_write_approval`` answers it: None when it can't be read."""
+
+    def __call__(self) -> AntonWriteApproval | None: ...
 
 
 def _mode_set_at(*, session: Session, item: WorkItem) -> int:
@@ -117,10 +140,14 @@ def _asker_launch(*, session: Session, row: AskRow) -> FactoryEventRow | None:
 
 
 def _asker_on_mindshub(*, session: Session, row: AskRow) -> bool:
+    """Whether the agent that asks ``row`` runs on MindsHub: by its launch's Claude path on Claude Code, and by the
+    person's settings as they stand on Anton, whose every turn reads them afresh."""
     if row.harness != "claude_code":
-        return runs_on_mindshub(harness=row.harness, launch_mode=None)
+        return runs_on_mindshub(session=session, harness=row.harness, launch_mode=None)
     launch = _asker_launch(session=session, row=row)
-    return launch is not None and runs_on_mindshub(harness="claude_code", launch_mode=launch.data.get("launch_mode"))
+    return launch is not None and runs_on_mindshub(
+        session=session, harness="claude_code", launch_mode=launch.data.get("launch_mode"),
+    )
 
 
 def _asker_is_current(*, session: Session, row: AskRow, item: WorkItem) -> bool:
@@ -143,16 +170,18 @@ def _asker_label(*, session: Session, row: AskRow, item: WorkItem) -> str:
 
 def _start_pick(
     *, session: Session, row: AskRow, item: WorkItem, handoff: Handoff | None, claude_skips_asks: SkipsAsksRead,
+    write_approval: WriteApprovalRead,
 ) -> FactoryStartPick | None:
     """The pick Auto starts a next-agent ask's agent on, the one its proposal opened on, or None for an ask
-    whose Start waits on the user. ``claude_skips_asks`` reads the hosted Claude settings of the ask's Project."""
+    whose Start waits on the user. ``claude_skips_asks`` reads the hosted Claude settings of the ask's Project, and
+    ``write_approval`` reads Anton's write approval."""
     proposal = proposal_of(row=row)
     # An agent's own hand-off, or the sign-off before it, opened the ask. The window opens the ask of the
     # work item page's Start and of an agent that ended without a hand-off, and a send back opens a run again.
     if (handoff is None or handoff.kind != "next" or handoff.redo_of is not None or row.source != "sidecar"
             or proposal is None or proposal.proposed_by_session_id is not None
             or proposal.harness not in _HARNESS_LABELS
-            or not runs_on_mindshub(harness=proposal.harness, launch_mode=proposal.launch_mode)):
+            or not runs_on_mindshub(session=session, harness=proposal.harness, launch_mode=proposal.launch_mode)):
         return None
     # A start that failed, or that the person ended while it started, opens its ask again. Starting it again
     # is theirs to click, or a launch that keeps failing would start without end.
@@ -164,18 +193,26 @@ def _start_pick(
         own = StartPrefill.model_validate(row.start_opening).prefill
     except ValidationError:
         return None
-    if not runs_on_mindshub(harness=own.harness, launch_mode=own.launch_mode):
+    if not runs_on_mindshub(session=session, harness=own.harness, launch_mode=own.launch_mode):
         return None
     assert row.session_id is not None
     if (item.flow_step == "start_work" and proposal.flow_agent != "start_work"
             and handoffs.approved_start_draft(session=session, item=item, subject_session_id=row.session_id) is None):
         return None
+    # The pick is the one the card's Start sends for the ask as it opened. Only a Codex engine pick names the
+    # permission mode its card showed. An Anton card shows none and sends none.
     shown_mode = None
     if proposal.harness == "claude_code":
         # A hosted Claude setting that skips asks, or one Cowork can't read, would leave Auto's agent unwatched.
         if claude_skips_asks(project_id=row.project_id) is not False:
             return None
-    else:
+    elif proposal.harness == "anton" and proposal.flow_agent in WRITERS:
+        # An Anton writer asks before each write only while Anton's write approval holds every write, those in
+        # code its check can't read included. An agent that writes no code needs none.
+        approval = write_approval()
+        if approval is None or not approval.holds_every_write:
+            return None
+    elif proposal.harness == "codex_engine":
         try:
             project_mode = project_permission_mode(session=session, project_id=row.project_id)
         except (ValidationError, OSError):
@@ -284,11 +321,12 @@ def _auto_item(*, session: Session, row: AskRow) -> WorkItem | None:
 
 def auto_answer(
     *, session: Session, row: AskRow, claude_skips_asks: SkipsAsksRead = claude_mindshub_skips_asks,
-    suggest_picks: SuggestPicksRead = suggests_picks,
+    suggest_picks: SuggestPicksRead = suggests_picks, write_approval: WriteApprovalRead = anton_write_approval,
 ) -> AutoAnswer | None:
     """The answer Auto gives ``row`` as it stands in the caller's transaction, or None for an ask that waits on
     the user. ``claude_skips_asks`` reads a Project's hosted Claude settings: the file itself for an answer's
     write, and a snapshot's one read of it, which the card's own mark of those settings shows too.
+    ``write_approval`` reads Anton's write approval the same two ways, for the card's ``anton_write_approval``.
     ``suggest_picks`` reads the person's "Suggest each agent's picks": the setting itself for an answer's write,
     where a read that fails raises, and a snapshot's one read of it, which answers None when it fails."""
     item = _auto_item(session=session, row=row)
@@ -296,7 +334,8 @@ def auto_answer(
         return None
     handoff = None if row.handoff is None else Handoff.model_validate(row.handoff)
     if row.kind == "next_agent":
-        pick = _start_pick(session=session, row=row, item=item, handoff=handoff, claude_skips_asks=claude_skips_asks)
+        pick = _start_pick(session=session, row=row, item=item, handoff=handoff, claude_skips_asks=claude_skips_asks,
+                           write_approval=write_approval)
         return AutoAnswer(decision="start") if pick is not None else None
     # An ask an earlier agent of the work item left open is not the current agent's, so it waits on the user.
     if not _asker_is_current(session=session, row=row, item=item):
@@ -364,6 +403,7 @@ def require_auto_start(*, session: Session, row: AskRow, pick: FactoryStartPick)
     handoff = None if row.handoff is None else Handoff.model_validate(row.handoff)
     if item is None or row.kind != "next_agent" or _start_pick(
         session=session, row=row, item=item, handoff=handoff, claude_skips_asks=claude_mindshub_skips_asks,
+        write_approval=anton_write_approval,
     ) != pick:
         raise AskError(status_code=409, body={"reason": AUTO_DECLINED})
 

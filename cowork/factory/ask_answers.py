@@ -159,7 +159,7 @@ def actionable_grant(grant: Grant | None) -> bool:
 
 _DISPLAY_FIELDS = {
     "summary", "grant", "questions", "plan", "parts", "draft_message", "rules", "memory_change",
-    "proposal", "changes", "files", "draft_pr",
+    "proposal", "changes", "files", "draft_pr", "estimate_text",
 }
 
 

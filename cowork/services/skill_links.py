@@ -373,13 +373,16 @@ def project_skill_dirs(skills: list[Skill], *, project_name: str) -> list[tuple[
     return found
 
 
-def ordinary_project_skill_dirs(skills_dir: Path) -> dict[str, Path] | None:
+def ordinary_project_skill_dirs(skills_dir: Path, *, excluded: frozenset[str] = frozenset()) -> dict[str, Path] | None:
     """Return the eligible directories if Anton needs a filtered project root."""
     ordinary = {}
     needs_filter = False
     for entry in skills_dir.iterdir():
         try:
             if not entry.is_dir():
+                continue
+            if entry.name.replace("_", "-").casefold() in excluded:
+                needs_filter = True
                 continue
             document = (entry / "SKILL.md").resolve()
             if not is_factory_guidance(document.parent, document.name, strict_read=True):

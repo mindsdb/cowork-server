@@ -42,7 +42,7 @@ from cowork.coding.project_models import RepositoryResource
 from cowork.factory.contract import (
     FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_PATH, LAUNCH_SEQ_HEADER, SESSION_END_PATH,
 )
-from cowork.factory.handoffs import flow_agents, following_agent
+from cowork.factory.handoffs import StepDoneInput, flow_agents, following_agent
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemState, WorkKind
@@ -500,7 +500,9 @@ async def _waiting(*, desk: Desk, agent: FlowAgent, wait: Wait) -> Item:
     elif wait == "next_open" and agent == "review":
         # The kind's last agent hands off to the item's close: its final ask.
         await _signed_off(desk=desk, item=item)
-        await _step_done(desk=desk, item=item, summary=SUMMARIES[agent], next=None)
+        # The historical base's handoff schema predates findings.
+        report = {"findings": {"raised": 0, "confirmed": 0, "refuted": 0}} if "findings" in StepDoneInput.model_fields else {}
+        await _step_done(desk=desk, item=item, summary=SUMMARIES[agent], next=None, **report)
     elif wait == "go_pending" and agent == "review":
         # The last agent has no next-agent ask to start, so its pending go is its ended card's Rerun.
         await _end_agent(desk=desk, session_id=session_id)

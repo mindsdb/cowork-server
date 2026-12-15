@@ -286,6 +286,7 @@ async def test_a_relaunch_that_resolves_afresh_refuses_a_catalog_it_cant_read(st
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
     async with _client() as client:
         agent = await hosted.launched(client=client, store=store)
+        hosted._legacy_launch_without_receipt(store, agent)
         _remove_folder(path=launches.hosted_skill_runtime().snapshots / agent.session_id, strict=True)
         await hosted.exited(client=client, agent=agent, quitting=True)
         _unreadable_catalog(library=team.library, text='{"schema_version": 2, "items": []}\n')

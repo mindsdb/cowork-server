@@ -4,8 +4,8 @@ Adapt writes the store's folder for a Factory name with the package's
 frontmatter and the person's body, in one of two forms (AdaptedForm), and
 records in the skill's flat metadata which shipped text it started from
 (ADAPTED_FROM, ``built-in@<fingerprint>`` of the packaged folder) and its form
-(ADAPTED_FORM). The package's own metadata, ``cowork.builtin`` included, stays
-as the package has it. adaptation_of compares that record with the package
+(ADAPTED_FORM). A body-only adaptation keeps the package's metadata. Its two Factory
+dependency declarations can be edited independently. adaptation_of compares that record with the package
 shipped now, skill by skill, so a release that changes one built-in flags only
 the versions made from it.
 
@@ -57,7 +57,7 @@ from cowork.models.skill import (
     Skill,
 )
 # The two closed sets live beside the response that names them.
-from cowork.schemas.skills import AdaptationState, AdaptedForm, BuiltinUpdate, SkillAdaptationView
+from cowork.schemas.skills import AdaptationState, AdaptedForm, BuiltinUpdate, FactorySkillFields, SkillAdaptationView
 from cowork.services.skill_links import reconcile_skill_links
 from cowork.services.skills import (
     BUILTIN_RUNTIME_SIDECAR,
@@ -325,7 +325,8 @@ def _left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
         raise
 
 
-def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form: AdaptedForm, body: str) -> Skill:
+def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form: AdaptedForm, body: str,
+          factory_fields: FactorySkillFields | None = None) -> Skill:
     """Write the person's version of the Factory built-in ``slug``: the package's
     frontmatter with ``body`` and the two adaptation keys, into the store's folder for the
     name, creating it when absent. A folder a crashed create left (_left_by_a_crashed_create)
@@ -360,6 +361,8 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
     skill.name = slug
     skill.instructions = body
     skill.metadata = {**skill.metadata, **settings, ADAPTED_FROM: package.source, ADAPTED_FORM: form.value}
+    if factory_fields is not None:
+        factory_fields.apply_to(skill.metadata)
     service._stamp_creator(skill.metadata)
     try:
         _write_with_starting_text(

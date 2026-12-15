@@ -95,11 +95,11 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
     ),
     "review": AgentFrame(
         stops=(_plan_stop("review", "The fix plan go"), _SIGN_OFF, Stop(step="ask_for_reviews", name="Ask for reviews")),
-        hand_off_carries="a findings object with numeric raised, confirmed and refuted counts, zeroes included",
+        hand_off_carries="what the fixes and checks found",
     ),
     "pr_review": AgentFrame(
         stops=(_SIGN_OFF, Stop(step="post", name="Post")),
-        hand_off_carries="a findings object with raised, confirmed and refuted counts, and which comments posted",
+        hand_off_carries="which comments posted",
     ),
     "answer": AgentFrame(stops=(), hand_off_carries="the answer and its Library link"),
 }
@@ -236,8 +236,10 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
     if _signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness):
         signs_off = any(stop.step == "sign_off" for stop in frame_stops(item=item, flow_agent=flow_agent))
         after = "after Sign off, " if signs_off else ""
+        counts = (" Call `step_done` with only your final raised, confirmed and refuted counts in the findings argument, "
+                  "including zeroes." if flow_agent in ("review", "pr_review") else "")
         return (f"To hand off: {after}{card}write your hand-off summary in the chat. The summary carries "
-                f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Then ask the person to End this agent when they are "
+                f"{AGENT_FRAMES[flow_agent].hand_off_carries}.{counts} Then ask the person to End this agent when they are "
                 "ready to move on. Never start the next agent yourself.")
     following = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
     target = f"next set to \"{following}\"" if following else "next set to null"
@@ -247,19 +249,19 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
                 f"Start {FLOW_AGENT_LABELS[successor]}. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
     after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") and DRAFT_PR_TOOL in served else ""
+    findings = (" Send raised, confirmed and refuted as numbers in the findings argument, including zeroes."
+                if flow_agent in ("review", "pr_review") else "")
     return (f"To hand off: {after_pr}{card}call `step_done` with a summary and {target}, and no agent_step. The summary carries "
-            f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
+            f"{AGENT_FRAMES[flow_agent].hand_off_carries}.{findings} Never start the next agent yourself.")
 
 
-def _part_lines(
-    *, item: WorkItem, part_label: str, kind: str, title: str, skill: str, harness: FrameHarness,
-) -> list[str]:
+def _part_lines(*, item: WorkItem, part_label: str, kind: str, title: str, skill: str | None) -> list[str]:
     short_id = short_work_item_id(work_item_id=item.id)
     identity = f"You are part \"{part_label}\" of Build on work item {short_id} ({kind}), \"{title}\"."
     owner = "You have no stops and no hand-off: the parent Build owns the plan go, Your sign-off and the hand-off. "
     read = f"Read it with `work_item_get` for {item.id}."
     return [
-        f"{identity} {read} Your job skill is {skill}: follow its part section.",
+        f"{identity} {read}" + (f" Your job skill is {skill}: follow its part section." if skill else ""),
         f"{owner}Commit on your part's branch and run its checks, then message the parent Build with `mail_send`, "
         "naming the commit, the results and the blockers, and stop.",
     ]
@@ -267,12 +269,14 @@ def _part_lines(
 
 def agent_frame(
     *, item: WorkItem | None, flow_agent: FlowAgent, harness: FrameHarness, part_label: str | None = None,
+    skill_slug: str | None = None, namespace_skill: bool = True, skill_available: bool = True,
 ) -> str:
     """The frame for this agent on this work item, or "" for the coordinator and for a launch with no item."""
     if item is None or flow_agent == "coordinator":
         return ""
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=item.id)
-    skill = job_skill_name(flow_agent=flow_agent, harness=harness)
+    slug = skill_slug or AGENT_SKILLS[flow_agent]
+    skill = FACTORY_PLUGIN_SKILL_PREFIX + slug if harness == "claude_code" and namespace_skill else slug
     kind = item.work_kind.replace("_", " ") if item.work_kind else "no kind"
     short_id = short_work_item_id(work_item_id=item.id)
     # The start box keeps the whole typed text as the title, so its line breaks stay out of the frame's lines.
@@ -285,21 +289,22 @@ def agent_frame(
         report_asks += _CLAUDE_CODE_SPLIT_REPORT
     in_chat = _signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness)
     if flow_agent == "build" and part_label is not None:
-        lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill, harness=harness)
+        lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill if skill_available else None)
     else:
+        guidance = "Follow your kind's skill and your job skill, and " if skill_available else ""
         if harness == "anton":
             work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
-                    "Follow your kind's skill and your job skill, and choose the files, checks and order of "
+                    f"{guidance + 'choose' if guidance else 'Choose'} the files, checks and order of "
                     f"investigation within each approved step.{note}")
         else:
             work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
-                    "Follow your kind's skill and your job skill, and honor the picks and gates Cowork records. Choose "
+                    f"{guidance + 'honor' if guidance else 'Honor'} the picks and gates Cowork records. Choose "
                     f"the files, checks and order of investigation within each approved step.{note} Report each step "
                     "you reach with `step_done` and only its agent_step id, unless a stop below says more"
                     f"{report_asks}")
         lines = [
-            f"You are {FLOW_AGENT_LABELS[flow_agent]} on work item {short_id} ({kind}), \"{title}\". "
-            f"Your job skill is {skill}.",
+            f'You are {FLOW_AGENT_LABELS[flow_agent]} on work item {short_id} ({kind}), "{title}".'
+            + (f" Your job skill is {skill}." if skill_available else ""),
             work,
         ]
         if flow_agent in FINDINGS_FIRST_AGENTS and "memory_read" in served:

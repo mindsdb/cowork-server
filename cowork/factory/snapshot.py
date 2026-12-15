@@ -49,7 +49,7 @@ from cowork.factory.event_stream import read_stream_position
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
-from cowork.factory.permission_contracts import AgentFolder, EnginePermission, engine_permission
+from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
@@ -63,6 +63,7 @@ from cowork.factory.work_item_contracts import PR_FIX, FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
+from cowork.harnesses.anton_harness.settings import anton_write_approval
 
 logger = logging.getLogger(__name__)
 
@@ -302,13 +303,16 @@ class _AskSettings:
     sidecar may not search, such as a checkout under a folder it can't open, gives only the ask whose agent
     would work there a None folder. Each logs one warning per Project and snapshot; the go check reads the
     Project again strictly. It also reads the person's "Suggest each agent's picks" once for the open plans
-    (``suggest_picks``)."""
+    (``suggest_picks``), and Anton's write approval once for the next-agent asks (``anton_write_approval``)."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
         self._modes: dict[str, PermissionMode | None] = {}
         self._folders = AgentFolders(session)
         self._claude_skips: dict[str, bool | None] = {}
+        #: Whether this snapshot read Anton's write approval yet, and what it read: None for a read that failed.
+        self._write_approval_read = False
+        self._write_approval: AntonWriteApproval | None = None
         #: Whether this snapshot read the person's "Suggest each agent's picks" yet, and what it read: None for a
         #: read that failed.
         self._suggest_picks_read = False
@@ -322,6 +326,14 @@ class _AskSettings:
         if project_id not in self._claude_skips:
             self._claude_skips[project_id] = claude_mindshub_skips_asks(project_id=project_id)
         return self._claude_skips[project_id]
+
+    def anton_write_approval(self) -> AntonWriteApproval | None:
+        """Anton's write approval (``anton_write_approval``), read once per snapshot for the next-agent cards' mark
+        and Auto's answers, or None when it can't be read."""
+        if not self._write_approval_read:
+            self._write_approval_read = True
+            self._write_approval = anton_write_approval()
+        return self._write_approval
 
     def suggest_picks(self, *, session: Session) -> bool | None:
         """The person's "Suggest each agent's picks", read once per snapshot when a plan's card needs it, or None
@@ -479,15 +491,17 @@ def _open_asks(
             claude_mindshub_skips_asks=(
                 settings.claude_skips_asks(project_id=row.project_id) if row.kind == "next_agent" else None
             ),
+            anton_write_approval=settings.anton_write_approval() if row.kind == "next_agent" else None,
             # A setting the snapshot can't read shows the plan with no suggestion.
             plan_picks=(
                 plan_picks(session=session, row=row, suggest=settings.suggest_picks(session=session) is True)
                 if hook_plan(row=row) and "inbox" in row.answerable_in else None
             ),
-            # One read of a Project's hosted Claude settings serves the card's mark above and Auto's answer, and
-            # one read of the person's "Suggest each agent's picks" serves the plan's rows and Auto's answer.
+            # One read of a Project's hosted Claude settings, and one of Anton's write approval, serves the card's
+            # mark above and Auto's answer, and one read of the person's "Suggest each agent's picks" serves the
+            # plan's rows and Auto's answer.
             auto=auto_answer(session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
-                             suggest_picks=settings.suggest_picks),
+                             suggest_picks=settings.suggest_picks, write_approval=settings.anton_write_approval),
         ))
         # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
         if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):

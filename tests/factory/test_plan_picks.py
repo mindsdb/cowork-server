@@ -184,7 +184,9 @@ async def launched_writer(client: httpx.AsyncClient, store: Store, tmp_path: Pat
     # start of that step. A coordinator runs on no work item, and the item stays at its Build step.
     with write_transaction(db_uri=store.db_uri) as db:
         item = db.get(FactoryWorkItemRow, store.work_item_id)
-        item.work_kind, item.state, item.flow_step = "feature", "in_progress", "build"
+        # Debug runs on a debug work item, and every other writer on a feature.
+        item.work_kind = "debug" if flow_agent == "debug" else "feature"
+        item.state, item.flow_step = "in_progress", "build"
         if flow_agent != "coordinator":
             item.flow_step, item.first_session_id = flow_agent, session_id
         db.add(item)
@@ -354,6 +356,31 @@ async def test_an_approval_with_other_rows_holds_the_agent_and_saves_them_once_t
         assert newest_ask(writer).state == "answered"
         assert picks(writer) == ("high", True, "high", True)
         assert [(data["to_effort"], data["ultracode"]) for data in window_picks(writer)] == [("high", True)]
+
+
+@pytest.mark.parametrize("flow_agent", ["build", "debug", "review"])
+async def test_debugs_plan_and_reviews_fix_plan_carry_the_rows_and_hold_a_restart_as_builds_plan_does(
+    store, tmp_path, flow_agent,
+):
+    """Debug's plan and Review's Fix plan are each writer's own Claude Code plan, as Build's is: the card shows the
+    effort and Ultracode the process runs at beside the plan's suggestion, and an approval with other rows holds the
+    agent and saves the rows once the agent has the approval."""
+    async with _client() as client:
+        writer = await launched_writer(client, store, tmp_path, flow_agent=flow_agent)
+        wait = writer.plan(at(3))
+        ask_id = newest_ask(writer).ask_id
+        assert card(writer, ask_id).plan_picks == PlanPicks(
+            running_effort=RUNNING_EFFORT, running_ultracode=False, suggested_effort="high", suggested_ultracode=True,
+        )
+        held = await answer(client, ask_id, HELD)
+        assert held.status_code == 200, held.text
+        assert held.json()["restart"] is True
+        assert hook_answer(wait) == {"behavior": "deny", "message": HOLD_PLAN}
+        row = newest_ask(writer)
+        writer.settled(sent=row.sent_at, by="hook_deny")
+        writer.hook(row.sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
+        assert (newest_ask(writer).state, newest_ask(writer).decision) == ("answered", "plan_accepted")
+        assert picks(writer) == ("high", True, "high", True)
 
 
 #: An approval that holds the agent, as a click sends it and as Auto does.
@@ -648,6 +675,24 @@ async def test_auto_approves_the_plan_of_build_debug_and_review_only(store, tmp_
         writer = await _auto_writer(client, store, tmp_path, flow_agent=flow_agent)
         writer.plan(at(3))
         assert card(writer, newest_ask(writer).ask_id).auto == (AUTO_RESTART if approves else None)
+
+
+async def test_switching_to_manual_while_the_writer_runs_makes_its_next_plan_wait(store, tmp_path):
+    """Build runs on Claude · MindsHub on a work item in Auto, and the person switches the work item to Manual. The
+    plan Build opens next waits on the person: the snapshot offers no answer, the route refuses Auto's, and the
+    person's click approves it."""
+    async with _client() as client:
+        writer = await _auto_writer(client, store, tmp_path)
+        await _set_mode(client, store.work_item_id, "manual")
+        wait = writer.plan(at(3))
+        ask_id = newest_ask(writer).ask_id
+        assert card(writer, ask_id).auto is None
+        declined = await answer(client, ask_id, AUTO_HELD)
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        approved = await answer(client, ask_id, APPROVE)
+        assert approved.status_code == 200, approved.text
+        assert hook_answer(wait)["behavior"] == "allow"
+        assert _log(store, store.work_item_id) == []
 
 
 async def test_auto_leaves_a_subagents_plan_to_the_person(store, tmp_path):

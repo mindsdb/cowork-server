@@ -517,7 +517,7 @@ def _assert_upgraded(factory_home, *, epoch_before: int) -> dict[str, str]:
     assert json_column(factory_home, "SELECT projection FROM factory_session_rows") == {
         "work_item_id": retry, "kept_branch_owners": [{"work_item_id": retry, "branch": "wi-1-add-retry"}],
     }
-    assert json_column(factory_home, "SELECT estimates FROM factory_run_rollups") == [
+    assert [json.loads(value) for value, in factory_home.rows(sql="SELECT value FROM factory_plan_estimates ORDER BY id")] == [
         {"session_id": "s-build", "work_item_id": retry}, {"session_id": "s-build", "work_item_id": None},
     ]
     assert json_column(factory_home, "SELECT first_estimate FROM factory_work_item_rollups") == {
@@ -690,8 +690,8 @@ def test_a_json_value_that_is_no_public_id_stays_as_it_is(factory_home):
                        ("s-other",)) == {
         "work_item_id": "work", "kept_branch_owners": [{"work_item_id": "work", "branch": "work"}],
     }
-    assert json_column(factory_home, "SELECT estimates FROM factory_run_rollups WHERE session_id = ?",
-                       ("s-other",)) == [{"session_id": "s-other", "work_item_id": "work"}]
+    assert json_column(factory_home, "SELECT value FROM factory_plan_estimates WHERE session_id = ?",
+                       ("s-other",)) == {"session_id": "s-other", "work_item_id": "work"}
 
 
 def _seed_routed_go(connection: sa.Connection) -> None:

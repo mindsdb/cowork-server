@@ -7,8 +7,8 @@ frame's two mentions of the work item note's append, which the sidecar serves si
 (both_ways_frame.with_head_note_append).
 
 The fixture predates repository facts, so each base launch first gains their memory line and instruction
-(``_with_repository_facts``), and each Review launch gains its frame's line on provisional findings
-(``_with_findings_first``).
+(``_with_repository_facts``), and each Review launch gains its provisional findings line and typed findings hand-off
+(``_with_review_findings``).
 A Project that lists no extra folders then launches every agent as the base did, and its
 configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
@@ -39,7 +39,7 @@ from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
 from tests.factory.both_ways_frame import with_head_note_append, with_head_sign_off_stop
-from tests.factory.test_standards_both_ways import with_findings_first
+from tests.factory.test_standards_both_ways import with_review_findings
 from tests.factory.test_start_box import START
 
 api = test_engine_launch.api
@@ -73,15 +73,14 @@ def _with_repository_facts(launch: EngineLaunch) -> EngineLaunch:
     })
 
 
-def _with_findings_first(launch: EngineLaunch) -> EngineLaunch:
-    """A Review ``launch`` with the line on provisional findings that the head's frame adds, in its config's
-    instructions and in its thread's."""
+def _with_review_findings(launch: EngineLaunch) -> EngineLaunch:
+    """Apply Review's findings instructions to the config and the thread."""
     if launch.agent not in FINDINGS_FIRST_AGENTS:
         return launch
     thread = launch.thread_params["developerInstructions"]
     return launch.model_copy(update={
-        "developer_instructions": with_findings_first(launch.developer_instructions),
-        "thread_params": {**launch.thread_params, "developerInstructions": with_findings_first(thread)},
+        "developer_instructions": with_review_findings(launch.developer_instructions, agent=launch.agent),
+        "thread_params": {**launch.thread_params, "developerInstructions": with_review_findings(thread, agent=launch.agent)},
     })
 
 
@@ -96,11 +95,10 @@ def _with_draft_pr_hand_off(launch: EngineLaunch) -> EngineLaunch:
 
 
 def _base(mode: PermissionMode) -> EngineLaunches:
-    """The base's launches in ``mode``, with repository facts' additions and the Review frame's line on provisional
-    findings, which the fixture predates, and with the draft PR tool's hand-off."""
+    """The base launches with repository facts, the draft PR hand-off and Review's findings instructions."""
     run, = (run for run in BASE.runs if run.project_mode == mode)
     return run.model_copy(update={"launches": [
-        _with_draft_pr_hand_off(_with_findings_first(_with_repository_facts(launch))) for launch in run.launches
+        _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(launch))) for launch in run.launches
     ]})
 
 
