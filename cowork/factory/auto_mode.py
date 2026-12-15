@@ -3,18 +3,21 @@
 ``auto_answer`` is the whole allow-list. It answers four kinds of ask and every other ask waits on the user:
 
 - a next-agent ask that an agent's hand-off or the sign-off before it opened: Start, on the picks the ask
-  opened on, when they start Claude · MindsHub or Codex · MindsHub and the person's own picks for that agent run
-  on MindsHub too, so a suggestion never moves an Auto start onto other billing. An Anton agent's start waits,
-  and so does an ask opened again after a start that failed or that the person ended;
+  opened on, when they start Claude · MindsHub, Codex · MindsHub or Anton and the person's own picks for that
+  agent run on MindsHub too, so a suggestion never moves an Auto start onto other billing. An ask opened again
+  after a start that failed or that the person ended waits;
 - Build's, Debug's and Review's own Claude Code plan, a split Build plan and a Codex · MindsHub writer's plan:
   the approval, as written, with the effort and Ultracode the plan suggested. Auto restarts an agent for its
   plan's suggestion once, and approves each later plan of that agent for the process as it runs. While an
   approval holds the agent for a start again that has not happened yet, a plan it opens waits on the user;
 - Build's, Debug's and Review's Your sign-off: Sign off;
-- an ``ask_user`` question that names a suggested option: that option.
+- an ``ask_user`` question that names a suggested option: that option. An Anton agent asks with Anton's own
+  ``ask_user`` instead, and only its chat's answer route answers that question or an Anton approval card
+  (``ask_broker.answers_in_chat``), so each waits on the user.
 
 Each holds only while the work item is in Auto, for an ask that opened after the item's mode last changed, and
-only when the agent that asks runs on MindsHub (``runs_on_mindshub``), and for a start the agent it starts too.
+only when the agent that asks runs on MindsHub (``runs_on_mindshub``: Claude · MindsHub, Codex · MindsHub or
+Anton), and for a start the agent it starts too.
 On the user's own Claude or ChatGPT sign-in every ask waits for the click. A plan, a sign-off and a question
 are answered only for the work item's current agent (``handoffs.current_flow_session``): an ask an earlier
 agent of the work item left open waits on the user.
@@ -87,9 +90,11 @@ NOT_STARTED_BECAUSE: dict[NotStartedReason, str] = {
 }
 _LAUNCH_FAILED_BECAUSE = "its launch failed"
 
-#: The harnesses Auto starts an agent on, each with the name its decision log gives it. A Codex tab runs on the
-#: person's own sign-in, and an Anton agent's start waits on the user.
-_HARNESS_LABELS: dict[StartHarness, str] = {"claude_code": "Claude · MindsHub", "codex_engine": "Codex · MindsHub"}
+#: The harnesses Auto starts an agent on, each with the name the window's harness menu and the decision log give
+#: it. A Codex tab runs on the person's own sign-in, so its start waits on the user.
+_HARNESS_LABELS: dict[StartHarness, str] = {
+    "claude_code": "Claude · MindsHub", "codex_engine": "Codex · MindsHub", "anton": "Anton",
+}
 
 
 class SkipsAsksRead(Protocol):
@@ -170,12 +175,14 @@ def _start_pick(
     if (item.flow_step == "start_work" and proposal.flow_agent != "start_work"
             and handoffs.approved_start_draft(session=session, item=item, subject_session_id=row.session_id) is None):
         return None
+    # The pick is the one the card's Start sends for the ask as it opened. Only a Codex engine pick names the
+    # permission mode its card showed. An Anton card shows none and sends none.
     shown_mode = None
     if proposal.harness == "claude_code":
         # A hosted Claude setting that skips asks, or one Cowork can't read, would leave Auto's agent unwatched.
         if claude_skips_asks(project_id=row.project_id) is not False:
             return None
-    else:
+    elif proposal.harness == "codex_engine":
         try:
             project_mode = project_permission_mode(session=session, project_id=row.project_id)
         except (ValidationError, OSError):
