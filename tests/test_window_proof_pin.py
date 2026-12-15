@@ -348,6 +348,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
         "decide whether the person's next Start also starts or resumes the project's coordinator"
     ),
+    ("/api/v1/factory/work-settings", ("PUT",)): (
+        "turn on Auto for the person's new work items, or decide whether each agent's suggested picks open its asks"
+    ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"
     ),

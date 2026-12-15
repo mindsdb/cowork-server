@@ -646,7 +646,7 @@ def _read_snapshot(
             session_costs=costs,
             today=read_today(
                 session=session, owner_user_id=owner_user_id, since=local_midnight(now=now),
-                agents_without_cost=sum(cost.cost_unavailable for cost in costs),
+                unavailable=[cost.session_id for cost in costs if cost.cost_unavailable],
             ),
         )
 

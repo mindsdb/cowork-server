@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -22,6 +21,7 @@ from cowork.capability_tokens import CapabilityRecord, live_hook_sessions
 from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, CodexHook, CodexHookInput, hook_key
 from cowork.factory.codex_hook_inputs import SessionStart as CodexSessionStart
+from cowork.factory.contract import HostedHarness
 from cowork.factory.credentials import HOOKS_PATH, SocketCapabilityMiddleware
 from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, UserPromptSubmit, source_event_id
 from cowork.factory.mcp import router as mcp_router
@@ -74,9 +74,28 @@ class ReceivedHook:
 
 @dataclass(frozen=True)
 class HookTiming:
+    """One handled hook's time, which ``HookTimingWriter`` keeps in ``factory_hook_timings``."""
+
     received_at: datetime
+    #: The hook's owner, its capability's ``SessionScope.user_id``: an id, never text.
+    user_id: str
+    #: The harness whose hook input the body was read as.
+    harness: HostedHarness
+    #: The hook's event name, such as ``PostToolUse``.
     kind: str
+    #: From the hook's receipt to its stored commit, including its wait behind
+    #: the session's earlier hooks and the store's lock, and before any wait for
+    #: a person. A Codex SessionStart's time also holds the build of its memory.
     handling_ms: float
+
+
+class HookStorageUnavailable(HTTPException):
+    """The 503 for a hook whose store, or whose session's earlier prompt
+    submit's store, failed. Either can follow a long wait, so the hook's time
+    still counts."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=503, detail="Hook storage unavailable")
 
 
 PermissionHandler = Callable[[ReceivedHook], Awaitable[dict[str, JsonValue]]]
@@ -121,10 +140,10 @@ class HookReceiver:
         self._seen: dict[str, set[bytes]] = {}
         self._next_prune = 0.0
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-        # Only timing data crosses into the summary. Its consumer can drain the
-        # samples independently of the adapter and the permission handler.
-        self.timings: deque[HookTiming] = deque(maxlen=16_384)
-        #: Keeps each timing in the store after the hook's answer; None keeps them in memory only.
+        #: Keeps each hook's time in the store, off the hook's response path: the
+        #: receiver only queues the sample, and the writer's task writes it about a
+        #: second later, so a held PermissionRequest's row can land before its
+        #: answer. None keeps no times.
         self._timing_writer = timing_writer
 
     async def next_hook(self) -> ReceivedHook:
@@ -190,6 +209,19 @@ class HookReceiver:
         if self._timing_writer is not None:
             await self._timing_writer.stop()
 
+    def _record_timing(self, *, hook: ReceivedHook, started: float) -> None:
+        """Queue ``hook``'s time, from ``started`` at its receipt to now, for the store."""
+        scope = hook.capability.scope
+        # The socket's middleware refuses a hook whose capability has no scope
+        # (``credentials._authorize``), so every handled hook has an owner.
+        if self._timing_writer is None or scope is None:
+            return
+        self._timing_writer.record(HookTiming(
+            received_at=hook.received_at, user_id=scope.user_id,
+            harness="codex_tab" if isinstance(hook.payload, CodexHookInput) else "claude_code",
+            kind=hook.payload.hook_event_name, handling_ms=(perf_counter() - started) * 1000,
+        ))
+
     async def _drain(self) -> None:
         # Each HTTP request waits for its own write. A bad write leaves the
         # next request and a retry free to commit.
@@ -211,7 +243,7 @@ class HookReceiver:
                 if item.committed.done():
                     logger.exception("Could not settle an admitted hook")
                 else:
-                    item.committed.set_exception(HTTPException(status_code=503, detail="Hook storage unavailable"))
+                    item.committed.set_exception(HookStorageUnavailable())
             else:
                 if not item.committed.done():
                     item.committed.set_result((accepted, None) if isinstance(accepted, bool) else accepted)
@@ -243,7 +275,7 @@ class HookReceiver:
             try:
                 await asyncio.shield(settlement)
             except Exception as error:
-                raise HTTPException(status_code=503, detail="Hook storage unavailable") from error
+                raise HookStorageUnavailable() from error
             if self._closing:
                 raise HTTPException(status_code=503, detail="Hook listener is stopping")
         digest = None
@@ -308,21 +340,27 @@ class HookReceiver:
                         continue
                 cleanup.result()
                 raise
+            except HookStorageUnavailable:
+                # Its store, or its session's earlier prompt submit's store,
+                # failed, perhaps after a long wait, and the hook is answered,
+                # so its time counts as a stored hook's does.
+                self._record_timing(hook=hook, started=started)
+                raise
 
-        # The person can take hours to decide. This records the sidecar's work
-        # to validate and queue the hook, independently of that wait.
-        timing = HookTiming(received_at, payload.hook_event_name, (perf_counter() - started) * 1000)
-        self.timings.append(timing)
-        if self._timing_writer is not None:
-            self._timing_writer.record(timing)
         handler = self.permission_handler
-        if wait is not None:
-            response = _held_answer(wait)
-        elif isinstance(payload, CodexSessionStart) and account_home is not None:
+        if wait is None and isinstance(payload, CodexSessionStart) and account_home is not None:
             from cowork.factory.codex_hook_adapter import session_start_memory
 
-            memory = await asyncio.to_thread(session_start_memory, hook=hook, account_home=account_home, limit=MAX_HOOK_BYTES)
+            try:
+                memory = await asyncio.to_thread(session_start_memory, hook=hook, account_home=account_home, limit=MAX_HOOK_BYTES)
+            finally:
+                # Codex waits for this answer, so the hook's time holds the memory's build.
+                self._record_timing(hook=hook, started=started)
             return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": memory}} if memory else {}
+        # The time stops here, before a held hook's wait for the person, which can take hours.
+        self._record_timing(hook=hook, started=started)
+        if wait is not None:
+            response = _held_answer(wait)
         elif admitted and isinstance(payload, PermissionRequest) and handler is not None:
             response = handler(hook)
         else:

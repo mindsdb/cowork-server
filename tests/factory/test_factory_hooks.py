@@ -2,14 +2,29 @@
 
 import asyncio
 import json
+import time
+from uuid import uuid4
 
 import httpx
 import pytest
 
 from cowork import capability_tokens
-from cowork.factory import hooks
+from cowork.factory import codex_hook_adapter, hooks
 from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
 from cowork.factory.hook_inputs import HOOK_INPUT
+from cowork.factory.hook_timings import HookTimingWriter
+from cowork.factory.hooks import HookTiming
+
+
+class RecordedTimings(HookTimingWriter):
+    """A timing writer that keeps each sample in a list for the test to read, and writes none."""
+
+    def __init__(self) -> None:
+        super().__init__(db_uri="sqlite://")
+        self.timings: list[HookTiming] = []
+
+    def record(self, timing: HookTiming) -> None:
+        self.timings.append(timing)
 
 
 @pytest.fixture
@@ -34,8 +49,13 @@ def tokens(store):
 
 
 @pytest.fixture
-def receiver():
-    return hooks.HookReceiver()
+def recorded():
+    return RecordedTimings()
+
+
+@pytest.fixture
+def receiver(recorded):
+    return hooks.HookReceiver(timing_writer=recorded)
 
 
 @pytest.fixture
@@ -75,11 +95,11 @@ def test_hook_inputs_keep_declared_fields_and_ignore_harness_additions(kind, fie
     assert "new_in_next_release" not in parsed.model_dump()
 
 
-async def test_hook_identity_comes_from_the_credential_and_validation_keeps_input_private(client, receiver):
+async def test_hook_identity_comes_from_the_credential_and_validation_keeps_input_private(client, receiver, recorded):
     bad = await client.post(HOOKS_PATH, json=payload("UserPromptSubmit", prompt={"private": "secret prompt"}))
     assert bad.status_code == 422
     assert "secret prompt" not in bad.text
-    assert not receiver.timings
+    assert not recorded.timings
 
     response = await client.post(HOOKS_PATH, json=payload("UserPromptSubmit", prompt="hello", project_id="other"))
     assert (response.status_code, response.json()) == (200, {})
@@ -88,13 +108,13 @@ async def test_hook_identity_comes_from_the_credential_and_validation_keeps_inpu
     assert hook.capability.scope.project_id == "project"
     assert hook.payload.session_id == "claude-conversation"
     assert hook.payload.prompt == "hello"
-    timing, = receiver.timings
-    assert timing.kind == "UserPromptSubmit"
+    timing, = recorded.timings
+    assert (timing.user_id, timing.harness, timing.kind) == ("user", "claude_code", "UserPromptSubmit")
     assert timing.received_at == hook.received_at
     assert timing.handling_ms >= 0
 
 
-async def test_chunked_and_known_lengths_enforce_the_limit_before_queueing(client, receiver):
+async def test_chunked_and_known_lengths_enforce_the_limit_before_queueing(client, receiver, recorded):
     raw = json.dumps(payload("UserPromptSubmit", prompt="boundary")).encode()
     exactly_full = raw.ljust(hooks.MAX_HOOK_BYTES, b" ")
 
@@ -104,12 +124,12 @@ async def test_chunked_and_known_lengths_enforce_the_limit_before_queueing(clien
 
     assert (await client.post(HOOKS_PATH, content=chunks())).status_code == 413
     assert (await client.post(HOOKS_PATH, content=exactly_full + b" ")).status_code == 413
-    assert not receiver.timings
+    assert not recorded.timings
     assert (await client.post(HOOKS_PATH, content=exactly_full)).status_code == 200
     assert (await receiver.next_hook()).payload.prompt == "boundary"
 
 
-async def test_retry_ids_apply_only_to_a_given_session(client, receiver, tokens):
+async def test_retry_ids_apply_only_to_a_given_session(client, receiver, recorded, tokens):
     shared = {"tool_name": "Read", "tool_input": {}, "tool_use_id": "same-tool-id"}
     tool = payload("PostToolUse", **shared)
     failed = payload("PostToolUseFailure", **shared, error="duplicate")
@@ -124,7 +144,7 @@ async def test_retry_ids_apply_only_to_a_given_session(client, receiver, tokens)
     assert [(hook.capability.session_id, hook.payload.hook_event_name) for hook in drained] == [
         ("first", "PostToolUse"), ("second", "PostToolUse"), ("first", "Elicitation"), ("first", "Stop"),
     ]
-    assert len(receiver.timings) == 6
+    assert len(recorded.timings) == 6
 
 
 async def test_slow_body_keeps_per_session_fifo_without_stalling_another_session(client, receiver, tokens):
@@ -218,11 +238,12 @@ async def test_client_disconnect_releases_just_its_permission_wait(store, tokens
         assert stopped.is_set()
 
 
-async def test_overload_refuses_a_hook_before_claiming_its_retry_id(client, receiver, monkeypatch):
+async def test_overload_refuses_a_hook_before_claiming_its_retry_id(client, receiver, recorded, monkeypatch):
     tool = payload("PostToolUse", tool_name="Read", tool_input={}, tool_use_id="retry")
     monkeypatch.setattr(hooks, "_MAX_QUEUED_BYTES", 1)
     assert (await client.post(HOOKS_PATH, json=tool)).status_code == 503
-    assert not receiver.timings
+    # A hook refused before it was queued is answered at once, and keeps no time.
+    assert not recorded.timings
     monkeypatch.setattr(hooks, "_MAX_QUEUED_BYTES", 1000)
     assert (await client.post(HOOKS_PATH, json=tool)).status_code == 200
     assert (await receiver.next_hook()).payload.tool_use_id == "retry"
@@ -257,3 +278,52 @@ async def test_two_cancellations_during_observer_admission_release_the_opened_ho
         await request
     hold.disconnect.assert_awaited_once()
     assert receiver._queue.empty()
+
+
+async def test_a_store_that_fails_after_a_wait_keeps_the_hooks_time(client, receiver, recorded):
+    """A store that fails, as one does after SQLite's busy timeout, answers 503, and the hook's time counts with
+    its wait, so the slow day's p95 holds it."""
+
+    def failing(hook):
+        time.sleep(0.2)
+        raise RuntimeError("database is locked")
+
+    receiver._consumer = failing
+    response = await client.post(HOOKS_PATH, json=payload("Stop"))
+
+    assert (response.status_code, response.json()) == (503, {"detail": "Hook storage unavailable"})
+    timing, = recorded.timings
+    assert (timing.user_id, timing.harness, timing.kind) == ("user", "claude_code", "Stop")
+    assert timing.handling_ms >= 200
+
+
+async def test_a_codex_session_starts_time_holds_the_memory_build_codex_waits_for(
+    store, receiver, recorded, monkeypatch, tmp_path,
+):
+    scope = capability_tokens.SessionScope(
+        db_uri=store, user_id="user", project_id="project", work_item_id="work", harness="codex_tab",
+        flow_agent="build", launch_mode=None, launch_seq=1,
+    )
+    token = capability_tokens.mint(purpose="hooks", session_id="codex", scope=scope)
+
+    def slow_memory(*, hook, account_home, limit):
+        time.sleep(0.2)
+        return "the project's memory"
+
+    monkeypatch.setattr(codex_hook_adapter, "session_start_memory", slow_memory)
+    transport = httpx.ASGITransport(app=hooks.create_hook_app(db_uri=store, receiver=receiver, account_home=tmp_path))
+    try:
+        async with httpx.AsyncClient(base_url="http://local", transport=transport,
+                                     headers={HOOK_TOKEN_HEADER: token}) as client:
+            response = await client.post(HOOKS_PATH, json={
+                "session_id": str(uuid4()), "hook_event_name": "SessionStart", "source": "startup",
+            })
+    finally:
+        capability_tokens.revoke(token=token)
+
+    assert response.json() == {
+        "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "the project's memory"},
+    }
+    timing, = recorded.timings
+    assert (timing.user_id, timing.harness, timing.kind) == ("user", "codex_tab", "SessionStart")
+    assert timing.handling_ms >= 200
