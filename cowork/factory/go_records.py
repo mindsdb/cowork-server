@@ -24,8 +24,9 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.permission_contracts import engine_mode
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.suggested_picks import runs_on_mindshub
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent
 from cowork.factory.write_path import write_transaction
+from cowork.harnesses.anton_harness.settings import anton_write_approval
 
 GoBy = Literal["click", "auto"]
 
@@ -117,16 +118,22 @@ class AutoGoNeedsClick(GoNotRecorded, ValueError):
     """
 
 
-def auto_claude_needs_click(*, project_id: str, pick: GoPick) -> bool:
-    """Auto requires a hosted Claude setting and permission pick that both allow asks."""
+def auto_needs_click(*, project_id: str, pick: GoPick) -> bool:
+    """Whether Auto's go on ``pick`` waits on the user's click because its agent could write without asking:
+    Claude · MindsHub while the hosted Claude setting or the permission pick skips asks, or the setting can't be
+    read, and an Anton writer while Anton's write approval is off or can't be read (``anton_write_approval``). An
+    Anton agent that writes no code needs no write approval."""
+    if pick.harness == "anton":
+        return pick.flow_agent in WRITERS and anton_write_approval() is not True
     return (pick.harness == "claude_code" and pick.launch_mode == "mindshub"
             and (pick.permission_mode in ("bypassPermissions", "dontAsk")
                  or claude_mindshub_skips_asks(project_id=project_id) is not False))
 
 
-def auto_may_start(*, pick: GoPick) -> bool:
-    """Whether Auto may start this pick without the user's click: only an agent that runs on MindsHub."""
-    return runs_on_mindshub(harness=pick.harness, launch_mode=pick.launch_mode)
+def auto_may_start(*, session: Session, pick: GoPick) -> bool:
+    """Whether Auto may start this pick without the user's click: only an agent that runs on MindsHub, read in the
+    caller's transaction (``runs_on_mindshub``)."""
+    return runs_on_mindshub(session=session, harness=pick.harness, launch_mode=pick.launch_mode)
 
 
 def binds_project_mode(*, pick: GoPick) -> bool:
@@ -241,8 +248,8 @@ def record_go_in_transaction(
         raise CodexStartLineShell("Codex would run the start line as a shell command")
     if go_by not in ("click", "auto"):
         raise GoPickInvalid("unknown go origin")
-    if go_by == "auto" and not auto_may_start(pick=pick):
-        raise AutoGoNeedsClick("Auto never starts an agent on the user's own sign-in")
+    if go_by == "auto" and not auto_may_start(session=db, pick=pick):
+        raise AutoGoNeedsClick("Auto never starts an agent on the user's own sign-in or provider key")
     row = db.get(AskRow, ask_id)
     if row is None:
         raise GoAskNotFound("no ask has this id")
@@ -251,7 +258,7 @@ def record_go_in_transaction(
     # The broker's own test for an ask the window can still answer.
     if row.state != "open" or row.sent_at is not None:
         raise GoAskClosed("the ask is not open")
-    if go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick):
+    if go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick):
         raise AutoGoNeedsClick("go_auto_skips_asks")
     if not engine_go_holds(session=db, project_id=row.project_id, pick=pick):
         raise GoPermissionChanged("the Code Project's permission mode is not the one the ask showed")

@@ -87,7 +87,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_agent, is_original_opening, reopen_for_kind
-from cowork.factory.go_records import GO_DECISION, GoPick, auto_claude_needs_click, auto_may_start, engine_go_holds
+from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, auto_needs_click, engine_go_holds
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
@@ -622,8 +622,9 @@ def _auto_go_left_auto(*, session: Session, row: AskRow) -> bool:
 
 def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
     """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
-    then: a go whose Code Project's permission mode changed, and a go Auto recorded for a work item that went
-    back to Manual. Each is read again here, in the write."""
+    then: a go whose Code Project's permission mode changed, a go Auto recorded for a work item that went back to
+    Manual, and a go Auto recorded whose agent would no longer run on MindsHub or would no longer ask before it
+    writes. Each is read again here, in the write."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
@@ -632,8 +633,8 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
         pick = GoPick.model_validate(row.go_pick)
         if _auto_go_left_auto(session=db, row=row):
             reason = GO_MODE_CHANGED
-        elif (engine_go_holds(session=db, project_id=row.project_id, pick=pick)
-                and not (row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick))):
+        elif engine_go_holds(session=db, project_id=row.project_id, pick=pick) and not (row.go_by == "auto" and (
+                not auto_may_start(session=db, pick=pick) or auto_needs_click(project_id=row.project_id, pick=pick))):
             return
         else:
             reason = "permission_changed"
@@ -680,9 +681,11 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # record_go refuses such a go; this refuses any other way one was stored.
     if row.go_by not in ("click", "auto"):
         raise GoRefused(status_code=409, detail="go_invalid_origin")
-    if row.go_by == "auto" and not auto_may_start(pick=pick):
-        raise GoRefused(status_code=409, detail="go_auto_own_login")
-    if row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick):
+    # record_go refuses Auto's go on the user's own sign-in. Anton's provider and write approval are the person's
+    # settings, which can change after the go, so Auto's go on Anton is read again here, and its card opens again.
+    if row.go_by == "auto" and not auto_may_start(session=session, pick=pick):
+        raise PermissionChanged(row.opened_seq, detail="go_auto_own_login")
+    if row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick):
         raise PermissionChanged(row.opened_seq, detail="go_auto_skips_asks")
     # The go's pick names the harness the request launches: Claude Code with
     # the user's own login, a Codex tab on the user's own Codex sign-in, or a

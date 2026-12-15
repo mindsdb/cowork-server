@@ -396,7 +396,9 @@ def _suggestion(
     try:
         pick = suggested_pick(
             prefill=opening.prefill, suggested=suggested,
-            suggester_on_mindshub=runs_on_mindshub(harness=launch.harness, launch_mode=launch.data.get("launch_mode")),
+            suggester_on_mindshub=runs_on_mindshub(
+                session=session, harness=launch.harness, launch_mode=launch.data.get("launch_mode"),
+            ),
         )
         if pick.harness == "codex_engine" and not EngineStartEfforts(session).offers(pick.model, pick.effort):
             raise SuggestionRefused(

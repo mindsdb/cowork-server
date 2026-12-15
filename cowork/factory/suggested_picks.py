@@ -8,19 +8,33 @@ proposal's ``recommended_*`` fields beside ``suggested_by``, while the ask's ``s
 card would open on without a suggestion. With the setting off, the suggestion is dropped where it arrives.
 """
 
+from sqlmodel import Session
+
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_records import SuggestedPicks, harness_offers
 from cowork.factory.contract import LaunchMode
 from cowork.factory.events import HarnessPick
+from cowork.services.settings import SettingService
 
 
 class SuggestionRefused(ValueError):
     """The suggested picks fit no start on the harness they land on. The message tells the agent what to change."""
 
 
-def runs_on_mindshub(*, harness: str, launch_mode: LaunchMode | None) -> bool:
-    """Whether an agent on this harness and Claude path runs on MindsHub, not on the person's own sign-in:
-    Claude · MindsHub, Codex · MindsHub and Anton."""
-    return harness in ("codex_engine", "anton") or (harness == "claude_code" and launch_mode == "mindshub")
+def anton_on_mindshub(*, session: Session) -> bool:
+    """Whether the person's Anton agents run on MindsHub, not on their own provider key: each role of an Anton turn
+    calls MindsHub by the person's settings (``UserSettings.anton_on_mindshub``), which every turn reads afresh.
+    Read in the caller's transaction."""
+    return SettingService(session, LOCAL_SCOPE).load().anton_on_mindshub
+
+
+def runs_on_mindshub(*, session: Session, harness: str, launch_mode: LaunchMode | None) -> bool:
+    """Whether an agent on this harness and Claude path runs on MindsHub, not on the person's own sign-in or key:
+    Claude · MindsHub, Codex · MindsHub, and Anton while the person's settings run it on MindsHub
+    (``anton_on_mindshub``, read in the caller's transaction only for Anton)."""
+    if harness == "anton":
+        return anton_on_mindshub(session=session)
+    return harness == "codex_engine" or (harness == "claude_code" and launch_mode == "mindshub")
 
 
 def suggested_pick(*, prefill: HarnessPick, suggested: SuggestedPicks, suggester_on_mindshub: bool) -> HarnessPick:
@@ -31,7 +45,7 @@ def suggested_pick(*, prefill: HarnessPick, suggested: SuggestedPicks, suggester
     changes the one the prefill holds: Claude Code stays on the path the person's own picks set. Only a
     suggestion that moves to Claude Code from another harness has no path to keep, and it takes the path the
     suggesting agent is paid on: Claude · MindsHub after an agent on MindsHub, and Claude · your sign-in after
-    one on the person's sign-in.
+    one on the person's sign-in or provider key.
 
     Raises ``SuggestionRefused`` for an effort the landing harness doesn't offer, and for Ultracode off Claude Code.
     """

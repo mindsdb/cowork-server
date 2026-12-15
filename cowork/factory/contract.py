@@ -939,9 +939,11 @@ GoRefusal = Literal[
     "go_not_found",
     # 409: the go already started a launch.
     "go_used",
-    # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's.
+    # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's, or on
+    # Anton while the person's settings run Anton on their own provider key.
     "go_auto_own_login",
-    # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings.
+    # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings; or, for an Anton
+    # writer, Anton's write approval is off or can't be read.
     "go_auto_skips_asks",
     # 409: the go's pick is a harness or launch mode this build can't launch.
     "go_unsupported",

@@ -51,6 +51,17 @@ def _anton_reads_write_approval() -> bool:
     return getattr(AntonSettings(), "write_approval", False) is True
 
 
+def anton_write_approval() -> bool | None:
+    """Whether this server's Anton turns hold a write for the person's approval: anton's own settings, which each
+    turn builds and its write gate reads, read ANTON_WRITE_APPROVAL as on (``_anton_reads_write_approval``). None
+    when those settings can't be read, such as for a value that isn't a boolean or an anton that can't be imported.
+    """
+    try:
+        return _anton_reads_write_approval()
+    except (ImportError, OSError, ValueError):
+        return None
+
+
 def check_write_approval_startup(
     *, settings: AntonHarnessSettings, ask_user_enabled: bool, remote_turns: bool
 ) -> None:

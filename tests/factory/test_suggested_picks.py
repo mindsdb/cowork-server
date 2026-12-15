@@ -21,7 +21,10 @@ from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, 
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_start_box
-from tests.factory.test_auto_mode import MINDSHUB, OWN_MINDSHUB, _opened_on, _own_picks, _sign_off_ask
+from tests.factory.test_auto_mode import (
+    MINDSHUB, OWN_MINDSHUB, _opened_on, _own_picks, _sign_off_ask, anton_on_own_key,
+)
+from tests.factory.test_auto_mode import mindshub_signed_in  # noqa: F401 - the MindsHub sign-in fixture.
 from tests.factory.test_factory_mcp import caller, library_call  # noqa: F401 - the agent's MCP fixture.
 from tests.factory.test_handoff_answers import _answer, _next_gates, _start_item
 from tests.factory.test_handoffs import asks, running
@@ -113,12 +116,24 @@ def test_picks_no_start_on_the_landing_harness_takes_are_refused(case, prefill, 
         suggested_pick(prefill=prefill, suggested=suggested, suggester_on_mindshub=suggester_on_mindshub)
 
 
-@pytest.mark.parametrize(("harness", "launch_mode", "on_mindshub"), [
-    ("claude_code", "mindshub", True), ("claude_code", "own_login", False), ("claude_code", None, False),
-    ("codex_engine", None, True), ("anton", None, True), ("codex_tab", None, False),
-])
-def test_runs_on_mindshub_for_each_harness_and_claude_path(harness, launch_mode, on_mindshub):
-    assert runs_on_mindshub(harness=harness, launch_mode=launch_mode) is on_mindshub
+#: Each harness and Claude path, whether the person's own Anthropic key is in Settings, and whether an agent there
+#: runs on MindsHub. Only Anton reads the person's providers: the key moves Anton's turns onto it, and no other path.
+MINDSHUB_PATHS: list[tuple[str, LaunchMode | None, bool, bool]] = [
+    ("claude_code", "mindshub", False, True), ("claude_code", "own_login", False, False),
+    ("claude_code", None, False, False), ("codex_engine", None, False, True), ("codex_tab", None, False, False),
+    ("anton", None, False, True), ("anton", None, True, False),
+    ("claude_code", "mindshub", True, True), ("codex_engine", None, True, True),
+]
+
+
+@pytest.mark.parametrize(("harness", "launch_mode", "own_key", "on_mindshub"), MINDSHUB_PATHS)
+def test_runs_on_mindshub_for_each_harness_and_claude_path(
+    factory_home, factory_work_item_project, mindshub_signed_in, harness, launch_mode, own_key, on_mindshub,
+):
+    if own_key:
+        anton_on_own_key(factory_home)
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        assert runs_on_mindshub(session=db, harness=harness, launch_mode=launch_mode) is on_mindshub
 
 
 # Through step_done, on a General work item whose Start work signs off and the user signs it off.
