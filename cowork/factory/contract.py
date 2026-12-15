@@ -474,7 +474,7 @@ FACTORY_WORK_SETTINGS_PATH = "/api/v1/factory/work-settings"
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session, or an Anton conversation.
-StartHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
+StartHarness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
 LaunchMode = Literal["own_login", "mindshub"]
 
 #: The harnesses desktop main runs in a hosted tab, which the spawn, exit,
