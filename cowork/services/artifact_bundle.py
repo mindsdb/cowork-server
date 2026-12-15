@@ -13,8 +13,12 @@ bundle at all:
   has none, so every artifact reads as single-file (fail closed): the page
   alone is listed, downloaded, versioned and sent.
 
-The folder is checked to be no link before anton reads it, and anton then
-opens every component below the folder without following one.
+The folder: a route opens it from the project's trusted root with no link
+followed at any component (``trusted_folder``), and every read or write
+below checks it is still that folder: a confined write or read compares the
+descriptor it opened, and an anton call compares the folder anton will open
+before and after it runs, failing closed. anton opens every component below
+the folder without following a link.
 
 What lives here: the listing the ``/files`` route answers, the download the
 ``/download`` route streams, a revision's record of its sibling files
@@ -31,11 +35,15 @@ import os
 import re
 import stat
 import tempfile
-from contextlib import ExitStack
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import ModuleType
-from typing import IO, Literal
+from typing import IO, Any, Literal, TypeVar
 
 from cowork.common.paths import (
     O_NOFOLLOW,
@@ -62,9 +70,11 @@ MAX_FILES = 500
 #: A single-file download of a non-page primary (a PDF, a Word file) is
 #: capped as the revision journal caps documents.
 MAX_SINGLE_DOWNLOAD_BYTES = 25 * 1024 * 1024
+#: The longest bundle path a sibling record may name.
+MAX_PATH_CHARS = 1024
 #: The largest sibling record the server reads back: 500 entries of a
-#: 1,000-character path each stay well under it.
-MAX_SIBLING_RECORD_BYTES = 1024 * 1024
+#: MAX_PATH_CHARS path (up to 4 bytes a character), a hash and a size.
+MAX_SIBLING_RECORD_BYTES = MAX_FILES * (MAX_PATH_CHARS * 4 + 128) + 64
 _PAGE_SUFFIXES = frozenset({".html", ".htm"})
 _HTML_TYPES = frozenset({"", "html-app"})
 #: A download spools to disk past this many bytes.
@@ -116,11 +126,153 @@ def media_type_for(rel: str) -> str:
     return mimetypes.guess_type(PurePosixPath(rel).name)[0] or "application/octet-stream"
 
 
-def _checked_folder(folder: Path) -> None:
-    """Refuse a folder that is itself a link before anton resolves its path.
-    anton opens every component below it without following one."""
-    with pinned_dir(folder, nofollow_base=True):
-        pass
+class FolderMoved(BundleUnavailable):
+    """The artifact folder is no longer the one the lookup pinned (a folder
+    above it swapped for a link, say): nothing is read or written."""
+
+
+# The folder a route pinned from its trusted root: its path as the route
+# names it, and the device and inode the pinned descriptor has.
+_TRUSTED: ContextVar[tuple[str, int, int] | None] = ContextVar("artifact_bundle_trusted", default=None)
+T = TypeVar("T")
+
+
+@contextmanager
+def trusted_folder(source: Any, folder: Path) -> Iterator[None]:
+    """Pin *folder* from *source*'s trusted root, every component opened
+    without following a link (artifact_identity.opened_artifact_folder), and
+    hold its identity while the block runs: every read and write below checks
+    against it. A lookup with no trusted root (a stand-in source) holds none,
+    and the reads fall back to refusing a folder that is itself a link."""
+    if getattr(source, "trusted_anchor", None) is None:
+        yield
+        return
+    from cowork.services.artifact_files import artifact_folder_name
+    from cowork.services.artifact_identity import opened_artifact_folder
+
+    with ExitStack() as stack:
+        # Only a failure to open the folder is FolderMoved; whatever the
+        # block raises passes through as it is.
+        try:
+            name = artifact_folder_name(source=source, folder=folder)
+            pinned = stack.enter_context(opened_artifact_folder(source, name))
+            found = os.fstat(pinned.fd) if pinned.fd is not None else None
+        except (OSError, ValueError) as exc:
+            raise FolderMoved("This artifact's folder can't be opened.") from exc
+        if found is None:  # Windows: a local desktop, no shared tenants
+            yield
+            return
+        token = _TRUSTED.set((os.path.abspath(folder), found.st_dev, found.st_ino))
+        try:
+            yield
+        finally:
+            _TRUSTED.reset(token)
+
+
+@contextmanager
+def holding(folder: Path, pinned: PinnedDir) -> Iterator[None]:
+    """Hold *pinned*, a descriptor the caller opened at *folder* from a
+    trusted root without following a link, as the folder every read and
+    write below checks against."""
+    if pinned.fd is None:
+        yield
+        return
+    found = os.fstat(pinned.fd)
+    token = _TRUSTED.set((os.path.abspath(folder), found.st_dev, found.st_ino))
+    try:
+        yield
+    finally:
+        _TRUSTED.reset(token)
+
+
+def run_trusted(source: Any, folder: Path, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """``fn(*args, **kwargs)`` inside ``trusted_folder(source, folder)``: for
+    a route's file store call."""
+    with trusted_folder(source, folder):
+        return fn(*args, **kwargs)
+
+
+def _trusted_for(folder: Path) -> tuple[int, int] | None:
+    held = _TRUSTED.get()
+    if held is None or held[0] != os.path.abspath(folder):
+        return None
+    return held[1], held[2]
+
+
+def _check_root(root: PinnedDir, folder: Path) -> None:
+    """Fail closed unless the descriptor just opened at *folder* is the
+    folder the route pinned."""
+    expected = _trusted_for(folder)
+    if expected is None or root.fd is None:
+        return
+    found = os.fstat(root.fd)
+    if (found.st_dev, found.st_ino) != expected:
+        raise FolderMoved("This artifact's folder changed while it was being read.")
+
+
+def checked_folder(folder: Path) -> None:
+    """Before (and after) anton reads *folder* by its path: the folder anton
+    opens (its parents resolved, itself never followed) must be the one the
+    route pinned; without a pinned one, it must at least be no link."""
+    expected = _trusted_for(folder)
+    if expected is None:
+        with pinned_dir(folder, nofollow_base=True):
+            pass
+        return
+    absolute = os.path.abspath(folder)
+    real = os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
+    try:
+        found = os.lstat(real)
+    except OSError as exc:
+        raise FolderMoved("This artifact's folder can't be opened.") from exc
+    if not stat.S_ISDIR(found.st_mode) or (found.st_dev, found.st_ino) != expected:
+        raise FolderMoved("This artifact's folder changed while it was being read.")
+
+
+@contextmanager
+def _anton_reads(folder: Path) -> Iterator[None]:
+    """Check the folder before an anton call by path and again after it, so
+    a swap during the call fails the request instead of answering with
+    another folder's files."""
+    checked_folder(folder)
+    yield
+    checked_folder(folder)
+
+
+# ── which files a page's folder serves ───────────────────────────────────
+
+
+_OFFICE_SUFFIXES = frozenset({".docx", ".xlsx", ".pptx"})
+
+
+def _plain_parts(rel: str) -> list[str] | None:
+    parts = rel.split("/")
+    if not rel or any(part in {"", ".", ".."} or part.startswith(".") or "\\" in part or "\0" in part for part in parts):
+        return None
+    return parts
+
+
+def is_servable_primary(rel: str) -> bool:
+    """Whether a primary named *rel* may be read whole for /files and
+    /download: no dot or empty component, nothing of anton's own at the top,
+    no secret-looking name, and a page, document or medium a page links
+    (anton's reference suffixes, or a Word, Excel or PowerPoint file)."""
+    parts = _plain_parts(rel)
+    if parts is None or len(rel) > MAX_PATH_CHARS:
+        return False
+    from anton.core.artifacts.internal_files import NON_CONTENT_NAMES
+
+    if parts[0].casefold() in {name.casefold() for name in NON_CONTENT_NAMES}:
+        return False
+    api = bundle_api()
+    if api is None:
+        return True
+    if api.is_reference_path(rel) if hasattr(api, "is_reference_path") else api.is_bundle_path(rel):
+        return True
+    path = PurePosixPath(rel)
+    return path.suffix.lower() in _OFFICE_SUFFIXES and (
+        api.is_bundle_path(str(path.with_suffix(".txt")))
+    )
 
 
 def primary_of(folder: Path, metadata: ArtifactMetadata | None) -> str:
@@ -132,9 +284,17 @@ def primary_of(folder: Path, metadata: ArtifactMetadata | None) -> str:
     if found is None:
         raise BundleUnavailable("This artifact has no file to download.")
     try:
-        return found.resolve(strict=False).relative_to(folder.resolve(strict=False)).as_posix()
+        rel = found.resolve(strict=False).relative_to(folder.resolve(strict=False)).as_posix()
     except (OSError, ValueError) as exc:
         raise BundleUnavailable("This artifact has no file to download.") from exc
+    # metadata.primary is agent-written: one that names a dot-file, anton's
+    # own files or a secret is never read whole.
+    if not is_servable_primary(rel):
+        raise BundleUnavailable("This artifact has no file to download.")
+    kind = ((metadata.type if metadata is not None else None) or "").strip()
+    if kind == "html-app" and PurePosixPath(rel).suffix.lower() not in _PAGE_SUFFIXES:
+        raise BundleUnavailable("This artifact has no file to download.")
+    return rel
 
 
 @dataclass(frozen=True)
@@ -157,14 +317,106 @@ def bundle_listing(folder: Path, primary: str) -> list[ListedFile]:
     api = bundle_api()
     if api is None:
         raise BundleUnavailable("Multi-file artifacts need a newer anton.")
-    _checked_folder(folder)
+    with _anton_reads(folder):
+        key = (os.path.realpath(folder), primary)
+        fingerprint = _fingerprint(folder)
+        if fingerprint is not None:
+            cached = _LISTINGS.get(key, fingerprint)
+            if cached is not None:
+                return cached
+        try:
+            files = api.bundle_files(folder, primary=primary)
+        except api.BundleTooLarge as exc:
+            raise BundleTooLargeError(_too_large_message()) from exc
+        except api.BundleError as exc:
+            raise BundleUnavailable("This artifact's files can't be read.") from exc
+        listed = [ListedFile(path=f.path, size=f.size, sha256=f.sha256, media_type=f.media_type) for f in files]
+        if fingerprint is not None and fingerprint == _fingerprint(folder):
+            _LISTINGS.put(key, fingerprint, listed)
+        return listed
+
+
+# ── the listing, kept while no file in the folder changes ─────────────────
+#
+# Listing a bundle hashes every file (up to 50 MB), and a page's versions ask
+# for it on every read and save. The folder's stat fingerprint (every regular
+# file's path, size, mtime and inode, dot-folders aside) is cheap; while it
+# holds, the last listing does. Only the hashes are kept: every byte a route
+# sends is read again through anton's no-follow reads.
+
+_FINGERPRINT_MAX_ENTRIES = MAX_FILES * 4
+
+
+def _fingerprint(folder: Path) -> tuple | None:
+    """The folder's stat fingerprint, or None when it can't be taken (too
+    many entries, too deep, a read failed, no descriptors on this platform):
+    then nothing is cached. Walked by descriptor, no link followed."""
+    entries: list[tuple] = []
+    pending: list[tuple[str, int]] = []
     try:
-        files = api.bundle_files(folder, primary=primary)
-    except api.BundleTooLarge as exc:
-        raise BundleTooLargeError(_too_large_message()) from exc
-    except api.BundleError as exc:
-        raise BundleUnavailable("This artifact's files can't be read.") from exc
-    return [ListedFile(path=f.path, size=f.size, sha256=f.sha256, media_type=f.media_type) for f in files]
+        with pinned_dir(folder, nofollow_base=True) as root:
+            if root.fd is None:
+                return None
+            _check_root(root, folder)
+            top = os.fstat(root.fd)
+            pending.append(("", os.dup(root.fd)))
+            while pending:
+                prefix, fd = pending.pop()
+                try:
+                    with os.scandir(fd) as found:
+                        names = [entry.name for entry in found if not entry.name.startswith(".")]
+                    for name in names:
+                        st = os.lstat(name, dir_fd=fd)
+                        rel = f"{prefix}{name}"
+                        if stat.S_ISDIR(st.st_mode):
+                            if rel.count("/") >= 16:
+                                return None
+                            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | O_NOFOLLOW, dir_fd=fd)
+                            pending.append((f"{rel}/", child))
+                        elif stat.S_ISREG(st.st_mode):
+                            entries.append((rel, st.st_size, st.st_mtime_ns, st.st_ino, st.st_nlink))
+                            if len(entries) > _FINGERPRINT_MAX_ENTRIES:
+                                return None
+                finally:
+                    os.close(fd)
+    except (OSError, BundleUnavailable):
+        return None
+    finally:
+        for _prefix, fd in pending:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return (top.st_dev, top.st_ino, tuple(sorted(entries)))
+
+
+class _ListingCache:
+    def __init__(self, size: int = 128) -> None:
+        self._size = size
+        self._items: OrderedDict[tuple, tuple[tuple, list[ListedFile]]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple, fingerprint: tuple) -> list[ListedFile] | None:
+        with self._lock:
+            found = self._items.get(key)
+            if found is None or found[0] != fingerprint:
+                return None
+            self._items.move_to_end(key)
+            return list(found[1])
+
+    def put(self, key: tuple, fingerprint: tuple, listed: list[ListedFile]) -> None:
+        with self._lock:
+            self._items[key] = (fingerprint, list(listed))
+            self._items.move_to_end(key)
+            while len(self._items) > self._size:
+                self._items.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+_LISTINGS = _ListingCache()
 
 
 def _too_large_message() -> str:
@@ -185,6 +437,7 @@ def read_single_file(folder: Path, rel: str, *, limit: int) -> bytes:
     with ExitStack() as stack:
         try:
             current = stack.enter_context(pinned_dir(folder, nofollow_base=True))
+            _check_root(current, folder)
             for part in dirs:
                 current = open_pinned_child(current, part)
                 stack.callback(current.close)
@@ -268,9 +521,9 @@ def build_download(folder: Path, metadata: ArtifactMetadata | None, fmt: Downloa
     if fmt == "page":
         if bundled:
             api = bundle_api()
-            _checked_folder(folder)
             try:
-                data = api.read_bundle_file(folder, primary)
+                with _anton_reads(folder):
+                    data = api.read_bundle_file(folder, primary)
             except api.BundleTooLarge as exc:
                 raise BundleTooLargeError("This page is too large to download.") from exc
             except (api.BundleError, OSError) as exc:
@@ -286,9 +539,9 @@ def build_download(folder: Path, metadata: ArtifactMetadata | None, fmt: Downloa
     try:
         if bundled:
             api = bundle_api()
-            _checked_folder(folder)
             try:
-                api.write_bundle_zip(folder, body, primary=primary)
+                with _anton_reads(folder):
+                    api.write_bundle_zip(folder, body, primary=primary)
             except api.BundleTooLarge as exc:
                 raise BundleTooLargeError(_too_large_message()) from exc
             except (api.BundleError, OSError) as exc:
@@ -372,7 +625,13 @@ def decode_siblings(raw: bytes, *, primary: str) -> list[Sibling] | None:
         if not isinstance(entry, dict):
             return None
         path, sha, size = entry.get("path"), entry.get("sha256"), entry.get("size")
-        if not isinstance(path, str) or path == primary or path in seen or not is_bundle_path(path):
+        if (
+            not isinstance(path, str)
+            or len(path) > MAX_PATH_CHARS
+            or path == primary
+            or path in seen
+            or not is_bundle_path(path)
+        ):
             return None
         if not isinstance(sha, str) or _HEX64.fullmatch(sha) is None:
             return None
@@ -420,6 +679,7 @@ def write_confined(folder: Path, rel: str, content: bytes) -> None:
     *dirs, name = rel.split("/")
     opened: list[PinnedDir] = []
     with pinned_dir(folder, nofollow_base=True) as root:
+        _check_root(root, folder)
         try:
             parent = _descend(root, dirs, create=True, opened=opened)
             assert parent is not None
@@ -438,6 +698,7 @@ def remove_confined(folder: Path, rel: str) -> bool:
     *dirs, name = rel.split("/")
     opened: list[PinnedDir] = []
     with pinned_dir(folder, nofollow_base=True) as root:
+        _check_root(root, folder)
         try:
             parent = _descend(root, dirs, create=False, opened=opened)
             if parent is None:
@@ -477,15 +738,58 @@ _DRAFT_ONLY_SUFFIXES = frozenset({".pdf"})
 
 
 def is_draft_path(rel: str) -> bool:
-    """Whether the draft routes may serve *rel* from a page's folder: a
-    bundle path, or a PDF under the same path rules."""
-    if is_bundle_path(rel):
+    """Whether the multi-file draft rules let *rel* be served from a page's
+    folder: a bundle path, or a medium pages already link (anton's reference
+    suffixes: PDF, audio, video, more fonts, geodata) under the same rules."""
+    api = bundle_api()
+    if api is None:
+        return False
+    if hasattr(api, "is_reference_path"):
+        return bool(api.is_reference_path(rel))
+    if api.is_bundle_path(rel):
         return True
     path = PurePosixPath(rel)
-    if path.suffix.lower() not in _DRAFT_ONLY_SUFFIXES:
+    return path.suffix.lower() in _DRAFT_ONLY_SUFFIXES and api.is_bundle_path(str(path.with_suffix(".txt")))
+
+
+def multi_file_on() -> bool:
+    """COWORK_MULTI_FILE_ARTIFACTS."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return getattr(get_app_settings(), "multi_file_artifacts", False) is True
+
+
+def _is_secret_sibling(rel: str) -> bool:
+    api = bundle_api()
+    check = getattr(api, "is_secret_name", None) if api is not None else None
+    return bool(check is not None and check(rel))
+
+
+def draft_path_refused(metadata: ArtifactMetadata | None, rel: str) -> bool:
+    """Whether the draft routes refuse *rel*, the path exactly as the
+    framework decoded it (once), for a page's folder (``serves_as_bundle``).
+
+    - The artifact's own primary always loads, whatever its name.
+    - Always refused: a dot or empty component, a backslash, anton's own
+      files at the top, and a secret-looking sibling (keys, credentials,
+      databases, names with no suffix).
+    - With COWORK_MULTI_FILE_ARTIFACTS on, also anything off anton's bundle
+      and reference rules (is_draft_path). Off, every other file loads as
+      before (video, audio, fonts, spreadsheets beside the page).
+    """
+    primary = metadata.primary if metadata is not None and isinstance(metadata.primary, str) else ""
+    if rel == (primary.strip().replace("\\", "/") or "index.html"):
         return False
-    # The same rules on the name with an allowed suffix in its place.
-    return is_bundle_path(str(path.with_suffix(".txt")))
+    parts = _plain_parts(rel)
+    if parts is None:
+        return True
+    api = bundle_api()
+    excluded = getattr(api, "EXCLUDED_TOP_LEVEL", frozenset()) if api is not None else frozenset()
+    if parts[0].casefold() in excluded or _is_secret_sibling(rel):
+        return True
+    if multi_file_on():
+        return not is_draft_path(rel)
+    return False
 
 
 def multi_file_kwargs(fn) -> dict[str, bool]:

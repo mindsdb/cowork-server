@@ -443,10 +443,10 @@ def _draft_file_response(
     bundled = artifact_bundle.serves_as_bundle(artifact.metadata)
     # The path exactly as the framework decoded it (once), before any split:
     # a backslash, an empty or dot segment is refused here, not normalized.
-    if bundled and not artifact_bundle.is_draft_path(rel_path):
-        # A page's folder serves its bundle only (ENG-5509): anton's
-        # allowlist, so a note, an export or an internal file beside the
-        # page is never reachable from its preview or its draft link.
+    # The page itself always loads; a dot-file, anton's own files and a
+    # secret-looking sibling never do; anything else off anton's rules only
+    # while COWORK_MULTI_FILE_ARTIFACTS is on (ENG-5509).
+    if bundled and artifact_bundle.draft_path_refused(artifact.metadata, rel_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact file not found")
     media_type = (
         artifact_bundle.media_type_for(parts[-1])
@@ -2234,18 +2234,28 @@ async def artifact_revision_file(
     ever data for the app (which inlines them into a sandboxed preview),
     never a page that runs here.
     """
-    _source, folder, metadata, _capabilities = await _owner_workspace(
+    source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
     try:
         found = await run_efs(
-            partial(revision_file, folder, metadata, revision_id, rel_path), scope=scope
+            partial(
+                artifact_bundle.run_trusted, source, folder,
+                revision_file, folder, metadata, revision_id, rel_path,
+            ),
+            scope=scope,
         )
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_not_found_detail(exc)) from exc
+    except (FileNotFoundError, artifact_bundle.BundleUnavailable) as exc:
+        detail = _not_found_detail(exc) if isinstance(exc, FileNotFoundError) else "Revision file not found"
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
     except RevisionValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return Response(content=found.data, media_type=found.content_type, headers=_REVISION_FILE_HEADERS)
+    headers = dict(_REVISION_FILE_HEADERS)
+    if found.current:
+        # A revision from before ENG-5509 recorded its page alone: this file
+        # is today's, which the app may label as such.
+        headers["X-Cowork-Revision-File"] = "current"
+    return Response(content=found.data, media_type=found.content_type, headers=headers)
 
 
 @router.get("/workspace/{project_ref}/{artifact_id}/files")
@@ -2263,11 +2273,14 @@ async def artifact_bundle_files(
     "total_bytes": int}``. 413 when the folder is over a bundle cap (500
     files, 15 MB per file, 50 MB in all), 404 when it has no file.
     """
-    _source, folder, metadata, _capabilities = await _owner_workspace(
+    source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
     try:
-        return await run_efs(partial(artifact_bundle.list_files, folder, metadata), scope=scope)
+        return await run_efs(
+            partial(artifact_bundle.run_trusted, source, folder, artifact_bundle.list_files, folder, metadata),
+            scope=scope,
+        )
     except artifact_bundle.BundleTooLargeError as exc:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)) from exc
     except (artifact_bundle.BundleUnavailable, OSError) as exc:
@@ -2291,12 +2304,16 @@ async def download_artifact(
     The zip is anton's (sorted, fixed timestamps, names from the listing
     only), built within the bundle caps and streamed. 413 over a cap.
     """
-    _source, folder, metadata, _capabilities = await _owner_workspace(
+    source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
     try:
         download = await run_efs(
-            partial(artifact_bundle.build_download, folder, metadata, download_format), scope=scope
+            partial(
+                artifact_bundle.run_trusted, source, folder,
+                artifact_bundle.build_download, folder, metadata, download_format,
+            ),
+            scope=scope,
         )
     except artifact_bundle.BundleTooLargeError as exc:
         raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)) from exc
@@ -2309,6 +2326,8 @@ async def download_artifact(
         media_type=download.media_type,
         headers={
             **_DRAFT_RESPONSE_HEADERS,
+            # An attachment, and never a page that runs on the API's origin.
+            "Content-Security-Policy": "sandbox",
             "Content-Disposition": attachment_disposition(download.filename),
             "Content-Length": str(download.size),
         },
@@ -2335,6 +2354,9 @@ async def restore_artifact_revision(
         actor_id = str(scope.user_id) if scope and scope.user_id else None
         saved = await run_efs(
             partial(
+                artifact_bundle.run_trusted,
+                source,
+                folder,
                 restore_revision,
                 folder,
                 metadata,
@@ -2513,13 +2535,16 @@ async def decide_agent_repair(
     scope: ScopeDep,
 ):
     await require_product_permission(scope, "artifact.manage")
-    _source, folder, metadata, _capabilities = await _owner_workspace(
+    source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
     try:
         actor_id = str(scope.user_id) if scope and scope.user_id else None
         return await run_efs(
             partial(
+                artifact_bundle.run_trusted,
+                source,
+                folder,
                 finalize_agent_repair,
                 folder,
                 metadata,

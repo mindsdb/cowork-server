@@ -1131,7 +1131,9 @@ def test_undo_of_an_edit_that_left_the_source_alone_records_no_revision(client, 
 def test_a_script_only_edit_of_a_multi_file_page_and_its_undo_are_revisions(client, fake_anton, fullstack):
     """ENG-5509: the page's bundle is versioned, so changing only its script
     is a revision, and so is putting it back."""
-    pytest.importorskip("anton.core.artifacts.bundle")
+    from tests.support.anton_bundle import require_bundle
+
+    require_bundle()
     folder, metadata, artifact_id = fullstack
     initial = current_source(folder, metadata, artifact_id)["revision"]
 

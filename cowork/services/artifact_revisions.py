@@ -12,7 +12,7 @@ import logging
 import os
 import stat
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -47,6 +47,8 @@ from cowork.services.artifact_bundle import (
     MAX_FILE_BYTES as BUNDLE_MAX_FILE_BYTES,
     MAX_SIBLING_RECORD_BYTES,
     BundleTooLargeError,
+    checked_folder,
+    read_single_file,
     BundleUnavailable,
     Sibling,
     bundle_api,
@@ -662,6 +664,29 @@ class _Bundle:
         return len(self.siblings) + 1
 
 
+_UNLISTED_WARNED: set[tuple[str, str]] = set()
+_UNLISTED_WARNED_MAX = 1024
+
+
+def _warn_unlisted_once(folder: Path, reason: str) -> None:
+    """Log a bundle that can't be listed once per folder and reason in this
+    process, not on every read of it."""
+    key = (str(folder), reason)
+    if key in _UNLISTED_WARNED:
+        return
+    if len(_UNLISTED_WARNED) >= _UNLISTED_WARNED_MAX:
+        _UNLISTED_WARNED.clear()
+    _UNLISTED_WARNED.add(key)
+    logger.warning(
+        "Versioned an artifact's page without its other files",
+        extra={
+            "event": "artifact_revision_bundle_unlisted",
+            "reason": reason,
+            **log_context(artifact_slug=folder.name),
+        },
+    )
+
+
 def _bundle_state(folder: Path, metadata: ArtifactMetadata | None, relative: str) -> _Bundle | None:
     """The bundle of the page at *relative*, or None when it has none (not an
     HTML page, an anton without the bundle module) or it can't be listed (over
@@ -671,14 +696,7 @@ def _bundle_state(folder: Path, metadata: ArtifactMetadata | None, relative: str
     try:
         files = bundle_listing(folder, relative)
     except (BundleTooLargeError, BundleUnavailable, OSError) as exc:
-        logger.warning(
-            "Versioned an artifact's page without its other files",
-            extra={
-                "event": "artifact_revision_bundle_unlisted",
-                "reason": type(exc).__name__,
-                **log_context(artifact_slug=folder.name),
-            },
-        )
+        _warn_unlisted_once(folder, type(exc).__name__)
         return None
     siblings = tuple(
         Sibling(path=f.path, sha256=f.sha256, size=f.size) for f in files if f.path != relative
@@ -710,7 +728,12 @@ def _store_bundle(folder: Path, bundle: _Bundle | None) -> _Bundle | None:
         if api is None:
             continue
         try:
+            checked_folder(folder)
             data = api.read_bundle_file(folder, sibling.path)
+            # A folder swapped during the read stores none of its bytes.
+            checked_folder(folder)
+        except BundleUnavailable as exc:
+            raise RevisionValidationError("The artifact's folder changed while it was saved") from exc
         except (api.BundleError, OSError):
             continue
         content_hash = _sha(data)
@@ -733,19 +756,33 @@ def _siblings_of(folder: Path, revision: RevisionEntry) -> list[Sibling] | None:
     return decode_siblings(raw, primary=revision.path)
 
 
-def _write_bundle_back(folder: Path, revision: RevisionEntry, primary: str) -> None:
-    """Make the page's siblings on disk the ones *revision* recorded.
+def _never_removed(path: str, primary: str, metadata: ArtifactMetadata | None) -> bool:
+    """A restore never removes a page: the one being restored, the
+    artifact's recorded primary, or any other HTML page in the folder."""
+    recorded = metadata.primary if metadata is not None and isinstance(metadata.primary, str) else ""
+    return path in {primary, recorded} or PurePosixPath(path).suffix.lower() in {".html", ".htm"}
+
+
+def _write_bundle_back(
+    folder: Path, revision: RevisionEntry, primary: str, metadata: ArtifactMetadata | None = None
+) -> Callable[[], None]:
+    """Make the page's siblings on disk the ones *revision* recorded, and
+    answer how to undo that.
 
     Each recorded file is written back through confined, no-follow writes
     (artifact_bundle.write_confined) unless the same bytes are already there,
     and each bundle file now beside the page that the revision didn't have is
-    removed. Only bundle paths (anton's allowlist) are ever written or
-    removed: any other file in the folder is left alone. Every blob is read
-    and checked before the first write, so a revision whose files are gone
-    changes nothing. A revision from before ENG-5509 (no record) restores the
-    page alone, leaving today's siblings."""
+    removed, except a page (_never_removed). Only bundle paths (anton's
+    allowlist) are ever written or removed: any other file in the folder is
+    left alone. Every blob is read and checked, and every file about to be
+    replaced or removed is read, before the first write, so a revision whose
+    files are gone changes nothing; a write that fails puts back what this
+    call already changed. The caller runs the answer when the page's own
+    commit fails, so the siblings and the page land together or not at all.
+    A revision from before ENG-5509 (no record) restores the page alone,
+    leaving today's siblings."""
     if revision.bundle_hash is None:
-        return
+        return lambda: None
     siblings = _siblings_of(folder, revision)
     if siblings is None:
         raise RevisionValidationError("This version's files are no longer available")
@@ -761,17 +798,46 @@ def _write_bundle_back(folder: Path, revision: RevisionEntry, primary: str) -> N
     except (BundleTooLargeError, BundleUnavailable, OSError):
         # Can't tell what's there: write every file back, remove nothing.
         current, listed = {}, False
+    keep = {sibling.path for sibling in siblings}
+    writes = [(path, data) for path, data in contents if current.get(path) != _sha(data)]
+    removals = [
+        path for path in current
+        if listed and path not in keep and not _never_removed(path, primary, metadata)
+    ] if listed else []
     try:
-        for path, data in contents:
-            if current.get(path) != _sha(data):
-                write_confined(folder, path, data)
-        if listed:
-            keep = {sibling.path for sibling in siblings}
-            for path in current:
-                if path not in keep:
-                    remove_confined(folder, path)
-    except (OSError, ValueError) as exc:
+        # What stands at every name this restore touches, read first.
+        before: dict[str, bytes | None] = {}
+        for path in [p for p, _d in writes] + removals:
+            try:
+                before[path] = read_single_file(folder, path, limit=BUNDLE_MAX_FILE_BYTES)
+            except BundleUnavailable:
+                before[path] = None
+    except (OSError, BundleTooLargeError) as exc:
         raise RevisionValidationError("This version's files couldn't be written back") from exc
+    changed: list[str] = []
+
+    def undo() -> None:
+        for path in reversed(changed):
+            try:
+                previous = before.get(path)
+                if previous is None:
+                    remove_confined(folder, path)
+                else:
+                    write_confined(folder, path, previous)
+            except Exception:
+                logger.exception("Could not put back an artifact file after a failed restore")
+
+    try:
+        for path, data in writes:
+            changed.append(path)
+            write_confined(folder, path, data)
+        for path in removals:
+            changed.append(path)
+            remove_confined(folder, path)
+    except (OSError, ValueError, BundleUnavailable) as exc:
+        undo()
+        raise RevisionValidationError("This version's files couldn't be written back") from exc
+    return undo
 
 
 def _revision_bytes(folder: Path, revision: RevisionEntry) -> bytes:
@@ -832,10 +898,16 @@ def _new_revision(
     )
 
 
+class _UnreadableRecord(Exception):
+    """A revision's sibling record couldn't be read: which blobs it keeps is
+    unknown, so nothing is pruned or dropped for space."""
+
+
 def _revision_blobs(folder: Path, revisions: list[RevisionEntry]) -> dict[str, dict[str, int]]:
     """Each revision's blobs and their sizes: its content, and for a page with
-    siblings, its sibling record and every sibling's blob. A record that can't
-    be read names only itself."""
+    siblings, its sibling record and every sibling's blob. Raises
+    _UnreadableRecord when any record can't be read or isn't one the server
+    wrote."""
     records: dict[str, list[Sibling] | None] = {}
     out: dict[str, dict[str, int]] = {}
     for item in revisions:
@@ -846,6 +918,8 @@ def _revision_blobs(folder: Path, revisions: list[RevisionEntry]) -> dict[str, d
                     records[item.bundle_hash] = _siblings_of(folder, item)
                 except OSError:
                     records[item.bundle_hash] = None
+            if records[item.bundle_hash] is None:
+                raise _UnreadableRecord(item.bundle_hash)
             blobs.setdefault(item.bundle_hash, 0)
             for sibling in records[item.bundle_hash] or ():
                 blobs.setdefault(sibling.sha256, sibling.size)
@@ -854,9 +928,13 @@ def _revision_blobs(folder: Path, revisions: list[RevisionEntry]) -> dict[str, d
 
 
 def _prune_orphan_blobs(folder: Path, revisions: list[RevisionEntry]) -> None:
-    retained_hashes = {
-        blob for blobs in _revision_blobs(folder, revisions).values() for blob in blobs
-    }
+    try:
+        per_revision = _revision_blobs(folder, revisions)
+    except _UnreadableRecord:
+        # Keeping a few orphans is cheaper than losing a kept version's files.
+        logger.warning("Kept every revision blob: a sibling record can't be read")
+        return
+    retained_hashes = {blob for blobs in per_revision.values() for blob in blobs}
     try:
         prune_journal_folder(folder, _BLOBS, keep=retained_hashes)
     except OSError:
@@ -895,7 +973,10 @@ def _beyond_byte_budget(folder: Path, manifest: Manifest) -> set[str]:
     cheaper than losing the published version's content.
     """
     revisions = manifest.revisions
-    per_revision = _revision_blobs(folder, revisions)
+    try:
+        per_revision = _revision_blobs(folder, revisions)
+    except _UnreadableRecord:
+        return set()
     sizes = {blob: size for blobs in per_revision.values() for blob, size in blobs.items()}
     if sum(sizes.values()) <= MAX_REVISION_BYTES:
         return set()
@@ -1402,27 +1483,33 @@ def _save_locked(
         )
     if latest.id != expected_revision_id:
         raise RevisionConflict(latest.to_json())
+    undo_bundle: Callable[[], None] = lambda: None
     if restoring is not None and restoring.bundle_hash is not None and is_bundle_artifact(metadata, relative):
-        _write_bundle_back(folder, restoring, relative)
+        undo_bundle = _write_bundle_back(folder, restoring, relative, metadata)
         bundle = _bundle_state(folder, metadata, relative)
-    if latest.content_hash == _sha(data) and _same_bundle(latest, bundle):
-        return relative, latest
-    entry = _commit_source_revision(
-        folder,
-        manifest,
-        target,
-        artifact_id=artifact_id,
-        rel_path=relative,
-        before_content=existing,
-        content=data,
-        actor_kind=actor_kind,
-        actor_id=actor_id,
-        summary=summary,
-        base_revision_id=latest.id,
-        conversation_id=conversation_id,
-        comment_thread_ids=comment_thread_ids,
-        bundle=bundle,
-    )
+    try:
+        if latest.content_hash == _sha(data) and _same_bundle(latest, bundle):
+            return relative, latest
+        entry = _commit_source_revision(
+            folder,
+            manifest,
+            target,
+            artifact_id=artifact_id,
+            rel_path=relative,
+            before_content=existing,
+            content=data,
+            actor_kind=actor_kind,
+            actor_id=actor_id,
+            summary=summary,
+            base_revision_id=latest.id,
+            conversation_id=conversation_id,
+            comment_thread_ids=comment_thread_ids,
+            bundle=bundle,
+        )
+    except BaseException:
+        # The page didn't land: neither do the files restored with it.
+        undo_bundle()
+        raise
     return relative, entry
 
 
@@ -1550,6 +1637,9 @@ class RevisionContent:
     path: str
     content_type: str
     data: bytes
+    #: Served from today's folder: a revision from before ENG-5509 recorded
+    #: its page alone.
+    current: bool = False
 
 
 def revision_content(folder: Path, revision_id: str) -> RevisionContent:
@@ -1601,12 +1691,12 @@ def revision_file(
         if revision.bundle_hash is None:
             api = bundle_api()
             try:
-                with pinned_dir(folder, nofollow_base=True):
-                    pass
+                checked_folder(folder)
                 data = api.read_bundle_file(folder, rel_path)
-            except (api.BundleError, OSError) as exc:
+                checked_folder(folder)
+            except (api.BundleError, OSError, BundleUnavailable) as exc:
                 raise FileNotFoundError("Revision file not found") from exc
-            return RevisionContent(path=rel_path, content_type=media_type_for(rel_path), data=data)
+            return RevisionContent(path=rel_path, content_type=media_type_for(rel_path), data=data, current=True)
         siblings = _siblings_of(folder, revision) or []
         found = next((sibling for sibling in siblings if sibling.path == rel_path), None)
         data = (
@@ -2231,27 +2321,32 @@ def finalize_agent_repair(
             target, relative = resolve_source(folder, metadata, repair.path)
             # The agent's edit may have changed the page's other files too:
             # rejecting it brings back the ones the base revision had.
+            undo_bundle: Callable[[], None] = lambda: None
             if before.revision.bundle_hash is not None and is_bundle_artifact(metadata, relative):
-                _write_bundle_back(folder, before.revision, relative)
-            _commit_source_revision(
-                folder,
-                manifest,
-                target,
-                artifact_id=artifact_id,
-                rel_path=relative,
-                before_content=source.data,
-                content=(
-                    _revision_bytes(folder, before.revision)
-                    if before.content is None
-                    else before.content.encode("utf-8")
-                ),
-                actor_kind="manual",
-                actor_id=actor_id,
-                summary="Rejected agent suggestion",
-                base_revision_id=current.id,
-                comment_thread_ids=[repair.comment_thread_id] if repair.comment_thread_id else [],
-                bundle=_bundle_state(folder, metadata, relative),
-            )
+                undo_bundle = _write_bundle_back(folder, before.revision, relative, metadata)
+            try:
+                _commit_source_revision(
+                    folder,
+                    manifest,
+                    target,
+                    artifact_id=artifact_id,
+                    rel_path=relative,
+                    before_content=source.data,
+                    content=(
+                        _revision_bytes(folder, before.revision)
+                        if before.content is None
+                        else before.content.encode("utf-8")
+                    ),
+                    actor_kind="manual",
+                    actor_id=actor_id,
+                    summary="Rejected agent suggestion",
+                    base_revision_id=current.id,
+                    comment_thread_ids=[repair.comment_thread_id] if repair.comment_thread_id else [],
+                    bundle=_bundle_state(folder, metadata, relative),
+                )
+            except BaseException:
+                undo_bundle()
+                raise
 
         repair.status = decision
         repair.updated_at = _now()
@@ -2275,12 +2370,10 @@ def head_revision_id(folder: Path, rel_path: str) -> str | None:
         if head is None:
             return None
         content = _read_source(folder / rel_path)
-        if _sha(content) != head.content_hash:
-            return None
-        from cowork.services.artifacts import _load_metadata
-
-        bundle = _bundle_state(folder, _load_metadata(folder), rel_path)
-        return head.id if _same_bundle(head, bundle) else None
+        # The page alone: this runs for every inline card of a listing, and
+        # hashing each page's whole bundle there would cost up to 50 MB a
+        # card. A sibling-only change is captured on the next read.
+        return head.id if _sha(content) == head.content_hash else None
     except Exception:
         logger.debug("Could not read an artifact's head revision", exc_info=True)
         return None

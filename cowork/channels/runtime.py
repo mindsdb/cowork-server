@@ -231,13 +231,20 @@ def _bundled_turn_item(
     reads it, and anton reads every file below it the same way.
     """
     from cowork.services import artifact_bundle
-    from cowork.services.artifacts import _load_metadata
 
     if PurePosixPath(page_rel).suffix.lower() not in {".html", ".htm"}:
         return None
-    with opened_subdir_nofollow(project, *folder_parts):
-        pass
     folder = project.joinpath(*folder_parts)
+    # Opened from the project with no link followed at any component, and
+    # held: every bundle read below checks it is still this folder.
+    with opened_subdir_nofollow(project, *folder_parts) as pinned, artifact_bundle.holding(folder, pinned):
+        return _bundled_turn_item_in(folder, page_rel, max_bytes)
+
+
+def _bundled_turn_item_in(folder: Path, page_rel: str, max_bytes: int) -> TurnFile | TurnLink | None:
+    from cowork.services import artifact_bundle
+    from cowork.services.artifacts import _load_metadata
+
     metadata = _load_metadata(folder)
     if not artifact_bundle.is_bundle_artifact(metadata, page_rel):
         return None
@@ -251,13 +258,17 @@ def _bundled_turn_item(
     if link:
         name = (metadata.name if metadata is not None and isinstance(metadata.name, str) else "") or folder.name
         return TurnLink(text=f"{name}: {link}")
-    if files is None:
+    if files is None or sum(f.size for f in files) > max_bytes:
+        # Nothing to zip, or more than the adapter takes even before
+        # compression (images barely compress): the page goes alone.
         return None
     api = artifact_bundle.bundle_api()
     buffer = io.BytesIO()
     try:
+        artifact_bundle.checked_folder(folder)
         api.write_bundle_zip(folder, buffer, primary=page_rel)
-    except (api.BundleError, OSError):
+        artifact_bundle.checked_folder(folder)
+    except (api.BundleError, OSError, artifact_bundle.BundleUnavailable):
         log.warning("channel turn: could not zip a multi-file page to send", exc_info=True)
         return None
     if buffer.tell() > max_bytes:

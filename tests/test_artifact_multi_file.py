@@ -31,7 +31,9 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
-pytest.importorskip("anton.core.artifacts.bundle")
+from tests.support.anton_bundle import require_bundle  # noqa: E402
+
+require_bundle()
 
 from anton.core.artifacts import bundle as anton_bundle  # noqa: E402
 
@@ -617,10 +619,75 @@ DRAFT_FILES = {
 }
 
 
+@pytest.fixture
+def multi_file_on(monkeypatch):
+    monkeypatch.setenv("COWORK_MULTI_FILE_ARTIFACTS", "true")
+    get_app_settings.cache_clear()
+    yield
+    get_app_settings.cache_clear()
+
+
 @pytest.mark.parametrize("rel", ["notes.docx", "prd.md", "state.json"])
-async def test_the_draft_route_serves_only_the_bundle_of_a_page(monkeypatch, tmp_path, rel):
+async def test_with_the_switch_on_the_draft_route_serves_only_the_bundle(multi_file_on, monkeypatch, tmp_path, rel):
     with pytest.raises(HTTPException) as refused:
         await _draft(monkeypatch, tmp_path, rel, files=DRAFT_FILES)
+    assert refused.value.status_code == 404
+
+
+# Files existing pages load from their folder, which the bundle doesn't carry.
+MEDIA = ["a.mp4", "a.mp3", "a.webm", "a.wav", "fonts/a.ttf", "fonts/a.otf", "map.geojson", "rows.tsv",
+         "sheet.xlsx", "doc.docx", "app.wasm", "pic.bmp"]
+
+
+@pytest.mark.parametrize("rel", MEDIA)
+async def test_with_the_switch_off_a_pages_media_still_load(monkeypatch, tmp_path, rel):
+    from tests.support.pinned_responses import served_body
+
+    response = await _draft(monkeypatch, tmp_path, rel, files={"index.html": "<h1>p</h1>", rel: "bytes"})
+    assert await served_body(response) == b"bytes"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-security-policy"] == "sandbox"
+
+
+@pytest.mark.parametrize("rel", ["a.mp4", "a.mp3", "fonts/a.ttf", "fonts/a.otf", "map.geojson", "rows.tsv", "docs/r.pdf"])
+async def test_with_the_switch_on_media_pages_reference_still_load(multi_file_on, monkeypatch, tmp_path, rel):
+    from tests.support.pinned_responses import served_body
+
+    response = await _draft(monkeypatch, tmp_path, rel, files={"index.html": "<h1>p</h1>", rel: "bytes"})
+    assert await served_body(response) == b"bytes"
+
+
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize(
+    "page", ["secret-santa.html", "credentials-overview.html", "aux.html", "Q3: report.html", "a\u200db.html"]
+)
+async def test_the_page_itself_always_loads_whatever_its_name(monkeypatch, tmp_path, page, on):
+    monkeypatch.setenv("COWORK_MULTI_FILE_ARTIFACTS", "true" if on else "false")
+    get_app_settings.cache_clear()
+    try:
+        response = await _draft(
+            monkeypatch, tmp_path, page,
+            files={page: "<h1>page</h1>"}, metadata={"type": "html-app", "primary": page},
+        )
+    finally:
+        get_app_settings.cache_clear()
+    assert response.status_code == 200
+    assert "<h1>page</h1>" in response.body.decode()
+
+
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize(
+    "rel", [".env", "assets/.secret.js", "prd.md", "state.json", "credentials.json", "secrets.txt",
+            "keys/server.pem", "id_rsa", "data/app.sqlite", "service-account.json", "Makefile"],
+)
+async def test_dot_files_internal_and_secret_siblings_never_load(monkeypatch, tmp_path, rel, on):
+    monkeypatch.setenv("COWORK_MULTI_FILE_ARTIFACTS", "true" if on else "false")
+    get_app_settings.cache_clear()
+    try:
+        with pytest.raises(HTTPException) as refused:
+            await _draft(monkeypatch, tmp_path, rel, files={"index.html": "<h1>p</h1>", rel: "x"})
+    finally:
+        get_app_settings.cache_clear()
     assert refused.value.status_code == 404
 
 
@@ -885,3 +952,225 @@ def test_a_symlinked_artifact_folder_is_not_found(client, deck, monkeypatch, tmp
     _owned(monkeypatch, (alias, metadata, artifact_id))
 
     assert client.get(_url(artifact_id, tail)).status_code == 404
+
+
+# ── review fixes ──────────────────────────────────────────────────────────
+
+
+def test_restore_never_removes_another_page_or_the_primary(deck):
+    folder, metadata, artifact_id = deck
+    first = current_source(folder, metadata, artifact_id)["revision"]
+    (folder / "about.html").write_text("<h1>about</h1>")
+    (folder / "assets" / "extra.svg").write_text(LOGO_V2)
+    head = current_source(folder, metadata, artifact_id)["revision"]
+
+    restore_revision(folder, metadata, artifact_id, first["id"], expected_revision_id=head["id"])
+
+    assert (folder / "about.html").read_text() == "<h1>about</h1>"
+    assert not (folder / "assets" / "extra.svg").exists()
+
+
+def test_a_restore_whose_page_fails_to_land_puts_the_files_back(deck, monkeypatch):
+    folder, metadata, artifact_id = deck
+    first = current_source(folder, metadata, artifact_id)["revision"]
+    (folder / "index.html").write_text("<h1>v2</h1>")
+    (folder / "assets" / "logo.svg").write_text(LOGO_V2)
+    (folder / "assets" / "new.svg").write_text("<svg/>")
+    head = current_source(folder, metadata, artifact_id)["revision"]
+
+    def fail(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(revisions, "_commit_source_revision", fail)
+    with pytest.raises(OSError):
+        restore_revision(folder, metadata, artifact_id, first["id"], expected_revision_id=head["id"])
+
+    assert (folder / "assets" / "logo.svg").read_text() == LOGO_V2
+    assert (folder / "assets" / "new.svg").read_text() == "<svg/>"
+    assert (folder / "index.html").read_text() == "<h1>v2</h1>"
+
+
+def test_a_write_that_fails_midway_puts_back_what_it_changed(deck, monkeypatch):
+    folder, metadata, artifact_id = deck
+    first = current_source(folder, metadata, artifact_id)["revision"]
+    (folder / "assets" / "logo.svg").write_text(LOGO_V2)
+    (folder / "styles" / "deck.css").write_text("h1 { color: red }")
+    head = current_source(folder, metadata, artifact_id)["revision"]
+    real_write = revisions.write_confined
+    calls = []
+
+    def flaky(folder_, rel, content):
+        calls.append(rel)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        real_write(folder_, rel, content)
+
+    monkeypatch.setattr(revisions, "write_confined", flaky)
+    with pytest.raises(RevisionValidationError):
+        restore_revision(folder, metadata, artifact_id, first["id"], expected_revision_id=head["id"])
+    monkeypatch.setattr(revisions, "write_confined", real_write)
+
+    assert (folder / "assets" / "logo.svg").read_text() == LOGO_V2
+    assert (folder / "styles" / "deck.css").read_text() == "h1 { color: red }"
+
+
+def test_an_unreadable_sibling_record_prunes_nothing(deck, monkeypatch):
+    """A kept revision whose record can't be read: which blobs it needs is
+    unknown, so pruning keeps every blob rather than lose its files."""
+    folder, metadata, artifact_id = deck
+    monkeypatch.setattr(revisions, "MAX_REVISIONS", 2)
+    current_source(folder, metadata, artifact_id)
+    (folder / "assets" / "logo.svg").write_text(LOGO_V2)
+    kept = current_source(folder, metadata, artifact_id)["revision"]
+    (folder / JOURNAL_DIRNAME / "blobs" / kept["bundleHash"]).write_bytes(b"not a record")
+
+    (folder / "assets" / "logo.svg").write_text("<svg>3</svg>")
+    current_source(folder, metadata, artifact_id)
+
+    assert len(list_revisions(folder)) == 2
+    blobs = _blobs(folder)
+    assert _sha(LOGO_V2) in blobs and _sha(LOGO_V1) in blobs
+
+
+def test_a_long_path_in_a_sibling_record_is_refused():
+    long_path = "a/" * 600 + "x.css"
+    raw = artifact_bundle.encode_siblings([artifact_bundle.Sibling(path=long_path, sha256="0" * 64, size=1)])
+    assert artifact_bundle.decode_siblings(raw, primary="index.html") is None
+    assert artifact_bundle.MAX_SIBLING_RECORD_BYTES >= artifact_bundle.MAX_FILES * artifact_bundle.MAX_PATH_CHARS
+
+
+@pytest.mark.parametrize("primary", [".env", "prd.md", "backend.log", "credentials.json", ".revisions/manifest.json"])
+def test_a_primary_off_the_rules_is_never_read_whole(tmp_path, primary):
+    folder, metadata, _ = _make(tmp_path, {"index.html": PAGE, primary: "SECRET=1"}, kind="document")
+    metadata = metadata.with_value("primary", primary)
+    with pytest.raises(artifact_bundle.BundleUnavailable):
+        artifact_bundle.list_files(folder, metadata)
+    with pytest.raises(artifact_bundle.BundleUnavailable):
+        artifact_bundle.build_download(folder, metadata, "page")
+
+
+def test_an_html_app_whose_primary_is_not_a_page_is_refused(deck):
+    folder, metadata, _ = deck
+    with pytest.raises(artifact_bundle.BundleUnavailable):
+        artifact_bundle.list_files(folder, metadata.with_value("primary", "data/sales.json"))
+
+
+def test_the_page_download_is_sandboxed(client, deck, monkeypatch):
+    _owned(monkeypatch, deck)
+    response = client.get(_url(deck[2], "/download?format=page"))
+    assert response.headers["content-security-policy"] == "sandbox"
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_a_legacy_revisions_sibling_is_labelled_current(client, deck, monkeypatch):
+    folder, metadata, artifact_id = deck
+    _owned(monkeypatch, deck)
+    first = current_source(folder, metadata, artifact_id)["revision"]
+    manifest_path = folder / JOURNAL_DIRNAME / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    for entry in manifest["revisions"]:
+        entry.pop("bundleHash", None)
+    manifest_path.write_text(json.dumps(manifest))
+
+    legacy = client.get(_url(artifact_id, f"/revisions/{first['id']}/files/assets/logo.svg"))
+    page = client.get(_url(artifact_id, f"/revisions/{first['id']}/files/index.html"))
+
+    assert legacy.headers["x-cowork-revision-file"] == "current"
+    assert "x-cowork-revision-file" not in page.headers
+
+
+def test_the_listing_is_cached_until_a_file_changes(deck, monkeypatch):
+    folder, metadata, _ = deck
+    artifact_bundle._LISTINGS.clear()
+    calls = []
+    real = anton_bundle.bundle_files
+
+    def counted(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(anton_bundle, "bundle_files", counted)
+    first = artifact_bundle.bundle_listing(folder, "index.html")
+    assert artifact_bundle.bundle_listing(folder, "index.html") == first
+    assert len(calls) == 1
+    (folder / "assets" / "logo.svg").write_text(LOGO_V2 + " ")
+    changed = artifact_bundle.bundle_listing(folder, "index.html")
+    assert len(calls) == 2
+    assert changed != first
+
+
+def test_a_cards_head_revision_never_hashes_the_bundle(deck, monkeypatch):
+    folder, metadata, artifact_id = deck
+    first = current_source(folder, metadata, artifact_id)["revision"]
+
+    def refuse(*_a, **_k):
+        raise AssertionError("head_revision_id listed the bundle")
+
+    monkeypatch.setattr(revisions, "bundle_listing", refuse)
+    assert revisions.head_revision_id(folder, "index.html") == first["id"]
+
+
+# ── the folder a route pinned is the folder read ───────────────────────────
+
+
+def _two_tenants(tmp_path):
+    """Two projects, each with an artifact folder named "deck"."""
+    from cowork.services.artifacts import ProjectArtifacts
+
+    roots = {}
+    for who in ("mine", "theirs"):
+        project = tmp_path / who
+        base = project / ".anton" / "artifacts"
+        folder = base / "deck"
+        (folder / "assets").mkdir(parents=True)
+        (folder / "index.html").write_text(f"<h1>{who}</h1>")
+        (folder / "assets" / "logo.svg").write_text(f"<svg>{who}</svg>")
+        (folder / "metadata.json").write_text(json.dumps({"type": "html-app", "primary": "index.html", "slug": "deck"}))
+        roots[who] = (
+            ProjectArtifacts(base=base, project_id=None, project_name=who, trusted_anchor=project, root_parts=(".anton", "artifacts")),
+            folder,
+        )
+    return roots
+
+
+def test_a_swapped_artifacts_base_is_refused_before_reading(tmp_path):
+    roots = _two_tenants(tmp_path)
+    source, folder = roots["mine"]
+    base = folder.parent
+    os.rename(base, base.with_name("artifacts-old"))
+    os.symlink(roots["theirs"][1].parent, base)
+    metadata = ArtifactMetadata.model_validate({"type": "html-app", "primary": "index.html"})
+
+    with pytest.raises(artifact_bundle.BundleUnavailable):
+        artifact_bundle.run_trusted(source, folder, artifact_bundle.list_files, folder, metadata)
+
+
+def test_a_base_swapped_during_a_read_fails_closed(tmp_path, monkeypatch):
+    roots = _two_tenants(tmp_path)
+    source, folder = roots["mine"]
+    base = folder.parent
+    metadata = ArtifactMetadata.model_validate({"type": "html-app", "primary": "index.html"})
+    artifact_bundle._LISTINGS.clear()
+    real = anton_bundle.bundle_files
+
+    def swap_then_list(*a, **k):
+        os.rename(base, base.with_name("artifacts-old"))
+        os.symlink(roots["theirs"][1].parent, base)
+        return real(*a, **k)
+
+    monkeypatch.setattr(anton_bundle, "bundle_files", swap_then_list)
+    with pytest.raises(artifact_bundle.BundleUnavailable):
+        artifact_bundle.run_trusted(source, folder, artifact_bundle.list_files, folder, metadata)
+
+
+def test_a_restore_into_a_swapped_folder_writes_nothing(tmp_path):
+    roots = _two_tenants(tmp_path)
+    source, folder = roots["mine"]
+    their_logo = roots["theirs"][1] / "assets" / "logo.svg"
+    with pytest.raises(artifact_bundle.BundleUnavailable):
+        with artifact_bundle.trusted_folder(source, folder):
+            base = folder.parent
+            os.rename(base, base.with_name("artifacts-old"))
+            os.symlink(roots["theirs"][1].parent, base)
+            artifact_bundle.write_confined(folder, "assets/logo.svg", b"<svg>overwritten</svg>")
+    assert their_logo.read_text() == "<svg>theirs</svg>"

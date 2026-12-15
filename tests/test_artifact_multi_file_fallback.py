@@ -136,3 +136,19 @@ def test_the_switch_is_off_by_default_and_on_for_staging():
 
     walk(values)
     assert found == ["true"]
+
+
+def test_the_bundle_gate_fails_once_the_lock_promises_the_module(monkeypatch):
+    """The multi-file security tests skip only while the locked anton predates
+    the bundle module; a floor past it makes a missing module a failure."""
+    from packaging.version import Version
+
+    from tests.support import anton_bundle
+
+    monkeypatch.setattr(anton_bundle.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(anton_bundle, "anton_floor", lambda: Version("2.26.12.16.1rc1"))
+    with pytest.raises(pytest.fail.Exception):
+        anton_bundle.require_bundle()
+    monkeypatch.setattr(anton_bundle, "anton_floor", lambda: anton_bundle.LAST_ANTON_WITHOUT_BUNDLE)
+    with pytest.raises(pytest.skip.Exception):
+        anton_bundle.require_bundle()
