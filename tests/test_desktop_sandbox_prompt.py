@@ -63,19 +63,30 @@ def test_the_rule_passes_the_note_on_with_the_advice(platform):
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
 def test_the_ban_on_privacy_settings_covers_only_the_sandbox_s_refusals(platform):
     rule = _desktop_sandbox_rule(platform)
-    sentences = [s.strip() for s in rule.split(". ") if "privacy setting" in s]
-    banned = [s for s in sentences if s.startswith("Never")]
+    sentences = [s.strip() for s in rule.split(". ")]
+    banned = [s for s in sentences if s.startswith("Never") and "privacy settings" in s]
     assert banned == ["Never send them to system privacy settings for it"]
-    assert "When the sandbox refuses one of those files" in rule.split("Never send them")[0]
-    assert "outside this project" not in rule.split("Never send them")[1].split(". ")[0]
+    before = sentences[sentences.index(banned[0]) - 1]
+    assert before.startswith("When the sandbox refuses one of those files")
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
 def test_a_real_system_block_can_still_be_named(platform):
     rule = _desktop_sandbox_rule(platform)
-    assert "comes from the operating system" in rule
-    assert "is a real system block" in rule
+    assert "A failed read is a real system block only when a note says that read comes from the operating system" in rule
     assert "you may name the privacy setting that fixes it" in rule
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_a_refused_write_is_saved_in_the_project_never_sent_to_settings(platform):
+    """anton's write note also says a failed read there comes from the operating system;
+    that sentence must not open the door to settings advice for the write itself."""
+    rule = _desktop_sandbox_rule(platform)
+    assert "For a refused write: save the file in this project instead and tell them where" in rule
+    assert "A refused write is never fixed by a privacy setting" in rule
+    system_block = next(s for s in rule.split(". ") if "real system block" in s)
+    assert "read" in system_block and "write" not in system_block
+    assert "A note that says the failure comes from the operating system" not in rule
 
 
 def test_on_a_mac_working_folders_are_read_but_not_written():

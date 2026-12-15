@@ -1356,10 +1356,13 @@ def _desktop_sandbox_rule(platform: str | None) -> str:
         f"Your code runs in Cowork's sandbox on this computer. {reach} "
         "A refusal usually comes with a `Cowork sandbox:` note in the scratchpad result: pass its advice on. "
         "When the sandbox refuses one of those files, with or without a note, tell the user Cowork's sandbox "
-        "blocked it and name the file: if it belongs to another Cowork project, they can open a chat in that "
-        "project; otherwise they can attach it to this chat. Never send them to system privacy settings for it. "
-        "A note that says the failure comes from the operating system, or a refused read of a file the sandbox "
-        "allows, is a real system block: say so, and you may name the privacy setting that fixes it. "
+        "blocked it and name the file. Never send them to system privacy settings for it. "
+        "For a refused read: if the file belongs to another Cowork project, they can open a chat in that "
+        "project; otherwise they can attach it to this chat. "
+        "For a refused write: save the file in this project instead and tell them where. "
+        "A failed read is a real system block only when a note says that read comes from the operating system, "
+        "or when the sandbox allows reading that file: then say so, and you may name the privacy setting that "
+        "fixes it. A refused write is never fixed by a privacy setting. "
     )
 
 
