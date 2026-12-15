@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from cowork.coding.control_errors import StateConflict
+from cowork.coding.control_errors import StaleProjectSettings
 from cowork.coding.git_transport import validate_git_source
 from cowork.coding.local_copy import force_remove
 from cowork.coding.processes import terminate_descendants
@@ -232,7 +232,7 @@ class CodeProjectService:
     def update(self, project_id: str, request: ProjectUpdateRequest) -> CodeProject:
         def apply(project: CodeProject) -> None:
             if request.expected_settings_revision is not None and request.expected_settings_revision != project.settings_revision:
-                raise StateConflict("Project settings changed. Reload the project and apply your changes again.")
+                raise StaleProjectSettings()
             values = {name: getattr(request, name) for name in request.model_fields_set - {"expected_settings_revision"}}
             if values.get("folders") is not None:
                 values["resources"] = self._resources_from_folders(values.pop("folders"), project.resources)

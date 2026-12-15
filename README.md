@@ -46,7 +46,7 @@ A Project’s settings can list extra folders outside the Project that every one
 
 In Factory, Cmd+K searches the signed-in desktop account’s work items by title, by their short ID (the first 8 characters of the ID) or by their full ID, agents by name or work item, Library pages by title or by the text of their current version, and agent messages by subject. The window reads up to 25 matches per group from `GET /api/v1/search/factory` with its window proof. Closed items remain searchable across projects.
 
-The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. The description is a Library note, and edits to it use the Library version route below.
+The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. `"work_kind": null` clears the kind of a work item no agent has started. The description is a Library note, and edits to it use the Library version route below.
 
 `GET /api/v1/factory/answers` with `work_item_id` or `session_id` lists the user's closed asks for that work item or agent, newest close first, 100 to a page. Pass the page's `next_before` back as `before` for the next page. A typed answer keeps only its length. A work item's list includes its agents' asks that name no work item. A Send back keeps its note on the answered sign-off.
 
@@ -57,6 +57,8 @@ The desktop window previews a stopped agent’s latest resume note with `GET /ap
 ## Project coordinators
 
 Each user has one coordinator per Factory project. The sidecar offers a replacement every four hours from the first session start, on compaction, or when a second Start encounters the running coordinator. The window can cancel the offer or ask the coordinator to write its resume note. Starting the successor from the reviewed note preserves the attempt and redirects mail, including unread peer mail and replies to the old coordinator. Restart resumes the stopped coordinator on its existing conversation.
+
+The coordinator proposes changes to work items with `work_item_propose`: a kind of work, a priority, a split or a combine. One turn's proposals wait on one card in the coordinator's panel, and the user ticks the rows to apply. A kind or priority row applies under the work item PATCH's rules, a combine or split row is refused until those routes exist, and Undo sends the earlier value back through the PATCH. [Desktop Factory asks](FACTORY.md#desktop-factory-asks)
 
 ## Factory work item outcomes
 
@@ -1280,6 +1282,10 @@ On the desktop, and wherever the skills store isn't partitioned, a person replac
 - Adapt, Keep mine, Reset and the update view answer 403 "Adapting a built-in skill isn't available here." where the skills store is partitioned, in an organization or a person's partition, since the built-in copy stays read-only there.
 
 A skill in `GET /api/v1/skills/` and in these routes' answers carries `adaptation` when it is the caller's version: its `form`, its `state` (`up_to_date`, `update_available` for a copy whose built-in changed, or `source_changed` for a thin version whose built-in changed), and `adaptedFrom` and `current` as `built-in@<fingerprint>`. `canAdapt` is true on the caller's copy of the built-in as shipped when they may change it, and that copy's `canEdit` and `capabilities.canDisable` are false, since an edit of it answers 409. Each field is left out where it doesn't apply.
+
+### Which layer each Factory skill comes from
+
+On the desktop, `GET /api/v1/factory/skill-layers` answers which layer each Factory skill comes from for a new Project and for each Project the person sees, or for the one its optional `project_id` names. Each skill reads its winning layer (`managed`, `yours`, `team` or `built_in`), a team winner's source, its version and the layers it replaced, or `unavailable` with the layer whose skill can't be read. `GET /api/v1/factory/skill-sources/{source_id}/update` answers the unified diff of a team Git skill source from the revision its Projects read to the one its last refresh fetched, cut at 32,000 characters. Both routes declare `LoopbackDesktopOnly` and the single-user guard, and both only read. [Reading the skill layers](FACTORY.md#reading-the-skill-layers) gives each field and refusal.
 
 ### Always-on skills
 

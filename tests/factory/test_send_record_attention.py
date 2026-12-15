@@ -301,6 +301,21 @@ def test_a_message_to_the_user_in_the_reading_turn_answers_a_panel_record(*, fac
     assert _state(factory_home=factory_home) == ("answered", None)
 
 
+@pytest.mark.parametrize(("box", "state"), [("dock", "answered"), ("chat_view", "finished_unanswered")])
+def test_a_stop_that_opens_the_coordinators_change_card_answers_a_panel_record(
+    *, factory_home, library_api, writer, monkeypatch, box, state,
+):
+    """The card waits on the user as the turn's answer, so Ask again can't propose the same changes twice."""
+    from cowork.factory import change_proposals
+
+    monkeypatch.setattr(change_proposals, "open_completed_change_cards", lambda **_: True)
+    _read(library_api=library_api, capability=writer, box=box)
+    hook(capability=writer, kind="Stop", last_assistant_message="   ", prompt_id="p-1")
+    stored = _stored(factory_home=factory_home)
+    assert (stored.state, stored.answered_at is not None) == (state, state == "answered")
+    assert _events(factory_home=factory_home)[-1] == (RECORD, box, state, None, "sidecar")
+
+
 def test_a_message_to_the_user_answers_no_chat_record(*, factory_home, library_api, writer):
     _read(library_api=library_api, capability=writer)
     _mail(factory_home=factory_home)

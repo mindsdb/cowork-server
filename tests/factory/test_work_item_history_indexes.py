@@ -93,6 +93,30 @@ def test_the_upgrade_adds_both_indexes_and_the_downgrade_drops_them_alone(factor
         engine.dispose()
 
 
+def test_the_change_turns_rollback_after_this_ones_leaves_one_head_and_keeps_the_comments(factory_home):
+    """FACTORY.md's rollback to the sidecar before the change turns revision
+    ``ae9d3ce10d61``: this revision's take-back first, and then a downgrade to
+    the work item comments revision ``f64443ec0924``, which the change turns
+    revision follows. That leaves ``f64443ec0924`` as the only head, drops
+    ``factory_change_turns`` and keeps ``factory_work_item_comments``."""
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        for target in (TAKE_BACK, "f64443ec0924"):
+            with engine.begin() as connection:
+                config = lineage.factory_alembic_config()
+                config.attributes["connection"] = connection
+                command.downgrade(config, target)
+        with engine.connect() as connection:
+            tables = set(inspect(connection).get_table_names())
+    finally:
+        engine.dispose()
+
+    assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [("f64443ec0924",)]
+    assert "factory_work_item_comments" in tables
+    assert "factory_change_turns" not in tables
+
+
 def test_the_models_mirror_the_revision_so_the_factory_autogenerate_proposes_nothing(factory_home):
     run_dev_setup()
 

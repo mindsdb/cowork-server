@@ -47,7 +47,6 @@ from cowork.common.paths import (
     opened_subdir_nofollow,
     pinned_dir,
 )
-from cowork.db.scoped import scoped_storage_root
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.models.skill import (
     META_CREATED_AT,
@@ -65,6 +64,7 @@ from cowork.services.skills import (
     FactorySkillUnavailable,
     SkillNotFoundError,
     SkillService,
+    SkillStoreFolders,
     _is_skill_write_temp,
     _packaged_factory_skill,
     builtin_fingerprint,
@@ -153,10 +153,20 @@ def _require_factory_name(slug: str) -> None:
         raise SkillNotFoundError(f"{slug!r} isn't a Factory built-in skill.")
 
 
-def _package(*, service: SkillService, slug: str) -> _Package:
+def _folder_name(slug: str) -> str:
+    """``slug`` as one folder name, the way every path here joins it. A skill's slug never
+    holds a separator, so ``basename`` leaves a real one as it is, and a name it would
+    change names no skill here."""
+    name = os.path.basename(slug)
+    if name != slug or name in {"", ".", ".."}:
+        raise SkillNotFoundError(f"{slug!r} isn't a skill name.")
+    return name
+
+
+def _package(*, folders: SkillStoreFolders, slug: str) -> _Package:
     """The packaged folder for ``slug``, read through the package reader the store's own
     checks use. Raises FactorySkillUnavailable when it can't be read."""
-    folder = service.builtin_skills_dir / slug
+    folder = folders.packaged / _folder_name(slug)
     content, skill = _packaged_factory_skill(folder)
     fingerprint = builtin_fingerprint(folder)
     if fingerprint is None:
@@ -189,13 +199,13 @@ def _remove_entries(folder: PinnedDir, entries: list[_Entry]) -> None:
             dir_unlink(folder, entry.name)
 
 
-def _stored_skill_file(service: SkillService, slug: str) -> bytes | None:
+def _stored_skill_file(folders: SkillStoreFolders, slug: str) -> bytes | None:
     """The store's SKILL.md bytes for ``slug`` when its folder holds nothing but a regular
     SKILL.md and anton's usage sidecar, as the packaged folder does, else None. Opened
     without following links, as SkillService._matches_factory_files opens it: a link and a
     missing folder or file read as None, and any other read error raises."""
     try:
-        with opened_subdir_nofollow(service.root, slug) as folder:
+        with opened_subdir_nofollow(folders.root, _folder_name(slug)) as folder:
             if _extra_entries(folder):
                 return None
             fd = dir_open(folder, SKILL_FILE, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
@@ -211,7 +221,7 @@ def _stored_skill_file(service: SkillService, slug: str) -> bytes | None:
         raise
 
 
-def is_builtin_as_shipped(service: SkillService, skill: Skill) -> bool:
+def is_builtin_as_shipped(service: SkillService, skill: Skill, *, folders: SkillStoreFolders) -> bool:
     """Whether the store's ``skill`` is the Factory built-in as shipped, apart from the
     person's own settings (_SETTINGS_KEYS): the packaged copy itself; that copy turned off
     or linked into projects, which rewrites its SKILL.md but changes none of its text; or a
@@ -224,7 +234,7 @@ def is_builtin_as_shipped(service: SkillService, skill: Skill) -> bool:
     try:
         if service.is_packaged_skill(skill, strict=True):
             return True
-        stored = _stored_skill_file(service, skill.name)
+        stored = _stored_skill_file(folders, skill.name)
     except FactorySkillUnavailable:
         raise
     except OSError as exc:
@@ -233,11 +243,11 @@ def is_builtin_as_shipped(service: SkillService, skill: Skill) -> bool:
         return False
     if fingerprint_skill_files({SKILL_FILE: stored}) in shipped_builtin_fingerprints(skill.name):
         return True
-    _, shipped = _packaged_factory_skill(service.builtin_skills_dir / skill.name)
+    _, shipped = _packaged_factory_skill(folders.packaged / _folder_name(skill.name))
     return _without_settings(skill) == _without_settings(shipped)
 
 
-def read_adaptation(service: SkillService, skill: Skill) -> AdaptationRead:
+def read_adaptation(service: SkillService, skill: Skill, *, folders: SkillStoreFolders) -> AdaptationRead:
     """``skill`` against the package shipped now, in one read: is_builtin_as_shipped once,
     and the package's fingerprint at most once.
 
@@ -247,11 +257,11 @@ def read_adaptation(service: SkillService, skill: Skill) -> AdaptationRead:
     Adapt existed: it reads as a copy whose built-in may have changed since. A read error of
     the package or the store raises, so a caller never takes "couldn't read" for "not
     adapted"."""
-    if is_builtin_as_shipped(service, skill):
+    if is_builtin_as_shipped(service, skill, folders=folders):
         return AdaptationRead(as_shipped=True, adaptation=None)
     if skill.name not in FACTORY_SKILL_SLUGS or skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != skill.name:
         return AdaptationRead(as_shipped=False, adaptation=None)
-    current = _package(service=service, slug=skill.name).source
+    current = _package(folders=folders, slug=skill.name).source
     adapted_from = skill.metadata.get(ADAPTED_FROM)
     form = skill.metadata.get(ADAPTED_FORM)
     if not adapted_from or form not in tuple(AdaptedForm):
@@ -269,19 +279,19 @@ def read_adaptation(service: SkillService, skill: Skill) -> AdaptationRead:
     return AdaptationRead(as_shipped=False, adaptation=adaptation)
 
 
-def adaptation_of(service: SkillService, skill: Skill) -> SkillAdaptationView | None:
+def adaptation_of(service: SkillService, skill: Skill, *, folders: SkillStoreFolders) -> SkillAdaptationView | None:
     """``skill``'s adaptation, or None for any skill that isn't one (read_adaptation)."""
-    return read_adaptation(service, skill).adaptation
+    return read_adaptation(service, skill, folders=folders).adaptation
 
 
-def _adapted(*, service: SkillService, slug: str) -> tuple[Skill, SkillAdaptationView]:
+def _adapted(*, service: SkillService, folders: SkillStoreFolders, slug: str) -> tuple[Skill, SkillAdaptationView]:
     """The store's skill under ``slug`` and its adaptation; AdaptationConflict when it isn't
     one, a folder that is another name's through a link included."""
     try:
         skill = service.get_skill(slug)
     except SkillNotFoundError as exc:
         raise AdaptationConflict(NOT_ADAPTED) from exc
-    adaptation = None if skill.name != slug else adaptation_of(service, skill)
+    adaptation = None if skill.name != slug else adaptation_of(service, skill, folders=folders)
     if adaptation is None:
         raise AdaptationConflict(NOT_ADAPTED)
     return skill, adaptation
@@ -300,12 +310,12 @@ def thin_body_refusal(body: str) -> str | None:
     return None
 
 
-def _left_by_a_crashed_create(service: SkillService, slug: str) -> bool:
+def _left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
     """Whether the store's folder for ``slug`` holds only what SkillService._write leaves
     when a create stops before its rename: no SKILL.md, and at most that write's temp file.
     A link, and a folder holding anything else, are someone's and read as False."""
     try:
-        with opened_subdir_nofollow(service.root, slug) as folder, dir_scandir(folder) as entries:
+        with opened_subdir_nofollow(folders.root, _folder_name(slug)) as folder, dir_scandir(folder) as entries:
             return all(_is_skill_write_temp(entry.name) and entry.is_file(follow_symlinks=False) for entry in entries)
     except (FileNotFoundError, NotADirectoryError):
         return False
@@ -315,7 +325,7 @@ def _left_by_a_crashed_create(service: SkillService, slug: str) -> bool:
         raise
 
 
-def adapt(*, service: SkillService, slug: str, form: AdaptedForm, body: str) -> Skill:
+def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form: AdaptedForm, body: str) -> Skill:
     """Write the person's version of the Factory built-in ``slug``: the package's
     frontmatter with ``body`` and the two adaptation keys, into the store's folder for the
     name, creating it when absent. A folder a crashed create left (_left_by_a_crashed_create)
@@ -331,7 +341,7 @@ def adapt(*, service: SkillService, slug: str, form: AdaptedForm, body: str) -> 
         if refusal is not None:
             raise ThinHeaderMissing(refusal)
     exists = os.path.lexists(service._skill_entry(slug))
-    if exists and _left_by_a_crashed_create(service, slug):
+    if exists and _left_by_a_crashed_create(folders, slug):
         service.discard_incomplete_skill(slug)
         exists = False
     settings: dict[str, str] = {}
@@ -342,37 +352,39 @@ def adapt(*, service: SkillService, slug: str, form: AdaptedForm, body: str) -> 
             raise AdaptationConflict(already_replaces(slug)) from exc
         service._refuse_unless_changeable(current)
         # A folder that is another name's, through a link, isn't this name's package.
-        if current.name != slug or not is_builtin_as_shipped(service, current):
+        if current.name != slug or not is_builtin_as_shipped(service, current, folders=folders):
             raise AdaptationConflict(already_replaces(slug))
         settings = {key: current.metadata[key] for key in (META_ENABLED, META_PROJECTS) if key in current.metadata}
-    package = _package(service=service, slug=slug)
+    package = _package(folders=folders, slug=slug)
     skill = package.skill.model_copy(deep=True)
     skill.name = slug
     skill.instructions = body
     skill.metadata = {**skill.metadata, **settings, ADAPTED_FROM: package.source, ADAPTED_FORM: form.value}
     service._stamp_creator(skill.metadata)
     try:
-        _write_with_starting_text(service=service, slug=slug, skill=skill, package=package, create=not exists)
+        _write_with_starting_text(
+            service=service, folders=folders, slug=slug, skill=skill, package=package, create=not exists,
+        )
     except FileExistsError as exc:
         raise AdaptationConflict(already_replaces(slug)) from exc
     return service.get_skill(slug)
 
 
-def keep_mine(*, service: SkillService, slug: str) -> Skill:
+def keep_mine(*, service: SkillService, folders: SkillStoreFolders, slug: str) -> Skill:
     """Record that the person's version of ``slug`` answers the built-in shipped now:
     ``adapted_from`` moves to the current fingerprint, and a copy edited before Adapt gets
     its form. The body is written back as it reads."""
     _require_factory_name(slug)
     service._refuse_if_reserved(slug)
-    skill, adaptation = _adapted(service=service, slug=slug)
+    skill, adaptation = _adapted(service=service, folders=folders, slug=slug)
     service._refuse_unless_changeable(skill)
-    package = _package(service=service, slug=slug)
+    package = _package(folders=folders, slug=slug)
     skill.metadata = {**skill.metadata, ADAPTED_FROM: package.source, ADAPTED_FORM: adaptation.form.value}
-    _write_with_starting_text(service=service, slug=slug, skill=skill, package=package)
+    _write_with_starting_text(service=service, folders=folders, slug=slug, skill=skill, package=package)
     return service.get_skill(slug)
 
 
-def reset(*, service: SkillService, slug: str) -> Skill:
+def reset(*, service: SkillService, folders: SkillStoreFolders, slug: str) -> Skill:
     """Put the packaged built-in back in the store's folder for ``slug`` in place of the
     skill there, which may be one the person wrote before the name was a built-in, and then
     drop the starting text, so a failed restore leaves it for the update view. Refused when
@@ -386,11 +398,11 @@ def reset(*, service: SkillService, slug: str) -> Skill:
     except SkillNotFoundError:
         current = None  # a folder with no SKILL.md the store can parse: Reset replaces it all the same
     service._refuse_unless_changeable(current)
-    if current is not None and current.name == slug and is_builtin_as_shipped(service, current):
+    if current is not None and current.name == slug and is_builtin_as_shipped(service, current, folders=folders):
         raise AdaptationConflict(NOT_ADAPTED)
-    package = _package(service=service, slug=slug)
-    _restore_package(service=service, slug=slug, package=package)
-    _forget_starting_text(service=service, slug=slug)
+    package = _package(folders=folders, slug=slug)
+    _restore_package(folders=folders, slug=slug, package=package)
+    _forget_starting_text(folders=folders, slug=slug)
     restored = service.get_skill(slug)
     if service._link_projects:
         # A skill the person wrote under the name may have been linked into projects;
@@ -408,14 +420,14 @@ def _diff_lines(text: str) -> list[str]:
     return [line + "\n" for line in text.removesuffix("\n").split("\n")]
 
 
-def builtin_update(*, service: SkillService, slug: str) -> BuiltinUpdate:
+def builtin_update(*, service: SkillService, folders: SkillStoreFolders, slug: str) -> BuiltinUpdate:
     """The built-in's change since the person's version of ``slug`` started from it."""
     _require_factory_name(slug)
-    _skill, adaptation = _adapted(service=service, slug=slug)
-    current = _package(service=service, slug=slug).content.decode("utf-8")
+    _skill, adaptation = _adapted(service=service, folders=folders, slug=slug)
+    current = _package(folders=folders, slug=slug).content.decode("utf-8")
     start = (
         None if adaptation.adapted_from is None
-        else _starting_text(service=service, slug=slug, source=adaptation.adapted_from)
+        else _starting_text(folders=folders, slug=slug, source=adaptation.adapted_from)
     )
     if start is None:
         return BuiltinUpdate(diff=None, current=current)
@@ -423,59 +435,54 @@ def builtin_update(*, service: SkillService, slug: str) -> BuiltinUpdate:
     return BuiltinUpdate(diff="".join(diff), current=current)
 
 
-def _restore_package(*, service: SkillService, slug: str, package: _Package) -> None:
+def _restore_package(*, folders: SkillStoreFolders, slug: str, package: _Package) -> None:
     """The packaged folder's contents in the store's folder, exactly: every entry but a
     regular SKILL.md and anton's usage sidecar goes, then SKILL.md is replaced in one atomic
     write, as the seeding update writes it (SkillService._refresh_builtin_skill)."""
-    mode = stat.S_IMODE((service.builtin_skills_dir / slug / SKILL_FILE).stat().st_mode)
-    with opened_subdir_nofollow(service.root, slug) as folder:
+    mode = stat.S_IMODE((folders.packaged / _folder_name(slug) / SKILL_FILE).stat().st_mode)
+    with opened_subdir_nofollow(folders.root, _folder_name(slug)) as folder:
         _remove_entries(folder, _extra_entries(folder))
         dir_atomic_write(folder, SKILL_FILE, content=package.content, mode=mode)
 
 
-def _starting_texts_root(service: SkillService) -> Path:
-    """The folder beside the skills store that keeps each adapted skill's starting text,
-    scoped as the store is: beside the store's own root, so the two never disagree."""
-    return scoped_storage_root(service.root.parent / "skill-bases", service._scope, store="skill-bases")
-
-
 def _write_with_starting_text(
-    *, service: SkillService, slug: str, skill: Skill, package: _Package, create: bool = False,
+    *, service: SkillService, folders: SkillStoreFolders, slug: str, skill: Skill, package: _Package,
+    create: bool = False,
 ) -> None:
     """Keep the shipped SKILL.md as ``slug``'s starting text, write ``skill``, and only then
     drop every older starting text. When the skill write fails, the new text goes again if
     this call created it, so the texts stay as they were."""
-    kept = _keep_starting_text(service=service, slug=slug, package=package)
+    kept = _keep_starting_text(folders=folders, slug=slug, package=package)
     try:
         service._write(skill, create=create, directory_slug=slug)
     except Exception:
         if kept.created:
             # A text left behind is harmless: the next write that keeps one drops it.
             with contextlib.suppress(OSError):
-                _drop_starting_text(service=service, slug=slug, name=kept.name)
+                _drop_starting_text(folders=folders, slug=slug, name=kept.name)
         raise
-    _prune_starting_texts(service=service, slug=slug, keep=kept.name)
+    _prune_starting_texts(folders=folders, slug=slug, keep=kept.name)
 
 
-def _keep_starting_text(*, service: SkillService, slug: str, package: _Package) -> _KeptText:
+def _keep_starting_text(*, folders: SkillStoreFolders, slug: str, package: _Package) -> _KeptText:
     """Write the shipped SKILL.md as a starting text of ``slug``, named by its fingerprint."""
-    root = _starting_texts_root(service)
+    root = folders.starting_texts
     name = package.source.removeprefix(SOURCE_PREFIX) + ".md"
     root.mkdir(parents=True, exist_ok=True)
-    with opened_subdir_nofollow(root, slug, create=True) as folder:
+    with opened_subdir_nofollow(root, _folder_name(slug), create=True) as folder:
         created = not dir_exists(folder, name)
         dir_atomic_write(folder, name, content=package.content)
     return _KeptText(name=name, created=created)
 
 
-def _drop_starting_text(*, service: SkillService, slug: str, name: str) -> None:
-    with opened_subdir_nofollow(_starting_texts_root(service), slug) as folder:
+def _drop_starting_text(*, folders: SkillStoreFolders, slug: str, name: str) -> None:
+    with opened_subdir_nofollow(folders.starting_texts, _folder_name(slug)) as folder:
         dir_unlink(folder, name)
 
 
-def _prune_starting_texts(*, service: SkillService, slug: str, keep: str) -> None:
+def _prune_starting_texts(*, folders: SkillStoreFolders, slug: str, keep: str) -> None:
     """Drop every starting text of ``slug`` but ``keep``."""
-    with opened_subdir_nofollow(_starting_texts_root(service), slug) as folder:
+    with opened_subdir_nofollow(folders.starting_texts, _folder_name(slug)) as folder:
         with dir_scandir(folder) as entries:
             older = [
                 _Entry(name=entry.name, is_dir=entry.is_dir(follow_symlinks=False))
@@ -485,14 +492,14 @@ def _prune_starting_texts(*, service: SkillService, slug: str, keep: str) -> Non
         _remove_entries(folder, older)
 
 
-def _starting_text(*, service: SkillService, slug: str, source: str) -> str | None:
+def _starting_text(*, folders: SkillStoreFolders, slug: str, source: str) -> str | None:
     """The starting text kept for ``source``, or None when none is kept for it. Only a
     missing file or folder reads as none; any other read error raises."""
     fingerprint = source.removeprefix(SOURCE_PREFIX)
     if not _FINGERPRINT.fullmatch(fingerprint):
         return None  # names no file this module writes, such as a path out of the folder
     try:
-        with opened_subdir_nofollow(_starting_texts_root(service), slug) as folder:
+        with opened_subdir_nofollow(folders.starting_texts, _folder_name(slug)) as folder:
             fd = dir_open(folder, fingerprint + ".md", os.O_RDONLY | O_NOFOLLOW)
             with os.fdopen(fd, "rb") as handle:
                 content = handle.read()
@@ -501,10 +508,10 @@ def _starting_text(*, service: SkillService, slug: str, source: str) -> str | No
     return content.decode("utf-8")
 
 
-def _forget_starting_text(*, service: SkillService, slug: str) -> None:
+def _forget_starting_text(*, folders: SkillStoreFolders, slug: str) -> None:
     """Drop ``slug``'s starting text. Nothing kept is nothing to drop; any other error raises."""
     try:
-        with pinned_dir(_starting_texts_root(service), nofollow_base=True) as root:
-            dir_rmtree(root, slug)
+        with pinned_dir(folders.starting_texts, nofollow_base=True) as root:
+            dir_rmtree(root, _folder_name(slug))
     except FileNotFoundError:
         return

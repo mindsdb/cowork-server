@@ -152,7 +152,7 @@ async def test_the_snapshot_answers_the_newest_seq_and_the_epoch(stream_server):
     today = body.pop("today")
     assert body == {
         "as_of_seq": seqs[-1], "epoch": stream_position(db_uri=stream_server.db_uri).epoch,
-        "open_asks": [], "recent_expired_asks": [], "recent_restarted_asks": [], "recent_rule_saves": [],
+        "open_asks": [], "recent_expired_asks": [], "recent_restarted_asks": [], "recent_rule_saves": [], "recent_change_cards": [],
         "sessions": [], "work_items": [], "unread": [], "session_costs": [],
     }
     assert datetime.fromisoformat(today.pop("since")) in {first_midnight, last_midnight}

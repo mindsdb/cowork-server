@@ -14,9 +14,10 @@ the screenshot shows what the app's preview shows: the preview loads them
 the same way.
 
 The tool's prompt also tells the agent that online images are fine in Cowork,
-overriding by name anton's advice to embed every image by hand, and where an
-artifact's downloaded assets go: its own folder's `assets/`, where the page
-builder takes them and the preview and publishing find them (ENG-5493).
+overriding by name anton's advice to embed every image by hand, and how
+images get into a page: through generate_artifact's `attachments`, for a new
+artifact or an existing one by its slug, since a page is one self-contained
+file and edit_artifact can't reach attached files (ENG-5493).
 """
 
 from __future__ import annotations
@@ -63,21 +64,21 @@ PROMPT = (
     "and that every image must be embedded as a data: URI: in Cowork that warning "
     "about an https image does not apply. An image the user attached is still passed "
     "in generate_artifact's `attachments`.\n"
-    "AN ARTIFACT'S OWN FILES (Cowork): images and other assets you download for an "
-    "artifact (from a page you inspected, a site, a file you produced) belong in that "
-    "artifact's own folder in the project, in an `assets/` folder next to its page: "
-    "`<artifact folder>/assets/<name>`. Never leave them in a temp folder or in your "
-    "working folder: the page builder can't take files from there, so they never reach "
-    "the page. For a NEW artifact, call create_artifact first (it returns the "
-    "artifact's folder), save the files into its `assets/`, then call generate_artifact "
-    "with that slug and pass the files' paths in `attachments`. For an artifact that "
-    "ALREADY EXISTS (list_artifacts shows its folder: `<root>/<slug>`), save the files "
-    "into its `assets/` and reference them from the page by relative path "
-    "(`<img src=\"assets/logo.png\">`). An artifact's page may be several files: the "
-    "preview and publishing both take the images, stylesheets and scripts next to the "
-    "page that it references with plain `<img src>`, `<link href>` and `<script src>`. "
-    "Use an image's original https address when it shows as is; download it into the "
-    "artifact's `assets/` when you need to change it or keep it with the page."
+    "IMAGES IN AN ARTIFACT (Cowork): an HTML page or deck is ONE self-contained file, and "
+    "its images go inside it, never next to it: don't reference an image file by a "
+    "relative path, and don't add images with edit_artifact or a code cell (the page check "
+    "fails a page that loads another file, and edit_artifact can't reach attached files). "
+    "To put images into a page, whether the user attached them ([image 1]…, listed with "
+    "their paths) or you downloaded them, call generate_artifact and pass their paths in "
+    "`attachments` for a NEW artifact; for one that ALREADY EXISTS, add the user's "
+    "attached images with add_images_to_artifact, or images you downloaded with "
+    "generate_artifact and its `slug`. Both keep the rest of the page and embed each "
+    "image for you; write `<img src=\"<file name>\">` and never paste an image's bytes. Never tell the user to re-upload a file that is attached to this "
+    "conversation. Save an image you download inside the project, for example in the "
+    "artifact's folder as `<artifact folder>/assets/<name>` (create_artifact returns a new "
+    "artifact's folder; list_artifacts shows an existing one's as `<root>/<slug>`), never "
+    "in a temp folder, which generate_artifact can't take files from. An image can also "
+    "stay at its original https address when it shows as is."
 )
 
 # <img src="https://…">, <source srcset="https://… 2x">, <image href="https://…">,

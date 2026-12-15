@@ -34,8 +34,9 @@ from cowork.factory.ask_broker import (
     queues_inbox_answers,
 )
 from cowork.factory.ask_records import (
-    NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, proposal_of, terminal_reason,
+    NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
 )
+from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.library_contracts import ANALYSIS_KINDS
@@ -47,8 +48,8 @@ from cowork.factory.permission_contracts import AgentFolder, EnginePermission, e
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
-    INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, AnswerCursor, AnsweredAsk, AnswerHistory, AnswerHistoryQuery, FactoryState,
-    LatestPage, SnapshotSessionRow, SnapshotWorkItem,
+    INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, RECENT_CHANGE_CARDS_LIMIT, AnswerCursor, AnsweredAsk, AnswerHistory,
+    AnswerHistoryQuery, ChangeCard, FactoryState, LatestPage, SnapshotSessionRow, SnapshotWorkItem,
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
@@ -59,6 +60,10 @@ from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
+
+
+#: The kinds of open ask the snapshot lists only to their owner.
+OWNER_ONLY_ASK_KINDS = ("rule_proposal", "memory_change", "work_item_change", "coordinator_replace", "coordinator_restart")
 
 
 def _asks_with_agent_name():
@@ -261,6 +266,31 @@ def _recent_rule_saves(*, session: Session, owner: str | None, now: datetime) ->
     return [_closed_ask(row=row, name=name) for row, name in saved if row.ask_id not in blocked]
 
 
+def _recent_change_cards(*, session: Session, owner: str | None, now: datetime) -> list[ChangeCard]:
+    if owner is None:
+        return []
+    answered = [
+        (row, name, [WorkItemChange.model_validate(data) for data in row.changes])
+        for row, name in session.exec(_asks_with_agent_name().where(
+            AskRow.user_id == owner, AskRow.kind == "work_item_change", AskRow.state == "answered",
+        ).order_by(col(AskRow.answered_at).desc(), col(AskRow.opened_seq).desc()))
+    ]
+    current = current_work_items(session=session, work_item_ids={
+        change.work_item_id for _, _, changes in answered for change in changes if change.outcome == "applied"
+    })
+    since = now - timedelta(hours=24)
+    cards: list[ChangeCard] = []
+    for row, name, changes in answered:
+        if not any(change.outcome in ("applied", "refused") for change in changes):
+            continue
+        available = undo_available(changes=changes, current=current)
+        if row.answered_at is not None and row.answered_at >= since or available:
+            cards.append(_closed_ask(row=row, name=name, model=ChangeCard, undo_available=available))
+        if len(cards) == RECENT_CHANGE_CARDS_LIMIT:
+            break
+    return cards
+
+
 class _AskSettings:
     """What one snapshot reads for its next-agent asks' permission lines: each Code Project's mode and folders,
     once per Project. A Project whose stored settings fail validation gives all its asks None. A folder the
@@ -382,7 +412,7 @@ def _open_asks(
         for row, name in session.exec(
             _asks_with_agent_name().where(
                 AskRow.state == "open",
-                or_(col(AskRow.kind).not_in(("rule_proposal", "memory_change", "coordinator_replace", "coordinator_restart")), AskRow.user_id == owner),
+                or_(col(AskRow.kind).not_in(OWNER_ONLY_ASK_KINDS), AskRow.user_id == owner),
             ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]
@@ -545,6 +575,7 @@ def _read_snapshot(
             as_of_seq=position.last_seq, epoch=position.epoch,
             open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
             recent_rule_saves=_recent_rule_saves(session=session, owner=owner_user_id, now=now),
+            recent_change_cards=_recent_change_cards(session=session, owner=owner_user_id, now=now),
             recent_expired_asks=_recent_expired_asks(session=session, owner=owner_user_id),
             recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
             sessions=[

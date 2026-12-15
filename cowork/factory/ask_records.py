@@ -6,7 +6,10 @@ from typing import Literal, Self, get_args
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
-from cowork.factory.contract import ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness
+from cowork.factory.contract import (
+    ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness, WorkItemChangeOutcome,
+    WorkItemChangeRefusal,
+)
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
@@ -231,13 +234,30 @@ class MemoryChange(BaseModel):
         return self
 
 
+WorkItemChangeAction = Literal["set_kind", "set_priority", "combine", "split"]
+
+
 class WorkItemChange(BaseModel):
-    action: Literal["set_kind", "set_priority", "combine", "split"]
+    """One row of a coordinator's change card (``cowork.factory.change_proposals``). The answer fills ``outcome``,
+    ``refusal``, ``before`` and ``undo`` (``cowork.factory.change_decisions``); an open card's rows hold none."""
+
+    action: WorkItemChangeAction
     work_item_id: str
     target_id: str | None = None
     value: int | WorkKind | None = None
     reason: str
     selected: bool
+    #: The work item's title, and the combine target's, when the coordinator proposed the row.
+    title: str | None = None
+    target_title: str | None = None
+    outcome: WorkItemChangeOutcome | None = None
+    #: Set on a ``refused`` row only.
+    refusal: WorkItemChangeRefusal | None = None
+    #: The field's value before the apply, which Undo sends back through the work item PATCH: a priority, or a
+    #: kind of work, None for a work item that had no kind. None on a row that didn't apply.
+    before: int | WorkKind | None = None
+    #: Whether the applied row offers Undo: a priority row, and a kind row whose apply left the kind unfixed.
+    undo: bool = False
 
 
 #: The agents that call ``pr_create_draft``, as a draft PR ask names its asker. ``cowork.factory.draft_prs``'s

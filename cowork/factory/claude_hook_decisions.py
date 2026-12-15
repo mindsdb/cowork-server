@@ -7,7 +7,7 @@ answers added for a question.
 
 from __future__ import annotations
 
-from typing import Literal, Self
+from typing import Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 
@@ -21,8 +21,12 @@ GoMode = Literal["default", "acceptEdits"]
 #: What Keep planning tells the agent when the person added no input.
 KEEP_PLANNING = "Keep planning: the user did not approve this plan."
 
+#: The tool a Claude Code agent asks its questions with, and the summary its question's ask stores. cowork's
+#: src/shared/factory-contract.ts mirrors it as ``CLAUDE_QUESTION_TOOL``.
+QUESTION_TOOL: Final = "AskUserQuestion"
+
 #: The two tools whose dialog an Inbox answer completes.
-DIALOG_TOOLS = frozenset({"AskUserQuestion", "ExitPlanMode"})
+DIALOG_TOOLS = frozenset({QUESTION_TOOL, "ExitPlanMode"})
 
 
 class _Output(BaseModel):
@@ -123,13 +127,8 @@ def _question_input(tool_input: dict[str, JsonValue]) -> AskUserQuestionInput | 
     return parsed
 
 
-def ask_questions(tool_input: dict[str, JsonValue]) -> list[AskQuestion] | None:
-    """The card's questions for an AskUserQuestion input, or None when the Inbox can't answer it.
-
-    Claude Code's own dialog always offers a typed answer beside the options."""
-    parsed = _question_input(tool_input)
-    if parsed is None:
-        return None
+def _card_questions(*, parsed: AskUserQuestionInput) -> list[AskQuestion]:
+    """Each question as the card shows it. Claude Code's own dialog always offers a typed answer beside the options."""
     return [
         AskQuestion(
             text=question.question, multi_select=question.multi_select, is_other=True,
@@ -137,6 +136,25 @@ def ask_questions(tool_input: dict[str, JsonValue]) -> list[AskQuestion] | None:
         )
         for question in parsed.questions
     ]
+
+
+def ask_questions(tool_input: dict[str, JsonValue]) -> list[AskQuestion] | None:
+    """The card's questions for an AskUserQuestion input, or None when the Inbox can't answer it."""
+    parsed = _question_input(tool_input)
+    if parsed is None:
+        return None
+    return _card_questions(parsed=parsed)
+
+
+def question_display(*, tool_input: dict[str, JsonValue]) -> list[AskQuestion]:
+    """Every question of an AskUserQuestion input as Claude Code sent it, for the card to show when only the tab can
+    answer it: a blank or repeated text, a repeated label and a multi-select label holding ", " included. An empty
+    list when the input isn't an AskUserQuestion's. Only ``ask_questions`` decides whether the Inbox answers it."""
+    try:
+        parsed = AskUserQuestionInput.model_validate(tool_input)
+    except ValidationError:
+        return []
+    return _card_questions(parsed=parsed)
 
 
 def plan_text(tool_input: dict[str, JsonValue]) -> str | None:

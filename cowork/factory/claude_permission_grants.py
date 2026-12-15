@@ -11,7 +11,7 @@ from cowork.coding.command_approvals import literal_command_prefix
 from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory.ask_answers import _INTERPRETER, PermissionAnswer, actionable_grant
 from cowork.factory.ask_records import Grant
-from cowork.factory.claude_hook_decisions import AddRules, AllowedRule, HookAnswer, PermissionDecision
+from cowork.factory.claude_hook_decisions import DIALOG_TOOLS, AddRules, AllowedRule, HookAnswer, PermissionDecision
 from cowork.factory.hook_inputs import PermissionRequest
 
 
@@ -168,7 +168,7 @@ def permission_grant(payload: PermissionRequest) -> Grant | None:
         if absolute == "/net" or absolute.startswith(("/net/", "//")):
             return None
         return Grant(type="other", tool_name=tool, paths=[path])
-    if tool in {"AskUserQuestion", "ExitPlanMode"} or not _text(tool):
+    if tool in DIALOG_TOOLS or not _text(tool):
         return None
     # An unfamiliar schema can carry a destination or operation in any
     # field. Only recognize inputs whose complete scope fits the Grant.

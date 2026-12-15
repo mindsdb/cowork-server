@@ -19,13 +19,16 @@ _HARD_BREAK = "  "
 _CHUNK_CHARS = 16 * 1024
 _LINE_END = re.compile(r"\r\n|[\r\n]")
 
-_HIDDEN = re.compile(
-    "["
-    "\x00-\x08\x0b-\x1f\x7f-\x9f"  # control characters, keeping tab and newline
-    "؜‎‏‪-‮⁦-⁩"  # bidi marks, embeddings, overrides and isolates
-    "\U000e0000-\U000e007f"  # Unicode tag characters
-    "]"
-)
+#: What _HIDDEN removes, as code points: the control characters but tab and
+#: newline, the bidi marks, embeddings, overrides and isolates, and the Unicode
+#: tag characters. Listing them leaves no range in the pattern to read as a
+#: wider one.
+HIDDEN_CODE_POINTS: frozenset[int] = frozenset((
+    *range(0x00, 0x09), *range(0x0B, 0x20), *range(0x7F, 0xA0),
+    0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A),
+    *range(0xE0000, 0xE0080),
+))
+_HIDDEN = re.compile("[" + "".join(re.escape(chr(point)) for point in sorted(HIDDEN_CODE_POINTS)) + "]")
 
 
 def strip_hidden_characters(*, text: str) -> str:

@@ -217,6 +217,18 @@ class TodayTotals(BaseModel):
     working_seconds: float = 0
 
 
+#: The most answered change cards ``FactoryState.recent_change_cards`` lists.
+RECENT_CHANGE_CARDS_LIMIT = 20
+
+
+class ChangeCard(OpenAsk):
+    """An answered change card, with each row's result in ``changes``."""
+
+    #: The indexes of the applied rows whose Undo the window offers: each row's field still holds the value the
+    #: apply set. A field changed since, or a kind the apply fixed, offers none.
+    undo_available: list[int]
+
+
 class FactoryState(BaseModel):
     """The snapshot a consumer loads before it subscribes to the stream."""
 
@@ -230,6 +242,10 @@ class FactoryState(BaseModel):
     open_asks: list[OpenAsk] = Field(default_factory=list)
     #: Today’s saved rule cards whose effective slot versions can still be undone.
     recent_rule_saves: list[OpenAsk] = Field(default_factory=list)
+    #: The signed-in owner's answered change cards with an applied or refused row, newest answer first, at most
+    #: ``RECENT_CHANGE_CARDS_LIMIT``: each card answered in the last 24 hours, and each older one with an Undo
+    #: still available.
+    recent_change_cards: list[ChangeCard] = Field(default_factory=list)
     #: The signed-in owner's last 50 expired asks whose card closes to one row,
     #: newest first: MCP questions, a Codex engine's approvals and questions,
     #: and an Anton agent's questions and approval cards.
