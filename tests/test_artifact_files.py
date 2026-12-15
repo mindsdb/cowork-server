@@ -17,6 +17,7 @@ from draft_host_support import reviewed_and_read
 from fastapi import HTTPException
 
 from cowork.api.v1.endpoints import artifact_workspace as workspace_ep
+from cowork.services.artifact_bundle import is_draft_path, serves_as_bundle
 from cowork.common.paths import PinnedDir, pinned_dir
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.schemas.artifact_export import OmittedReason
@@ -817,16 +818,24 @@ async def test_a_top_level_housekeeping_name_inside_a_subfolder_is_content(
     content.parent.mkdir(parents=True)
     content.write_text("content", encoding="utf-8")
 
-    served = await _serve_draft(
-        monkeypatch=monkeypatch, source=source, folder=folder, rel_path=rel_path
-    )
     with pinned_dir(folder) as pinned:
         read = read_artifact_file(
             folder=pinned, parts=tuple(rel_path.split("/")), max_bytes=1024
         )
-
-    assert await served_body(served) == b"content"
     assert read == b"content"
+
+    page = ArtifactMetadata.model_validate({"type": "html-app"})
+    if serves_as_bundle(page) and not is_draft_path(rel_path):
+        # A page's folder serves its bundle only (ENG-5509): a type off
+        # anton's allowlist, such as a .log, is never served, at any depth.
+        with pytest.raises(HTTPException) as error:
+            await _serve_draft(monkeypatch=monkeypatch, source=source, folder=folder, rel_path=rel_path)
+        assert error.value.status_code == 404
+        return
+    served = await _serve_draft(
+        monkeypatch=monkeypatch, source=source, folder=folder, rel_path=rel_path
+    )
+    assert await served_body(served) == b"content"
 
 
 async def test_the_drafts_route_answers_404_for_a_hard_linked_file(

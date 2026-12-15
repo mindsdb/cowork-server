@@ -130,8 +130,10 @@ class FakeAnton:
         self.answer_calls.append(dict(message=message, llm=llm, **context))
         return await self.answer(message)
 
-    async def run_quick_edit(self, folder, message, *, kind, llm, checker, history=None, on_progress=None, max_fix_rounds=2):
-        self.edit_calls.append(dict(folder=folder, message=message, kind=kind, llm=llm, history=history))
+    async def run_quick_edit(self, folder, message, *, kind, llm, checker, history=None, on_progress=None, max_fix_rounds=2,
+                             multi_file=None):
+        self.edit_calls.append(dict(folder=folder, message=message, kind=kind, llm=llm, history=history,
+                                    multi_file=multi_file))
         return await self.edit(folder, checker, on_progress)
 
     def api(self) -> AntonQuickEdit:
@@ -315,6 +317,25 @@ def test_an_applied_edit_streams_route_progress_check_and_saves_one_revision(cli
     # The lock and the check are gone.
     assert not quick_edit_service.quick_edit_locks._held
     assert not preview_checks._pending
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_multi_file_switch_reaches_the_quick_editor(client, fake_anton, artifact, monkeypatch, on):
+    """COWORK_MULTI_FILE_ARTIFACTS (ENG-5509) goes to anton's run_quick_edit
+    as ``multi_file``; off, the keyword isn't sent at all."""
+    folder, metadata, artifact_id = artifact
+    initial = current_source(folder, metadata, artifact_id)["revision"]
+    monkeypatch.setenv("COWORK_MULTI_FILE_ARTIFACTS", "true" if on else "false")
+    get_app_settings.cache_clear()
+
+    async def edit(folder, checker, on_progress):
+        return QuickEditResult("no_change", [], "Nothing to change.")
+
+    fake_anton.edit = edit
+    response = post(client, artifact_id, expectedRevisionId=initial["id"])
+
+    assert response.status_code == 200, response.text
+    assert fake_anton.edit_calls[0]["multi_file"] is (True if on else None)
 
 
 def test_a_failed_preview_answer_reaches_done_with_its_findings(client, fake_anton, artifact):
@@ -1082,7 +1103,12 @@ def test_undo_restores_every_file_and_removes_created_ones(client, fake_anton, f
     assert again.status_code == 409 and again.json()["detail"]["reason"] == "already_undone"
 
 
-def test_undo_of_an_edit_that_left_the_source_alone_records_no_revision(client, fake_anton, fullstack):
+def test_undo_of_an_edit_that_left_the_source_alone_records_no_revision(client, fake_anton, fullstack, monkeypatch):
+    """Without the bundle (an anton before ENG-5509) a script-only edit and
+    its undo leave the page's history alone."""
+    from cowork.services import artifact_bundle
+
+    monkeypatch.setattr(artifact_bundle, "bundle_api", lambda: None)
     folder, metadata, artifact_id = fullstack
 
     async def edit(f, checker, on_progress):
@@ -1102,12 +1128,39 @@ def test_undo_of_an_edit_that_left_the_source_alone_records_no_revision(client, 
     assert len(list_revisions(folder)) == revisions
 
 
+def test_a_script_only_edit_of_a_multi_file_page_and_its_undo_are_revisions(client, fake_anton, fullstack):
+    """ENG-5509: the page's bundle is versioned, so changing only its script
+    is a revision, and so is putting it back."""
+    pytest.importorskip("anton.core.artifacts.bundle")
+    folder, metadata, artifact_id = fullstack
+    initial = current_source(folder, metadata, artifact_id)["revision"]
+
+    async def edit(f, checker, on_progress):
+        (f / "app.js").write_text("render('blue');\n", encoding="utf-8")
+        return QuickEditResult("applied", ["app.js"], "Script only.")
+
+    fake_anton.edit = edit
+    done = events_of(post(client, artifact_id).text)[-1][1]
+    assert done["revisionId"] is not None and done["previousRevisionId"] == initial["id"]
+
+    response = undo(client, artifact_id, done["editId"], expectedRevisionId=done["revisionId"])
+
+    assert response.status_code == 200, response.text
+    restored = response.json()["revision"]
+    assert restored["summary"] == "Undid quick edit"
+    assert restored["bundleHash"] == initial["bundleHash"]
+    assert (folder / "app.js").read_text() == "render('black');\n"
+
+
 def test_undo_refuses_when_a_file_changed_since_and_changes_nothing(client, fake_anton, fullstack):
     folder, metadata, artifact_id = fullstack
     done = _apply(client, fake_anton, folder, artifact_id)
     (folder / "app.js").write_text("render('green');\n", encoding="utf-8")  # a later edit
+    # The head the viewer shows now: on a multi-file page (ENG-5509) the
+    # later script edit is a revision of its own.
+    head = current_source(folder, metadata, artifact_id)["revision"]
 
-    response = undo(client, artifact_id, done["editId"], expectedRevisionId=done["revisionId"])
+    response = undo(client, artifact_id, done["editId"], expectedRevisionId=head["id"])
 
     assert response.status_code == 409
     assert response.json()["detail"]["reason"] == "files_changed"
