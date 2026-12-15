@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
 from threading import Event
-from time import perf_counter
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,6 +25,7 @@ from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, start_work_item
 from cowork.server import create_app
 from tests._launch_handoff import TOKEN
+from tests.factory._snapshot_budget import time_window
 
 
 @pytest.fixture
@@ -91,27 +91,28 @@ def test_broker_openings_answers_and_withdrawals_reach_the_same_snapshot(client,
     starting, = _snapshot(client=client)["sessions"]
     assert (starting["name"], starting["state"], starting["group"]) == ("Start work", "starting", "working")
 
-    started = perf_counter()
-    turn = append_event(db_uri=uri, event=_turn(scope=scope))
-    state = _snapshot(client=client)
-    hook_elapsed = perf_counter() - started
+    turn, state, hook = time_window(
+        write=lambda: append_event(db_uri=uri, event=_turn(scope=scope)), read=lambda: _snapshot(client=client),
+    )
     working, = state["sessions"]
     assert (state["as_of_seq"], working["state"], working["watch_level"]) == (turn.row.seq, "working", "full")
     assert working["line_code"] == "working" and working["last_signal_at"]
-    record_property("hook_to_snapshot_seconds", hook_elapsed)
-    assert hook_elapsed < 1
+    for name, value in hook.properties(name="hook_to_snapshot").items():
+        record_property(name, value)
+    assert hook.seconds < 1, hook.describe()
 
-    started = perf_counter()
-    _open_ask(broker=broker, scope=scope, ask_id="allow", kind="permission",
-              summary="Run the unit tests?", grant=Grant(type="command", command="make test"))
-    state = _snapshot(client=client)
-    ask_elapsed = perf_counter() - started
+    _, state, ask = time_window(
+        write=lambda: _open_ask(broker=broker, scope=scope, ask_id="allow", kind="permission",
+                                summary="Run the unit tests?", grant=Grant(type="command", command="make test")),
+        read=lambda: _snapshot(client=client),
+    )
     permission, = state["open_asks"]
     waiting, = state["sessions"]
     assert permission["opened_seq"] == state["as_of_seq"]
     assert (waiting["state"], waiting["group"], waiting["line_code"]) == ("needs_you", "needs_you", "needs_you")
-    record_property("permission_to_snapshot_seconds", ask_elapsed)
-    assert ask_elapsed < 1
+    for name, value in ask.properties(name="permission_to_snapshot").items():
+        record_property(name, value)
+    assert ask.seconds < 1, ask.describe()
 
     _open_ask(broker=broker, scope=scope, ask_id="suite", kind="question", summary="Which suite?")
     broker.answered_in_tab(ask_id="allow")
