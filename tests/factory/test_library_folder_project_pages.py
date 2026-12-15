@@ -5,7 +5,9 @@ Such a file becomes the project's page of its kind, unless the project already h
 a relaunch make no template page of a kind the folder already gave. So with the template pages first, each file
 lists beside its page as a source; with the folder first, each file is its kind's page, its version 1 by an outside
 writer. No project page ever goes to Archived, so a project keeps one page of each kind, and the Library folder
-rollback leaves the base the template pages it made, or none of a kind for its next go to make."""
+rollback leaves the base the template pages it made, or none of a kind for its next go to make. The project's current
+coordinator writes its Context, State and Log, the person's own file among them, and no agent writes the README or a
+source page."""
 
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,7 +26,7 @@ from tests.factory.test_factory_mcp import library_call
 from tests.factory.test_library_own_folder_files import _factory_alembic
 from tests.factory.test_library_project_folder import OWNER, _put
 from tests.factory.test_project_notes_template import TEMPLATE, api, registered, start_and_go  # noqa: F401
-from tests.factory.test_project_notes_write_read import coordinator, hooks
+from tests.factory.test_project_notes_write_read import coordinator, hooks, start_work_agent, today
 
 #: The person's own top-level files, one of each project page's kind, as a notes repository keeps them.
 FILES = {
@@ -200,38 +202,118 @@ def _row_path(*, db_uri: str, page_id: str) -> str:
         return session.get(LibraryPageRow, page_id).path
 
 
-async def test_the_coordinator_reads_the_persons_file_as_its_project_page_and_never_writes_it(
-    api, factory_home, factory_work_item_project, tmp_path,
+def _denied(factory_home) -> int:
+    return factory_home.rows(sql="SELECT count(*) FROM factory_events WHERE kind = 'security.denied'")[0][0]
+
+
+async def test_the_current_coordinator_keeps_the_persons_context_state_and_log_files_and_never_their_readme(
+    api, factory_home, factory_work_item_project, notes,
 ):
-    """The person saved a folder that holds a context.md and a log.md before the coordinator's go, so the files are
-    the project's Context and Log. The coordinator's ``project:context`` reads the person's file. Its Context save
-    and its Log entry each refuse with ``not_your_page`` and leave the file and the page as they were, so the
-    person's file stays theirs. State, which the go made from its template, takes the coordinator's save as
-    before."""
+    """The person saved a folder that holds a README.md, a context.md, a state.md and a log.md before the
+    coordinator's go, so the files are the project's four pages. The current coordinator reads Context and saves it
+    on the version it read, saves State, and adds a Log entry, and each lands in the person's own file as a version
+    by the coordinator, with no ``security.denied``: the Log entry goes on top, dated, under the file's ``# Log``
+    line. A Context save on a version older than the head refuses with ``base_version_stale``, and the README stays
+    the person's: the coordinator's save of it refuses with ``not_your_page`` and its file stays as it was."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
-    folder = tmp_path / "Team notes"
-    for name in ("context.md", "log.md"):
-        _put(folder=folder, path=name, body=FILES[name])
-    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
+    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(notes))
     async with api as client, hooks(factory_home) as mcp:
         coord = await coordinator(client, factory_home, project_id=project_id)
         context = await library_call(mcp, coord.token, "library_read", address="project:context")
-        refused = await library_call(mcp, coord.token, "library_write", kind="context", title="Context",
-                                     markdown="## Rules\n\n- The coordinator's rule.\n", base_version=context["version"])
-        entry = await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown="Closed it.")
+        rules = "# Context\n\n## Rules\n\n- Ship small PRs.\n"
+        kept = await library_call(mcp, coord.token, "library_write", kind="context", title="Context", markdown=rules,
+                                  base_version=context["version"])
+        stale = await library_call(mcp, coord.token, "library_write", kind="context", title="Context",
+                                   markdown="# Context\n\nAn older read.\n", base_version=context["version"])
         state = await library_call(mcp, coord.token, "library_read", address="project:state")
-        kept = await library_call(mcp, coord.token, "library_write", kind="state", title="State",
-                                  markdown="## Open work items\n", base_version=state["version"])
+        open_items = "# State\n\n## Open work items\n\n- The login flake.\n"
+        state_kept = await library_call(mcp, coord.token, "library_write", kind="state", title="State",
+                                        markdown=open_items, base_version=state["version"])
+        entry = await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown="Closed it.")
+        readme = await library_call(mcp, coord.token, "library_write", kind="readme", title="README",
+                                    markdown="# The coordinator's README\n")
 
-    assert context["markdown"] == FILES["context.md"].decode()
-    assert (refused, entry) == ("not_your_page", "not_your_page")
-    assert {name: (folder / name).read_bytes() for name in ("context.md", "log.md")} == {
-        "context.md": FILES["context.md"], "log.md": FILES["log.md"],
-    }
     listed = _pages(db_uri=db_uri, project_id=project_id, listed=True)
-    assert _versions(factory_home, listed["context"]) == [(1, "external", None)]
-    assert _versions(factory_home, listed["log"]) == [(1, "external", None)]
-    assert kept["version"] == 2
+    assert (context["page_id"], state["page_id"]) == (listed["context"], listed["state"])
+    assert kept == {"page_id": listed["context"], "version": 2, "concurrent_with": None}
+    assert stale == {"error": "base_version_stale", "head_version": 2, "page_id": listed["context"]}
+    assert state_kept == {"page_id": listed["state"], "version": 2, "concurrent_with": None}
+    assert entry == {"page_id": listed["log"], "version": 2, "concurrent_with": None}
+    assert readme == "not_your_page"
+    assert (notes / "context.md").read_text() == rules
+    assert (notes / "state.md").read_text() == open_items
+    assert (notes / "log.md").read_text() == (
+        f"# Log\n\n**{today()}** · Closed it.\n\n**2026-12-01** · Started the notes.\n"
+    )
+    assert (notes / "README.md").read_bytes() == FILES["README.md"]
+    for kind in ("context", "state", "log"):
+        assert _versions(factory_home, listed[kind]) == [(1, "external", None), (2, "session", coord.session_id)]
+    assert _versions(factory_home, listed["readme"]) == [(1, "external", None)]
+    assert _denied(factory_home) == 1
+
+
+async def test_a_persons_edit_between_the_coordinators_read_and_its_write_stays_in_their_file(
+    api, factory_home, factory_work_item_project, notes,
+):
+    """The coordinator reads the person's Context and Log files, and the person edits both in their editor before
+    the coordinator writes. The Context save on the version the coordinator read refuses with ``base_version_stale``
+    and leaves the person's edit in the file, which the coordinator's next read finds as the head. The Log entry keeps
+    the person's edit as its own version first and lands on top of it, so no word the person wrote is lost."""
+    db_uri, project_id = factory_home.db_uri, factory_work_item_project
+    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(notes))
+    async with api as client, hooks(factory_home) as mcp:
+        coord = await coordinator(client, factory_home, project_id=project_id)
+        context = await library_call(mcp, coord.token, "library_read", address="project:context")
+        log = await library_call(mcp, coord.token, "library_read", address="project:log")
+        (notes / "context.md").write_text("# Context\n\nThe person's own rule.\n")
+        (notes / "log.md").write_text("# Log\n\nThe person's own entry.\n")
+        stale = await library_call(mcp, coord.token, "library_write", kind="context", title="Context",
+                                   markdown="# Context\n\nThe coordinator's rule.\n", base_version=context["version"])
+        entry = await library_call(mcp, coord.token, "library_write", kind="log", title="Log", markdown="Closed it.",
+                                   base_version=log["version"])
+        again = await library_call(mcp, coord.token, "library_read", address="project:context")
+
+    assert stale == {"error": "base_version_stale", "head_version": 2, "page_id": context["page_id"]}
+    assert (notes / "context.md").read_text() == "# Context\n\nThe person's own rule.\n"
+    assert (again["version"], again["markdown"]) == (2, "# Context\n\nThe person's own rule.\n")
+    assert entry == {"page_id": log["page_id"], "version": 3, "concurrent_with": None}
+    assert (notes / "log.md").read_text() == f"# Log\n\n**{today()}** · Closed it.\n\nThe person's own entry.\n"
+    assert [actor for _, actor, _ in _versions(factory_home, context["page_id"])] == ["external", "external"]
+    assert [actor for _, actor, _ in _versions(factory_home, log["page_id"])] == ["external", "external", "session"]
+
+
+async def test_no_agent_but_the_current_coordinator_writes_a_listed_page_and_none_writes_a_source(
+    api, factory_home, factory_work_item_project, notes,
+):
+    """A work item's agent can't write the person's Context, State or Log, by kind or by page id, and the coordinator
+    can't write a source page the listing made, so each refuses with ``not_your_page``, logs ``security.denied`` and
+    leaves the file as it was."""
+    db_uri, project_id = factory_home.db_uri, factory_work_item_project
+    _put(folder=notes, path="plans/retry.md", body=b"# Retry plan\n\nTwice.\n")
+    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(notes))
+    listed = _pages(db_uri=db_uri, project_id=project_id, listed=True)
+    async with api as client, hooks(factory_home) as mcp:
+        coord = await coordinator(client, factory_home, project_id=project_id)
+        builder = start_work_agent(factory_home, project_id=project_id)
+        refused = [
+            await library_call(mcp, builder, "library_write", kind="log", title="Log", markdown="Closed it."),
+            await library_call(mcp, builder, "library_write", kind="context", title="Context", markdown="# Mine\n",
+                               page_id=listed["context"], base_version=1),
+            await library_call(mcp, builder, "library_write", kind="findings", title="Mine", markdown="# Mine\n",
+                               page_id=listed["state"], base_version=1),
+            await library_call(mcp, coord.token, "library_write", kind="findings", title="Retry plan",
+                               markdown="# Mine\n", page_id=listed["plans/retry.md"], base_version=1),
+            await library_call(mcp, coord.token, "library_write", kind="source", title="Retry plan",
+                               markdown="# Mine\n", page_id=listed["plans/retry.md"], base_version=1),
+        ]
+
+    assert refused == ["not_your_page"] * 5
+    assert _denied(factory_home) == 5
+    for name, body in FILES.items():
+        assert (notes / name).read_bytes() == body
+    assert (notes / "plans/retry.md").read_bytes() == b"# Retry plan\n\nTwice.\n"
+    for page_id in listed.values():
+        assert _versions(factory_home, page_id) == [(1, "external", None)]
 
 
 async def test_the_coordinator_reads_the_persons_file_as_reference_data_and_cowork_s_page_as_before(

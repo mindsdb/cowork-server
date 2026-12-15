@@ -1341,11 +1341,14 @@ def _write_project_page(
 
     The page is the project's page of that kind, never one picked by writer,
     title or work item, and a ``page_id`` that names another page refuses
-    with ``not_your_page``. So does a page that a listing made from the
-    person's own file in the project's Library folder, such as a top-level
-    context.md, since no agent writes the person's file
-    (``list_folder_file_in_transaction``): the coordinator reads it and
-    leaves it as it is. A project with no page of that kind, as for a
+    with ``not_your_page``. That page may be a file a listing found in the
+    project's own Library folder, such as a top-level context.md
+    (``list_folder_file_in_transaction``): the save writes the file as any
+    save of a page does, keeping an edit made there since as its own version
+    first (``_keep_outside_edit_before_save``) and publishing over the file
+    only while a read right before the rename finds the bytes Cowork kept
+    (``publish_pending_page``), so the person's words are never lost. A
+    project with no page of that kind, as for a
     coordinator that started before Cowork made them, gets its missing pages
     in this write first, and the save lands on the new page's version 1, so
     it needs no ``base_version``. The page keeps its title and its empty
@@ -1392,9 +1395,6 @@ def _write_project_page(
             if page is None:
                 raise LibraryError("not_found")
         if page_id is not None and page_id != page.page_id:
-            raise LibraryError("not_your_page")
-        if page.file_origin == "folder":
-            # The person's own file in the project's Library folder, which no agent writes.
             raise LibraryError("not_your_page")
         if entry is not None:
             _keep_outside_edit_before_save(session=session, page=page, at=at)
