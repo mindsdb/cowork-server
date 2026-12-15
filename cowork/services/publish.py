@@ -37,6 +37,7 @@ from cowork.common.paths import cowork_home, pod_local_only
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
 from cowork.common.settings.app_settings import get_app_settings  # noqa: F401
+from cowork.services.artifact_bundle import multi_file_kwargs
 
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.schemas.artifact_access import (
@@ -122,6 +123,7 @@ if TYPE_CHECKING:
     from cowork.db.scoped import TenantScope
     from cowork.services.artifact_access import ArtifactRule
     from cowork.services.artifact_owner_choice import Narrowing
+    from cowork.services.artifact_rename import AntonTitles
 
 logger = logging.getLogger(__name__)
 
@@ -1968,6 +1970,40 @@ def _upload_access(effective_access: dict[str, Any], *, owner_save: bool) -> dic
     return access
 
 
+def _link_title_for_publish(
+    titles: AntonTitles, publish_target: Path, published_dir: Path, published_key: str, artifacts_base: Path, publish_url: str,
+) -> tuple[Path | None, str | None]:
+    """(artifact root, link title) to send with this publish; (None, None)
+    when no title goes out. The title is optional: a failed lookup never
+    fails the publish."""
+    from cowork.services.artifact_rename import artifact_link_title, artifact_root
+
+    if not titles.publish_takes_title or not is_mindshub_publish_url(publish_url):
+        return None, None
+    try:
+        root = artifact_root(publish_target, artifacts_base)
+        if root is None:
+            return None, None
+        return root, artifact_link_title(root, published_dir, published_key, artifacts_base)
+    except Exception:
+        logger.warning("Could not read the artifact's link title", exc_info=True)
+        return None, None
+
+
+def _send_link_title(titles: AntonTitles, report_id: str, title: str, **kwargs) -> bool:
+    """Best effort: the next rename, turn end or publish retries a failure.
+    Whether the title was sent."""
+    if titles.set_title is None:
+        return False
+    try:
+        # Runs holding the publication owner and the artifact lock: bound it.
+        titles.send(report_id, title, timeout=10, **kwargs)
+    except Exception:
+        logger.warning("Could not update the link title after a publish", exc_info=True)
+        return False
+    return True
+
+
 def publish_artifact(
     artifact: Path,
     *,
@@ -2192,6 +2228,14 @@ def publish_artifact(
                 )
                 raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE, remembered=True)
         canonical_artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+        from cowork.services.artifact_rename import anton_titles, artifact_name, link_title
+
+        # The artifact's name, sent once and compared after the upload: a
+        # rename while a long upload runs is sent right after it.
+        titles = anton_titles()
+        title_root, sent_title = _link_title_for_publish(
+            titles, publish_target, published_dir, published_key, artifacts_base, publish_url,
+        )
         datasource_vault = None
         if is_fullstack:
             if not canonical_artifact_key:
@@ -2306,6 +2350,8 @@ def publish_artifact(
                 md_tmp_dir.cleanup()
             raise
 
+        title_kwargs = {"title": sent_title} if titles.publish_takes_title else {}
+        title_kwargs |= multi_file_kwargs(publish)
         try:
             result = publish(
                 publish_source,
@@ -2331,6 +2377,7 @@ def publish_artifact(
                 previous_access=previous if isinstance(previous, dict) else None,
                 job_budget_s=job_budget_s,
                 on_job_accepted=on_job_accepted,
+                **title_kwargs,
             )
         except ArtifactOwnedByOtherUserError as exc:
             # Not a failure to log or wrap: the upload service holds this
@@ -2382,7 +2429,7 @@ def publish_artifact(
                 headline, advice = describe_minds_connection_error(exc)
                 raise PublishRejected(f"Publishing failed. {headline} {advice}") from exc
             # These texts come from the upload service or anton, never local paths.
-            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)):
+            if isinstance(exc, (StatePublishBlocked, PublishJobFailed, PublishJobTimeout)) or _is_bundle_refusal(exc):
                 raise PublishRejected(f"Publishing failed: {exc}") from exc
             raise RuntimeError(f"Publishing failed: {exc}") from exc
         finally:
@@ -2461,8 +2508,20 @@ def publish_artifact(
                 entry["password_hash"] = password_hash
             if app_secret.held_handoff() is not None:
                 entry["publisher_origin"] = publish_url
+            if sent_title is not None:
+                # The title the link was given, so a turn end skips an unchanged name.
+                entry["link_title"] = sent_title
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
+            if sent_title is not None:
+                # The page is known to be the artifact's own: re-read the name only.
+                current_title = link_title(artifact_name(title_root))
+                if current_title and current_title != sent_title and _send_link_title(
+                    titles, returned_report_id, current_title, artifact_key=canonical_artifact_key,
+                    api_key=api_key, publish_url=publish_url, ssl_verify=ssl_verify,
+                ):
+                    entry["link_title"] = current_title
+                    _write_published_map(published_json, published_map)
             if chosen is not None and owner_save:
                 record_owner_choice(
                     key=_rule_key(canonical_artifact_key, entry),
@@ -2545,6 +2604,17 @@ def publish_artifact(
         ).model_dump(by_alias=True, mode="json")
 
 
+def _is_bundle_refusal(exc: BaseException) -> bool:
+    """anton's refusal of a page whose bundle breaks a limit or rule
+    (``PublishBundleError``): its text is written for the person and names
+    no local path, so it is shown as is."""
+    try:
+        from anton.publisher import PublishBundleError
+    except ImportError:
+        return False
+    return isinstance(exc, PublishBundleError)
+
+
 def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
     """Recompute the md5 of the publish bundle for an artifact.
 
@@ -2589,7 +2659,7 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
         if is_fullstack:
             zipped, _included = _zip_fullstack(publish_source)
         else:
-            zipped = _zip_html(publish_source)
+            zipped = _zip_html(publish_source, **multi_file_kwargs(_zip_html))
     except MarkdownRenderBusy:
         raise
     except Exception:

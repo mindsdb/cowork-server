@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Annotated, Any, BinaryIO, NamedTuple
 from uuid import UUID
 
+from anton.core.artifacts import staging_contract as sc
 from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -86,6 +87,8 @@ from cowork.schemas.sharepoint import (
     SharePointImportResponse,
     SharePointSkippedItem,
 )
+from cowork.services.artifact_ownership import project_root_source
+from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifact_owner
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
@@ -102,6 +105,7 @@ from cowork.services.connectors.sharepoint import (
     SharePointErrorKind,
 )
 from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
+from cowork.services.upload_types import UnsupportedFileType, check_text, checked_upload
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
 from cowork.services.shared_resources import (
@@ -153,6 +157,14 @@ def _workspaces_private(scope: TenantScope) -> bool:
     )
 
 
+class ArtifactLocation(NamedTuple):
+    """An artifacts root (its parts below the project root) and the name of an
+    artifact's folder, or a loose file, directly in it."""
+
+    root: tuple[str, ...]
+    name: str
+
+
 @dataclass(frozen=True)
 class _PreviewMount:
     """A directory one preview token may read, and who may read it.
@@ -182,6 +194,13 @@ class _PreviewMount:
     # without re-reading the scope.
     workspaces_private: bool
     expires_at: float
+    # In org mode one project's artifacts tree holds every member's artifacts,
+    # some kept "Only me", so a mount reaches only the artifact folder its file
+    # was minted in and those the minter could see at the mint. A folder made
+    # after the mint stays out of reach until the page is mounted again.
+    artifact_folder: ArtifactLocation | None = None
+    artifacts_private: bool = False
+    visible_artifacts: frozenset[ArtifactLocation] = frozenset()
 
     def readable_by(self, scope: TenantScope) -> bool:
         """Where projects are partitioned (org mode, or a person's partition)
@@ -205,6 +224,18 @@ class _PreviewMount:
         mounted file itself lived in is reachable, and a mount taken on a shared
         file reaches no workspace at all.
         """
+        if self.artifacts_private:
+            try:
+                parts = target.relative_to(self.project_base).parts
+            except ValueError:
+                return False
+            location = _artifact_location(parts)
+            if (
+                location is not None
+                and location != self.artifact_folder
+                and location not in self.visible_artifacts
+            ):
+                return False
         if not self.workspaces_private:
             # Nowhere keeps workspaces apart (desktop, the operator view, a
             # partition's own projects, or a deployment that shares
@@ -237,7 +268,13 @@ def _mount_workspace(target: Path, base: Path) -> str | None:
     return parts[1]
 
 
-def _register_preview_mount(target: Path, base: Path, scope: TenantScope) -> str:
+def _register_preview_mount(
+    target: Path,
+    base: Path,
+    scope: TenantScope,
+    *,
+    visible_artifacts: frozenset[ArtifactLocation] = frozenset(),
+) -> str:
     """Mint a token for `target`'s directory and bind it to the caller.
 
     Expired records are dropped here rather than on read: minting is rare and
@@ -274,6 +311,9 @@ def _register_preview_mount(target: Path, base: Path, scope: TenantScope) -> str
         user_id=scope.user_id,
         workspaces_private=_workspaces_private(scope),
         expires_at=now + PREVIEW_TOKEN_TTL_SECONDS,
+        artifact_folder=_artifact_location_of(target, base),
+        artifacts_private=scope.org_mode,
+        visible_artifacts=visible_artifacts,
     )
     return token
 
@@ -709,6 +749,145 @@ def _require_workspace_access(target: Path, base: Path, scoped: ScopedSession) -
         raise HTTPException(status_code=404, detail="File not found")
 
 
+def _artifact_location(parts: tuple[str, ...]) -> ArtifactLocation | None:
+    """The artifacts root a project path sits in and the artifact's folder (or
+    loose file) name below it, for `.anton/artifacts/<name>/…` at the project
+    root or inside `conversations/<id>/`. None for any other path.
+
+    Compared case-sensitively, as the organization's file store is: a case
+    variant names a different folder there, so it must not stand in for the
+    artifact's own."""
+    prefix: tuple[str, ...] = ()
+    if len(parts) > 2 and parts[0] == CONVERSATIONS_DIRNAME:
+        try:
+            UUID(parts[1])
+        except ValueError:
+            return None
+        prefix = parts[:2]
+    rest = parts[len(prefix):]
+    if len(rest) < 3 or tuple(rest[:2]) != _ARTIFACTS_SUBPATH:
+        return None
+    return ArtifactLocation((*prefix, *rest[:2]), rest[2])
+
+
+def _require_artifact_not_hidden_for_mutation(
+    project_name: str, path: _ValidatedProjectPath, scoped: ScopedSession
+) -> None:
+    """403 "Artifact owner is unknown", as for a missing artifact folder, when
+    a PUT or DELETE targets an artifact another member kept "Only me", so the
+    generic routes don't confirm that it exists. Runs before
+    _require_artifact_owner_for_mutation, which then decides everything else.
+    Conversation roots are their creator's alone already
+    (_require_workspace_path)."""
+    if not scoped.scope.org_mode:
+        return
+    location = _artifact_location(path.parts)
+    if location is None or location.root[0] == CONVERSATIONS_DIRNAME:
+        return
+    base = Path(_project_for_name(project_name, scoped).path)
+    if _owner_only_hidden_folders(base, {location}, scoped):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_UNKNOWN)
+
+
+def _owner_only_hidden_folders(
+    base: Path, locations: set[ArtifactLocation], scoped: ScopedSession
+) -> set[ArtifactLocation]:
+    """Which of ``locations`` hold an artifact its owner kept to themselves
+    ("Only me") from this caller, as the artifact list hides it. A folder
+    whose id could not be read counts as hidden. Org mode only."""
+    if not scoped.scope.org_mode or not locations:
+        return set()
+    from cowork.services.artifact_identity import artifact_ids_below
+    from cowork.services.artifact_owner_choice import owner_only_hidden
+
+    names_by_root: dict[tuple[str, ...], set[str]] = {}
+    for root_parts, name in locations:
+        names_by_root.setdefault(root_parts, set()).add(name)
+    hidden: set[ArtifactLocation] = set()
+    by_id: dict[str, set[ArtifactLocation]] = {}
+    for root_parts, names in names_by_root.items():
+        listed = artifact_ids_below(base=base.joinpath(*root_parts), slugs=names)
+        hidden.update(ArtifactLocation(root_parts, name) for name in listed.unreadable)
+        for name, artifact_id in listed.ids.items():
+            by_id.setdefault(artifact_id, set()).add(ArtifactLocation(root_parts, name))
+    for artifact_id in owner_only_hidden(scoped, by_id):
+        hidden.update(by_id[artifact_id])
+    return hidden
+
+
+def _owner_only_hidden_in_root(
+    base: Path,
+    location: ArtifactLocation,
+    scoped: ScopedSession,
+    hidden_by_root: dict[tuple[str, ...], set[str]],
+) -> bool:
+    """Whether ``location`` is hidden (_owner_only_hidden_folders), looked up
+    once per artifacts root for every entry in it and kept in
+    ``hidden_by_root``, so a listing asks once per root, not once per file."""
+    root_parts, name = location
+    hidden = hidden_by_root.get(root_parts)
+    if hidden is None:
+        try:
+            names = {entry.name for entry in os.scandir(base.joinpath(*root_parts))}
+        except OSError:
+            # Check this row alone and cache nothing: a partial set would let
+            # the root's other hidden folders through.
+            return bool(_owner_only_hidden_folders(base, {location}, scoped))
+        names.add(name)
+        hidden = {
+            hidden_name
+            for _root, hidden_name in _owner_only_hidden_folders(
+                base, {ArtifactLocation(root_parts, n) for n in names}, scoped
+            )
+        }
+        hidden_by_root[root_parts] = hidden
+    return name in hidden
+
+
+def _artifact_location_of(target: Path, base: Path) -> ArtifactLocation | None:
+    try:
+        parts = target.relative_to(base.resolve()).parts
+    except (ValueError, OSError):
+        return None
+    return _artifact_location(parts)
+
+
+def _require_not_owner_only_hidden(target: Path, base: Path, scoped: ScopedSession) -> None:
+    """404, as for a missing file, when ``target`` belongs to an artifact
+    another member kept to themselves."""
+    location = _artifact_location_of(target, base)
+    if location is not None and _owner_only_hidden_folders(base, {location}, scoped):
+        raise HTTPException(status_code=404, detail="File not found")
+
+
+def _artifacts_visible_to_mount(
+    target: Path, base: Path, scoped: ScopedSession
+) -> frozenset[ArtifactLocation]:
+    """The artifact folders a preview mount of ``target`` contains whole, in
+    the project's artifacts root or the mounted file's own workspace root,
+    less those kept "Only me" from the caller. Org mode only. A mount inside
+    one artifact folder contains no root, so it costs no scan."""
+    if not scoped.scope.org_mode:
+        return frozenset()
+    project_base = base.resolve()
+    roots = [_ARTIFACTS_SUBPATH]
+    workspace = _mount_workspace(target, base)
+    if workspace is not None:
+        roots.append((CONVERSATIONS_DIRNAME, workspace, *_ARTIFACTS_SUBPATH))
+    visible: set[ArtifactLocation] = set()
+    for root in roots:
+        if not project_base.joinpath(*root).is_relative_to(target.parent):
+            continue
+        try:
+            names = {entry.name for entry in os.scandir(project_base.joinpath(*root))}
+        except OSError:
+            # Left out, so the mount refuses that root's folders.
+            continue
+        locations = {ArtifactLocation(root, name) for name in names}
+        visible |= locations - _owner_only_hidden_folders(project_base, locations, scoped)
+    return frozenset(visible)
+
+
 async def _authorize_artifact_file_mutation(
     path: ProjectMutationPathDep, scope: ScopeDep,
 ) -> None:
@@ -732,7 +911,9 @@ async def _authorize_artifact_file_mutation(
             return
         parts = parts[2:]
     artifact_root = (".anton", "artifacts")
-    if parts[:2] == artifact_root or parts == artifact_root[:1]:
+    # A turn adopts what its conversation's staging folder holds as new artifacts.
+    staging_root = tuple(sc.STAGING_RELPATH.split("/"))
+    if parts[:2] == artifact_root or parts == artifact_root[:1] or parts[:2] == staging_root:
         await require_product_permission(scope, "artifact.manage")
 
 
@@ -772,6 +953,38 @@ def _require_canonical_workspace(path: _ValidatedProjectPath, scoped: ScopedSess
         return  # not a conversation workspace: a shared project folder
     if workspace_conversation_id(parts[1]) is None:
         raise HTTPException(status_code=404, detail="File not found")
+
+
+_ARTIFACTS_ROOT_REFUSED = "Only an artifact's owner can change files in the artifacts folder"
+
+
+def _require_artifact_owner_for_mutation(
+    path: _ValidatedProjectPath, scoped: ScopedSession, project_name: str
+) -> None:
+    """In org mode, a path at or below `.anton/artifacts/<slug>` changes
+    only for that artifact's owner, as in the artifact routes. Every other
+    spelling or entry of the root is refused: nobody owns it, and a file
+    planted there could stand in for the root. A conversation's legacy root
+    is its creator's alone already (_require_workspace_path)."""
+    parts = path.parts
+    if not scoped.scope.org_mode or parts[0] == CONVERSATIONS_DIRNAME:
+        return
+    folded = tuple(part.casefold() for part in parts)
+    in_root = folded[:2] == _ARTIFACTS_SUBPATH or folded == _ARTIFACTS_SUBPATH[:1]
+    if not in_root:
+        return
+    if parts[:2] != _ARTIFACTS_SUBPATH or len(parts) < 3 or parts[2].startswith("."):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ARTIFACTS_ROOT_REFUSED)
+    # The owner is looked up by the folder's name on disk, never by the request's
+    # text, so an unknown name from a request writes nothing to the owner log.
+    try:
+        with _opened_selected_project_directory(project_name, scoped) as directory:
+            with _opened_existing_project_entry(directory, parts[:3]) as (_, slug):
+                pass
+    except OSError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_UNKNOWN) from None
+    project = _project_for_name(project_name, scoped)
+    require_artifact_owner(scoped, project_root_source(project), slug)
 
 
 @contextmanager
@@ -1535,13 +1748,20 @@ def _list_project_files(
     _conv_cache: dict = {}
     budget = folder_listing.WalkBudget()
     truncated = False
+    hidden_by_root: dict[tuple[str, ...], set[str]] = {}
     for p in folder_listing.iter_folder_files(base, budget):
         meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
             continue
+        location = _artifact_location(tuple(meta["path"].split("/")))
+        if location is not None and _owner_only_hidden_in_root(
+            base, location, scoped, hidden_by_root
+        ):
+            continue
         # Counted after the filters, not before: budgeting candidates let a
         # subtree the caller cannot see (another member's conversation
-        # workspace) spend the whole listing on rows that are then dropped.
+        # workspace, an artifact kept "Only me") spend the whole listing on
+        # rows that are then dropped.
         if len(files) >= folder_listing.MAX_LISTED_FILES:
             truncated = True
             break
@@ -1619,6 +1839,7 @@ def _read_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
+    _require_not_owner_only_hidden(target, base, scoped)
     try:
         resolved_parts = target.relative_to(base.resolve()).parts
     except ValueError as exc:
@@ -1902,6 +2123,21 @@ def _forget_artifact_folder_delete(scoped: ScopedSession, *, project_name: str, 
     _record_folder_time(scoped, project=project, folder=folder)
 
 
+def _check_written_type(path: _ValidatedProjectPath, content: str) -> None:
+    """415 for a text write the upload allowlist refuses (an .svg name, a NUL).
+    Artifact folders are exempt: they hold agent-made pages and assets, SVG
+    included, which this route may rewrite."""
+    parts = path.parts
+    if parts[0] == CONVERSATIONS_DIRNAME:
+        parts = parts[2:]
+    if parts[:2] == _ARTIFACTS_SUBPATH:
+        return
+    try:
+        check_text(path.parts[-1], content.encode("utf-8", "surrogatepass"))
+    except UnsupportedFileType as exc:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=exc.detail) from exc
+
+
 @router.put(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileWriteResponse,
@@ -1916,6 +2152,7 @@ async def write_project_file(
     principal: Principal | None = Depends(get_principal),
 ):
     from cowork.services.content_safety import check_content
+    _check_written_type(path, req.content or "")
     await check_content(req.content, purpose='input', scope=scope)
     return await run_efs_unit(
         partial(_write_project_file, project_name=project_name, path=path, req=req, principal=principal), scope=scope
@@ -1940,6 +2177,8 @@ def _write_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_not_hidden_for_mutation(project_name, path, scoped)
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     body = req.content or ""
     encoded = body.encode("utf-8")
@@ -2158,9 +2397,13 @@ def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[Up
                 continue
             try:
                 written = _write_bytes_at_project_root(
-                    root=directory, path=_ValidatedProjectPath((safe_name,)), source=upload.file
+                    root=directory,
+                    path=_ValidatedProjectPath((safe_name,)),
+                    source=checked_upload(upload.file, safe_name),
                 )
                 results.append(ProjectUploadResult(name=safe_name, ok=True, size=written.st_size))
+            except UnsupportedFileType as exc:
+                results.append(ProjectUploadResult(name=safe_name, ok=False, error=exc.detail))
             except Exception as exc:
                 logger.error("Failed to write file %s: %s", safe_name, exc)
                 results.append(ProjectUploadResult(name=safe_name, ok=False, error="File write failed"))
@@ -2370,6 +2613,8 @@ def _delete_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_not_hidden_for_mutation(project_name, path, scoped)
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     instructions_context: _InstructionsDeleteContext | None = None
     if is_instructions_path:
@@ -2538,13 +2783,16 @@ def _preview_mount_file(
     base = _project_dir(req.name, scoped)
     target = _safe_relpath(req.path, base)
     _require_workspace_access(target, base, scoped)
+    _require_not_owner_only_hidden(target, base, scoped)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     if target.suffix.lower() not in (".html", ".htm"):
         raise HTTPException(
             status_code=415, detail="Preview mount is only available for HTML files"
         )
-    token = _register_preview_mount(target, base, scoped.scope)
+    token = _register_preview_mount(
+        target, base, scoped.scope, visible_artifacts=_artifacts_visible_to_mount(target, base, scoped)
+    )
     return {
         "token": token,
         "entry": target.name,
@@ -2613,6 +2861,7 @@ def _download_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
+    _require_not_owner_only_hidden(target, base, scoped)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"

@@ -18,6 +18,7 @@ from cowork.coding.engines.base import EngineCredentials
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import Provider, UserSettings, mindshub_url_configured
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.handlers.jev_route import gate_mode
 from cowork.harnesses.anton_harness.harness import anton_settings_for_user
 from cowork.services import mindshub_teams
@@ -153,12 +154,12 @@ def test_self_hosted_with_no_minds_url_asks_for_decisions_without_a_mindshub_key
 
 
 def test_self_hosted_with_no_minds_url_gives_code_mode_no_mindshub_key_or_url(self_hosted):
-    assert coding._credentials(_mindshub_roles_and_nothing_else()) == EngineCredentials(minds_url="", minds_api_key="")
+    assert coding._credentials(_mindshub_roles_and_nothing_else(), LOCAL_SCOPE) == EngineCredentials(minds_url="", minds_api_key="")
 
 
 def test_self_hosted_with_minds_url_set_gives_code_mode_its_mindshub_key_and_url(self_hosted, monkeypatch):
     monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
-    credentials = coding._credentials(_mindshub_roles_and_nothing_else())
+    credentials = coding._credentials(_mindshub_roles_and_nothing_else(), LOCAL_SCOPE)
     assert (credentials.minds_url, credentials.minds_api_key) == ("https://hub.example.com/v1", "mdb_x")
 
 
@@ -195,13 +196,13 @@ def mindshub_asked(monkeypatch):
 def test_self_hosted_code_mode_with_minds_url_elsewhere_never_reads_zdr(self_hosted, mindshub_asked, monkeypatch):
     # The read goes to MindsHub's auth host whatever MINDS_URL says.
     monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
-    assert runtime._zdr_known_on(coding._credentials(_mindshub_roles_and_nothing_else())) is False
+    assert runtime._zdr_known_on(coding._credentials(_mindshub_roles_and_nothing_else(), LOCAL_SCOPE)) is False
     assert mindshub_asked == []
 
 
 def test_self_hosted_code_mode_with_minds_url_on_mindshub_reads_zdr(self_hosted, mindshub_asked, monkeypatch):
     monkeypatch.setenv("MINDS_URL", "https://api.mindshub.ai/v1")
-    runtime._zdr_known_on(coding._credentials(_mindshub_roles_and_nothing_else()))
+    runtime._zdr_known_on(coding._credentials(_mindshub_roles_and_nothing_else(), LOCAL_SCOPE))
     assert mindshub_asked == ["mdb_x"]
 
 

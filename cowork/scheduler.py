@@ -25,7 +25,7 @@ from cowork.db.scoped import (
     unsafe_unscoped_session,
 )
 from cowork.db.units import FilesystemBusy, run_db
-from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES
+from cowork.handlers.turn_errors import MODEL_UNAVAILABLE_CODES, ZDR_RESTRICTED_CODE
 from cowork.models.schedule import Schedule, ScheduleRun
 from cowork.schedule_lifecycle import ACCOUNT_MISSING, ScheduleConflict, ScheduleEvent, account_missing, apply
 from cowork.schedule_timing import missed_slots, next_future_occurrence
@@ -1089,6 +1089,14 @@ async def _execute_schedule(
                 principal=scheduled.principal, conversation_id=conversation_id, failure=end.failure,
                 schedule_id=schedule_id,
             )
+            if end.failure.code == ZDR_RESTRICTED_CODE:
+                # The default resolves from the saved list the refusal is refreshing; wait for it.
+                from cowork.services import model_list_refresh
+
+                refreshing = model_list_refresh.await_refresh_in_flight(scope_from_principal(scheduled.principal))
+                if await _drain_unless_lost(refreshing, lease_lost):
+                    # Reaped while waiting: no turn is running, and the reaper recorded the run.
+                    raise _LeaseLost()
             remaining = max(deadline - asyncio.get_running_loop().time(), 0.0)
             fallback_ran = True
             try:
