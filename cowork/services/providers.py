@@ -407,7 +407,7 @@ class MindsModelListing(NamedTuple):
     # Required for the same reason as ``role_defaults``.
     covered_by_tier: dict[str, str]
     # The `kind: "router"` ids (MindsHub's `auto`), enabled or not, in the gateway's order.
-    # Also in ``ids``/``enabled`` for the planning and coding roles; never a summary model.
+    # Also in ``ids``/``enabled`` for every chat role; never a default or fallback.
     # An immutable default, so the shared-default hazard above does not apply.
     router_models: tuple[str, ...] = ()
     # False when the `?kind=router` fetch failed: the listing then says nothing about routers.

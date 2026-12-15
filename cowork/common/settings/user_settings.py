@@ -1248,8 +1248,8 @@ class UserSettings(Settings):
         description=(
             "JSON-encoded list of the MindsHub router model ids (such as auto), "
             "which pick a model per request, cached from /v1/models whenever "
-            "recommended-models fetches it live. Only the planning and coding "
-            "roles may use one, so defaults and fallbacks skip them."
+            "recommended-models fetches it live. Any chat role may use one, but "
+            "defaults and fallbacks skip them."
         ),
     )
 
