@@ -163,6 +163,8 @@ class SnapshotSessionRow(SessionRow):
     #: no end, so the row keeps its state and the next start's restore
     #: relaunches it.
     owes_start_line: bool
+    #: True once the current Codex tab launch has waited 30 seconds for request telemetry.
+    codex_telemetry_missing: bool = False
     #: The listed page of an analysis kind (``library_contracts.ANALYSIS_KINDS``)
     #: the agent most recently saved with ``library_write`` in its project: its
     #: own page or a page it saves through an update grant, whichever it saved

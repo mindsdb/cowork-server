@@ -238,7 +238,8 @@ def tab_id(home):
 
 
 def recorded(home):
-    return rows(home=home, session_id=SESSION)
+    # The shared measurement writer can append a usage.request between two hook events.
+    return [row for row in rows(home=home, session_id=SESSION) if row[0] != "usage.request"]
 
 
 def kinds(home):
@@ -596,6 +597,10 @@ async def test_recorded_tab_asks_close_where_and_when_the_agent_moved_past_them(
     ]
     # Only the Esc's close says that no key in the tab answered.
     assert [ask[7]["interrupted"] for ask in asks] == [True, False, False, False]
+    # Permission waits measured on the Codex turns run from the open call to its answer, including Terminal answers.
+    waits = factory_home.rows(sql="SELECT waiting_on_person_seconds FROM factory_turn_records ORDER BY turn_index")
+    assert sum(seconds for seconds, in waits) > 0
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM factory_measurement_ask_windows WHERE resolved_at > began_at") == [(4,)]
     # A call whose hold ran out decides nothing, so Codex shows its own prompt.
     assert outputs == ["", "", ALLOW, DENY]
     # The late PostToolUse paired with the card the request closed.

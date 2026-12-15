@@ -7,10 +7,11 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Literal
 
-from pydantic import Field, JsonValue, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator
 
 from cowork.factory.contract import CodexConversationIdText
 from cowork.factory.hook_inputs import HookInput, tool_key
+from cowork.factory.measurement_contracts import Count, Tokens
 
 
 class CodexHookInput(HookInput):
@@ -68,12 +69,49 @@ class BeforeRequest(ModelRequest):
     hook_event_name: Literal["PreModelRequest"]
 
 
+class CodexUsage(BaseModel):
+    """Codex's reported input and output each include their component counts."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    input_tokens: Count
+    cached_input_tokens: Count = 0
+    cache_write_input_tokens: Count = 0
+    output_tokens: Count
+    reasoning_output_tokens: Count = 0
+
+    def tokens(self) -> Tokens:
+        return Tokens(
+            input_uncached=max(0, self.input_tokens - self.cached_input_tokens - self.cache_write_input_tokens),
+            cache_read=self.cached_input_tokens, cache_write_unsplit=self.cache_write_input_tokens,
+            output=self.output_tokens, reasoning_output=self.reasoning_output_tokens,
+        )
+
+    def matching_key(self) -> str:
+        # Keep the original input for matching even if the cache counts exhaust it.
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+
+
 class AfterRequest(ModelRequest):
     hook_event_name: Literal["PostModelRequest"]
     #: ``completed``, ``failed`` or ``cancelled`` on 0.173.0. The adapter maps
     #: only the first two, so a status it doesn't know stores no event.
     status: str
     error: str | None = None
+    token_usage: CodexUsage | None = None
+
+    @field_validator("token_usage", mode="before")
+    @classmethod
+    def _usage(cls, value: object) -> CodexUsage | None:
+        if value is None:
+            return None
+        try:
+            usage = CodexUsage.model_validate(value)
+            usage.tokens()
+            return usage
+        except ValidationError:
+            # Malformed usage does not suppress the hook's existing state observation.
+            return None
 
 
 class Compact(CodexHookInput):
@@ -131,14 +169,15 @@ def question_ask_id(*, payload: Tool, launch_seq: int) -> str:
     return "codex-question-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def hook_key(*, payload: CodexHook, launch_seq: int) -> str:
+def hook_key(*, payload: CodexHook, launch_seq: int, request_start: bool = False) -> str:
     """Stable across HTTP retries. Only protocol identifiers participate, never the prompt or an answer."""
-    identity = [str(launch_seq), payload.session_id, payload.hook_event_name, payload.turn_id, payload.agent_id]
+    name = "PreModelRequest" if request_start else payload.hook_event_name
+    identity = [str(launch_seq), payload.session_id, name, payload.turn_id, payload.agent_id]
     if isinstance(payload, Tool):
         identity.append(payload.tool_use_id)
     elif isinstance(payload, ModelRequest):
         identity.extend((payload.thread_id, payload.request_id, str(payload.attempt_number)))
-        if isinstance(payload, AfterRequest):
+        if isinstance(payload, AfterRequest) and not request_start:
             identity.append(payload.status)
     elif isinstance(payload, Stop):
         # A user's own Stop hook can block, and Codex then continues the same turn
