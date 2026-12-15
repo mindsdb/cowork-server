@@ -682,3 +682,57 @@ def test_a_hosted_quick_edit_sends_no_effort_to_a_router_coding_model(monkeypatc
     assert (backend.llm.planning_model, backend.llm.coding_model) == (AIR, AUTO)
     assert backend.llm.planning_provider._reasoning_effort == "high"
     assert backend.llm.coding_provider._reasoning_effort is None
+
+
+# ── Code never runs on a router ──────────────────────────────────────
+
+
+def test_refuse_router_model_names_only_routers():
+    from cowork.coding.project_models import refuse_router_model
+
+    with pytest.raises(ValueError, match="Code can't run on it"):
+        refuse_router_model(AUTO, frozenset({AUTO}))
+    refuse_router_model("gpt", frozenset({AUTO}))
+    refuse_router_model(AUTO, frozenset())
+    refuse_router_model(None, frozenset({AUTO}))
+
+
+@pytest.fixture()
+def code_session(session):
+    SettingService(session, LOCAL_SCOPE).upsert_setting("minds_router_models", json.dumps([AUTO]))
+    providers._minds_models_cache.clear()
+    return session
+
+
+@pytest.mark.parametrize("value, refused", [(AUTO, True), ("gpt", False), ("", False)])
+def test_a_router_is_refused_as_the_code_model_setting(code_session, value, refused):
+    from fastapi import HTTPException
+
+    write = ep._reject_router_for_code(LOCAL_SCOPE, {"coding_agent_model": value})
+    if refused:
+        with pytest.raises(HTTPException) as caught:
+            asyncio.run(write)
+        assert caught.value.status_code == 400
+    else:
+        asyncio.run(write)
+
+
+def test_the_code_endpoints_refuse_a_router_model(code_session, tmp_path):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import coding
+    from cowork.coding.contracts import SessionUpdateRequest
+    from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder, ProjectUpdateRequest
+
+    folders = [ProjectFolder(id="repo", name="Repo", path=str(tmp_path))]
+
+    calls = (
+        lambda: coding.create_code_project(ProjectCreateRequest(name="P", folders=folders, default_model=AUTO), code_session, LOCAL_SCOPE),
+        lambda: coding.update_code_project("p", ProjectUpdateRequest(default_model=AUTO), code_session, LOCAL_SCOPE),
+        lambda: coding.update_session("s", SessionUpdateRequest(model=AUTO), code_session, LOCAL_SCOPE),
+    )
+    for call in calls:
+        with pytest.raises(HTTPException) as caught:
+            call()
+        assert caught.value.status_code == 400
+        assert "Code can't run on it" in caught.value.detail

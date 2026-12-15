@@ -37,6 +37,7 @@ from cowork.db.session import get_session
 from cowork.db.units import run_db
 from cowork.handlers.jev_route import is_web_address
 from cowork.principal import Principal, caller_bearer, can_manage_org, get_principal
+from cowork.coding.project_models import canonical_model_id, refuse_router_model
 from cowork.schemas.base import CamelRequest
 from cowork.schemas.settings import (
     ProviderPingResponse,
@@ -58,6 +59,7 @@ from cowork.services.providers import (
     ping_providers,
     resolve_stored_key,
     router_display,
+    router_model_ids,
     validate_provider as validate_provider_svc,
     warm_enabled_model_map,
     zdr_blocked_ids,
@@ -280,6 +282,19 @@ async def _reject_unservable_models(
             )
 
 
+async def _reject_router_for_code(scope: TenantScope, updates: dict[str, Any]) -> None:
+    """400 on a router model (Auto) as Code's model: Code runs one fixed model."""
+    value = (updates or {}).get("coding_agent_model")
+    if not isinstance(value, str) or value in ("", "***"):
+        return
+    settings = await run_db(lambda session: unit_setting_service(session).load_pending(updates), scope=scope)
+    routers = router_model_ids(settings, org_id=scope.org_id, user_id=scope.user_id)
+    try:
+        refuse_router_model(canonical_model_id(value), routers)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+
 def _reject_decision_model_url_without_host(*, updates: dict[str, Any]) -> None:
     """400 on saving a ``decision_model_url`` that isn't an http(s) URL with a
     host and no user, such as ``decisions.example.com/v1`` typed without its
@@ -404,6 +419,7 @@ async def bulk_upsert_settings(
     _reject_malformed_role_defaults(body.values or {})
     _reject_decision_model_url_without_host(updates=body.values or {})
     await _reject_unservable_models(scope, body.values or {}, request)
+    await _reject_router_for_code(scope, body.values or {})
     await _reject_browser_that_cant_run(scope, body.values or {}, request)
     try:
         updated = await run_db(
@@ -434,6 +450,7 @@ async def upsert_setting(
     _reject_malformed_role_defaults({key: body.value})
     _reject_decision_model_url_without_host(updates={key: body.value})
     await _reject_unservable_models(scope, {key: body.value}, request)
+    await _reject_router_for_code(scope, {key: body.value})
     await _reject_browser_that_cant_run(scope, {key: body.value}, request)
     try:
         return await run_db(
