@@ -26,7 +26,7 @@ window's route, and no agent's token can answer an ask.
 """
 
 from datetime import UTC, datetime
-from typing import Protocol, get_args
+from typing import Literal, Protocol, get_args
 
 from pydantic import ValidationError
 from sqlmodel import Session, col, select
@@ -35,8 +35,7 @@ from cowork.coding.contracts import PermissionMode
 from cowork.factory import handoffs
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, WindowAnswer, hook_plan
 from cowork.factory.ask_records import AskQuestion, AutoAnswer, Handoff, HookMatch, proposal_of
-from cowork.factory.contract import StartHarness
-from cowork.factory.events import END_AGENT_REASON
+from cowork.factory.contract import LaunchFailedReason, StartHarness
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick, engine_task_mode
 from cowork.factory.library import LibraryError, append_auto_decision, auto_log_value
@@ -59,19 +58,31 @@ AUTO_SIGN_OFF_AGENTS: frozenset[FlowAgent] = frozenset({"build", "debug", "revie
 #: The 409 ``reason`` of an answer marked ``by_auto`` that isn't the one Auto gives the ask now.
 AUTO_DECLINED = "auto_declined"
 
+#: Why a start Auto recorded did not happen, other than a launch that failed (``contract.LaunchFailedReason``):
+#: the reason its next-agent ask opened again (``ask_broker.reopen_launch_ask``), or the go check's refusal that
+#: closed the ask once its work item closed (``launches.drop_closed_auto_go``). ``end_agent`` is
+#: ``events.END_AGENT_REASON``.
+NotStartedReason = Literal[
+    "mode_changed", "permission_changed", "repositories_changed", "work_kind_changed", "end_agent",
+    "go_work_item_closed",
+]
+NOT_STARTED_REASONS: tuple[NotStartedReason, ...] = get_args(NotStartedReason)
+
 #: Why a next-agent ask opened again: Auto recorded its go, and the work item went back to Manual before the go
 #: launched (``launches.reopen_changed_permission``). The card names no reason for it, and Auto leaves an ask that
 #: opened again to the user.
-GO_MODE_CHANGED = "mode_changed"
+GO_MODE_CHANGED: NotStartedReason = "mode_changed"
+#: Why the ask of a go Auto recorded closed with no start: its work item closed before the go launched.
+GO_WORK_ITEM_CLOSED: NotStartedReason = "go_work_item_closed"
 
-#: Why a start Auto recorded did not happen, as its decision log says it, by the reason its ask opened again.
-#: Every other reason is a launch that failed (``contract.LaunchFailedReason``).
-_NOT_STARTED_BECAUSE: dict[str, str] = {
+#: The words the decision log gives each reason a start Auto recorded did not happen.
+NOT_STARTED_BECAUSE: dict[NotStartedReason, str] = {
     GO_MODE_CHANGED: "the work item went back to Manual",
     "permission_changed": "its permission settings changed",
     "repositories_changed": "the work item's repositories changed",
     "work_kind_changed": "the work item's kind of work changed",
-    END_AGENT_REASON: "it was ended while it started",
+    "end_agent": "it was ended while it started",
+    GO_WORK_ITEM_CLOSED: "the work item closed",
 }
 _LAUNCH_FAILED_BECAUSE = "its launch failed"
 
@@ -391,10 +402,20 @@ def log_auto_undelivered_in_transaction(*, session: Session, row: AskRow) -> str
         return None
 
 
+def _not_started_because(*, reason: str | None) -> str | None:
+    """The decision log's words for ``reason``, or None for a reason it has no words for."""
+    if reason in NOT_STARTED_REASONS:
+        return NOT_STARTED_BECAUSE[reason]
+    if reason in get_args(LaunchFailedReason):
+        return _LAUNCH_FAILED_BECAUSE
+    return None
+
+
 def log_auto_not_started_in_transaction(*, session: Session, row: AskRow, reason: str | None) -> str | None:
     """Add to the work item's Auto decision log that the agent of ``row``'s go, which Auto recorded, did not
-    start, and why, in the caller's write that opens the ask again or records the go's failed launch. ``reason``
-    is the reason the ask opens again with, or the launch's ``LaunchFailedReason``.
+    start, and why, in the caller's write that opens the ask again, closes it, or records the go's failed launch.
+    ``reason`` is a ``NotStartedReason`` or the launch's ``LaunchFailedReason``. A line for any other reason
+    says only that the agent did not start.
 
     The log is append-only, so its "Started" line stays and this line follows it. A go a click recorded wrote no
     line, so it gets none here. Answers the log's page id for the caller to publish once its write commits, or
@@ -403,9 +424,10 @@ def log_auto_not_started_in_transaction(*, session: Session, row: AskRow, reason
     proposal = proposal_of(row=row)
     if row.go_by != "auto" or proposal is None or row.work_item_id is None:
         return None
-    because = _NOT_STARTED_BECAUSE.get(reason or "", _LAUNCH_FAILED_BECAUSE)
+    because = _not_started_because(reason=reason)
     # The agent the "Started" line named (``_decision_line``).
-    line = f"{FLOW_AGENT_LABELS[proposal.flow_agent]} did not start, because {because}."
+    agent = FLOW_AGENT_LABELS[proposal.flow_agent]
+    line = f"{agent} did not start, because {because}." if because is not None else f"{agent} did not start."
     try:
         item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
         return append_auto_decision(

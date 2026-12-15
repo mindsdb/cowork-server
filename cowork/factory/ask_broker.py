@@ -213,8 +213,10 @@ TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]
 def _discard_unconfirmed_answer(*, session: Session, row: AskRow) -> None:
     """Forget the answer the window sent ``row``, which its agent never confirmed, in the caller's write: the
     ask closes another way or goes back to its tab. An answer Auto gave is in its work item's decision log
-    already, so the log gets the line that says the agent did not receive it, in the same write."""
-    if row.answered_in == "auto" and row.work_item_id is not None:
+    already, so the log gets the line that says the agent did not receive it, in the same write. A go Auto
+    recorded on a next-agent ask reaches no agent: its log says the agent did not start instead
+    (``auto_mode.log_auto_not_started_in_transaction``)."""
+    if row.answered_in == "auto" and row.work_item_id is not None and row.kind != "next_agent":
         from cowork.factory.auto_mode import log_auto_undelivered_in_transaction
 
         log_auto_undelivered_in_transaction(session=session, row=row)
@@ -940,6 +942,10 @@ class AskBroker:
             if reservation.hold is None:
                 if reservation.auto_log_page_id is not None:
                     self._publish_auto_log(page_id=reservation.auto_log_page_id)
+                if reservation.ask.kind == "work_item_change":
+                    from cowork.factory.change_decisions import publish_changed_auto_logs
+
+                    publish_changed_auto_logs(db_uri=self.db_uri, ask_id=ask_id)
                 notifier_for(db_uri=self.db_uri).publish()
                 if _from_page(row=reservation.ask):
                     from cowork.factory.library import publish_pending_page

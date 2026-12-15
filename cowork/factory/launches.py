@@ -55,7 +55,7 @@ from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Harness, Proposal, proposal_of
-from cowork.factory.auto_mode import GO_MODE_CHANGED, log_auto_not_started_in_transaction
+from cowork.factory.auto_mode import GO_MODE_CHANGED, GO_WORK_ITEM_CLOSED, log_auto_not_started_in_transaction
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
     ERROR_SKILL_HEADER,
@@ -566,6 +566,15 @@ class PermissionChanged(GoRefused):
         self.opened_seq = opened_seq
 
 
+class GoWorkItemClosed(GoRefused):
+    """A hand-off's go whose work item is no longer in progress. A go Auto recorded then closes with its ask
+    (``drop_closed_auto_go``), and a click's go stays as it is."""
+
+    def __init__(self, opened_seq: int):
+        super().__init__(status_code=409, detail=GO_WORK_ITEM_CLOSED)
+        self.opened_seq = opened_seq
+
+
 def _checkouts_ready(proposal: Proposal, item: WorkItem) -> bool:
     branch_ready = not makes_branch(flow_agent=proposal.flow_agent, work_kind=item.work_kind) or (
         item.branch and item.repositories and all(repo.branch_created_at for repo in item.repositories)
@@ -630,6 +639,28 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
     _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 
 
+def drop_closed_auto_go(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
+    """Close the ask of an unused go Auto recorded whose work item closed before the go launched, so no answered
+    ask keeps a go that can't launch, and add to the work item's Auto decision log that the agent did not start,
+    in the same write. A go a click recorded stays as it is, and its card says the work item closed. Each fact
+    is read again here, in the write."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
+                or row.go_by != "auto" or row.launch_session_id is not None or row.work_item_id is None):
+            return
+        try:
+            item = get_work_item_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+        except WorkItemNotFound:
+            return
+        if item.state == "in_progress":
+            return
+        auto_log_page_id = log_auto_not_started_in_transaction(session=db, row=row, reason=GO_WORK_ITEM_CLOSED)
+        withdraw_in_transaction(session=db, row=row, reason=GO_WORK_ITEM_CLOSED)
+    notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
+
+
 def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLaunch:
     """The go check's reads: a recorded, unused go this request may launch, and its work item. Raises
     ``GoRefused``, having written nothing, otherwise."""
@@ -681,7 +712,7 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
         from cowork.factory.handoffs import approved_start_draft, current_flow_session
 
         if work_item.state != "in_progress":
-            raise GoRefused(status_code=409, detail="go_work_item_closed")
+            raise GoWorkItemClosed(row.opened_seq)
         if (row.handoff["kind"] != "next" or row.session_id is None
                 or row.handoff.get("flow_agent") != work_item.flow_step
                 or current_flow_session(session=session, item=work_item) != row.session_id
