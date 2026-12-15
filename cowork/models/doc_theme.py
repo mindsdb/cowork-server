@@ -1,9 +1,10 @@
 """A person's saved doc theme: a named appearance they reuse across their docs.
 
-A row is never edited: the person saves a theme and may delete it. Each person
-sees only their own (cowork.services.doc_themes.theme_owner_id), in every mode.
-The org filter alone isn't enough: a trusted-identity deployment that leaves
-settings shared keeps every person's rows with no org.
+The person saves a theme, may overwrite it and may delete it; a doc keeps its
+own copy of the values, so neither changes a doc. Each person sees only their
+own (cowork.services.doc_themes.theme_owner_id), in every mode. The org filter
+alone isn't enough: a trusted-identity deployment that leaves settings shared
+keeps every person's rows with no org.
 
 Names are unique per person whatever their case: ``name_key`` is the name
 trimmed and case-folded (cowork.docs.theme.theme_name_key), set in Python so

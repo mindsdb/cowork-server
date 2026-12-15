@@ -967,11 +967,13 @@ _TABS_RIGHT_CSS = ("@media screen{body.tabbed.tabs-right{flex-direction:row-reve
                    ".tabs-right .doc-tabs{border-right:0;border-left:1px solid var(--line);transform-origin:right center}"
                    ".tabs-hidden .tabs-right .doc-tabs{border-left-color:transparent;transform:translateX(12px) scale(.985)}"
                    ".tabs-right .doc-tabs__show{left:auto;right:12px}}")
-# The strip above the page at every width. Tabs can't be hidden there, so the
+# The strip above the page at every width, its first tab on the text's left edge:
+# the page's own width (theme_css) and gutter. Tabs can't be hidden there, so the
 # folded state _TABS_EARLY_JS restores shows no "Show tabs" button.
 _TABS_TOP_CSS = ("@media screen{body.tabbed.tabs-top{display:block}"
                  "body.tabs-top .doc-tabs,.js body.tabs-top .doc-tabs__show{display:none}"
-                 "body.tabs-top .doc-tabstrip{display:flex}}")
+                 "body.tabs-top .doc-tabstrip{--doc-gutter:56px;display:flex;margin:0 auto;padding-inline:var(--doc-gutter)}}"
+                 "@media screen and (max-width:619.98px){body.tabs-top .doc-tabstrip{--doc-gutter:48px}}")
 
 
 # The page a doc opens as in a browser and is shared as: the editor's look,
@@ -1155,7 +1157,7 @@ def theme_css(theme: dict[str, Any] | None) -> str:
                                 for name, share in PAGE_TOKEN_MIX.items()})
         parts.append(f"@media screen{{:root{{color-scheme:{scheme};{palette};{tokens}}}{code_css(scheme)}}}")
     width = f"{theme['pageWidth']}px" if theme["pageWidth"] else "100%"
-    parts.append(f"body{{font-family:{_THEME_FONTS[theme['font']]}}}.page{{max-width:{width}}}")
+    parts.append(f"body{{font-family:{_THEME_FONTS[theme['font']]}}}.page,body.tabs-top .doc-tabstrip{{max-width:{width}}}")
     return "".join(parts)
 
 

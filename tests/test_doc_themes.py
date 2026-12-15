@@ -80,6 +80,7 @@ def test_a_partitioned_scope_with_no_person_has_no_themes_and_can_save_none(serv
         assert theme_owner_id(scope) is None
         assert service(scope).list_themes() == []
         _refused(lambda: service(scope).create(_theme("Ocean")), "no_person", 403)
+        _refused(lambda: service(scope).update(str(UUID(int=5)), _theme("Ocean")), "no_person", 403)
         _refused(lambda: service(scope).delete(str(UUID(int=5))), "no_person", 403)
 
 
@@ -101,6 +102,7 @@ def test_in_org_mode_each_person_sees_and_deletes_only_their_own(service):
     assert _names(alice) == ["Ocean"] and _names(bob) == ["Ocean"]
     assert service(_org(ALICE, OTHER_ORG)).list_themes() == []
     _refused(lambda: bob.delete(str(mine.id)), "not_found", 404)
+    _refused(lambda: bob.update(str(mine.id), _theme("Sea")), "not_found", 404)
     assert _names(alice) == ["Ocean"]
 
 
@@ -126,9 +128,37 @@ def test_a_name_the_person_already_uses_in_any_case_is_taken(service, first, sec
     assert _names(desktop) == [first]
 
 
-@pytest.mark.parametrize("name", ["Default", "light", " DARK "])
-def test_a_built_in_themes_name_is_reserved(service, name):
+@pytest.mark.parametrize("name", ["Default", "light", " DARK ", "custom"])
+def test_a_built_in_themes_name_and_custom_are_reserved(service, name):
     _refused(lambda: service(LOCAL_SCOPE).create(_theme(name)), "name_reserved", 409)
+
+
+def test_overwriting_a_theme_keeps_its_id_and_its_place(service):
+    desktop = service(LOCAL_SCOPE)
+    ocean = desktop.create(_theme("Ocean"))
+    desktop.create(_theme("Paper"))
+    ident, created = ocean.id, ocean.created_at
+    row = desktop.update(str(ident), _theme("OCEAN", font="mono", text="#FFFFFF", pageWidth=0, tabs="top"))
+    assert (row.id, row.created_at) == (ident, created)
+    assert (row.name, row.name_key, row.font, row.text, row.page_width, row.tabs) == (
+        "OCEAN", "ocean", "mono", "#ffffff", 0, "top")
+    assert _names(desktop) == ["OCEAN", "Paper"]
+
+
+def test_an_overwrite_takes_neither_a_reserved_name_nor_another_themes(service):
+    desktop = service(LOCAL_SCOPE)
+    ident = str(desktop.create(_theme("Ocean")).id)
+    desktop.create(_theme("Paper"))
+    _refused(lambda: desktop.update(ident, _theme("paper", font="mono")), "name_taken", 409)
+    _refused(lambda: desktop.update(ident, _theme("Dark", font="mono")), "name_reserved", 409)
+    _refused(lambda: desktop.update(ident, _theme("Ocean", pageWidth=1)), "invalid_theme", 422)
+    assert [(row.name, row.font) for row in desktop.list_themes()] == [("Ocean", "inter"), ("Paper", "inter")]
+
+
+def test_at_the_limit_a_theme_can_still_be_overwritten(service):
+    desktop = service(LOCAL_SCOPE)
+    ids = [str(desktop.create(_theme(f"Theme {n}")).id) for n in range(50)]
+    assert desktop.update(ids[0], _theme("Theme 0", font="mono")).font == "mono"
 
 
 def test_a_person_keeps_at_most_fifty_themes(service):
@@ -151,6 +181,7 @@ def test_an_invalid_theme_is_refused_and_saves_nothing(service):
 @pytest.mark.parametrize("theme_id", ["not-a-uuid", str(UUID(int=7))])
 def test_an_unknown_id_is_not_found(service, theme_id):
     _refused(lambda: service(LOCAL_SCOPE).delete(theme_id), "not_found", 404)
+    _refused(lambda: service(LOCAL_SCOPE).update(theme_id, _theme("Ocean")), "not_found", 404)
 
 
 # ---------------------------------------------------------------- over HTTP
@@ -169,7 +200,7 @@ def client(monkeypatch, service):
     get_app_settings.cache_clear()
 
 
-def test_save_list_and_delete_over_http(client):
+def test_save_list_overwrite_and_delete_over_http(client):
     res = client.post("/api/v1/doc-themes/", json=_theme("Ocean", text="#E6E6E6", tabs="right", extra="x"))
     assert res.status_code == 201, res.text
     saved = res.json()
@@ -178,6 +209,10 @@ def test_save_list_and_delete_over_http(client):
     }
     client.post("/api/v1/doc-themes/", json=_theme("Paper"))
     assert [t["name"] for t in client.get("/api/v1/doc-themes/").json()] == ["Ocean", "Paper"]
+
+    put = client.put(f"/api/v1/doc-themes/{saved['id']}", json=_theme("Ocean", font="mono"))
+    assert put.status_code == 200 and put.json() == {**saved, "font": "mono", "tabs": "left"}
+    assert [t["font"] for t in client.get("/api/v1/doc-themes/").json()] == ["mono", "inter"]
 
     assert client.delete(f"/api/v1/doc-themes/{saved['id']}").status_code == 204
     assert [t["name"] for t in client.get("/api/v1/doc-themes/").json()] == ["Paper"]
@@ -213,6 +248,7 @@ def test_the_routes_answer_403_and_an_empty_list_to_a_scope_with_no_person(servi
     scoped = service(_org(None)).session
     assert doc_themes.list_doc_themes(scoped) == []
     for call in (lambda: doc_themes.save_doc_theme(scoped, _theme("Ocean")),
+                 lambda: doc_themes.overwrite_doc_theme(str(UUID(int=5)), scoped, _theme("Ocean")),
                  lambda: doc_themes.delete_doc_theme(str(UUID(int=5)), scoped)):
         with pytest.raises(HTTPException) as err:
             call()

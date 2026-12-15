@@ -1,8 +1,8 @@
-"""A person's saved doc themes: list, save and delete. A saved theme is never edited.
+"""A person's saved doc themes: list, save, overwrite and delete.
 
 Each person reads and writes only their own (cowork.services.doc_themes). The
-body of a save is a doc theme (cowork.docs.theme), checked by the validator
-set_theme uses.
+body of a save or an overwrite is a doc theme (cowork.docs.theme), checked by
+the validator set_theme uses.
 """
 
 from __future__ import annotations
@@ -32,6 +32,15 @@ def list_doc_themes(scoped: ScopedSessionDep) -> list[dict[str, Any]]:
 def save_doc_theme(scoped: ScopedSessionDep, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     try:
         row = DocThemeService(scoped).create(body)
+    except DocThemeRefusal as err:
+        raise _refused(err) from None
+    return DocThemeResponse.serialize(row)
+
+
+@router.put("/{theme_id}", dependencies=[Depends(require(WindowProof))])
+def overwrite_doc_theme(theme_id: str, scoped: ScopedSessionDep, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        row = DocThemeService(scoped).update(theme_id, body)
     except DocThemeRefusal as err:
         raise _refused(err) from None
     return DocThemeResponse.serialize(row)

@@ -142,6 +142,17 @@ def test_tabs_on_top_show_the_strip_at_every_width_and_never_the_show_button():
     assert ("display", "flex") in rules["@media screen body.tabs-top .doc-tabstrip"]
 
 
+@pytest.mark.parametrize("width, css", [(0, "100%"), (1000, "1000px")])
+def test_tabs_on_top_start_at_the_texts_left_edge(width, css):
+    page, shared = _theme_rules(_page({**DARK, "tabs": "top", "pageWidth": width})), _parse(PAGE_CSS)
+    assert dict(page["body.tabs-top .doc-tabstrip"])["max-width"] == dict(page[".page"])["max-width"] == css
+    strip = dict(shared["@media screen body.tabs-top .doc-tabstrip"])
+    assert (strip["margin"], strip["padding-inline"]) == ("0 auto", "var(--doc-gutter)")
+    assert strip["--doc-gutter"] == dict(shared[".page"])["--doc-gutter"]
+    narrow = dict(shared["@media screenand(max-width:619.98px) body.tabs-top .doc-tabstrip"])
+    assert narrow["--doc-gutter"] == dict(shared["@media (max-width:619.98px) .page"])["--doc-gutter"]
+
+
 def test_a_doc_of_one_tab_takes_the_theme_but_no_tab_classes():
     page = _page({**DARK, "tabs": "right"}, tabs=1)
     assert "<body>" in page and "tabs-right'" not in page

@@ -44,7 +44,10 @@ def theme_name_key(name: str) -> str:
     return name.strip().casefold()
 
 
-RESERVED_THEME_NAME_KEYS = frozenset(theme_name_key(t["name"]) for t in BUILTIN_THEMES)
+# What the editor names a doc's theme once it leaves a built-in one. No saved
+# theme may take it: the editor finds the saved theme a doc's theme came from by name.
+CUSTOM_THEME_NAME = "Custom"
+RESERVED_THEME_NAME_KEYS = frozenset(theme_name_key(n) for n in (*(t["name"] for t in BUILTIN_THEMES), CUSTOM_THEME_NAME))
 
 
 def clean_theme_name(value: Any) -> str:
@@ -123,6 +126,7 @@ def theme_scheme(theme: dict[str, Any]) -> str | None:
 
 __all__ = [
     "BUILTIN_THEMES",
+    "CUSTOM_THEME_NAME",
     "FONTS",
     "FULL_PAGE_WIDTH",
     "MAX_PAGE_WIDTH",
