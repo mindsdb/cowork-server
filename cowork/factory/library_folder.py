@@ -58,15 +58,12 @@ from cowork.factory.library import (
     _own_folder,
     _page_folder,
     _read_page_file,
-    archive_replaced_project_page_in_transaction,
     copy_pages_into_folder_in_transaction,
     folder_page_location,
     list_folder_file_in_transaction,
     store_library_folder,
-    untouched_project_page,
 )
 from cowork.factory.library_contracts import NameFolding, PageKind, created_page_id, path_key
-from cowork.factory.library_listing import listed
 from cowork.factory.library_watcher import refresh_watch_targets
 from cowork.factory.models import (
     FactoryHostedTab,
@@ -99,8 +96,7 @@ LISTING_BATCH_PAGES = 500
 _LISTING_BATCH_BYTES = 64 * 1024 * 1024
 
 #: A top-level file a listing lists as one of the project's own pages, by its
-#: ``path_key``, while the project has no page of that kind that someone has
-#: changed (``_listed_kind``).
+#: ``path_key``, while the project has no page of that kind.
 _PROJECT_PAGE_FILES: dict[str, PageKind] = {
     "readme.md": "readme", "context.md": "context", "state.md": "state", "log.md": "log",
 }
@@ -584,15 +580,11 @@ def markdown_title(*, markdown: str, name: str) -> str:
     return _normalized_title(title=name[:-len(".md")]) or _normalized_title(title=name) or name
 
 
-def _project_page_file_kinds(*, walk: FolderWalk) -> frozenset[str]:
-    """The kinds of the project's own pages whose top-level file the walk found (``_PROJECT_PAGE_FILES``)."""
-    return frozenset(kind for file in walk.files if (kind := _PROJECT_PAGE_FILES.get(path_key(path=file.path))))
-
-
 def _listed_kind(*, path: str, taken: set[str]) -> PageKind:
     """The kind a listed file's page takes: one of the project's own kinds
     for a top-level README.md, context.md, state.md or log.md, in any case
-    and normalization, unless ``taken`` holds that kind; else ``source``."""
+    and normalization, while the project has no page of that kind; else
+    ``source``."""
     kind = _PROJECT_PAGE_FILES.get(path_key(path=path))
     return kind if kind is not None and kind not in taken else "source"
 
@@ -923,8 +915,7 @@ def save_library_folder(
             page_keys = _project_page_keys(session=session, project_id=project_id)
     if saved is not None:
         return ProjectLibraryFolderListing(**saved.model_dump(), listed=0)
-    walk = walk_library_folder(folder=folder)
-    _refuse_too_large(walk=walk, page_keys=page_keys)
+    _refuse_too_large(walk=walk_library_folder(folder=folder), page_keys=page_keys)
     at = datetime.now(UTC)
     copy: FolderCopy | None = None
     try:
@@ -947,8 +938,8 @@ def save_library_folder(
             session.flush()
             try:
                 copy = copy_pages_into_folder_in_transaction(
-                    session=session, project_id=str(project_id), owner_user_id=owner_user_id, folder=folder,
-                    store=store_library_folder(db_uri=db_uri), at=at, replaced_kinds=_project_page_file_kinds(walk=walk),
+                    session=session, project_id=str(project_id), folder=folder,
+                    store=store_library_folder(db_uri=db_uri), at=at,
                 )
             except LibraryError as error:
                 path = str(error.details.get("path"))
@@ -1131,19 +1122,9 @@ def _list_batch(
     count: _ListingCount,
 ) -> None:
     project_id = str(row.project_id)
-    # A listed page of a project page's kind takes that kind from a file, unless it is the owner's page as Cowork
-    # first wrote it from its template, which the file replaces (``untouched_project_page``). An archived page,
-    # such as one a file replaced before, takes nothing.
-    taken: set[str] = set()
-    replaced: dict[str, list[LibraryPageRow]] = {}
-    for page in session.exec(select(LibraryPageRow).where(
+    taken = set(session.exec(select(LibraryPageRow.kind).where(
         LibraryPageRow.project_id == project_id, col(LibraryPageRow.kind).in_(set(_PROJECT_PAGE_FILES.values())),
-        listed(),
-    )).all():
-        if page.owner_user_id == row.owner_user_id and untouched_project_page(session=session, page=page, at=at):
-            replaced.setdefault(page.kind, []).append(page)
-        else:
-            taken.add(page.kind)
+    )))
     for read in batch:
         kind = _listed_kind(path=read.file.path, taken=taken)
         name = read.file.path.rsplit("/", 1)[-1]
@@ -1162,8 +1143,6 @@ def _list_batch(
                 count.refused += 1
             continue
         taken.add(kind)
-        for page in replaced.pop(kind, ()):
-            archive_replaced_project_page_in_transaction(session=session, page=page, at=at)
         count.listed += 1
 
 

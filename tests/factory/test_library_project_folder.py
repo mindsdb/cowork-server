@@ -396,9 +396,8 @@ def _unwritable(**_):
 def _copy(*, factory_home, project_id: str, folder: Path) -> int:
     with write_transaction(db_uri=factory_home.db_uri) as session:
         return library.copy_pages_into_folder_in_transaction(
-            session=session, project_id=project_id, owner_user_id=OWNER, folder=folder,
+            session=session, project_id=project_id, folder=folder,
             store=library.store_library_folder(db_uri=factory_home.db_uri), at=datetime.now(UTC),
-            replaced_kinds=frozenset(),
         ).count
 
 

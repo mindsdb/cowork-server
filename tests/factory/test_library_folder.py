@@ -254,11 +254,7 @@ def _folders(files: dict[str, bytes]) -> set[str]:
 
 
 def test_a_project_page_kind_it_already_has_lists_as_a_source(folder_api, factory_home, factory_work_item_project, notes):
-    """The project's Context page, which the person changed in the window, stays the project's page, so the folder's
-    context.md lists beside it as a source. Only a project page as Cowork first wrote it gives way to the file
-    (tests/factory/test_library_folder_project_pages.py)."""
-    page_id = _store_page(db_uri=factory_home.db_uri, project_id=factory_work_item_project, kind="context")
-    _save_page(db_uri=factory_home.db_uri, page_id=page_id, body=b"## Rules\n\n- The person's own rule.\n")
+    _store_page(db_uri=factory_home.db_uri, project_id=factory_work_item_project, kind="context")
     _put(folder=notes, path="context.md", body=b"# Our context\n")
 
     assert _save(folder_api, project_id=factory_work_item_project, folder=notes).json()["listed"] == 1

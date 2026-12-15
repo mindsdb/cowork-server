@@ -39,10 +39,8 @@ DELETABLE_KINDS = ANALYSIS_KINDS | {"answer", "source"}
 
 #: The project's own pages, one of each kind per owner and project: the
 #: user's README, and the Context, State and Log that the project's current
-#: coordinator saves (``library.write_page``). No window archives one
-#: (``DELETABLE_KINDS``); a listing archives one only as Cowork first wrote
-#: it, when the person's own file of its kind in the project's Library folder
-#: replaces it (``library.archive_replaced_project_page_in_transaction``).
+#: coordinator saves (``library.write_page``). None of them can be archived
+#: (``DELETABLE_KINDS``).
 ProjectNoteKind = Literal["readme", "context", "state", "log"]
 PROJECT_NOTE_KINDS: tuple[ProjectNoteKind, ...] = get_args(ProjectNoteKind)
 #: The ``library_read`` address of the project's page of a kind, such as

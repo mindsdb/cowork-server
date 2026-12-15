@@ -1,10 +1,11 @@
 """The project's README, Context, State and Log pages beside a project's own Library folder that holds a top-level
 README.md, context.md, state.md or log.md.
 
-The person's own file replaces the page of its kind as Cowork first wrote it from its template, in either order:
-the template page goes to Archived, where the person can Restore it, and the file's listed page is that kind's page,
-its version 1 by an outside writer. A template page someone changed stays, and the file lists beside it as a source.
-The project's coordinator finds the person's file as the project's page of its kind, reads it, and never writes it."""
+Such a file becomes the project's page of its kind, unless the project already has one, and the coordinator's go and
+a relaunch make no template page of a kind the folder already gave. So with the template pages first, each file
+lists beside its page as a source; with the folder first, each file is its kind's page, its version 1 by an outside
+writer. No project page ever goes to Archived, so a project keeps one page of each kind, and the Library folder
+rollback leaves the base the template pages it made, or none of a kind for its next go to make."""
 
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,8 +19,10 @@ from cowork.factory.library_contracts import PROJECT_NOTE_KINDS
 from cowork.factory.library_folder import list_project_library_folder, save_library_folder
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory.test_factory_lineage import LIBRARY_FOLDER_ROLLBACK
 from tests.factory.test_factory_mcp import library_call
-from tests.factory.test_library_project_folder import OWNER, _put, _save
+from tests.factory.test_library_own_folder_files import _factory_alembic
+from tests.factory.test_library_project_folder import OWNER, _put
 from tests.factory.test_project_notes_template import TEMPLATE, api, registered, start_and_go  # noqa: F401
 from tests.factory.test_project_notes_write_read import coordinator, hooks
 
@@ -82,18 +85,15 @@ def _project_page(*, db_uri: str, project_id: str, kind: str) -> str | None:
         return page.page_id if page is not None else None
 
 
-def _tree(folder: Path) -> list[str]:
-    return sorted(str(path.relative_to(folder)) for path in folder.rglob("*"))
-
-
-def test_a_save_lists_each_top_level_file_in_place_of_its_untouched_template_and_archives_the_template(
+def test_a_save_after_the_templates_lists_each_top_level_file_as_a_source_beside_its_page_and_archives_nothing(
     factory_home, factory_work_item_project, notes,
 ):
     """The coordinator's first launch made the project's four pages from their templates, and nobody changed them.
     The person then saves their notes folder, which holds a README.md, a context.md, a state.md and a log.md at its
-    top. Each file becomes the project's page of its kind, its version 1 by an outside writer, and the template page
-    goes to Archived with its version 1. The Save copies none of the four into the folder, so the folder holds only
-    the person's files. The coordinator's next go makes no page, and the project's page of each kind is the file's."""
+    top. The project already has a page of each kind, so each file lists beside it as a source, its version 1 by an
+    outside writer, and the templates stay the project's pages, listed, with their files copied into the folder. No
+    project page goes to Archived, so no Restore can ever list a second page of a kind, and the coordinator's next go
+    makes no page."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
     templates = _templates(db_uri=db_uri, project_id=project_id)
 
@@ -101,53 +101,30 @@ def test_a_save_lists_each_top_level_file_in_place_of_its_untouched_template_and
 
     assert saved.listed == 4
     listed = _pages(db_uri=db_uri, project_id=project_id, listed=True)
-    archived = _pages(db_uri=db_uri, project_id=project_id, listed=False)
-    assert archived == templates
-    assert sorted(listed) == sorted(KIND_OF.values())
+    assert _pages(db_uri=db_uri, project_id=project_id, listed=False) == {}
+    assert {kind: listed[kind] for kind in PROJECT_NOTE_KINDS} == templates
+    assert sorted(set(listed) - set(PROJECT_NOTE_KINDS)) == sorted(FILES)
     for name, kind in KIND_OF.items():
-        assert _versions(factory_home, listed[kind]) == [(1, "external", None)]
+        assert _versions(factory_home, listed[name]) == [(1, "external", None)]
         assert _versions(factory_home, templates[kind]) == [(1, "user", OWNER)]
-        assert _project_page(db_uri=db_uri, project_id=project_id, kind=kind) == listed[kind]
-    assert _tree(notes) == sorted(FILES)
+        assert _project_page(db_uri=db_uri, project_id=project_id, kind=kind) == templates[kind]
+        assert (notes / _row_path(db_uri=db_uri, page_id=templates[kind])).read_bytes() == TEMPLATE[kind][1].encode()
+        assert (notes / name).read_bytes() == FILES[name]
     with write_transaction(db_uri=db_uri) as session:
         assert library.create_project_pages_in_transaction(
             session=session, owner_user_id=OWNER, project_id=project_id, project_label="alpha", at=datetime.now(UTC),
         ) == []
+        for page_id in templates.values():
+            assert not library.move_to_trash(session=session, page=session.get(LibraryPageRow, page_id),
+                                             at=datetime.now(UTC))
 
 
-def test_a_template_someone_changed_stays_the_projects_page_and_the_file_lists_beside_it_as_a_source(
-    factory_home, factory_work_item_project, notes,
-):
-    """The person saved their own words in the README in the window, and edited Context's file in their editor
-    before the Save, which the Save keeps as a version. Those two stay the project's pages, and the folder's
-    README.md and context.md list beside them as sources. State and Log were never changed, so the person's
-    state.md and log.md replace them."""
-    db_uri, project_id = factory_home.db_uri, factory_work_item_project
-    templates = _templates(db_uri=db_uri, project_id=project_id)
-    _save(db_uri=db_uri, page_id=templates["readme"], body=b"# alpha\n\nThe person's own words.\n")
-    store_context = factory_home.home / "library" / project_id / _row_path(db_uri=db_uri, page_id=templates["context"])
-    store_context.write_bytes(b"## Rules\n\n- Edited in the person's editor.\n")
-
-    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(notes))
-
-    listed = _pages(db_uri=db_uri, project_id=project_id, listed=True)
-    assert listed["readme"] == templates["readme"] and listed["context"] == templates["context"]
-    assert {"README.md", "context.md"} <= set(listed)
-    assert _versions(factory_home, listed["README.md"]) == [(1, "external", None)]
-    assert _pages(db_uri=db_uri, project_id=project_id, listed=False) == {
-        "state": templates["state"], "log": templates["log"],
-    }
-    assert listed["state"] != templates["state"] and listed["log"] != templates["log"]
-    assert _project_page(db_uri=db_uri, project_id=project_id, kind="readme") == templates["readme"]
-    assert _project_page(db_uri=db_uri, project_id=project_id, kind="state") == listed["state"]
-
-
-def test_a_save_before_the_coordinators_first_launch_leaves_no_template_page_of_a_kind_the_folder_holds(
+def test_a_save_before_the_coordinators_first_launch_leaves_no_template_page_of_a_kind_the_folder_gave(
     factory_home, factory_work_item_project, tmp_path,
 ):
     """The person saves a folder that holds a README.md and a log.md before the project's coordinator ever started.
-    The files take their kinds, and the coordinator's first go makes only the Context and State it lacks, so no
-    template page of a kind the folder holds is ever made, archived or shown."""
+    The files become the project's README and Log, and the coordinator's first go makes only the Context and State it
+    lacks, so no template page of a kind the folder gave is ever made."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
     folder = tmp_path / "Team notes"
     for name in ("README.md", "log.md"):
@@ -165,53 +142,57 @@ def test_a_save_before_the_coordinators_first_launch_leaves_no_template_page_of_
     assert sorted(created) == sorted([listed["context"], listed["state"]])
     assert _pages(db_uri=db_uri, project_id=project_id, listed=False) == {}
     assert _versions(factory_home, listed["readme"]) == [(1, "external", None)]
+    assert _versions(factory_home, listed["log"]) == [(1, "external", None)]
 
 
-def test_a_file_added_after_the_save_replaces_its_untouched_template_at_look_for_new_files_and_restore_brings_it_back(
+def test_a_file_added_after_the_save_lists_as_a_source_beside_its_page_at_look_for_new_files(
     factory_home, factory_work_item_project, tmp_path,
 ):
-    """The Save copied the untouched README into the folder, since the folder held no README.md then. The person
-    adds one, and Look for new files lists it as the project's README and archives the template, whose copied file
-    stays where an archived page's file stays. A Restore lists the template again, beside the file's page."""
+    """The Save copied the README template into the folder, since the folder held no README.md then. The person adds
+    one, and Look for new files lists it as a source beside the project's README, which stays listed and keeps its
+    copied file."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
     templates = _templates(db_uri=db_uri, project_id=project_id)
     folder = tmp_path / "Team notes"
     folder.mkdir()
     save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
     template_file = folder / _row_path(db_uri=db_uri, page_id=templates["readme"])
-    assert template_file.read_bytes() == TEMPLATE["readme"][1].encode()
     _put(folder=folder, path="README.md", body=FILES["README.md"])
 
     looked = list_project_library_folder(db_uri=db_uri, project_id=UUID(project_id), owner_user_id=OWNER)
 
     assert looked.listed == 1
     listed = _pages(db_uri=db_uri, project_id=project_id, listed=True)
-    assert _pages(db_uri=db_uri, project_id=project_id, listed=False) == {"readme": templates["readme"]}
-    assert _project_page(db_uri=db_uri, project_id=project_id, kind="readme") == listed["readme"]
+    assert _pages(db_uri=db_uri, project_id=project_id, listed=False) == {}
+    assert listed["readme"] == templates["readme"]
+    assert _versions(factory_home, listed["README.md"]) == [(1, "external", None)]
+    assert _project_page(db_uri=db_uri, project_id=project_id, kind="readme") == templates["readme"]
     assert template_file.read_bytes() == TEMPLATE["readme"][1].encode()
 
-    library.restore_trashed_page(db_uri=db_uri, owner_user_id=OWNER, page_id=templates["readme"])
 
-    assert _pages(db_uri=db_uri, project_id=project_id, listed=False) == {}
-    assert library.get_page(
-        db_uri=db_uri, owner_user_id=OWNER, project_id=project_id, page_id=templates["readme"],
-    ).body_markdown == TEMPLATE["readme"][1]
-
-
-def test_a_restore_of_a_template_the_save_left_out_writes_its_file_in_the_folder(
-    factory_home, factory_work_item_project, notes,
+@pytest.mark.parametrize("order", ["templates-first", "folder-first"])
+def test_the_library_folder_rollback_leaves_the_base_one_listed_page_of_each_kind_or_none_for_its_go_to_make(
+    factory_home, factory_work_item_project, notes, order,
 ):
-    """A template the person's file replaced at the Save was never copied into the folder. Its Restore writes its
-    head there, at its own path, so the page reads its file again."""
+    """The documented Library folder rollback deletes the pages a listing made from the person's files, and archives
+    nothing. Templates first, the coordinator's go made the four pages and the Save listed the person's files as
+    sources: the base keeps the four template pages, listed, so its coordinator reads and writes them. Folder first,
+    the Save made the person's files the project's pages: the base has no page of those kinds, archived or not, so its
+    next go makes each from its template."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
-    templates = _templates(db_uri=db_uri, project_id=project_id)
+    templates = _templates(db_uri=db_uri, project_id=project_id) if order == "templates-first" else {}
     save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(notes))
-    path = _row_path(db_uri=db_uri, page_id=templates["state"])
-    assert not (notes / path).exists()
 
-    library.restore_trashed_page(db_uri=db_uri, owner_user_id=OWNER, page_id=templates["state"])
+    rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
-    assert (notes / path).read_bytes() == TEMPLATE["state"][1].encode()
+    assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
+    kept = factory_home.rows(
+        sql="SELECT kind, page_id, trashed_at FROM library_pages WHERE project_id = ? AND kind IN "
+            "('readme', 'context', 'state', 'log') ORDER BY kind",
+        parameters=(project_id,),
+    )
+    assert kept == sorted((kind, page_id, None) for kind, page_id in templates.items())
+    assert factory_home.rows(sql="SELECT count(*) FROM library_pages WHERE kind = 'source'") == [(0,)]
 
 
 def _row_path(*, db_uri: str, page_id: str) -> str:
@@ -222,17 +203,18 @@ def _row_path(*, db_uri: str, page_id: str) -> str:
 async def test_the_coordinator_reads_the_persons_file_as_its_project_page_and_never_writes_it(
     api, factory_home, factory_work_item_project, tmp_path,
 ):
-    """The coordinator's go made the project's pages, and the person then saved a folder that holds a context.md
-    and a log.md. The coordinator's ``project:context`` reads the person's file. Its Context save and its Log entry
-    each refuse with ``not_your_page`` and leave the file and the page as they were, so the person's file stays
-    theirs. State, which no file replaced, takes the coordinator's save as before."""
+    """The person saved a folder that holds a context.md and a log.md before the coordinator's go, so the files are
+    the project's Context and Log. The coordinator's ``project:context`` reads the person's file. Its Context save
+    and its Log entry each refuse with ``not_your_page`` and leave the file and the page as they were, so the
+    person's file stays theirs. State, which the go made from its template, takes the coordinator's save as
+    before."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
     folder = tmp_path / "Team notes"
     for name in ("context.md", "log.md"):
         _put(folder=folder, path=name, body=FILES[name])
+    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
     async with api as client, hooks(factory_home) as mcp:
         coord = await coordinator(client, factory_home, project_id=project_id)
-        save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
         context = await library_call(mcp, coord.token, "library_read", address="project:context")
         refused = await library_call(mcp, coord.token, "library_write", kind="context", title="Context",
                                      markdown="## Rules\n\n- The coordinator's rule.\n", base_version=context["version"])
