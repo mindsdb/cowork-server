@@ -749,7 +749,7 @@ WORK_ITEM_PROPOSE = Tool(
     name="work_item_propose",
     description=(
         "Propose a change to a work item in the project you coordinate: set_kind or set_priority, split it into"
-        " parts, or combine target_id into it. Proposing changes nothing: the user ticks the changes to apply on"
+        " parts, or combine it into target_id. Proposing changes nothing: the user ticks the changes to apply on"
         " one card, and you keep working meanwhile. The card shows when your turn ends, with every change you"
         " proposed this turn, or at once when Cowork can't see your turns, and then each later call adds its change"
         f" to that card until the user answers it. One card holds at most {WORK_ITEM_CHANGES_PER_CARD} changes."

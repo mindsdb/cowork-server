@@ -49,12 +49,14 @@ class ChangeProposalInput(BaseModel):
 
     action: WorkItemChangeAction = Field(description=(
         "set_kind or set_priority changes one field of the work item; split divides it into parts, and combine"
-        " merges target_id into it."
+        " moves it into target_id, which keeps its agents and its step."
     ))
-    work_item_id: str = Field(min_length=1, description="The work item to change, in the project you coordinate.")
-    target_id: str | None = Field(
-        default=None, min_length=1, description="combine only: the other work item, never work_item_id itself.",
-    )
+    work_item_id: str = Field(min_length=1, description=(
+        "The work item to change, in the project you coordinate. For combine, the work item that moves and closes."
+    ))
+    target_id: str | None = Field(default=None, min_length=1, description=(
+        "combine only: the work item that work_item_id moves into, never work_item_id itself."
+    ))
     value: int | WorkKind | None = Field(default=None, description=(
         "set_kind: the kind of work. set_priority: 0 to 4. split: the number of parts, 2 to 10. combine: omit."
     ))
