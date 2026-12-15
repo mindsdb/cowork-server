@@ -142,7 +142,7 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.15.1rc1"
+version = "2.26.12.15.1rc2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -165,9 +165,9 @@ dependencies = [
     { name = "truststore" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/65/e7a9b049a4a84c273b9c983edbe926711ad2db953135a013f79431cf0b23/anton_agent-2.26.12.15.1rc1.tar.gz", hash = "sha256:3d862967e2eca954a85d8ed28eb3b2f87c79b21eb1ca31199cb743f486d94c2b", size = 8254749, upload-time = "2026-12-15T06:30:22.261Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/35/fa/3b97f437c3d4a669b8d35b2b41b83f91ef6e531662156c3277d4cc4e05d5/anton_agent-2.26.12.15.1rc2.tar.gz", hash = "sha256:77eb3cb52b40f96404410c385ca9688a0ee12279ea3c40a664176c4306d9ae21", size = 8257255, upload-time = "2026-12-15T07:36:48.365Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2a/bd/a4236f7ebd262ac5e65b04114aa20093e458afe7bac7a0b0403d77297558/anton_agent-2.26.12.15.1rc1-py3-none-any.whl", hash = "sha256:eb24c62ade95a801a9585f16f5cff51eb1233d67489783226289d12501737981", size = 4828075, upload-time = "2026-12-15T06:30:19.729Z" },
+    { url = "https://files.pythonhosted.org/packages/76/1d/54d48dac960a8bfe8ef7a3a019b729c76b32f800beedec642daed8604620/anton_agent-2.26.12.15.1rc2-py3-none-any.whl", hash = "sha256:c431673d0a7653d5a2d6bb0255497a2a7b07e869fb045e9a8c11aef742958854", size = 4829030, upload-time = "2026-12-15T07:36:46.223Z" },
 ]
 
 [[package]]
@@ -463,7 +463,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'channels'", specifier = ">=3.9.0" },
     { name = "alembic", specifier = ">=1.17.0" },
-    { name = "anton-agent", specifier = ">=2.26.12.15.1rc1,<3" },
+    { name = "anton-agent", specifier = ">=2.26.12.15.1rc2,<3" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "beautifulsoup4", specifier = "==4.15.0" },
     { name = "cryptography", specifier = ">=48.0.0,<51" },
