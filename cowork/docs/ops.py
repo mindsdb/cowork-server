@@ -66,6 +66,7 @@ from .model import (
     to_iso_date,
     to_number,
 )
+from .render import chart_rows
 
 MAX_OPS = 200
 
@@ -557,17 +558,48 @@ def _rename_in_charts(tab: dict[str, Any], table_id: str, before: str, after: st
             ctx.mark(tab, b)
 
 
-def _repair_chart_sources(ctx: _Ctx) -> None:
-    """After a call, re-link any chart whose table id no longer exists (see chart_source_table)."""
+def _draws_from(table: Block, src: dict[str, Any]) -> bool:
+    """Whether ``table`` still has the label column and a value column of a chart's ``source``."""
+    names = {name_key(c["name"]) for c in table["columns"]}
+    return name_key(src["x"]) in names and any(name_key(y) in names for y in src["y"])
+
+
+def _repair_chart_sources(ctx: _Ctx, before: Doc) -> None:
+    """After a call, no chart has lost the data it drew in ``before``.
+
+    A chart whose table id no longer exists is linked to a table with its
+    columns (chart_source_table). Left without its table, its label column or
+    all its value columns, it keeps the numbers it last drew as its own.
+
+    The person's delete never links a chart to another table that was already
+    there with other numbers: the chart would silently show those instead. The
+    agent's does, since it may write a table's new version before it deletes
+    the old one.
+    """
+    was_tabs = {t["id"]: t for t in before["tabs"]}
     for tab in ctx.doc["tabs"]:
-        ids = {b["id"] for b in tab["blocks"] if b["type"] == "table"}
+        tables = {b["id"]: b for b in tab["blocks"] if b["type"] == "table"}
+        was_tab = was_tabs.get(tab["id"])
+        was = {b["id"]: b for b in was_tab["blocks"]} if was_tab else {}
         for b in tab["blocks"]:
             src = b.get("source") if b["type"] == "chart" else None
-            if not src or src.get("table") in ids:
+            if not src:
                 continue
-            found = chart_source_table(tab, b)
-            if found is not None:
-                src["table"] = found["id"]
+            table = tables.get(src["table"])
+            if table is not None and _draws_from(table, src):
+                continue
+            old = was.get(b["id"])
+            # A source this call wrote is the caller's own choice, whatever it draws.
+            drawn = chart_rows(was_tab, old) if old and old.get("source") == src else ([], [])
+            if table is None and (found := chart_source_table(tab, b)) is not None:
+                if (not ctx.literal or not drawn[1] or found["id"] not in was
+                        or found["id"] == chart_source_table(was_tab, old)["id"] or chart_rows(tab, b) == drawn):
+                    src["table"] = found["id"]
+                    ctx.mark(tab, b)
+                    continue
+            if drawn[1]:
+                del b["source"]
+                b["x"], b["series"] = drawn
                 ctx.mark(tab, b)
 
 
@@ -882,7 +914,7 @@ def apply_ops(
             raise DocError("bad_op", f"op {n} ({op['op']}, counting from 0): a field has the wrong type "
                            f"or shape ({exc}).", op=n) from exc
         results.append({"op": n, **res})
-    _repair_chart_sources(ctx)
+    _repair_chart_sources(ctx, doc)
     if not ctx.literal:
         for tab_id, ids in ctx.touched.items():
             tab_ = find_tab(work, tab_id)

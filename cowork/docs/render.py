@@ -409,8 +409,16 @@ def inline_html(text: str) -> str:
     return "".join(out)
 
 
+_INLINE_TAG = re.compile(r"<[^>]*>")
+
+
+def inline_plain(text: str) -> str:
+    """Inline Markdown as the words it shows, as the editor's inlineToPlain reads it."""
+    return html.unescape(_INLINE_TAG.sub("", inline_html(text)))
+
+
 def chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
-    """A chart's labels and series, from its own data or its source table."""
+    """A chart's labels (plain text) and series, from its own data or its source table."""
     src = b.get("source")
     if not src:
         return list(b.get("x", [])), list(b.get("series", []))
@@ -421,7 +429,7 @@ def chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], l
     xcol = cols.get(name_key(src["x"]))
     if xcol is None:
         return [], []
-    labels = [r["cells"].get(xcol["id"], "") for r in table["rows"]]
+    labels = [inline_plain(r["cells"].get(xcol["id"], "")) for r in table["rows"]]
     series = []
     for name in src["y"]:
         c = cols.get(name_key(name))
