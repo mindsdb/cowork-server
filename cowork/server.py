@@ -999,6 +999,7 @@ async def lifespan(app: FastAPI):
         await stop_hook_listener(hook_listener)
         if (receiver := getattr(app.state, "hook_receiver", None)) is not None:
             await receiver.stop_feedback()
+            await receiver.stop_timings()
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes

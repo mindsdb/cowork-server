@@ -13,10 +13,12 @@ from unittest.mock import patch
 import pytest
 
 from cowork.factory.codex_health import expire_due
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.measurement_writer import flush_due_requests
 from cowork.factory.notifier import notifier_for
 from cowork.factory.price_refresh import seed_prices
 from tests.factory.test_codex_hook_adapter import FIXTURES, SESSION, capture, hook, launch, post, replay, sidecar  # noqa: F401
+from tests.factory.test_factory_hooks_transport import BEARER
 from tests.factory.test_otlp_receiver import PRIVATE, _batch, _export, _log, _register
 
 pytestmark = pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="Unix desktop hook socket")
@@ -163,6 +165,36 @@ async def test_late_completion_keeps_unknown_price_and_is_logged(sidecar, factor
             await _export(server=server, session=SESSION, batch=_batch(completion(model_reasoning_effort="low")))
     assert saved(factory_home, "effort,usd_list,unpriced_reason") == [(None, None, "tier_unknown")]
     assert "after request settlement" in caplog.text
+
+
+async def test_live_coverage_tracks_a_gap_while_settled_mixed_spend_remains_visible(sidecar, factory_home, monkeypatch):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "UserPromptSubmit", conversation=MAIN, turn_id=TURN, prompt="open")
+        await attempt(server, request_id="priced")
+        await _export(server=server, session=SESSION, batch=_batch(start(), completion()))
+        await attempt(server, request_id="awaiting-telemetry")
+        await hook(server, "Stop", conversation=MAIN, turn_id=TURN)
+        settle(factory_home)
+
+        async def assert_live_coverage(*, missing):
+            coverage = await server.api.get("/api/v1/factory/coverage", headers=BEARER)
+            state = await server.api.get("/api/v1/factory/state", headers=BEARER)
+            assert coverage.status_code == state.status_code == 200
+            live = next(row for row in coverage.json()["sessions"] if row["session_id"] == SESSION)
+            snapshot = state.json()
+            agent = next(row for row in snapshot["sessions"] if row["session_id"] == SESSION)
+            cost = next(row for row in snapshot["session_costs"] if row["session_id"] == SESSION)
+            assert live["telemetry"] == ("codex_not_arriving" if missing else "on")
+            assert agent["codex_telemetry_missing"] is missing
+            assert not cost["cost_unavailable"]
+            assert (cost["usd_priced"], cost["unpriced_requests"], cost["usd_list"]) == (13, 1, None)
+
+        await assert_live_coverage(missing=True)
+        await _export(server=server, session=SESSION, batch=_batch(completion()))
+        await assert_live_coverage(missing=False)
 
 
 async def test_worker_restart_keeps_unattributed_attempt_and_late_match_immutable(sidecar, factory_home, caplog):

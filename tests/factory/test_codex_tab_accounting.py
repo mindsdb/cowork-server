@@ -1,12 +1,15 @@
 """Codex usage can identify a conversation without bounding a user turn."""
 
+import io
 import json
+import zipfile
 from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
 
 from cowork.factory.agent_costs import read_today
+from cowork.factory.coverage import read_factory_coverage
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import TurnEnded, TurnEndedData
 from cowork.factory.measurement_contracts import RequestInput, Tokens
@@ -17,6 +20,8 @@ from cowork.factory.price_store import import_prices
 from cowork.factory.prices import PricingRequest, price_request
 from cowork.factory.queries.__main__ import main
 from cowork.factory.records import codex_measurement_conversation, latest_conversation_empty_in_transaction, read_conversations
+from cowork.factory.usage_summary import UsageSummary
+from cowork.factory.usage_summary_routes import factory_usage_summary
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import dispose_engines, read_transaction, write_transaction
@@ -83,7 +88,7 @@ def test_unknown_turn_preserves_mixed_spend_and_identity_after_relaunch(tab):
         assert latest_conversation_empty_in_transaction(session=db, session_id="tab")
         run = get_run_rollup(session=db, session_id="tab")
         work = get_work_item_rollup(session=db, work_item_id=item.id)
-        today = read_today(session=db, owner_user_id="owner", since=START)
+        today = read_today(session=db, owner_user_id="owner", since=START, agents_without_cost=0)
         assert (run.turns, run.slices[0].requests, work.slices[0].requests) == (0, 3, 3)
         for total in (run, work, today):
             assert (total.usd_priced, total.unpriced_requests) == (1, 2)
@@ -117,6 +122,40 @@ def test_vendor_check_at_rounding_boundary_and_when_vendor_sends_nothing(tab, ve
     assert row["tolerance_micro_usd"] == (2 if vendor is not None else None)
     assert row["gap_micro_usd"] == (vendor - 4 if vendor is not None else None)
     assert row["passed"] is passed
+
+
+def test_usage_summary_includes_conversation_only_spend_and_coverage_counts_the_known_turn(tab):
+    store, item = tab
+    native = "conversation"
+    index = _reserve(uri=store.db_uri, native=native, seconds=0)
+    _request(uri=store.db_uri, native=native, conversation=index, index=None, name="warmup", seconds=1)
+    _request(uri=store.db_uri, native=native, conversation=index, index=None, name="priority", speed="fast", seconds=2)
+    append_event(db_uri=store.db_uri, event=_turn_started(project=item.project_id, session_id="tab", index=0,
+                                                          at=START + timedelta(seconds=3), harness="codex_tab", harness_id=native))
+    _request(uri=store.db_uri, native=native, conversation=index, index=0, name="answer", seconds=4)
+    append_event(db_uri=store.db_uri, event=TurnEnded(
+        user_id="owner", project_id=item.project_id, session_id="tab", harness="codex_tab", harness_session_id=native,
+        source="hook", at=START + timedelta(seconds=5), data=TurnEndedData(turn_index=0, reason="stop"),
+    ))
+    now = START + timedelta(minutes=1)
+    flush_due_requests(db_uri=store.db_uri, now=now)
+
+    with read_transaction(db_uri=store.db_uri) as db:
+        run = get_run_rollup(session=db, session_id="tab")
+        group, = read_factory_coverage(session=db, user_id="owner", now=now).groups
+    assert (run.turns, run.usd_priced, run.unpriced_requests) == (1, 2, 1)
+    assert (group.source, group.turns, group.turns_with_requests, group.requests_by_maker) == ("hook", 1, 1, {"session": 1})
+    assert (group.priced_requests, group.unpriced_requests_by_reason) == (1, {})
+
+    response = factory_usage_summary(owner="owner")
+    with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
+        member, = archive.namelist()
+        exported = UsageSummary.model_validate_json(archive.read(member))
+    path, = [path for day in exported.days for path in day.paths if path.launch_path == "codex_tab"]
+    assert (path.turns, path.turns_with_requests, path.requests_by_maker) == (1, 1, {"session": 3})
+    assert (path.priced_requests, path.unpriced_requests_by_reason) == (2, {"fast_tier": 1})
+    line, = exported.cost_lines.lines
+    assert (line.work_item_id, line.usd_priced, line.unpriced_requests) == (item.id, 2, 1)
 
 
 def test_price_uses_only_openai_and_fails_without_usage_at_zero(tab, monkeypatch):

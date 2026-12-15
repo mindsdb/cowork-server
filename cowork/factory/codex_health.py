@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
@@ -10,7 +10,6 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.models import STREAM_ROW_ID, FactoryCodexTelemetryGap, FactoryStreamState
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_state import SessionRow
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -45,8 +44,8 @@ def observe_match(*, session: Session, session_id: str, launch_seq: int, at: dat
     session.flush()
 
 
-def missing_telemetry(*, session: Session, rows: Sequence[SessionRow], now: datetime) -> set[str]:
-    launches = {row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"}
+def missing_telemetry(*, session: Session, launches: Mapping[str, int | None], now: datetime) -> set[str]:
+    """Codex sessions whose specified launch has an expired, unrecovered telemetry gap."""
     if not launches:
         return set()
     gaps = session.exec(select(FactoryCodexTelemetryGap).where(
