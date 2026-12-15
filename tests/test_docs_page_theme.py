@@ -115,10 +115,17 @@ def test_the_page_width(width, css):
     assert ("max-width", css) in _theme_rules(_page({**DARK, "pageWidth": width}))[".page"]
 
 
-@pytest.mark.parametrize("font, first", [("inter", "Inter"), ("sans", "system-ui"), ("mono", '"JetBrains Mono"')])
+@pytest.mark.parametrize("font, first", [("inter", "Inter"), ("nunito", "Nunito"), ("sans", "system-ui"), ("mono", '"JetBrains Mono"')])
 def test_the_font(font, first):
     family = dict(_theme_rules(_page({**DARK, "font": font}))["body"])["font-family"]
     assert family.split(",")[0] == first
+
+
+def test_only_a_page_in_nunito_carries_it_with_its_italic():
+    face = re.compile(r"@font-face\{font-family:Nunito;font-style:(\w+);[^}]*base64,[^)]+\)")
+    assert face.findall(_page({**DARK, "font": "nunito"})) == ["normal", "italic"]
+    for theme in (None, DARK, {**DARK, "font": "mono"}):
+        assert not face.findall(_page(theme))
 
 
 def test_tabs_on_the_right_move_the_rail_and_mirror_its_icons():

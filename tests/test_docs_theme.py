@@ -33,7 +33,7 @@ from cowork.docs.theme import (
 
 _FIXTURE_BYTES = (Path(__file__).parent / "fixtures" / "doc_themes" / "doc_themes.json").read_bytes()
 # The same digest is pinned in cowork's docTheme.test.js.
-_FIXTURE_SHA256 = "2785f326462c38fd73d998892a79557ec58ff49a278064474c01cc36f8ce541b"
+_FIXTURE_SHA256 = "c38ec2034c68a53a880e6fe70c115dc6509692e4998b1aede6f9f7da813c3d9d"
 FIXTURE = json.loads(_FIXTURE_BYTES)
 
 _, _, DARK = BUILTIN_THEMES

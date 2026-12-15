@@ -919,13 +919,15 @@ _PAGE_FONTS = Path(__file__).with_name("page_fonts")
 FONT_STACK = 'Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif'
 
 
-def _font_face(style: str, name: str) -> str:
+def _font_face(style: str, name: str, family: str = "Inter") -> str:
     data = base64.b64encode((_PAGE_FONTS / name).read_bytes()).decode("ascii")
-    return (f"@font-face{{font-family:Inter;font-style:{style};font-weight:400 700;font-display:swap;"
+    return (f"@font-face{{font-family:{family};font-style:{style};font-weight:400 700;font-display:swap;"
             f"src:url(data:font/woff2;base64,{data}) format('woff2')}}")
 
 
 FONT_CSS = _font_face("normal", "inter.woff2") + _font_face("italic", "inter-italic.woff2")
+# Nunito, cut the same way, for a doc whose theme picks it (theme_css). OFL 1.1 (page_fonts/Nunito-OFL.txt).
+_NUNITO_CSS = _font_face("normal", "nunito.woff2", "Nunito") + _font_face("italic", "nunito-italic.woff2", "Nunito")
 # The PDF has no page palette of its own: code takes the light one, and the
 # variables it names (the page's light values).
 PDF_CSS = (FONT_CSS + ":root{--ink:#0e0f10;--ink-2:#3a3d40;--ink-4:#9b9fa3}" + code_css("light")
@@ -1126,6 +1128,8 @@ PAGE_TOKEN_MIX: dict[str, int] = {
 }
 _THEME_FONTS = {
     "inter": FONT_STACK,
+    # Inter next: it has the few marks Nunito lacks, such as arrows.
+    "nunito": "Nunito," + FONT_STACK,
     "sans": 'system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif',
     # JetBrains Mono is not embedded: a reader without it gets their system's monospace.
     "mono": '"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
@@ -1156,6 +1160,8 @@ def theme_css(theme: dict[str, Any] | None) -> str:
         tokens = _declarations({name: _mix(theme["text"], theme["background"], share)
                                 for name, share in PAGE_TOKEN_MIX.items()})
         parts.append(f"@media screen{{:root{{color-scheme:{scheme};{palette};{tokens}}}{code_css(scheme)}}}")
+    if theme["font"] == "nunito":
+        parts.append(_NUNITO_CSS)
     width = f"{theme['pageWidth']}px" if theme["pageWidth"] else "100%"
     parts.append(f"body{{font-family:{_THEME_FONTS[theme['font']]}}}.page,body.tabs-top .doc-tabstrip{{max-width:{width}}}")
     return "".join(parts)

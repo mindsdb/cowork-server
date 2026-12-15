@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-FONTS = ("inter", "sans", "mono")
+FONTS = ("inter", "nunito", "sans", "mono")
 TAB_POSITIONS = ("left", "right", "top")
 THEME_KEYS = ("name", "font", "text", "background", "pageWidth", "tabs")
 MAX_THEME_NAME = 40
