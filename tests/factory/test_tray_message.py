@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
-from cowork.factory.contract import TRAY_TYPED_MAX_CHARS
+from cowork.factory.contract import TRAY_CODEX_ENGINE_MAX_CHARS, TRAY_CODEX_TAB_MAX_CHARS, TRAY_TYPED_MAX_CHARS
 from cowork.factory.events import PromptSpan
 from cowork.factory.library_contracts import Anchor
 from cowork.factory.tray import TRAY_READ_NOTICE
@@ -38,6 +38,7 @@ SEND_ID = "snd_0123456789abcdef0123456789abcdef"
 PAGE_ID = "pg_0123"
 THREAD_ADDRESS = f"library:{PAGE_ID}#{SEND_ID}"
 #: The sentence that closes every message, after the thread address.
+DISCUSS_REQUEST = "Read each passage at its line and answer the notes."
 REPLY_SENTENCE = (
     'Reply under "Replies to your notes" on your own findings page, never on another writer\'s page, citing each'
     " passage by its number and this thread address; if you have no findings page, create it with library_write,"
@@ -171,6 +172,27 @@ def _text(*, message) -> str:
     return "".join(part.text for part in message.parts)
 
 
+@pytest.mark.parametrize("summary", ["Check the quarterly figures.", "Quarterly figures. " * TRAY_TYPED_MAX_CHARS])
+def test_long_send_pointer_keeps_authored_summary_within_the_terminal_budget(summary):
+    message = build_message(
+        send_id=SEND_ID, page_id=PAGE_ID, file_name=FILE_NAME, harness="claude_code", summary=summary,
+        notes=[TrayMessageNote(anchor=_anchor(quote="Quarterly report."), note="x" * TRAY_TYPED_MAX_CHARS, line=10, number=1)],
+    )
+    pointer = _text(message=message)
+    assert not message.inline
+    assert len(pointer) <= TRAY_TYPED_MAX_CHARS
+    assert "tray_read" in pointer
+    (label,) = message.spans
+    assert label.origin == "typed"
+    excerpt = pointer[label.start:label.end]
+    assert excerpt and summary.startswith(excerpt)
+    assert pointer.startswith(f"{SEND_ID}: {excerpt}")
+    if len(summary) > TRAY_TYPED_MAX_CHARS:
+        assert pointer[label.end:].startswith("… (full summary in tray_read)")
+    else:
+        assert excerpt == summary
+
+
 def test_the_message_opens_with_the_send_id_and_quotes_each_note_with_its_link():
     message = _message(notes=[("The clock drifts.", "Why only on Mondays?"), ("The NTP poll.", None)])
     text = _text(message=message)
@@ -181,7 +203,7 @@ def test_the_message_opens_with_the_send_id_and_quotes_each_note_with_its_link()
     assert f"Passage 1 at {FILE_NAME}:10." in text
     assert f"\nMy note: Why only on Mondays?\n[{FILE_NAME}:10](library:{PAGE_ID}#L10)" in text
     # A highlight has no note line.
-    assert text.endswith(f"```\n[{FILE_NAME}:11](library:{PAGE_ID}#L11)\n\nThread: {THREAD_ADDRESS}\n{REPLY_SENTENCE}")
+    assert text.endswith(f"```\n[{FILE_NAME}:11](library:{PAGE_ID}#L11)\n\nThread: {THREAD_ADDRESS}\n{DISCUSS_REQUEST}\n{REPLY_SENTENCE}")
     assert text.count("My note:") == 1
     for part in message.parts:
         assert text[part.offset:part.offset + len(part.text)] == part.text
@@ -398,6 +420,7 @@ def test_the_note_keeps_its_line_breaks_and_drops_tabs_and_carriage_returns():
     assert typed_note(note=None) is None
 
 
+@pytest.mark.parametrize("harness", ["codex_tab", "codex_engine"])
 @pytest.mark.parametrize(("page_text", "codex"), [
     ("$HOME", f"${WORD_JOINER}HOME"),
     ("$1", f"${WORD_JOINER}1"),
@@ -410,14 +433,14 @@ def test_the_note_keeps_its_line_breaks_and_drops_tabs_and_carriage_returns():
     ("$.field", "$.field"),
     ("€5 and £3", "€5 and £3"),
 ])
-def test_a_codex_recipient_gets_a_word_joiner_after_a_dollar_before_a_name_and_claude_never(*, page_text, codex):
+def test_a_codex_recipient_gets_a_word_joiner_after_a_dollar_before_a_name_and_claude_never(*, page_text, codex, harness):
     anchor = _anchor(quote=page_text)
-    assert page_passage(anchor=anchor, harness="codex_tab") == codex
+    assert page_passage(anchor=anchor, harness=harness) == codex
     assert page_passage(anchor=anchor, harness="claude_code") == page_text
     claude = _text(message=_message(notes=[(page_text, "$HOME is mine")], harness="claude_code"))
     assert WORD_JOINER not in claude
     # The user's own words never get the joiner.
-    codex_message = _message(notes=[(page_text, "$HOME is mine")], harness="codex_tab")
+    codex_message = _message(notes=[(page_text, "$HOME is mine")], harness=harness)
     assert "My note: $HOME is mine" in _text(message=codex_message)
 
 
@@ -563,6 +586,24 @@ def test_a_selection_over_the_quote_limit_is_fenced_as_its_start_an_ellipsis_and
     start, end = "s" * 250, "e" * 250
     message = _message(notes=[(start, "long one")], end_quote=end)
     assert message.parts[1].text == f"```{PAGE_TEXT_INFO}\n{start}\n…\n{end}\n```"
+
+
+@pytest.mark.parametrize(("harness", "limit", "count"), [
+    ("codex_engine", TRAY_CODEX_ENGINE_MAX_CHARS, 37),
+    ("codex_tab", TRAY_CODEX_TAB_MAX_CHARS, 193),
+])
+def test_both_codex_harnesses_measure_full_valid_notes_in_code_points(*, harness, limit, count):
+    quote = "`" * 500
+    baseline = _message(notes=[(quote, "🌱")] * count, harness=harness)
+    added, extra = divmod(limit - baseline.formatted_length, count)
+    notes = [(quote, "🌱" * (1 + added + (index < extra))) for index in range(count)]
+    exact = _message(notes=notes, harness=harness)
+    notes[-1] = (quote, notes[-1][1] + "🌱")
+    assert max(len(words) for _, words in notes) <= 4_000
+    over = _message(notes=notes, harness=harness)
+    assert exact.inline and over.inline and exact.formatted_length == limit
+    assert len(_text(message=over)) == over.formatted_length == limit + 1
+    assert "tray_read" not in _text(message=over)
 
 
 def test_a_message_over_the_typed_limit_carries_only_the_send_id_and_points_to_tray_read():
@@ -804,7 +845,7 @@ def test_the_message_carries_the_thread_address_once_and_says_where_the_writer_r
     text = _text(message=message)
     assert text.count(THREAD_ADDRESS) == 1
     assert text.count(REPLY_SENTENCE) == 1
-    assert text.endswith(f"\n\nThread: {THREAD_ADDRESS}\n{REPLY_SENTENCE}")
+    assert text.endswith(f"\n\nThread: {THREAD_ADDRESS}\n{DISCUSS_REQUEST}\n{REPLY_SENTENCE}")
     assert message.parts[-1].kind == "typed"
     # The thread lines are fixed text, outside every span label.
     assert all(span.end <= len(text) - len(REPLY_SENTENCE) for span in message.spans)
