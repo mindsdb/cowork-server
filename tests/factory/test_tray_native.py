@@ -99,11 +99,12 @@ def test_replay_reads_only_the_engine_send_confirmed_in_that_turn(factory_home, 
                                                                FactoryEventRow.session_id == agent.id)).one()
     queued = EngineSubmission(launch_seq=launch_seq, spans=[], tray_send_id=send_id, tray_instruction_id=instruction_id)
     code.append_event(agent.id, _agent_started(agent, "consumer", None if steered else queued))
+    reply = {"factory_tray_reply": "Reply from the consuming turn."}
     source(code=code, session=agent, title="Turn finished", turn_id="consumer", phase="completed",
-           data={"factory_terminal_status": "completed", "factory_tray_reply": "Reply from the consuming turn."})
+           data={"factory_terminal_status": "completed", **({} if steered else reply)})
     if steered:
         source(code=code, session=agent, type=EventType.command_result, title="Follow-up delivered", phase="completed",
-               data={**queued.tray_receipt(), "factory_steer_turn_id": "consumer",
+               data={**queued.tray_receipt(), **reply, "factory_steer_turn_id": "consumer",
                      "factory_steer_sent_at": datetime.now(UTC).isoformat()})
     # Replay after a restart. The queued text's "You" row may already have been trimmed.
     replay = EngineEventAdapter(db_uri=uri, store=code)
@@ -154,23 +155,34 @@ async def test_anton_matches_the_complete_input_in_its_own_chat_and_settles_its_
     assert (completed.state, completed.reply) == (("answered", answer) if answer else ("finished_unanswered", None))
 
 
-@pytest.mark.parametrize("ahead", [19, 20])
+@pytest.mark.parametrize(("ahead", "action"), [
+    (20, "full"), (19, "steer"), (19, "remove"), (19, "reject"),
+    (19, "refuse_before_end"), (19, "refuse_after_end"), (19, "accept_after_end"),
+])
 def test_real_code_queue_enforces_the_twentieth_slot_and_can_steer_its_tray_instruction(
-    factory_home, library_api, handoff_held, monkeypatch, ahead,
+    factory_home, library_api, handoff_held, monkeypatch, ahead, action,
 ):
     import threading
     from types import SimpleNamespace
 
     from cowork.coding.contracts import QueuedInstruction
+    from cowork.coding.engines.base import SteerOutcome
     from cowork.coding.questions import AgentQuestion, PendingQuestion
     from cowork.coding.turns import RunningTurn
-    from tests.factory.tray_setup import set_state
+    from cowork.factory import events
+    from cowork.factory.event_stream import append_event
+    from cowork.factory.records import launch_pick
+    from tests.factory.tray_setup import OWNER, set_state
     from tests.support.coding.service_fakes import FakeEngine, service_with
 
     uri = factory_home.db_uri
     run_factory_migrations(db_uri=uri)
     page = write(db_uri=uri).page_id
-    launch(db_uri=uri, harness="codex_engine")
+    append_event(db_uri=uri, event=events.SessionLaunching(
+        user_id=OWNER, project_id="alpha", session_id=WRITER, harness="codex_engine", source="launcher",
+        data=events.SessionLaunchingData(name="Engine", flow_agent="coordinator", mode="manual", started_by="user",
+                                         launch=launch_pick(launched=events.HarnessPick(harness="codex_engine", mode="manual"))),
+    ))
     set_state(db_uri=uri, state="working", blocking=True)
     service = service_with(factory_home.home, FakeEngine(), factory_db_uri=uri)
     session = task(code=service.store, project="alpha", name=WRITER)
@@ -179,7 +191,15 @@ def test_real_code_queue_enforces_the_twentieth_slot_and_can_steer_its_tray_inst
     session.queued_instructions = [QueuedInstruction(id=str(i), prompt=f"Other input {i}") for i in range(ahead)]
     service.store.save_session(session)
     native_inputs = []
-    engine = SimpleNamespace(steer=lambda turn, prompt, attachments: native_inputs.append((turn, prompt)))
+    delayed = SteerOutcome()
+
+    def steer(turn, prompt, attachments):
+        native_inputs.append((turn, prompt))
+        if action == "reject":
+            raise RuntimeError("Codex rejected the steer.")
+        return delayed if action in {"refuse_before_end", "refuse_after_end", "accept_after_end"} else None
+
+    engine = SimpleNamespace(steer=steer)
     running = RunningTurn(engine=engine, turn_id="active-turn", thread=threading.current_thread())
     monkeypatch.setattr(engine_plan_go, "desktop_code_service", lambda **_: service)
     service._running[WRITER] = running
@@ -199,10 +219,48 @@ def test_real_code_queue_enforces_the_twentieth_slot_and_can_steer_its_tray_inst
         added = queue[-1]
         row = _row(uri, response.json()["send_id"])
         assert (added.id, added.factory_input.tray_send_id) == (row.engine_instruction_id, row.send_id)
+        if action == "remove":
+            service.remove_queued_turn(WRITER, added.id)
+            service.engine_events.drain(session_id=WRITER)
+            returned = _row(uri, row.send_id)
+            assert (returned.state, returned.reason) == ("returned", "removed_by_user")
+            assert tray_notes(client=library_api, page_id=page) == [note["note_id"]]
+            return
         set_state(db_uri=uri, state="working")
         service.store.update_session(WRITER, lambda current: setattr(current, "pending_question", None))
+        if action == "reject":
+            with pytest.raises(RuntimeError, match="Codex rejected"):
+                service.steer_queued_turn(WRITER, added.id)
+            assert not running.tray_input and not running.pending_tray_steers
+            assert service.get_session(WRITER).queued_instructions[-1].id == added.id
+            return
+        if action.endswith("_after_end"):
+            service.store.append_event(WRITER, _agent_started(session, "active-turn", None))
         service.steer_queued_turn(WRITER, added.id)
         assert native_inputs == [("active-turn", added.prompt)]
+        if action in {"refuse_before_end", "refuse_after_end", "accept_after_end"}:
+            assert not running.tray_input
+            if action.endswith("_after_end"):
+                service._running.pop(WRITER)
+                running.final_tray_reply = "The turn's final answer."
+                source(code=service.store, session=session, title="Turn finished", turn_id="active-turn",
+                       phase="completed", data={"factory_terminal_status": "completed"})
+            accepted = action == "accept_after_end"
+            delayed.settle(accepted)
+            receipt = service.events(WRITER).items[-1]
+            service.engine_events.drain(session_id=WRITER)
+            settled = _row(uri, row.send_id)
+            if accepted:
+                assert (receipt.title, settled.state, settled.reply) == ("Follow-up delivered", "answered", "The turn's final answer.")
+                assert running.tray_input
+            else:
+                assert receipt.title == "Follow-up not delivered" and "factory_tray_reply" not in receipt.data
+                assert not running.tray_input and running.final_tray_reply is None
+                assert (settled.state, settled.reason, settled.reply) == ("returned", "not_delivered", None)
+                assert tray_notes(client=library_api, page_id=page) == [note["note_id"]]
+            assert not running.pending_tray_steers
+            return
+        assert running.tray_input
         receipt = service.events(WRITER).items[-1]
         assert (receipt.title, receipt.data["factory_steer_turn_id"]) == ("Follow-up", "active-turn")
         assert (receipt.data["factory_tray_instruction"], receipt.data["factory_tray_send"]) == (added.id, row.send_id)
@@ -255,7 +313,8 @@ def test_engine_keeps_only_the_final_assistant_reply_of_the_tray_turn(tray_input
                             get_session=lambda _: None, emit=lambda *_: None, run_next_queued=lambda *_: None,
                             deliver_pending_steer=lambda *_: None)
     _, end, _ = executor._collect_events("session", engine, "turn", start_recorded=True)
-    assert end.data.get("factory_tray_reply") == expected
+    assert "factory_tray_reply" not in end.data
+    assert running.final_tray_reply == expected
 
 
 def test_preceding_engine_turn_can_end_while_the_queue_acceptance_is_being_committed(

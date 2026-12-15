@@ -421,6 +421,10 @@ class CodingTurnOperations:
             if not self._tray_instruction_current(session_id=session_id, origin=factory_input):
                 raise StateConflict("This Library send is no longer addressed to this agent.")
             session = self.get_session(session_id)
+            if factory_input and factory_input.tray_send_id and session.status in {
+                SessionStatus.cancelled, SessionStatus.interrupted, SessionStatus.failed,
+            }:
+                raise StateConflict("Resume the stopped agent before sending it Library notes.")
             self._require_tray_question_closed(session=session, origin=factory_input)
             if session_id in self._maintenance and not maintenance_reserved:
                 raise RuntimeError("This coding task is being updated. Try again in a moment")
@@ -610,12 +614,13 @@ class CodingTurnOperations:
                 if not self._tray_instruction_current(session_id=session_id, origin=factory_input):
                     raise StateConflict("This Library send is no longer addressed to this agent.")
                 self._require_tray_question_closed(session=session, origin=factory_input)
-                running.tray_input = True
             engine, turn_id = running.route_steer(
                 prompt,
                 engine_attachments,
                 require_ready=intent.runs_immediately, factory_input=factory_input if not intent.name else None,
             )
+            if factory_input and factory_input.tray_instruction_id:
+                running.pending_tray_steers.add(factory_input.tray_instruction_id)
         if intent.runs_immediately:
             if engine is None:
                 raise RuntimeError("Coding agent state is inconsistent")
@@ -640,12 +645,17 @@ class CodingTurnOperations:
                 )
             return self.get_session(session_id)
         receipt = self._factory_steer_receipt(session, turn_id, intent, factory_input)
-        outcome = engine.steer(turn_id, prompt, engine_attachments) if engine is not None else None
+        try:
+            outcome = engine.steer(turn_id, prompt, engine_attachments) if engine is not None else None
+        except Exception:
+            self._settle_tray_steer(running, receipt, accepted=False)
+            raise
         if not intent.name and session.engine_id != "codex":
             # Older non-Codex adapters keep their existing measurement path.
             count_engine_steer(db_uri=self.factory_db_uri, session_id=session_id)
         if outcome is None:
             if receipt and factory_input and self.factory_db_uri:
+                self._settle_tray_steer(running, receipt, accepted=True)
                 save_engine_input(db_uri=self.factory_db_uri, session_id=session_id, submission=factory_input,
                                   turn_id=turn_id, prompt=prompt, steer=True)
             self._emit(
@@ -673,7 +683,9 @@ class CodingTurnOperations:
                 data={"delivery": "unconfirmed", **message_attachments(attachments)},
             ),
         )
-        outcome.on_settled(lambda ok, detail: self._record_late_steer(session_id, prompt, ok, detail, receipt, factory_input))
+        outcome.on_settled(lambda ok, detail: self._record_late_steer(
+            session_id, prompt, ok, detail, receipt, factory_input, running,
+        ))
         return self.get_session(session_id)
 
     def _factory_steer_receipt(self, session: CodingSession, turn_id: str, intent: CommandIntent,
@@ -692,20 +704,46 @@ class CodingTurnOperations:
         attachments: tuple[EngineInputReference, ...], factory_input: EngineSubmission | None = None,
     ) -> None:
         receipt = self._factory_steer_receipt(task, turn_id, CommandIntent.parse(prompt), factory_input)
-        outcome = engine.steer(turn_id, prompt, attachments)
+        with self._lock:
+            running = self._running.get(task.id)
+        try:
+            outcome = engine.steer(turn_id, prompt, attachments)
+        except Exception as exc:
+            if not factory_input or not factory_input.tray_send_id:
+                raise
+            # The steer left the queue before the new turn's runtime existed.
+            self._record_late_steer(task.id, prompt, False, str(exc), receipt, factory_input, running)
+            return
         if not receipt:
             return
         if outcome is None:
             if factory_input and self.factory_db_uri:
+                self._settle_tray_steer(running, receipt, accepted=True)
                 save_engine_input(db_uri=self.factory_db_uri, session_id=task.id, submission=factory_input,
                                   turn_id=turn_id, prompt=prompt, steer=True)
             self._emit(task.id, CodingEvent(type=EventType.command_result, title="Follow-up delivered",
                                             text="Codex accepted the queued instruction.", phase="completed", data=receipt))
         else:
-            outcome.on_settled(lambda ok, detail: self._record_late_steer(task.id, prompt, ok, detail, receipt, factory_input))
+            outcome.on_settled(lambda ok, detail: self._record_late_steer(
+                task.id, prompt, ok, detail, receipt, factory_input, running,
+            ))
+
+    def _settle_tray_steer(self, running: RunningTurn | None, receipt: dict[str, str], *, accepted: bool) -> None:
+        instruction = receipt.get("factory_tray_instruction")
+        if running is not None and instruction:
+            with self._lock:
+                running.pending_tray_steers.discard(instruction)
+                if not accepted:
+                    if not running.tray_input and not running.pending_tray_steers:
+                        running.final_tray_reply = None
+                    return
+                running.tray_input = True
+                if running.final_tray_reply:
+                    receipt["factory_tray_reply"] = running.final_tray_reply
 
     def _record_late_steer(self, session_id: str, prompt: str, ok: bool, detail: str, receipt: dict[str, str],
-                           factory_input: EngineSubmission | None = None) -> None:
+                           factory_input: EngineSubmission | None = None, running: RunningTurn | None = None) -> None:
+        self._settle_tray_steer(running, receipt, accepted=ok)
         if ok:
             if factory_input and self.factory_db_uri and receipt.get("factory_steer_turn_id"):
                 save_engine_input(db_uri=self.factory_db_uri, session_id=session_id, submission=factory_input,
@@ -723,7 +761,7 @@ class CodingTurnOperations:
                 title="Follow-up not delivered",
                 text=f"Codex did not accept the instruction ({detail or 'no reason given'}). Send it again.",
                 phase="failed",
-                data={"delivery": "failed", "prompt": prompt[:200]},
+                data={"delivery": "failed", "prompt": prompt[:200], **(factory_input.tray_receipt() if factory_input else {})},
             )
         try:
             self._emit(session_id, event)
@@ -797,7 +835,7 @@ class CodingTurnOperations:
                 raise KeyError("queued instruction not found")
             if instruction.wrap_up_attempt_id is not None:
                 raise WrapUpInstruction
-            self._emit_queued_removal(session_id, instruction_id)
+            self._emit_queued_removal(session_id, instruction_id, origin=instruction.factory_input)
         return self.get_session(session_id)
 
     def withdraw_wrap_up(self, session_id: str) -> CodingSession:
@@ -810,7 +848,7 @@ class CodingTurnOperations:
                     self._emit_queued_removal(session_id, item.id)
         return self.get_session(session_id)
 
-    def _emit_queued_removal(self, session_id: str, instruction_id: str) -> None:
+    def _emit_queued_removal(self, session_id: str, instruction_id: str, *, origin: EngineSubmission | None = None) -> None:
         self._emit(
             session_id,
             CodingEvent(
@@ -818,7 +856,7 @@ class CodingTurnOperations:
                 title="Queued instruction removed",
                 text="The instruction will not run after the active turn.",
                 phase="completed",
-                data={"queueId": instruction_id},
+                data={"queueId": instruction_id, **(origin.tray_receipt() if origin else {})},
             ),
             lambda current: self._remove_queued_instruction(current, instruction_id),
         )

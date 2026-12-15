@@ -1039,6 +1039,8 @@ class ResponsesHandler:
     schedule_id: str | None = None
     schedule_timezone: str | None = None
     wrap_up_attempt_id: str | None = None
+    before_start: Callable[[], Awaitable[None]] | None = None
+    tray_input: TrayInput | None = None
     adopt_missing_conversation: bool = True
 
     def __init__(
@@ -1385,8 +1387,7 @@ class ResponsesHandler:
                     interactive=self.interactive,
                     harness=self.harness_name,
                     picks=start.picks,
-                    tray_input=(TrayInput.from_text(text=_typed_text(start.harness_input))
-                                if self.harness_name == "anton" else None),
+                    tray_input=self.tray_input, before_start=self.before_start,
                     zdr=self.turn_zdr,
                     wrap_up_attempt_id=self.wrap_up_attempt_id,
                 )
@@ -1599,6 +1600,10 @@ class ResponsesHandler:
         # next project listing gives it back to their own personal-<project>.
         from cowork.services.project_access import has_lost_access, visibility_applies
 
+        if self.tray_input is not None and (
+            harness_name != "anton" or conversation.harness != "anton" or conversation.project_id != request.project_id
+        ):
+            raise HTTPException(status_code=409, detail="tray_handoff_changed")
         if visibility_applies(session.scope) and has_lost_access(session, conversation.project_id):
             raise HTTPException(
                 status_code=404,
@@ -2288,7 +2293,7 @@ class ResponsesHandler:
         lifecycle = TurnLifecycle(
             identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
             harness=self.harness_name, picks=picks, zdr=self.turn_zdr, wrap_up_attempt_id=self.wrap_up_attempt_id,
-            tray_input=TrayInput.from_text(text=question) if self.harness_name == "anton" else None,
+            tray_input=self.tray_input, before_start=self.before_start,
         )
         handle = await registry.start(
             conversation_id=str(conversation_id),

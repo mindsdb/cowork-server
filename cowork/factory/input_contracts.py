@@ -14,18 +14,19 @@ class TrayInput(BaseModel):
 
     send_id: str
     digest: str
+    attempt_id: str | None = None
 
     @classmethod
-    def from_text(cls, *, text: str) -> Self | None:
+    def from_text(cls, *, text: str, attempt_id: str | None = None) -> Self | None:
         if not text.startswith("snd_"):
             return None
         match = re.match(r"(snd_[0-9a-f]{32}):", text)
         if match is None:
             return None
-        return cls(send_id=match[1], digest=hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest())
+        return cls(send_id=match[1], digest=hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(), attempt_id=attempt_id)
 
     def matches(self, *, text: str) -> bool:
-        return self == type(self).from_text(text=text)
+        return self == type(self).from_text(text=text, attempt_id=self.attempt_id)
 
 
 class WindowSpan(BaseModel):

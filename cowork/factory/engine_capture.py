@@ -117,6 +117,8 @@ def is_ask_opening(raw: CodingEvent) -> bool:
 
 def _compact(raw: CodingEvent) -> CodingEvent | None:
     title = raw.title if raw.title in _STATE_TITLES else ""
+    if raw.title == "Queued instruction removed" and "factory_tray_instruction" in raw.data:
+        title = raw.title
     if ask_data(raw) is not None:
         # The ask owner needs the original bounded, redacted Code event. It is
         # delivered in the cursor transaction and never copied into our events.
@@ -124,7 +126,7 @@ def _compact(raw: CodingEvent) -> CodingEvent | None:
     if is_confirmed_steer(raw):
         return raw.model_copy(update={"text": "", "data": {
             k: raw.data[k] for k in ("factory_steer_turn_id", "factory_steer_sent_at",
-                                     "factory_tray_send", "factory_tray_instruction") if k in raw.data
+                                     "factory_tray_send", "factory_tray_instruction", "factory_tray_reply") if k in raw.data
         }})
     if raw.type == EventType.session and title == "Task settings changed":
         data = {k: raw.data[k] for k in ("before", "after") if k in raw.data}

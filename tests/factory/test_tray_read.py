@@ -49,6 +49,7 @@ def _page(*, scope) -> str:
 
 def _send_on(
     *, scope, page_id: str, notes: Sequence[str], quote: str = "q" * 230, numbers: Sequence[int] | None = None,
+    summary: str | None = None,
 ) -> str:
     """Send one note for each text in ``notes``, the i-th on line 3 + i, with
     the i-th of ``numbers`` as its tray number, or i + 1. Each passage has an
@@ -63,7 +64,7 @@ def _send_on(
         for index, note in enumerate(notes)
     ]
     answer = tray.send_notes(db_uri=scope.db_uri, owner_user_id=scope.user_id, request=TraySendRequest(
-        page_id=page_id,
+        page_id=page_id, summary=summary,
         notes=[
             TraySendNote(
                 note_id=note.note_id, resolved_version=1, line=3 + index,
@@ -162,6 +163,28 @@ async def test_each_note_carries_its_number_in_the_tray_at_send(*, mcp_caller):
     texts = await _every_part(client=client, token=token, send_id=send_id)
     notes = [note for text in texts for note in json.loads(text)["notes"]]
     assert [(note["note"], note["number"]) for note in notes] == [("The third.", 3), ("The fifth.", 5)]
+
+
+@pytest.mark.parametrize("phrase", ["Review these notes. ", '時計 🕰 "quoted"\n'])
+async def test_a_long_summary_and_its_passages_are_read_in_bounded_parts(mcp_caller, phrase):
+    scope, _, client = mcp_caller
+    token = _recipient_token(scope=scope)
+    summary = (phrase * 2200).strip()
+    send_id = _send_on(scope=scope, page_id=_page(scope=scope), notes=["One note"], summary=summary)
+    parts = []
+    cursor = None
+    while True:
+        error, text = await _call(client=client, token=token, send_id=send_id, cursor=cursor)
+        assert not error and _tokens(text=text) <= tray.TRAY_READ_PART_TOKENS
+        part = json.loads(text)
+        parts.append(part)
+        assert part["next"] != cursor or cursor is None
+        cursor = part["next"]
+        if cursor is None:
+            break
+    assert len(parts) > 2
+    assert "".join(part["summary"] or "" for part in parts) == summary
+    assert [note["note"] for part in parts for note in part["notes"]] == ["One note"]
 
 
 async def test_notes_outside_ascii_are_sent_as_themselves_and_counted_as_tokens(*, mcp_caller):

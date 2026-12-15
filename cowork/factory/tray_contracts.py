@@ -484,6 +484,7 @@ class TraySendAnswer(BaseModel):
     agent_name: str
     #: The writer's harness, which sets the typing rules for Codex.
     harness: Harness
+    anton_attempt_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     conversation_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     project_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     delivered: TrayDelivered
@@ -522,6 +523,7 @@ class TrayDelivery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     result: TrayDeliveryResult
+    anton_attempt_id: str | None = Field(default=None, pattern=TRAY_RELEASE_ATTEMPT_ID_PATTERN)
     #: The session this report observed. Required after the recipient changes.
     recipient_session_id: str | None = None
     #: Required when ``result`` is ``queued``, a ``TrayQueuedReason``, and
@@ -614,6 +616,7 @@ class TraySendRow(BaseModel):
     work_item_id: str | None
     session_id: str
     agent_name: str
+    harness: TrayWriterHarness | None = None
     state: TraySendState
     reason: TrayReason | None
     to: TrayRecipient = "writer"

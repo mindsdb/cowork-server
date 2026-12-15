@@ -357,10 +357,14 @@ def build_message(
         f" tool: call it with send_id {send_id}, then again with each next cursor until next is null.{thread}"
     )
     spans = []
-    if summary and len(pointer) + len(summary) + 1 <= TRAY_TYPED_MAX_CHARS:
+    if summary:
         start = len(send_id) + 2
-        pointer = f"{send_id}: {summary}\nNotes" + pointer.removeprefix(f"{send_id}: notes")
-        spans.append(TraySpanLabel(start=start, end=start + len(summary), origin="typed"))
+        room = TRAY_TYPED_MAX_CHARS - len(pointer) - 1
+        continuation = "… (full summary in tray_read)"
+        excerpt = summary if len(summary) <= room else summary[:max(0, room - len(continuation))]
+        suffix = continuation if len(excerpt) < len(summary) else ""
+        pointer = f"{send_id}: {excerpt}{suffix}\nNotes" + pointer.removeprefix(f"{send_id}: notes")
+        spans.append(TraySpanLabel(start=start, end=start + len(excerpt), origin="typed"))
     return TrayMessage(
         parts=[TrayMessagePart(kind="typed", text=pointer, offset=0)], spans=spans,
         inline=False, formatted_length=builder.length,

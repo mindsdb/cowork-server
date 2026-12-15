@@ -54,6 +54,9 @@ class RunningTurn:
     delete_requested: threading.Event = field(default_factory=threading.Event)
     pending_steers: list[tuple[str, tuple[EngineInputReference, ...], EngineSubmission | None]] = field(default_factory=list)
     tray_input: bool = False
+    # A reply may arrive before Codex acknowledges the steer. Only a confirmed receipt may persist it.
+    pending_tray_steers: set[str] = field(default_factory=set)
+    final_tray_reply: str | None = None
 
     def route_steer(
         self,
@@ -251,13 +254,17 @@ class TurnExecutor:
                 if self._interruption_requested(session_id):
                     status = SessionStatus.interrupted
                     terminal_event = None
-                elif session.factory_owned:
-                    # The engine can report "completed" after the user pressed Stop.
-                    # Keep the resolved outcome available when Factory replays this turn.
-                    if terminal_event is None:
+                else:
+                    tray_reply = reservation.final_tray_reply if reservation and reservation.tray_input else None
+                    if terminal_event is None and (session.factory_owned or tray_reply):
                         terminal_event = CodingEvent(type=EventType.session, title="Turn finished", turn_id=turn_id,
                                                      phase="completed")
-                    terminal_event.data = {**terminal_event.data, "factory_terminal_status": status.value}
+                    if terminal_event is not None:
+                        # The engine can report "completed" after the user pressed Stop.
+                        if session.factory_owned:
+                            terminal_event.data["factory_terminal_status"] = status.value
+                        if tray_reply:
+                            terminal_event.data["factory_tray_reply"] = tray_reply
                 finished_status = status
                 finish: Callable[[CodingSession], None] = lambda current: finish_turn(current, status)
                 if status == SessionStatus.failed and terminal_event is not None:
@@ -447,13 +454,11 @@ class TurnExecutor:
         with self._state_lock:
             running = self._running.get(session_id)
             cancelled = bool(running and running.cancel_requested)
-            if running and running.tray_input and isinstance(last_reply, str) and last_reply.strip():
+            if (running and (running.tray_input or running.pending_tray_steers)
+                    and isinstance(last_reply, str) and last_reply.strip()):
                 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, redact_text
 
-                if terminal_event is None:
-                    terminal_event = CodingEvent(type=EventType.session, title="Turn finished", turn_id=turn_id,
-                                                 phase="completed")
-                terminal_event.data["factory_tray_reply"] = redact_text(last_reply)[:MAX_SANITIZED_STRING_CHARS]
+                running.final_tray_reply = redact_text(last_reply)[:MAX_SANITIZED_STRING_CHARS]
         return terminal_status(final_status, cancelled), terminal_event, error_text
 
     def _record_failure(

@@ -602,6 +602,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     # Anton: start or steer a chat's work, as the Code mode prompt routes do.
     ("/api/v1/responses/", ("POST",)): PROMPT_AN_ANTON_CHAT,
     ("/api/v1/responses/addon", ("POST",)): PROMPT_AN_ANTON_CHAT,
+    ("/api/v1/responses/factory-tray", ("GET",)): "read the signed-in window's pending private conversation and its blocking state",
+    ("/api/v1/responses/factory-tray", ("POST",)): PROMPT_AN_ANTON_CHAT,
     ("/api/v1/schedules/", ("POST",)): RUN_AN_ANTON_TASK,
     ("/api/v1/schedules/{schedule_id}", ("PUT",)): RUN_AN_ANTON_TASK,
     ("/api/v1/schedules/{schedule_id}", ("PATCH",)): RUN_AN_ANTON_TASK,

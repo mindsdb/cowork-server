@@ -227,6 +227,7 @@ class TurnLifecycle:
     identity: RunIdentity = field(default_factory=RunIdentity)
     zdr: ZdrState | None = None
     wrap_up_attempt_id: str | None = None
+    before_start: Callable[[], Awaitable[None]] | None = None
     tray_input: TrayInput | None = None
 
     def note_zdr(self, state: ZdrState) -> None:
@@ -871,6 +872,13 @@ class RunRegistry:
                     interactive=lifecycle.interactive, harness=lifecycle.harness, user_id=user_id, org_id=org_id,
                     picks=lifecycle.picks, wrap_up_attempt_id=lifecycle.wrap_up_attempt_id, tray_input=lifecycle.tray_input,
                 ))
+                if lifecycle.before_start is not None:
+                    try:
+                        await lifecycle.before_start()
+                    except BaseException:
+                        if published:
+                            await _forget_unstarted_run(conversation_id, lifecycle.identity.run_id)
+                        raise
                 # close() may have run during any await above. No await from this
                 # check to the registration below, so a shutdown that closed the
                 # registry either refuses this turn here or finds it in _by_cid.

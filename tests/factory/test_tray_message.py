@@ -172,6 +172,27 @@ def _text(*, message) -> str:
     return "".join(part.text for part in message.parts)
 
 
+@pytest.mark.parametrize("summary", ["Check the quarterly figures.", "Quarterly figures. " * TRAY_TYPED_MAX_CHARS])
+def test_long_send_pointer_keeps_authored_summary_within_the_terminal_budget(summary):
+    message = build_message(
+        send_id=SEND_ID, page_id=PAGE_ID, file_name=FILE_NAME, harness="claude_code", summary=summary,
+        notes=[TrayMessageNote(anchor=_anchor(quote="Quarterly report."), note="x" * TRAY_TYPED_MAX_CHARS, line=10, number=1)],
+    )
+    pointer = _text(message=message)
+    assert not message.inline
+    assert len(pointer) <= TRAY_TYPED_MAX_CHARS
+    assert "tray_read" in pointer
+    (label,) = message.spans
+    assert label.origin == "typed"
+    excerpt = pointer[label.start:label.end]
+    assert excerpt and summary.startswith(excerpt)
+    assert pointer.startswith(f"{SEND_ID}: {excerpt}")
+    if len(summary) > TRAY_TYPED_MAX_CHARS:
+        assert pointer[label.end:].startswith("… (full summary in tray_read)")
+    else:
+        assert excerpt == summary
+
+
 def test_the_message_opens_with_the_send_id_and_quotes_each_note_with_its_link():
     message = _message(notes=[("The clock drifts.", "Why only on Mondays?"), ("The NTP poll.", None)])
     text = _text(message=message)

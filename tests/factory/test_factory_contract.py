@@ -209,13 +209,13 @@ def test_the_tray_literals_and_bodies():
     }
     assert tray_contracts.TRAY_RETRY_STATES == {"needs_attention", "finished_unanswered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
-        "agent_name", "asked_since_prompt", "conversation_id", "delivered", "harness", "inline", "parts", "project_id",
+        "agent_name", "anton_attempt_id", "asked_since_prompt", "conversation_id", "delivered", "harness", "inline", "parts", "project_id",
         "reason", "recent_prompts",
         "send_id", "session_id", "writer_state",
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
     assert sorted(tray_contracts.TrayDelivery.model_fields) == [
-        "after_keys", "at", "entered_at", "evidence", "reason", "recipient_session_id", "result", "send_now",
+        "after_keys", "anton_attempt_id", "at", "entered_at", "evidence", "reason", "recipient_session_id", "result", "send_now",
     ]
     assert sorted(tray_contracts.TrayRelease.model_fields) == ["attempt_id", "recipient_session_id", "screen", "send_now"]
     assert tray_contracts.TRAY_RELEASE_ATTEMPT_ID_PATTERN == r"^ra_[0-9a-f]{32}$"
@@ -229,7 +229,7 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "note_count", "reason", "returned_at", "send_id"]
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
-        "agent_name", "answered_at", "answered_version", "closed", "created_at", "intent", "note_count", "notes",
+        "agent_name", "answered_at", "answered_version", "closed", "created_at", "harness", "intent", "note_count", "notes",
         "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "sent_message",
         "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
     ]

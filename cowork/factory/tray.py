@@ -119,6 +119,7 @@ from cowork.factory.tray_contracts import (
     TrayWriterContext,
     TrayWriterHarness,
 )
+from cowork.factory.tray_anton import queue_anton_handoff
 from cowork.factory.tray_joins import (
     _ENTERED_RETURNS,
     DRAWN_EVIDENCE,
@@ -220,6 +221,7 @@ TRAY_READ_PART_TOKENS = 8_000
 #: Code's 25,000-token limit on an MCP tool's output.
 TRAY_ASCII_TOKENS_PER_CHAR = 2 / 3
 _CURSOR_PREFIX = "c_"
+_SUMMARY_CURSOR_PREFIX = "s_"
 #: The longest cursor ``tray_read`` takes. A send carries at most
 #: ``TRAY_SEND_MAX_NOTES`` notes, so a real cursor is far shorter.
 TRAY_READ_CURSOR_MAX_CHARS = 16
@@ -554,6 +556,10 @@ def _writer_context(*, session: Session, page: LibraryPageRow) -> TrayWriterCont
 def _observed_context(*, session: Session, page: LibraryPageRow) -> TrayWriterContext:
     writer = _page_writer(session=session, page=page)
     if writer is None:
+        retained = session.get(FactorySessionRow, page.writer_session_id)
+        if (retained and (retained.user_id, retained.project_id) == (page.owner_user_id, page.project_id)
+                and retained.projection.get("records_deleted") and retained.projection.get("state") == "done"):
+            return "ended"
         return "unknown"
     if writer.writer.state == "done" or ended_by_user_in_transaction(session=session, launch=writer.launch):
         return "ended"
@@ -710,7 +716,7 @@ def launch_writer_answer(
 
 def _recipient(
     *, session: Session, page: LibraryPageRow, to: TrayRecipient, screen: TrayScreenRead | None,
-    selected_session_id: str | None = None,
+    selected_session_id: str | None = None, preview: bool = False,
 ) -> _Recipient:
     if selected_session_id is not None:
         found = _candidate(session=session, page=page, session_id=selected_session_id)
@@ -723,6 +729,9 @@ def _recipient(
             raise TrayError(code="no_writer")
         raise TrayError(code="no_coordinator")
     if found.writer.harness in ("codex_engine", "anton"):
+        if (not preview and found.writer.harness == "codex_engine"
+                and found.writer.state in {"stopping", "stopped", "interrupted", "failed"}):
+            raise TrayError(code="engine_unavailable")
         answer: WriterAnswer = "tab_gone" if found.writer.state == "done" else "idle"
     else:
         answer = launch_writer_answer(session=session, launch=found.launch, active=found.active, screen=screen)
@@ -812,7 +821,7 @@ def preview_send(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -
     """Measure the same UTF-32 code-point length Send checks, without reserving notes or starting delivery."""
     with read_transaction(db_uri=db_uri) as session:
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=request.page_id)
-        recipient = _recipient(session=session, page=page, to=request.to, screen=None)
+        recipient = _recipient(session=session, page=page, to=request.to, screen=None, preview=True)
         harness = recipient.launch.harness
         message, _ = _request_message(
             session=session, page=page, send_id="snd_" + "0" * 32, request=request, harness=harness,
@@ -871,8 +880,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         )
         queue_check(send=send, now=now)
         if native and harness == "anton":
-            send.state = "next_step"
-            send.entered_at = now
+            queue_anton_handoff(db=session, send=send, now=now)
         session.add(send)
         session.flush()
         session.add_all(
@@ -894,6 +902,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         send_id=send_id, session_id=recipient.session_id, agent_name=recipient.agent_name,
         harness=harness, delivered=delivered, reason=reason, writer_state=None if native else send.writer_state,
         parts=message.answer_parts() if message and harness != "codex_engine" else [],
+        anton_attempt_id=send.release_attempt_id if native and harness == "anton" else None,
         conversation_id=recipient.session_id if harness == "anton" else None,
         project_id=send.project_id if harness == "anton" else None,
         inline=send.inline, asked_since_prompt=reads.asked_since_prompt, recent_prompts=reads.recent_prompts,
@@ -1003,7 +1012,7 @@ def _send_row(*, send: LibraryTraySendRow, closed: bool, carried: Sequence[_Carr
     return TraySendRow(
         send_id=send.send_id, page_id=send.page_id, project_id=send.project_id, work_item_id=send.work_item_id,
         session_id=send.session_id, agent_name=send.agent_name, state=send.state, reason=send.reason,
-        to=send.recipient_kind, intent=send.intent,
+        harness=send.harness, to=send.recipient_kind, intent=send.intent,
         note_count=send.note_count, created_at=send.created_at, updated_at=send.updated_at, read_at=send.read_at,
         answered_at=send.answered_at, resolved_at=send.resolved_at, reply=send.reply,
         answered_version=send.answered_version, closed=closed, notes=sent_notes if send.state == "queued" else [],
@@ -1145,7 +1154,17 @@ def record_delivery(*, db_uri: str, owner_user_id: str, send_id: str, delivery: 
 
     def deliver(*, session: Session, send: LibraryTraySendRow) -> bool:
         if send.harness == "anton":
-            if send.state != "next_step" or send.reading_prompt_id is not None:
+            if delivery.anton_attempt_id != send.release_attempt_id:
+                return False
+            if send.reading_prompt_id is not None:
+                return False
+            # Only an admitted chat can report written. After admission, the
+            # server owns recovery even when the client loses its response.
+            if send.release_attempt_id is not None:
+                expected = "next_step" if delivery.result == "queued" else "sending"
+            else:
+                expected = "next_step"  # A previously created legacy send.
+            if send.state != expected:
                 return False
             if delivery.result == "queued":
                 return_send(send=send, reason="not_delivered", at=datetime.now(UTC))
@@ -1415,9 +1434,39 @@ def _released(*, send: LibraryTraySendRow, reads: TypingReads) -> TraySendAnswer
 
 
 def _handoff_replayed(*, send: LibraryTraySendRow) -> TraySendAnswer:
-    return _released(send=send, reads=NO_TYPING_READS).model_copy(update={
-        "delivered": "already_dispatched", "reason": None, "writer_state": None, "parts": [],
-    })
+    return TraySendAnswer(send_id=send.send_id, session_id=send.session_id, agent_name=send.agent_name,
+                         harness=send.harness, delivered="already_dispatched", inline=send.inline)
+
+
+def _replayed_handoff(
+    *, session: Session, send: LibraryTraySendRow, attempt_id: str, to_coordinator: bool,
+) -> TraySendAnswer | None:
+    """Recover the window's original handoff until its recipient claims it. Code dispatches server-side."""
+    if send.transfer_attempt_id == attempt_id:
+        if not to_coordinator or send.recipient_kind != "coordinator" or send.release_attempt_id != attempt_id:
+            return _handoff_replayed(send=send)
+    elif to_coordinator or send.release_attempt_id != attempt_id or send.harness not in ("anton", "codex_engine"):
+        return None
+    if send.closed_at is not None or send.harness == "codex_engine":
+        return _handoff_replayed(send=send)
+    if send.harness == "anton":
+        if (send.state != "next_step" or send.reading_turn_index is not None or send.reading_prompt_id is not None
+                or send.delivery_result is not None):
+            return _handoff_replayed(send=send)
+    elif not (_repeats_attempt(send=send, attempt_id=attempt_id) or send.state == "queued"):
+        return _handoff_replayed(send=send)
+    latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
+    if (latest is None or not latest[1] or (latest[0].user_id, latest[0].project_id, latest[0].harness)
+            != (send.owner_user_id, send.project_id, send.harness)):
+        return _handoff_replayed(send=send)
+    if send.harness == "anton":
+        return TraySendAnswer(
+            send_id=send.send_id, session_id=send.session_id, agent_name=send.agent_name, harness="anton",
+            delivered="queued", parts=_stored_parts(send=send), inline=send.inline,
+            anton_attempt_id=attempt_id, conversation_id=send.session_id, project_id=send.project_id,
+        )
+    reads = typing_reads(session=session, launch=latest[0]) if send.state == "sending" else NO_TYPING_READS
+    return _released(send=send, reads=reads)
 
 
 def retry_send(
@@ -1446,23 +1495,20 @@ def retry_send(
     send in any other state is refused with ``send_not_retryable``."""
     with read_transaction(db_uri=db_uri) as session:
         saved = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
-        if saved.transfer_attempt_id == retry.attempt_id:
-            return _handoff_replayed(send=saved)
+        replay = _replayed_handoff(session=session, send=saved, attempt_id=retry.attempt_id, to_coordinator=to_coordinator)
+        if replay is not None:
+            return replay
         page_id = saved.page_id
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     stale: list[str] = []
     native = False
     with write_transaction(db_uri=db_uri) as session:
         send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
-        # A transfer is a new recipient's first dispatch. Replaying it must never type a second time.
-        if send.transfer_attempt_id == retry.attempt_id:
-            return _handoff_replayed(send=send)
+        replay = _replayed_handoff(session=session, send=send, attempt_id=retry.attempt_id, to_coordinator=to_coordinator)
+        if replay is not None:
+            return replay
         if to_coordinator and send.recipient_kind == "coordinator":
             raise TrayError(code="request_conflict")
-        if not to_coordinator and send.harness in ("codex_engine", "anton") and (
-            send.release_attempt_id == retry.attempt_id
-        ):
-            return _handoff_replayed(send=send)
         if not to_coordinator and _repeats_attempt(send=send, attempt_id=retry.attempt_id):
             latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
             if latest is None or (latest[0].user_id, latest[0].project_id) != (send.owner_user_id, send.project_id):
@@ -1504,10 +1550,9 @@ def retry_send(
                 send.writer_state = outcome.writer_state
                 send.release_attempt_id = retry.attempt_id
                 native = send.harness in ("codex_engine", "anton")
-                if send.harness == "anton":
-                    send.state = "next_step"
-                    send.entered_at = now
                 queue_check(send=send, now=now)
+                if send.harness == "anton":
+                    queue_anton_handoff(db=session, send=send, now=now, attempt_id=retry.attempt_id)
                 if outcome.delivered == "to_type" and not native:
                     reads = typing_reads(session=session, launch=recipient.launch)
         session.add(send)
@@ -1522,6 +1567,7 @@ def retry_send(
         return answer.model_copy(update={
             "delivered": delivered, "reason": _native_reason(db_uri=db_uri, send=send, delivered=delivered),
             "writer_state": None, "parts": _stored_parts(send=send) if send.harness == "anton" else [],
+            "anton_attempt_id": send.release_attempt_id if send.harness == "anton" else None,
             "conversation_id": send.session_id if send.harness == "anton" else None,
             "project_id": send.project_id if send.harness == "anton" else None,
         })
@@ -2068,11 +2114,11 @@ def _listed_sends(
     return result
 
 
-def _cursor_position(*, cursor: str | None) -> int:
+def _cursor_position(*, cursor: str | None, prefix: str = _CURSOR_PREFIX) -> int:
     if cursor is None:
         return 0
-    digits = cursor.removeprefix(_CURSOR_PREFIX)
-    if (len(cursor) > TRAY_READ_CURSOR_MAX_CHARS or not cursor.startswith(_CURSOR_PREFIX) or not digits.isascii()
+    digits = cursor.removeprefix(prefix)
+    if (len(cursor) > TRAY_READ_CURSOR_MAX_CHARS or not cursor.startswith(prefix) or not digits.isascii()
             or not digits.isdigit()):
         raise TrayError(code="invalid_argument")
     return int(digits)
@@ -2104,24 +2150,47 @@ def _sent_tokens(*, value: BaseModel) -> float:
 _NOTE_SEPARATOR_TOKENS = estimated_tokens(text=", ")
 
 
+def _summary_part(*, summary: str, start: int, intent: TrayIntent) -> TrayRead:
+    """Fit the escaped text and its cursor in one tool response. Notes start at c_0 after the summary."""
+    if start >= len(summary):
+        raise TrayError(code="invalid_argument")
+    lower = start + 1
+    upper = min(len(summary), start + int(TRAY_READ_PART_TOKENS / TRAY_ASCII_TOKENS_PER_CHAR))
+    while lower < upper:
+        end = (lower + upper + 1) // 2
+        part = TrayRead(summary=summary[start:end], intent=intent, notes=[], next=f"{_SUMMARY_CURSOR_PREFIX}{end}")
+        if _sent_tokens(value=part) <= TRAY_READ_PART_TOKENS:
+            lower = end
+        else:
+            upper = end - 1
+    following = f"{_SUMMARY_CURSOR_PREFIX}{lower}" if lower < len(summary) else f"{_CURSOR_PREFIX}0"
+    return TrayRead(summary=summary[start:lower], intent=intent, notes=[], next=following)
+
+
 def read_send_notes(
     *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, send_id: str, cursor: str | None,
 ) -> TrayRead | None:
     """One part of a send's notes, for its recipient alone; None for anyone
     else and for a send that doesn't exist. Each note holds the words the
-    send carried. A part holds at least one note, and otherwise no more than
-    ``TRAY_READ_PART_TOKENS`` of the text the tool sends."""
-    start = _cursor_position(cursor=cursor)
+    send carried. Overlong summaries precede the notes in bounded parts.
+    One indivisible note can exceed the budget on its own."""
+    summary_cursor = cursor is not None and cursor.startswith(_SUMMARY_CURSOR_PREFIX)
+    start = _cursor_position(cursor=cursor, prefix=_SUMMARY_CURSOR_PREFIX if summary_cursor else _CURSOR_PREFIX)
     with read_transaction(db_uri=db_uri) as session:
         send = session.get(LibraryTraySendRow, send_id) if send_id.isascii() else None
         if send is None or (send.owner_user_id, send.project_id, send.session_id) != (
             owner_user_id, project_id, session_id,
         ):
             return None
+        if summary_cursor:
+            return _summary_part(summary=send.summary or "", start=start, intent=send.intent)
         carried = _carried_notes(session=session, send_id=send_id)
     if start > len(carried) or (start == len(carried) and start > 0):
         raise TrayError(code="invalid_argument")
     notes: list[TrayReadNote] = []
+    summary = send.summary if cursor is None else None
+    if summary and len(summary) * TRAY_ASCII_TOKENS_PER_CHAR > TRAY_READ_PART_TOKENS:
+        return _summary_part(summary=summary, start=0, intent=send.intent)
     used = 0.0
     for index, (link, row) in enumerate(carried[start:], start=start):
         anchor = Anchor.model_validate(row.anchor)
@@ -2136,16 +2205,19 @@ def read_send_notes(
         # The part as sent if it ends with this note: its envelope, its notes
         # and the ", " between each two of them.
         ends_here = TrayRead(
-            summary=send.summary, intent=send.intent, notes=[],
+            summary=summary, intent=send.intent, notes=[],
             next=f"{_CURSOR_PREFIX}{index + 1}" if index + 1 < len(carried) else None,
         )
         whole = _sent_tokens(value=ends_here) + used + size + _NOTE_SEPARATOR_TOKENS * len(notes)
-        if notes and whole > TRAY_READ_PART_TOKENS:
-            break
+        if whole > TRAY_READ_PART_TOKENS:
+            if notes:
+                break
+            if summary:
+                return _summary_part(summary=summary, start=0, intent=send.intent)
         notes.append(note)
         used += size
     end = start + len(notes)
     return TrayRead(
-        summary=send.summary, intent=send.intent, notes=notes,
+        summary=summary, intent=send.intent, notes=notes,
         next=f"{_CURSOR_PREFIX}{end}" if end < len(carried) else None,
     )

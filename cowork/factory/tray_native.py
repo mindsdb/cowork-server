@@ -218,6 +218,7 @@ def read_anton_input(*, db: Session, key: TrayInput, started: FactoryEventRow, t
     send = db.get(LibraryTraySendRow, key.send_id)
     if (send is None or send.harness != "anton" or send.session_id != started.session_id
             or send.owner_user_id != started.user_id or send.project_id != started.project_id
+            or send.release_attempt_id != key.attempt_id
             or not _waiting(send=send) or not key.matches(text=_message(send=send))):
         return False
     _read(db=db, send=send, started=started, turn_id=turn_id, at=started.at)
@@ -233,6 +234,13 @@ def read_engine_receipt(*, db: Session, launch: FactoryEventRow, raw: CodingEven
     if (send is None or send.engine_instruction_id != instruction_id or send.harness != "codex_engine"
             or (send.session_id, send.owner_user_id, send.project_id) != (launch.session_id, launch.user_id, launch.project_id)
             or not _waiting(send=send)):
+        return
+    if (raw.type, raw.title) in {
+        (EventType.session, "Queued instruction removed"), (EventType.error, "Follow-up not delivered"),
+    }:
+        reason = "removed_by_user" if raw.type == EventType.session else "not_delivered"
+        return_send(send=send, reason=reason, at=raw.timestamp)
+        _changed(db=db, send=send)
         return
     if (raw.type, raw.title) in {(EventType.error, "Coding agent failed"), (EventType.session, "Task stopped")}:
         # The runtime can fail to open before it has a native turn id.
@@ -262,4 +270,7 @@ def read_engine_receipt(*, db: Session, launch: FactoryEventRow, raw: CodingEven
                     .limit(1)).first()
     if ended is not None:
         from cowork.factory.tray_joins import settle_native_send
-        settle_native_send(session=db, send=send, ended=TurnEndedData.model_validate(ended.data), at=ended.at)
+        result = TurnEndedData.model_validate(ended.data)
+        if is_confirmed_steer(raw) and not result.reply and isinstance(raw.data.get("factory_tray_reply"), str):
+            result = result.model_copy(update={"reply": raw.data["factory_tray_reply"]})
+        settle_native_send(session=db, send=send, ended=result, at=ended.at)

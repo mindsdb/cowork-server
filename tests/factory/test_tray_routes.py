@@ -627,15 +627,69 @@ def test_a_send_delivers_to_the_page_writers_harness(*, factory_home, library_ap
     assert tray_notes(client=library_api, page_id=page) == []
     if harness == "anton":
         assert (result["conversation_id"], result["project_id"]) == (WRITER, "alpha")
-        assert result["parts"]
+        assert result["parts"] and result["anton_attempt_id"]
         library_api.post(_delivery(send_id=result["send_id"]), headers=MAIN,
-                         json={**written(), "recipient_session_id": WRITER}).raise_for_status()
-        assert _stored(factory_home=factory_home, send_id=result["send_id"]).state == "typed"
+                         json={**written(), "recipient_session_id": WRITER,
+                               "anton_attempt_id": result["anton_attempt_id"]}).raise_for_status()
+        assert _stored(factory_home=factory_home, send_id=result["send_id"]).state == "next_step"
 
 
 def _send_body(*, page, note, **options):
     return {"page_id": page, "notes": [{"note_id": note["note_id"], "resolved_version": 1, "number": 1, "line": 3}],
             **options}
+
+
+@pytest.mark.parametrize(("intent", "reply"), [
+    ("discuss", "The timer now agrees with the wall clock."),
+    ("start_line", "Correct the timer drift and add a regression test."),
+])
+def test_hosted_codex_joins_the_submitted_notes_and_their_answer(factory_home, library_api, page, intent, reply):
+    from cowork.capability_tokens import CapabilityRecord, SessionScope
+    from cowork.factory.codex_hook_adapter import store_hook
+    from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
+    from cowork.factory.hooks import ReceivedHook
+    from cowork.factory.models import FactoryEventRow
+
+    uri = factory_home.db_uri
+    seq = ready_writer(db_uri=uri, harness="codex_tab")
+    scope = SessionScope(db_uri=uri, user_id=OWNER, project_id="alpha", work_item_id="wi_12",
+                         harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
+    capability = CapabilityRecord(purpose="hooks", session_id=WRITER, scope=scope)
+    note = add_note(client=library_api, page_id=page, note="Why did it drift?")
+    answer = library_api.post(FACTORY_TRAY_SEND_PATH, headers=MAIN, json=_send_body(page=page, note=note, intent=intent))
+    assert answer.status_code == 200, answer.text
+    sent = answer.json()
+    send_id = sent["send_id"]
+    library_api.post(_delivery(send_id=send_id), headers=MAIN, json=written()).raise_for_status()
+    prompt = "".join(part["text"] for part in sent["parts"])
+    for fields in ({"hook_event_name": "UserPromptSubmit", "prompt": prompt},
+                   {"hook_event_name": "Stop", "last_assistant_message": reply}):
+        payload = CODEX_HOOK_INPUT.validate_python({
+            "session_id": "01a23649-2cef-75f0-9efd-87639cef119f", "turn_id": "codex-turn", **fields,
+        })
+        hook = ReceivedHook(capability=capability, payload=payload, received_at=datetime.now(UTC))
+        assert store_hook(hook=hook)
+        assert not store_hook(hook=hook)
+    stored = _stored(factory_home=factory_home, send_id=send_id)
+    assert (stored.state, stored.reply, stored.reading_prompt_id) == ("answered", reply, "codex-turn")
+    with read_transaction(db_uri=uri) as db:
+        started = db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "turn.started",
+                                                       FactoryEventRow.session_id == WRITER)).one()
+    assert {span["origin"] for span in started.data["spans"]} == {"typed", "tray_fence"}
+
+
+@pytest.mark.parametrize("state", ["stopping", "stopped", "interrupted", "failed"])
+def test_stopped_engine_keeps_notes_until_a_person_resumes(factory_home, library_api, page, state, monkeypatch):
+    launch(db_uri=factory_home.db_uri, harness="codex_engine")
+    set_state(db_uri=factory_home.db_uri, state=state)
+    monkeypatch.setattr(tray, "_deliver_native", lambda **_: pytest.fail("resumed a stopped agent"))
+    note = add_note(client=library_api, page_id=page)
+    preview = library_api.post(FACTORY_TRAY_PREVIEW_PATH, headers=WINDOW, json=_send_body(page=page, note=note))
+    assert preview.status_code == 200 and 0 < preview.json()["length"] <= preview.json()["limit"]
+    result = send(client=library_api, page_id=page, notes=[note])
+    assert (result.status_code, result.headers["X-Cowork-Reason"]) == (422, "engine_unavailable")
+    assert tray_notes(client=library_api, page_id=page) == [note["note_id"]]
+    assert sends(client=library_api, page_id=page) == []
 
 
 def _coordinator(*, db_uri, harness="claude_code", state="idle"):
@@ -649,9 +703,102 @@ def _coordinator(*, db_uri, harness="claude_code", state="idle"):
                                   launch_mode="own_login" if harness == "claude_code" else None),
     )
     seq = append_event(db_uri=db_uri, event=launch_event).row.seq
-    spawn(db_uri=db_uri, session_id=coord, expected_seq=seq)
+    if harness in {"claude_code", "codex_tab"}:
+        spawn(db_uri=db_uri, session_id=coord, expected_seq=seq)
     set_state(db_uri=db_uri, state=state, session_id=coord)
     return coord
+
+
+def _send_for_native_transfer(*, factory_home, library_api, page, harness):
+    coord = _coordinator(db_uri=factory_home.db_uri, harness=harness)
+    note = add_note(client=library_api, page_id=page)
+    sent = send(client=library_api, page_id=page, notes=[note]).json()
+    send_id = sent["send_id"]
+    lost = library_api.post(_delivery(send_id=send_id), headers=MAIN, json={"result": "tab_gone"})
+    assert lost.json()["state"] == "needs_attention"
+    return send_id, coord
+
+
+def _assert_dispatched_without_payload(response):
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert (answer["delivered"], answer["parts"], answer["reason"]) == ("already_dispatched", [], None)
+    assert {"conversation_id", "project_id", "anton_attempt_id"}.isdisjoint(answer)
+
+
+def test_anton_replays_only_the_unclaimed_transfer_or_retry_to_its_original_recipient(
+    factory_home, library_api, page, writer, monkeypatch,
+):
+    from cowork.factory import tray_anton
+    from cowork.factory.input_contracts import TrayInput
+
+    db_uri = factory_home.db_uri
+    send_id, coord = _send_for_native_transfer(factory_home=factory_home, library_api=library_api, page=page, harness="anton")
+    transfer = FACTORY_TRAY_COORDINATOR_PATH.format(send_id=send_id)
+    retry = FACTORY_TRAY_RETRY_PATH.format(send_id=send_id)
+    first, second = {"attempt_id": "ra_" + "c" * 32}, {"attempt_id": "ra_" + "d" * 32}
+
+    def post(path, attempt):
+        response = library_api.post(path, json=attempt, headers=MAIN)
+        assert response.status_code == 200, response.text
+        return response
+
+    def claim(handoff):
+        text = "".join(part["text"] for part in handoff["parts"])
+        attempt = handoff["anton_attempt_id"]
+        admission = tray_anton.AntonTrayAdmission(db_uri=db_uri, owner=OWNER, session_id=coord, project_id="alpha",
+                                                  attempt_id=attempt, key=TrayInput.from_text(text=text, attempt_id=attempt))
+        admission.claim()
+        return admission
+
+    monkeypatch.setattr(tray_anton, "has_branch_authority", lambda **_: True)
+    original = post(transfer, first).json()
+    assert (original["delivered"], original["conversation_id"], original["project_id"], original["anton_attempt_id"]) == (
+        "queued", coord, "alpha", first["attempt_id"],
+    )
+    assert original["parts"] and post(transfer, first).json() == original
+    _assert_dispatched_without_payload(post(retry, first))
+    admitted = claim(original)
+    _assert_dispatched_without_payload(post(transfer, first))
+
+    admitted.release(busy=True)
+    deadline = _stored(factory_home=factory_home, send_id=send_id).check_due_at
+    assert deadline and settle_due_sends(db_uri=db_uri, now=deadline) == 1
+    retried = post(retry, second).json()
+    assert retried["anton_attempt_id"] == second["attempt_id"] and retried["conversation_id"] == coord
+    assert post(retry, second).json() == retried
+    _assert_dispatched_without_payload(post(transfer, first))
+    admitted = claim(retried)
+    _assert_dispatched_without_payload(post(retry, second))
+    admitted.release(busy=False)
+    _assert_dispatched_without_payload(post(retry, second))
+
+
+def test_engine_transfer_and_retry_replays_never_type_or_dispatch_again(factory_home, library_api, page, writer, monkeypatch):
+    send_id, _ = _send_for_native_transfer(factory_home=factory_home, library_api=library_api, page=page, harness="codex_engine")
+    transfer = FACTORY_TRAY_COORDINATOR_PATH.format(send_id=send_id)
+    retry = FACTORY_TRAY_RETRY_PATH.format(send_id=send_id)
+    first, second = {"attempt_id": "ra_" + "e" * 32}, {"attempt_id": "ra_" + "f" * 32}
+    calls = []
+
+    def dispatch(**fields):
+        calls.append(fields["send_id"])
+        return "started"
+
+    monkeypatch.setattr(tray, "_deliver_native", dispatch)
+    original = library_api.post(transfer, json=first, headers=MAIN).json()
+    assert (original["delivered"], original["parts"]) == ("started", [])
+    # Leave the sidecar dispatch outstanding: duplicate requests can arrive before Code records its claim.
+    _assert_dispatched_without_payload(library_api.post(transfer, json=first, headers=MAIN))
+    _assert_dispatched_without_payload(library_api.post(retry, json=first, headers=MAIN))
+    assert calls == [send_id]
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        row = db.get(LibraryTraySendRow, send_id)
+        row.state, row.reason = "needs_attention", "turn_error"
+    assert library_api.post(retry, json=second, headers=MAIN).json()["delivered"] == "started"
+    _assert_dispatched_without_payload(library_api.post(retry, json=second, headers=MAIN))
+    _assert_dispatched_without_payload(library_api.post(transfer, json=first, headers=MAIN))
+    assert calls == [send_id, send_id]
 
 
 def test_only_the_page_selects_the_writer_and_a_transfer_moves_its_read_access_once(
@@ -690,7 +837,7 @@ def test_only_the_page_selects_the_writer_and_a_transfer_moves_its_read_access_o
     stored = _stored(factory_home=factory_home, send_id=send_id)
     assert (stored.recipient_kind, stored.recipient_reason, stored.harness) == ("coordinator", "moved_to_coordinator", "codex_tab")
     replay = library_api.post(route, json=attempt, headers=MAIN)
-    assert (replay.json()["delivered"], replay.json()["parts"]) == ("already_dispatched", [])
+    assert replay.json() == moved.json()  # The original payload may never have reached main.
     release_path = FACTORY_TRAY_RELEASE_PATH.replace("{send_id}", send_id)
     stale_release = library_api.post(release_path, json={"recipient_session_id": WRITER}, headers=MAIN)
     assert (stale_release.status_code, stale_release.json()["detail"]) == (409, "delivery_conflict")
@@ -711,6 +858,8 @@ def test_only_the_page_selects_the_writer_and_a_transfer_moves_its_read_access_o
     assert library_api.post(_delivery(send_id=send_id), headers=MAIN, json={
         **written(), "recipient_session_id": coord,
     }).json()["state"] == "typed"
+    acknowledged = library_api.post(route, json=attempt, headers=MAIN).json()
+    assert (acknowledged["delivered"], acknowledged["parts"]) == ("already_dispatched", [])
     assert read(coord) == before and read(WRITER) is None
 
 
@@ -764,6 +913,16 @@ def test_a_failed_context_read_leaves_the_writer_send_available(*, factory_home,
     answer = send(client=library_api, page_id=page, notes=[note]).json()
     assert (answer["delivered"], answer["session_id"]) == ("to_type", WRITER)
     assert _stored(factory_home=factory_home, send_id=answer["send_id"]).writer_context == "unknown"
+
+
+def test_deleted_records_keep_an_ended_page_writers_context(factory_home, library_api, page, writer):
+    from cowork.factory.records_delete import delete_agent_records
+
+    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
+    set_state(db_uri=factory_home.db_uri, state="done")
+    delete_agent_records(db_uri=factory_home.db_uri, user_id=OWNER, session_id=WRITER)
+    detail = library_api.get(f"/api/v1/factory/library/pages/{page}").json()
+    assert (detail["writer_session_id"], detail["writer_context"]) == (WRITER, "ended")
 
 
 @pytest.mark.parametrize(("harness", "expected_limit"), [("codex_engine", 200_000), ("codex_tab", 1_048_576)])
@@ -1322,3 +1481,47 @@ def test_a_note_list_or_send_body_the_route_cannot_read_answers_invalid_argument
         ]}, headers=MAIN),
     ):
         assert (response.status_code, response.json()) == (422, {"detail": "invalid_argument"})
+
+
+@pytest.mark.parametrize(("state", "watch_level", "blocking", "reason"), [
+    ("needs_you", "full", False, "needs_you"),
+    ("waiting_on_approval", "full", False, "needs_you"),
+    ("working", "full", True, "needs_you"),
+    ("stopped", "full", False, "stopped"),
+    ("interrupted", "full", False, "stopped"),
+    ("failed", "full", False, "stopped"),
+    ("starting", "full", False, "no_input_state"),
+    ("limit_reached", "full", False, "no_input_state"),
+    ("idle", "agent_list", False, "no_input_state"),
+    ("idle", "none", False, "no_input_state"),
+])
+def test_a_writer_that_takes_no_input_yet_queues_the_send_with_its_message(
+    *, factory_home, library_api, page, writer, state, watch_level, blocking, reason,
+):
+    set_state(db_uri=factory_home.db_uri, state=state, watch_level=watch_level, blocking=blocking)
+    note = add_note(client=library_api, page_id=page)
+    answer = send(client=library_api, page_id=page, notes=[note]).json()
+    send_id = answer["send_id"]
+    assert {key: answer[key] for key in ("delivered", "reason", "writer_state", "asked_since_prompt",
+                                         "recent_prompts")} == {
+        "delivered": "queued", "reason": reason, "writer_state": None, "asked_since_prompt": False,
+        "recent_prompts": [],
+    }
+    assert [part["kind"] for part in answer["parts"]] == ["typed", "pasted", "typed"]
+    assert answer["parts"][0]["text"].startswith(f"{send_id}: notes from the Library tray on ")
+    # The note waits in desktop main's queue with the send, out of the tray.
+    assert tray_notes(client=library_api, page_id=page) == []
+    [row] = sends(client=library_api, page_id=page)
+    assert (row["send_id"], row["state"], row["reason"], row["closed"]) == (send_id, "queued", reason, False)
+    assert [(listed["note_id"], listed["note"], listed["line"]) for listed in row["notes"]] == [
+        (note["note_id"], note["note"], 3),
+    ]
+    assert tray_events(db_uri=factory_home.db_uri) == [(send_id, "queued", reason, "window")]
+    stored = _stored(factory_home=factory_home, send_id=send_id)
+    assert (stored.delivery_result, stored.writer_state, stored.parts != []) == (None, None, True)
+    # Only a release moves it to typing, so a written report before one is refused.
+    delivery = library_api.post(_delivery(send_id=send_id), json=written(), headers=MAIN)
+    assert (delivery.status_code, delivery.json()["detail"]) == (409, "delivery_conflict")
+    resolve = library_api.post(_resolve(send_id=send_id), headers=WINDOW)
+    assert (resolve.status_code, resolve.json()["detail"]) == (409, "send_queued")
+    assert tray_events(db_uri=factory_home.db_uri) == [(send_id, "queued", reason, "window")]
