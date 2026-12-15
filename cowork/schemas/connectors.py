@@ -598,6 +598,9 @@ class DisabledConnection(BaseModel):
     # Hosted datasource names are editable. The schedule stores the credential's
     # stable id, while other connectors use their immutable engine and slug.
     datasource_id: int | None = Field(default=None, ge=1, strict=True, exclude_if=lambda value: value is None)
+    # A connection another member shared: matched by its id only, never a name.
+    # The server sets it from the person's listing; what a request sends is ignored.
+    shared: bool | None = Field(default=None, exclude_if=lambda value: value is not True)
 
 
 class DatasourceTls(BaseModel):
