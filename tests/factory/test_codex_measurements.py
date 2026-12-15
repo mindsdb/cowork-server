@@ -91,6 +91,19 @@ async def test_recorded_retries_compaction_and_child_requests(sidecar, factory_h
                              "WHERE turn_index=3") == [("compaction", 1)]
 
 
+async def test_native_rust_callsite_keeps_semantic_event_names(sidecar, factory_home):
+    # Captured from the signed-in 0.177.4 CLI, with the thread pseudonymized and only receiver fields retained.
+    records = [json.loads(line) for line in (FIXTURES / "codex_0_177_telemetry.jsonl").read_text().splitlines()]
+    conflict = {**records[2], "eventName": "codex.tool_result", "observedTimeUnixNano": "1500000000"}
+    launch(factory_home, model=MODEL)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await _export(server=server, session=SESSION, batch=_batch(*records, conflict))
+    assert factory_home.rows(sql="SELECT source,json_extract(payload,'$.observation.usage.input_tokens'),"
+                             "json_extract(payload,'$.observation.speed') FROM factory_codex_observations ORDER BY at") == [
+        ("start", None, None), ("completion", 2, "normal"), ("completion", 12966, "normal")]
+
+
 async def test_hook_first_enrichment_and_wire_privacy(sidecar, factory_home, caplog):
     launch(factory_home, model=MODEL)
     async with sidecar() as server:

@@ -327,8 +327,12 @@ def decode_codex_logs(payload: dict) -> Iterator[CodexObservation]:
         observed_ns = _count(record.get("observedTimeUnixNano"), maximum=2**64 - 1)
         stamp = str(ns or observed_ns or (at.isoformat() if at else ""))
         base = dict(thread=thread, at=at, stamp=stamp)
-        name = fields.get("event.name", record.get("eventName"))
-        if record.get("eventName") not in (None, "", name):
+        outer_name = record.get("eventName")
+        name = fields.get("event.name", outer_name)
+        # Codex 0.177.4 puts its Rust tracing callsite in eventName and the semantic name in event.name.
+        if outer_name not in (None, "", name) and not (
+            isinstance(outer_name, str) and re.fullmatch(r"event [\w./-]+\.rs:[0-9]+", outer_name)
+        ):
             continue
         if name == "codex.conversation_starts":
             effort = fields.get("reasoning_effort")
