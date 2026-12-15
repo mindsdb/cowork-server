@@ -981,6 +981,8 @@ class FactoryConversationRecordRow(FactoryModel, table=True):
     unpriced_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     unattributed_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     has_codex_measurements: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    # A native thread observed only through usage has no authority to switch the active tab.
+    codex_usage_only: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
 
 
 class MeasurementClock(FactoryModel, table=True):
@@ -1125,6 +1127,8 @@ class FactoryCodexObservation(FactoryModel, table=True):
     thread_id: str
     counts_key: str | None = None
     at: datetime = Field(sa_type=UTCDateTime)
+    # Earliest possible completion of a model hook with a proven turn or request-start boundary in that turn.
+    match_from: datetime | None = Field(default=None, sa_type=UTCDateTime)
     due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     matched: bool = False
     payload: dict[str, Any] = Field(sa_type=sa.JSON)

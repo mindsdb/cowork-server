@@ -61,8 +61,23 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if op.get_bind().scalar(sa.text("SELECT 1 FROM factory_request_records WHERE turn_index IS NULL LIMIT 1")):
+    db = op.get_bind()
+    if db.scalar(sa.text("SELECT 1 FROM factory_request_records WHERE turn_index IS NULL LIMIT 1")):
         raise RuntimeError("The previous schema cannot store a request without a user turn.")
+    if db.scalar(sa.text("""
+        SELECT EXISTS (
+            SELECT 1 FROM factory_pending_requests WHERE json_extract(payload, '$.route') = 'codex_own_sign_in'
+        ) OR EXISTS (
+            SELECT 1 FROM factory_codex_observations
+            WHERE due_at IS NOT NULL OR (NOT matched AND (
+                source = 'vendor' OR (source = 'completion' AND NOT coalesce(json_extract(payload, '$.submitted'), 0))
+            ))
+        ) OR EXISTS (
+            SELECT 1 FROM factory_turn_clocks WHERE opened_by = 'compaction' AND ended_at IS NULL
+        )
+    """)):
+        raise RuntimeError("The previous build cannot settle pending Codex measurements. "
+                           "Finish settlement or restore a pre-upgrade backup before downgrading.")
     op.drop_table(GAPS)
     op.drop_table(OBSERVATIONS)
     for name in ("has_codex_measurements", "unattributed_requests", "unpriced_requests", "usd_priced"):
