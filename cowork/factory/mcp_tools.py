@@ -529,11 +529,11 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
     # The user's source material reaches the agent marked as data, on every kind of address. So does a project page
     # whose text an outside writer wrote, a teammate's commit or a sync among them: one a listing made from a file in
     # the project's own Library folder, such as a top-level context.md the coordinator reads as project:context, and
-    # one whose head is an edit of its file that Cowork kept, whoever first made the file, or for the Log, whose
-    # coordinator entries sit on top of such an edit.
+    # one whose text holds an edit of its file that Cowork kept, whoever first made the file, until the person saves
+    # it in the window, since the coordinator's own saves carry the text they read forward.
     untrusted = page.kind == "source" or page.file_origin == "folder" or (
         page.kind in PROJECT_NOTE_KINDS
-        and written_outside(db_uri=scope.db_uri, page_id=page.page_id, kind=page.kind, version=page.version)
+        and written_outside(db_uri=scope.db_uri, page_id=page.page_id, version=page.version)
     )
     return {**UNTRUSTED_REFERENCE, **read} if untrusted else read
 

@@ -1912,17 +1912,21 @@ def get_project_page(
     return _read_page(db_uri=db_uri, page_id=page_id, query=query)
 
 
-def written_outside(*, db_uri: str, page_id: str, kind: str, version: int) -> bool:
-    """Whether the text of ``version`` of the page is an outside writer's:
-    an edit of its file that Cowork kept (``external``), from the person's
-    editor, a teammate's commit, a sync or a command an agent ran. A Log
+def written_outside(*, db_uri: str, page_id: str, version: int) -> bool:
+    """Whether the text of ``version`` of the page may hold an outside
+    writer's: an edit of its file that Cowork kept (``external``), from the
+    person's editor, a teammate's commit, a sync or a command an agent ran,
+    that the person hasn't saved over in the window since. That is whether
+    the newest version up to ``version`` that no session wrote is
+    ``external``. A session's save carries the text it read forward: a Log
     entry goes on top of the version it lands on (``_write_project_page``),
-    so for a ``log`` page that is the newest version up to ``version`` that
-    no session wrote, since the coordinator's entries keep the text below
-    them as it was."""
-    query = select(PageVersionRow.actor).where(PageVersionRow.page_id == page_id, PageVersionRow.version <= version)
-    if kind == "log":
-        query = query.where(col(PageVersionRow.actor)["kind"].as_string() != "session")
+    and the coordinator keeps the person's sections of Context and State and
+    applies its change to what the page holds. So only the person's own
+    save or restore in the window (``user``) ends it."""
+    query = select(PageVersionRow.actor).where(
+        PageVersionRow.page_id == page_id, PageVersionRow.version <= version,
+        col(PageVersionRow.actor)["kind"].as_string() != "session",
+    )
     with read_transaction(db_uri=db_uri) as session:
         actor = session.exec(query.order_by(col(PageVersionRow.version).desc()).limit(1)).first()
     return actor is not None and PageActor.model_validate(actor).kind == "external"
