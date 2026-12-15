@@ -88,12 +88,12 @@ from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick
-from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
+from cowork.factory.launch_frame import launch_part_label
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.launches import (
-    GoRefused, TeamSourcesUnreadable, hosted_skill_runtime, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
-    skill_refusal_headers, unique_launch_name,
+    GoRefused, TeamSourcesUnreadable, check_skill_delivery, hosted_prompt_memory, hosted_skill_names, hosted_skill_runtime,
+    reinstall_mcp_shim_if_missing, relaunch_plugin_skills, skill_refusal_headers, unique_launch_name,
 )
 from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
 from cowork.factory.models import (
@@ -117,7 +117,8 @@ from cowork.factory.session_launches import (
     registered_on,
 )
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
+from cowork.factory.standards import effective_memory_folder
+from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -556,8 +557,8 @@ def _relaunch_in_transaction(
     locked, plugin_enabled = skill_switches(session=session, user_id=launch.user_id)
     files = []
     next_offset = None
-    role = None
-    role_available = True
+    role = AGENT_SKILLS[started.flow_agent]
+    role_available = False
     # Current go receipts describe what this agent actually launched with. A tab's working
     # directory alone cannot tell whether a historical Codex launch installed any skills.
     expected_digest = launch.skill_bundle_digest
@@ -585,25 +586,24 @@ def _relaunch_in_transaction(
             if skills.resolved_afresh:
                 rollback.callback(hosted_skill_runtime().cleanup, session_id)
             launched.row.skill_bundle_digest = skills.digest
-            role = skills.bundle.agent_skill
-            role_available = plugin_enabled is not False and (role is None or any(entry.name == role for entry in skills.bundle.skills))
+            role = skills.bundle.agent_skill or role
+            role_available = role in hosted_skill_names(skills.bundle, harness=launch.harness, plugin_enabled=plugin_enabled)
             files = skills.skills
-            next_offset = PLUGIN_SKILLS_MAX if len(skills.bundle.skills) > PLUGIN_SKILLS_MAX else None
+            try:
+                next_offset = check_skill_delivery(skills.bundle, harness=launch.harness, paging=request.skill_paging)
+            except GoRefused as error:
+                raise RelaunchRefused(status_code=error.status_code, detail=error.detail, headers=error.headers) from error
+    answer_memory, memory_without_plugin = hosted_prompt_memory(
+        session=session, memory=memory_md, harness=launch.harness, item=item, flow_agent=started.flow_agent,
+        role=role, role_available=role_available, locked=locked,
+        part_label=launch_part_label(session=session, session_id=session_id) if not codex else None,
+    )
     shared = RelaunchAnswerFields(
         session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        # Claude Code takes its frame before the slots. Codex's SessionStart hook reads the slots. Both hosted
-        # harnesses take the standards after the memory, as the go does.
-        memory_md=with_standards(
-            memory_md=memory_md if codex else with_frame(agent_frame(
-                item=item, flow_agent=started.flow_agent, harness="claude_code",
-                skill_slug=role, namespace_skill=not locked, skill_available=role_available,
-                part_label=launch_part_label(session=session, session_id=session_id),
-            ), memory_md),
-            standards=launch_standards(session=session), flow_agent=started.flow_agent,
-        ),
+        memory_md=answer_memory, memory_without_plugin=memory_without_plugin,
         # Only Claude Code has a memory folder setting, as at the go.
         auto_memory_directory=None if codex else auto_memory_directory,
         extra_folders=extra_folders,

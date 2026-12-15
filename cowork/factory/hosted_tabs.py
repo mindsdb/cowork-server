@@ -206,8 +206,7 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
             ))
             if receipt is not None and not legacy_restore:
                 _apply_exit(row, receipt)
-                if _releases(db=db, launch=launch, receipt=receipt):
-                    branch_worktrees.release_in_transaction(session=db, session_id=session_id, owner=launch.user_id)
+                _release_after_exit(db=db, launch=launch, receipt=receipt)
             if first_registration:
                 go = db.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first()
                 # A hand-off's go that a coordinator proposal's card recorded tells that proposal's coordinator.
@@ -291,6 +290,14 @@ def _reached_harness(*, db: Session, launch: FactoryEventRow) -> bool:
         col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
         FactoryEventRow.source == "hook",
     )).limit(1)).first() is not None
+
+
+def _release_after_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit) -> None:
+    if _releases(db=db, launch=launch, receipt=receipt):
+        if launch.harness == "codex_tab":
+            from cowork.factory.work_item_cleanup import remove_tab_skill_copies
+            remove_tab_skill_copies(session=db, session_id=launch.session_id, owner=launch.user_id)
+        branch_worktrees.release_in_transaction(session=db, session_id=launch.session_id, owner=launch.user_id)
 
 
 def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit) -> bool:
@@ -445,8 +452,7 @@ def record_exit(*, db_uri: str, session_id: str, exited: HostedTabExit, expected
         if row is not None:
             _apply_exit(row, receipt)
             db.add(row)
-            if _releases(db=db, launch=launch, receipt=receipt):
-                branch_worktrees.release_in_transaction(session=db, session_id=session_id, owner=launch.user_id)
+            _release_after_exit(db=db, launch=launch, receipt=receipt)
         finish_managed_hook_gap(session=db, session_id=session_id, until=receipt.at)
         released = _project_exit(db=db, launch=launch, receipt=receipt)
         if claim is not None:

@@ -96,7 +96,7 @@ class FactoryTaskWorkspace:
     session_id: str
     folders: tuple[TaskWorkspace, ...]
     skill_names: tuple[str, ...]
-    before_start: Callable[[], None]
+    before_start: Callable[[str | None], None]
     start_failed: Callable[[], None]
     permission_mode: PermissionMode = PermissionMode.read_only
     db_uri: str | None = None

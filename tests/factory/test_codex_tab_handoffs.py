@@ -468,6 +468,35 @@ async def test_a_start_again_that_ran_and_exited_opens_the_ended_card(api, body,
 # A Codex writer that holds the branch.
 
 
+@pytest.mark.parametrize("resource", ["binary", "wide"])
+async def test_codex_go_refuses_an_incomplete_native_skill(api, body, factory_home, parser_checkout, resource):
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services.skills import SkillService
+
+    folder = SkillService(LOCAL_SCOPE).root / "kickoff-ticket"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text("---\nname: kickoff-ticket\ndescription: Custom build.\nmetadata:\n  cowork.builtin: kickoff-ticket\n---\nBuild instructions.")
+    if resource == "binary":
+        (folder / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    else:
+        for index in range(257):
+            (folder / f"resource-{index}").write_text("support")
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=CODEX)).status_code == 200
+        sid = str(uuid4())
+        issue = await client.post(GO_CHECK_PATH, headers=DESKTOP, json={
+            "ask_id": card.ask_id, "session_id": sid, "harness": "codex_tab",
+            "harness_version": "0.173.0", "telemetry": "cowork",
+        })
+        assert issue.status_code == 409, issue.text
+        assert issue.json()["detail"] == "skill_files_unsupported"
+        assert issue.headers["X-MindsHub-Error-Skill"] == "kickoff-ticket"
+        assert _row(factory_home, card.ask_id).launch_session_id is None
+
+
 async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_user_ends_it(
     api, body, factory_home, tmp_path, add_work_item_project_resources,
 ):

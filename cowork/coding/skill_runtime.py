@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import logging
 import os
 import re
@@ -100,6 +101,7 @@ class FactorySkillRefusal(BaseModel):
 
 
 class FactorySkillPreview(BaseModel):
+    warning_revision: str | None = None
     roots: list[str]
     skills: list[FactorySkillNode]
     warnings: list[FactorySkillWarning]
@@ -126,6 +128,7 @@ def _dependencies(value: str) -> list[str]:
 
 
 def _configured_agent(value: str, role: FlowAgent) -> str:
+    """Legacy declarations can repeat a role. The first nonempty skill is the effective one."""
     wanted = role.replace("_", "-")
     for pair in value.split(","):
         agent, separator, name = pair.partition(":")
@@ -168,7 +171,8 @@ def resolve_factory_graph(
 ) -> FactorySkillGraph:
     """Read a launch or Settings preview without writing a session, snapshot, or library skill."""
     candidates: dict[str, list[LayerCandidate]] = {}
-    disabled = set(layers.disabled_team_names)
+    disabled: set[str] = set()
+    read_disabled_team_names: Callable[[], frozenset[str]] | None = layers.disabled_team_names
     for source in layers.team:
         disabled.update(Path(path).parent.name for path in source.available_paths - source.enabled_paths
                         if Path(path).name == SKILL_FILE)
@@ -232,6 +236,9 @@ def resolve_factory_graph(
         name = chain[-1]
         read(name)
         if name not in nodes:
+            if name not in disabled and read_disabled_team_names is not None:
+                disabled.update(read_disabled_team_names())
+                read_disabled_team_names = None
             if name in disabled:
                 warnings.append(FactorySkillWarning(code="skill_disabled", name=name, parent=chain[-2] if len(chain) > 1 else None))
             elif refusal is None:
@@ -258,7 +265,11 @@ def resolve_factory_graph(
         budget = 4000 if harness == "claude_code" else 8000
         if len("\n".join(listing)) > budget:
             warnings.append(FactorySkillWarning(code="skill_catalog_budget", name=agent))
-    preview = FactorySkillPreview(roots=roots, skills=[nodes[name] for name in names], warnings=warnings,
+    # Only warnings that require a decision participate. A disabled helper is informational.
+    actionable = sorted((warning.code, warning.name, warning.parent or "") for warning in warnings
+                        if warning.code != "skill_disabled")
+    warning_revision = hashlib.sha256(json.dumps(actionable).encode()).hexdigest() if actionable else None
+    preview = FactorySkillPreview(warning_revision=warning_revision, roots=roots, skills=[nodes[name] for name in names], warnings=warnings,
                                   refusal=refusal or cycle)
     return FactorySkillGraph(agent_skill=agent, preview=preview, candidates=candidates)
 
@@ -279,15 +290,15 @@ def _snapshot_directory(root: Path, name: str) -> Path:
     return path
 
 
-def remove_skill_snapshot(*, coding_root: Path, session_id: str) -> None:
+def remove_skill_snapshot(*, coding_root: Path, session_id: str, factory_only: bool = False) -> None:
     """Remove a session's skill snapshot from the Code store at ``coding_root``, as
     ``SkillRuntimeResolver.cleanup`` does, without making the store's folders. A snapshot already gone is no
     failure. Any failure ``_remove_folder`` can't clear raises once ``retry_while_file_is_held``'s tries are spent,
     so a records delete reports it."""
-    retry_while_file_is_held(operation=partial(
-        _remove_folder, path=_snapshot_directory(coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER, session_id),
-        strict=True,
-    ))
+    folder = _snapshot_directory(coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER, session_id)
+    if factory_only and not (folder / BUNDLE_FILE).is_file():
+        return
+    retry_while_file_is_held(operation=partial(_remove_folder, path=folder, strict=True))
 
 
 def _remove_folder(*, path: Path, strict: bool) -> None:
@@ -461,6 +472,7 @@ class SkillRuntimeResolver:
             _remove_folder(path=target, strict=False)
             staging.mkdir(parents=True)
 
+        bundle_digest = None
         items: list[ResolvedSkill] = []
         instruction_sections: list[str] = []
         instruction_bytes = 0
@@ -482,8 +494,10 @@ class SkillRuntimeResolver:
                 bundle = SkillBundle(schema_version=2 if factory_graph else 1, skills=bundled,
                                      agent_skill=factory_graph.agent_skill if factory_graph else None)
                 omitted = {"agent_skill"} if bundle.agent_skill is None else set()
+                content = bundle.model_dump_json(exclude=omitted).encode("utf-8")
+                bundle_digest = hashlib.sha256(content).hexdigest()
                 with pinned_dir(staging, nofollow_base=True) as staged:
-                    dir_atomic_write(staged, BUNDLE_FILE, content=bundle.model_dump_json(exclude=omitted).encode("utf-8"))
+                    dir_atomic_write(staged, BUNDLE_FILE, content=content)
 
             if project:
                 for binding in project.skill_sources:
@@ -607,6 +621,7 @@ class SkillRuntimeResolver:
         roots = [str(target)] if any(item.kind == "skill" for item in items) else []
         return SkillResolution(
             items=items, roots=roots, developer_instructions=instructions, summary=_summary(items=items),
+            factory_bundle_digest=bundle_digest,
         )
 
     def session_view(self, session: CodingSession) -> CodingSession:

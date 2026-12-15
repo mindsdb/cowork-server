@@ -49,6 +49,7 @@ from cowork.factory.contract import (
     LAUNCH_FAILED_PATH,
     PLUGIN_SKILLS_MAX,
     SESSION_END_PATH,
+    SKILL_PAGING_HEADER,
     SIDELOAD_PATH,
     GoCheckAnswer,
     GoCheckRequest,
@@ -199,6 +200,7 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request,
              background: BackgroundTasks) -> GoCheckAnswer:
     """Claim the user's click for this launch. A hosted hand-off advances at spawn. An unused Anton go refused for the
     sidecar's Anton or the Project reopens its ask, so the next click can pick another harness."""
+    body = body.model_copy(update={"skill_paging": body.skill_paging or request.headers.get(SKILL_PAGING_HEADER) == "1"})
     try:
         if body.harness == "anton":
             from cowork.harnesses.base import available_harness_ids
@@ -360,13 +362,16 @@ def _owner() -> str:
 
 @router.get(factory_route(FACTORY_SESSION_SKILL_FILES_PATH))
 def session_skill_files(session_id: SessionIdText, db_uri: RegistrationStore, offset: int = Query(ge=0),
-                        namespace_requires: bool = False) -> FactorySkillFilesPage:
+                        namespace_requires: bool = False, launch_seq: LaunchSequence = None) -> FactorySkillFilesPage:
     """Read a bounded page of the session's launch files without consuming another go or re-reading the library."""
     owner = _owner()
     with read_transaction(db_uri=db_uri) as session:
         launch = last_launch_state_in_transaction(session=session, session_id=session_id)
         if launch is None or launch[0].user_id != owner or launch[0].harness not in ("claude_code", "codex_tab"):
             raise HTTPException(status_code=404, detail="session_not_found")
+        if launch_seq is not None and launch_seq != launch[0].seq:
+            raise HTTPException(status_code=412, detail="stale_launch",
+                                headers={NEWEST_LAUNCH_SEQ_HEADER: str(launch[0].seq)})
         expected = launch[0].skill_bundle_digest
         if expected == "":
             return FactorySkillFilesPage(skills=[], next=None)
@@ -424,6 +429,7 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
                         background: BackgroundTasks, launch_seq: LaunchSequence = None) -> RelaunchAnswer:
     """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
     tab's trust step, and answer how to start its process."""
+    body = body.model_copy(update={"skill_paging": body.skill_paging or request.headers.get(SKILL_PAGING_HEADER) == "1"})
     if body.launch_mode is not None and not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
         raise WindowProof.refusal(request=request)
     try:

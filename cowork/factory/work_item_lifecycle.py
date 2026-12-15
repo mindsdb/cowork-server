@@ -260,16 +260,25 @@ def _cleanup_locked(*, db_uri: str, owner: str, item_id: str) -> None:
         # and the desktop ownership marker still identify a copy in this item's verified checkout.
         former = {session_id for session_id in item.session_ids
                   if session_id not in members and re.fullmatch(SESSION_ID_PATTERN, session_id)}
+        known_snapshots = set(members)
         if former:
             elsewhere = session.exec(select(FactorySessionRecordRow.session_id).where(
                 col(FactorySessionRecordRow.session_id).in_(former),
             )).all()
-            codex_tabs.update(former.difference(elsewhere))
+            former.difference_update(elsewhere)
+            for row in session.exec(select(FactorySessionRow).where(col(FactorySessionRow.session_id).in_(former))):
+                if (row.user_id != owner or row.project_id != item.project_id
+                        or row.projection.get("work_item_id") != item.id):
+                    former.discard(row.session_id)
+                else:
+                    known_snapshots.add(row.session_id)
+            codex_tabs.update(former)
     outcome = apply_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved,
                          codex_tabs=frozenset(codex_tabs))
     if outcome.status == "complete":
-        for session_id in members:
-            remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)
+        for session_id in members.keys() | former:
+            remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id,
+                                  factory_only=session_id not in known_snapshots)
     def settle(session: Session, row: FactoryWorkItemRow) -> None:
         row.cleanup_consent = None if outcome.status == "complete" else outcome.remaining.model_dump(mode="json")
         row.pending_close = "cleanup" if outcome.status in {"changed", "unavailable"} else None

@@ -264,6 +264,15 @@ def _unreadable_catalog(*, library: SkillLibraryService, text: str) -> None:
     library.store.path.write_text(text, encoding="utf-8")
 
 
+def test_an_unbound_build_loads_its_builtins_when_the_team_catalog_is_unreadable(store, team):
+    team.library.set_project_items(store.project_id, team.source_id, [])
+    _unreadable_catalog(library=team.library, text='{"schema_version": 1, "items": [')
+    with read_transaction(db_uri=store.db_uri) as db:
+        skills = launches.launch_plugin_skills(session=db, session_id=str(uuid4()), project_id=store.project_id,
+                                              work_kind="feature", flow_agent="build")
+    assert {"feature", "kickoff-ticket", "findings-format"}.issubset(skill.name for skill in skills)
+
+
 @pytest.mark.parametrize("catalog", UNREADABLE_CATALOGS)
 async def test_a_catalog_of_team_sources_that_cant_be_read_refuses_the_go_and_leaves_it_unused(
     store, team, caplog, catalog,

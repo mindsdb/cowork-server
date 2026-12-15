@@ -127,11 +127,11 @@ async def spawned(*, client: httpx.AsyncClient, agent: Agent, seq: int | None = 
     assert put.status_code == 204, put.text
 
 
-async def launched(*, client: httpx.AsyncClient, store: Store, turns: int = 1) -> Agent:
+async def launched(*, client: httpx.AsyncClient, store: Store, turns: int = 1, headers=DESKTOP) -> Agent:
     """A Start work agent on the store's work item, its process registered, after ``turns`` turns."""
     recorded_go(store)
     session_id = str(uuid4())
-    answer = await check(client, session_id=session_id)
+    answer = await check(client, session_id=session_id, headers=headers)
     assert answer.status_code == 200, answer.text
     agent = Agent(session_id=session_id, launch_seq=answer.json()["launch_seq"], conversation=str(uuid4()))
     await spawned(client=client, agent=agent)
@@ -226,6 +226,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "cwd": "/work/wt", "worktree": "wt-1", "extra_dirs": ["/work/other"], "model": "claude-opus-5-5",
             "effort": "xhigh", "ultracode": True, "resume_effort": "xhigh", "resume_model": None,
             "permission_pick": "default", "permission_mode": None, "conversation_empty": False, "memory_md": answer["memory_md"],
+            "memory_without_plugin": start_work_frame(store, skill_available=False) + answer["memory_md"].removeprefix(start_work_frame(store)),
             "auto_memory_directory": None,
             "extra_folders": [],
             "plugin_skills": answer["plugin_skills"],
@@ -445,6 +446,40 @@ async def test_after_end_agent_only_a_reopen_relaunches_the_agent(store):
         started(store=store, agent=agent, work_item_id=store.work_item_id)
         assert state_of(store=store, session_id=agent.session_id) == "idle"
         assert [tab["launch_seq"] for tab in await restorable(client=client)] == [seq]
+
+
+async def test_reopen_keeps_its_new_pin_while_end_is_publishing(store, monkeypatch):
+    import asyncio
+    import threading
+
+    from cowork.coding.skill_layers import pinned_manifest
+    from cowork.factory import session_end
+
+    publishing, release = threading.Event(), threading.Event()
+    original = session_end.notifier_for(db_uri=store.db_uri)
+
+    def pause_after_commit():
+        original.publish()
+        publishing.set()
+        assert release.wait(10)
+
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        monkeypatch.setattr(session_end, "notifier_for", lambda **_: SimpleNamespace(publish=pause_after_commit))
+        end = asyncio.create_task(client.post(SESSION_END_PATH.format(session_id=agent.session_id), headers=DESKTOP))
+        try:
+            assert await asyncio.to_thread(publishing.wait, 10)
+            await exited(client=client, agent=agent, quitting=False, exit_code=None)
+            reopened = await relaunch(client=client, session_id=agent.session_id, intent="reopen", seq=agent.launch_seq)
+            assert reopened.status_code == 200, reopened.text
+        finally:
+            release.set()
+            assert (await end).status_code == 204
+    with read_transaction(db_uri=store.db_uri) as db:
+        digest = db.get(FactoryEventRow, reopened.json()["launch_seq"]).skill_bundle_digest
+    assert digest
+    bundle, _ = pinned_manifest(hosted_skill_runtime().snapshots / agent.session_id, digest)
+    assert bundle.skills
 
 
 async def test_an_exit_alone_is_resumed_and_its_recovery_ask_withdrawn(store):
@@ -848,7 +883,7 @@ async def test_a_missing_reference_on_the_last_page_refuses_restore_and_page_rea
         (helper / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Helper\n---\nOriginal\n")
     (helper / "reference.md").write_text("Pinned reference")
     async with _client() as client:
-        agent = await launched(client=client, store=store)
+        agent = await launched(client=client, store=store, headers={**DESKTOP, "X-Cowork-Skill-Paging": "1"})
         await exited(client=client, agent=agent, quitting=True)
         snapshot = hosted_skill_runtime().snapshots / agent.session_id
         (snapshot / names[-1] / "reference.md").unlink()

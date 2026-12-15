@@ -2712,7 +2712,7 @@ class AntonHarness:
                 if turn_scratch_dir is None:
                     turn_scratch_dir = _new_turn_scratch_dir()
                 factory_skills_dir = turn_scratch_dir / "factory-skills"
-                sync_turn_skill_links(skills_dir=factory_skills_dir, wanted=pinned)
+                sync_turn_skill_links(skills_dir=factory_skills_dir, wanted=pinned, strict=True)
                 anton_settings.skills_extra_roots.append(factory_skills_dir)
             managed = managed_folder()
             managed_skill_dirs: dict[str, Path] = {}

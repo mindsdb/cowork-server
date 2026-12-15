@@ -75,14 +75,20 @@ async def test_a_wide_graph_pages_only_the_owners_pin_without_recording_another_
     url = FACTORY_SESSION_SKILL_FILES_PATH.format(session_id=sid)
     metadata = FACTORY_SESSION_SKILLS_PATH.format(session_id=sid)
     async with _client() as client:
-        go = await check(client, session_id=sid)
+        legacy = await check(client, session_id=sid)
+        assert (legacy.status_code, legacy.json()["detail"]) == (409, "skill_paging_required")
+        assert_nothing_used(store)
+        go = await check(client, session_id=sid, headers={**DESKTOP, "X-Cowork-Skill-Paging": "1"})
         assert go.status_code == 200, go.text
         first = go.json()
         assert first["plugin_skills_next"] == len(first["plugin_skills"]) == 32
         events = events_after(db_uri=store.db_uri, after=0)
         go_time = stored_ask(store).go_used_at
         (root / names[-1] / "SKILL.md").write_text("Edited after launch.")
-        remaining = await client.get(url, params={"offset": 32}, headers=DESKTOP)
+        newer = first["launch_seq"] + 1
+        stale = await client.get(url, params={"offset": 32}, headers=seq_headers(seq=newer))
+        assert stale.status_code == 412
+        remaining = await client.get(url, params={"offset": 32}, headers=seq_headers(seq=first["launch_seq"]))
         assert remaining.status_code == 200, remaining.text
         page = remaining.json()
         assert page["next"] is None
@@ -97,12 +103,23 @@ async def test_a_wide_graph_pages_only_the_owners_pin_without_recording_another_
         assert (await client.get(url, params={"offset": 0}, headers=DESKTOP)).status_code == 404
         assert (await client.get(metadata, headers=BEARER)).status_code == 404
         monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+        assert stored_ask(store).go_used_at == go_time
+        assert events_after(db_uri=store.db_uri, after=0) == events
+        agent = Agent(session_id=sid, launch_seq=first["launch_seq"], conversation=str(uuid4()))
+        assert (await client.put(HOSTED_TAB_PATH.format(session_id=sid), headers=seq_headers(seq=agent.launch_seq),
+                                 json=spawn_body(agent=agent))).status_code == 204
+        started(store=store, agent=agent, work_item_id=store.work_item_id)
+        await exited(client=client, agent=agent, quitting=True)
+        refused = await relaunch(client=client, session_id=sid, intent="restore", seq=agent.launch_seq)
+        assert (refused.status_code, refused.json()["detail"]) == (409, "skill_paging_required")
+        restored = await relaunch(client=client, session_id=sid, intent="restore", seq=agent.launch_seq,
+                                  headers={**seq_headers(seq=agent.launch_seq), "X-Cowork-Skill-Paging": "1"})
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["plugin_skills_next"] == 32
         hosted_skill_runtime().cleanup(sid)
         for response in (await client.get(url, params={"offset": 0}, headers=DESKTOP),
                          await client.get(metadata, headers=BEARER)):
             assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
-    assert stored_ask(store).go_used_at == go_time
-    assert events_after(db_uri=store.db_uri, after=0) == events
 
 
 async def test_agent_page_shows_the_skills_the_last_process_actually_loaded(store, monkeypatch):
@@ -171,4 +188,5 @@ async def test_feature_build_reads_the_kind_mapping_and_resume_keeps_its_six_ori
         assert "cowork-factory:git-hygiene, cowork-factory:test-first" in files["build-lite"]
         assert files["build-lite"].endswith("Original build-lite.\n")
         assert "Your job skill is cowork-factory:build-lite." in answer["memory_md"]
+        assert "Your job skill is" not in answer["memory_without_plugin"]
         assert (await client.get(url, headers=BEARER)).json() == before

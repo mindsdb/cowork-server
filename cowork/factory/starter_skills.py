@@ -80,7 +80,8 @@ def launch_skills_instruction(
             return line
         return f"{generated_head} Load your Factory skills {' and '.join(names)}." + line[len(generated_head):]
     if not names:
-        return line.replace(skills_instruction(work_kind, flow_agent, harness=harness), "follow the work item's instructions", 1)
+        return line.replace(skills_instruction(work_kind, flow_agent, harness=harness),
+                            "follow the work item's instructions", 1).replace(", as start-work says.", ".", 1)
     if names == role_skill_names(work_kind, flow_agent) and namespace_skill:
         return line
     old = skills_instruction(work_kind, flow_agent, harness=harness)

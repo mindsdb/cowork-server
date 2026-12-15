@@ -147,7 +147,7 @@ class CodingTurnOperations:
             if factory_workspace is not None:
                 # The prompt is stored. Commit its Factory identity before the
                 # preparation thread or the engine may run.
-                factory_workspace.before_start()
+                factory_workspace.before_start(begun.pinned_skills.factory_bundle_digest if begun.pinned_skills else None)
             thread.start()
         except Exception:
             with self._lock:

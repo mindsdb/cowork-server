@@ -105,12 +105,6 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
 }
 
 
-def job_skill_name(*, flow_agent: FlowAgent, harness: FrameHarness) -> str:
-    """The agent's skill as its harness lists it: under the plugin's prefix on Claude Code, by slug on Codex."""
-    slug = AGENT_SKILLS[flow_agent]
-    return FACTORY_PLUGIN_SKILL_PREFIX + slug if harness == "claude_code" else slug
-
-
 def served_tools(*, flow_agent: FlowAgent, harness: FrameHarness, work_item_id: str) -> frozenset[str]:
     """The Cowork tools the sidecar lists for this agent on this harness. On Anton, those its turn registers as
     built-in tools (``cowork.factory.anton_bridge.agent_tools``)."""

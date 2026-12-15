@@ -48,6 +48,7 @@ from cowork.factory.contract import PLUGIN_SKILL_FILES_MAX, PluginSkill
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, starter_skill_names
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.managed import ManagedFolder
+from cowork.schemas.skills import FactorySkillFields
 from cowork.services import skills as skill_service
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, CodeSkillService, SkillService
 
@@ -1368,6 +1369,37 @@ def test_packaged_graph_preserves_default_bundles_and_old_items(own, kind, agent
     assert [skill.name for skill in graph.preview.skills] == list(starter_skill_names(kind, agent))
 
 
+def test_an_edited_packaged_helper_supplies_its_own_body_and_dependencies(resolver, own):
+    _build_lite(own, kind_requires="")
+    _write_helper(own.root, "build-lite", requires="pdf")
+    shutil.copytree(BUILTIN_SKILLS_DIR / "pdf", own.root / "pdf")
+    assert _graph(own).candidates["pdf"][0].layer == "built_in"
+    own.update_skill("pdf", projects=["auth"])
+    assert _graph(own).candidates["pdf"][0].layer == "built_in"
+
+    own.update_skill("pdf", instructions="Use our PDF instructions.",
+                     factory_fields=FactorySkillFields(factory_requires="pdf-check"))
+    _write_helper(own.root, "pdf-check")
+    graph = _graph(own)
+    assert graph.preview.refusal is None
+    assert graph.candidates["pdf"][0].layer == "yours"
+    assert next(node for node in graph.preview.skills if node.name == "pdf").requires == ["pdf-check"]
+    resolver.resolve("edited", None, factory_graph=graph)
+    skills = bundle_plugin_skills(snapshot=resolver.snapshots / "edited", bundle=resolver.factory_bundle("edited"))
+    assert "Use our PDF instructions." in next(skill.markdown for skill in skills if skill.name == "pdf")
+    assert "pdf-check" in {skill.name for skill in skills}
+
+
+def test_a_legacy_duplicate_role_uses_its_first_nonempty_skill(own):
+    write(own.root / "feature", text=skill_md(name="feature", claims="feature", metadata={
+        "cowork.agents": "build: , build: build-one, build: build-two",
+    }))
+    _write_helper(own.root, "build-one")
+    graph = _graph(own)
+    assert graph.preview.refusal is None and graph.agent_skill == "build-one"
+    assert "build-two" not in graph.candidates
+
+
 def test_selected_graph_pins_each_helper_and_rewrites_only_plugin_references(resolver, own):
     _build_lite(own, kind_requires="findings-format, test-first")
     path = _write_helper(own.root, "build-lite", requires="git-hygiene, test-first")
@@ -1507,6 +1539,8 @@ def test_pinned_page_verifies_each_file_including_the_plugin_payload(resolver, o
     '  cowork.requires: "helper" # local comment',
     "  cowork.requires: >-\n    helper",
     "  <<: {cowork.requires: helper}",
+    "  cowork.requires: &deps helper\n  other: *deps\n  more: *deps",
+    "  cowork.requires: &deps >-\n    helper\n  other: *deps\n  more: *deps",
 ])
 def test_plugin_requirements_preserve_other_yaml_and_line_endings(resolver, own, requirements):
     label = "coordinator"
@@ -1520,7 +1554,10 @@ def test_plugin_requirements_preserve_other_yaml_and_line_endings(resolver, own,
     bundle = resolver.factory_bundle("session")
     [plugin] = bundle_plugin_skills(snapshot=resolver.snapshots / "session", bundle=bundle,
                                    namespace_requires=True, limit=1)
-    assert parse_skill_text(plugin.markdown.replace("\r\n", "\n"), label).metadata["cowork.requires"] == "cowork-factory:helper"
+    metadata = parse_skill_text(plugin.markdown.replace("\r\n", "\n"), label).metadata
+    assert metadata["cowork.requires"] == "cowork-factory:helper"
+    if "&deps" in requirements:
+        assert metadata["other"] == metadata["more"] == "helper"
     assert 'description: "Keep my quoting." # untouched\r\n' in plugin.markdown
     assert '  version: "1.10"\r\n' in plugin.markdown
     assert plugin.markdown.endswith("---\r\nBody mentions helper.\r\n")
@@ -1558,7 +1595,7 @@ def test_off_for_project_is_distinct_from_absent_and_an_enabled_lower_layer_can_
     winner = next(node for node in graph.preview.skills if node.name == "other-notes")
     assert (winner.layer, winner.source_name, winner.version) == ("team", "Team standards", REVISION)
     _write_helper(own.root, "build-lite", requires="team-off")
-    graph = _graph(own, disabled_team_names=frozenset({"team-off"}))
+    graph = _graph(own, disabled_team_names=lambda: frozenset({"team-off"}))
     assert graph.preview.refusal is None and graph.preview.warnings[0].code == "skill_disabled"
 
 
