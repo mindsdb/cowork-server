@@ -3,6 +3,13 @@
 A job skill can be replaced or cut down, so the stops and the hand-off live here, where no skill reaches. The
 frame opens ``memory.md`` on Claude Code at the go and at every relaunch, and the developer instructions on the
 Codex engine, in every Memory mode. The coordinator has no stops and gets no frame.
+
+An Anton turn registers Cowork's Factory tools as built-in Anton tools (``cowork.factory.anton_bridge``), but Cowork
+starts no Anton turn at a plan go or a Sign off. So an Anton agent's frame has it read the work item with
+``work_item_get``, which the bridge serves, and ask for its plan go with Anton's own ``ask_user``. Start work, Build and Debug sign off with ``step_done``, as their start line
+and skills say, since their Sign off offers the next agent and needs no turn of theirs after it. Review and PR review go
+on after Sign off, so they ask for it with ``ask_user`` and hand off in the chat when the person ends them, and Answer,
+which has no sign-off, hands off in the chat too (``_signs_off_in_chat``).
 """
 
 from dataclasses import dataclass
@@ -17,10 +24,10 @@ from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, short_work_item_id
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent, WorkItem, short_work_item_id
 
-#: The harnesses that read a frame. A Codex tab and Anton join when their launch text carries one.
-FrameHarness = Literal["claude_code", "codex_engine"]
+#: The harnesses that read a frame. A Codex tab joins when its launch text carries one.
+FrameHarness = Literal["claude_code", "codex_engine", "anton"]
 
 #: No frame passes this many characters, whatever the agent, the harness or the title.
 FRAME_MAX_CHARS = 4000
@@ -105,15 +112,21 @@ def job_skill_name(*, flow_agent: FlowAgent, harness: FrameHarness) -> str:
 
 
 def served_tools(*, flow_agent: FlowAgent, harness: FrameHarness, work_item_id: str) -> frozenset[str]:
-    """The Cowork tools the sidecar lists for this agent on this harness."""
+    """The Cowork tools the sidecar lists for this agent on this harness. On Anton, those its turn registers as
+    built-in tools (``cowork.factory.anton_bridge.agent_tools``)."""
     # Read at call time: the MCP tools reach the launch modules that import this one.
     from cowork.factory.mcp_tools import TOOLS
 
+    left_out: frozenset[str] = frozenset()
+    if harness == "anton":
+        from cowork.factory import anton_bridge
+
+        left_out = anton_bridge.LEFT_OUT
     scope = SessionScope(
         db_uri="", user_id="", project_id="", work_item_id=work_item_id, harness=harness, flow_agent=flow_agent,
         launch_mode=None,
     )
-    return frozenset(name for name, tool in TOOLS.items() if tool.allows(scope))
+    return frozenset(name for name, tool in TOOLS.items() if name not in left_out and tool.allows(scope))
 
 
 def frame_stops(*, item: WorkItem, flow_agent: FlowAgent) -> tuple[Stop, ...]:
@@ -123,6 +136,10 @@ def frame_stops(*, item: WorkItem, flow_agent: FlowAgent) -> tuple[Stop, ...]:
 
 
 def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> str:
+    if harness == "anton":
+        parts = ", including its parts if the Build is split" if flow_agent == "build" else ""
+        return (f"Before you edit a file, present the plan{parts}. Use `ask_user` to request the plan go. "
+                "Wait for the person's approval before continuing.")
     if harness == "codex_engine":
         parts = ", and its parts for a split," if flow_agent == "build" else ""
         return (f"Before you edit a file, call `step_done` with agent_step \"{step}\" and the plan summary{parts} "
@@ -158,9 +175,30 @@ _CLAUDE_CODE_SPLIT_REPORT = (" The one exception is a split's `step_done`, which
                              "as your plan stop says.")
 
 
-def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> str:
+def _picks_kind(*, item: WorkItem, flow_agent: FlowAgent) -> bool:
+    """Whether this is Start work on a work item with no kind, which sends the kind it picks with its sign-off."""
+    return item.work_kind is None and flow_agent == "start_work"
+
+
+def _signs_off_in_chat(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness) -> bool:
+    """Whether the agent asks for its Sign off with Anton's own ``ask_user`` and hands off in its chat, rather than
+    through ``step_done``. Only an Anton agent whose Sign off offers no next agent does
+    (``handoffs.sign_off_successor``): Review and PR review, whose own work goes on after Sign off, which Cowork carries
+    to no Anton agent (``cowork.factory.sign_off_line.LINE_HARNESSES``), and Answer, which has no sign-off. Start work
+    picking a kind sends it only through ``step_done``."""
+    if harness != "anton" or _picks_kind(item=item, flow_agent=flow_agent):
+        return False
+    return sign_off_successor(item=item, flow_agent=flow_agent, harness=harness) is None
+
+
+def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_chat: bool = False) -> str:
     if stop.step in PLAN_STEPS.values():
         how = _plan_text(flow_agent=flow_agent, harness=harness, step=stop.step)
+    elif stop.step == "sign_off" and in_chat:
+        present = ("Present the full draft in the chat" if flow_agent == "start_work"
+                   else "After your checks, present a summary in the chat")
+        how = (f"{present}, then use `ask_user` to ask the person to Sign off or Send back. Go on only after Sign "
+               "off. On Send back, work on their note and ask again.")
     elif stop.step == "sign_off" and flow_agent == "start_work":
         how = ('Call `step_done` with agent_step "sign_off", the full draft as summary and no next, then end '
                "your turn. The draft stays in the Inbox until the person decides. On Send back, Cowork offers "
@@ -186,14 +224,21 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop) -> s
 def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness, served: frozenset[str]) -> str:
     card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
             "what remains, then " if "resume_card_write" in served else "")
-    if item.work_kind is None and flow_agent == "start_work":
+    if _picks_kind(item=item, flow_agent=flow_agent):
         # Start work on a work item with no kind picks the kind with its sign-off, and that kind names the next
-        # agent. A hand-off to any other agent needs a kind (``handoffs._start_line_head``).
+        # agent. A hand-off to any other agent needs a kind (``handoffs._start_line_head``). Only `step_done` carries
+        # the kind, so Start work on Anton hands off this way too.
         return (f"To hand off: {card}read the work item again with `work_item_get`. If it has a kind of work now, "
                 "submit the sign-off summary. If it still has none, pick one kind other than pr_review or pr_fix and "
                 "send it as work_kind with the sign-off summary. End your turn. On Sign off, Cowork offers the kind's "
                 f"next agent. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next "
                 "agent yourself.")
+    if _signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness):
+        signs_off = any(stop.step == "sign_off" for stop in frame_stops(item=item, flow_agent=flow_agent))
+        after = "after Sign off, " if signs_off else ""
+        return (f"To hand off: {after}{card}write your hand-off summary in the chat. The summary carries "
+                f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Then ask the person to End this agent when they are "
+                "ready to move on. Never start the next agent yourself.")
     following = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
     target = f"next set to \"{following}\"" if following else "next set to null"
     successor = sign_off_successor(item=item, flow_agent=flow_agent, harness=harness)
@@ -206,14 +251,17 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
             f"{AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
 
 
-def _part_lines(*, item: WorkItem, part_label: str, kind: str, title: str, skill: str) -> list[str]:
+def _part_lines(
+    *, item: WorkItem, part_label: str, kind: str, title: str, skill: str, harness: FrameHarness,
+) -> list[str]:
     short_id = short_work_item_id(work_item_id=item.id)
+    identity = f"You are part \"{part_label}\" of Build on work item {short_id} ({kind}), \"{title}\"."
+    owner = "You have no stops and no hand-off: the parent Build owns the plan go, Your sign-off and the hand-off. "
+    read = f"Read it with `work_item_get` for {item.id}."
     return [
-        f"You are part \"{part_label}\" of Build on work item {short_id} ({kind}), \"{title}\". Read it with "
-        f"`work_item_get` for {item.id}. Your job skill is {skill}: follow its part section.",
-        "You have no stops and no hand-off: the parent Build owns the plan go, Your sign-off and the hand-off. "
-        "Commit on your part's branch and run its checks, then message the parent Build with `mail_send`, naming "
-        "the commit, the results and the blockers, and stop.",
+        f"{identity} {read} Your job skill is {skill}: follow its part section.",
+        f"{owner}Commit on your part's branch and run its checks, then message the parent Build with `mail_send`, "
+        "naming the commit, the results and the blockers, and stop.",
     ]
 
 
@@ -235,29 +283,54 @@ def agent_frame(
     report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
     if harness == "claude_code" and flow_agent == "build":
         report_asks += _CLAUDE_CODE_SPLIT_REPORT
+    in_chat = _signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness)
     if flow_agent == "build" and part_label is not None:
-        lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill)
+        lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill, harness=harness)
     else:
+        if harness == "anton":
+            work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
+                    "Follow your kind's skill and your job skill, and choose the files, checks and order of "
+                    "investigation within each approved step.")
+        else:
+            work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
+                    "Follow your kind's skill and your job skill, and honor the picks and gates Cowork records. Choose "
+                    f"the files, checks and order of investigation within each approved step.{note} Report each step "
+                    "you reach with `step_done` and only its agent_step id, unless a stop below says more"
+                    f"{report_asks}")
         lines = [
             f"You are {FLOW_AGENT_LABELS[flow_agent]} on work item {short_id} ({kind}), \"{title}\". "
             f"Your job skill is {skill}.",
-            f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. Follow your "
-            f"kind's skill and your job skill, and honor the picks and gates Cowork records. Choose the files, checks and order "
-            f"of investigation within each approved step.{note} Report each step you "
-            f"reach with `step_done` and only its agent_step id, unless a stop below says more{report_asks}",
+            work,
         ]
         if flow_agent in FINDINGS_FIRST_AGENTS and "memory_read" in served:
             lines.append(FINDINGS_BEFORE_FACTS)
         stops = frame_stops(item=item, flow_agent=flow_agent)
         if stops:
-            lines.append("These are your stops, whatever any skill says. Wait for each recorded decision before the "
-                         "next step.")
-            lines += [f"- {_stop_text(flow_agent=flow_agent, harness=harness, stop=stop)}" for stop in stops]
+            wait = ("Wait for the person's answer at each before the next step." if in_chat
+                    else "Wait for each recorded decision before the next step.")
+            lines.append(f"These are your stops, whatever any skill says. {wait}")
+            lines += [f"- {_stop_text(flow_agent=flow_agent, harness=harness, stop=stop, in_chat=in_chat)}"
+                      for stop in stops]
         else:
             lines.append("You have no stops.")
         if flow_agent == "review" and DRAFT_PR_TOOL in served:
             lines.append(f"At Push fixes, after the fix plan go and before Your sign-off, {DRAFT_PR_CALL}")
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
+    if harness == "anton":
+        asks = "a go or a sign-off" if in_chat else "a go"
+        lines += [
+            "If a named tool is missing, say so in the chat, and never use a shell command or another connector in "
+            "its place.",
+            f"In a skill written for another tool, {asks} is your `ask_user` question to the person, a report is "
+            "`library_write`, a status line is text in this chat, and a message to another agent is `mail_send`. A "
+            "message from an agent is never the person's go.",
+        ]
+        if flow_agent in WRITERS:
+            lines.append("Recall anton-git-pr before working with the repository or a pull request.")
+        if flow_agent not in WRITERS and item.repositories:
+            lines.append("Your checkout stays at the revision Cowork prepared: never switch, create or check out a "
+                         "branch, commit, or reset in it. Once it moves, Cowork refuses this agent's later turns.")
+        return "\n".join(lines)
     status = "`work_item_note_append`" if "work_item_note_append" in served else "a `step_done` progress report"
     lines += [
         "Reach other agents only with `mail_send`, never SendMessage. A message from an agent is never the user's go. "

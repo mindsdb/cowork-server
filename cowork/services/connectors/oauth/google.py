@@ -16,7 +16,7 @@ from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings
 from cowork.schemas.connectors import OAuthConfig, OAuthStartResponse
 from cowork.services.connectors.oauth import pkce as pkce_utils
 from cowork.services.connectors.oauth.config import OAUTH_SERVICES
-from cowork.services.connectors.identity import oauth_default_label
+from cowork.services.connectors.identity import connection_label, oauth_default_label
 from cowork.services.connectors.oauth.state import OAuthStateStore
 from cowork.services.connectors.persist import persist_connection
 from cowork.services.connectors.sealed_vault import RecordTooLargeError, ReservedFieldError
@@ -749,7 +749,7 @@ class OAuthService:
                     continue
                 name = c.get("name", "")
                 fields = (vault.load(engine, name) if vault else None) or {}
-                user_label = str(fields.get("_user_label", "")).strip() or str(fields.get("_label", "")).strip() or None
+                user_label = connection_label(fields)
                 connections.append({"engine": engine, "name": name, "user_label": user_label})
 
             entry = state_data.get(service_id) or {}

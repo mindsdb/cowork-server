@@ -27,7 +27,7 @@ from cowork.services.conversation_folders import (
     FolderRefused,
     folder_refusal,
 )
-from cowork.services.conversations import ConversationService, InvalidPaginationParams
+from cowork.services.conversations import ConversationService, FactoryConversationMove, InvalidPaginationParams
 from cowork.services.project_access import visible_project_or_none
 from cowork.services.task_objects import TaskObjectService
 
@@ -175,6 +175,8 @@ def _update_conversation(
             conversation, updated_at=svc.last_message_at(conversation_id),
             scheduled_id=_scheduled_ids(scoped, [conversation]).get(conversation.id),
         )
+    except FactoryConversationMove as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
@@ -208,6 +210,11 @@ def _move_conversation(
         dest = svc.project_by_name(body.project)
     if dest is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Destination project not found")
+
+    try:
+        svc.check_project_move(conversation, dest.id)
+    except FactoryConversationMove as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
 
     source = conversation.project
     if body.move_objects and source is not None and dest.id != source.id:

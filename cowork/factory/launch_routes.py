@@ -14,7 +14,11 @@ secret, get 403.
 import hmac
 import time
 from collections.abc import Callable, Coroutine
+from functools import partial
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
+
+import anyio
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
@@ -25,10 +29,12 @@ from cowork import app_secret
 from cowork.agent_warmup import request_agent_warmup
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.common.ui_locale import UI_LOCALE_HEADER, normalize_ui_locale
 from cowork.factory.contract import (
     EXTRA_FOLDER_UNAVAILABLE,
     GO_CHECK_BUDGET_SECONDS,
     GO_CHECK_PATH,
+    HOSTED_HARNESSES,
     HOSTED_TAB_EXIT_PATH,
     HOSTED_TAB_PATH,
     HOSTED_TAB_RELAUNCH_PATH,
@@ -60,12 +66,15 @@ from cowork.factory.stop_commands import (
     InvalidObservation, NoSuchAgent, StaleObservation, StopAllRequest, StopBatch, StopObservation, StopRequest,
     observe_stop, request_stops,
 )
+from cowork.factory.anton_launch import (
+    ANTON_START_UNCONFIRMED, AntonPortRefused, AntonReopenReason, AntonTooOld, anton_package_version,
+    installed_anton_version, launch_anton, reopen_refused_anton_go,
+)
 from cowork.factory.engine_launch import EngineTaskCreator, launch_engine
 from cowork.factory.hosted_tabs import (
     HostedTabNotFound, LaunchEnded, SessionIdMissing, record_exit, record_spawned, set_visibility,
 )
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable, refusal_headers
-from cowork.factory.hosted_tabs import HostedTabNotFound, LaunchEnded, record_exit, record_spawned, set_visibility
 from cowork.factory.launches import (
     CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, read_sideload, refresh_changed_checkout,
     reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
@@ -75,6 +84,7 @@ from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_s
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore
 from cowork.factory.work_items import WorkItemNotFound
+from cowork.schemas.responses import ResponsesRequest
 
 #: Where ``cowork.api.v1.router`` mounts the factory's router.
 FACTORY_PREFIX = "/api/v1/factory"
@@ -127,8 +137,6 @@ router = APIRouter(route_class=LaunchRoute, dependencies=[
 
 
 def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
-    from functools import partial
-
     from cowork.api.v1.endpoints.coding import create_coding_task
     from cowork.coding.service import get_coding_service
     from cowork.common.settings.user_settings import get_user_settings
@@ -140,6 +148,32 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
     return partial(create_coding_task, service=service, scope=LOCAL_SCOPE, settings=get_user_settings(LOCAL_SCOPE))
 
 
+async def start_anton_turn(*, turn: ResponsesRequest, ui_locale: str | None) -> None:
+    """Start the normal interactive producer on the server event loop. The desktop tails the same conversation,
+    and the first turn replies in the app's language, as a send from the window does."""
+    from cowork.handlers.responses import ResponsesHandler
+
+    # The go uses a local app bearer; the interactive turn uses its normal desktop credentials.
+    handler = ResponsesHandler(ui_locale=ui_locale)
+    stream = await handler.handle(turn)
+    if handler.last_run_handle is None:
+        raise RuntimeError("The first Anton turn did not start.")
+    # handle() starts the producer before returning this independent reader.
+    await stream.aclose()
+    if not await handler.last_run_handle.wait_for_saved_question():
+        raise RuntimeError("The first Anton turn ended before saving its question.")
+
+
+async def _warm_anton_before(request: Request, deadline: float) -> None:
+    from cowork.agent_warmup import wait_for_request_agent_runtime
+
+    try:
+        with anyio.fail_after(max(0, deadline - time.monotonic())):
+            await wait_for_request_agent_runtime(request)
+    except TimeoutError:
+        raise GoRefused(status_code=503, detail="go_check_late") from None
+
+
 @router.post(factory_route(GO_CHECK_PATH), response_model=GoCheckAnswer, responses={
     404: {"description": "go_not_found: no such ask, or no go recorded on it"},
     409: {"description": (
@@ -148,16 +182,44 @@ def engine_task_creator(*, db_uri: str) -> EngineTaskCreator:
         "X-MindsHub-Error-Skill, its layer in X-MindsHub-Error-Skill-Layer and a team skill's source in "
         "X-MindsHub-Error-Skill-Source, or team_sources_unreadable"
     )},
-    503: {"description": "go_check_late: the check ran past its budget and wrote nothing"},
+    503: {"description": (
+        "go_check_late: the check ran past its budget and wrote nothing; or "
+        f"{ANTON_START_UNCONFIRMED}: an Anton go committed and a later step failed, so its first turn may have "
+        "started, and a retry reads the same opening"
+    )},
 })
-def check_go(body: GoCheckRequest, db_uri: RegistrationStore, background: BackgroundTasks) -> GoCheckAnswer:
-    """Claim the user's click for this launch. A hosted hand-off advances at spawn."""
+def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request,
+             background: BackgroundTasks) -> GoCheckAnswer:
+    """Claim the user's click for this launch. A hosted hand-off advances at spawn. An unused Anton go refused for the
+    sidecar's Anton or the Project reopens its ask, so the next click can pick another harness."""
     try:
+        if body.harness == "anton":
+            from cowork.harnesses.base import available_harness_ids
+
+            deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
+            # A missing or old Anton refuses before the go waits for the agent runtime's warm-up.
+            anton_package_version()
+            anyio.from_thread.run(_warm_anton_before, request, deadline)
+            if "anton" not in available_harness_ids():
+                installed_anton_version()
+                raise GoRefused(status_code=409, detail="go_unsupported")
+            ui_locale = normalize_ui_locale(request.headers.get(UI_LOCALE_HEADER))
+            return launch_anton(
+                db_uri=db_uri, request=body, deadline=deadline,
+                start_turn=lambda turn: anyio.from_thread.run(partial(start_anton_turn, turn=turn, ui_locale=ui_locale)),
+            )
         if body.harness == "codex_engine":
             deadline = time.monotonic() + GO_CHECK_BUDGET_SECONDS
             refuse_code_mode_in_sandbox()
             return launch_engine(db_uri=db_uri, request=body, create_task=engine_task_creator(db_uri=db_uri), deadline=deadline)
         return use_go(db_uri=db_uri, request=body, after_response=background.add_task)
+    except AntonPortRefused as refusal:
+        _reopen_refused_anton_go(body=body, db_uri=db_uri, reason="anton_port_name_not_supported")
+        headers = {"X-Cowork-Port-Name": quote(refusal.port_name, safe="")} if len(refusal.port_name) <= 128 else {}
+        raise HTTPException(status_code=409, detail=refusal.detail, headers=headers) from None
+    except AntonTooOld as refusal:
+        _reopen_refused_anton_go(body=body, db_uri=db_uri, reason="anton_too_old")
+        raise HTTPException(status_code=409, detail=refusal.detail, headers=refusal.headers) from None
     except CheckoutChanged as refusal:
         refresh_changed_checkout(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
@@ -165,9 +227,18 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, background: Backgr
         reopen_changed_permission(db_uri=db_uri, ask_id=body.ask_id, opened_seq=refusal.opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail) from None
     except GoRefused as refusal:
+        if refusal.detail == "anton_git_source_unwritable":
+            _reopen_refused_anton_go(body=body, db_uri=db_uri, reason="anton_git_source_unwritable")
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except ExtraFolderUnavailable as unavailable:
         raise _extra_folder_unavailable(unavailable) from None
+
+
+def _reopen_refused_anton_go(*, body: GoCheckRequest, db_uri: str, reason: AntonReopenReason) -> None:
+    """Reopen the ask of the opening an Anton go check names, when its go is unused (``reopen_refused_anton_go``)."""
+    if body.harness == "anton":
+        reopen_refused_anton_go(db_uri=db_uri, owner=factory_owner_user_id(), ask_id=body.ask_id,
+                                opened_seq=body.expected_opened_seq, reason=reason)
 
 
 def _extra_folder_unavailable(unavailable: ExtraFolderUnavailable) -> HTTPException:
@@ -183,7 +254,8 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
     """End the open launch a go check made for the session, and reopen the ask for a new go."""
     try:
         fail_launch(db_uri=db_uri, session_id=session_id, reason=body.reason, ask_id=body.ask_id,
-                    expected_opened_seq=body.expected_opened_seq)
+                    expected_opened_seq=body.expected_opened_seq,
+                    harnesses=(*HOSTED_HARNESSES, "anton") if body.reason == "go_check_unanswered" else HOSTED_HARNESSES)
     except LaunchNotFound:
         raise HTTPException(status_code=404, detail="launch_not_found") from None
     return Response(status_code=204)
