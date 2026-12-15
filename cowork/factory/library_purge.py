@@ -1,4 +1,4 @@
-"""Delete an archived Library page for good, on the user's word."""
+"""Delete a Library page for good: an archived page on the user's word, or a deleted to-do's note."""
 
 import logging
 import re
@@ -67,14 +67,24 @@ def _remove_page_file(*, directory: Path, page: LibraryPageRow) -> None:
 
 
 def delete_archived_page(*, session: Session, directory: Path, page_id: str) -> bool:
-    """Delete one archived page under the writer lock: its file first, then its
-    versions, its row and each of its blobs that no other version names. A
-    crash before the commit leaves the page archived with its file gone, and
+    """Delete one archived page under the writer lock, as ``delete_page`` does.
+    A crash before the commit leaves the page archived with its file gone, and
     the next delete finishes it. A listed page stays. Returns whether the page
     was deleted."""
     page = session.get(LibraryPageRow, page_id)
     if page is None or page.trashed_at is None:
         return False
+    delete_page(session=session, directory=directory, page=page)
+    logger.info("Deleted an archived Library page", extra={"event": "factory_library_page_deleted", "page_id": page_id})
+    return True
+
+
+def delete_page(*, session: Session, directory: Path, page: LibraryPageRow) -> None:
+    """Delete one page in the caller's write, under the writer lock: its file
+    first, then its versions, its row and each of its blobs that no other
+    version names. A file the delete can't remove raises ``OSError`` and the
+    caller's write rolls back the rows."""
+    page_id = page.page_id
     digests = set(session.exec(select(PageVersionRow.sha256).where(PageVersionRow.page_id == page_id)).all())
     _remove_page_file(directory=directory, page=page)
     session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == page_id))
@@ -87,5 +97,3 @@ def delete_archived_page(*, session: Session, directory: Path, page_id: str) -> 
     session.exec(delete(PageBlobRow).where(
         col(PageBlobRow.sha256).in_(digests), col(PageBlobRow.sha256).not_in(page_refs.union_all(memory_refs)),
     ))
-    logger.info("Deleted an archived Library page", extra={"event": "factory_library_page_deleted", "page_id": page_id})
-    return True
