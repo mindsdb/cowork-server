@@ -53,6 +53,9 @@ class OpenAsk(BaseModel):
     #: A draft PR ask's push and PR, for the close dialog to word its question in the window's language; left off
     #: every other ask.
     draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A Claude Code agent's own question's texts, for the close dialog to name it as its card does; left off every
+    #: other ask (``hook_question_texts``).
+    question_texts: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RunningAgent(BaseModel):
