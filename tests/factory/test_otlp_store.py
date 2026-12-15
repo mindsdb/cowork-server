@@ -7,6 +7,7 @@ import pytest
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory import events
 from cowork.factory.event_stream import append_event
+from cowork.factory import measurement_writer
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.measurement_writer import flush_due_requests
 from cowork.factory.otlp_observations import Observation
@@ -29,6 +30,14 @@ def launch(store, project, second=0, session_id="tab", launch_mode="own_login"):
         db_uri=store.db_uri, user_id="owner", project_id=project, work_item_id=None, harness="claude_code",
         flow_agent="start_work", launch_mode=launch_mode, launch_seq=seq,
     ))
+
+
+@pytest.fixture
+def no_silence_checks(monkeypatch):
+    """Leave the settle worker's silence checks out, for tests that read its next deadline as the request queue's
+    and idle spans' only. A closed Claude Code turn would otherwise queue one, which only ``publish_silent_turns``
+    pops; ``tests/factory/test_factory_coverage.py`` covers those checks."""
+    monkeypatch.setattr(measurement_writer, "_check_silence_after", lambda **_: None)
 
 
 @pytest.fixture

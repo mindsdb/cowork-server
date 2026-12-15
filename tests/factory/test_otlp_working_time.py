@@ -14,8 +14,10 @@ from cowork.factory.measurement_writer import _next_deadline, flush_due_requests
 from cowork.factory.otlp_observations import Observation
 from cowork.factory.write_path import dispose_engines
 from tests.factory.test_measurement_timing import when
-from tests.factory.test_otlp_store import boundary, request
+from tests.factory.test_otlp_store import boundary, no_silence_checks, request
 from tests.factory.test_session_records import _launch, _work_item, store as session_store
+
+pytestmark = pytest.mark.usefixtures(no_silence_checks.__name__)
 
 store = session_store
 

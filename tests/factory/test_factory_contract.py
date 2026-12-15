@@ -2,8 +2,9 @@
 and the lines the sidecar writes for it. A change to a mirrored value needs
 the same change there."""
 
+import ast
 from datetime import timedelta
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import get_args
 
 import pytest
@@ -348,6 +349,25 @@ def test_the_tray_literals_and_bodies():
     assert entered.entered_at is not None and entered.entered_at.tzinfo is not None
     with pytest.raises(ValidationError):
         tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04"})
+
+
+def test_every_literal_over_the_harnesses_lists_them_in_one_order():
+    """typing caches ``X | None`` by the set of a Literal's values, so a field typed with one harness Literal can
+    take the order of a same-valued Literal that another module made first. An MCP tool's input schema then lists
+    the harnesses in an order that depends on what the process imported before it. One order everywhere keeps each
+    schema the same in every process."""
+    harnesses = get_args(ask_records.Harness)
+    package = Path(ask_records.__file__).resolve().parents[1]
+    found: dict[str, tuple[str, ...]] = {}
+    for path in sorted(package.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "Literal":
+                elements = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+                values = tuple(element.value for element in elements if isinstance(element, ast.Constant))
+                if set(values) == set(harnesses):
+                    found[f"{path.relative_to(package.parent)}:{node.lineno}"] = values
+    assert len(found) >= 2, found
+    assert {place: values for place, values in found.items() if values != harnesses} == {}
 
 
 def test_the_queue_s_tray_bodies():
