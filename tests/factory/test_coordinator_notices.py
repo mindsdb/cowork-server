@@ -361,7 +361,7 @@ async def test_a_refusal_after_the_hand_off_rolls_its_notice_back(caller, factor
     assert asks(agent_scope) == [] and notices(agent_scope.db_uri) == []
     assert set(await step_done(caller, token, agent_step="sign_off", summary=SUMMARY)) == {"gate_ask_id"}
     assert notices(agent_scope.db_uri) == [
-        handoff_notice(coordinator, name=name, item_id=item.id, step="Start work", stop="sign-off"),
+        handoff_notice(coordinator, name=name, item_id=item.id, step="Plan", stop="sign-off"),
     ]
 
 

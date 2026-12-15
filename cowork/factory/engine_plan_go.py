@@ -74,7 +74,7 @@ class ModeTurns(Protocol):
 
 
 def build_line(flow_agent: FlowAgent) -> str:
-    return f"Your plan has the go. Go on to {WRITER_PLANS[flow_agent].build_step_label}."
+    return f"Your plan is approved. Go on to {WRITER_PLANS[flow_agent].build_step_label}."
 
 
 def _flow_agent(launch: FactoryEventRow) -> FlowAgent | None:

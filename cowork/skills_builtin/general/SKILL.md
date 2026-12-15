@@ -10,4 +10,4 @@ metadata:
 
 # General
 
-Start work gathers the question and appends a draft to the work item. Skip ticket creation. Keep the draft on the item. Start work saves the draft on the work item, opens its sign-off with `step_done(agent_step="sign_off", summary=...)`, and ends its turn. Cowork offers Answer when the person signs off. Answer writes a sourced finding to the Library. The user closes the item after the answer. This flow needs no branch or PR.
+Plan gathers the question and appends a draft to the work item. Skip ticket creation. Keep the draft on the item. Plan saves the draft on the work item, opens its sign-off with `step_done(agent_step="sign_off", summary=...)`, and ends its turn. Cowork offers Answer when the person signs off. Answer writes a sourced finding to the Library. The user closes the item after the answer. This flow needs no branch or PR.

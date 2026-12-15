@@ -10,6 +10,6 @@ metadata:
 
 # Architecture
 
-Start work drafts the decision to make, its constraints and observable consequences. Build compares feasible options, records the choice and its trade-offs in a plan, and verifies the agreed deliverable. Review checks the assumptions against the evidence.
+Plan drafts the decision to make, its constraints and observable consequences. Build compares feasible options, records the choice and its trade-offs in a plan, and verifies the agreed deliverable. Review checks the assumptions against the evidence.
 
-Start work saves the draft on the work item, opens its sign-off with `step_done(agent_step="sign_off", summary=...)`, and ends its turn. Cowork offers the next agent when the person signs off.
+Plan saves the draft on the work item, opens its sign-off with `step_done(agent_step="sign_off", summary=...)`, and ends its turn. Cowork offers the next agent when the person signs off.

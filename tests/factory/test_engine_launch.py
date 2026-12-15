@@ -363,7 +363,7 @@ async def test_engine_launch_runs_in_its_prepared_folders_and_direct_code_stays_
         assert "Never push unreviewed changes." in engine.configs[0].developer_instructions
         # The agent's frame opens the developer instructions, before the session's own and the memory.
         instructions = engine.configs[0].developer_instructions
-        assert instructions.startswith("You are Start work on work item ")
+        assert instructions.startswith("You are the Plan agent on work item ")
         assert "Your job skill is start-work." in instructions
         assert instructions.index("Your job skill is") < instructions.index("Never push unreviewed changes.")
         assert invalid_slot.read_bytes() == b"\xff"

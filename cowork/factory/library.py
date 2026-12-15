@@ -967,9 +967,9 @@ def save_start_draft(*, session: Session, page_id: str, owner: str, project_id: 
     now = datetime.now(UTC)
     _keep_outside_edit_before_save(session=session, page=page, at=now)
     description = _markdown(body=_head_body(session=session, page=page))
-    body = _body_bytes(markdown=description + "\n\n## Start work draft\n\n" + draft)
+    body = _body_bytes(markdown=description + "\n\n## Plan draft\n\n" + draft)
     _save_version(session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
-                  base_version=page.head_version, at=now, summary="Start work draft")
+                  base_version=page.head_version, at=now, summary="Plan draft")
 
 
 def answer_page_question_in_transaction(*, session: Session, ask: AskRow, settle: Callable[[], None]) -> None:

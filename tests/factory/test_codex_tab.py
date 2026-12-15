@@ -1203,7 +1203,7 @@ async def test_a_restore_with_no_trust_step_keeps_its_quit_and_its_clean_exit(
         assert kinds_after(store, seq) == ["session.started", *(["session.ended", "ask.opened"] if ended else [])]
         with read_transaction(db_uri=store.db_uri) as db:
             cards = db.exec(select(AskRow.kind, AskRow.summary).where(AskRow.session_id == session_id)).all()
-        assert cards == ([("next_agent", "Start work ended without a hand-off.")] if ended else [])
+        assert cards == ([("next_agent", "Plan ended without a hand-off.")] if ended else [])
         assert [tab["session_id"] for tab in await restorable(client=client)] == ([] if ended else [session_id])
     assert releases == ([session_id] if ended else [])
 

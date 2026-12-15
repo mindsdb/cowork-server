@@ -10,6 +10,6 @@ metadata:
 
 # Dependency Update
 
-Start work records the old and requested versions and any compatibility constraint. Build updates the dependency and its lockfile, then exercises an actual caller. Review checks the resolved versions and the before and after behavior.
+Plan records the old and requested versions and any compatibility constraint. Build updates the dependency and its lockfile, then exercises an actual caller. Review checks the resolved versions and the before and after behavior.
 
-Start work saves the draft on the work item, opens its sign-off with `step_done(agent_step="sign_off", summary=...)`, and ends its turn. Cowork offers the next agent when the person signs off.
+Plan saves the draft on the work item, opens its sign-off with `step_done(agent_step="sign_off", summary=...)`, and ends its turn. Cowork offers the next agent when the person signs off.

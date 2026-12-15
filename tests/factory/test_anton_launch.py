@@ -571,7 +571,7 @@ async def test_first_send_that_ends_before_its_question_reopens_start_for_one_ex
             assert (opening.json()["state"], opening.json()["session_id"]) == ("used", retry)
             with Session(get_engine(db_uri)) as db:
                 saved = db.exec(select(Message.content).where(Message.conversation_id == UUID(retry))).one()
-                assert saved.startswith("You are Start work ")
+                assert saved.startswith("You are the Plan agent ")
                 assert saved.endswith(answer.json()["start_line"])
         finally:
             finish.set()
@@ -786,8 +786,8 @@ async def test_confined_writers_require_git_storage_in_the_project(
             launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
             assert launched.status_code == 200, launched.text
             assert len(sent) == roles.index(role) + 1
-            assert f"You are {role.capitalize()} " in sent[-1]
-            assert "Your sign-off" in sent[-1] and "To hand off:" in sent[-1]
+            assert f"You are the {role.capitalize()} agent " in sent[-1]
+            assert "Sign-off (sign_off)" in sent[-1] and "To hand off:" in sent[-1]
             assert "Recall anton-git-pr before working with the repository or a pull request." in sent[-1]
             assert sent[-1].endswith(launched.json()["start_line"])
             # A stopped writer that takes its folders back is checked the same way.

@@ -36,7 +36,7 @@ from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
-from tests.factory.both_ways_frame import with_head_sign_off_stop
+from tests.factory.both_ways_frame import with_head_names, with_head_sign_off_stop
 from tests.factory.test_standards_both_ways import with_review_findings
 from tests.factory.test_start_box import START
 
@@ -44,9 +44,9 @@ api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-BASE = ExtraFolderRuns.model_validate_json(with_head_sign_off_stop(
+BASE = ExtraFolderRuns.model_validate_json(with_head_names(with_head_sign_off_stop(
     (Path(__file__).parent / "fixtures" / "extra_folders_engine_c65d15d95.json").read_text(encoding="utf-8"),
-))
+)))
 
 
 #: The memory proposal instruction as the base launched it, before repository facts joined it.

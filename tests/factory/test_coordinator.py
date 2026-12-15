@@ -1063,7 +1063,7 @@ async def test_the_state_read_sends_a_proposals_start_line_and_proposer(api, fac
         "start_line": "Work on the login test.", "proposed_by_session_id": "coord", "proposed_by_name": "coord-alpha",
     }
     boxed_proposal = proposals[boxed["proposal_ask_id"]]
-    assert boxed_proposal["start_line"].startswith("Start work on work item")
+    assert boxed_proposal["start_line"].startswith("Plan on work item")
     # The Start box's card has no proposer, and the read still sends both keys.
     assert {key: boxed_proposal[key] for key in ("proposed_by_session_id", "proposed_by_name")} == {
         "proposed_by_session_id": None, "proposed_by_name": None,

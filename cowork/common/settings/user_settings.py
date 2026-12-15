@@ -760,7 +760,7 @@ class UserSettings(Settings):
         description="Automatically pin important items.",
     )
     factory_branch_prefix: str | None = Field(default=None, title="Branch Prefix", description="The Factory's branch prefix: null until filled once, empty when the person cleared it.")
-    factory_new_work_coordinator: bool = Field(default=True, title="Use a coordinator for new work", description="The Factory's Start box starts the project's coordinator, or resumes a stopped one, before Start work.")
+    factory_new_work_coordinator: bool = Field(default=True, title="Use a coordinator for new work", description="The Factory's Start box starts the project's coordinator, or resumes a stopped one, before the Plan agent starts.")
     show_dots: bool = Field(
         default=True,
         title="Show Dots",
