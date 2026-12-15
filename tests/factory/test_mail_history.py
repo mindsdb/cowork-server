@@ -190,14 +190,10 @@ def test_upgrade_forwards_older_unread_peer_mail_to_the_last_confirmed_recipient
                 ("already-read", "a", None, None), ("announced", "c", "a", "a"), ("held-peer", "c", "b", None),
                 ("notice", "a", None, None), ("other-owner", "a", None, None), ("other-project", "b", None, None),
             ]
-            # The session rows' read selects every ask column, and the draft PR asks' column comes from a revision on
-            # a branch of its own, which this store lacks so far.
-            command.upgrade(config, "3c9ec1715df6")
         with read_transaction(db_uri=factory_home.db_uri) as db:
             assert {row.session_id: row.unread_mail for row in read_session_rows(session=db)} == {"a": 0, "b": 0, "c": 2}
         with engine.begin() as conn:
             config.attributes["connection"] = conn
-            command.downgrade(config, "3c9ec1715df6@-1")
             command.downgrade(config, "4d72b9ea6f31")
             assert conn.exec_driver_sql("""
                 SELECT id, to_session FROM factory_mail WHERE id IN ('announced', 'held-peer') ORDER BY id

@@ -161,7 +161,9 @@ def test_release_and_restore_refuse_a_redirected_root_or_ancestor(reader_api, tm
     selected = tmp_path / "selected"
     selected.mkdir()
     save_setting(db_uri=api.db_uri, owner="owner", project=None, folder=str(selected))
-    [entry] = api.prepare(api.work_item()).json()["worktrees"]
+    prepared = api.prepare(api.work_item())
+    assert prepared.status_code == 200, prepared.text
+    [entry] = prepared.json()["worktrees"]
     root = selected / "_cowork-factory"
     original = {
         "namespace": root, "workspaces": root / "workspaces", "session": Path(entry["path"]).parent,

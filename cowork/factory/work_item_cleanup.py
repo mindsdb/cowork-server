@@ -22,7 +22,7 @@ from cowork.coding.git_transport import is_valid_branch_name
 from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW, PinnedDir, dir_atomic_write, dir_exists, dir_lstat, dir_open, dir_rename_exclusively,
-    dir_rmdir, dir_scandir, dir_unlink,
+    dir_rmdir, dir_rmtree, dir_scandir, dir_unlink,
     is_child_name, open_pinned_child, pinned_dir,
 )
 from cowork.factory import branch_worktrees, worktrees
@@ -748,7 +748,66 @@ def _require_same_checkout(location: _Location, grant: CleanupTarget) -> None:
         raise _InventoryChanged
 
 
-def _retire_folder(*, db_uri: str, owner: str, work_item_id: str, location: _Location, grant: CleanupTarget) -> None:
+def _remove_marked_skill(parent: PinnedDir, name: str) -> None:
+    before = dir_lstat(parent, name)
+    if not stat.S_ISDIR(before.st_mode) or getattr(before, "st_reparse_tag", 0):
+        return
+    with closing(open_pinned_child(parent, name)) as skill:
+        marker = dir_lstat(skill, ".gitignore")
+        if not stat.S_ISREG(marker.st_mode) or getattr(marker, "st_reparse_tag", 0):
+            return
+        flags = os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(dir_open(skill, ".gitignore", flags), "rb") as file:
+            owned = os.path.samestat(marker, os.fstat(file.fileno())) and file.read(3) == b"*\n"
+        if not owned or not os.path.samestat(before, dir_lstat(parent, name)):
+            return
+        # Work through the directory we checked. An editor can move another folder over its
+        # old name. Leave the marker until the last file so an interrupted removal can retry.
+        with dir_scandir(skill) as entries:
+            children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries if entry.name != ".gitignore"]
+        for child, directory in children:
+            with suppress(FileNotFoundError):
+                if directory:
+                    dir_rmtree(skill, child)
+                else:
+                    dir_unlink(skill, child)
+        dir_unlink(skill, ".gitignore")
+    if os.path.samestat(before, dir_lstat(parent, name)):
+        dir_rmdir(parent, name)
+
+
+def _remove_codex_skills(checkout: PinnedDir, session_ids: frozenset[str]) -> None:
+    """Remove this item's desktop copies, using the ownership checks in worktree-sideload.ts."""
+    with ExitStack() as stack:
+        folder = checkout
+        try:
+            for part in (".agents", "skills"):
+                info = dir_lstat(folder, part)
+                if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+                    return
+                folder = stack.enter_context(closing(open_pinned_child(folder, part)))
+        except FileNotFoundError:
+            return
+        prefixes = tuple(f"cowork-{session_id}-" for session_id in session_ids)
+        with dir_scandir(folder) as entries:
+            names = [entry.name for entry in entries if entry.name.startswith(prefixes)]
+        if not names:
+            return
+        raw = _git(checkout.path, "ls-files", "-z", "--", ":(icase).agents/skills").stdout
+        tracked = set()
+        for path in filter(None, raw.split("\0")):
+            parts = path.split("/", 3)
+            if len(parts) < 3:
+                return
+            tracked.add(parts[2].casefold())
+        for name in names:
+            if name.casefold() not in tracked:
+                with suppress(FileNotFoundError):
+                    _remove_marked_skill(folder, name)
+
+
+def _retire_folder(*, db_uri: str, owner: str, work_item_id: str, location: _Location, grant: CleanupTarget,
+                   codex_tabs: frozenset[str]) -> None:
     row, source = location.row, location.source
     assert row is not None and source is not None and row.resource_id and row.public_id
     root = worktrees._row_root(row)
@@ -775,6 +834,9 @@ def _retire_folder(*, db_uri: str, owner: str, work_item_id: str, location: _Loc
                 # final check. Keep the actual inode, all ignored siblings and any late writes
                 # together, off the deletion queue. Reopen can reuse the public path.
                 _require_same_checkout(location, grant)
+                if codex_tabs:
+                    with closing(open_pinned_child(private, "checkout")) as checkout:
+                        _remove_codex_skills(checkout, codex_tabs)
                 with managed_directory(root, "retained-worktrees", work_item_id, row.public_id, bundle, create=True) as recovery:
                     dir_rename_exclusively(private, "checkout", recovery, "files")
             except Exception:
@@ -786,7 +848,8 @@ def _retire_folder(*, db_uri: str, owner: str, work_item_id: str, location: _Loc
         _finish_folder(db_uri=db_uri, owner=owner, work_item_id=work_item_id, location=location, parent=parent, private=private)
 
 
-def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: CleanupInventory) -> CleanupResult:
+def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: CleanupInventory,
+               codex_tabs: frozenset[str] = frozenset()) -> CleanupResult:
     """Recheck every target before touching the first. Keep original grants for deferred work."""
     with branch_worktrees.branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
         locations = _locations(db_uri=db_uri, owner=owner, work_item_id=work_item_id)
@@ -841,7 +904,8 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
                 continue
             try:
                 if location.row is not None and location.row.removed_at is None:
-                    _retire_folder(db_uri=db_uri, owner=owner, work_item_id=work_item_id, location=location, grant=old)
+                    _retire_folder(db_uri=db_uri, owner=owner, work_item_id=work_item_id, location=location, grant=old,
+                                   codex_tabs=codex_tabs)
                 assert location.source is not None and current.tip is not None
                 deleted = _delete_owned_ref(location, current)
             except _InventoryChanged:

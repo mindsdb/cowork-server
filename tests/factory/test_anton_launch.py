@@ -21,6 +21,7 @@ from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, 
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH
 from cowork.factory.handoff_answers import NextAgentRefused, NextAgentRequest, open_next_agent
 from cowork.factory.input_contracts import TrayInput
+from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.models import (
     AskRow, FactoryBranchLease, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
     FactoryWorktree,
@@ -37,6 +38,7 @@ from cowork.models.conversation import Conversation
 from cowork.models.message import Message
 from cowork.models.project import Project
 from cowork.schemas.responses import ResponsesRequest
+from cowork.services.skills import SkillService
 from cowork.streaming.buffer import FileStreamBuffer
 from cowork.streaming.registry import RunRegistry, TurnLifecycle, mark_question_saved
 from cowork.streaming.registry import registry as turns
@@ -46,7 +48,7 @@ from tests.factory.test_anton_events import AntonTurnDriver
 from tests.factory.test_engine_launch import _prepare
 from tests.factory.test_handoff_answers import _answer, _branch_start, _gate, _only_card, _set_state, _start_item
 from tests.factory.test_handoff_engine_roles import prepare
-from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, check
+from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, _your_start_work, check
 from tests.factory import test_writer_relaunch
 from tests.factory.test_standards import TEXTS, _expected, _headings, _save_all
 from tests.factory.test_start_box import PICK, START
@@ -179,6 +181,89 @@ async def test_anton_binds_one_launch_before_sending_in_an_ordered_worktree(
             assert ws is None
 
 
+async def test_anton_go_and_resumed_turn_use_the_approved_roles_original_helpers(api, body, factory_home, starts, monkeypatch):
+    from cowork.db import session as db_session
+
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    root = SkillService(LOCAL_SCOPE).root
+    for name, metadata in {
+        "small-fix": '  cowork.builtin: "small-fix"\n  cowork.agents: "start-work: custom-start"\n',
+        "custom-start": '  cowork.requires: "helper"\n',
+        "helper": '  cowork.requires: "nested-helper"\n',
+        "nested-helper": '  cowork.requires: ""\n',
+    }.items():
+        folder = root / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {name}.\nmetadata:\n{metadata}---\nOriginal {name}.\n")
+    monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
+    monkeypatch.setattr(anton_events, "registered_anton_store", lambda: factory_home.db_uri)
+    seen = []
+    session_id = str(uuid4())
+    turn_context = dict(db_uri=factory_home.db_uri, conversation_id=session_id, project_id=body["project_id"])
+
+    async def send(*, turn, ui_locale):
+        seen.append(turn)
+        with anton_turn_workspace(**turn_context) as workspace:
+            assert {"small-fix", "custom-start", "helper", "nested-helper"} <= dict(workspace.pinned_skills).keys()
+            assert "Your job skill is custom-start." in turn.input
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        answer = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id))
+        assert answer.status_code == 200, answer.text
+        assert len(seen) == 1 and "small-fix and custom-start" in answer.json()["start_line"]
+        _set_state(factory_home, session_id, "idle")
+        source = root / "nested-helper" / "SKILL.md"
+        source.write_text("Edited after the go.\n")
+        (root / "small-fix" / "SKILL.md").unlink()
+        with anton_turn_workspace(**turn_context) as resumed:
+            folders = dict(resumed.pinned_skills)
+            pinned = folders["nested-helper"] / "SKILL.md"
+            assert "custom-start" in folders and "start-work" not in folders
+            assert pinned.read_text().endswith("Original nested-helper.\n")
+        pinned.unlink()
+        sent = await client.post("/api/v1/responses/", headers=WINDOW, json={
+            "conversation": session_id, "input": "Next step", "harness": "anton", "stream": True,
+        })
+        assert (sent.status_code, sent.json().get("detail")) == (409, "skill_unavailable"), sent.text
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert db.exec(select(Message.id).where(Message.conversation_id == UUID(session_id))).all() == []
+        ended = await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP, json={})
+        assert ended.status_code == 204, ended.text
+        assert not (hosted_skill_runtime().snapshots / session_id).exists()
+
+
+@pytest.mark.parametrize(("child", "reason"), [("absent-helper", "skill_missing"), ("start-work", "skill_cycle")])
+async def test_anton_go_rechecks_the_graph_before_spending_the_approval(api, body, factory_home, starts, monkeypatch, child, reason):
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    session_id = str(uuid4())
+    dispatched = []
+
+    async def send(*, turn, ui_locale):
+        dispatched.append(turn)
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=session_id)
+        go = _go(receipt, session_id)
+        folder = _your_start_work(metadata=f'  cowork.requires: "{child}"\n')
+        refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert (refused.status_code, refused.json().get("detail")) == (409, reason), refused.text
+        assert not dispatched and not (hosted_skill_runtime().snapshots / session_id).exists()
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert db.get(Conversation, UUID(session_id)) is None
+            assert db.get(FactorySessionRecordRow, session_id) is None
+            assert db.get_one(AskRow, go["ask_id"]).go_used_at is None
+        path = folder / "SKILL.md"
+        path.write_text(path.read_text().replace(f'cowork.requires: "{child}"', 'cowork.requires: ""'))
+        retried = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
+        assert retried.status_code == 200, retried.text
+        assert len(dispatched) == 1
+
+
 @pytest.mark.parametrize("failure", ["old_anton", "dispatch", "missing_checkout"])
 async def test_an_unsuccessful_start_creates_no_orphan_chat(
     api, body, factory_home, starts, monkeypatch, failure,
@@ -211,6 +296,7 @@ async def test_an_unsuccessful_start_creates_no_orphan_chat(
             assert response.headers[anton_launch.ANTON_REQUIRED_HEADER] == anton_launch.ANTON_REQUIRED_VERSION
             assert response.headers[anton_launch.ANTON_PROBLEM_HEADER] == "too_old"
         assert len(dispatched) == int(failure == "dispatch")
+        assert not (hosted_skill_runtime().snapshots / session_id).exists()
         with read_transaction(db_uri=factory_home.db_uri) as db:
             assert db.get(Conversation, UUID(session_id)) is None
             assert (db.get(FactorySessionRecordRow, session_id) is not None) == (failure == "dispatch")

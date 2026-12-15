@@ -23,7 +23,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.claude_hook_watch import remember_policy
-from cowork.factory.otlp_observations import Observation
+from cowork.factory.otlp_observations import FACTORY_INLINE_PLUGIN, Observation
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.write_path import write_transaction
 
@@ -138,8 +138,15 @@ def sideload_locked(*, session: Session, user_id: str) -> bool:
     Claude Code exits on ``--plugin-dir`` and ``--mcp-config``. A truncated snapshot carries only part of the
     settings, so the read skips it, and a lock stays on through a later launch's truncated snapshot. With no whole
     snapshot the switch is unknown, and the answer is False, so the launch passes the flags as before."""
+    return skill_switches(session=session, user_id=user_id)[0]
+
+
+def skill_switches(*, session: Session, user_id: str) -> tuple[bool, bool | None]:
+    """Read the inline plugin and sideload switches from the same accepted whole settings report."""
     row = last_received_managed_settings(session=session, user_id=user_id, whole_only=True)
-    return row is not None and row.settings.get("disableSideloadFlags") is True
+    settings = row.settings if row is not None else {}
+    plugin = settings.get(FACTORY_INLINE_PLUGIN)
+    return settings.get("disableSideloadFlags") is True, plugin if isinstance(plugin, bool) else None
 
 
 def _managed(*, session: Session, session_id: str, launch_seq: int, observation: Observation) -> None:

@@ -1,6 +1,7 @@
 """The window's single and grouped transitions, with real asks, agent rows and PR observations."""
 
 from datetime import timedelta
+from uuid import uuid4
 
 import pytest
 
@@ -9,6 +10,7 @@ from cowork.factory import work_item_lifecycle as lifecycle
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Handoff
 from cowork.factory.event_stream import events_after
+from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.lifecycle_contracts import Confirmation
 from cowork.factory.models import FactoryWorkItemRow
 from cowork.factory.pr_records import apply_pr_observations
@@ -83,6 +85,10 @@ def test_group_confirmation_withdraws_held_asks_and_keeps_rules(work_item_api, f
     store = Store(db_uri, item.project_id, item.id)
     agent_id, _ = launch(store)
     join_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item.id, session_id=agent_id)
+    snapshots = hosted_skill_runtime().snapshots
+    member_pin, unrelated_pin = snapshots / agent_id, snapshots / str(uuid4())
+    member_pin.mkdir()
+    unrelated_pin.mkdir()
     permission = open_ask(store, agent_id, "permission")
     hold = Hold()
     get_ask_broker(db_uri=db_uri).attach_hold(permission, hold)
@@ -102,8 +108,10 @@ def test_group_confirmation_withdraws_held_asks_and_keeps_rules(work_item_api, f
     confirm = {**body, "confirm": True, "confirmation_token": before["confirmation_token"]}
     again = client.post(f"{ROOT}/bulk", headers=PROVED, json=confirm).json()
     assert again["needs_confirm"] and again["confirmation_token"] != before["confirmation_token"]
+    assert member_pin.is_dir()
     confirm["confirmation_token"] = again["confirmation_token"]
     assert client.post(f"{ROOT}/bulk", headers=PROVED, json=confirm).json()["closed"]
+    assert not member_pin.exists() and unrelated_pin.is_dir()
     assert ask_row(store, rule).state == "open"
     for key in (permission, rerun, next_agent, later):
         assert ask_row(store, key).state == "withdrawn"
@@ -178,6 +186,10 @@ def test_rule_and_ordinary_handoff_close_silently(work_item_api, factory_home):
 def test_dirty_fingerprint_and_deferred_cleanup_require_fresh_consent(work_item_api, factory_home, monkeypatch):
     client, item = work_item_api
     running(factory_home.db_uri, item.id)
+    agent_id, _ = launch(Store(factory_home.db_uri, item.project_id, item.id))
+    join_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id, session_id=agent_id)
+    snapshot = hosted_skill_runtime().snapshots / agent_id
+    snapshot.mkdir()
     target = CleanupTarget(resource_id="repo", repo="org/code", branch="fix", paths=["scratch.txt"],
                            unpushed=True, tip="head", fingerprint="first")
     current = CleanupInventory(targets=[target])
@@ -196,12 +208,14 @@ def test_dirty_fingerprint_and_deferred_cleanup_require_fresh_consent(work_item_
     assert again["needs_confirm"] and not seen
     committed = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": again["confirmation_token"]}).json()
     assert committed["closed"] and committed["results"][0]["pending_close"] == "cleanup"
+    assert snapshot.is_dir()
     assert seen == [target.fingerprint]
     changed = client.post(url, headers=PROVED).json()
     assert changed["needs_confirm"] and changed["confirmation_token"] != again["confirmation_token"]
     monkeypatch.setattr(lifecycle, "apply_item", lambda **_: CleanupResult(status="complete", remaining=CleanupInventory()))
     final = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": changed["confirmation_token"]})
     assert final.json()["results"][0]["pending_close"] is None
+    assert not snapshot.exists()
 
 
 @pytest.mark.parametrize("has_ask", [False, True])
