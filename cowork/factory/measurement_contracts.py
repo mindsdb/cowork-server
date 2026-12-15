@@ -34,7 +34,8 @@ ClaudeProxyOutcome = Literal["served", "error"] | ProxyMiss
 
 #: What a request was for: the main conversation, a subagent, a compaction, or anything else.
 QuerySource = Literal["main", "subagent", "compaction", "other"]
-PriceRoute = Literal["mindshub", "claude_own_sign_in", "codex_own_sign_in"]
+AntonPayer = Literal["mindshub", "provider_key"]
+PriceRoute = Literal["mindshub", "claude_own_sign_in", "codex_own_sign_in", "provider_key"]
 RequestStatus = Literal["ok", "error", "canceled"]
 RequestSpeed = Literal["normal", "fast"]
 
@@ -92,6 +93,9 @@ class Tokens(_Fields):
     cache_write_unsplit: Count = 0
     output: Count = 0
     reasoning_output: Count = 0
+    # Image calls report text and image separately. Older records contain text lanes only.
+    image_input: Count = Field(default=0, exclude_if=lambda value: value == 0)
+    image_output: Count = Field(default=0, exclude_if=lambda value: value == 0)
 
     @model_validator(mode="after")
     def _input_fits(self) -> Self:
@@ -105,7 +109,7 @@ class Tokens(_Fields):
 
     @property
     def input_total(self) -> int:
-        return self.input_uncached + self.cache_read + self.cache_writes
+        return self.input_uncached + self.cache_read + self.cache_writes + self.image_input
 
 
 class _TurnIdentity(_Versioned):
@@ -130,6 +134,10 @@ class _RequestFields(_TurnIdentity):
     model: NonemptyText
     requested_model: str | None = None
     provider: str | None = None
+    anton_role: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Only the id actually sent to MindsHub qualifies a request for comparison with that session.
+    gateway_session_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    usage_known: bool = Field(default=True, exclude_if=lambda value: value)
     effort: Effort | None = None
     speed: RequestSpeed | None = None
     began_at: AwareDatetime
@@ -146,11 +154,12 @@ class RequestRecord(_RequestFields):
     """A settled attempt with its original price and attributed foreground time."""
 
     working_seconds: Duration
+    payer: AntonPayer | None = Field(default=None, exclude_if=lambda value: value is None)
     usd_list: Count | None
     price_source: Literal["vendor_estimate", "mindshub_catalog", "provider_page", "unpriced"]
     price_source_url: str | None = Field(default=None, exclude_if=lambda v: v is None)
     price_effective_from: date | None = Field(default=None, exclude_if=lambda v: v is None)
-    unpriced_reason: Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown"] | ProxyMiss | None = None
+    unpriced_reason: Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown", "usage_unknown"] | ProxyMiss | None = None
 
 
 class RequestInput(_RequestFields):
@@ -185,11 +194,13 @@ class RequestInput(_RequestFields):
         return PricingRequest(
             route=self.route, model=self.model, requested_model=self.requested_model, tokens=self.tokens,
             cost_usd=self.cost_usd, speed=self.speed, effort=self.effort, search_calls=self.search_calls,
-            claude_proxy=self.claude_proxy, status=self.status,
+            claude_proxy=self.claude_proxy, status=self.status, provider=self.provider, usage_known=self.usage_known,
         )
 
     def settled(self, *, working_seconds: float, price: RequestPrice) -> RequestRecord:
         fields = self.model_dump(exclude={"route", "cost_usd", "source_event_id", "prompt_id", "claude_proxy"})
+        if self.source == "anton" and self.route in ("mindshub", "provider_key"):
+            fields["payer"] = self.route
         return RequestRecord(**fields, working_seconds=working_seconds, **price.model_dump())
 
 
@@ -294,6 +305,7 @@ class RunRollup(_Rollup):
     turns: NonNegativeInt = 0
     usd_mindshub_total: NonNegativeInt | None = None
     mindshub_unpriced_requests: NonNegativeInt | None = None
+    mindshub_included_requests: NonNegativeInt | None = Field(default=None, exclude_if=lambda value: value is None)
     mindshub_truncated: bool = False
     estimates: list[Estimate] = Field(default_factory=list)
     compactions: Compactions = Field(default_factory=Compactions)

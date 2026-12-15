@@ -80,6 +80,31 @@ def test_anton_failover_uses_reply_model_and_unsplit_cache_writes(catalog):
     )
 
 
+@pytest.mark.parametrize(("provider", "model", "searches", "expected"), [
+    # 100 uncached input + 10 output at the matching provider's rates, plus billed native searches.
+    ("anthropic", "claude-opus-5-5", 2, 20_600),
+    ("openai", "gpt-6.1-sol", 0, 300),
+    ("gemini", "gemini-3.1-pro-preview", 0, 320),
+    ("openai_compatible", "gpt-6.1-sol", 0, None),
+    ("anthropic", "gpt-6.1-sol", 0, None),
+])
+def test_anton_key_prices_the_serving_model_only_with_its_paying_provider(catalog, provider, model, searches, expected):
+    request = PricingRequest(route="provider_key", provider=provider, model=model, requested_model="other",
+                             search_calls=searches, tokens=Tokens(input_uncached=100, output=10))
+    price = price_request(session=catalog, request=request)
+    assert price.usd_list == expected
+    assert price.unpriced_reason == ("no_row" if expected is None else None)
+
+
+def test_an_image_uses_its_text_and_two_image_prices_and_requires_every_used_lane(catalog):
+    request = PricingRequest(route="mindshub", model="gpt-image-2.6-flare",
+                             tokens=Tokens(input_uncached=3, image_input=2, image_output=4))
+    # Flare's text input costs $5, image input $8, and image output $30 per million.
+    assert price_request(session=catalog, request=request).usd_list == 3 * 5 + 2 * 8 + 4 * 30
+    without_image_rate = request.model_copy(update={"model": "gpt-6.1-sol"})
+    assert price_request(session=catalog, request=without_image_rate).unpriced_reason == "no_row"
+
+
 @pytest.mark.parametrize(
     ("requested", "served", "expected"),
     [

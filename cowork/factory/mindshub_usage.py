@@ -34,7 +34,7 @@ from sqlmodel import Session, select
 
 from cowork.coding.inference_proxy import inference_url
 from cowork.factory import measurement_rollup_tables as tables
-from cowork.factory.measurement_contracts import RequestInput
+from cowork.factory.measurement_contracts import RequestInput, Tokens
 from cowork.factory.measurement_rollups import measurement_work_item_id
 from cowork.factory.models import FactoryRequestRecordRow, PendingMeasurement
 from cowork.factory.work_item_cost import save_cost_line
@@ -63,6 +63,7 @@ class MindshubUsageRequest(BaseModel):
     cached_input_tokens: NonNegativeInt = 0
     cache_write_tokens: NonNegativeInt = 0
     estimated_cost_usd: UsdEstimate | None = None
+    included: bool = False
 
 
 class MindshubSessionUsage(BaseModel):
@@ -80,7 +81,59 @@ class MindshubSessionUsage(BaseModel):
     requests: list[MindshubUsageRequest]
     estimated_cost_usd: UsdEstimate | None
     unpriced_requests: NonNegativeInt = 0
+    included_requests: NonNegativeInt = 0
     truncated: bool = False
+
+
+@dataclass
+class AntonUsageCounts:
+    """Only the four disjoint lanes the gateway exposes. Image and reasoning splits stay local."""
+
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
+    unknown_requests: int = 0
+
+    def observe(self, usage: Tokens, known: bool) -> None:
+        self.requests += 1
+        if known:
+            self.input_tokens += usage.input_uncached
+            self.output_tokens += usage.output
+            self.cached_input_tokens += usage.cache_read
+            self.cache_write_tokens += usage.cache_writes
+        else:
+            self.unknown_requests += 1
+
+    @property
+    def token_counts(self) -> tuple[int, int, int, int]:
+        return self.input_tokens, self.output_tokens, self.cached_input_tokens, self.cache_write_tokens
+
+
+def anton_local_counts(*, session: Session, session_id: str) -> AntonUsageCounts:
+    """Count pending and settled observations in a single SQLite snapshot.
+
+    The worker and the request writer can wake on the same 30-second deadline.
+    An untagged background call, a key-paid call, and Jev each have a local
+    price but cannot contribute to the chat's gateway comparison.
+    """
+    observed = AntonUsageCounts()
+    row = FactoryRequestRecordRow
+    settled = select(row.tokens, row.usage_known).where(
+        row.session_id == session_id, row.source == "anton", row.payer == "mindshub",
+        row.gateway_session_id == session_id, row.model != "jev",
+    )
+    for tokens, known in session.exec(settled):
+        observed.observe(Tokens.model_validate(tokens), known)
+    pending = select(PendingMeasurement.payload).where(
+        PendingMeasurement.session_id == session_id, PendingMeasurement.source == "anton_stream",
+    )
+    for payload in session.exec(pending):
+        request = RequestInput.model_validate(payload)
+        if request.route == "mindshub" and request.gateway_session_id == session_id and request.model != "jev":
+            observed.observe(request.tokens, request.usage_known)
+    return observed
 
 
 class MindshubTotal(BaseModel):
@@ -88,10 +141,11 @@ class MindshubTotal(BaseModel):
 
     usd_micros: StoredCount | None
     unpriced_requests: StoredCount
+    included_requests: StoredCount | None = None
     truncated: bool
 
     @classmethod
-    def from_reads(cls, *, reads: list[MindshubSessionUsage]) -> Self:
+    def from_reads(cls, *, reads: list[MindshubSessionUsage], retain_included: bool = False) -> Self:
         """Sum the reads. ``usd_micros`` is None only when no read carries a price."""
         priced = [
             int((Decimal(str(read.estimated_cost_usd)) * _MICROS_PER_USD).quantize(Decimal(1), rounding=ROUND_HALF_UP))
@@ -101,6 +155,8 @@ class MindshubTotal(BaseModel):
         return cls(
             usd_micros=sum(priced) if priced else None,
             unpriced_requests=sum(read.unpriced_requests for read in reads),
+            included_requests=(sum(max(read.included_requests, sum(row.included for row in read.requests))
+                                   for read in reads) if retain_included else None),
             truncated=any(read.truncated for read in reads),
         )
 
@@ -181,6 +237,7 @@ def _stored_figures(*, session: Session, session_id: str) -> sa.Row | None:
     return session.execute(
         sa.select(
             tables.runs.c.usd_mindshub_total, tables.runs.c.mindshub_unpriced_requests, tables.runs.c.mindshub_truncated,
+            tables.runs.c.mindshub_included_requests,
         ).where(tables.runs.c.session_id == session_id)
     ).first()
 
@@ -194,7 +251,8 @@ def mindshub_total_missing(*, session: Session, session_id: str) -> bool:
 def clear_incomplete_mindshub_total(*, session: Session, session_id: str) -> None:
     updated = session.execute(sa.update(tables.runs).where(
         tables.runs.c.session_id == session_id, tables.runs.c.mindshub_unpriced_requests.is_not(None),
-    ).values(usd_mindshub_total=None, mindshub_unpriced_requests=None, mindshub_truncated=False))
+    ).values(usd_mindshub_total=None, mindshub_unpriced_requests=None, mindshub_truncated=False,
+             mindshub_included_requests=None))
     if updated.rowcount:
         save_cost_line(session=session, work_item_id=measurement_work_item_id(session=session, session_id=session_id))
 
@@ -222,8 +280,9 @@ def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTo
     stored = _stored_figures(session=session, session_id=session_id)
     if stored is None:
         return "no_rollup"
-    if (stored.usd_mindshub_total, stored.mindshub_unpriced_requests, stored.mindshub_truncated) == (
-        total.usd_micros, total.unpriced_requests, total.truncated,
+    if (stored.usd_mindshub_total, stored.mindshub_unpriced_requests, stored.mindshub_truncated,
+        stored.mindshub_included_requests) == (
+        total.usd_micros, total.unpriced_requests, total.truncated, total.included_requests,
     ):
         return "unchanged"
     if not from_payer_subtotals and keep_previous_total(
@@ -236,6 +295,7 @@ def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTo
         .values(
             usd_mindshub_total=total.usd_micros,
             mindshub_unpriced_requests=total.unpriced_requests,
+            mindshub_included_requests=total.included_requests,
             mindshub_truncated=total.truncated,
         )
     )
@@ -243,12 +303,8 @@ def store_mindshub_total(*, session: Session, session_id: str, total: MindshubTo
     return "stored"
 
 
-def read_mindshub_total(*, minds_url: str, langfuse_ids: Sequence[str], api_key: str) -> MindshubTotal | None:
-    """Read every Langfuse id an agent used and sum the answers.
-
-    None when every id answered 404. Raises ``MindshubUsageUnavailable`` when
-    any read fails, so a partial sum never replaces a whole one.
-    """
+def read_mindshub_sessions(*, minds_url: str, langfuse_ids: Sequence[str], api_key: str) -> list[MindshubSessionUsage]:
+    """Read each id once. A failed request prevents a partial result."""
     reads: list[MindshubSessionUsage] = []
     try:
         with _client() as client:
@@ -258,7 +314,29 @@ def read_mindshub_total(*, minds_url: str, langfuse_ids: Sequence[str], api_key:
                     reads.append(usage)
     except httpx.HTTPError as error:
         raise MindshubUsageUnavailable("usage read failed") from error
+    return reads
+
+
+def read_mindshub_total(*, minds_url: str, langfuse_ids: Sequence[str], api_key: str) -> MindshubTotal | None:
+    """The sum of every id an agent used, or None when every id answered 404."""
+    reads = read_mindshub_sessions(minds_url=minds_url, langfuse_ids=langfuse_ids, api_key=api_key)
     return MindshubTotal.from_reads(reads=reads) if reads else None
+
+
+def anton_usage_since(*, usage: MindshubSessionUsage, after: datetime | None) -> MindshubSessionUsage:
+    """Rebuild the gateway's subtotal for a live chat whose previous Factory records were deleted."""
+    if after is None:
+        return usage
+    if usage.truncated or any(row.timestamp is None or row.timestamp.utcoffset() is None for row in usage.requests):
+        raise MindshubUsageUnavailable("incomplete timestamps or requests across a Factory records deletion")
+    rows = [row for row in usage.requests if row.timestamp is not None and row.timestamp > after]
+    priced = [Decimal(str(row.estimated_cost_usd)) for row in rows if row.estimated_cost_usd is not None]
+    return usage.model_copy(update={
+        "requests": rows,
+        "estimated_cost_usd": float(sum(priced)) if priced else None,
+        "included_requests": sum(row.included for row in rows),
+        "unpriced_requests": sum(row.estimated_cost_usd is None and not row.included for row in rows),
+    })
 
 
 @dataclass(frozen=True)

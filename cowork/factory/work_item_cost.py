@@ -95,7 +95,7 @@ def _served(rows: list[sa.Row]) -> tuple[list[ServedSpend], int]:
         group = totals[row.served_model or row.model]
         group[0] += row.usd_list or 0
         group[1] += int(row.usd_list is None)
-        group[2] += counts.input_total + counts.output
+        group[2] += counts.input_total + counts.output + counts.image_output
         if row.model in CONCEALED_TIERS:
             concealed += row.usd_list or 0
     served = [

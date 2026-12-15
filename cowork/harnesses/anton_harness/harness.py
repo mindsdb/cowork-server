@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -1655,11 +1655,14 @@ class AntonHarness:
                 )
             skill_drafts = finalize_turn_skill_drafts(project_path, before_drafts, before_strays)
 
-        from cowork.factory.anton_events import registered_anton_store
+        from cowork.factory.anton_events import registered_anton_store, turn_observer
         from cowork.factory.anton_launch import anton_turn_workspace
         from cowork.factory.worktree_file_routes import SessionWorkingFolders
 
         factory_store = registered_anton_store()
+        observer = turn_observer() if interactive and channel_context is None and schedule_id is None else None
+        if observer is not None and observer.launch.scope.session_id != str(conv_id):
+            observer = None
         lease = ExitStack()
         factory_workspace = None
         try:
@@ -1667,20 +1670,21 @@ class AntonHarness:
                 workspace = anton_turn_workspace(db_uri=factory_store, conversation_id=str(conv_id),
                                                  project_id=str(conv_project_id))
                 factory_workspace = await run_on_unit_threads(partial(lease.enter_context, workspace))
-            built = await self._build_chat_session(
-                conversation,
-                **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
-                model=model,
-                reasoning_effort=reasoning_effort,
-                disabled_connections=disabled_connections or [],
-                channel_context=channel_context,
-                tool_messages=tool_messages,
-                interactive=interactive,
-                ui_locale=ui_locale,
-                docs=docs,
-                zdr=zdr,
-                **({"scheduled": True} if schedule_id is not None else {}),
-            )
+            with observer.usage_context() if observer is not None else nullcontext():
+                built = await self._build_chat_session(
+                    conversation,
+                    **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    disabled_connections=disabled_connections or [],
+                    channel_context=channel_context,
+                    tool_messages=tool_messages,
+                    interactive=interactive,
+                    ui_locale=ui_locale,
+                    docs=docs,
+                    zdr=zdr,
+                    **({"scheduled": True} if schedule_id is not None else {}),
+                )
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
             if model_wait is not None:
                 model_wait.attach(session=session)
@@ -1698,6 +1702,7 @@ class AntonHarness:
                 str(conv_id), session,
                 task=prompt_text(input),
                 progress=partial(_turn_progress, session=session, seed_len=seed_len),
+                **({"usage_observer": observer} if observer is not None else {}),
             )
             # Forward trace annotations only if the installed anton's
             # turn_stream accepts them. Every anton this server can start with
@@ -1735,7 +1740,12 @@ class AntonHarness:
             # before its first model call. A turn that fails or is stopped after
             # anton builds its prompt carries it too.
             try:
-                async for event in session.turn_stream(self._to_anton_input(input), **turn_kwargs):
+                stream = session.turn_stream(self._to_anton_input(input), **turn_kwargs)
+                if observer is not None:
+                    from cowork.factory.anton_usage import observed_events
+
+                    stream = observed_events(events=stream, observer=observer)
+                async for event in stream:
                     # Under context pressure anton summarizes or hard-truncates
                     # history mid-turn, replacing session.history, and says so
                     # with this event.

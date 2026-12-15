@@ -18,6 +18,7 @@ from cowork.factory.price_catalog import SNAPSHOT_DATE, load_snapshot
 from cowork.factory.price_store import import_prices
 from cowork.factory.records import launch_pick, read_session_record
 from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_cost import build_cost_line
 from cowork.factory.work_items import create_work_item, join_work_item, start_work_item
 from cowork.factory.write_path import dispose_engines, read_transaction, write_transaction
 
@@ -191,6 +192,38 @@ def test_start_build_review_and_debug_verify_feed_the_router_group(store, factor
            AND json_extract(s.launch, '$.launched.ultracode') = 0
     """)
     assert group == (1, 2_100, 0, pytest.approx(20 / 3_600), 0)
+
+
+def test_anton_mixed_payers_and_an_unknown_attempt_settle_once(store, factory_work_item_project):
+    item = _item(store=store, project=factory_work_item_project)
+    turn = _launch(store=store, item=item, session_id="anton", agent="build", harness="anton", first=True)
+    image = _submit(store=store, turn=turn, request_id="image", seconds=1, model="gpt-image-2.6-flare",
+                    route="mindshub", gateway_session_id="h-anton", anton_role="scratchpad",
+                    tokens=Tokens(input_uncached=3, image_input=2, image_output=4))
+    record_request(db_uri=store.db_uri, request=image, now=_at(2))
+    key = _submit(store=store, turn=turn, request_id="key", seconds=3, model="claude-opus-5-5",
+                  route="provider_key", provider="anthropic", search_calls=2, tokens=Tokens(input_uncached=100, output=10))
+    _submit(store=store, turn=turn, request_id="lost", seconds=4, model="gpt-6.1-sol", route="mindshub",
+            gateway_session_id="h-anton", status="error", usage_known=False, tokens=Tokens())
+    _end(store=store, turn=turn)
+    flush_due_requests(db_uri=store.db_uri, now=_at(51))
+    record_request(db_uri=store.db_uri, request=key, now=_at(52))
+    with read_transaction(db_uri=store.db_uri) as session:
+        rows = session.exec(select(FactoryRequestRecordRow).order_by(FactoryRequestRecordRow.began_at)).all()
+        assert [(row.request_id, row.payer, row.provider, row.usage_known, row.gateway_session_id) for row in rows] == [
+            ("image", "mindshub", "openai", True, "h-anton"),
+            ("key", "provider_key", "anthropic", True, None),
+            ("lost", "mindshub", None, False, "h-anton"),
+        ]
+        assert rows[0].anton_role == "scratchpad"
+        assert [row.usd_list for row in rows] == [151, 20_600, None]
+        assert (rows[2].status, rows[2].price_source, rows[2].unpriced_reason) == ("error", "unpriced", "usage_unknown")
+        run = get_run_rollup(session=session, session_id="anton")
+        image_slice, = [part for part in run.slices if part.model == "gpt-image-2.6-flare"]
+        assert (image_slice.tokens.image_input, image_slice.tokens.image_output) == (2, 4)
+        line = build_cost_line(session=session, work_item_id=item.id)
+        assert line.usd_priced == 20_751 and line.unpriced_requests == 1
+        assert not line.fully_priced
 
 
 def test_failed_settlement_rolls_back_then_replay_counts_each_genuine_attempt_once(store, factory_work_item_project):

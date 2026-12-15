@@ -47,7 +47,7 @@ def _settle(session: Session, request: RequestInput, working_seconds: float) -> 
     request = queue.resolve_conversation(session, request, clock, owner, legacy=True)
     pricing = request.pricing_request()
     price, provider, served_model = price_at_settlement(session=session, request=pricing)
-    if request.claude_proxy == "served":
+    if request.claude_proxy == "served" or (request.source == "anton" and request.route == "mindshub"):
         request = request.model_copy(update={"provider": provider})
     record = request.settled(working_seconds=working_seconds, price=price)
     event = UsageRequest(
@@ -63,6 +63,12 @@ def _settle(session: Session, request: RequestInput, working_seconds: float) -> 
             **record.model_dump(), attempt_key=record.attempt or 0, served_model=served_model,
         ))
         rollups.add_request(session=db, request=record)
+        if (record.source == "anton" and record.payer == "mindshub" and record.gateway_session_id == record.session_id
+                and record.model != "jev" and owner.anton_mindshub_used):
+            # A background response may settle after the dispatch-triggered gateway read already finished.
+            from cowork.factory.mindshub_reads import mark_read_due
+
+            mark_read_due(session=db, session_id=record.session_id)
 
     result = append_in_transaction(session=session, event=event, records=store)
     if not result.stored:

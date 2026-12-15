@@ -158,7 +158,8 @@ def _print_cost_per_task(lines: CostLines) -> None:
         print(
             f"  MindsHub's estimate {_usd(row.usd_mindshub_total)}{floor}, "
             f"{row.mindshub_unpriced_requests} MindsHub-unpriced requests, "
-            f"MindsHub minus Factory {_usd(row.usd_mindshub_minus_priced)}, concealed tiers and Jev {_usd(row.usd_concealed)}"
+            f"MindsHub estimate minus Factory list prices for those sessions (all payers and calls) "
+            f"{_usd(row.usd_mindshub_minus_priced)}, concealed tiers and Jev {_usd(row.usd_concealed)}"
         )
         print(f"  working hours {row.working_hours:.2f}, reverts {row.reverts}, follow-ups {row.follow_ups}")
         if row.other_models:

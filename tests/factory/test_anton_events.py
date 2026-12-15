@@ -34,7 +34,11 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import ANSWERS_IN_CHAT, get_ask_broker, settle_in_transaction
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
+from cowork.factory.measurement_rollups import get_turn_rollup
+from cowork.factory.measurement_writer import flush_due_requests
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryRequestRecordRow, FactorySessionRecordRow, FactorySessionRow, FactoryTurnRecordRow,
+)
 from cowork.factory.records import launch_pick, read_interventions
 from cowork.factory.records_delete import RecordsDeleteRefused, delete_agent_records, delete_all_records
 from cowork.factory.session_end import end_session
@@ -124,7 +128,7 @@ class AntonTurnDriver:
         self.context = TurnContext(conversation_id=conversation_id, turn_id=1, run_id=str(uuid4()),
                                    interactive=interactive, harness=picked, user_id=None, org_id=None, picks=picks,
                                    wrap_up_attempt_id=wrap_up_attempt_id, tray_input=tray_input)
-        observer = adapter.observe(self.context)
+        observer = self.observer = adapter.observe(self.context)
         self.observation = None if observer is None else TurnObservation(context=self.context, observers=[observer])
 
     async def frames(self, *stream_events, harness="anton") -> list[str]:
@@ -1788,3 +1792,165 @@ async def test_nothing_outside_an_anton_agents_own_turns_writes_a_record_while_a
     # The composer chat's Inbox note never reached the waiting agent's question.
     assert first(store=store, session_id=decoy, kind="ask.answered").data["answered_in"] == "tab"
     assert agent_row(store=store, project=project, session_id=decoy).state == "idle"
+
+
+def provider_call(request_id, *, model=MODEL, **changes):
+    """The paired Anton's content-free observation, also usable with the older release in the server lock."""
+    fields = dict(provider="anthropic", role="planning", served_model=None, status="ok", latency_ms=40,
+                  timestamp=datetime.now(UTC), input_tokens=1000, output_tokens=10, cache_read_tokens=0,
+                  cache_creation_tokens=0, reasoning_tokens=0, image_input_tokens=0, image_output_tokens=0,
+                  web_search_requests=0, gateway_session_id=None)
+    return SimpleNamespace(request_id=request_id, model=model, **(fields | changes))
+
+
+async def test_twenty_paid_calls_keep_one_turns_tools_compaction_and_two_minute_wait(
+    store, adapter, factory_work_item_project, monkeypatch,
+):
+    agent = launch_anton(store=store, project=factory_work_item_project, effort="medium")
+    turn = AntonTurnDriver(adapter=adapter, conversation_id=agent, picks=TurnPicks(model=MODEL, effort="high"))
+    clock = datetime.now(UTC)
+    monkeypatch.setattr(anton_events, "datetime", SimpleNamespace(now=lambda tz: clock))
+    frames = await turn.frames(
+        *tool_call(call_id="cell", name="scratchpad", tool_input=EXEC), cell_result(call_id="cell"),
+        StreamContextCompacted(message="Context compacted"), *ask_user_call(call_id="ask"),
+        StreamAskUser(id=QUESTION, request=REQUEST),
+        StreamAskUserAnswered(id=QUESTION, answer=AskAnswer(status="answered", values=("pg",))),
+    )
+    answer = at(frames=frames, event_type="response.ask_user_answered")
+    turn.feed(frames=frames[:answer])
+    for i in range(16):
+        turn.observer.record_usage(provider_call(f"plan-{i}"))
+    # Retransmission of a buffered reply uses the provider's original request id.
+    turn.observer.record_usage(provider_call("plan-0"))
+    turn.observer.record_usage(provider_call(
+        "artifact", role="artifact_coding", cache_read_tokens=50, cache_creation_tokens=40, reasoning_tokens=3,
+    ))
+    turn.observer.record_usage(provider_call(
+        "image", role="scratchpad_image", provider="mindshub", image_input_tokens=25, image_output_tokens=120,
+        gateway_session_id=agent, web_search_requests=2,
+    ))
+    turn.observer.record_usage(provider_call("dropped", status="error", input_tokens=0, output_tokens=0))
+    clock += timedelta(minutes=2)
+    turn.feed(frames=frames[answer:])
+    turn.end()
+    # A memory task may finish after the stream and after a new foreground turn has started.
+    next_turn = AntonTurnDriver(adapter=adapter, conversation_id=agent, picks=TurnPicks(model=MODEL, effort="low"))
+    next_turn.feed(frames=await next_turn.frames())
+    turn.observer.record_usage(provider_call("memory", role="memory"))
+    next_turn.end()
+    flush_due_requests(db_uri=store.db_uri, now=clock + timedelta(minutes=5))
+    with read_transaction(db_uri=store.db_uri) as reader:
+        records = {row.request_id: row for row in reader.exec(
+            select(FactoryRequestRecordRow).where(FactoryRequestRecordRow.session_id == agent)
+        )}
+        assert len(records) == 20
+        assert {(r.turn_index, r.source, r.effort) for r in records.values()} == {(1, "anton", "high")}
+        assert (records["plan-0"].payer, records["plan-0"].provider) == ("provider_key", "anthropic")
+        artifact = records["artifact"]
+        assert (artifact.anton_role, artifact.maker, artifact.agent_type) == (
+            "artifact_coding", "subagent", "generate_artifact",
+        )
+        assert (artifact.tokens["cache_read"], artifact.tokens["cache_write_unsplit"],
+                artifact.tokens["reasoning_output"]) == (50, 40, 3)
+        image = records["image"]
+        assert (image.payer, image.gateway_session_id, image.search_calls) == ("mindshub", agent, 2)
+        assert (image.tokens["image_input"], image.tokens["image_output"]) == (25, 120)
+        lost = records["dropped"]
+        assert (lost.status, lost.usage_known, lost.usd_list, lost.unpriced_reason) == (
+            "error", False, None, "usage_unknown",
+        )
+        assert records["memory"].anton_role == "memory"
+        closed = reader.get(FactoryTurnRecordRow, (agent, 1))
+        assert closed.waiting_on_person_seconds == 120
+        assert sum(closed.compactions.values()) == 1
+        rollup = get_turn_rollup(session=reader, session_id=agent, turn_index=1)
+        assert rollup.tool_calls == {"scratchpad": 1, "ask_user": 1}
+
+
+async def test_gateway_dispatch_marks_the_agent_even_if_all_usage_is_lost(store, adapter, factory_work_item_project):
+    agent = launch_anton(store=store, project=factory_work_item_project, coordinator=True)
+    turn = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    turn.feed(frames=await turn.frames())
+    turn.observer.gateway_request("another-conversation")
+    assert adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
+    with read_transaction(db_uri=store.db_uri) as reader:
+        assert not reader.get(FactorySessionRecordRow, agent).anton_mindshub_used
+    turn.observer.gateway_request(agent)
+    turn.end()
+    with read_transaction(db_uri=store.db_uri) as reader:
+        assert reader.get(FactorySessionRecordRow, agent).anton_mindshub_used
+        assert reader.exec(select(FactoryRequestRecordRow)).all() == []
+        assert reader.get(FactoryTurnRecordRow, (agent, 1)).source == "anton"
+
+
+async def test_paired_observer_stays_with_the_producing_task_after_a_coordinator_turn(
+    store, adapter, factory_work_item_project,
+):
+    usage = pytest.importorskip("anton.core.llm.call_usage")
+    from cowork.factory.anton_usage import observed_events
+    from cowork.factory.engine_inference import NO_FAILOVER_MODELS
+
+    assert NO_FAILOVER_MODELS == usage.NO_FAILOVER_MODELS
+    agent = launch_anton(store=store, project=factory_work_item_project, coordinator=True)
+    turn = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    turn.feed(frames=await turn.frames())
+    gate = asyncio.Event()
+
+    async def memory():
+        await gate.wait()
+        usage.emit_usage(usage.ProviderUsageRecord(model=MODEL, provider="anthropic", role="memory", request_id="late"))
+
+    async def session_events():
+        assert usage.current_usage_observer().disable_model_failover
+        yield asyncio.create_task(memory())
+
+    tasks = [task async for task in observed_events(events=session_events(), observer=turn.observer)]
+    assert usage.current_usage_observer() is None
+    turn.end()
+    other = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    other.feed(frames=await other.frames())
+    usage.emit_usage(usage.ProviderUsageRecord(model=MODEL, provider="anthropic", request_id="outside"))
+    gate.set()
+    await asyncio.gather(*tasks)
+    other.end()
+    flush_due_requests(db_uri=store.db_uri, now=datetime.now(UTC) + timedelta(minutes=5))
+    with read_transaction(db_uri=store.db_uri) as reader:
+        assert reader.exec(select(FactoryRequestRecordRow.request_id, FactoryRequestRecordRow.turn_index)).all() == [
+            ("late", 1),
+        ]
+
+
+async def test_late_memory_keeps_its_launch_until_the_person_deletes_its_records(
+    store, adapter, factory_work_item_project,
+):
+    agent = launch_anton(store=store, project=factory_work_item_project, coordinator=True)
+    turn = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    turn.feed(frames=await turn.frames())
+    turn.end()
+    end_session(db_uri=store.db_uri, session_id=agent)
+    pick = events.HarnessPick(harness="anton", model=MODEL, mode="manual")
+    append_event(db_uri=store.db_uri, event=events.SessionLaunching(
+        user_id=USER, project_id=factory_work_item_project, session_id=agent, harness_session_id=agent,
+        harness="anton", source="launcher", data=events.SessionLaunchingData(
+            name="Relaunched", flow_agent="coordinator", model=MODEL, mode="manual",
+            launch=launch_pick(launched=pick), started_by="user",
+        ),
+    ))
+    newer = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    newer.feed(frames=await newer.frames())
+    newer.end()
+    turn.observer.record_usage(provider_call("prior-memory", role="memory"))
+    assert adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
+    flush_due_requests(db_uri=store.db_uri, now=datetime.now(UTC) + timedelta(minutes=5))
+    with read_transaction(db_uri=store.db_uri) as reader:
+        assert reader.exec(select(FactoryRequestRecordRow.request_id, FactoryRequestRecordRow.turn_index)).all() == [
+            ("prior-memory", 1),
+        ]
+    delete_all_records(db_uri=store.db_uri, user_id=USER)
+    turn.observer.record_usage(provider_call("deleted-memory", role="memory"))
+    turn.observer.gateway_request(agent)
+    assert adapter.writer.flush(timeout=WRITE_WAIT_SECONDS)
+    flush_due_requests(db_uri=store.db_uri, now=datetime.now(UTC) + timedelta(minutes=5))
+    with read_transaction(db_uri=store.db_uri) as reader:
+        assert reader.exec(select(FactoryRequestRecordRow)).all() == []
+        assert not reader.get(FactorySessionRecordRow, agent).anton_mindshub_used

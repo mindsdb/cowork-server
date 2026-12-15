@@ -784,3 +784,38 @@ def test_a_pinned_desktops_addon_decision_bills_its_turn_key(monkeypatch):
     target, _model = addon_route._jev_target(None)
 
     assert target.api_key == "mdb_turn_a"
+
+
+@pytest.mark.parametrize(("target", "reply", "expected"), [
+    (TARGET, _verdict() | {"id": "mh-jevid", "usage": {"input_tokens": 42, "output_tokens": 0}},
+     ("mindshub", "jev", "ok", 42)),
+    (jev_route.JevTarget("https://own.example/decide", "fixture"), _verdict() | {
+        "id": "x" * 513, "model": "x" * 513, "usage": {"input_tokens": True, "output_tokens": 0},
+    }, ("openai-compatible", "x" * 513, "error", 0)),
+    (TARGET, _verdict() | {"id": "\t"}, ("mindshub", "jev", "error", 0)),
+    (TARGET, {"answers": {}, "usage": {"input_tokens": 42, "output_tokens": 0}}, None),
+])
+async def test_factory_addon_route_observes_each_usable_decision_on_the_channels_turn(
+    client, run, jev, monkeypatch, target, reply, expected,
+):
+    pytest.importorskip("anton.core.llm.call_usage")
+    records = []
+    addons.open(CID, _Session(), task="the user's task", progress=lambda: [],
+                usage_observer=SimpleNamespace(record_usage=records.append))
+    monkeypatch.setattr(addon_route, "_jev_target", lambda scope, queue_settings=None: (target, "jev"))
+    jev(_Client(response=_Response(200, reply)))
+    outcome = _post(client).json()
+    if expected is None:
+        assert outcome == {"status": "queued", "reason": "jev_error"}
+        assert records == []
+    else:
+        assert outcome["status"] == "added"
+        (record,) = records
+        assert (record.provider, record.served_model, record.status, record.input_tokens) == expected
+        assert record.role == "jev_addon"
+        # This endpoint sends the conversation in metadata only.
+        assert record.gateway_session_id is None
+        if reply["id"] == "\t":
+            assert record.request_id.startswith("anton-")
+        else:
+            assert record.request_id == reply["id"]

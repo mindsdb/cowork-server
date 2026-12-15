@@ -15,7 +15,7 @@ from cowork.factory.price_catalog import CODEX_PROVIDER_PRICES, PriceEntry, Prov
 from cowork.factory.price_store import current_prices
 
 CONCEALED_TIERS = frozenset({"mindshub_air", "mindshub_blaze", "jev"})
-UnpricedReason = Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown"] | ProxyMiss
+UnpricedReason = Literal["no_row", "price_ambiguous", "fast_tier", "tier_unknown", "usage_unknown"] | ProxyMiss
 
 
 class PricingRequest(BaseModel):
@@ -24,6 +24,7 @@ class PricingRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     route: PriceRoute
+    provider: str | None = None
     model: str | None
     requested_model: str | None = None
     tokens: Tokens
@@ -32,6 +33,7 @@ class PricingRequest(BaseModel):
     status: RequestStatus = "ok"
     effort: Effort | None = None
     search_calls: NonNegativeInt = 0
+    usage_known: bool = True
     claude_proxy: ClaudeProxyOutcome | None = None
 
 
@@ -51,7 +53,7 @@ def _unpriced(*, reason: UnpricedReason) -> RequestPrice:
     return RequestPrice(usd_list=None, price_source="unpriced", unpriced_reason=reason)
 
 
-def _catalog_cost(*, tokens: Tokens, entry: PriceEntry) -> RequestPrice:
+def _catalog_cost(*, tokens: Tokens, entry: PriceEntry, native_search_calls: int = 0) -> RequestPrice:
     long = (
         entry.long_context_from_tokens is not None
         and tokens.input_total > entry.long_context_from_tokens
@@ -77,6 +79,10 @@ def _catalog_cost(*, tokens: Tokens, entry: PriceEntry) -> RequestPrice:
             if long
             else entry.usd_per_mtok_cache_write_5m,
         ),
+        (tokens.image_input, entry.usd_per_mtok_image_input),
+        (tokens.image_output, entry.usd_per_mtok_image_output),
+        # A search price is USD per thousand calls, or 1,000 micro-USD per call per dollar.
+        (native_search_calls * 1_000, entry.usd_per_1k_search_calls),
     )
     # One USD per million tokens equals one micro-USD per token. Catalog rows use
     # the five-minute rate for every cache write and exclude the inference
@@ -166,7 +172,7 @@ def _eligible_entry(
     candidates: Iterable[PriceEntry]
     if request.route == "claude_own_sign_in":
         candidates = (row for row in entries.values() if row.provider == "anthropic")
-    elif request.route == "codex_own_sign_in":
+    elif request.route in {"codex_own_sign_in", "provider_key"}:
         candidates = entries.values()
     elif request.requested_model is None:
         if request.model in CONCEALED_TIERS:
@@ -199,6 +205,8 @@ def price_request(*, session: Session, request: PricingRequest) -> RequestPrice:
 
 def price_at_settlement(*, session: Session, request: PricingRequest) -> tuple[RequestPrice, str | None, str | None]:
     """Resolve the price, provider and failover model from a single catalog snapshot."""
+    if not request.usage_known:
+        return _unpriced(reason="usage_unknown"), request.provider, None
     if request.route == "codex_own_sign_in":
         if request.status == "error" and request.tokens.input_total == request.tokens.output == 0:
             return RequestPrice(usd_list=0, price_source="mindshub_catalog"), "openai", None
@@ -220,6 +228,11 @@ def price_at_settlement(*, session: Session, request: PricingRequest) -> tuple[R
         return _unpriced(reason="fast_tier"), None, failover_model(session=session, request=request)
 
     entries = current_prices(session=session)
+    if request.route == "provider_key":
+        # A custom OpenAI-compatible endpoint can report a public vendor's model id at any rate.
+        if request.provider not in {"anthropic", "openai", "gemini"}:
+            return _unpriced(reason="no_row"), request.provider, None
+        entries = {key: row for key, row in entries.items() if row.provider == request.provider}
     if request.route == "codex_own_sign_in":
         entries = {key: row for key, row in entries.items() if row.provider == "openai"}
         # A tab reports the API's model ID. A matching catalog schedule takes precedence over the bundled fallback.
@@ -233,6 +246,8 @@ def price_at_settlement(*, session: Session, request: PricingRequest) -> tuple[R
     provider = entry.provider if entry is not None else None
     if request.speed == "fast":
         return _unpriced(reason="fast_tier"), provider, failover
+    if entry is None and request.route == "provider_key":
+        return _unpriced(reason="no_row"), request.provider, None
     if entry is None:
         return _unpriced(reason="no_row"), "openai" if request.route == "codex_own_sign_in" else None, failover
     # A concealed tier's reported alias identifies the exact price row, even
@@ -248,4 +263,5 @@ def price_at_settlement(*, session: Session, request: PricingRequest) -> tuple[R
             if request.route == "codex_own_sign_in" and entry.model in CODEX_PROVIDER_PRICES:
                 return _catalog_cost(tokens=request.tokens, entry=CODEX_PROVIDER_PRICES[entry.model]), provider, None
             return _unpriced(reason="price_ambiguous"), provider, failover
-    return _catalog_cost(tokens=request.tokens, entry=entry), provider, failover
+    search_calls = request.search_calls if request.route == "provider_key" else 0
+    return _catalog_cost(tokens=request.tokens, entry=entry, native_search_calls=search_calls), provider, failover

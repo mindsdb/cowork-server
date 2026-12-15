@@ -51,19 +51,24 @@ from cowork.common.settings.app_settings import caller_inference_origin
 from cowork.factory.claude_proxy_usage import payer_periods
 from cowork.factory.events import LaunchPick, LaunchMode
 from cowork.factory.mindshub_usage import (
+    AntonUsageCounts,
     InferenceCredential,
+    MindshubSessionUsage,
     MindshubTotal,
     MindshubUsageUnavailable,
     StoreOutcome,
+    anton_local_counts,
+    anton_usage_since,
     clear_incomplete_mindshub_total,
     engine_inference_credential,
     engine_langfuse_ids,
     mindshub_total_missing,
     keep_previous_total,
     read_mindshub_total,
+    read_mindshub_sessions,
     store_mindshub_total,
 )
-from cowork.factory.models import FactoryClaudeUsagePeriod, FactoryMindshubRead, FactorySessionRecordRow
+from cowork.factory.models import FactoryClaudeUsagePeriod, FactoryMindshubRead, FactorySessionRecordRow, MeasurementClock
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -125,6 +130,20 @@ def _engine_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget |
     return UsageTarget(engine_langfuse_ids(session=session, session_id=mark.session_id), credential)
 
 
+def _anton_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget | None:
+    credential = engine_inference_credential()
+    return UsageTarget([mark.session_id], credential) if credential else None
+
+
+def mark_anton_mindshub_source(*, session: Session, session_id: str) -> None:
+    """Remember the funding route at dispatch, even when no usage ever reaches the sink."""
+    record = session.get(FactorySessionRecordRow, session_id)
+    if record is not None and record.agent == "anton":
+        record.anton_mindshub_used = True
+        # A tagged background call can start after the foreground turn has already ended.
+        _mark(session=session, session_id=session_id, now=datetime.now(UTC))
+
+
 def _claude_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget | None:
     if mark.claude_proxy_account is None:
         return UsageTarget([], None)
@@ -151,9 +170,9 @@ def _claude_target(session: Session, mark: FactoryMindshubRead) -> UsageTarget |
 
 #: Each MindsHub-served harness, by ``FactorySessionRecordRow.agent``. Codex
 #: engine agents always run on MindsHub. A Claude Code tab does on the
-#: "Claude · MindsHub" launch only. An Anton launch records no MindsHub-or-key
-#: choice, so it cannot be attributed here. A Codex tab uses its own sign-in.
+#: "Claude · MindsHub" launch only. Anton can use a different payer on each call.
 MINDSHUB_SOURCES: dict[str, MindshubSource] = {
+    "anton": MindshubSource(served=lambda record: record.anton_mindshub_used, target=_anton_target),
     "codex_engine": MindshubSource(served=lambda record: True, target=_engine_target),
     "claude_code": MindshubSource(served=lambda record: _launch_mode(record=record) == "mindshub", target=_claude_target),
 }
@@ -279,12 +298,15 @@ class _DueRead(NamedTuple):
     #: None when MindsHub didn't serve the session, so there is nothing to read,
     #: and when the ids lookup raised, which counts as a failed try.
     ids: list[str] | None
+    anton_counts: AntonUsageCounts | None
+    anton_usage_after: datetime | None
 
 
 class _ReadResult(NamedTuple):
     total: MindshubTotal | None
     #: Every failure counts as one try.
     failed: bool
+    anton_usage: MindshubSessionUsage | None = None
 
 
 def _retry_at(*, attempts: int, limit: int, now: datetime) -> datetime | None:
@@ -298,6 +320,12 @@ def _read(*, due: _DueRead, credential: InferenceCredential | None) -> _ReadResu
     try:
         if credential is None:
             raise MindshubUsageUnavailable("no MindsHub key")
+        if due.anton_counts is not None:
+            reads = read_mindshub_sessions(minds_url=credential.minds_url, langfuse_ids=due.ids, api_key=credential.api_key)
+            if not reads:
+                return _ReadResult(total=None, failed=False)
+            usage = anton_usage_since(usage=reads[0], after=due.anton_usage_after)
+            return _ReadResult(total=MindshubTotal.from_reads(reads=[usage], retain_included=True), failed=False, anton_usage=usage)
         total = read_mindshub_total(minds_url=credential.minds_url, langfuse_ids=due.ids, api_key=credential.api_key)
         return _ReadResult(total=total, failed=False)
     except MindshubUsageUnavailable as error:
@@ -305,6 +333,44 @@ def _read(*, due: _DueRead, credential: InferenceCredential | None) -> _ReadResu
     except Exception:
         logger.exception("factory_mindshub_read_failed", extra={"session_id": due.session_id})
     return _ReadResult(total=None, failed=True)
+
+
+def _compare_anton(*, due: _DueRead, local: AntonUsageCounts, usage: MindshubSessionUsage | None) -> None:
+    """Exact counts on complete reads; the gateway exposes only the paid part of each token lane."""
+    if usage is None or usage.truncated:
+        reason = "unavailable" if usage is None else "truncated"
+        logger.info("factory_anton_usage_comparison session=%s coverage=%s", due.session_id, reason,
+                    extra={"session_id": due.session_id, "coverage": reason})
+        return
+
+    # A gateway ID is a trace or database ID. It does not identify a local provider reply.
+    comparable = [r for r in usage.requests if r.model != "jev"]
+    remote_count = len(comparable)
+    paid = (sum(r.input_tokens for r in comparable), sum(r.output_tokens for r in comparable),
+            sum(r.cached_input_tokens for r in comparable), sum(r.cache_write_tokens for r in comparable))
+    if local.requests != remote_count:
+        coverage = "count_difference"
+    elif local.unknown_requests:
+        coverage = "local_usage_unknown"
+    elif usage.included_requests or any(r.included for r in comparable):
+        coverage = "covered"
+    elif usage.unpriced_requests or any(r.estimated_cost_usd is None for r in comparable):
+        coverage = "estimate_unavailable"
+    elif local.token_counts == paid:
+        coverage = "paid_tokens_match"
+    elif all(gateway <= factory for gateway, factory in zip(paid, local.token_counts, strict=True)):
+        # A priced row can report paid tokens for only part of a request. The API has no partial-coverage flag.
+        coverage = "possibly_partially_covered"
+    else:
+        coverage = "paid_tokens_differ"
+    level = logging.WARNING if local.requests != remote_count else logging.INFO
+    logger.log(level,
+               "factory_anton_usage_comparison session=%s coverage=%s local_requests=%d gateway_requests=%d "
+               "local_tokens=%s gateway_paid_tokens=%s included_requests=%d unpriced_requests=%d unknown_local=%d",
+               due.session_id, coverage, local.requests, remote_count, local.token_counts, paid,
+               usage.included_requests, usage.unpriced_requests, local.unknown_requests,
+               extra={"session_id": due.session_id, "coverage": coverage, "local_requests": local.requests,
+                      "gateway_requests": remote_count, "local_tokens": local.token_counts, "gateway_paid_tokens": paid})
 
 
 def _settle(*, mark: FactoryMindshubRead, due: _DueRead, total: MindshubTotal | None,
@@ -416,6 +482,9 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
             due = _DueRead(
                 session_id=mark.session_id, mark_seq=mark.mark_seq,
                 activity_at=record.last_activity_at if record is not None else at, ids=target.ids,
+                anton_counts=(anton_local_counts(session=session, session_id=mark.session_id)
+                             if record is not None and record.agent == "anton" and record.anton_mindshub_used else None),
+                anton_usage_after=record.anton_usage_after if record is not None else None,
             )
             break
         else:
@@ -430,8 +499,8 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
                 ).values(due_at=at + timedelta(seconds=IDLE_WAIT_S)).execution_options(synchronize_session=False))
     if next_wait is not None:
         return next_wait
-    total, failed = _read(due=due, credential=credential)
-    failed = failed or lookup_failed
+    result = _read(due=due, credential=credential)
+    total, failed = result.total, result.failed or lookup_failed
     retry_from = now or datetime.now(UTC)
     outcome: StoreOutcome | None = None
     with write_transaction(db_uri=db_uri) as session:
@@ -440,6 +509,19 @@ def read_next_due(*, db_uri: str, now: datetime | None = None) -> NextRead:
             # A newer mark landed during the read, and its own read follows, or
             # a records delete took the mark with the figures the read summed.
             return NextRead(0.0)
+        if due.anton_counts is not None:
+            current = anton_local_counts(session=session, session_id=due.session_id)
+            if current != due.anton_counts:
+                # A delayed usage callback landed while the gateway was answering. Take a fresh pair of snapshots.
+                _mark(session=session, session_id=due.session_id, now=retry_from)
+                return NextRead(0.0)
+            open_turn = session.scalar(select(MeasurementClock.turn_index).where(
+                MeasurementClock.session_id == due.session_id, col(MeasurementClock.ended_at).is_(None),
+            ).limit(1))
+            if open_turn is None:
+                _compare_anton(due=due, local=current, usage=result.anton_usage)
+            else:
+                logger.info("factory_anton_usage_comparison session=%s coverage=turn_in_progress", due.session_id)
         period = session.get(FactoryClaudeUsagePeriod, target.period_id) if target.period_id else None
         if period is not None and period.legacy_digest:
             period.legacy_digest = False

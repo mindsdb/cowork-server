@@ -49,7 +49,7 @@ class CostPerTaskRow(_Fields):
     mindshub_floor: bool
     mindshub_truncated_sessions: NonNegativeInt
     mindshub_unpriced_requests: NonNegativeInt
-    #: MindsHub's total minus Factory's priced spend on the same sessions.
+    #: MindsHub's paid estimate minus Factory list prices for all payers and calls in those sessions.
     usd_mindshub_minus_priced: int | None
     usd_concealed: NonNegativeInt
     reverts: NonNegativeInt
