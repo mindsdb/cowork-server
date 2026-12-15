@@ -31,7 +31,8 @@ from cowork.factory.ask_broker import (
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
 from cowork.factory.claude_hook_decisions import (
-    DIALOG_TOOLS, GoMode, HookAnswer, ask_questions, plan_decision, plan_text, question_decision, question_fits,
+    DIALOG_TOOLS, QUESTION_TOOL, GoMode, HookAnswer, ask_questions, plan_decision, plan_text, question_decision,
+    question_display, question_fits,
 )
 from cowork.factory.claude_permission_grants import hook_decision, permission_grant
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
@@ -769,10 +770,12 @@ def _observe_hook(
         # showed, and only the writer's own turn's: a subagent's or a teammate's report never settles it.
         dialog_answers = (payload.agent_id is None and bool(payload.prompt_id)
                           and inbox_answers(launch.data.get("harness_version")))
-        if tool == "AskUserQuestion":
+        if tool == QUESTION_TOOL:
             kind = "question"
-            questions = ask_questions(payload.tool_input) or []
-            actionable = dialog_answers and bool(questions)
+            # The card shows every question, and only one the Inbox can answer takes its answer there; the tab answers
+            # the rest.
+            questions = question_display(tool_input=payload.tool_input)
+            actionable = dialog_answers and ask_questions(payload.tool_input) is not None
         elif tool == "ExitPlanMode":
             kind = "plan_review"
             plan = plan_text(payload.tool_input)

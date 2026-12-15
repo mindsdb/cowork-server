@@ -13,7 +13,10 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import stream_position
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id, short_work_item_id
-from cowork.factory.work_items import create_work_item, get_work_item, record_branch, start_work_item
+from cowork.factory.work_items import (
+    create_work_item, get_work_item, record_branch, set_agent_kind_pick, start_work_item,
+)
+from cowork.factory.write_path import write_transaction
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
 
@@ -125,11 +128,13 @@ def test_refused_patches_leave_the_work_item_and_cursor_unchanged(work_item_api,
     for headers in ({}, {app_secret.WINDOW_PROOF_HEADER: "incorrect"}):
         denied = client.patch(path, headers=headers, json=changes)
         assert (denied.status_code, denied.headers["X-Cowork-Reason"]) == (403, "window_proof_required")
-    fixed = client.patch(path, headers=proof, json={**changes, "work_kind": "docs"})
-    assert (fixed.status_code, fixed.json()) == (409, {"error": "work_kind_fixed"})
+    for kind in ("docs", None):
+        fixed = client.patch(path, headers=proof, json={**changes, "work_kind": kind})
+        assert (fixed.status_code, fixed.json()) == (409, {"error": "work_kind_fixed"})
     for invalid in (
         {"work_kind": "fiction"}, {"priority": 12}, {"due": 0}, {"owner_user_id": "someone"},
         {"title": None}, {"title": ""}, {"title": "   "}, {"title": "\t\n"}, {"description": "x"},
+        {"priority": None}, {"repositories": None},
     ):
         assert client.patch(path, headers=proof, json=invalid).status_code == 422
     assert client.patch(path, headers=proof, json={"repositories": [{"resource_id": "absent"}]}).status_code == 422
@@ -148,6 +153,38 @@ def test_refused_patches_leave_the_work_item_and_cursor_unchanged(work_item_api,
     assert factory_home.rows(
         sql="SELECT version FROM page_versions WHERE page_id = ?", parameters=(item.notes_page_id,),
     ) == [(1,)]
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_null_clears_the_kind_until_an_agent_starts(work_item_api, factory_home):
+    client, item = work_item_api
+    path = f"/api/v1/factory/work-items/{item.id}"
+    proof = {app_secret.WINDOW_PROOF_HEADER: PROOF}
+    # A Draft's kind is open until its first start, so null takes it back to no kind, as an Undo sends it.
+    for _ in range(2):
+        cleared = client.patch(path, headers=proof, json={"work_kind": None})
+        assert (cleared.status_code, cleared.json()["work_kind"], cleared.json()["work_kind_fixed"]) == (200, None, False)
+    assert client.patch(path, headers=proof, json={"work_kind": "docs"}).json()["work_kind"] == "docs"
+    # An absent work_kind leaves the kind as it is.
+    assert client.patch(path, headers=proof, json={"title": "Second title"}).json()["work_kind"] == "docs"
+    picked = create_work_item(
+        db_uri=factory_home.db_uri, owner_user_id="owner", project_id=item.project_id,
+        item=WorkItemCreate(title="Started with no kind"),
+    )
+    started = start_work_item(
+        db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=picked.id, session_id="start",
+        flow_step="start_work", launch_id="first-launch", start_line="Read the work item.",
+    )
+    assert (started.work_kind, started.work_kind_fixed) == (None, False)
+    picked_path = f"/api/v1/factory/work-items/{picked.id}"
+    # Null on a started work item with no kind changes nothing. Start work's pick stays open to a Change, but an
+    # agent has started, so the kind never goes back to none.
+    assert client.patch(picked_path, headers=proof, json={"work_kind": None}).status_code == 200
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        set_agent_kind_pick(session=db, item=started, work_kind="small_fix")
+    refused = client.patch(picked_path, headers=proof, json={"work_kind": None})
+    assert (refused.status_code, refused.json()) == (409, {"error": "work_kind_fixed"})
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=picked.id).work_kind == "small_fix"
 
 
 @pytest.mark.usefixtures("handoff_held")

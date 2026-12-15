@@ -66,6 +66,7 @@ from cowork.services.skills import (
     SkillOrigin,
     SkillService,
     SkillSharingError,
+    SkillStoreFolders,
     SkillTooLargeError,
     VisibleSkill,
     builtin_skill_refusal,
@@ -262,7 +263,7 @@ def _skill_response(
     # person adapts it, deletes it or turns it off for themselves (PUT /{skill_id}/me).
     can_edit = can_change
     if visible.origin is SkillOrigin.OWN and not _builtins_immutable(access.session.scope):
-        read = _read_adaptation(service, skill)
+        read = _read_adaptation(service, skill, SkillStoreFolders.for_scope(access.session.scope))
         adaptation = read.adaptation
         adaptable = can_change and read.as_shipped
         can_edit = can_change and not read.as_shipped
@@ -319,14 +320,14 @@ def _skill_response(
     )
 
 
-def _read_adaptation(service: SkillService, skill: Skill) -> AdaptationRead:
+def _read_adaptation(service: SkillService, skill: Skill, folders: SkillStoreFolders) -> AdaptationRead:
     """What a response's ``adaptation`` and ``canAdapt`` are built from, in one read
     (skill_adaptation.read_adaptation). A package or store that can't be read reads as
     neither adapted nor adaptable and logs one warning, so one unreadable file never fails
     the listing, as list_visible_skills does for a packaged Factory skill. A change re-reads
     it strictly."""
     try:
-        return read_adaptation(service, skill)
+        return read_adaptation(service, skill, folders=folders)
     except OSError as exc:
         logger.warning(
             "Could not read a Factory skill's adaptation",
@@ -889,7 +890,9 @@ def _update_skill(
                         attribution.created_by_id,
                         detail="Only the skill creator or an organization admin can edit this skill",
                     )
-                _refuse_factory_skill_edit(service, current, instructions=body.instructions)
+                _refuse_factory_skill_edit(
+                    service, current, folders=SkillStoreFolders.for_scope(scoped.scope), instructions=body.instructions,
+                )
                 original_skill_bytes = (
                     service._skill_dir(current.name) / "SKILL.md"
                 ).read_bytes()
@@ -995,7 +998,9 @@ def _update_skill(
     ).model_dump(by_alias=True)
 
 
-def _refuse_factory_skill_edit(service: SkillService, current: Skill, *, instructions: str | None) -> None:
+def _refuse_factory_skill_edit(
+    service: SkillService, current: Skill, *, folders: SkillStoreFolders, instructions: str | None,
+) -> None:
     """The edit refusals a Factory built-in's name adds, judged on the copy the mutation
     lock covers, before anything is written.
 
@@ -1009,7 +1014,7 @@ def _refuse_factory_skill_edit(service: SkillService, current: Skill, *, instruc
     # A person who may not change the skill at all gets that refusal, not Adapt's.
     service._refuse_unless_changeable(current)
     with _adaptation_refusals():
-        as_shipped = is_builtin_as_shipped(service, current)
+        as_shipped = is_builtin_as_shipped(service, current, folders=folders)
     if as_shipped:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=builtin_edit_refusal(current.name))
     if instructions is not None and current.metadata.get(ADAPTED_FORM) == AdaptedForm.THIN:
@@ -1104,6 +1109,7 @@ def _delete_skill(
             creator_id,
             detail="Only the skill creator or an organization admin can delete this skill",
         )
+        folders = SkillStoreFolders.for_scope(scoped.scope)
         if scoped.scope.org_mode:
             with access.mutation_lock(
                 SKILL,
@@ -1133,11 +1139,11 @@ def _delete_skill(
                         service.restore_staged_delete(skill.name, staged)
                         raise
                     service.finalize_staged_delete(staged)
-        elif _replaces_a_builtin(service, skill):
+        elif _replaces_a_builtin(service, skill, folders):
             # The caller's version of a Factory built-in: deleting it puts the
             # built-in back. Builtins are mutable here, or the check above refused.
             with _adaptation_refusals():
-                reset(service=service, slug=skill.name)
+                reset(service=service, folders=folders, slug=skill.name)
             found = True
         else:
             found = service.delete_skill(skill.name)
@@ -1165,13 +1171,13 @@ def _delete_skill(
         )
 
 
-def _replaces_a_builtin(service: SkillService, skill: Skill) -> bool:
+def _replaces_a_builtin(service: SkillService, skill: Skill, folders: SkillStoreFolders) -> bool:
     """Whether ``skill`` is the caller's version of a Factory built-in
     (skill_adaptation.adaptation_of). A package or store it can't read answers as the
     adaptation routes answer it (_adaptation_refusals), so DELETE never picks removal on a
     read it couldn't make."""
     with _adaptation_refusals():
-        return adaptation_of(service, skill) is not None
+        return adaptation_of(service, skill, folders=folders) is not None
 
 
 @contextmanager
@@ -1215,7 +1221,10 @@ def _change_adaptation(
     or record (SharedResourceAccess.mutation_lock, record_updates)."""
     service = _adaptation_service(scoped, viewer)
     with _adaptation_refusals():
-        skill = change(service=service, slug=skill_id.removeprefix(FACTORY_CATALOG_PREFIX))
+        skill = change(
+            service=service, folders=SkillStoreFolders.for_scope(scoped.scope),
+            slug=skill_id.removeprefix(FACTORY_CATALOG_PREFIX),
+        )
     return _skill_response(
         service.as_own(skill), access=SharedResourceAccess(scoped, principal), service=service
     ).model_dump(by_alias=True)
@@ -1281,5 +1290,8 @@ async def get_builtin_update(skill_id: str, scope: ScopeDep, viewer: SkillViewer
 def _builtin_update(scoped: ScopedSession, *, skill_id: str, viewer: SkillViewer | None) -> dict:
     service = _adaptation_service(scoped, viewer)
     with _adaptation_refusals():
-        update = builtin_update(service=service, slug=skill_id.removeprefix(FACTORY_CATALOG_PREFIX))
+        update = builtin_update(
+            service=service, folders=SkillStoreFolders.for_scope(scoped.scope),
+            slug=skill_id.removeprefix(FACTORY_CATALOG_PREFIX),
+        )
     return update.model_dump(by_alias=True)

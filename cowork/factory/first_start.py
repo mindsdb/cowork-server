@@ -169,7 +169,6 @@ def reopen_for_kind(*, session: Session, item: WorkItem) -> None:
     row = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
     if row is None or row.state not in ("open", "answered") or row.go_used_at is not None:
         return
-    assert item.work_kind is not None
     opening = resolve_start_prefill(
         session=session, owner=item.owner_user_id, project_id=item.project_id, work_kind=item.work_kind,
     )

@@ -5,12 +5,14 @@ builds can be fully isolated from a user's production ~/.cowork (ENG-324) by
 setting one env var. These tests pin that contract.
 """
 import ast
+import logging
 import os
 import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 
+from cowork.common import paths
 from cowork.common.paths import cowork_home, pod_local_only
 from cowork.common.settings.app_settings import (
     AppSettings,
@@ -26,9 +28,56 @@ from cowork.harnesses.anton_harness.settings import AntonHarnessSettings
 _TESTS_DIR = Path(__file__).resolve().parent
 
 
-def test_cowork_home_defaults_to_dot_cowork(monkeypatch):
+def test_cowork_home_defaults_to_dot_cowork_for_installed_build(monkeypatch):
+    # An installed wheel legitimately leaves COWORK_HOME unset (the desktop prod
+    # build does this) and gets ~/.cowork.
     monkeypatch.delenv("COWORK_HOME", raising=False)
+    monkeypatch.setattr(paths, "_running_from_source", lambda: False)
     assert cowork_home() == Path.home() / ".cowork"
+
+
+def test_cowork_home_source_checkout_defaults_to_dev_home(monkeypatch, caplog):
+    # A source run with COWORK_HOME unset bypassed the desktop app; it must use
+    # ~/.cowork-dev rather than migrate the production ~/.cowork, and say so.
+    monkeypatch.delenv("COWORK_HOME", raising=False)
+    monkeypatch.setattr(paths, "_running_from_source", lambda: True)
+    paths._dev_home_fallback.cache_clear()
+    with caplog.at_level(logging.WARNING, logger=paths.logger.name):
+        assert cowork_home() == Path.home() / ".cowork-dev"
+    assert any(".cowork-dev" in r.getMessage() for r in caplog.records)
+    paths._dev_home_fallback.cache_clear()
+
+
+def _fake_repo(root, *, name="cowork-server", git="dir"):
+    root.mkdir()
+    (root / "pyproject.toml").write_text(
+        f'[project]\nname = "{name}"\n', encoding="utf-8"
+    )
+    if git == "dir":
+        (root / ".git").mkdir()
+    elif git == "file":
+        (root / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+    return root
+
+
+def test_source_checkout_is_a_git_tree_of_cowork_server(tmp_path):
+    assert paths._is_source_checkout(_fake_repo(tmp_path / "clone")) is True
+    assert (
+        paths._is_source_checkout(_fake_repo(tmp_path / "worktree", git="file")) is True
+    )
+
+
+def test_docker_image_copy_without_git_is_not_a_source_checkout(tmp_path):
+    # The hosted image runs from /app, a copy of the repo with .git deleted. It
+    # relies on ~/.cowork, so it must not count as a source checkout.
+    assert paths._is_source_checkout(_fake_repo(tmp_path / "app", git=None)) is False
+
+
+def test_other_projects_are_not_a_source_checkout(tmp_path):
+    assert (
+        paths._is_source_checkout(_fake_repo(tmp_path / "other", name="anton")) is False
+    )
+    assert paths._is_source_checkout(tmp_path / "missing") is False
 
 
 def test_cowork_home_honors_env_var(monkeypatch, tmp_path):
@@ -50,10 +99,34 @@ def test_isolated_build_does_not_inherit_legacy_anton_env(monkeypatch, tmp_path)
     assert legacy not in _env_file_chain()
 
 
+def test_implicit_dev_home_ignores_legacy_database_uri(tmp_path):
+    # Settings freezes its dotenv search path at import. Start with a fresh
+    # home and simulate a checkout even when CI has stripped .git.
+    legacy = tmp_path / ".anton" / ".env"
+    legacy.parent.mkdir()
+    legacy.write_text(f"DATABASE_URI=sqlite:///{tmp_path / '.cowork' / 'cowork.db'}\n", encoding="utf-8")
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path), COWORK_TENANCY_MODE="local")
+    for key in ("COWORK_HOME", "DATABASE_URI", "DATABASE"):
+        env.pop(key, None)
+    probe = """
+from cowork.common import paths
+paths._running_from_source = lambda: True
+from cowork.common.settings.app_settings import AppSettings
+print(AppSettings().database.uri)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe], cwd=tmp_path, env=env,
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    assert result.stdout.strip() == f"sqlite:///{tmp_path / '.cowork-dev' / 'cowork.db'}"
+
+
 def test_prod_build_still_reads_legacy_anton_env(monkeypatch):
     # The default (prod) home keeps the legacy fallback for un-migrated
     # installs, ordered BEFORE <COWORK_HOME>/.env so the migrated file wins.
+    # Simulate an installed build: a source checkout would get ~/.cowork-dev.
     monkeypatch.delenv("COWORK_HOME", raising=False)
+    monkeypatch.setattr(paths, "_running_from_source", lambda: False)
     chain = _env_file_chain()
     legacy = str(Path.home() / ".anton" / ".env")
     assert legacy in chain

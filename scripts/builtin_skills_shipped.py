@@ -140,9 +140,17 @@ def entry_for(slug: str, fingerprint: str, version: int, previous: dict, *,
     if prev is None:
         if store_last and version <= store_last:
             raise NeedsVersionBump(f"{slug} is new: bump its store's version above {store_last} first")
-        if kept and store_last < mine.get("introduced", 0) <= mine["version"]:
-            return {"introduced": mine["introduced"], "version": mine["version"], "current": fingerprint}
-        introduced = version if store_last else (bootstrap_introduced or version)
+        # A builtin the baseline lacks but the head already records, such as a
+        # Factory builtin while the baseline is staging, keeps the version it
+        # was introduced in when its content changes. Stores seeded before
+        # seeding records existed decide by that version whether they already
+        # had it, so a higher one would bring back a copy the user deleted.
+        if store_last and mine is not None and store_last < mine.get("introduced", 0) <= version:
+            introduced = mine["introduced"]
+        else:
+            introduced = version if store_last else (bootstrap_introduced or version)
+        if kept and introduced <= mine["version"]:
+            return {"introduced": introduced, "version": mine["version"], "current": fingerprint}
         return {"introduced": introduced, "version": version, "current": fingerprint}
     if fingerprint == prev.get("current"):
         return {"introduced": prev["introduced"], "version": prev.get("version", version), "current": fingerprint}

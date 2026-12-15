@@ -19,6 +19,7 @@ from cowork.factory.ask_answers import (
 from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, hook_plan_ask, refuse_chat_answers
 from cowork.factory.ask_hunks import QuestionHunks, read_question_hunks
 from cowork.factory.ask_ids import decode_ask_id
+from cowork.factory.change_decisions import ChangeAnswer, ChangeChoice
 from cowork.factory.contract import ASK_MORE_TIME_PATH, FACTORY_ANSWERS_PATH
 from cowork.factory.engine_plan_go import reconcile_writer_now
 from cowork.factory.environment import factory_owner_user_id
@@ -117,13 +118,16 @@ def _answer_schema() -> dict:
     rules = RuleAnswer.model_json_schema()
     rules.pop("$defs")
     rules["properties"]["items"]["items"] = RuleChoice.model_json_schema()
+    changes = ChangeAnswer.model_json_schema()
+    changes.pop("$defs")
+    changes["properties"]["items"]["items"] = ChangeChoice.model_json_schema()
     retry = {"type": "object", "properties": {"retry": {"const": True, "type": "boolean"}},
              "required": ["retry"], "additionalProperties": False}
     return {"anyOf": [
         PermissionAnswer.model_json_schema(), question, ReachesPeopleAnswer.model_json_schema(),
         PlanAnswer.model_json_schema(), HandoffAnswer.model_json_schema(),
         FactoryPlanAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
-        rules, retry, MemoryChangeAnswer.model_json_schema(),
+        rules, retry, MemoryChangeAnswer.model_json_schema(), changes,
     ]}
 
 
@@ -161,6 +165,8 @@ def _answer_schema() -> dict:
                 "value": {"decision": "send_back", "note": "Split the parser change out."},
             },
             "not_now": {"value": {"decision": "not_now", "opened_seq": 12}},
+            "work_item_change": {"summary": "Apply the first row of a change card and leave the second",
+                                 "value": {"items": [{"index": 0, "apply": True}, {"index": 1, "apply": False}]}},
         }},
     }}},
 )

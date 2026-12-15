@@ -7,8 +7,9 @@ events route's path, page limits and kinds, the session picks route's path
 and its two refusals, the tray's routes and limits, the
 records routes with their refusals' statuses, their cleanup failure's detail
 and their marker, the store layout's folder names, the quarantine bucket's
-prefix and the variable that names the process's own bucket are mirrored,
-under the same names, in cowork's
+prefix, the variable that names the process's own bucket, and a change card's
+outcomes, refusals and ``card_changed`` are mirrored, under the same names, in
+cowork's
 ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
 Change both sides together. Desktop main shows the last stderr line that starts
@@ -428,6 +429,25 @@ FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
 #: also answers it while the project's coordinator exited with an error and
 #: still offers Resume. Mirrored in cowork's src/shared/factory-contract.ts.
 COORDINATOR_RUNNING = "coordinator_running"
+
+#: What the user's answer did with one row of a coordinator's change card: the
+#: row ran (``applied``), the sidecar refused it (``refused``), or the user
+#: left it unticked (``skipped``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+WorkItemChangeOutcome = Literal["applied", "refused", "skipped"]
+#: Why a ticked row of a change card was refused. The other rows still apply:
+#: ``work_kind_fixed`` is the work item PATCH's own 409 for a kind that is
+#: fixed, and a combine or a split has no route to apply it yet. Mirrored in
+#: cowork's src/shared/factory-contract.ts.
+WorkItemChangeRefusal = Literal["work_kind_fixed", "combine_unavailable", "split_unavailable"]
+WORK_ITEM_CHANGE_REFUSALS: tuple[WorkItemChangeRefusal, ...] = get_args(WorkItemChangeRefusal)
+#: The 409 ``reason`` of an answer to a change card that gained a row after the
+#: window drew it: the window draws the card again and waits for another
+#: click. Mirrored in cowork's src/shared/factory-contract.ts.
+CARD_CHANGED = "card_changed"
+#: The most rows one change card holds. A ``work_item_propose`` call past it
+#: is refused with ``too_many_changes``.
+WORK_ITEM_CHANGES_PER_CARD = 20
 
 #: What End agent's confirm reads before the user ends an agent
 #: (``cowork.factory.session_end.CloseCheck``).

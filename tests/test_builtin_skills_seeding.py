@@ -39,6 +39,10 @@ from cowork.services.skills import (
     build_turn_skills,
     builtin_fingerprint,
 )
+from tests.test_builtin_skills_update import _shipped_script
+
+# Loaded before any test patches BUILTIN_SKILLS_DIR, which the script reads as it loads.
+SHIPPED_SCRIPT = _shipped_script()
 
 
 def ensure_builtin_skills(scope) -> bool:
@@ -657,6 +661,31 @@ def test_an_old_store_without_a_record_seeds_by_the_introduced_in_rule(package, 
     assert not (store / "beta").exists()
     assert _text(store, "gamma") == _body("gamma", "gamma")
     assert _record(store) == SkillService(_org()).packaged_builtins_record()
+
+
+def test_a_builtin_deleted_before_records_stays_deleted_after_an_edit_regenerates_the_manifest(package, monkeypatch):
+    """A store an older build seeded at the number below this one, with no
+    record, whose person deleted beta. A pull request edits beta and
+    regenerates shipped.json, whose baseline (staging) lacks it: the manifest
+    keeps beta's introduced-in number, so beta stays deleted."""
+    package.ship("alpha", "alpha")
+    package.ship("beta", "beta")
+    store = _store()
+    store.mkdir(parents=True)
+    shutil.copytree(package.root / "alpha", store / "alpha")
+    (store / BUILTIN_SKILLS_MARKER).write_text(f"{BUILTIN_SKILLS_VERSION - 1}\n")
+    package.ship("beta", "beta, edited")
+    head = {"beta": {"introduced": BUILTIN_SKILLS_VERSION - 2, "version": BUILTIN_SKILLS_VERSION - 1, "current": "b"}}
+    entry = SHIPPED_SCRIPT.entry_for(
+        "beta", "b-edited", BUILTIN_SKILLS_VERSION, {}, store_last=1, head=head,
+    )
+    introduced = {"alpha": 1, "beta": entry["introduced"]}
+    monkeypatch.setattr(skills_mod, "builtin_introduced_in", introduced.__getitem__)
+
+    assert ensure_builtin_skills(_org()) is True
+
+    assert not (store / "beta").exists()
+    assert entry["introduced"] == BUILTIN_SKILLS_VERSION - 2
 
 
 def test_an_old_store_without_a_record_at_the_packaged_number_seeds_once_and_resurrects_nothing(package):
