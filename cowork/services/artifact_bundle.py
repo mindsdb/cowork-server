@@ -53,6 +53,7 @@ from cowork.common.paths import (
     dir_lstat,
     dir_mkdir,
     dir_open,
+    dir_scandir,
     dir_unlink,
     open_pinned_child,
     pinned_dir,
@@ -352,39 +353,38 @@ def _fingerprint(folder: Path) -> tuple | None:
     many entries, too deep, a read failed, no descriptors on this platform):
     then nothing is cached. Walked by descriptor, no link followed."""
     entries: list[tuple] = []
-    pending: list[tuple[str, int]] = []
+    pending: list[tuple[str, PinnedDir]] = []
     try:
         with pinned_dir(folder, nofollow_base=True) as root:
             if root.fd is None:
                 return None
             _check_root(root, folder)
             top = os.fstat(root.fd)
-            pending.append(("", os.dup(root.fd)))
+            pending.append(("", PinnedDir(os.dup(root.fd), root.path)))
             while pending:
-                prefix, fd = pending.pop()
+                prefix, current = pending.pop()
                 try:
-                    with os.scandir(fd) as found:
+                    with dir_scandir(current) as found:
                         names = [entry.name for entry in found if not entry.name.startswith(".")]
                     for name in names:
-                        st = os.lstat(name, dir_fd=fd)
+                        st = dir_lstat(current, name)
                         rel = f"{prefix}{name}"
                         if stat.S_ISDIR(st.st_mode):
                             if rel.count("/") >= 16:
                                 return None
-                            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | O_NOFOLLOW, dir_fd=fd)
-                            pending.append((f"{rel}/", child))
+                            pending.append((f"{rel}/", open_pinned_child(current, name)))
                         elif stat.S_ISREG(st.st_mode):
                             entries.append((rel, st.st_size, st.st_mtime_ns, st.st_ino, st.st_nlink))
                             if len(entries) > _FINGERPRINT_MAX_ENTRIES:
                                 return None
                 finally:
-                    os.close(fd)
+                    current.close()
     except (OSError, BundleUnavailable):
         return None
     finally:
-        for _prefix, fd in pending:
+        for _prefix, held in pending:
             try:
-                os.close(fd)
+                held.close()
             except OSError:
                 pass
     return (top.st_dev, top.st_ino, tuple(sorted(entries)))
