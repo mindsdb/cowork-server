@@ -173,8 +173,10 @@ _SHORT_ID_WORDS = "<short id>"
 def coordinator_start_line(*, label: str) -> str:
     """The coordinator's first prompt, which names its project, its tools, the project pages it keeps, and what the
     two typed lines of new work ask (``send_record_contracts.COORDINATOR_PREPARE_LINE`` and
-    ``COORDINATOR_SUGGEST_LINE``). Its first turn also suggests for each open to-do that has no suggestion, since no
-    line reached it for a to-do added while it was down.
+    ``COORDINATOR_SUGGEST_LINE``). On either line, and in its first turn, it first suggests for each open to-do that
+    has no suggestion, since no line reached it for a to-do added while it was down. A resumed coordinator keeps its
+    conversation and this line with it, and Start's resume is always followed by the prepare line, so the sweep runs
+    whether the coordinator was started again or resumed.
 
     No Factory skill reaches a Codex tab (``factory_skills_reach``), so the line itself carries the project pages'
     rules for a Codex tab coordinator, and names no skill.
@@ -198,6 +200,8 @@ def coordinator_start_line(*, label: str) -> str:
         f'work_item_suggest. When the user types "{suggest}", the user just added that to-do: read it with '
         "work_item_get and store your suggestion with work_item_suggest. Each line names the item by its short id, "
         "the first eight characters of the id work_item_list gives, and neither asks you to start anything. "
+        "On either line, first store a suggestion with work_item_suggest for every open to-do of this project that "
+        "has none, then answer the line, so a to-do added while you were stopped or not running gets one. "
         "In this first turn, store a suggestion with work_item_suggest for every open to-do of this project that has "
         "none: work_item_list with state draft lists each to-do with item_type todo, and suggested false for one "
         "with no suggestion."

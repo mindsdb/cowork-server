@@ -3,6 +3,7 @@ prepare line of a new work item and the suggest line of a new to-do, each built 
 coordinator's start line, which says what they ask."""
 
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 from sqlmodel import select
@@ -10,10 +11,12 @@ from sqlmodel import select
 from cowork.factory import events
 from cowork.factory.coordinator import coordinator_start_line
 from cowork.factory.event_stream import append_event
-from cowork.factory.models import FactoryEventRow
+from cowork.factory.ask_records import Proposal
+from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.send_record_contracts import (
     COORDINATOR_PREPARE_LINE, COORDINATOR_SUGGEST_LINE, SIGN_OFF_LINE, coordinator_line,
 )
+from cowork.factory.start_box import FactoryCoordinatorStartRequest, start_coordinator
 from cowork.factory.todos import capture_todo
 from cowork.factory.work_item_contracts import TodoCapture, WorkItemCreate
 from cowork.factory.work_items import create_work_item
@@ -182,8 +185,36 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
         'When the user types "Suggest a kind of work, a model and a depth for to-do <short id>", the user just added '
         "that to-do: read it with work_item_get and store your suggestion with work_item_suggest."
     ) in line
-    assert line.endswith(
+    # On either typed line the coordinator first suggests for every open to-do that has none, then answers the line,
+    # so a resumed coordinator, which keeps this line in its conversation, catches up on the to-dos added while it was
+    # down. The sentence comes after the two lines it applies to, and the first-turn sweep follows it as before.
+    either_line = (
+        "On either line, first store a suggestion with work_item_suggest for every open to-do of this project that "
+        "has none, then answer the line, so a to-do added while you were stopped or not running gets one."
+    )
+    first_turn = (
         "In this first turn, store a suggestion with work_item_suggest for every open to-do of this project that has "
         "none: work_item_list with state draft lists each to-do with item_type todo, and suggested false for one "
         "with no suggestion."
     )
+    assert line.count(either_line) == 1
+    assert line.index('When the user types "Suggest a kind of work') < line.index(either_line) < line.index(first_turn)
+    assert line.endswith(either_line + " " + first_turn)
+
+
+def test_the_coordinators_start_line_holds_no_todos_title_or_note(store, factory_work_item_project):
+    """The start line names the typed lines by their short-id placeholder, and a to-do's title or note never reaches
+    it, even with open to-dos waiting for the sweep."""
+    todo = capture_todo(db_uri=store.db_uri, owner=OWNER, capture=TodoCapture(
+        title="Rotate the staging deploy key", note="The key sits in the deploy vault.", project_id=factory_work_item_project,
+    ))
+    receipt = start_coordinator(db_uri=store.db_uri, owner=OWNER, request=FactoryCoordinatorStartRequest(
+        request_id=uuid4(), project_id=factory_work_item_project,
+        pick={"model": None, "effort": None, "ultracode": False}, memory_level=None,
+    ))
+    with read_transaction(db_uri=store.db_uri) as db:
+        line = Proposal.model_validate(db.get(AskRow, receipt.proposal_ask_id).proposal).start_line
+    assert line == coordinator_start_line(label="alpha")
+    for words in (todo.title, "deploy vault", todo.id, todo.id[:8]):
+        assert words not in line
+    assert line.count("<short id>") == 2
