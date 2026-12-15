@@ -89,6 +89,8 @@ class FactoryProposalNotNow(BaseModel):
 
     decision: Literal["not_now"]
     opened_seq: Annotated[int, Field(strict=True, gt=0)]
+    #: The memory pressure the card showed at the click, as Start's ``memory_level`` is.
+    memory_level: MemoryLevel | None = None
 
 
 FactoryProposalAnswer = Annotated[FactoryProposalStart | FactoryProposalNotNow, Field(discriminator="decision")]
@@ -589,6 +591,7 @@ def answer_first_proposal(
         raise AskError(status_code=409, body={"reason": "ask_closed"})
     if _proposal_started_its_item(session=session, row=row):
         raise AskError(status_code=422, body={"detail": "invalid_start_proposal"})
+    row.memory_level = answer.memory_level
     settle_in_transaction(session=session, row=row, decision="not_now", source="window", answered_in="inbox")
     notify_proposer_in_transaction(session=session, row=row, started=None, not_started="not_now")
     return ask_from_row(row=row)

@@ -332,17 +332,23 @@ def test_cost_is_unavailable_for_a_user_exporter_launch_or_a_row_without_hooks(s
     assert costs["exporter"]["usd_priced"] == costs["cowork"]["usd_priced"] == 10_000
 
 
-def test_a_relaunch_with_cowork_telemetry_keeps_an_earlier_exporter_launch_unavailable(store, project):
+def test_a_relaunch_on_cowork_telemetry_reads_the_newest_launch(store, project):
+    """The OTLP receiver takes the newest launch's requests, so the cost reads the newest launch's state: off
+    while the exporter launch is newest, and available once a relaunch on Cowork's telemetry is."""
     began = datetime(2026, 11, 2, 9, tzinfo=UTC)
     _launch(store=store, project=project, session_id="agent", work_item_id=None, at=began, telemetry="user_exporter")
     _turn(store=store, project=project, session_id="agent", index=0, began=began, requests=[])
-    _launch(store=store, project=project, session_id="agent", work_item_id=None, at=began + timedelta(minutes=1),
-            telemetry="cowork")
-    _turn(store=store, project=project, session_id="agent", index=1, began=began + timedelta(minutes=2), requests=[])
+    relaunched = began + timedelta(minutes=1)
+    assert _read_snapshot(db_uri=store.db_uri, now=relaunched, owner_user_id=OWNER).session_costs[0].cost_unavailable
+    _launch(store=store, project=project, session_id="agent", work_item_id=None, at=relaunched, telemetry="cowork")
+    at = began + timedelta(minutes=2)
+    _turn(store=store, project=project, session_id="agent", index=1, began=at, requests=[
+        _request(session_id="agent", request_id="r", turn=1, at=at + timedelta(seconds=1), cost="0.01"),
+    ])
 
     cost, = _read_snapshot(db_uri=store.db_uri, now=NOW, owner_user_id=OWNER).session_costs
 
-    assert cost.cost_unavailable
+    assert not cost.cost_unavailable
 
 
 def test_today_counts_the_owners_work_since_local_midnight_only(store, project, local_zone):
@@ -377,6 +383,27 @@ def test_today_counts_the_owners_work_since_local_midnight_only(store, project, 
     mine = _costs(state)["mine"]
     assert mine["usd_priced"] == _micros("0.10", "0.02", "1", "0.003")
     assert mine["working_seconds"] == 20 + 30 + 2
+
+
+def test_today_names_no_agent_whose_cost_went_missing_before_local_midnight(store, project, local_zone):
+    """An agent that ended yesterday on the user's exporter spent nothing today, so today's total names no agent
+    beside it, though the agent's own row still reads its cost unavailable."""
+    yesterday = MIDNIGHT - timedelta(hours=2)
+    _launch(store=store, project=project, session_id="ended", work_item_id=None, at=yesterday,
+            telemetry="user_exporter")
+    _turn(store=store, project=project, session_id="ended", index=0, began=yesterday, requests=[])
+    _append(store=store, event=ev.SessionEnded(
+        **_envelope(project=project, session_id="ended"), source="launcher", at=yesterday + timedelta(minutes=5),
+        data=ev.ReasonData(reason="closed"),
+    ))
+
+    state = _read_snapshot(db_uri=store.db_uri, now=NOW, owner_user_id=OWNER)
+
+    assert _costs(state)["ended"]["cost_unavailable"]
+    assert state.today.agents_without_cost == 0
+    # A turn today names it again.
+    _turn(store=store, project=project, session_id="ended", index=1, began=MIDNIGHT + timedelta(hours=1), requests=[])
+    assert _read_snapshot(db_uri=store.db_uri, now=NOW, owner_user_id=OWNER).today.agents_without_cost == 1
 
 
 def test_todays_working_time_equals_the_agents_when_all_their_work_is_today(store, project, local_zone):

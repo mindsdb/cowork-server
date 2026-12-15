@@ -2127,9 +2127,11 @@ def test_start_joins_plan_estimates_and_accounting_from_published_revisions(fact
         read = """SELECT json_extract(value, '$.high_hours') FROM factory_plan_estimates WHERE session_id='build'"""
         expected = 4
     else:
+        # The usage summary's revision 9bf248d8e84c, which follows the join 5aa32511ba41,
+        # deletes the hook times written before it, since they name no owner.
         seed = "INSERT INTO factory_hook_timings(received_at, kind, handling_ms) VALUES ('2026-12-15', 'Stop', 3.5)"
-        read = "SELECT handling_ms FROM factory_hook_timings WHERE kind='Stop'"
-        expected = 3.5
+        read = "SELECT count(*) FROM factory_hook_timings WHERE kind='Stop'"
+        expected = 0
     connection = factory_home.connect()
     try:
         connection.execute(seed)

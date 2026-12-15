@@ -1,9 +1,14 @@
 """Settle local usage in the transaction that appends the priced request event."""
 
 import asyncio
+import heapq
 import logging
+import threading
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
+import sqlalchemy as sa
 from sqlalchemy import func
 from sqlalchemy.orm import defer
 from sqlmodel import Session, col, select
@@ -32,6 +37,27 @@ from cowork.factory.tray_turns import LaunchTurns, Place, launch_of
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, order=True)
+class _SilenceCheck:
+    """One Claude Code turn's check: when its request records are due, the
+    turn's end plus ``coverage.NOTHING_ARRIVING_AFTER``, and its session."""
+
+    due: datetime
+    session_id: str
+
+
+#: Per database, the Claude Code turns the settle worker checks once their
+#: request records are due, as a heap. A turn that ran to its end, or that the
+#: user interrupted after a request, with no request record by then turns its
+#: session's telemetry state ``off_nothing_arriving``, which no event marks, so
+#: the worker publishes a state change. An interrupted turn with no request
+#: record is passed over (``coverage._nothing_arriving``). The heap lives in
+#: memory, so the worker seeds it at its start from the turns whose checks a
+#: restart lost (``_seed_silence_checks``).
+_silence_checks: dict[str, list[_SilenceCheck]] = defaultdict(list)
+_silence_lock = threading.Lock()
 
 
 def _session_record(*, session: Session, session_id: str) -> FactorySessionRecordRow:
@@ -72,6 +98,70 @@ def _settle(session: Session, request: RequestInput, working_seconds: float) -> 
 def _close_turn(session: Session, turn: TurnRecord) -> None:
     session.add(FactoryTurnRecordDataRow(**turn.model_dump()))
     rollups.add_turn(session=session, turn=turn)
+    owner = session.get(FactorySessionRecordRow, turn.session_id, options=[defer(FactorySessionRecordRow.models)])
+    if owner is not None and owner.agent == "claude_code":
+        _check_silence_after(session=session, turn=turn)
+
+
+def _check_silence_after(*, session: Session, turn: TurnRecord) -> None:
+    """Have the settle worker check ``turn``'s session once its request records
+    are due, after the closing transaction commits."""
+    from cowork.factory.coverage import NOTHING_ARRIVING_AFTER
+
+    db_uri = str(session.get_bind().engine.url)
+    check = _SilenceCheck(due=turn.ended_at + NOTHING_ARRIVING_AFTER, session_id=turn.session_id)
+
+    def schedule(_: Session) -> None:
+        with _silence_lock:
+            heapq.heappush(_silence_checks[db_uri], check)
+        notifier_for(db_uri=db_uri).publish_deadline()
+
+    sa.event.listen(session, "after_commit", schedule, once=True)
+
+
+def _seed_silence_checks(*, db_uri: str, now: datetime) -> None:
+    """Queue a check for each Claude Code turn whose request records fall due
+    after ``now``, since a restart lost those checks. A turn already due turned
+    its state before the start, and each window reads that state when it
+    reconnects."""
+    from cowork.factory.coverage import NOTHING_ARRIVING_AFTER
+
+    turn, record = FactoryTurnRecordDataRow, FactorySessionRecordRow
+    with read_transaction(db_uri=db_uri) as session:
+        rows = session.execute(
+            sa.select(col(turn.session_id), col(turn.ended_at))
+            .join(record, col(record.session_id) == col(turn.session_id))
+            .where(record.agent == "claude_code", col(turn.ended_at) > now - NOTHING_ARRIVING_AFTER)
+        ).all()
+    with _silence_lock:
+        for session_id, ended_at in rows:
+            heapq.heappush(_silence_checks[db_uri],
+                           _SilenceCheck(due=ended_at + NOTHING_ARRIVING_AFTER, session_id=session_id))
+
+
+def _next_silence_check(*, db_uri: str) -> datetime | None:
+    with _silence_lock:
+        checks = _silence_checks[db_uri]
+        return checks[0].due if checks else None
+
+
+def publish_silent_turns(*, db_uri: str, now: datetime) -> None:
+    """Publish a state change when a session whose turn's request records fell
+    due by ``now`` reads ``off_nothing_arriving``, so each open window reads its
+    Agents row and today's total again."""
+    from cowork.factory.coverage import telemetry_states
+
+    with _silence_lock:
+        checks = _silence_checks[db_uri]
+        due = set()
+        while checks and checks[0].due <= now:
+            due.add(heapq.heappop(checks).session_id)
+    if not due:
+        return
+    with read_transaction(db_uri=db_uri) as session:
+        states = telemetry_states(session=session, session_ids=due, now=now)
+    if "off_nothing_arriving" in states.values():
+        notifier_for(db_uri=db_uri).publish_state_change()
 
 
 def close_compaction_clock(session: Session, *, launch: FactoryEventRow, conversation: str,
@@ -185,11 +275,15 @@ def _next_deadline(*, db_uri: str) -> datetime | None:
 
     with read_transaction(db_uri=db_uri) as session:
         return min_deadline(queue.next_due(session=session), next_observation_deadline(session),
-                            intervals.next_idle_expiry(session))
+                            intervals.next_idle_expiry(session), _next_silence_check(db_uri=db_uri))
 
 
 async def settle_pending_requests(*, db_uri: str) -> None:
     async with notifier_for(db_uri=db_uri).subscribe(deadlines=True) as wake:
+        try:
+            await asyncio.to_thread(_seed_silence_checks, db_uri=db_uri, now=datetime.now(UTC))
+        except Exception:
+            logger.exception("Factory silence checks could not be read at the start")
         while True:
             wake.clear()
             try:
@@ -197,6 +291,7 @@ async def settle_pending_requests(*, db_uri: str) -> None:
                 delay = (due - datetime.now(UTC)).total_seconds() if due else 60.0
                 if delay <= 0:
                     await asyncio.to_thread(flush_due_requests, db_uri=db_uri, raise_on_failure=False)
+                    await asyncio.to_thread(publish_silent_turns, db_uri=db_uri, now=datetime.now(UTC))
                 else:
                     await wake.wait(timeout=min(delay, 60.0))
             except Exception:

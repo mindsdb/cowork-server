@@ -20,7 +20,7 @@ from cowork.coding.project_models import (
 from cowork.coding.workspace import WorkspaceError
 from cowork.coding.work_discovery import DeveloperItemNotFound, linear_issue_link
 from cowork.common.reference_data import UNTRUSTED_REFERENCE
-from cowork.factory.work_item_contracts import SourceLink
+from cowork.factory.work_item_contracts import GITHUB_REPOSITORY_PATTERN, SourceLink
 
 
 class FactoryConnectorRefusal(Exception):
@@ -44,7 +44,7 @@ def project_github_repository(*, row: RepositoryResource) -> ProjectRepository |
     if not source or is_local_git_source(source):
         return None
     provider, name = repository_identity(source)
-    if provider not in {"github", "git"} or not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", name):
+    if provider not in {"github", "git"} or not re.fullmatch(GITHUB_REPOSITORY_PATTERN, name):
         return None
     if name.split("/")[1] in {".", ".."}:
         return None

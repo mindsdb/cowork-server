@@ -99,7 +99,15 @@ async def test_factory_hook_listener_and_configured_price_refresh_lifespan(boot,
     settings = server.get_app_settings().model_copy(update={"factory_statsig_client_key": key})
     monkeypatch.setattr(server, "get_app_settings", lambda: settings)
     listener = AsyncMock()
-    start_listener = AsyncMock(return_value=listener if tenancy == "local" else None)
+    receiver = AsyncMock()
+
+    async def start(api, *, factory_store):
+        if tenancy != "local":
+            return None
+        api.state.hook_receiver = receiver
+        return listener
+
+    start_listener = AsyncMock(side_effect=start)
     monkeypatch.setattr(server, "start_hook_listener", start_listener)
     started = asyncio.Event()
     stopped = asyncio.Event()
@@ -122,6 +130,8 @@ async def test_factory_hook_listener_and_configured_price_refresh_lifespan(boot,
             assert not stopped.is_set()
     if tenancy == "local":
         listener.stop.assert_awaited_once_with()
+        # The shutdown writes the receiver's queued hook times before the store closes.
+        receiver.stop_timings.assert_awaited_once_with()
     assert stopped.is_set() == (tenancy == "local" and enabled)
 
 
