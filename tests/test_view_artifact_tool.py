@@ -107,7 +107,7 @@ def test_the_tool_says_images_go_in_through_generate_artifact():
     # A page is one file: images go in through generate_artifact, also for an
     # artifact that exists, never by relative path or edit_artifact.
     assert "ONE self-contained file" in prompt
-    assert "ALREADY EXISTS with its `slug`" in prompt
+    assert "ALREADY EXISTS, add the user's attached images with add_images_to_artifact" in prompt
     assert "re-upload" in prompt
     assert 'src="assets/' not in prompt
 
