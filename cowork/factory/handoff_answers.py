@@ -291,7 +291,8 @@ def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
     the description's page. The draft is the sign-off's summary as the person read it, whole and under no
     heading. Its version's actor is Start work's session, which wrote it, and its ``report.written`` carries the
     source ``window``, as the answer that causes it does. A description that can't take the draft refuses the
-    Sign off with 409 and the ``LibraryError`` code as its reason, and the sign-off stays open."""
+    Sign off with 409 and the ``LibraryError`` code as its reason, which ``contract.START_DRAFT_SIGN_OFF_REFUSALS``
+    lists, and the sign-off stays open."""
     assert row.session_id is not None and row.harness is not None
     try:
         return append_to_work_item_note(

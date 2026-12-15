@@ -1,16 +1,19 @@
 """Start work's draft waits in its sign-off, and enters the work item's description when the person signs off."""
 
+import ast
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_CHARS, MAX_SANITIZED_STRING_CHARS
+from cowork.factory import library
 from cowork.factory.ask_answers import prepare_opening, shows_start_draft
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import Ask, Handoff, Proposal
-from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, START_DRAFT_MAX_CHARS
+from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, START_DRAFT_MAX_CHARS, START_DRAFT_SIGN_OFF_REFUSALS
 from cowork.factory.mcp_tools import STEP_DONE, TOOLS
 from cowork.factory.models import AskRow
 from cowork.factory.session_launches import active_launch_in_transaction
@@ -245,6 +248,8 @@ async def test_a_description_that_cannot_take_the_draft_refuses_the_sign_off_and
     async with api as web:
         refused = await answer(web, gate, "sign_off")
         assert (refused.status_code, refused.json()) == (409, {"reason": reason})
+        # The window words each refusal in the list it shares with the sidecar.
+        assert reason in START_DRAFT_SIGN_OFF_REFUSALS
         # Nothing of the answer stays: the sign-off is still open, no next ask opened, and the file is as it was.
         gate, = asks(scope)
         assert (gate.state, gate.decision) == ("open", None)
@@ -258,6 +263,40 @@ async def test_a_description_that_cannot_take_the_draft_refuses_the_sign_off_and
         file.write_text("The person's own words\n", encoding="utf-8")
         assert (await answer(web, gate, "sign_off")).status_code == 200
     assert note_text(factory_home, item.notes_page_id) == f"The person's own words\n\n{draft_of(9_000)}"
+
+
+def library_error_codes(*, entry: str) -> set[str]:
+    """Each code of a ``LibraryError("...")`` in cowork/factory/library.py's function ``entry`` and in every function
+    of that module it reaches, by a call or by passing the function on. A ``LibraryError`` whose code isn't a string
+    literal fails the read, so no code goes unread."""
+    tree = ast.parse(Path(library.__file__).read_text(encoding="utf-8"))
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)}
+    codes: set[str] = set()
+    read: set[str] = set()
+    waiting = [entry]
+    while waiting:
+        name = waiting.pop()
+        if name in read:
+            continue
+        read.add(name)
+        for node in ast.walk(functions[name]):
+            if isinstance(node, ast.Name) and node.id in functions:
+                waiting.append(node.id)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "LibraryError":
+                code = node.args[0]
+                assert isinstance(code, ast.Constant) and isinstance(code.value, str), ast.unparse(node)
+                codes.add(code.value)
+    return codes
+
+
+def test_the_sign_off_refusals_are_every_code_the_description_append_raises():
+    """The window words each code in ``START_DRAFT_SIGN_OFF_REFUSALS``, so a code that ``append_to_work_item_note``
+    or a function it calls starts to raise, or one it stops raising, fails here until both sides list it."""
+    raised = library_error_codes(entry="append_to_work_item_note")
+    assert raised == START_DRAFT_SIGN_OFF_REFUSALS, (
+        f"raised and not listed: {sorted(raised - START_DRAFT_SIGN_OFF_REFUSALS)}; "
+        f"listed and not raised: {sorted(START_DRAFT_SIGN_OFF_REFUSALS - raised)}"
+    )
 
 
 async def work_item_get_as(home, session_id, item_id):
