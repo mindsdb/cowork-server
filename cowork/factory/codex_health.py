@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
-from cowork.factory.models import STREAM_ROW_ID, FactoryCodexTelemetryGap, FactoryStreamState
+from cowork.factory.models import STREAM_ROW_ID, FactoryCodexObservation, FactoryCodexTelemetryGap, FactoryStreamState
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -31,15 +31,23 @@ def observe_hook(*, session: Session, session_id: str, launch_seq: int, at: date
     sa.event.listen(session, "after_commit", lambda _: notifier.publish_deadline(), once=True)
 
 
-def observe_match(*, session: Session, session_id: str, launch_seq: int, at: datetime) -> None:
+def observe_match(*, session: Session, session_id: str, launch_seq: int, at: datetime, hook_at: datetime | None = None) -> None:
     """A matched request proves telemetry is arriving on this launch."""
     gap = session.get(FactoryCodexTelemetryGap, session_id)
     if gap is None or gap.launch_seq != launch_seq:
         return
+    row = FactoryCodexObservation
+    scope = (row.session_id == session_id, row.launch_seq == launch_seq, row.source == "hook")
+    last_match = session.scalar(select(sa.func.max(row.at)).where(*scope, col(row.matched).is_(True)))
+    boundary = max(last_match, hook_at) if last_match and hook_at else last_match or hook_at or at
+    outstanding = session.scalar(select(sa.func.min(row.at)).where(*scope, col(row.matched).is_(False), row.at > boundary))
     if gap.due_at is None or gap.due_at <= at:
         notifier = notifier_for(db_uri=str(session.get_bind().engine.url))
         sa.event.listen(session, "after_commit", lambda _: notifier.publish_state_change(), once=True)
-    session.delete(gap)
+    if outstanding is None:
+        session.delete(gap)
+    else:
+        gap.due_at = outstanding + TELEMETRY_INTERVAL
     # A telemetry batch can recover this gap and start another before it commits.
     session.flush()
 

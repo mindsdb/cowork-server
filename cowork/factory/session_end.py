@@ -34,6 +34,7 @@ from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of
 from cowork.factory.contract import SESSION_ID_PATTERN
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
+from cowork.factory.library import publish_auto_log
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records_delete import remove_pending_engine_files
@@ -283,6 +284,10 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
     with write_transaction(db_uri=db_uri) as db:
         row, owner, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids)
     notifier_for(db_uri=db_uri).publish()
+    if row.work_item_id is not None:
+        # An agent ended while it started opens its go's ask again, and a go Auto recorded adds a line to the work
+        # item's decision log in the end's write (``reopen_launch_ask``).
+        publish_auto_log(db_uri=db_uri, owner_user_id=owner, work_item_id=row.work_item_id)
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
     if row.harness == "anton":

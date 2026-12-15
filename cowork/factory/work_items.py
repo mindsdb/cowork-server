@@ -15,7 +15,7 @@ from cowork.factory.ask_records import Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
 from cowork.factory.events import WorkItemChanged, WorkItemChanges, WorkItemCreated
 from cowork.factory.first_start import reopen_for_kind
-from cowork.factory.library import create_work_item_note, publish_pending_page
+from cowork.factory.library import create_work_item_note, publish_auto_log, publish_pending_page
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
@@ -210,11 +210,12 @@ def _add_repositories(
 def create_work_item_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, require_checkout: bool = False,
     branch: str | None = None, item_type: ItemType = "work_item", flow_step: FlowAgent | None = "start_work",
-    origin: Origin | None = None,
+    origin: Origin | None = None, mode: Literal["manual", "auto"] = "manual",
 ) -> WorkItem:
     """``branch`` names an existing branch the work item takes at its first writer's start, as Fix my PR's PR head.
     A Fix my PR item needs it, and its kind is fixed from the start. A to-do is a Draft with no flow step, which
-    keeps where it came from in ``origin``."""
+    keeps where it came from in ``origin``. ``mode`` is the mode the work item starts in
+    (``kind_of_work.starting_mode``); a to-do takes its mode when its Start makes it a work item."""
     if (item.work_kind == PR_FIX) != (branch is not None):
         raise PrFixNeedsStart
     repositories = resolve_work_item_repositories(
@@ -230,7 +231,7 @@ def create_work_item_in_transaction(
         due=item.due, branch=branch,
         sources=[source.model_dump(mode="json") for source in item.sources],
         origin=origin.model_dump(mode="json") if origin is not None else None,
-        item_type=item_type, state="draft", flow_step=flow_step, mode="manual",
+        item_type=item_type, state="draft", flow_step=flow_step, mode=mode,
         parts=[], prs=[], combined_from=[], created_at=now, updated_at=now,
     )
     session.add(row)
@@ -246,10 +247,10 @@ def create_work_item_in_transaction(
 
 def start_todo_in_transaction(
     *, session: Session, owner_user_id: str, work_item_id: str, project_id: str, item: WorkItemCreate,
-    require_checkout: bool = False, branch: str | None = None,
+    require_checkout: bool = False, branch: str | None = None, mode: Literal["manual", "auto"] = "manual",
 ) -> WorkItem:
     """Make the owner's Draft to-do in ``project_id`` the work item ``item`` describes, in place: the kind of work,
-    the repositories and the branch a new work item takes from it, and Start work as its flow step. The to-do keeps
+    the repositories, the branch and the mode a new work item takes, and Start work as its flow step. The to-do keeps
     its title, note and comments, since ``item``'s title is the Start text's, and its sources come before the new
     ones. Raises ``WorkItemNotFound`` for an item another owner has or one in another Project, and
     ``NotADraftTodo``."""
@@ -267,7 +268,7 @@ def start_todo_in_transaction(
         sources = {(source["provider"], source["ref"].casefold()): source for source in row.sources}
         for source in item.sources:
             sources.setdefault((source.provider, source.ref.casefold()), source.model_dump(mode="json"))
-        row.item_type, row.flow_step = "work_item", "start_work"
+        row.item_type, row.flow_step, row.mode = "work_item", "start_work", mode
         row.work_kind, row.work_kind_fixed = item.work_kind, item.work_kind == PR_FIX
         row.branch, row.sources = branch, list(sources.values())
         db.exec(delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id))
@@ -452,7 +453,12 @@ def record_part_branch(*, session: Session, item: WorkItem, label: str, branch: 
 
 
 def patch_work_item(*, db_uri: str, owner_user_id: str, work_item_id: str, patch: WorkItemPatch) -> WorkItem:
-    return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_patch(patch=patch))
+    changed = _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_patch(patch=patch))
+    if {"work_kind", "repositories"} & patch.model_fields_set:
+        # A new kind or new repositories open the work item's waiting next-agent asks again, and a go Auto recorded
+        # among them adds a line to the work item's decision log in the patch's write (``reopen_launch_ask``).
+        publish_auto_log(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id)
+    return changed
 
 
 def patch_work_item_in_transaction(
@@ -697,11 +703,11 @@ def start_work_item(
 
 def launch_work_item_in_transaction(
     *, session: Session, owner_user_id: str, work_item_id: str, session_id: str, flow_step: FlowAgent,
-    launch_id: str, start_line: str, mode: Literal["manual", "auto"], advance: bool = False,
+    launch_id: str, start_line: str, advance: bool = False,
 ) -> WorkItem:
-    """Apply the clicked mode, membership and prompt as one observable work-item change."""
+    """Apply the membership and prompt as one observable work-item change. A start never changes the work item's
+    mode, which only the person's switch sets (``WorkItemPatch.mode``)."""
     def apply(db: Session, row: FactoryWorkItemRow) -> None:
-        row.mode = mode
         if row.state == "draft":
             _start(session_id=session_id, flow_step=flow_step, launch_id=launch_id, start_line=start_line)(db, row)
         else:

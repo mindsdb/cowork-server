@@ -24,12 +24,16 @@ from typing import get_args
 
 from pydantic import ValidationError
 from sqlalchemy import Select, and_, case, func, or_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
+from cowork.factory.ask_answers import hook_plan
+from cowork.factory.auto_mode import auto_answer
 from cowork.factory.codex_health import missing_telemetry
+from cowork.factory.plan_picks import held_approvals_in_transaction, holds_launch, plan_picks, suggests_picks
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
     queues_inbox_answers,
@@ -45,7 +49,7 @@ from cowork.factory.event_stream import read_stream_position
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
-from cowork.factory.permission_contracts import AgentFolder, EnginePermission, engine_permission
+from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
@@ -59,6 +63,7 @@ from cowork.factory.work_item_contracts import PR_FIX, FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
+from cowork.harnesses.anton_harness.settings import anton_write_approval
 
 logger = logging.getLogger(__name__)
 
@@ -297,13 +302,21 @@ class _AskSettings:
     once per Project. A Project whose stored settings fail validation gives all its asks None. A folder the
     sidecar may not search, such as a checkout under a folder it can't open, gives only the ask whose agent
     would work there a None folder. Each logs one warning per Project and snapshot; the go check reads the
-    Project again strictly."""
+    Project again strictly. It also reads the person's "Suggest each agent's picks" once for the open plans
+    (``suggest_picks``), and Anton's write approval once for the next-agent asks (``anton_write_approval``)."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
         self._modes: dict[str, PermissionMode | None] = {}
         self._folders = AgentFolders(session)
         self._claude_skips: dict[str, bool | None] = {}
+        #: Whether this snapshot read Anton's write approval yet, and what it read: None for a read that failed.
+        self._write_approval_read = False
+        self._write_approval: AntonWriteApproval | None = None
+        #: Whether this snapshot read the person's "Suggest each agent's picks" yet, and what it read: None for a
+        #: read that failed.
+        self._suggest_picks_read = False
+        self._suggest_picks: bool | None = None
         #: The Projects this snapshot couldn't read, each logged once.
         self._unreadable: set[str] = set()
         #: The Projects with a folder this snapshot couldn't search, each logged once.
@@ -313,6 +326,30 @@ class _AskSettings:
         if project_id not in self._claude_skips:
             self._claude_skips[project_id] = claude_mindshub_skips_asks(project_id=project_id)
         return self._claude_skips[project_id]
+
+    def anton_write_approval(self) -> AntonWriteApproval | None:
+        """Anton's write approval (``anton_write_approval``), read once per snapshot for the next-agent cards' mark
+        and Auto's answers, or None when it can't be read."""
+        if not self._write_approval_read:
+            self._write_approval_read = True
+            self._write_approval = anton_write_approval()
+        return self._write_approval
+
+    def suggest_picks(self, *, session: Session) -> bool | None:
+        """The person's "Suggest each agent's picks", read once per snapshot when a plan's card needs it, or None
+        when the app's settings can't be read. The snapshot then shows each plan with no suggestion and no answer
+        from Auto, and logs the failure once. An answer's route reads the setting again and refuses when it fails."""
+        if not self._suggest_picks_read:
+            self._suggest_picks_read = True
+            try:
+                self._suggest_picks = suggests_picks(session=session)
+            except (ValidationError, SQLAlchemyError) as error:
+                logger.warning(
+                    "The person's Factory work settings can't be read, so the open plans show no suggestion and "
+                    "Auto answers none of them",
+                    extra={"error_type": type(error).__name__},
+                )
+        return self._suggest_picks
 
     def permission(self, *, row: AskRow, flow_agent: FlowAgent) -> EnginePermission | None:
         """The agent's setting on the Codex engine, from its Code Project's mode."""
@@ -456,6 +493,17 @@ def _open_asks(
             claude_mindshub_skips_asks=(
                 settings.claude_skips_asks(project_id=row.project_id) if row.kind == "next_agent" else None
             ),
+            anton_write_approval=settings.anton_write_approval() if row.kind == "next_agent" else None,
+            # A setting the snapshot can't read shows the plan with no suggestion.
+            plan_picks=(
+                plan_picks(session=session, row=row, suggest=settings.suggest_picks(session=session) is True)
+                if hook_plan(row=row) and "inbox" in row.answerable_in else None
+            ),
+            # One read of a Project's hosted Claude settings, and one of Anton's write approval, serves the card's
+            # mark above and Auto's answer, and one read of the person's "Suggest each agent's picks" serves the
+            # plan's rows and Auto's answer.
+            auto=auto_answer(session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
+                             suggest_picks=settings.suggest_picks, write_approval=settings.anton_write_approval),
         ))
         # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
         if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):
@@ -574,6 +622,10 @@ def _read_snapshot(
         rows = read_session_rows(session=session)
         owed = start_lines_owed_in_transaction(session=session, rows=rows)
         pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
+        # Only a Claude Code agent's own plan holds a go.
+        held_gos = held_approvals_in_transaction(
+            session=session, session_ids=[row.session_id for row in rows if row.harness == "claude_code"],
+        )
         missing = missing_telemetry(
             session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
         )
@@ -587,7 +639,8 @@ def _read_snapshot(
             recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
             sessions=[
                 SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
-                                   latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing)
+                                   latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
+                                   plan_go_held=holds_launch(held=held_gos.get(row.session_id), launch_seq=row.launch_seq))
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),

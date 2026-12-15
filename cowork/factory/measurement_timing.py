@@ -71,9 +71,20 @@ def _open(session: Session, event: TurnStarted, at: datetime, add_background: Ba
         if add_background is not None:
             add_background(session, event.session_id, (at - previous.ended_at).total_seconds())
         previous.background_after_end = False
-    conversation = session.exec(select(FactoryConversationRecordRow.index).where(
-        FactoryConversationRecordRow.session_id == event.session_id, FactoryConversationRecordRow.started_at <= at,
-    ).order_by(col(FactoryConversationRecordRow.index).desc()).limit(1)).first()
+    table = FactoryConversationRecordRow
+    conversations = select(table.index).where(table.session_id == event.session_id, col(table.codex_usage_only).is_(False))
+    if event.harness == "codex_tab":
+        # A prompt hook can arrive before the OTLP start and finish admission after it. Prefer its native
+        # conversation, including the earliest later start when none had begun at the hook's timestamp.
+        if event.harness_session_id is not None:
+            native = col(table.harness_session_id).is_not_distinct_from(event.harness_session_id)
+            conversations = conversations.order_by(native.desc())
+        later_start = sa.case((table.started_at > at, table.started_at))
+        conversations = conversations.order_by(later_start.asc().nulls_first(), col(table.ended_at).is_(None).desc(),
+                                               col(table.ended_at).desc())
+    else:
+        conversations = conversations.where(table.started_at <= at)
+    conversation = session.exec(conversations.order_by(col(table.index).desc()).limit(1)).first()
     clock = MeasurementClock(
         session_id=event.session_id, turn_index=event.data.turn_index, conversation_index=conversation or 1,
         harness_session_id=event.harness_session_id, opened_by=event.data.opened_by,
@@ -105,14 +116,12 @@ def open_compaction_clock(session: Session, *, session_id: str, conversation: st
 
 def _close(session: Session, clock: MeasurementClock, event: FactoryEvent, at: datetime, close_turn: CloseTurn) -> None:
     if event.harness == "codex_tab" and event.kind in {"turn.started", "session.ended", "session.launching"}:
-        # A new prompt or a process boundary proves the previous sampling failure was terminal. A retry can take
-        # over a minute, so a silence timer would hide genuine later attempts and truncate the user's turn.
+        # A new command or process boundary can establish that the previous attempt was the final failure.
+        # Retries with the same native turn id keep their clock, even after a long pause.
         failure = _final_codex_failure(session, clock, through=at)
         if failure is not None:
+            event = failure
             at = failure.at
-            event = TurnEnded(user_id=failure.user_id, project_id=failure.project_id, work_item_id=failure.work_item_id,
-                              session_id=clock.session_id, harness="codex_tab", harness_session_id=clock.harness_session_id,
-                              source="hook", at=at, data=TurnEndedData(turn_index=clock.turn_index, reason="failed"))
     ended = max(at, clock.began_at)
     if event.harness == "claude_code":
         from cowork.factory.otlp_store import reconcile_closing_turn
@@ -142,20 +151,30 @@ def _close(session: Session, clock: MeasurementClock, event: FactoryEvent, at: d
     _schedule(session, clock.session_id, ended, clock.turn_index)
 
 
-def _final_codex_failure(session: Session, clock: MeasurementClock, *, through: datetime) -> FactoryEventRow | None:
-    opener = recorded_boundary(session, clock.session_id, clock.turn_index, "turn.started", source="hook")
-    if opener is None:
-        return None
-    native = session.get(FactoryEventRow, opener)
-    if not native.prompt_id or not clock.harness_session_id:
+def _final_codex_failure(session: Session, clock: MeasurementClock, *, through: datetime) -> TurnEnded | None:
+    if clock.opened_by == "compaction":
+        native = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == clock.session_id, FactoryEventRow.harness_session_id == clock.harness_session_id,
+            FactoryEventRow.source == "hook", FactoryEventRow.kind == "compacted", FactoryEventRow.at == clock.began_at,
+        ).order_by(FactoryEventRow.seq).limit(1)).first()
+    else:
+        opener = recorded_boundary(session, clock.session_id, clock.turn_index, "turn.started", source="hook")
+        native = session.get(FactoryEventRow, opener) if opener is not None else None
+    if native is None or not native.prompt_id or not clock.harness_session_id:
         return None
     event = session.exec(select(FactoryEventRow).where(
-        FactoryEventRow.session_id == clock.session_id, FactoryEventRow.seq > opener,
+        FactoryEventRow.session_id == clock.session_id, FactoryEventRow.seq > native.seq,
         FactoryEventRow.kind == "model_request.observed", FactoryEventRow.source == "hook",
         FactoryEventRow.harness_session_id == clock.harness_session_id, FactoryEventRow.prompt_id == native.prompt_id,
         col(FactoryEventRow.data)["thread_id"].as_string() == clock.harness_session_id, FactoryEventRow.at <= through,
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-    return event if event and event.data["phase"] == "failed" and event.data["kind"] == "sampling" else None
+    kind = "foreground_compaction" if clock.opened_by == "compaction" else "sampling"
+    if event is None or event.data["phase"] != "failed" or event.data["kind"] != kind:
+        return None
+    return TurnEnded(user_id=event.user_id, project_id=event.project_id, work_item_id=event.work_item_id,
+                     session_id=clock.session_id, harness="codex_tab", harness_session_id=clock.harness_session_id,
+                     source="hook", prompt_id=native.prompt_id, at=event.at,
+                     data=TurnEndedData(turn_index=clock.turn_index, reason="failed"))
 
 
 def _recover_time(session: Session, clock: MeasurementClock, ended: datetime) -> None:
@@ -332,6 +351,13 @@ def observe_event(*, session: Session, event: FactoryEvent, at: datetime, close_
     ).order_by(col(MeasurementClock.began_at).desc()).limit(1)).first()
     if clock is None or clock.ended_at is not None:
         return clock.turn_index if clock is not None and event.kind == "tool.used" else None
+    if (event.kind == "compacted" and event.harness == "codex_tab" and event.source == "hook"
+            and event.data.trigger == "manual" and event.prompt_id and clock.opened_by == "compaction"
+            and event.harness_session_id == clock.harness_session_id):
+        failure = _final_codex_failure(session, clock, through=at)
+        if failure and failure.prompt_id != event.prompt_id:
+            _close(session, clock, failure, failure.at, close_turn)
+            return None
     intervals.advance(session, clock, at)
     if event.kind == "compacted":
         _compact(clock, event.data.trigger)

@@ -24,7 +24,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.otlp_observations import CodexObservation
-from cowork.factory.records import codex_measurement_conversation
+from cowork.factory.records import codex_measurement_conversation, codex_observed_conversation
 from cowork.factory.write_path import write_transaction
 
 logger = logging.getLogger(__name__)
@@ -54,15 +54,18 @@ def _clock_at(session: Session, session_id: str, conversation: str, at: datetime
 
 
 def _counterpart(session: Session, observation: FactoryCodexObservation, source: str) -> FactoryCodexObservation | None:
-    return session.exec(select(FactoryCodexObservation).where(
-        FactoryCodexObservation.session_id == observation.session_id,
-        FactoryCodexObservation.launch_seq == observation.launch_seq,
-        FactoryCodexObservation.thread_id == observation.thread_id,
-        FactoryCodexObservation.counts_key == observation.counts_key,
-        FactoryCodexObservation.source == source, col(FactoryCodexObservation.matched).is_(False),
-    ).order_by(FactoryCodexObservation.at,
-               col(FactoryCodexObservation.payload)["observation"]["stamp"].as_string(),
-               sa.literal_column("rowid")).limit(1)).first()
+    row = FactoryCodexObservation
+    query = select(row).where(
+        row.session_id == observation.session_id, row.launch_seq == observation.launch_seq,
+        row.thread_id == observation.thread_id, row.counts_key == observation.counts_key,
+        row.source == source, col(row.matched).is_(False),
+    )
+    if source == "hook":
+        query = query.where(or_(col(row.match_from).is_(None), row.match_from <= observation.at))
+    elif observation.match_from is not None:
+        query = query.where(row.at >= observation.match_from)
+    return session.exec(query.order_by(row.at, col(row.payload)["observation"]["stamp"].as_string(),
+                                       sa.literal_column("rowid")).limit(1)).first()
 
 
 def _effort(session: Session, row: FactoryCodexObservation, completion: CodexObservation, main: str | None):
@@ -131,10 +134,10 @@ def _pair(session: Session, hook: FactoryCodexObservation, wire: FactoryCodexObs
     hook.matched = wire.matched = True
     hook.due_at = wire.due_at = None
     # A late pair proves telemetry is arriving again even when its settled charge must keep the old price.
-    observe_match(session=session, session_id=hook.session_id, launch_seq=hook.launch_seq, at=now)
+    observe_match(session=session, session_id=hook.session_id, launch_seq=hook.launch_seq, at=now, hook_at=hook.at)
     if enriched:
         if native.effort is None:
-            wire.payload = {**wire.payload, "hook_id": hook.observation_id}
+            wire.payload = {**wire.payload, "hook_id": hook.observation_id, "main": request.harness_session_id}
     else:
         logger.info("Codex completion paired after request settlement; keeping the recorded price")
 
@@ -178,12 +181,20 @@ def _observe_request(session: Session, launch: FactoryEventRow, hook: hooks.Afte
     if hook.token_usage is None:
         if hook.status == "completed":
             # Missing or unreadable usage cannot be paired by token counts. The attempt still counts, unpriced.
+            session.add(FactoryCodexObservation(session_id=launch.session_id, launch_seq=launch.seq, observation_id=key,
+                        source="hook", thread_id=hook.thread_id, at=at, payload=request.model_dump(mode="json")))
             observe_hook(session=session, session_id=launch.session_id, launch_seq=launch.seq, at=at)
         _submit(session, request, at)
         return
+    # Only a proven user or compaction turn makes this Pre hook a boundary. Unassigned recovery hooks can
+    # identify an already-accounted attempt whose completion preceded the return of hook delivery.
+    clock = session.get(MeasurementClock, (launch.session_id, turn)) if turn is not None else None
+    match_from = clock.began_at if clock else None
+    if match_from is not None and started is not None:
+        match_from = max(match_from, began)
     observation = FactoryCodexObservation(
         session_id=launch.session_id, launch_seq=launch.seq, observation_id=key, source="hook", thread_id=hook.thread_id,
-        at=at, counts_key=hook.token_usage.matching_key(), payload=request.model_dump(mode="json"),
+        at=at, match_from=match_from, counts_key=hook.token_usage.matching_key(), payload=request.model_dump(mode="json"),
     )
     session.add(observation)
     wire = _counterpart(session, observation, "completion")
@@ -216,8 +227,11 @@ def measure_hook(*, session: Session, launch: FactoryEventRow, payload: hooks.Co
         key = f"child:{payload.agent_id}"
         if session.get(FactoryCodexObservation, (launch.session_id, launch.seq, key)) is None:
             turn = _clock_at(session, launch.session_id, payload.session_id, at)
-            session.add(FactoryCodexObservation(session_id=launch.session_id, launch_seq=launch.seq,
-                        observation_id=key, source="child", thread_id=payload.agent_id, at=at, payload={"turn_index": turn}))
+            session.add(FactoryCodexObservation(
+                session_id=launch.session_id, launch_seq=launch.seq, observation_id=key, source="child",
+                thread_id=payload.agent_id, at=at,
+                payload={"turn_index": turn, "main": payload.session_id, "agent_type": identifier(payload.agent_type)},
+            ))
     elif isinstance(payload, hooks.Prompt) and not payload.agent_id:
         vendor = session.get(FactoryCodexObservation, (launch.session_id, launch.seq, f"vendor:{payload.session_id}:{payload.turn_id}"))
         if vendor is not None and not vendor.matched:
@@ -249,9 +263,13 @@ def ingest_codex_logs(*, capability: CapabilityRecord, observations: list[CodexO
         for obs in observations:
             if obs.source == "start":
                 accept_conversation_start(db=session, launch=launch, conversation=obs.thread, now=now)
-            if not measured:
-                continue
-            _ingest(session, launch, obs, occurrences, now)
+            if measured and obs.source != "completion":
+                _ingest(session, launch, obs, occurrences, now)
+        if measured:
+            # Resource and scope groups may arrive out of chronology. Resolve equal-count hooks in native event order.
+            completions = (obs for obs in observations if obs.source == "completion")
+            for obs in sorted(completions, key=lambda entry: (entry.at, entry.stamp)):
+                _ingest(session, launch, obs, occurrences, now)
     notifier_for(db_uri=uri).publish()
 
 
@@ -293,24 +311,19 @@ def _ingest(session: Session, launch: FactoryEventRow, obs: CodexObservation, oc
     if obs.source == "vendor":
         _vendor(session, launch, row)
         return
-    state = session.get(FactoryClaudeHookState, launch.session_id)
-    main = state.harness_session_id if state and state.launch_seq == launch.seq else None
-    # The exporter sends batches. A completion from before hooks were trusted can arrive *after* the first
-    # hook, so compare its native time with the journal's first hook, also after a sidecar restart.
-    first_hook = _first_hook(session, row.session_id, row.launch_seq)
-    telemetry_only = first_hook is None or row.at < first_hook
     row.counts_key = obs.usage.matching_key()
-    row.payload = {"observation": row.payload, "main": main, "telemetry_only": telemetry_only}
+    row.payload = {"observation": row.payload}
     hook = _counterpart(session, row, "hook")
     if hook:
         # An unattributed hook still awaiting the exporter has not entered the shared writer yet.
         _pair(session, hook, row, now=now, submitted=hook.due_at is None)
-    elif telemetry_only:
-        if main is not None:
-            index = codex_measurement_conversation(session=session, session_id=launch.session_id,
-                                                   harness_session_id=main, at=now)
-            row.payload = {**row.payload, "conversation_index": index}
-        row.due_at = now + TELEMETRY_INTERVAL
+        return
+    # Protect an existing conversation from an empty-tab relaunch. A thread with no proven owner can wait for
+    # a SubagentStart or model hook before it gets its own usage-only conversation.
+    index = codex_observed_conversation(session=session, session_id=row.session_id, native=obs.thread, at=row.at, create=False)
+    if index is not None:
+        row.payload = {**row.payload, "reserved_thread": obs.thread, "conversation_index": index}
+    row.due_at = now + TELEMETRY_INTERVAL
 
 
 def next_due(*, session: Session) -> datetime | None:
@@ -319,13 +332,24 @@ def next_due(*, session: Session) -> datetime | None:
     ).order_by(FactoryCodexObservation.due_at).limit(1)).first()
 
 
-def _first_hook(session: Session, session_id: str, launch_seq: int) -> datetime | None:
-    # A later relaunch may already be writing hooks when this launch's worker processes its deadline.
-    boundary = session.exec(select(FactoryEventRow.at, FactoryEventRow.source).where(
-        FactoryEventRow.session_id == session_id, FactoryEventRow.seq > launch_seq,
-        or_(FactoryEventRow.source == "hook", FactoryEventRow.kind == "session.launching"),
-    ).order_by(FactoryEventRow.seq).limit(1)).first()
-    return boundary[0] if boundary and boundary[1] == "hook" else None
+def _child_owner(session: Session, row: FactoryCodexObservation, until_seq: int | None) -> tuple[str, str | None, int | None] | None:
+    """A SubagentStart or a child's own model hook names its parent conversation within this launch."""
+    child = session.get(FactoryCodexObservation, (row.session_id, row.launch_seq, f"child:{row.thread_id}"))
+    turn = child.payload.get("turn_index") if child else None
+    if child and child.payload.get("main"):
+        return child.payload["main"], child.payload.get("agent_type"), turn
+    # Earlier builds retained the pinned turn on the child observation and the parent and type on its journal event.
+    event = FactoryEventRow
+    child_start = (event.kind == "subagent.started") & (col(event.data)["agent_id"].as_string() == row.thread_id)
+    model_hook = (event.kind == "model_request.observed") & (col(event.data)["thread_id"].as_string() == row.thread_id)
+    evidence = select(event.harness_session_id, col(event.data)["agent_type"].as_string()).where(
+        event.session_id == row.session_id, event.seq > row.launch_seq, event.source == "hook",
+        event.harness_session_id != row.thread_id, or_(child_start, model_hook),
+    )
+    if until_seq is not None:
+        evidence = evidence.where(event.seq < until_seq)
+    parent = session.exec(evidence.order_by((event.kind == "subagent.started").desc(), event.seq).limit(1)).first()
+    return (parent[0], identifier(parent[1]), turn) if parent else None
 
 
 def drain_due(*, session: Session, now: datetime) -> None:
@@ -339,21 +363,31 @@ def drain_due(*, session: Session, now: datetime) -> None:
             _submit(session, RequestInput.model_validate(row.payload), now)
             continue
         native = CodexObservation.model_validate(row.payload["observation"])
-        state = session.get(FactoryClaudeHookState, row.session_id)
-        same_launch = state is not None and state.launch_seq == row.launch_seq
-        first = _first_hook(session, row.session_id, row.launch_seq)
-        if first is not None and first <= row.at:
-            # Batched telemetry may follow hooks by seconds. Record only from the hooks during their coverage.
-            continue
-        main = row.payload.get("main") or (state.harness_session_id if same_launch else None) or native.thread
-        index = row.payload.get("conversation_index")
+        launch = session.get(FactoryEventRow, row.launch_seq)
+        next_launch = session.exec(select(FactoryEventRow.at, FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == row.session_id, FactoryEventRow.seq > row.launch_seq,
+            FactoryEventRow.kind == "session.launching",
+        ).order_by(FactoryEventRow.seq).limit(1)).first()
+        child = _child_owner(session, row, next_launch.seq if next_launch else None)
+        main, agent_type, turn = child or (native.thread, None, None)
+        # Old pending rows may contain a speculative parent or conversation index. Resolve ownership from durable
+        # native evidence, including a SubagentStart that arrived after the export.
+        if turn is None and child is None:
+            turn = _clock_at(session, row.session_id, main, row.at)
+        clock = session.get(MeasurementClock, (row.session_id, turn)) if turn is not None else None
+        if clock and ((launch and clock.began_at < launch.at) or (next_launch and clock.began_at >= next_launch.at)):
+            turn, clock = None, None
+        index = row.payload.get("conversation_index") if row.payload.get("reserved_thread") == main else None
+        if clock is not None:
+            index = clock.conversation_index
         if index is None:
-            index = codex_measurement_conversation(session=session, session_id=row.session_id, harness_session_id=main, at=row.at)
+            index = codex_observed_conversation(session=session, session_id=row.session_id, native=main,
+                                                at=row.at, before=next_launch.at if next_launch else None, create=True)
         request = RequestInput(
             session_id=row.session_id, conversation_index=index, harness_session_id=main,
-            turn_index=_clock_at(session, row.session_id, main, row.at), source="otel",
-            source_event_id=row.observation_id, request_id=row.observation_id, maker="session" if main == native.thread else "subagent",
-            agent_id=native.thread if main != native.thread else None, query_source="main" if main == native.thread else "subagent",
+            turn_index=turn, source="otel", source_event_id=row.observation_id, request_id=row.observation_id,
+            maker="subagent" if child else "session", agent_id=native.thread if child else None, agent_type=agent_type,
+            query_source="subagent" if child else "main",
             model=native.model or "unknown", route="codex_own_sign_in", provider="openai",
             began_at=row.at, effort=_effort(session, row, native, main), speed=native.speed, tokens=native.usage.tokens(),
         )
