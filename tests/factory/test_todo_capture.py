@@ -4,7 +4,8 @@ import json
 import logging
 import threading
 from datetime import UTC, datetime
-from uuid import uuid4
+from pathlib import Path
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -18,6 +19,7 @@ from cowork.factory import todos
 from cowork.factory.event_stream import events_after, sse_frame, stream_position
 from cowork.factory.library import LibraryError, get_page, list_pages, page_file_path, save_page_version
 from cowork.factory.library_contracts import NameFolding
+from cowork.factory.library_folder import save_library_folder
 from cowork.factory.models import (
     AgentsViewRow,
     FactoryHostedTab,
@@ -591,3 +593,82 @@ def test_the_library_still_refuses_to_delete_a_listed_page(factory_home, work_it
     _, item = work_item_api
     with pytest.raises(LibraryError, match="not_archived"):
         delete_archived(db_uri=factory_home.db_uri, owner_user_id="owner", page_id=item.notes_page_id, keep_file=False)
+
+
+def _own_library_folder(db_uri: str, project_id: str, tmp_path) -> Path:
+    """Save a notes folder of the person's own as the project's Library folder, as the window's Save does."""
+    folder = tmp_path / "Team notes"
+    folder.mkdir()
+    save_library_folder(db_uri=db_uri, owner_user_id="owner", project_id=UUID(project_id), picked=str(folder))
+    return folder
+
+
+def test_a_todo_whose_note_lives_in_the_persons_folder_goes_with_its_file(work_item_api, factory_home, tmp_path):
+    """In a project with its own Library folder, a captured to-do's note is a file Cowork made in the folder the
+    person picked. Deleting the to-do that never started removes that file with the note, as the store's file goes,
+    and leaves no hidden name behind and no marker on any page."""
+    client, item = work_item_api
+    folder = _own_library_folder(factory_home.db_uri, item.project_id, tmp_path)
+    todo = _capture(client, item.project_id)
+    note_file = _note_file(factory_home.db_uri, todo["notes_page_id"])
+    assert note_file.is_relative_to(folder) and note_file.exists()
+
+    response = client.delete(f"{ITEMS}/{todo['id']}", headers=PROVED)
+
+    assert response.status_code == 204, response.text
+    assert _row(factory_home.db_uri, todo["id"]) is None
+    assert not note_file.exists()
+    assert [entry.name for entry in note_file.parent.iterdir() if entry.name.startswith(".")] == []
+
+
+def test_an_edit_of_the_note_file_that_lands_after_the_check_stays_with_its_todo(
+    work_item_api, factory_home, tmp_path, monkeypatch,
+):
+    """The person's editor, a pull or a sync writes the to-do's note file in the person's folder right after the
+    delete checked it. The delete removes a file there only while it still holds the capture's version, checked on
+    the very file it would unlink, so the edit stays byte for byte, the to-do and its note stay, the answer is 409
+    ``not_removable``, and the note keeps no marker."""
+    from cowork.factory import library_purge
+
+    client, item = work_item_api
+    _own_library_folder(factory_home.db_uri, item.project_id, tmp_path)
+    todo = _capture(client, item.project_id)
+    note_file = _note_file(factory_home.db_uri, todo["notes_page_id"])
+    remove = library_purge._remove_page_file
+
+    def edited_first(**options):
+        note_file.write_text("Words typed in an editor outside Cowork\n", encoding="utf-8")
+        return remove(**options)
+
+    monkeypatch.setattr(library_purge, "_remove_page_file", edited_first)
+    response = client.delete(f"{ITEMS}/{todo['id']}", headers=PROVED)
+
+    assert (response.status_code, response.json()) == (409, {"error": "not_removable"})
+    assert note_file.read_text(encoding="utf-8") == "Words typed in an editor outside Cowork\n"
+    assert _row(factory_home.db_uri, todo["id"]) is not None
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        note = db.get(LibraryPageRow, todo["notes_page_id"])
+        assert (note.set_aside_root, note.set_aside_path) == (None, None)
+    assert [entry.name for entry in note_file.parent.iterdir() if entry.name.startswith(".")] == []
+
+
+def test_a_todo_whose_note_file_is_out_of_reach_while_the_persons_folder_is_away_stays(
+    work_item_api, factory_home, tmp_path,
+):
+    """While the project's own Library folder is away, as on a drive the person unplugged, the to-do's note file is
+    out of reach, not gone, so the delete keeps the to-do and its note and answers 409 ``not_removable``. With the
+    folder back, the delete removes both."""
+    client, item = work_item_api
+    folder = _own_library_folder(factory_home.db_uri, item.project_id, tmp_path)
+    todo = _capture(client, item.project_id)
+    note_file = _note_file(factory_home.db_uri, todo["notes_page_id"])
+    away = folder.with_name("Team notes (drive away)")
+    folder.rename(away)
+
+    refused = client.delete(f"{ITEMS}/{todo['id']}", headers=PROVED)
+    away.rename(folder)
+    deleted = client.delete(f"{ITEMS}/{todo['id']}", headers=PROVED)
+
+    assert (refused.status_code, refused.json()) == (409, {"error": "not_removable"})
+    assert deleted.status_code == 204, deleted.text
+    assert not note_file.exists()

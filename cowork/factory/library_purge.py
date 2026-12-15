@@ -857,7 +857,19 @@ def mark_the_move(*, session: Session, page_id: str) -> SetAsideMarker | None:
     check. Any other file error raises, and the page stays archived. Returns
     the marker it wrote, or None."""
     page = session.get(LibraryPageRow, page_id)
-    if not _archived(page=page) or page.set_aside_root is not None or page.file_origin != "cowork":
+    if not _archived(page=page):
+        return None
+    return _mark_the_move(session=session, page=page)
+
+
+def mark_the_note_move(*, session: Session, page: LibraryPageRow) -> SetAsideMarker | None:
+    """``mark_the_move`` for a deleted to-do's note, a listed page, in a
+    write of its own before the delete's (``delete_page``)."""
+    return _mark_the_move(session=session, page=page)
+
+
+def _mark_the_move(*, session: Session, page: LibraryPageRow) -> SetAsideMarker | None:
+    if page.set_aside_root is not None or page.file_origin != "cowork":
         return None
     try:
         location = _location(session=session, page=page)
@@ -974,17 +986,31 @@ def delete_archived_page(
     return True
 
 
-def delete_page(*, session: Session, page: LibraryPageRow) -> None:
+def delete_page(*, session: Session, page: LibraryPageRow, marked: SetAsideMarker | None) -> None:
     """Delete one listed page for good in the caller's write, under the
     writer lock, as a deleted to-do's note goes
     (``delete_work_item_note_in_transaction``): its file first, through the
     Library folder that places it (``_remove_page_file``), then its
     versions, its row and each of its blobs that no other version names
-    (``_delete_rows``). A file the delete can't remove raises ``OSError``,
-    and a stored path no Library folder holds raises ``PageLocationError``,
-    so the caller's write rolls back the rows."""
+    (``_delete_rows``). In the store's Library folder the file goes. In a
+    project's own Library folder, which the person picked, it goes only
+    while it holds a stored version of the page, checked on the very file
+    the unlink removes under ``marked``, the hidden name a write of its own
+    recorded before (``mark_the_note_move``), as an archived page's file
+    goes: an edit the person's editor, a pull or a sync made after the
+    caller's check stays byte for byte. A file the delete keeps that way,
+    or one out of reach while that folder is away, raises ``PageFileKept``,
+    so the caller's write rolls back and the page stays. A file the delete
+    can't remove raises ``OSError``, and a stored path no Library folder
+    holds raises ``PageLocationError``, so the caller's write rolls back the
+    rows."""
     digests = _stored_versions(session=session, page_id=page.page_id)
-    _remove_page_file(location=_location(session=session, page=page), page_id=page.page_id, keep_file=False)
+    location = _location(session=session, page=page)
+    if _remove_page_file(
+        location=location, page_id=page.page_id, keep_file=False,
+        stored=digests if location.folder.picked else None, aside=marked.name if marked is not None else None,
+    ):
+        raise PageFileKept
     _delete_rows(session=session, page=page, digests=digests)
 
 

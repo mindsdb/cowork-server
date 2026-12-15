@@ -14,7 +14,7 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from sqlalchemy import ColumnElement, String, and_, case, cast, func, or_
@@ -100,6 +100,10 @@ from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
 from cowork.services.comment_images import IMAGE_ID
 from cowork.services.projects import display_label
+
+
+if TYPE_CHECKING:
+    from cowork.factory.library_purge import SetAsideMarker
 
 logger = logging.getLogger(__name__)
 
@@ -268,14 +272,18 @@ def save_note_text_in_transaction(
     ).version
 
 
-def delete_work_item_note_in_transaction(*, session: Session, page: LibraryPageRow) -> None:
+def delete_work_item_note_in_transaction(
+    *, session: Session, page: LibraryPageRow, marked: "SetAsideMarker | None",
+) -> None:
     """Delete a work item's note for good with its work item, in the caller's write: its file, its versions, its row
-    and each of its blobs that no other version names. A file the delete can't remove refuses with
-    ``page_file_unwritable``, and the caller's write keeps every row."""
+    and each of its blobs that no other version names. In a project's own Library folder the file goes only while
+    it holds a stored version, checked on the very file under ``marked``, the hidden name
+    ``mark_the_note_move`` recorded in a write before; a file it keeps raises ``PageFileKept`` (``delete_page``). A
+    file the delete can't remove refuses with ``page_file_unwritable``, and the caller's write keeps every row."""
     from cowork.factory.library_purge import delete_page
 
     try:
-        delete_page(session=session, page=page)
+        delete_page(session=session, page=page, marked=marked)
     except (OSError, PageLocationError) as error:
         raise LibraryError("page_file_unwritable") from error
 

@@ -30,6 +30,7 @@ from cowork.factory.library import (
     LibraryError, delete_work_item_note_in_transaction, owned_page, page_file_holds_what_cowork_wrote,
     publish_pending_page,
 )
+from cowork.factory.library_purge import PageFileKept, clear_own_marker_in_transaction, mark_the_note_move
 from cowork.factory.models import (
     AgentsViewRow,
     AskRow,
@@ -236,29 +237,56 @@ def _removable(*, session: Session, row: FactoryWorkItemRow) -> LibraryPageRow |
 
 
 def delete_todo(*, db_uri: str, owner: str, work_item_id: str) -> None:
-    """Delete a to-do that never started, in one write: its row and the rows that belong to it, its note page and
-    any saved list filter that names it. Then append ``work_item.deleted``; the to-do's earlier events stay.
+    """Delete a to-do that never started: its row and the rows that belong to it, its note page and any saved list
+    filter that names it. Then append ``work_item.deleted``; the to-do's earlier events stay.
 
-    Raises ``WorkItemNotFound``, ``NotRemovable``, or ``LibraryError`` with ``page_file_unwritable`` when the
-    note's file can't be removed, which keeps everything."""
-    with write_transaction(db_uri=db_uri) as session:
-        row = _owned_row(session=session, owner_user_id=owner, work_item_id=work_item_id)
-        note = _removable(session=session, row=row)
-        if note is None:
-            raise NotRemovable
-        project_id = row.project_id
-        # A saved list filter on the to-do would name a work item the store no longer holds.
-        session.exec(update(AgentsViewRow).where(col(AgentsViewRow.work_item_id) == row.id).values(work_item_id=None))
-        session.exec(delete(LibraryWorkItemFilterRow).where(col(LibraryWorkItemFilterRow.work_item_id) == row.id))
-        # The comments, repositories and other child rows go with the row by their foreign keys.
-        session.delete(row)
-        session.flush()
-        # The note's file goes last, after every refusal.
-        delete_work_item_note_in_transaction(session=session, page=note)
-        append_in_transaction(session=session, event=WorkItemDeleted(
-            user_id=owner, project_id=project_id, work_item_id=work_item_id,
-            data=WorkItemDeletedData(work_item_id=work_item_id),
-        ))
+    In a project with its own Library folder, the note's file is in the folder the person picked, so a first write
+    records where the delete moves it to check it (``mark_the_note_move``), and the delete's write removes it only
+    while it still holds the capture's version, checked on the very file (``delete_page``): an edit made there after
+    the check stays, with the to-do, and a third write clears the marker. A crash leaves the marker for the
+    sidecar's next start, which gives the file back.
+
+    Raises ``WorkItemNotFound``, ``NotRemovable``, also for a note file the delete keeps that way or can't reach as
+    the folder is away, or ``LibraryError`` with ``page_file_unwritable`` when the note's file can't be removed,
+    which keeps everything."""
+    marked = None
+    try:
+        with write_transaction(db_uri=db_uri) as session:
+            note = _removable(session=session, row=_owned_row(session=session, owner_user_id=owner,
+                                                              work_item_id=work_item_id))
+            if note is None:
+                raise NotRemovable
+            note_id = note.page_id
+            marked = mark_the_note_move(session=session, page=note)
+        with write_transaction(db_uri=db_uri) as session:
+            row = _owned_row(session=session, owner_user_id=owner, work_item_id=work_item_id)
+            note = _removable(session=session, row=row)
+            if note is None:
+                raise NotRemovable
+            project_id = row.project_id
+            # A saved list filter on the to-do would name a work item the store no longer holds.
+            session.exec(update(AgentsViewRow).where(col(AgentsViewRow.work_item_id) == row.id).values(
+                work_item_id=None,
+            ))
+            session.exec(delete(LibraryWorkItemFilterRow).where(col(LibraryWorkItemFilterRow.work_item_id) == row.id))
+            # The comments, repositories and other child rows go with the row by their foreign keys.
+            session.delete(row)
+            session.flush()
+            # The note's file goes last, after every refusal.
+            delete_work_item_note_in_transaction(session=session, page=note, marked=marked)
+            append_in_transaction(session=session, event=WorkItemDeleted(
+                user_id=owner, project_id=project_id, work_item_id=work_item_id,
+                data=WorkItemDeletedData(work_item_id=work_item_id),
+            ))
+    except (NotRemovable, PageFileKept) as error:
+        if marked is not None:
+            # The delete's write rolled back before any move, or put the file it moved back under a visible name.
+            # A file error leaves the marker for the sidecar's next start, which gives a moved file back.
+            with write_transaction(db_uri=db_uri) as session:
+                clear_own_marker_in_transaction(session=session, page_id=note_id, marked=marked)
+        if isinstance(error, PageFileKept):
+            raise NotRemovable from None
+        raise
     from cowork.factory.library_watcher import refresh_watch_targets
 
     refresh_watch_targets(db_uri=db_uri)
