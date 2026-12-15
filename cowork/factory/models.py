@@ -692,6 +692,22 @@ class FactoryWorkItemMember(FactoryModel, table=True):
     session_id: str = Field(unique=True)
 
 
+class FactoryWorkItemCommentRow(FactoryModel, table=True):
+    """One comment the person left on a work item, kept in order of writing."""
+
+    __tablename__ = "factory_work_item_comments"
+    __table_args__ = (
+        sa.CheckConstraint("length(body) BETWEEN 1 AND 10000", name="ck_factory_work_item_comment_body"),
+        sa.Index("ix_factory_work_item_comments_item", "work_item_id", "owner_user_id", "created_at"),
+    )
+
+    id: str = Field(primary_key=True)
+    owner_user_id: str
+    work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
+    body: str
+    created_at: datetime = Field(sa_type=UTCDateTime)
+
+
 class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
     """An ordered snapshot of a Project repository as selected on this work item."""
 

@@ -25,6 +25,7 @@ from cowork.db.scoped import MissingTenantScopeError, ScopedSession, ScopedSessi
 from cowork.db.units import FilesystemBusy, run_db, run_efs_unit
 from cowork.schemas.files import AttachmentMoveResponse
 from cowork.services.artifact_roots import CONVERSATIONS_DIRNAME
+from cowork.services.upload_types import UnsupportedFileType
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,16 @@ def list_attachments(
     return [_to_attachment(r) for r in rows]
 
 
+async def _delete_saved_attachments(saved: list[dict], *, scope) -> None:
+    from cowork.services.files import FileService
+    for attachment in saved:
+        file_id = UUID(attachment["id"])
+        try:
+            await run_efs_unit(lambda session, file_id=file_id: FileService(session).delete_file(file_id), scope=scope)
+        except Exception:
+            logger.exception("Could not remove attachment %s of a refused upload", file_id)
+
+
 @attachments_router.post("/{project_name}/{session_id}/upload")
 async def upload_attachment(
     project_name: str,
@@ -124,6 +135,10 @@ async def upload_attachment(
         try:
             saved = await save_upload(f, purpose=purpose, scope=scope)
             results.append(_to_attachment(saved))
+        except UnsupportedFileType as exc:
+            # A refused request saves nothing, so drop the files it already saved.
+            await _delete_saved_attachments(results, scope=scope)
+            raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=exc.detail) from exc
         except MissingTenantScopeError:
             raise  # auth problem — the app-level handler answers 401
         except (FilesystemBusy, PoolTimeoutError):
