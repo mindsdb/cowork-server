@@ -94,6 +94,7 @@ from cowork.factory.tray_contracts import (
     TrayRefusal,
     TrayRelease,
     TrayRetry,
+    TrayRetryNote,
     TrayReturned,
     TrayScreenRead,
     TrayScreenTurn,
@@ -1221,9 +1222,11 @@ def retry_send(*, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetr
     """The user's Retry of a ``needs_attention`` send, or Ask again of a
     ``finished_unanswered`` one: a new typing of the same send, under the
     same send id, as ``send_notes`` makes one. The page's file is checked for
-    an outside edit first, and every note the send carries is checked
-    against the page's head as Send checks it: a note resolved on an older
-    version returns the send with ``stale_passage``, its notes come back to
+    an outside edit first. Each note the reader found again on the page it
+    shows (``retry.notes``) takes that version and line, and every note the
+    send carries is then checked against the page's head as Send checks it:
+    a note resolved on an older version returns the send with
+    ``stale_passage``, its notes come back to
     the tray, and the refusal names them (``TrayStale``). Otherwise the
     page's writer answers as it answers a send (``_recipient``): the send
     moves to ``sending`` or ``queued`` with its message built again from
@@ -1252,6 +1255,7 @@ def retry_send(*, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetr
             raise TrayError(code="send_not_retryable")
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=send.page_id)
         carried = _carried_notes(session=session, send_id=send.send_id)
+        _resolve_again(carried=carried, notes=retry.notes, head_version=page.head_version)
         now = datetime.now(UTC)
         stale = [link.note_id for link, _ in carried if link.resolved_version < page.head_version]
         reads = NO_TYPING_READS
@@ -1281,6 +1285,23 @@ def retry_send(*, db_uri: str, owner_user_id: str, send_id: str, retry: TrayRetr
     if stale:
         raise TrayStale(note_ids=stale)
     return answer
+
+
+def _resolve_again(
+    *, carried: Sequence[tuple[LibraryTraySendNoteRow, LibraryTrayNoteRow]], notes: Sequence[TrayRetryNote],
+    head_version: int,
+) -> None:
+    """Moves each carried note the reader found again to that version and
+    line. A note the send doesn't carry, a version past the head or a note
+    named twice is refused with ``invalid_argument``."""
+    links = {link.note_id: link for link, _ in carried}
+    if len({note.note_id for note in notes}) != len(notes) or any(
+        note.note_id not in links or note.resolved_version > head_version for note in notes
+    ):
+        raise TrayError(code="invalid_argument")
+    for note in notes:
+        links[note.note_id].resolved_version = note.resolved_version
+        links[note.note_id].line = note.line
 
 
 def _type_again(

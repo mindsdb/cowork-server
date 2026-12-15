@@ -273,6 +273,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item and change which repositories and base branches its agents use"
     ),
+    ("/api/v1/factory/work-items/todos", ("POST",)): (
+        "write a to-do and its note as the person, so plant text that a later Start hands an agent as the person's own"
+    ),
+    ("/api/v1/factory/work-items/{work_item_id}", ("DELETE",)): "delete the person's to-do and its note for good",
+    ("/api/v1/factory/work-items/{work_item_id}/comments", ("POST",)): "write a comment on the person's to-do as the person",
     ("/api/v1/factory/library/pages/attachment/availability", ("GET",)): (
         "read a project file's presence on behalf of the signed-in Library window"
     ),

@@ -965,7 +965,7 @@ async def test_a_turn_leaves_a_linked_folder_out_of_its_grants(
         rows = [harness._AttachedFile(path=str(link / "sales.csv"), filename="sales.csv")]
     link.symlink_to(alices_memory, target_is_directory=True)
 
-    async def attachments(conversation, *, scope):
+    async def attachments(conversation, *, scope, project_path=None):
         return rows
 
     monkeypatch.setattr(harness, "_read_attachments", attachments)
@@ -1318,7 +1318,7 @@ async def test_a_persons_turn_grants_its_skills_and_attachments(personal_deploym
     attachment.parent.mkdir(parents=True)
     attachment.write_text("a,b\n", encoding="utf-8")
 
-    async def attachments(conversation, *, scope):
+    async def attachments(conversation, *, scope, project_path=None):
         return [harness._AttachedFile(path=str(attachment), filename="sales.csv")]
 
     own_skill = _project(tmp_path, "alice-skills", "own")
