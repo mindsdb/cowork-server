@@ -879,6 +879,91 @@ def test_the_routes_adapt_compare_keep_and_reset(api, package):
     assert "adaptation" not in restored.json()
 
 
+def test_factory_skill_declarations_on_a_new_skill_round_trip_through_the_editor(api, package):
+    service = seeded()
+    slug = "build-lite"
+    url = f"{SKILLS}/{slug}"
+    created = api.post(f"{SKILLS}/", headers=WINDOW, json={
+        "label": slug, "declarative": "Build in small steps.", "factoryRequires": "git-hygiene, test-first",
+        "metadata": {FACTORY_BUILTIN_ORIGIN: "feature", "created_by": "somebody"},
+    })
+    assert created.status_code == 201, created.text
+    assert created.json()["factoryRequires"] == "git-hygiene, test-first"
+    assert "factoryAgents" not in created.json() and "factoryOnly" not in created.json()
+    assert service.get_skill(slug).created_by is None
+    assert FACTORY_BUILTIN_ORIGIN not in service.get_skill(slug).metadata
+
+    legacy_edit = api.put(url, headers=WINDOW, json={"description": "My build steps."})
+    assert legacy_edit.status_code == 200, legacy_edit.text
+    assert _listed(api)[slug]["factoryRequires"] == api.get(url).json()["factoryRequires"] == "git-hygiene, test-first"
+    # A library can be edited in any order. Missing helpers and cycles are reported at launch.
+    for requires in ("absent-helper", slug, ""):
+        edit = api.put(url, headers=WINDOW, json={"factoryRequires": requires})
+        assert edit.status_code == 200, edit.text
+        assert edit.json()["factoryRequires"] == service.get_skill(slug).metadata["cowork.requires"] == requires
+    inherited = api.put(url, headers=WINDOW, json={"factoryRequires": None})
+    assert inherited.status_code == 200, inherited.text
+    assert "factoryRequires" not in inherited.json() and "cowork.requires" not in service.get_skill(slug).metadata
+
+
+def test_existing_skill_declarations_stay_readable_and_survive_unrelated_edits(api, package):
+    service = seeded()
+    service.import_skill(b'---\nname: imported-notes\ndescription: My notes.\nmetadata:\n'
+                         b'  cowork.agents: "future-role: notes"\n  cowork.requires: "Older Notes"\n---\nMy notes.\n')
+    url = f"{SKILLS}/imported-notes"
+    for response in (api.get(url), api.put(url, headers=WINDOW, json={"description": "New description."})):
+        assert response.status_code == 200, response.text
+        assert response.json()["factoryAgents"] == "future-role: notes"
+        assert response.json()["factoryRequires"] == "Older Notes"
+
+
+def test_the_kind_editor_reads_the_adapted_declarations_and_keeps_the_packaged_skill(api, package):
+    service = seeded()
+    url = f"{SKILLS}/feature"
+    packaged = api.get(f"{SKILLS}/cowork-factory:feature").json()
+    assert "build: kickoff-ticket" in packaged["factoryAgents"]
+    assert packaged["factoryRequires"] == "findings-format"
+    assert api.put(url, headers=WINDOW, json={"factoryAgents": "build: build-lite"}).status_code == 409
+    adapted = api.post(f"{url}/adapt", headers=WINDOW, json={"form": "copy", "declarative": "Follow my project."})
+    assert adapted.status_code == 200, adapted.text
+    for key in ("factoryAgents", "factoryRequires"):
+        assert adapted.json()[key] == _listed(api)["feature"][key] == packaged[key]
+    picked = "start-work: start-work, build: build-lite"
+    edited = api.put(url, headers=WINDOW, json={"factoryAgents": picked, "factoryRequires": ""})
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["factoryAgents"] == _listed(api)["feature"]["factoryAgents"] == picked
+    assert api.get(url).json()["factoryRequires"] == ""
+    assert service.get_skill("feature").metadata[FACTORY_BUILTIN_ORIGIN] == "feature"
+    assert _listed(api)["cowork-factory:feature"]["factoryAgents"] == packaged["factoryAgents"]
+    inherited = api.put(url, headers=WINDOW, json={"factoryAgents": None})
+    assert "factoryAgents" not in inherited.json() and inherited.json()["factoryRequires"] == ""
+    # Adapt's optional edit takes effect in the same write as the adaptation record.
+    other = api.post(f"{SKILLS}/architecture/adapt", headers=WINDOW, json={
+        "form": "thin", "declarative": body_for("architecture", AdaptedForm.THIN),
+        "factoryAgents": "build: build-lite", "factoryRequires": None,
+    })
+    assert other.status_code == 200, other.text
+    assert other.json()["factoryAgents"] == "build: build-lite" and "factoryRequires" not in other.json()
+
+
+@pytest.mark.parametrize(("field", "invalid"), [
+    ("factoryAgents", "build: Bad Name"), ("factoryRequires", "git-hygiene, Bad Name"),
+])
+def test_a_malformed_factory_declaration_identifies_the_field_before_writing(api, package, field, invalid):
+    service = seeded()
+    service.create_skill("my-notes", "Notes.")
+    original = skill_md(service, "my-notes").read_bytes()
+    for answer in (
+        api.post(f"{SKILLS}/", headers=WINDOW, json={"label": "new-notes", field: invalid}),
+        api.put(f"{SKILLS}/my-notes", headers=WINDOW, json={field: invalid}),
+        api.post(f"{SKILLS}/feature/adapt", headers=WINDOW, json={"form": "copy", "declarative": "Mine.", field: invalid}),
+    ):
+        assert answer.status_code == 422, answer.text
+        assert answer.json()["detail"][0]["loc"] == ["body", field]
+    assert skill_md(service, "my-notes").read_bytes() == original and not (service.root / "new-notes").exists()
+    assert api.get(f"{SKILLS}/feature").json()["canAdapt"]
+
+
 def test_each_refusal_answers_its_status(api, package):
     seeded()
     thin_without_header = {"form": "thin", "declarative": "Keep it short."}

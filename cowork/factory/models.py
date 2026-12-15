@@ -231,6 +231,9 @@ class FactoryEventRow(FactoryModel, table=True):
     source_event_id: str | None = Field(default=None, max_length=512)
     prompt_id: str | None = Field(default=None, max_length=255)
     data: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    #: On hosted or Anton launcher events, the digest of bundle.json, or "" for an intentional launch without
+    #: project skills. Earlier events carry no receipt. This stays out of the public event data.
+    skill_bundle_digest: str | None = Field(default=None, max_length=64, exclude=True)
     #: Work item fields the stream could only preview, or the fields of a ``turn.started``, ``turn.ended`` or
     #: ``tool.used`` that a bound cut (``event_stream._CUT_FIELDS``). NULL predates the marker or belongs to
     #: another kind.
@@ -506,6 +509,8 @@ class FactoryHostedTab(FactoryModel, table=True):
     bypass_available: bool | None = None
     #: Only the authenticated desktop spawn supplies the root for Claude's transcript.
     claude_config_dir: str | None = None
+    #: The last confirmed process started without its project skills.
+    project_skills_off: bool = Field(default=False, sa_column=sa.Column(sa.Boolean, nullable=False, server_default=sa.false()))
     #: The last permission mode a hook event reported.
     permission_mode: str | None = None
     #: The first permission mode a hook event reported, the mode the agent started in when the go passed no flag.

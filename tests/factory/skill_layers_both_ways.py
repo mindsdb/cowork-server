@@ -293,9 +293,19 @@ def shipped_text(*, name: str) -> str:
     return (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8")
 
 
-def text_label(*, name: str, text: str) -> str:
-    """``text`` as a row records it for the skill ``name``."""
-    if text == shipped_text(name=name):
+def text_label(*, name: str, text: str, claude_requires: bool = False) -> str:
+    """Compare the full document, including the plugin names required in Claude's frontmatter."""
+    shipped = shipped_text(name=name)
+    if claude_requires:
+        # The shipped frontmatter uses one quoted scalar. Replace its slugs and compare the rest byte for byte.
+        header, fence, body = shipped.partition("\n---\n")
+        for line in header.splitlines():
+            if line.startswith('  cowork.requires: "'):
+                slugs = line.removeprefix('  cowork.requires: "').removesuffix('"').split(',')
+                qualified = ", ".join(f"cowork-factory:{slug.strip()}" for slug in slugs)
+                shipped = header.replace(line, f'  cowork.requires: "{qualified}"', 1) + fence + body
+                break
+    if text == shipped:
         return "shipped"
     marked = [label for mark, label in MARKS.items() if mark in text]
     if len(marked) == 1:
@@ -459,14 +469,15 @@ def restore_machine(*, scenario: Scenario) -> None:
         (own_store().root / name / "references" / "lint.md").chmod(0o600)
 
 
-def go_outcome(*, response: httpx.Response) -> CellOutcome:
+def go_outcome(*, response: httpx.Response, claude_requires: bool = False) -> CellOutcome:
     """What a Claude Code go or relaunch answered."""
     refused = {name: value for name, value in response.headers.items() if name.startswith(SKILL_HEADER_PREFIX)}
     if response.status_code != 200:
         return CellOutcome(status=response.status_code, detail=response.json().get("detail"), refused_skill=refused)
     return CellOutcome(status=200, refused_skill=refused, skills=[
         SkillAnswer(
-            name=skill["name"], text=text_label(name=skill["name"], text=skill["markdown"]),
+            name=skill["name"],
+            text=text_label(name=skill["name"], text=skill["markdown"], claude_requires=claude_requires),
             files=[file["path"] for file in skill["files"]] if "files" in skill else None,
         )
         for skill in response.json()["plugin_skills"]
@@ -501,7 +512,7 @@ async def claude_code_go(
 
 
 async def relaunch(
-    *, client: httpx.AsyncClient, store: Store, edit: bool, monkeypatch: pytest.MonkeyPatch,
+    *, client: httpx.AsyncClient, store: Store, edit: bool, monkeypatch: pytest.MonkeyPatch, claude_requires: bool,
 ) -> CellOutcome:
     """Start work goes, its process exits, the user edits their Start work when ``edit`` says so, and desktop
     restores the agent."""
@@ -513,7 +524,7 @@ async def relaunch(
             document.read_text(encoding="utf-8").replace("make lint", "make check"), encoding="utf-8", newline="\n",
         )
     await hosted.exited(client=client, agent=agent, quitting=True)
-    return go_outcome(response=await hosted.relaunch(
+    return go_outcome(claude_requires=claude_requires, response=await hosted.relaunch(
         client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq,
     ))
 
@@ -636,6 +647,7 @@ async def code_new_task(
 
 async def run_claude_code_scenario(
     *, scenario: Scenario, store: Store, managed_skills: Path | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    claude_requires: bool = False,
 ) -> list[Row]:
     """Seed the machine for a Claude Code ``scenario`` and ask each of its gos, or its relaunch."""
     machine = Machine(db_uri=store.db_uri, project_id=store.project_id, tmp_path=tmp_path, monkeypatch=monkeypatch,
@@ -647,9 +659,9 @@ async def run_claude_code_scenario(
             for number, (work_kind, flow_agent) in enumerate(scenario.agents, start=1):
                 if scenario.route == "relaunch":
                     outcome = await relaunch(client=client, store=store, edit=scenario.id == "relaunch_after_an_edit",
-                                             monkeypatch=monkeypatch)
+                                             monkeypatch=monkeypatch, claude_requires=claude_requires)
                 else:
-                    outcome = go_outcome(response=await claude_code_go(
+                    outcome = go_outcome(claude_requires=claude_requires, response=await claude_code_go(
                         client=client, store=store, work_kind=work_kind, flow_agent=flow_agent, number=number,
                     ))
                 rows.append(Row(

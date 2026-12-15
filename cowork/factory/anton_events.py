@@ -99,6 +99,7 @@ class AntonLaunch:
     model: str | None
     #: The scope the agent's Factory tools act under (``cowork.factory.anton_bridge``).
     tool_scope: SessionScope
+    skill_bundle_digest: str | None = None
 
 
 def read_anton_launch(*, db: Session, db_uri: str, session_id: str) -> AntonLaunch | None:
@@ -116,7 +117,7 @@ def read_anton_launch(*, db: Session, db_uri: str, session_id: str) -> AntonLaun
         scope=AntonScope(user_id=launch.user_id, project_id=launch.project_id, work_item_id=launch.work_item_id,
                          session_id=session_id),
         launch_seq=launch.seq, model=SessionLaunchingData.model_validate(launch.data).model,
-        tool_scope=launch_scope(db_uri=db_uri, launch=launch),
+        tool_scope=launch_scope(db_uri=db_uri, launch=launch), skill_bundle_digest=launch.skill_bundle_digest,
     )
 
 

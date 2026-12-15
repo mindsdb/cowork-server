@@ -20,12 +20,13 @@ from urllib.parse import quote
 
 import anyio
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
 from cowork import app_secret
+from cowork.coding.skill_layers import BUNDLE_FILE, EXHAUSTED_ERRNOS, pinned_manifest, verified_plugin_page
 from cowork.agent_warmup import request_agent_warmup
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
@@ -40,11 +41,13 @@ from cowork.factory.contract import (
     HOSTED_TAB_RELAUNCH_PATH,
     HOSTED_TAB_VISIBILITY_PATH,
     HOSTED_TABS_RESTORABLE_PATH,
+    PROJECT_SKILLS_OFF_HEADER,
     KNOWN_EXIT_HEADER,
     NEWEST_LAUNCH_SEQ_HEADER,
     REPLACED_SESSION_HEADER,
     REPAIR_MCP_SHIM_PATH,
     LAUNCH_FAILED_PATH,
+    PLUGIN_SKILLS_MAX,
     SESSION_END_PATH,
     SIDELOAD_PATH,
     GoCheckAnswer,
@@ -62,6 +65,9 @@ from cowork.factory.contract import (
 )
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.skill_layer_contract import FACTORY_SESSION_SKILL_FILES_PATH, FactorySkillFilesPage
+from cowork.factory.write_path import read_transaction
 from cowork.factory.stop_commands import (
     InvalidObservation, NoSuchAgent, StaleObservation, StopAllRequest, StopBatch, StopObservation, StopRequest,
     observe_stop, request_stops,
@@ -76,6 +82,7 @@ from cowork.factory.hosted_tabs import (
 )
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable, refusal_headers
 from cowork.factory.launches import (
+    hosted_skill_runtime,
     CheckoutChanged, GoRefused, LaunchNotFound, PermissionChanged, fail_launch, read_sideload, refresh_changed_checkout,
     reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
 )
@@ -270,6 +277,7 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
 })
 def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: RegistrationStore,
                    launch_seq: LaunchSequence = None,
+                   skills_off: Annotated[Literal["1"] | None, Header(alias=PROJECT_SKILLS_OFF_HEADER)] = None,
                    known_exit: Annotated[str | None, Header(alias=KNOWN_EXIT_HEADER, max_length=256)] = None) -> Response:
     """Record the spawned tab and any exit the desktop already observed for that same process."""
     try:
@@ -277,7 +285,8 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
     except ValidationError:
         raise HTTPException(status_code=422, detail="invalid launch request") from None
     try:
-        replaced = record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq, known_exit=exited)
+        replaced = record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq,
+                                  known_exit=exited, project_skills_off=skills_off is not None)
     except LaunchEnded:
         # A subclass of HostedTabNotFound, so it is caught first.
         raise HTTPException(status_code=404, detail="launch_ended") from None
@@ -347,6 +356,33 @@ def _owner() -> str:
     if owner is None:
         raise HTTPException(status_code=401, detail="signed_in_account_required")
     return owner
+
+
+@router.get(factory_route(FACTORY_SESSION_SKILL_FILES_PATH))
+def session_skill_files(session_id: SessionIdText, db_uri: RegistrationStore, offset: int = Query(ge=0),
+                        namespace_requires: bool = False) -> FactorySkillFilesPage:
+    """Read a bounded page of the session's launch files without consuming another go or re-reading the library."""
+    owner = _owner()
+    with read_transaction(db_uri=db_uri) as session:
+        launch = last_launch_state_in_transaction(session=session, session_id=session_id)
+        if launch is None or launch[0].user_id != owner or launch[0].harness not in ("claude_code", "codex_tab"):
+            raise HTTPException(status_code=404, detail="session_not_found")
+        expected = launch[0].skill_bundle_digest
+        if expected == "":
+            return FactorySkillFilesPage(skills=[], next=None)
+        snapshot = hosted_skill_runtime().snapshots / session_id
+        try:
+            manifest, _ = pinned_manifest(snapshot, expected)
+            skills = verified_plugin_page(snapshot=snapshot, bundle=manifest, offset=offset, limit=PLUGIN_SKILLS_MAX,
+                                         namespace_requires=namespace_requires)
+        except (OSError, ValueError) as error:
+            if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
+                raise
+            if isinstance(error, FileNotFoundError) and expected is None and not (snapshot / BUNDLE_FILE).exists():
+                return FactorySkillFilesPage(skills=[], next=None)
+            raise HTTPException(status_code=409, detail="skill_unavailable") from error
+    end = offset + len(skills)
+    return FactorySkillFilesPage(skills=skills, next=end if end < len(manifest.skills) else None)
 
 
 @router.get(factory_route(SIDELOAD_PATH), response_model=SideloadAnswer, responses={

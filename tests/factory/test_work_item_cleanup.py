@@ -72,6 +72,55 @@ def make_folder(args, repo, *, branch="factory-test", holder=None):
         return row.id, folder
 
 
+def test_confirmed_close_removes_only_its_released_codex_copies_from_the_retained_folder(
+    make_item, factory_work_item_project,
+):
+    from cowork.factory.lifecycle_contracts import Confirmation
+    from cowork.factory.work_item_lifecycle import retry_cleanup, transition
+    from cowork.factory.work_items import join_work_item
+    from tests.factory.test_session_end import Store, launch
+    from tests.factory.test_work_item_lifecycle import running
+
+    args, repos = make_item("api")
+    db_uri, item_id = args["db_uri"], args["work_item_id"]
+    running(db_uri, item_id)
+    member, _ = launch(Store(db_uri, factory_work_item_project, item_id), harness="codex_tab")
+    join_work_item(db_uri=db_uri, owner_user_id=args["owner"], work_item_id=item_id, session_id=member)
+    # A records delete keeps the work-item membership while its record of the harness goes.
+    former = str(uuid4())
+    join_work_item(db_uri=db_uri, owner_user_id=args["owner"], work_item_id=item_id, session_id=former)
+    row_id, folder = make_folder(args, repos["api"], holder=member)
+    skills = folder / ".agents" / "skills"
+    owned = f"cowork-{member}-build-2"
+    former_copy = f"cowork-{former}-review"
+    tracked = f"cowork-{member}-build"
+    unmarked = f"cowork-{member}-notes"
+    remaining = {tracked, unmarked, f"cowork-{uuid4()}-build", "my-own-skill"}
+    for name in {owned, former_copy, *remaining}:
+        target = skills / name
+        target.mkdir(parents=True)
+        (target / ".gitignore").write_bytes(b"*.tmp\n" if name == unmarked else b"*\n")
+        (target / "SKILL.md").write_text(name)
+    references = skills / owned / "references"
+    references.mkdir()
+    (references / "details.md").write_text("Pinned helper reference")
+    git(folder, "add", "-f", f".agents/skills/{tracked}/SKILL.md")
+
+    request = dict(db_uri=db_uri, owner=args["owner"], ids=[item_id], action="done")
+    review = transition(**request, choice=Confirmation())
+    assert review.needs_confirm
+    closed = transition(**request, choice=Confirmation(confirm=True, confirmation_token=review.confirmation_token))
+    assert closed.closed and all((skills / name / "SKILL.md").is_file() for name in (owned, former_copy))
+    with write_transaction(db_uri=db_uri) as db:
+        db.get(FactoryBranchWorktree, row_id).holder_session_id = None
+    retry_cleanup(**args)
+
+    retained = legacy_root() / "retained-worktrees" / item_id
+    saved, = retained.glob("*/*/files/.agents/skills")
+    assert {path.name for path in saved.iterdir()} == remaining
+    assert all((saved / name / "SKILL.md").read_text() == name for name in remaining)
+
+
 def test_same_path_and_staged_bytes_and_moves_require_fresh_consent(make_item):
     args, repos = make_item("api")
     repo = repos["api"]

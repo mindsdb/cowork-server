@@ -29,6 +29,7 @@ from cowork.factory.contract import (
 from cowork.factory.engine_inference import observe_engine_response
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SecurityDenied, SecurityDeniedData
+from cowork.factory.skill_layer_contract import FACTORY_SESSION_SKILL_FILES_PATH
 from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ _BRANCH_PATH = re.compile(r"/api/v1/factory/work-items/[^/]+/branch(?:-check)?/?
 #: on a server started without authentication.
 _LAUNCH_PREFIXES = (GO_CHECK_PATH.rsplit("/", 1)[0] + "/", HOSTED_TAB_PATH.split("{", 1)[0])
 #: Desktop main's End agent, which takes the same bearer.
+_SESSION_SKILL_FILES = re.compile(FACTORY_SESSION_SKILL_FILES_PATH.format(session_id="[^/]+") + "/?")
 _SESSION_END = re.compile(SESSION_END_PATH.format(session_id="[^/]+") + "/?")
 _SESSION_RESUME = re.compile(SESSION_RESUME_PATH.format(session_id="[^/]+") + r"(?:/(?:confirm|signal|receipt|continuation|missing-transcript))?/?")
 #: A Project's extra folders, which every agent of the Project may read and write.
@@ -203,7 +205,7 @@ class FactoryBearerTokenMiddleware(BearerTokenMiddleware):
         if (path.startswith("/api/v1/factory/sessions/") and path.rstrip("/").endswith("/tokens")) or (
             path.rstrip("/") == _WORKTREES_PATH or path.startswith(_WORKTREES_PATH + "/") or _BRANCH_PATH.fullmatch(path)
             or path.startswith(_LAUNCH_PREFIXES) or _SESSION_END.fullmatch(path) or _SESSION_RESUME.fullmatch(path)
-            or _EXTRA_FOLDERS.fullmatch(path)
+            or _SESSION_SKILL_FILES.fullmatch(path) or _EXTRA_FOLDERS.fullmatch(path)
             or path in (FACTORY_KIND_OF_WORK_PATH, FACTORY_DEFAULT_PICKS_PATH)
             or path.startswith((FACTORY_KIND_OF_WORK_PATH + "/", FACTORY_DEFAULT_PICKS_PATH + "/"))
             or path in {STOP_NOW_PATH, STOP_ALL_NOW_PATH, STOP_READY_PATH, STOP_OBSERVATION_PATH, SIDELOAD_PATH}
