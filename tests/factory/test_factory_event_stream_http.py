@@ -1,5 +1,7 @@
 """``GET /api/v1/factory/state`` and ``GET /api/v1/factory/stream`` on a real
-uvicorn server with the bearer token on.
+uvicorn server with the bearer token on. The bearer token's 401 covers
+``GET /api/v1/factory/sessions/{session_id}/events`` too, whose own tests are
+in ``test_factory_session_events_http.py``.
 
 ASGITransport never delivers a client's disconnect and buffers a streamed
 body, so these tests run the app on a socket, as
@@ -15,6 +17,7 @@ import shutil
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -24,7 +27,7 @@ import pytest
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import event_stream, events as ev, write_path
 from cowork.factory.agent_costs import local_midnight
-from cowork.factory.contract import RESTORE_MARKER_SUFFIX
+from cowork.factory.contract import RESTORE_MARKER_SUFFIX, SESSION_EVENTS_PATH
 from cowork.factory.event_stream import append_event, stream_position
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.lineage import run_factory_migrations
@@ -123,8 +126,13 @@ async def stream_server(factory_home, monkeypatch, loopback_server) -> AsyncIter
 
 
 @pytest.mark.parametrize("token", [None, "not-the-token"], ids=["no-token", "wrong-token"])
-@pytest.mark.parametrize("path", ["/api/v1/factory/state", "/api/v1/factory/stream?after=0"])
-async def test_both_routes_answer_401_without_the_bearer_token(stream_server, path, token):
+@pytest.mark.parametrize("path", [
+    "/api/v1/factory/state", "/api/v1/factory/stream?after=0",
+    SESSION_EVENTS_PATH.format(session_id="2f1c3a8e-4b6d-4c1e-9a7f-0d5e6b8c9a10"),
+], ids=["state", "stream", "session-events"])
+async def test_the_bearer_middleware_answers_401_before_routing_a_read(stream_server, path, token):
+    """The bearer middleware answers before routing: the session events path
+    names no agent, yet it gets 401, never the route's own 404."""
     async with stream_server.client(token=token) as client:
         response = await client.get(path)
 
@@ -145,7 +153,7 @@ async def test_the_snapshot_answers_the_newest_seq_and_the_epoch(stream_server):
     assert body == {
         "as_of_seq": seqs[-1], "epoch": stream_position(db_uri=stream_server.db_uri).epoch,
         "open_asks": [], "recent_expired_asks": [], "recent_restarted_asks": [], "recent_rule_saves": [], "recent_change_cards": [],
-        "sessions": [], "work_items": [], "session_costs": [],
+        "sessions": [], "work_items": [], "unread": [], "session_costs": [],
     }
     assert datetime.fromisoformat(today.pop("since")) in {first_midnight, last_midnight}
     assert today == {"usd_priced": 0, "unpriced_requests": 0, "working_seconds": 0}
@@ -275,6 +283,37 @@ async def test_stream_preserves_owner_visibility_and_resume_position(stream_serv
         assert opened["kind"] == "ask.opened" and opened["data"]["rules"][0]["quote"] == "First note"
     else:
         assert [turn, opened] == [{"seq": seq, "kind": "stream.cursor", "project_id": "", "data": {}} for seq in (1, 2)]
+
+
+async def test_frames_carry_a_chat_kinds_cut_marks_and_none_from_a_row_stored_before_them(
+    stream_server, factory_home, factory_work_item_project, monkeypatch,
+):
+    """A work item row stored before its marks still lists every field; a
+    chat kind's row stored before its marks has no ``partial_fields`` key."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "user-1")
+
+    def seed() -> list[int]:
+        seqs = [append_event(db_uri=stream_server.db_uri, event=_turn(prompt=prompt)).row.seq
+                for prompt in ("short", "p" * 8_193, "stored before the marks")]
+        create_work_item(db_uri=stream_server.db_uri, owner_user_id="user-1", project_id=factory_work_item_project,
+                         item=WorkItemCreate(title="Stored before the marks"))
+        seqs.append(stream_position(db_uri=stream_server.db_uri).last_seq)
+        with closing(factory_home.connect()) as db:
+            db.execute("UPDATE factory_events SET partial_fields = NULL WHERE seq IN (?, ?)", (seqs[2], seqs[3]))
+            db.commit()
+        return seqs
+
+    seqs = await asyncio.to_thread(seed)
+    async with stream_server.client() as client:
+        async with client.stream("GET", "/api/v1/factory/stream?after=0") as response:
+            frames = await _take(_frames(response), count=4)
+
+    assert _seqs(frames) == seqs
+    short, cut, old_turn, old_item = (json.loads(frame.data) for frame in frames)
+    assert (short["partial_fields"], cut["partial_fields"]) == ([], ["prompt"])
+    assert "partial_fields" not in old_turn
+    assert old_item["kind"] == "work_item.created"
+    assert old_item["partial_fields"] == list(old_item["data"])
 
 
 async def test_last_event_id_wins_over_after(stream_server):

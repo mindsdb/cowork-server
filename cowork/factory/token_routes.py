@@ -1,7 +1,7 @@
 """Desktop main registers the hashes of a hosted session's capabilities after each start."""
 
 from collections.abc import Callable, Coroutine
-from typing import Annotated, Any, cast
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -16,9 +16,8 @@ from cowork.capability_tokens import CapabilityPurpose, HashConflict, LaunchClos
 from cowork.coding import anthropic_access
 from cowork.common.settings.runtime_credential import missing_minds_key_message
 from cowork.factory.contract import HOSTED_HARNESSES, LAUNCH_SEQ_HEADER
-from cowork.factory.events import Harness, SessionLaunchingData
 from cowork.factory.models import FactoryEventRow
-from cowork.factory.session_launches import LaunchSequenceError, launch_for_sequence
+from cowork.factory.session_launches import LaunchSequenceError, launch_for_sequence, launch_scope
 from cowork.factory.write_path import read_transaction, writer_lock
 
 SHA256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9A-Fa-f]{64}$")]
@@ -91,12 +90,7 @@ def _session_scope(*, db_uri: str, session_id: str, expected_seq: int | None) ->
     # Only the desktop's launcher registers hashes via HTTP. Engine tokens are minted in process.
     if row.harness not in HOSTED_HARNESSES:
         raise HTTPException(status_code=403, detail="session is not hosted")
-    launch = SessionLaunchingData.model_validate(row.data)
-    return SessionScope(
-        db_uri=db_uri, user_id=row.user_id, project_id=row.project_id, work_item_id=row.work_item_id,
-        harness=cast(Harness, row.harness), flow_agent=launch.flow_agent, launch_mode=launch.launch_mode,
-        launch_seq=row.seq,
-    )
+    return launch_scope(db_uri=db_uri, launch=row)
 
 
 @router.put("/sessions/{session_id}/tokens", status_code=204)

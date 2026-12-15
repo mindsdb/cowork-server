@@ -35,6 +35,7 @@ from cowork.db.migrations import INITIAL_REVISION, _alembic_config, run_schema_m
 from cowork.db.session import get_engine
 from cowork.dev_setup import run_dev_setup
 from cowork.factory import events as ev
+from cowork.factory.claude_proxy_usage import record_proxy_reach
 from cowork.factory import measurement_rollup_tables as rollup_tables
 from cowork.factory import records_delete, session_end, snapshot, write_path
 from cowork.factory import start as factory_start
@@ -531,6 +532,19 @@ def test_only_a_claude_code_agents_seeded_record_opens_on_the_conversation_it_ke
     assert [conversation.opened_by for conversation in read_conversations(
         db_uri=store.db_uri, session_id="build",
     )] == openers
+
+
+def test_delete_all_again_removes_a_proxy_visit_since_the_open_launch_was_reseeded(store, factory_work_item_project):
+    item = _item(store=store, project=factory_work_item_project)
+    _launch(store=store, item=item, session_id="hosted", agent="build", harness="claude_code",
+            first=True, launch_mode="mindshub")
+    [(seq,)] = store.rows(sql="SELECT seq FROM factory_events WHERE session_id='hosted' AND kind='session.launching'")
+    for _ in range(2):
+        assert record_proxy_reach(db_uri=store.db_uri, session_id="hosted", identity=("owner", "team"),
+                                  origin="https://gateway.test", key_digest="fixture-digest", launch_seq=seq)
+        delete_all_records(db_uri=store.db_uri, user_id=OWNER)
+        assert store.rows(sql="SELECT claude_proxy_account, claude_proxy_org, claude_proxy_origin, claude_proxy_key_digest "
+                              "FROM factory_mindshub_reads WHERE session_id='hosted'") == [(None, None, None, None)]
 
 
 def _counted_reseeds(*, monkeypatch) -> list[str]:
@@ -1433,8 +1447,8 @@ def test_another_stores_marker_removes_its_claude_code_agents_snapshots_from_its
 
 def _one_revision_behind(*, store: FactoryHome, lineage: str) -> None:
     """Take the store's ``lineage``, the app's chain or the factory's, back by its head revision, as an earlier
-    build left a store that a later build added a revision to. A head that joins two lines changes no table, so
-    the store then stands at the two revisions it joins."""
+    build left a store that a later build added a revision to. Downgrading a join leaves its parents as heads
+    and undoes any schema or data changes made by the join."""
     config = _alembic_config(store.db_uri) if lineage == "app" else factory_alembic_config()
     engine = migration_engine(db_uri=store.db_uri)
     try:
@@ -1447,7 +1461,8 @@ def _one_revision_behind(*, store: FactoryHome, lineage: str) -> None:
             head = heads[-1]
             joined = script.get_revision(head).down_revision
             if isinstance(joined, tuple):
-                command.stamp(config, [*heads[:-1], *joined], purge=True)
+                # "-1" is ambiguous at a merge point. Target either parent on this branch.
+                command.downgrade(config, f"{head}@{joined[0]}")
             elif len(heads) == 1:
                 command.downgrade(config, "-1")
             else:

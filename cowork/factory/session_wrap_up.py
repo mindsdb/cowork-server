@@ -27,6 +27,8 @@ opened it: Claude Code's agent list reports a turn's start as the user's.
 
 A Code mode engine agent has no terminal: the sidecar queues the text into its engine at the click
 (``cowork.factory.engine_wrap_up``), so its attempt starts ``ready`` and the engine runs the text as its next turn.
+An Anton agent's chat has no terminal either: once its reply ends, the sidecar claims the ready text and starts the
+chat's next turn on it in this process (``cowork.factory.anton_wrap_up``).
 """
 
 from __future__ import annotations
@@ -35,11 +37,12 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
+from cowork.factory.models import FactoryEventRow, FactorySessionRow
+from cowork.factory.write_path import read_transaction
 
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from cowork.factory.models import FactoryEventRow
     from cowork.factory.session_state import LineArguments, LineCode, SessionProjection, WrapUpCause
     from cowork.factory.session_stops import StopAttempt, StopPhase
 
@@ -126,6 +129,24 @@ def _phase(*, attempt: StopAttempt, phase: StopPhase, at: datetime, **changes) -
     return attempt.model_copy(update={"phase": phase, "phase_at": at, "retry": False, **changes})
 
 
+def is_current(*, row: SessionProjection, attempt_id: str | None) -> bool:
+    """Whether ``attempt_id`` is still ``row``'s Stop wrap-up, so the text the sidecar gives for it may run and the
+    turn it opens is the wrap-up's. A turn that names no attempt is never the wrap-up's."""
+    attempt = row.stop_attempt
+    return attempt is not None and attempt.how == "wrap_up" and attempt.id == attempt_id
+
+
+def current_wrap_up(*, db_uri: str, session_id: str, attempt_id: str) -> SessionProjection | None:
+    """The agent's row while ``attempt_id`` is still its Stop wrap-up (``is_current``), read in a transaction of its
+    own; None once a Stop now replaced the wrap-up, or the agent ended or has no row."""
+    from cowork.factory.session_state import SessionProjection
+
+    with read_transaction(db_uri=db_uri) as reader:
+        stored = reader.get(FactorySessionRow, session_id)
+        row = None if stored is None else SessionProjection.model_validate(stored.projection)
+    return row if row is not None and is_current(row=row, attempt_id=attempt_id) else None
+
+
 def claimable(*, attempt: StopAttempt, at: datetime) -> bool:
     """Whether desktop main may claim the ready wrap-up ``attempt`` at ``at``: not while it waits
     ``WRAP_UP_RETRY_AFTER`` after a receipt that typed nothing."""
@@ -153,11 +174,18 @@ def request(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtte
 def replace_for_stop_now(*, row: SessionProjection) -> SessionProjection:
     """Drop the wrap-up so a Stop now starts its own attempt. With no turn open, the row reads idle, so the claim
     stops it at once; with a turn open, or about to open on the text desktop main types, Stop now's key interrupts
-    it. A claimed grant types nothing once Stop now replaces it, since its ``authorized`` receipt is then stale."""
+    it. A claimed grant types nothing once Stop now replaces it, since its ``authorized`` receipt is then stale.
+
+    An Anton agent's ``authorized`` grant opens no turn once Stop now replaces it: the sidecar reads the attempt
+    again before it starts the turn, and cancels a turn that starts after the replacement
+    (``cowork.factory.anton_wrap_up``). So that row reads idle too, and Stop now names no ended run."""
     attempt = row.stop_attempt
     state = row.state
     if row.state == "stopping":
-        runs = attempt is not None and (attempt.turn_open or attempt.phase in _TURN_ABOUT_TO_OPEN)
+        about_to_open = attempt is not None and attempt.phase in _TURN_ABOUT_TO_OPEN and not (
+            row.harness == "anton" and attempt.phase == "authorized"
+        )
+        runs = attempt is not None and (attempt.turn_open or about_to_open)
         state = "working" if runs else "idle"
     return row.model_copy(update={
         "state": state, "stop_attempt": None, "stop_pending": None, "action_code": None,

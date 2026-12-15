@@ -229,7 +229,9 @@ class FactoryEventRow(FactoryModel, table=True):
     source_event_id: str | None = Field(default=None, max_length=512)
     prompt_id: str | None = Field(default=None, max_length=255)
     data: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
-    #: Work item fields the stream could only preview. NULL predates the marker or belongs to another kind.
+    #: Work item fields the stream could only preview, or the fields of a ``turn.started``, ``turn.ended`` or
+    #: ``tool.used`` that a bound cut (``event_stream._CUT_FIELDS``). NULL predates the marker or belongs to
+    #: another kind.
     partial_fields: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
 
 
@@ -339,6 +341,7 @@ class AskRow(FactoryModel, table=True):
     rules: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     messages_unchecked: bool
     memory_change: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
+    draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     proposal: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
     handoff: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     changes: list[dict[str, Any]] = Field(sa_type=sa.JSON)
@@ -1089,6 +1092,30 @@ class PendingMeasurement(FactoryModel, table=True):
     payload: dict[str, Any] = Field(sa_type=sa.JSON)
 
 
+class FactoryInboxReadState(FactoryModel, table=True):
+    """One user's read state for one Inbox entry, a work item: whether it is New, and its one line.
+
+    ``cowork.factory.inbox_new`` marks an entry when an event on its list
+    changes what the user must do or know, and the window's open moves
+    ``last_read_seq`` past the mark. The entry is New while ``marked_seq`` is
+    above ``last_read_seq``.
+    """
+
+    __tablename__ = "factory_inbox_read_state"
+
+    user_id: str = Field(primary_key=True)
+    #: The work item's ID; the coordinator's own cards keep no read state.
+    entry_key: str = Field(primary_key=True, foreign_key="factory_work_items.id", ondelete="CASCADE")
+    #: The stream seq through which the user last opened the entry.
+    last_read_seq: int = 0
+    #: The seq of the newest event that marked the entry New; it also orders In progress.
+    marked_seq: int = 0
+    #: The New line's code, such as ``ask.permission.command``, which the window renders with its values.
+    unread_reason: str | None = None
+    #: The New line's values, such as the agent and the command (``inbox_new.NewLineParams``).
+    unread_params: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+
+
 class FactoryMindshubRead(FactoryModel, table=True):
     """When an agent's MindsHub total is next read, and what its last read covered.
 
@@ -1102,6 +1129,15 @@ class FactoryMindshubRead(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_mindshub_reads_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),)
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    #: The first authenticated Claude Messages request through the local proxy pins its billing identity.
+    claude_proxy_launch_seq: int | None = None
+    claude_proxy_account: str | None = None
+    claude_proxy_org: str | None = None
+    claude_proxy_origin: str | None = None
+    #: Saved keys may bill a different organization than the sign-in. Turn keys rotate, so keep no digest for them.
+    claude_proxy_key_digest: str | None = None
+    #: Gateway session for the active payer. A records deletion reserves a fresh ID for the next call.
+    claude_usage_id: str | None = None
     #: When the next read may run; NULL while no read waits.
     due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     #: Grows with each mark, so a read that a later mark overtook stores nothing
@@ -1115,6 +1151,26 @@ class FactoryMindshubRead(FactoryModel, table=True):
     #: The session record's ``last_activity_at`` as the last completed read saw
     #: it; NULL before the first, and after a failed read runs out of tries.
     read_activity_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+
+
+class FactoryClaudeUsagePeriod(FactoryModel, table=True):
+    """Usage for one payer within the lifetime of the retained records."""
+
+    __tablename__ = "factory_claude_usage_periods"
+    gateway_id: str = Field(primary_key=True)
+    session_id: str = Field(index=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    account: str
+    org: str
+    origin: str
+    key_digest: str | None = None
+    legacy_digest: bool = False
+    #: Both flags false marks an unmeasurable pre-upgrade lifetime that crosses a records delete.
+    needs_read: bool = True
+    covered: bool = False
+    exhausted_seq: int | None = None
+    usd_micros: int | None = None
+    unpriced_requests: int | None = None
+    truncated: bool | None = None
 
 
 class UnclaimedWork(FactoryModel, table=True):

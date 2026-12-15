@@ -155,15 +155,63 @@ async def test_a_json_reply_past_the_window_still_records_its_top_level_model(mo
         # The top-level model sits past the window, behind a nested one that must not count.
         {"type": "message", "content": [{"type": "tool_use", "input": {"model": "nested"}},
                                         {"type": "text", "text": filler}], "model": "late"},
+        {"model": "invalid", "type": "error", "description": filler},
     ])
     ids = []
     async with gateway(monkeypatch, lambda _: httpx.Response(200, json=next(replies))):
-        for _ in range(2):
+        for _ in range(3):
             response = await forward()
             ids.append(response.headers["request-id"])
             assert len(b"".join([chunk async for chunk in response.body_iterator])) > proxy._MAX_METADATA
     assert proxy.served_model(task_id="task-1", request_id=ids[0]) == "served-large"
     assert proxy.served_model(task_id="task-1", request_id=ids[1]) is None
+    assert proxy.served_model(task_id="task-1", request_id=ids[2]) is None
+
+
+@pytest.mark.parametrize("buffered", [True, False])
+async def test_json_model_is_available_as_soon_as_the_client_has_the_complete_body(monkeypatch, buffered):
+    body = b'{"type":"message","model":"served-json"}'
+    headers = {"content-type": "application/json", "content-length": str(len(body))}
+    if buffered:
+        upstream = httpx.Response(200, content=body, headers=headers)
+    else:
+        upstream = httpx.Response(200, stream=Chunks(body[:10], body[10:]), headers=headers)
+    async with gateway(monkeypatch, lambda _: upstream):
+        response = await forward()
+        received = bytearray()
+        async for chunk in response.body_iterator:
+            received.extend(chunk)
+            if len(received) == len(body):
+                assert proxy.served_model(task_id="task-1", request_id=response.headers["request-id"]) == "served-json"
+        assert received == body
+
+
+async def test_json_past_the_observation_window_forwards_without_waiting_for_another_read(monkeypatch):
+    monkeypatch.setattr(proxy, "_MAX_METADATA", 64)
+    prefix = b'{"type":"message","model":"served","content":"' + b"x" * 64
+    prefix_delivered = False
+
+    class Reply(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield prefix
+            assert prefix_delivered
+            yield b'"}'
+
+    async with gateway(monkeypatch, lambda _: httpx.Response(200, stream=Reply(), headers={"content-type": "application/json"})):
+        response = await forward()
+        stream = response.body_iterator
+        assert await anext(stream) == prefix
+        assert proxy.served_model(task_id="task-1", request_id=response.headers["request-id"]) == "served"
+        prefix_delivered = True
+        assert b"".join([chunk async for chunk in stream]) == b'"}'
+
+
+@pytest.mark.parametrize("name", ["a multiline\nname", "free form text", "-invalid", "x" * 513, ""])
+async def test_request_and_reply_models_use_the_same_identifier_rule(name):
+    assert proxy.request_model(json.dumps({"model": name}).encode()) is None
+    assert not proxy._remember("task", "invalid-reply", name)
+    assert proxy._remember("task", "valid-reply", "claude-sonnet-5-5[1m]", requested_model=name)
+    assert proxy.response_models(task_id="task", request_id="valid-reply") == ("claude-sonnet-5-5[1m]", None)
 
 
 async def test_gateway_failure_returns_a_local_anthropic_error_and_never_follows_redirects(monkeypatch, caplog):

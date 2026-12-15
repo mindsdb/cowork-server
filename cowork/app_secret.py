@@ -57,7 +57,7 @@ import threading
 from collections.abc import Callable
 from typing import Annotated, TextIO
 
-from pydantic import AfterValidator, AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from cowork.common.paths import open_fd
 
@@ -86,6 +86,7 @@ HANDOFF_PROTOCOL = 2
 #: pipe off descriptor 0 and watches it when the hand-off carries
 #: ``"stdin_held_open": true`` (``_take_stdin``, ``watch_pipe``).
 STDIN_WATCH_CAPABILITY = "stdin-watch"
+CONNECTOR_SECRETS_CAPABILITY = "connector-secrets-stdin"
 #: What starts the one line the server prints when it refuses to start
 #: (cowork.cli.main, and cowork.db.migration_backup.back_up_before_migrating
 #: when the copy a migration takes first fails). The desktop finds that line
@@ -96,7 +97,7 @@ READ_TIMEOUT_SECONDS = 10.0
 
 _SECRET_SHAPE = re.compile(r"[0-9a-f]{32,128}")
 _CHALLENGE_SHAPE = re.compile(r"[0-9a-fA-F]{32,128}")
-_MAX_LINE = 4096
+_MAX_LINE = 64 * 1024
 _NO_STDIN = "no launch hand-off can arrive: the server has no stdin"
 _NOT_UTF8 = "the launch hand-off on stdin is not valid UTF-8"
 
@@ -145,6 +146,19 @@ class LaunchHandoff(BaseModel):
     #: Opt-in: an app that writes the line and then closes stdin leaves it out.
     stdin_held_open: bool = False
     minds_api_origin: Annotated[str, AfterValidator(_minds_api_origin)] = Field(default_factory=_legacy_minds_api_origin)
+
+    connector_secrets: dict[str, SecretStr] = Field(default_factory=dict, repr=False, exclude=True)
+
+    @field_validator("connector_secrets", mode="before")
+    @classmethod
+    def validate_connector_secrets(cls, values: object) -> object:
+        from cowork.common.launch_environment import DESKTOP_CONNECTOR_SECRETS
+
+        if not isinstance(values, dict) or not all(isinstance(value, str) for value in values.values()):
+            raise ValueError("expected desktop connector credentials")
+        # A newer desktop may send a connector this server predates. Drop it
+        # rather than refuse the hand-off, which would stop the server starting.
+        return {name: value for name, value in values.items() if name in DESKTOP_CONNECTOR_SECRETS}
 
 
 class LaunchHandoffError(Exception):

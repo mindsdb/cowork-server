@@ -21,9 +21,8 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
 from cowork.db.session import get_engine, sqlite_database_file
 from cowork.factory.contract import COWORK_MCP_SERVER, MCP_TOKEN_KEY, SESSION_TOKENS_FILE
-from cowork.factory.events import SessionLaunchingData
 from cowork.factory.models import FactoryEventRow
-from cowork.factory.session_launches import last_launch_state
+from cowork.factory.session_launches import last_launch_state, launch_scope
 from cowork.factory.write_path import read_transaction, writer_lock
 
 
@@ -72,13 +71,10 @@ def engine_scope(*, db_uri: str | None, session: CodingSession) -> SessionScope 
         raise RuntimeError("This Factory session has no active Codex engine launch")
     if session.project_id is not None and session.project_id != row.project_id:
         raise RuntimeError("This Factory launch belongs to another Project")
-    launch = SessionLaunchingData.model_validate(row.data)
-    if not row.work_item_id and launch.flow_agent != "coordinator":
+    scope = launch_scope(db_uri=db_uri, launch=row)
+    if not scope.work_item_id and scope.flow_agent != "coordinator":
         raise RuntimeError("This Factory launch requires a work item")
-    return SessionScope(
-        db_uri=db_uri, user_id=row.user_id, project_id=row.project_id, work_item_id=row.work_item_id,
-        harness="codex_engine", flow_agent=launch.flow_agent, launch_mode=launch.launch_mode, launch_seq=row.seq,
-    )
+    return scope
 
 
 def _write_engine_token(*, directory: PinnedDir, session_id: str, scope: SessionScope, lifetime: ExitStack) -> str:

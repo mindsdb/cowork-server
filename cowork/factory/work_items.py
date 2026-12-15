@@ -77,6 +77,10 @@ class WorkItemAlreadyStarted(ValueError):
     """A different session already started this work item."""
 
 
+class WorkItemClosed(ValueError):
+    """The work item is done, dropped or combined, so it takes no reminder."""
+
+
 def _owned_row(*, session: Session, owner_user_id: str, work_item_id: str) -> FactoryWorkItemRow:
     if canonical_work_item_id(work_item_id=work_item_id) is None:
         raise WorkItemNotFound
@@ -352,6 +356,30 @@ def _change_in_transaction(*, session: Session, owner_user_id: str, work_item_id
     if event is not None:
         append_in_transaction(session=session, event=event)
     return record
+
+
+def _snooze(until: datetime | None) -> Apply:
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        if until is not None and row.state in CLOSED_WORK_ITEM_STATES:
+            raise WorkItemClosed
+        row.snoozed_until = until
+
+    return apply
+
+
+def set_snooze(*, db_uri: str, owner_user_id: str, work_item_id: str, until: datetime | None) -> WorkItem:
+    """Remind the user about the work item at ``until``, or clear the reminder with None. A closed work item takes
+    no reminder (``WorkItemClosed``), and None always clears."""
+    return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_snooze(until))
+
+
+def set_snooze_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, until: datetime | None,
+) -> WorkItem:
+    """``set_snooze`` in the caller's write: a reminder that came due, or a new ask that brings the item back."""
+    return _change_in_transaction(
+        session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_snooze(until),
+    )
 
 
 def report_agent_step(*, session: Session, item: WorkItem, agent_step: str) -> WorkItem:
