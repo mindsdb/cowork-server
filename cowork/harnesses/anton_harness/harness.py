@@ -1962,6 +1962,7 @@ class AntonHarness:
         from .schedule_tools import build_schedule_tools
         from .share_tools import build_share_tool
         from .view_tools import build_view_tool
+        from .images_tool import AttachedImages, build_images_tool
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
@@ -2058,8 +2059,12 @@ class AntonHarness:
             schedule_tools.append(build_share_tool())
         # Looking at an artifact as the preview shows it, and the word that
         # online images are fine in Cowork (ENG-5493): for a turn in the app.
+        # The conversation's attached images, filled once they are read below
+        # (ENG-5493): add_images_to_artifact puts them in an existing artifact.
+        attached_images = AttachedImages()
         if interactive and channel_context is None:
             schedule_tools.append(build_view_tool())
+            schedule_tools.append(build_images_tool(attached_images))
         if scheduled and not interactive and disabled_connections:
             schedule_tools.append(build_blocked_connector_tool(disabled_connections))
 
@@ -2130,6 +2135,7 @@ class AntonHarness:
         attachment_rows = await _read_attachments(
             conversation, scope=current_settings_scope(), project_path=str(base),
         )
+        attached_images.fill(attachment_rows)
         if doc_tool_ctx is not None:
             # An attached image may go in a doc (copied beside it).
             doc_tool_ctx.attached_files = frozenset(
