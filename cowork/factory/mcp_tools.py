@@ -23,7 +23,9 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.change_proposals import ChangeProposalInput, ChangeRefusal, propose_change
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
-from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId
+from cowork.factory.contract import (
+    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
+)
 from cowork.factory.coordinator_suggestions import (
     WorkItemSuggestRefused, read_kind_rows, read_suggestion, store_suggestion,
 )
@@ -227,7 +229,9 @@ class WorkItemNoteAppendInput(ToolInput):
     work_item_id: str = Field(
         min_length=1, description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
     )
-    markdown: str = Field(min_length=1, description=(
+    # The page bound counts UTF-8 bytes, and each character takes at least one, so text of more characters than the
+    # bound can never fit. The model refuses it before the append takes the write lock.
+    markdown: str = Field(min_length=1, max_length=LIBRARY_MAX_BODY_BYTES, description=(
         "The Markdown to add after the description's text. Cowork adds no heading and no name, so write any heading"
         " you want it to carry. The description with your text holds up to 2 MiB of UTF-8."
     ))
@@ -512,7 +516,8 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         )
         note = {"version": page.version, "markdown": page.body_markdown}
     decisions = read_gate_decisions(db_uri=caller.scope.db_uri, item=item, session_id=caller.session_id)
-    # A draft the person sent back is in no page, so the Start work agent that runs after it reads it here.
+    # A draft the person sent back, or never answered before its agent ended, is in no page, so the Start work agent
+    # that runs after it reads it here.
     sent_back = (read_sent_back_draft(db_uri=caller.scope.db_uri, item=item)
                  if caller.scope.flow_agent == "start_work" else None)
     suggestion = read_suggestion(db_uri=caller.scope.db_uri, item=item)
@@ -887,10 +892,11 @@ WORK_ITEM_GET = Tool(
     name="work_item_get",
     description=(
         "Read your work item, or a work item in the project you coordinate. When the person sent Start work's draft"
-        " back, Start work also gets sent_back_draft: that draft, whole, and the note the person sent it back with."
-        " suggestion is the coordinator's newest work_item_suggest for it, or null. The coordinator also gets"
-        " kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start box opens its first"
-        " agent on, where a null model or effort is the harness's own."
+        " back, or an earlier Start work ended while its draft waited for their answer, Start work also gets"
+        " sent_back_draft: that draft, whole, and the note the person sent it back with, which is null for a draft"
+        " they never answered. suggestion is the coordinator's newest work_item_suggest for it, or null. The"
+        " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
+        " box opens its first agent on, where a null model or effort is the harness's own."
     ),
     input_model=WorkItemGetInput,
     allowed_agents=frozenset(get_args(FlowAgent)),

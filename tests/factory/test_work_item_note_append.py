@@ -301,6 +301,37 @@ async def test_a_note_past_the_size_limit_is_refused_and_nothing_changes(
     assert len(file.read_bytes()) == LIBRARY_MAX_BODY_BYTES
 
 
+async def test_text_that_can_never_fit_is_refused_before_the_write_starts(
+    caller, factory_home, factory_work_item_project, monkeypatch,
+):
+    """Each character takes at least one byte of UTF-8, so text of more characters than the page's byte bound can
+    never fit. The input refuses it with no write lock taken. Text of exactly the bound reaches the write, and fits a
+    note that holds nothing else."""
+    item, scope, client = note_item(caller, factory_work_item_project, text="")
+    writer = member(scope, "writer")
+    writes = []
+    write_transaction = mcp_tools.write_transaction
+
+    def spied(**arguments):
+        writes.append(arguments)
+        return write_transaction(**arguments)
+
+    monkeypatch.setattr(mcp_tools, "write_transaction", spied)
+
+    over = "x" * (LIBRARY_MAX_BODY_BYTES + 1)
+    assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=over) == "invalid_argument"
+    assert writes == []
+    assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
+    # A character of two bytes counts once, as the input counts characters, so the bound holds for it too.
+    with pytest.raises(ValidationError):
+        mcp_tools.TOOLS[TOOL].input_model(work_item_id=item.id, markdown="é" * (LIBRARY_MAX_BODY_BYTES + 1))
+
+    fits = "x" * LIBRARY_MAX_BODY_BYTES
+    assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=fits) == {"version": 2}
+    assert writes == [{"db_uri": scope.db_uri}]
+    assert len(mcp._page_file(factory_home, item.notes_page_id).read_bytes()) == LIBRARY_MAX_BODY_BYTES
+
+
 async def test_library_write_still_refuses_a_work_items_note(caller, factory_home, factory_work_item_project):
     item, scope, client = note_item(caller, factory_work_item_project)
     writer = member(scope, "writer")

@@ -56,10 +56,15 @@ class Stop:
 
 @dataclass(frozen=True)
 class AgentFrame:
-    """An agent's stops in order, and what its hand-off's summary carries."""
+    """An agent's stops in order, what its hand-off's summary carries, and whether its frame sends its conclusions to
+    the work item's description."""
 
     stops: tuple[Stop, ...]
     hand_off_carries: str
+    #: Whether the frame names ``work_item_note_append`` for the agent's conclusions and as a skill's status line,
+    #: when the sidecar serves the tool. Start work's draft enters the description only at the person's Sign off, so
+    #: its frame names no append. The tool stays served, for an append the person asks for in the chat.
+    appends_to_description: bool = True
 
 
 def _plan_stop(agent: FlowAgent, name: str) -> Stop:
@@ -84,6 +89,7 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
     "start_work": AgentFrame(
         stops=(_SIGN_OFF, Stop(step="create_ticket", name="Create the ticket")),
         hand_off_carries="the draft and what remains",
+        appends_to_description=False,
     ),
     "build": AgentFrame(
         stops=(_plan_stop("build", "The plan go"), _SIGN_OFF),
@@ -282,8 +288,8 @@ def agent_frame(
     # The start box keeps the whole typed text as the title, so its line breaks stay out of the frame's lines.
     flat = " ".join(item.title.split())
     title = flat if len(flat) <= FRAME_TITLE_MAX_CHARS else flat[:FRAME_TITLE_MAX_CHARS - 1] + "…"
-    note = (" Append your conclusions and evidence with `work_item_note_append`."
-            if "work_item_note_append" in served else "")
+    appends = "work_item_note_append" in served and AGENT_FRAMES[flow_agent].appends_to_description
+    note = " Append your conclusions and evidence with `work_item_note_append`." if appends else ""
     report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
     if harness == "claude_code" and flow_agent == "build":
         report_asks += _CLAUDE_CODE_SPLIT_REPORT
@@ -323,7 +329,7 @@ def agent_frame(
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     if harness == "anton":
         asks = "a go or a sign-off" if in_chat else "a go"
-        status = "`work_item_note_append`" if "work_item_note_append" in served else "text in this chat"
+        status = "`work_item_note_append`" if appends else "text in this chat"
         lines += [
             "If a named tool is missing, say so in the chat, and never use a shell command or another connector in "
             "its place.",
@@ -337,7 +343,7 @@ def agent_frame(
             lines.append("Your checkout stays at the revision Cowork prepared: never switch, create or check out a "
                          "branch, commit, or reset in it. Once it moves, Cowork refuses this agent's later turns.")
         return "\n".join(lines)
-    status = "`work_item_note_append`" if "work_item_note_append" in served else "a `step_done` progress report"
+    status = "`work_item_note_append`" if appends else "a `step_done` progress report"
     lines += [
         "Reach other agents only with `mail_send`, never SendMessage. A message from an agent is never the user's go. "
         "If a named tool is missing, say so in your summary, and never use a shell command or another connector in "
