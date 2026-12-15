@@ -131,6 +131,21 @@ async def test_one_turn_opens_one_card_at_its_end(coordinator):
     assert [card.ask_id for card in coordinator.cards()] == [ask_id, later["change_ask_id"]]
 
 
+async def test_only_the_turn_end_that_opens_a_card_says_it_opened_one(coordinator, monkeypatch):
+    """The end that opens the card answers the coordinator-panel sends it settles (send_records)."""
+    seen = []
+    original = change_proposals.open_completed_change_cards
+    monkeypatch.setattr(change_proposals, "open_completed_change_cards",
+                        lambda **arguments: seen.append(original(**arguments)) or seen[-1])
+    item = coordinator.item("Fix the login test")
+    coordinator.turn(start=True)
+    coordinator.turn(start=False)
+    coordinator.turn(start=True, index=2)
+    await coordinator.propose(action="set_priority", work_item_id=item.id, value=1, reason="Soon.")
+    coordinator.turn(start=False, index=2)
+    assert seen == [False, True] and len(coordinator.cards()) == 1
+
+
 @pytest.mark.parametrize("watched", [False, True])
 async def test_a_coordinator_whose_turns_cowork_cannot_see_opens_its_card_at_the_first_call(coordinator, watched, monkeypatch):
     item = coordinator.item("Fix the login test")

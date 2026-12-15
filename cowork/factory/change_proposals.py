@@ -233,16 +233,17 @@ def _prepared(*, card: Ask, launch: FactoryEventRow) -> Ask | None:
     return prepared
 
 
-def open_completed_change_cards(*, session: Session, end: FactoryEventRow) -> None:
-    """Open the change cards the turns ``end`` completes, in the event's own write."""
+def open_completed_change_cards(*, session: Session, end: FactoryEventRow) -> bool:
+    """Open the change cards the turns ``end`` completes, in the event's own write. True when it opened one,
+    which answers the coordinator-panel sends that end settles (``send_records.settle_records_at_turn_end``)."""
     # Most ends are other agents' and hold no draft, so look for one before reading the launch.
     if end.session_id is None or session.exec(select(FactoryChangeTurn.turn_seq).where(
         FactoryChangeTurn.session_id == end.session_id, func.json_array_length(FactoryChangeTurn.changes) > 0,
     ).limit(1)).first() is None:
-        return
+        return False
     completed = completed_turns(session=session, end=end, native_source=TURN_SOURCES.get(end.harness or ""))
     if completed is None:
-        return
+        return False
     launch = completed.launch
     if completed.turn is None:
         # The coordinator ended, which completes every turn of its launch.
@@ -254,6 +255,7 @@ def open_completed_change_cards(*, session: Session, end: FactoryEventRow) -> No
         drafts = [draft] if draft is not None and draft.launch_seq == launch.seq and draft.changes else []
     for draft in drafts:
         _open_draft(session=session, draft=draft, launch=launch, at=end.at)
+    return bool(drafts)
 
 
 def _open_draft(*, session: Session, draft: FactoryChangeTurn, launch: FactoryEventRow, at: datetime) -> None:

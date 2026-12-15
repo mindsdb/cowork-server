@@ -259,18 +259,19 @@ def _append(*, session: Session, event: FactoryEvent, records: RecordWrites | No
 def _project_records(session: Session, event: FactoryEvent, row: FactoryEventRow) -> None:
     from cowork.factory.measurement_writer import observe_measurement_event
 
+    opened_change_card = False
     if event.kind in {"turn.ended", "session.ended", "stopped"}:
         from cowork.factory.change_proposals import open_completed_change_cards
         from cowork.factory.rule_proposals import open_completed_rule_cards
 
         open_completed_rule_cards(session=session, end=row)
-        open_completed_change_cards(session=session, end=row)
+        opened_change_card = open_completed_change_cards(session=session, end=row)
     update_session_records(session=session, event=event, row=row)
     observe_measurement_event(session=session, event=event, row=row)
     if isinstance(event, (TurnEnded, Stopped)) or (event.kind in {"failed", "limit.reached"} and event.source == "hook"):
         from cowork.factory.tray_joins import read_drained_sends
 
-        read_drained_sends(session=session, end=event, row=row)
+        read_drained_sends(session=session, end=event, row=row, opened_change_card=opened_change_card)
     if isinstance(event, ToolUsed) and event.source == "hook":
         from cowork.factory.tray_joins import answer_sends_at_edit_step
 
