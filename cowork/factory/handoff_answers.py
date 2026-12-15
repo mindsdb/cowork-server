@@ -50,7 +50,7 @@ class FactoryPlanAnswer(BaseModel):
     decision: Literal["approve_review_edits"]
     opened_seq: int = Field(gt=0)
     #: The window sends Auto's approval, not a click's (``cowork.factory.auto_mode``).
-    by_auto: bool = Field(default=False, exclude_if=lambda value: not value)
+    by_auto: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
 
 HANDOFF_DECISIONS = (*get_args(HandoffDecision), "approve_review_edits")
@@ -65,7 +65,7 @@ class HandoffAnswer(BaseModel):
     opened_seq: Annotated[int, Field(gt=0)]
     note: AskNoteText | None = None
     #: The window sends Auto's sign-off, not a click's (``cowork.factory.auto_mode``).
-    by_auto: bool = Field(default=False, exclude_if=lambda value: not value)
+    by_auto: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class CoordinatorProposalLink(BaseModel):

@@ -126,6 +126,26 @@ def test_every_snapshot_agent_row_says_whether_its_launch_owes_the_start_line():
     assert FactoryState.model_fields["sessions"].annotation == list[SnapshotSessionRow]
 
 
+def test_every_snapshot_agent_row_says_whether_a_held_plan_approval_waits_for_its_start_again():
+    """cowork's window reads ``plan_go_held`` to start a Claude Code writer again once the agent has a held
+    approval of its plan, and the relaunch then answers ``held_plan_go`` with the line and the approval's note
+    to type. A renamed or dropped field would read as false on every row and leave the agent waiting in plan
+    mode."""
+    from cowork.factory.schemas import SnapshotSessionRow
+
+    field = SnapshotSessionRow.model_fields["plan_go_held"]
+    assert (field.annotation, field.default) == (bool, False)
+    assert field.alias is None and field.serialization_alias is None
+    assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
+    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
+    note = contract.HeldPlanGo.model_fields["note"]
+    assert (note.annotation, note.default) == (str | None, None)
+    go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)
+    assert go.model_dump() == {"permission_mode": "default", "line": "Your plan has the go. Go on to Code.", "note": None}
+    with pytest.raises(ValidationError):
+        contract.HeldPlanGo(permission_mode="plan", line=contract.PLAN_GO_LINE)
+
+
 def test_the_mirrored_tray_values():
     """The tray's routes and limits, which cowork's
     src/shared/factory-contract.ts holds under the same names."""
@@ -859,10 +879,13 @@ def test_the_relaunch_bodies():
         "tab_open", "ports", "sideload_locked", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
-        extra = ["launch_mode", "project_id", "claude_config_dir"] if model is contract.ClaudeRelaunchAnswer else []
+        extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
+    assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
@@ -1007,7 +1030,7 @@ def test_the_coordinator_values():
     ]
     assert PrepareRequest.model_fields["work_item_id"].is_required()
     assert list(HandoffStart.model_fields) == [
-        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal",
+        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal", "by_auto",
     ]
     assert list(CoordinatorProposalLink.model_fields) == ["ask_id", "opened_seq"]
 
@@ -1041,7 +1064,9 @@ def test_the_start_pick_and_engine_permission():
     assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
     with pytest.raises(ValidationError):
         AgentFolder(path=None, base_ref="main")
-    assert list(OpenAsk.model_fields)[-3:] == ["permission", "agent_folder", "claude_mindshub_skips_asks"]
+    assert list(OpenAsk.model_fields)[-5:] == [
+        "permission", "agent_folder", "claude_mindshub_skips_asks", "plan_picks", "auto",
+    ]
     legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
     own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")
     assert legacy.model_dump() == own.model_dump()

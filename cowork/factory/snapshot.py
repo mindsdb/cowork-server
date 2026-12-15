@@ -31,7 +31,7 @@ from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_answers import hook_plan
 from cowork.factory.auto_mode import auto_answer
-from cowork.factory.plan_picks import plan_picks
+from cowork.factory.plan_picks import held_approvals_in_transaction, holds_launch, plan_picks
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
     queues_inbox_answers,
@@ -459,7 +459,8 @@ def _open_asks(
             plan_picks=(
                 plan_picks(session=session, row=row) if hook_plan(row=row) and "inbox" in row.answerable_in else None
             ),
-            auto=auto_answer(session=session, row=row),
+            # One read of a Project's hosted Claude settings serves the card's mark above and Auto's answer.
+            auto=auto_answer(session=session, row=row, claude_skips_asks=settings.claude_skips_asks),
         ))
         # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
         if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):
@@ -578,6 +579,10 @@ def _read_snapshot(
         rows = read_session_rows(session=session)
         owed = start_lines_owed_in_transaction(session=session, rows=rows)
         pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
+        # Only a Claude Code agent's own plan holds a go.
+        held_gos = held_approvals_in_transaction(
+            session=session, session_ids=[row.session_id for row in rows if row.harness == "claude_code"],
+        )
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch,
             open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
@@ -587,7 +592,8 @@ def _read_snapshot(
             recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
             sessions=[
                 SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
-                                   latest_page=pages.get(row.session_id))
+                                   latest_page=pages.get(row.session_id),
+                                   plan_go_held=holds_launch(held=held_gos.get(row.session_id), launch_seq=row.launch_seq))
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),

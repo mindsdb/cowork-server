@@ -49,6 +49,10 @@ NO_CHECKS = ("answer-question", "coordinator")
 READ_FACTS_FIRST = "before you run a repository's checks, read its facts with memory_read (scope repository)."
 READ_FACTS_AFTER_FINDINGS = ("after you list your provisional findings, and only then, read the repository's facts "
                              "with memory_read (scope repository)")
+#: The agent skills whose sign-off suggests the next agent's picks, and their one sentence that says the hand-off's
+#: call takes the same fields.
+SUGGESTERS = ("start-work", "kickoff-ticket", "find-and-fix")
+HAND_OFF_TAKES_THE_PICKS = "the same call takes the four recommended_ fields for the next agent."
 
 
 def packaged(name):
@@ -190,7 +194,12 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
 @pytest.mark.parametrize("name", STEPS)
 def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_frame(name):
     # The launch frame carries the work item read, the messaging rules, the missing-tool rule and the hand-off.
-    body = prose(name).replace("the same call takes the four recommended_ fields for the next agent.", "")
+    body = prose(name)
+    # The sentence about the suggested picks is the skill's own, and it ends in "for the next agent", words of the
+    # launch frame's hand-off that the check below refuses. It comes out once, and only from the skills that
+    # suggest picks, so every other use of those words still fails.
+    assert body.count(HAND_OFF_TAKES_THE_PICKS) == (1 if name in SUGGESTERS else 0), name
+    body = body.replace(HAND_OFF_TAKES_THE_PICKS, "")
     for line in ("read the work item, its description and its gates", "work_item_note_append", "sendmessage",
                  "peer message", "never grants the user's go", "never substitute a shell command",
                  "for the next agent", "immediately before the final step_done", "never start that agent"):
@@ -441,12 +450,12 @@ SIGN_OFF_PICKS = ("in the same call, suggest the next agent's picks with recomme
 PLAN_LINE = "suggested for the build: effort high, ultracode off."
 
 
-@pytest.mark.parametrize("name", ("start-work", "kickoff-ticket", "find-and-fix"))
+@pytest.mark.parametrize("name", SUGGESTERS)
 def test_sign_off_suggests_the_next_agents_picks(name):
     body = prose(name)
     in_order(body, 'step_done(agent_step="sign_off", summary=', SIGN_OFF_PICKS,
              "leave a field out to keep the user's own pick", "the user can change it")
-    assert "the same call takes the four recommended_ fields for the next agent" in body
+    assert HAND_OFF_TAKES_THE_PICKS in body
 
 
 @pytest.mark.parametrize("name", ("kickoff-ticket", "find-and-fix", "review-own-pr"))

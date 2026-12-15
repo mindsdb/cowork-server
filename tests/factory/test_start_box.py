@@ -208,14 +208,17 @@ async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(
         assert (retried.status_code, retried.json()["model"]) == (200, "sonnet")
 
 
-@pytest.mark.parametrize(("kind", "source", "model", "effort"), [
-    ("docs", "kind_of_work_table", "claude-sonnet-5-5", "low"),
-    ("general", "harness_default", None, None),
-    ("general", "user_default", "claude-sonnet-5-5", "high"),
+@pytest.mark.parametrize(("kind", "source", "model", "effort", "starts_in"), [
+    # The Docs row ships in Auto and General's in Manual.
+    ("docs", "kind_of_work_table", "claude-sonnet-5-5", "low", "auto"),
+    ("general", "harness_default", None, None, "manual"),
+    ("general", "user_default", "claude-sonnet-5-5", "high", "manual"),
 ])
 async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_pick(
-    api, body, factory_home, kind, source, model, effort,
+    api, body, factory_home, kind, source, model, effort, starts_in,
 ):
+    """The opening shows the picks a Start may change, and its mode reads Manual. The work item starts in its
+    kind's row's mode, which no Start picks, so the go and the launch carry that mode beside the final pick."""
     async with api as client:
         if source == "user_default":
             saved = await client.put(FACTORY_DEFAULT_PICKS_PATH + "/claude_code", headers=START,
@@ -238,13 +241,16 @@ async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_
         assert (stage.json()["opening"], stage.json()["pick"]) == (opening, {**final, "harness": "claude_code"})
         answered = next(event.data for event in _events(home=factory_home) if event.kind == "ask.answered")
         assert {key: answered[key] for key in opening} == opening
-        assert (answered["work_kind"], answered["pick"]) == (kind, {**opening["prefill"], **final})
+        assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"]).mode == starts_in
+        assert (answered["work_kind"], answered["pick"]) == (kind, {**opening["prefill"], **final, "mode": starts_in})
         session_id = str(uuid4())
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
         assert (launch.json()["model"], launch.json()["effort"], launch.json()["mode"]) == (
-            final["model"], final["effort"], "manual",
+            final["model"], final["effort"], starts_in,
         )
+        # The launch leaves the work item in the mode it started in.
+        assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"]).mode == starts_in
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
     assert (record.launch.prefill.model_dump(), record.launch.prefill_source) == (opening["prefill"], source)
     assert record.launch.launched.model_dump() == answered["pick"]

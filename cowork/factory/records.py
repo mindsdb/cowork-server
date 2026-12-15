@@ -37,6 +37,7 @@ from cowork.factory.events import (
     PrefillSource,
     SessionLaunching,
     SessionLaunchingData,
+    SuggestedModelEffort,
 )
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import FindingCounts, InterventionKind, PullRequestId, RequestInput
@@ -215,7 +216,7 @@ def launch_pick(
     approved: HarnessPick | None = None,
     prefill: HarnessPick | None = None,
     prefill_source: PrefillSource = "harness_default",
-    recommended: ModelEffort | None = None,
+    recommended: SuggestedModelEffort | None = None,
     recommended_ultracode: bool | None = None,
     recommended_harness: Harness | None = None,
     agent_suggested: bool = False,

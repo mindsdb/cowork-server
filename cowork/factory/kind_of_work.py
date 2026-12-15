@@ -206,7 +206,8 @@ def resolve_start_prefill(
     )
     for row in reversed(rows):
         if available(row):
-            # Settings retains the kind's starting mode. The current first-agent go is always Manual.
+            # The opening holds the picks a Start may change, and the mode is none of them, so it reads Manual
+            # here. A new work item starts in the row's mode (``starting_mode``), and its go carries that mode.
             pick = HarnessPick.model_validate({**row.model_dump(), "mode": "manual"})
             return StartPrefill(prefill=pick, prefill_source="kind_of_work_table")
 

@@ -167,11 +167,13 @@ def test_a_codex_tab_start_pick_refuses_claude_and_engine_settings(change):
         FactoryStartPick(**{"model": None, "effort": "high", "ultracode": False, "harness": "codex_tab", **change})
 
 
-def test_a_codex_tab_start_records_a_go_with_no_launch_mode_or_permission_flag():
+@pytest.mark.parametrize("mode", ["manual", "auto"])
+def test_a_codex_tab_start_records_a_go_with_no_launch_mode_or_permission_flag(mode):
     pick = FactoryStartPick(model=None, effort="ultra", ultracode=False, harness="codex_tab", ask_first=True)
-    go = pick.go_pick(flow_agent="start_work")
-    assert (go.harness, go.launch_mode, go.permission_mode, go.ask_first, go.effort) == (
-        "codex_tab", None, None, True, "ultra",
+    # The go's mode is the work item's, which the start passes in and never picks.
+    go = pick.go_pick(flow_agent="start_work", mode=mode)
+    assert (go.harness, go.launch_mode, go.permission_mode, go.ask_first, go.effort, go.mode) == (
+        "codex_tab", None, None, True, "ultra", mode,
     )
 
 

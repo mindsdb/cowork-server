@@ -1679,6 +1679,9 @@ class HeldPlanGo(BaseModel):
     permission_mode: Literal["default", "acceptEdits"]
     #: The first prompt the window types once the process is ready.
     line: str
+    #: The note the user wrote on the approval, which the window types after ``line`` and a blank line, in the
+    #: same prompt. None when the approval carried none.
+    note: str | None = None
 
 
 class ClaudeRelaunchAnswer(RelaunchAnswerFields):
@@ -1710,8 +1713,10 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     #: The last mode a hook reported; None when it is not a ``--permission-mode`` value.
     permission_mode: PermissionModeFlag | None
     #: Set when this start carries out a held approval of the agent's plan: the process starts in its
-    #: ``permission_mode``, whatever the two fields above say, and the window types its ``line`` once the
-    #: process is ready. Left out otherwise.
+    #: ``permission_mode``, whatever the two fields above say, and the window types its ``line``, then its
+    #: ``note``, once the process is ready. The go belongs to the plan ask, so every relaunch that resumes the
+    #: plan's conversation carries it until a prompt starts a turn in a launch after the plan's: a Resume
+    #: after a start again that failed carries it too. Left out otherwise.
     held_plan_go: HeldPlanGo | None = Field(default=None, exclude_if=lambda value: value is None)
     start_line: None = None
     trust_step: Literal[False] = False

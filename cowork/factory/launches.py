@@ -76,13 +76,13 @@ from cowork.factory.coordinator_successors import AbandonedReplacement, replacem
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     HarnessPick,
-    ModelEffort,
     PrefillSource,
     ReasonData,
     SessionEnded,
     SessionLaunching,
     SessionLaunchingData,
     StartedBy,
+    SuggestedModelEffort,
 )
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_agent, is_original_opening, reopen_for_kind
@@ -422,7 +422,7 @@ def _session_has_launched(*, session: Session, session_id: str) -> bool:
 
 
 class _Recommended(TypedDict):
-    recommended: ModelEffort | None
+    recommended: SuggestedModelEffort | None
     recommended_ultracode: bool | None
     recommended_harness: Harness | None
     agent_suggested: bool
@@ -438,7 +438,7 @@ def _recommended(*, proposal: Proposal | None) -> _Recommended:
     )):
         return _Recommended(recommended=None, recommended_ultracode=None, recommended_harness=None, agent_suggested=False)
     return _Recommended(
-        recommended=ModelEffort(model=proposal.recommended_model, effort=proposal.recommended_effort),
+        recommended=SuggestedModelEffort(model=proposal.recommended_model, effort=proposal.recommended_effort),
         recommended_ultracode=proposal.recommended_ultracode, recommended_harness=proposal.recommended_harness,
         agent_suggested=proposal.suggested_by is not None,
     )
@@ -470,7 +470,9 @@ def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
     if row.note_continuation is not None and flow_agent == "coordinator":
         return "user"
     if row.handoff is not None:
-        # Auto never launches a hand-off's go (``approved_launch``), and only a click is the user's.
+        # The go of an ask the window opened is the user's start only when a click recorded it. Auto records
+        # a go only on an ask an agent's hand-off opened, and that go launches while the work item stays in
+        # Auto and its agent runs on MindsHub (``approved_launch``), as the flow's own next step.
         return "user" if row.source == "window" and row.go_by == "click" else "flow_step"
     proposal = proposal_of(row=row)
     if proposal is not None and proposal.proposed_by_session_id is not None:
@@ -553,7 +555,8 @@ class CheckoutChanged(GoRefused):
 
 
 class PermissionChanged(GoRefused):
-    """An unused go needs a fresh card showing the current permissions."""
+    """An unused go needs a fresh card: one that shows the current permissions, or one that waits for the user's
+    own Start because Auto's go no longer stands (``reopen_changed_permission``)."""
 
     def __init__(self, opened_seq: int, *, detail: GoRefusal = "go_changed"):
         super().__init__(status_code=409, detail=detail)
@@ -582,19 +585,41 @@ def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> No
     notifier_for(db_uri=db_uri).publish()
 
 
+#: Why a next-agent ask opened again: Auto recorded its go, and the work item went back to Manual before the
+#: go launched. The card names no reason for it, and Auto leaves an ask that opened again to the user.
+GO_MODE_CHANGED = "mode_changed"
+
+
+def _auto_go_left_auto(*, session: Session, row: AskRow) -> bool:
+    """Whether ``row``'s go is one Auto recorded for a work item that is no longer in Auto. The person took
+    the work item back, so the start is theirs to click."""
+    if row.go_by != "auto" or row.work_item_id is None:
+        return False
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        return False
+    return item.mode != "auto"
+
+
 def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
-    """Give an unused go whose Code Project's permission mode changed a fresh card, which shows the current
-    mode, so the user's next click binds that one."""
+    """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
+    then: a go whose Code Project's permission mode changed, and a go Auto recorded for a work item that went
+    back to Manual. Each is read again here, in the write."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
                 or row.go_pick is None or row.launch_session_id is not None):
             return
         pick = GoPick.model_validate(row.go_pick)
-        if (engine_go_holds(session=db, project_id=row.project_id, pick=pick)
+        if _auto_go_left_auto(session=db, row=row):
+            reason = GO_MODE_CHANGED
+        elif (engine_go_holds(session=db, project_id=row.project_id, pick=pick)
                 and not (row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick))):
             return
-        reopen_launch_ask(session=db, row=row, reason="permission_changed")
+        else:
+            reason = "permission_changed"
+        reopen_launch_ask(session=db, row=row, reason=reason)
     notifier_for(db_uri=db_uri).publish()
 
 
@@ -641,6 +666,9 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
             raise GoRefused(status_code=404, detail="work_item_not_found") from None
         if work_item.project_id != row.project_id:
             raise GoRefused(status_code=404, detail="work_item_not_found")
+    # Auto's go stands only while the work item is in Auto. Its card opens again for the user's own Start.
+    if _auto_go_left_auto(session=session, row=row):
+        raise PermissionChanged(row.opened_seq)
 
     if row.handoff is not None:
         from cowork.factory.handoffs import approved_start_draft, current_flow_session

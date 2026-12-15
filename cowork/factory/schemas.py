@@ -173,6 +173,18 @@ class SnapshotSessionRow(SessionRow):
     #: on every row of a snapshot read with no owner. cowork shows it on an
     #: Anton agent's row.
     latest_page: LatestPage | None
+    #: An approval of the agent's own plan holds the process of the launch
+    #: ``launch_seq`` names (``plan_picks.holds_launch``): the newest plan ask
+    #: the agent opened since that launch closed as answered with a held
+    #: approval. The window ends that process and starts the agent again when it
+    #: reads true here, and the relaunch answers ``held_plan_go``. False once a
+    #: later launch is on record, so no process that carries the go is ended for
+    #: it, when the hold was discarded or the terminal's answer won, and on
+    #: every other row. A start again that failed leaves the row false while the
+    #: agent's next relaunch still answers ``held_plan_go``
+    #: (``contract.ClaudeRelaunchAnswer``).
+    #: Mirrored in cowork's src/shared/factory-contract.ts.
+    plan_go_held: bool = False
 
 
 class SessionCost(BaseModel):

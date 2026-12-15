@@ -210,15 +210,25 @@ def hook_plan_ask(*, db_uri: str, ask_id: str) -> bool:
 TerminalState = Literal["answered", "answered_in_tab", "withdrawn", "expired"]
 
 
-def _discard_unconfirmed_answer(*, row: AskRow) -> None:
+def _discard_unconfirmed_answer(*, session: Session, row: AskRow) -> None:
+    """Forget the answer the window sent ``row``, which its agent never confirmed, in the caller's write: the
+    ask closes another way or goes back to its tab. An answer Auto gave is in its work item's decision log
+    already, so the log gets the line that says the agent did not receive it, in the same write."""
+    if row.answered_in == "auto" and row.work_item_id is not None:
+        from cowork.factory.auto_mode import log_auto_undelivered_in_transaction
+
+        log_auto_undelivered_in_transaction(session=session, row=row)
     row.decision = None
     row.answered_in = None
     row.answer_chars = None
     row.answer_text = None
     if (row.hook_match or {}).get("held"):
-        # The approval that held the agent in plan mode is gone, so a later answer reads as itself again.
-        # A new value, since SQLAlchemy does not see a change made inside a JSON column's value.
-        row.hook_match = {**row.hook_match, "held": False}
+        # The approval that held the agent in plan mode is gone, with the note it carried and the rows it asked
+        # for, which were never saved as the agent's picks. A later answer reads as itself again. A new value,
+        # since SQLAlchemy does not see a change made inside a JSON column's value.
+        row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(
+            update={"held": False, "held_note": None, "held_restart": None},
+        ).model_dump(mode="json")
 
 
 def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState, reason: str = "", source: EventSource,
@@ -246,7 +256,11 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
         # The prepared label can be replayed without any grant or form contents.
         receipt.update(display_kind=row.kind, display_summary=row.summary)
     if state != "answered":
-        _discard_unconfirmed_answer(row=row)
+        _discard_unconfirmed_answer(session=session, row=row)
+    elif (row.hook_match or {}).get("held"):
+        # The agent has the held approval of its plan, so the rows it asked for become the agent's picks.
+        from cowork.factory.plan_picks import save_held_picks_in_transaction
+        save_held_picks_in_transaction(session=session, row=row)
     if state == "answered_in_tab":
         row.answer_chars = answer_chars_in_tab
         row.decision = decision_in_tab
@@ -280,7 +294,7 @@ def tab_only_in_transaction(*, session: Session, row: AskRow) -> None:
     """Leave the ask open for its Terminal only, and forget any answer the window sent, in the caller's write."""
     row.answerable_in = ["tab"]
     row.sent_at = None
-    _discard_unconfirmed_answer(row=row)
+    _discard_unconfirmed_answer(session=session, row=row)
     session.add(row)
 
 
@@ -840,7 +854,9 @@ class AskBroker:
         if isinstance(validated.body, PlanAnswer) and validated.body.restart is not None:
             from cowork.factory.plan_picks import hold_plan_go_in_transaction
 
-            hold_plan_go_in_transaction(session=session, row=row, restart=validated.body.restart)
+            hold_plan_go_in_transaction(
+                session=session, row=row, restart=validated.body.restart, note=validated.body.note,
+            )
         row.decision = validated.decision
         row.answered_in = "auto" if by_auto else None
         row.answer_chars = validated.answer_chars
@@ -910,7 +926,7 @@ class AskBroker:
                 return ask_from_row(row=published)
             if reservation.hold is None:
                 if reservation.auto_log_page_id is not None:
-                    self._publish_auto_log(ask_id=ask_id, page_id=reservation.auto_log_page_id, delivered=True)
+                    self._publish_auto_log(page_id=reservation.auto_log_page_id)
                 notifier_for(db_uri=self.db_uri).publish()
                 if _from_page(row=reservation.ask):
                     from cowork.factory.library import publish_pending_page
@@ -923,10 +939,8 @@ class AskBroker:
                 # Commit before handing the answer to the adapter. If it cannot
                 # confirm receipt, a retry sees the reservation and never resends.
                 assert reservation.body is not None
-                delivered = False
                 try:
                     reservation.hold.deliver(answer=reservation.body)
-                    delivered = True
                 except HoldLost:
                     self.release(ask_id=ask_id)
                     raise _lost() from None
@@ -940,21 +954,16 @@ class AskBroker:
                     self._record_delivery(ask_id=ask_id)
                 finally:
                     if reservation.auto_log_page_id is not None:
-                        self._publish_auto_log(ask_id=ask_id, page_id=reservation.auto_log_page_id, delivered=delivered)
+                        self._publish_auto_log(page_id=reservation.auto_log_page_id)
                     notifier_for(db_uri=self.db_uri).publish_state_change()
             return reservation.ask
 
-    def _publish_auto_log(self, *, ask_id: str, page_id: str, delivered: bool) -> None:
-        """Publish the line Auto's answer wrote into its work item's decision log in the answer's own write.
-        An answer that did not reach the agent gets a second line that says so."""
-        from cowork.factory.auto_mode import log_auto_undelivered_in_transaction
+    def _publish_auto_log(self, *, page_id: str) -> None:
+        """Publish the lines Auto's answer wrote into its work item's decision log: the answer's own, in the
+        write that reserved it, and for an answer that did not reach the agent the line that says so, in the
+        write that discarded it (``_discard_unconfirmed_answer``)."""
         from cowork.factory.library import publish_pending_page
 
-        if not delivered:
-            with write_transaction(db_uri=self.db_uri) as db:
-                row = db.get(AskRow, ask_id)
-                if row is not None:
-                    log_auto_undelivered_in_transaction(session=db, row=row)
         publish_pending_page(db_uri=self.db_uri, page_id=page_id)
 
     def _record_delivery(self, *, ask_id: str) -> None:
@@ -975,7 +984,7 @@ class AskBroker:
             row = _require_row(session=db, ask_id=ask_id)
             if row.state == "open":
                 row.sent_at = None
-                _discard_unconfirmed_answer(row=row)
+                _discard_unconfirmed_answer(session=db, row=row)
                 db.add(row)
 
     def settle_deadlines(self, *, ask_ids: list[str], now: datetime) -> None:

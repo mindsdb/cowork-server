@@ -54,6 +54,7 @@ KINDED = tuple((kind, agent) for kind, agent in REACHED if kind is not None)
 KINDED_SIGNS_OFF = tuple((kind, agent) for kind, agent in KINDED if agent in SIGNS_OFF)
 NO_KIND = ((None, "start_work"),)
 OTHER = other_kind
+NOT_PR_FIX = tuple(kind for kind in KINDS if kind != PR_FIX)
 
 
 class ExpectedChange(BaseModel):
@@ -199,15 +200,37 @@ GROUPS: list[ExpectedChange] = [
     # The kind PATCH.
     ExpectedChange(
         reason="New allow: the base refused a Start request with no kind; at the head the draft exists and takes the "
-               "PATCH, also once dropped, which Reopen returns to a Draft, and once dropped and reopened.",
+               "PATCH, a null kind that changes nothing too, also once dropped, which Reopen returns to a Draft, and "
+               "once dropped and reopened.",
         cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
-               for cell in _patch(state, [None], lambda kind: ("general", "pr_review", "title"))],
+               for cell in _patch(state, [None], lambda kind: ("general", "pr_review", "title", "null"))],
+    ),
+    # The null kind, which the Undo of a coordinator's kind change sends. The base refused it on every work item
+    # as an invalid request (request_invalid, 422).
+    ExpectedChange(
+        reason="New allow, from the PATCH's null kind, which the base lacks: the head clears the kind of a work item "
+               "no agent has started, a Draft, also once dropped, and once dropped and reopened, and the Draft's "
+               "first start then opens with no kind.",
+        cells=[cell for state in ("draft", "closed_draft", "draft_started", "closed_draft_started",
+                                  "reopened_draft_started")
+               for cell in _patch(state, NOT_PR_FIX, lambda kind: ("null",))],
     ),
     ExpectedChange(
-        reason="Refusal moved: the base refused the Start request with no kind; the head refuses the null kind, as "
-               "on every draft (request_invalid).",
-        cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
+        reason="New allow that changes nothing, from the PATCH's null kind: a work item with no kind takes null and "
+               "keeps no kind, as a Draft, started, dropped or closed.",
+        cells=[cell for state in ("draft", "closed_draft", "start_work_no_kind", "closed_no_kind")
                for cell in _patch(state, [None], lambda kind: ("null",))],
+    ),
+    ExpectedChange(
+        reason="Refusal moved, from the PATCH's null kind: the head refuses to clear a kind that is fixed, or that "
+               "an agent's start came after (work_kind_fixed, 409): Fix my PR's on a Draft, a started work item's, "
+               "and Start work's pick once it signed off, each also closed or reopened.",
+        cells=[*(cell for state in ("draft", "closed_draft") for cell in _patch(state, [PR_FIX], lambda kind: ("null",))),
+               *(cell for state in ("start_work_fixed", "closed_fixed", "reopened_fixed")
+                 for cell in _patch(state, KINDS, lambda kind: ("null",))),
+               *(cell for state in ("pick_signed_off", "pick_next_waiting", "closed_pick", "reopened_pick",
+                                    "kind_next_started")
+                 for cell in _patch(state, PICKABLE, lambda kind: ("null",)))],
     ),
     ExpectedChange(
         reason="Refusal moved: the base refused the Start request with no kind; the head refuses the Change to Fix my "
@@ -243,7 +266,7 @@ GROUPS: list[ExpectedChange] = [
     ),
     ExpectedChange(
         reason="State: the head fixed the pick when the agent after Start work started; a PATCH that changes no kind, "
-               "or a Change to Fix my PR that both refuse, keeps it fixed.",
+               "or a Change to Fix my PR or to no kind that both refuse, keeps it fixed.",
         cells=[*_patch("pick_next_started", PICKABLE, lambda kind: (kind, PR_FIX, "null", "title")),
                *_patch("pick_answer_started", ["general"], lambda kind: (kind, PR_FIX, "null", "title"))],
     ),
@@ -337,7 +360,10 @@ async def test_the_head_changes_only_the_expected_cells(
 ):
     async with api as web:
         bench = Bench(caller=caller, project=factory_work_item_project, web=web, db_uri=factory_home.db_uri)
-        found = changes(BASE_OUTCOMES, await run_gate(bench, gate))
+        head = await run_gate(bench, gate)
+    # A cell that crashed ran no gate: its outcome is the bench's error, which would pass as an expected change.
+    assert [cell_id(record.cell) for record in head if any(step.step == "crash" for step in record.outcome.steps)] == []
+    found = changes(BASE_OUTCOMES, head)
     changed = {cell_id(change.cell) for change in found}
     expected = {cell for cell in EXPECTED if cell.startswith(f"{gate}:")}
     assert (sorted(changed - expected), sorted(expected - changed)) == ([], [])
