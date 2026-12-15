@@ -1012,6 +1012,11 @@ class _AttachedFile:
     path: str
     filename: str
     staged: str = ""
+    # The file's id: the turn's `[image n]` labels name it (ENG-5498).
+    file_id: str = ""
+    # An image's web copy in the project, uniquely named and scaled for a page
+    # (FileService.stage_web_images), "" when there is none.
+    web: str = ""
 
     @property
     def usable_path(self) -> str:
@@ -1023,7 +1028,7 @@ class _AttachedFile:
         uploaded screenshot never reaches a page (ENG-5493). The project copy
         is inside the workspace, where every anton tool takes it.
         """
-        return self.staged or self.path
+        return self.web or self.staged or self.path
 
 
 def _attached_files(
@@ -1043,6 +1048,19 @@ def _attached_files(
                 "attachments: could not copy the conversation's files into its project",
                 exc_info=True, extra=log_context(conversation_id=conversation_id),
             )
+    web: dict[str, Path] = {}
+    if project_path:
+        # Pasted screenshots all arrive as `image.png`, and anton's page builder
+        # copies an attached image next to the page by its name and embeds it,
+        # with a size budget a retina screenshot can pass alone: an image's
+        # web copy is uniquely named and scaled down (ENG-5493).
+        try:
+            web = service.stage_web_images(conversation_id, project_path)
+        except Exception:
+            logger.warning(
+                "attachments: could not make web copies of the conversation's images",
+                exc_info=True, extra=log_context(conversation_id=conversation_id),
+            )
     out: list[_AttachedFile] = []
     for row in service.list_file_rows(purpose=attachment_purpose(str(conversation_id))):
         staged = ""
@@ -1053,7 +1071,14 @@ def _attached_files(
                     staged = str(copy)
             except OSError:
                 staged = ""
-        out.append(_AttachedFile(path=row.path or "", filename=row.filename, staged=staged))
+        copy = web.get(str(row.id))
+        try:
+            web_path = str(copy) if copy is not None and copy.is_file() else ""
+        except OSError:
+            web_path = ""
+        out.append(_AttachedFile(
+            path=row.path or "", filename=row.filename, staged=staged, file_id=str(row.id), web=web_path,
+        ))
     return out
 
 
@@ -1194,7 +1219,8 @@ def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation) -
     for row in rows:
         try:
             if row.usable_path and Path(row.usable_path).exists():
-                attached.append(f"  - {row.usable_path}  ({row.filename})")
+                named = f"{row.filename}, file id {row.file_id}" if row.file_id else row.filename
+                attached.append(f"  - {row.usable_path}  ({named})")
         except Exception:
             logger.warning(
                 "Skipping unresolvable attachment %r while building context for conversation %s",
@@ -1212,7 +1238,10 @@ def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation) -
         "to uploaded or reference materials, and never report them missing just "
         "because a scan of the project folder didn't list them. To put an "
         "attached image (a screenshot, a logo) into an artifact, pass its path "
-        "below, exactly as written, in generate_artifact's `attachments`:\n"
+        "below, exactly as written, in generate_artifact's `attachments`. When the "
+        "user writes [image 1], [image 2]…, the line before each image in their "
+        "message names its file id, and the file with that id below is the one "
+        "they mean:\n"
         + "\n".join(attached)
     )
 
