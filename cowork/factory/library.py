@@ -275,6 +275,43 @@ def create_project_pages_in_transaction(
     return created
 
 
+def untouched_project_page(*, session: Session, page: LibraryPageRow, at: datetime) -> bool:
+    """Whether ``page`` is one of the project's README, Context, State and
+    Log pages as Cowork first wrote it from its template
+    (``create_project_pages_in_transaction``) and nobody has changed since:
+    a listed page of one of those kinds whose file Cowork made, with no
+    writer and one version, its first, by the user. A save in the window, a
+    coordinator's save and an outside edit Cowork keeps each add a version,
+    so first an edit in its file that no check has kept yet is kept, in the
+    caller's write, as a check before a save keeps it
+    (``_keep_outside_edit_before_save``). A file Cowork can't keep as a
+    version, such as a link, may hold someone's words, so its page counts
+    as changed."""
+    if (page.kind not in PROJECT_NOTE_KINDS or page.file_origin != "cowork" or page.trashed_at is not None
+            or page.writer_session_id is not None):
+        return False
+    try:
+        _keep_outside_edit_before_save(session=session, page=page, at=at)
+    except LibraryError:
+        return False
+    if page.head_version != 1:
+        return False
+    first = session.get(PageVersionRow, (page.page_id, 1))
+    return first is not None and PageActor.model_validate(first.actor).kind == "user"
+
+
+def archive_replaced_project_page_in_transaction(*, session: Session, page: LibraryPageRow, at: datetime) -> None:
+    """Archive one of the project's untouched README, Context, State and Log
+    pages (``untouched_project_page``) in the caller's write, for the file
+    of its kind in the project's own Library folder that a listing lists as
+    that kind's page in its place. No window archives a project page
+    (``DELETABLE_KINDS``), so this is the one way one leaves the list. It is
+    the Archive the window gives a page, with its versions and its file kept
+    (``_archive_in_transaction``), so the person can Restore it, or delete
+    it for good as any archived page."""
+    _archive_in_transaction(session=session, page=page, at=at)
+
+
 def _project_page(*, session: Session, owner_user_id: str, project_id: str, kind: str) -> LibraryPageRow | None:
     """The project's page of ``kind``: its one listed page of that kind for the owner and project."""
     return session.exec(select(LibraryPageRow).where(
@@ -1341,7 +1378,11 @@ def _write_project_page(
 
     The page is the project's page of that kind, never one picked by writer,
     title or work item, and a ``page_id`` that names another page refuses
-    with ``not_your_page``. A project with no page of that kind, as for a
+    with ``not_your_page``. So does a page that a listing made from the
+    person's own file in the project's Library folder, such as a top-level
+    context.md, since no agent writes the person's file
+    (``list_folder_file_in_transaction``): the coordinator reads it and
+    leaves it as it is. A project with no page of that kind, as for a
     coordinator that started before Cowork made them, gets its missing pages
     in this write first, and the save lands on the new page's version 1, so
     it needs no ``base_version``. The page keeps its title and its empty
@@ -1388,6 +1429,9 @@ def _write_project_page(
             if page is None:
                 raise LibraryError("not_found")
         if page_id is not None and page_id != page.page_id:
+            raise LibraryError("not_your_page")
+        if page.file_origin == "folder":
+            # The person's own file in the project's Library folder, which no agent writes.
             raise LibraryError("not_your_page")
         if entry is not None:
             _keep_outside_edit_before_save(session=session, page=page, at=at)
@@ -2281,12 +2325,19 @@ def restore_page_version(
     return result
 
 
-def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bool:
+def _archive_in_transaction(*, session: Session, page: LibraryPageRow, at: datetime) -> None:
     """Archive the page and withdraw its open asks, in the caller's write."""
+    page.trashed_at = at
+    session.add(page)
+    withdraw_page_asks_in_transaction(session=session, page=page)
+
+
+def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bool:
+    """Archive the page of a kind the window may archive (``DELETABLE_KINDS``)
+    and withdraw its open asks, in the caller's write."""
     if page.kind not in DELETABLE_KINDS:
         return False
-    page.trashed_at = at
-    withdraw_page_asks_in_transaction(session=session, page=page)
+    _archive_in_transaction(session=session, page=page, at=at)
     return True
 
 
@@ -2929,7 +2980,8 @@ def _copy_modified_ns(
 
 
 def copy_pages_into_folder_in_transaction(
-    *, session: Session, project_id: str, folder: Path, store: Path, at: datetime,
+    *, session: Session, project_id: str, owner_user_id: str, folder: Path, store: Path, at: datetime,
+    replaced_kinds: frozenset[str],
 ) -> FolderCopy:
     """Copy the head of each of the project's pages into ``folder``, the
     project's new Library folder, at the page's own path, in the caller's
@@ -2941,7 +2993,15 @@ def copy_pages_into_folder_in_transaction(
     Every page of the project counts: each kind, ``note`` and ``resume``
     among them, and the archived pages. First each page's file in the
     store keeps an edit no check has kept yet as a version
-    (``_keep_store_file_edit``), so the copy writes it. Each target is then
+    (``_keep_store_file_edit``), so the copy writes it. The owner's
+    untouched README, Context, State and Log (``untouched_project_page``)
+    of each of ``replaced_kinds``, the kinds whose top-level file the folder
+    holds, are left out: the listing after the Save lists that file as the
+    kind's page and archives the untouched one in its place, so the person's
+    folder never gets a copy of a page their own file replaces. Each one
+    left out waits behind its pending marker at its head, so a Restore, or
+    a read while the listing hasn't replaced it, writes its file in the new
+    folder. Each target is then
     checked before anything is written (``_page_copy``). A regular file
     that already holds the page's head counts as copied. One that holds an
     earlier stored version of the same page is an earlier copy of the page,
@@ -2981,8 +3041,17 @@ def copy_pages_into_folder_in_transaction(
     store_files: dict[str, NamedFileSnapshot | None] = {}
     for page in pages:
         store_files[page.page_id] = _keep_store_file_edit(session=session, store=store, page=page, at=at)
+    left_out = {
+        page.page_id for page in pages
+        if page.kind in replaced_kinds and page.owner_user_id == owner_user_id
+        and untouched_project_page(session=session, page=page, at=at)
+    }
     copies = []
     for page in pages:
+        if page.page_id in left_out:
+            page.pending_version = page.head_version
+            session.add(page)
+            continue
         copy = _page_copy(
             session=session, location=folder_page_location(folder=folder, path=_stored_path(page=page)), page=page,
         )
