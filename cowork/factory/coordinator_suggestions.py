@@ -176,10 +176,12 @@ class StartRecommendation(NamedTuple):
 
 def _levels(*, session: Session, menu: FactoryModelMenu | None, harness: str, model: str | None) -> list[str]:
     """The effort levels ``harness`` takes for ``model``, lowest first: the levels the newest model menu offers the
-    model when the menu is that harness's and knows them, and otherwise the harness's own. Claude Code offers every
+    model when the menu is that harness's and lists it, none when the menu lists it with no levels (the window
+    launches it on the harness's own effort), and otherwise the harness's own. Claude Code offers every
     Claude level, a Codex engine model the levels its catalog advertises (``kind_of_work.EngineStartEfforts``), and a
     Codex tab and Anton every Codex level."""
-    if menu is not None and menu.harness == harness and model is not None and (listed := menu.efforts_of(model=model)):
+    if menu is not None and menu.harness == harness and model is not None and model in menu.ids:
+        listed = menu.efforts_of(model=model)
         return [effort for effort in _EFFORTS if effort in listed]
     if harness == "claude_code":
         return list(get_args(ClaudeStartEffort))

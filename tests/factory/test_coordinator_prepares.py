@@ -37,6 +37,7 @@ body = test_start_box.body
 OPUS = "claude-opus-5-5"
 SONNET = "claude-sonnet-5-5"
 GPT = "gpt-sol-6-1"
+CLAUDE_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 COORDINATOR = "coord-session"
 REASON = "One flaky test in one fixture: a short ticket and a short plan."
 
@@ -192,15 +193,15 @@ async def test_a_start_from_an_older_window_hashes_as_one_that_records_the_go(ap
 
 @pytest.mark.parametrize(("case", "suggestion", "sonnet_levels", "pick", "recommended", "ultracode", "took"), [
     # Small fix's row is Sonnet 5.5 at medium. Lean opens it at low, and Start on that takes the suggestion.
-    ("lean, unchanged", {"work_kind": "small_fix", "depth": "lean"}, [], {"model": SONNET, "effort": "low"},
+    ("lean, unchanged", {"work_kind": "small_fix", "depth": "lean"}, CLAUDE_LEVELS, {"model": SONNET, "effort": "low"},
      {"model": SONNET, "effort": "low"}, False, "recommendation"),
-    ("lean, model changed", {"work_kind": "small_fix", "depth": "lean"}, [], {"model": OPUS, "effort": "low"},
+    ("lean, model changed", {"work_kind": "small_fix", "depth": "lean"}, CLAUDE_LEVELS, {"model": OPUS, "effort": "low"},
      {"model": SONNET, "effort": "low"}, False, "own_pick"),
     # A suggested model with Thorough opens at the row's effort.
-    ("thorough with a model", {"model": OPUS, "depth": "thorough"}, [], {"model": OPUS, "effort": "medium"},
+    ("thorough with a model", {"model": OPUS, "depth": "thorough"}, CLAUDE_LEVELS, {"model": OPUS, "effort": "medium"},
      {"model": OPUS, "effort": "medium"}, False, "recommendation"),
     # With no depth, the box opens at the row's effort and Ultracode, which is the row itself.
-    ("no depth", {"work_kind": "small_fix"}, [], {"model": SONNET, "effort": "medium"},
+    ("no depth", {"work_kind": "small_fix"}, CLAUDE_LEVELS, {"model": SONNET, "effort": "medium"},
      {"model": SONNET, "effort": "medium"}, False, "prefill"),
     # Where the menu names Sonnet's own levels, a depth maps onto them as the window's box does: a row's medium that
     # Sonnet lacks comes down to low, and Lean takes Sonnet's lowest level from low up.
@@ -210,6 +211,12 @@ async def test_a_start_from_an_older_window_hashes_as_one_that_records_the_go(ap
      {"model": SONNET, "effort": "low"}, {"model": SONNET, "effort": "low"}, False, "recommendation"),
     ("lean, the menu offers nothing below high", {"work_kind": "small_fix", "depth": "lean"}, ["high", "max"],
      {"model": SONNET, "effort": "high"}, {"model": SONNET, "effort": "high"}, False, "recommendation"),
+    # A model the menu lists with no levels launches on the harness's own effort, so the suggestion sets none and a
+    # Start on the box's own picks takes it.
+    ("lean, the menu lists no levels", {"work_kind": "small_fix", "depth": "lean"}, [],
+     {"model": SONNET, "effort": None}, {"model": SONNET, "effort": None}, False, "recommendation"),
+    ("thorough, the menu lists no levels", {"work_kind": "small_fix", "depth": "thorough"}, [],
+     {"model": SONNET, "effort": None}, {"model": SONNET, "effort": None}, False, "recommendation"),
     ("thorough, the menu offers the row's effort", {"work_kind": "small_fix", "depth": "thorough"}, ["low", "medium"],
      {"model": SONNET, "effort": "medium"}, {"model": SONNET, "effort": "medium"}, False, "prefill"),
 ])
@@ -217,7 +224,7 @@ async def test_a_todo_with_a_suggestion_starts_at_once_and_records_the_suggestio
     api, body, factory_home, case, suggestion, sonnet_levels, pick, recommended, ultracode, took,
 ):
     _launch_coordinator(factory_home.db_uri, body["project_id"])
-    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: [], SONNET: sonnet_levels}))
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: CLAUDE_LEVELS, SONNET: sonnet_levels}))
     async with api as client:
         todo = await _todo(client, body["project_id"])
         _suggest(factory_home, body["project_id"], todo["id"], **suggestion)
@@ -364,7 +371,7 @@ CODEX_TAB = HarnessPick(harness="codex_tab", model="gpt-sol-6-1", effort="ultra"
 ])
 def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project, case, row, model, depth, expected):
     _launch_coordinator(factory_home.db_uri, factory_work_item_project)
-    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: [], SONNET: []}))
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: CLAUDE_LEVELS, SONNET: CLAUDE_LEVELS}))
     from cowork.factory.work_item_contracts import WorkItemCreate
     from cowork.factory.work_items import create_work_item
 
@@ -378,13 +385,42 @@ def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project
     assert tuple(recommendation) == expected
 
 
+@pytest.mark.parametrize(("depth", "row_effort"), [("lean", "high"), ("thorough", "high"), (None, "high")])
+def test_a_model_the_menu_lists_with_no_levels_records_no_effort(
+    factory_home, factory_work_item_project, depth, row_effort,
+):
+    """The window launches such a model on the harness's own effort, so the suggestion's depth sets no effort."""
+    _launch_coordinator(factory_home.db_uri, factory_work_item_project)
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: CLAUDE_LEVELS, SONNET: []}))
+    from cowork.factory.work_item_contracts import WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="Split the auth module"))
+    _suggest(factory_home, factory_work_item_project, item.id, model=SONNET, depth=depth)
+    row = FEATURE.model_copy(update={"effort": row_effort})
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        recommendation = suggested_recommendation(
+            session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
+        )
+    assert tuple(recommendation) == (SONNET, None, False)
+
+    # A model listed with levels maps as before, and a model the menu omits falls back to the harness's levels.
+    _suggest(factory_home, factory_work_item_project, item.id, model=OPUS, depth=depth)
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        listed = suggested_recommendation(
+            session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
+        )
+    assert listed.effort == ("low" if depth == "lean" else "high")
+
+
 def test_a_start_while_no_menu_is_known_keeps_the_rows_model(
     factory_home, factory_work_item_project, monkeypatch,
 ):
     """A sidecar that restarted knows no menu until the window names it again, so it can't tell which harness the
     suggested model came from, and the row keeps its own model."""
     _launch_coordinator(factory_home.db_uri, factory_work_item_project)
-    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: [], SONNET: []}))
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: CLAUDE_LEVELS, SONNET: CLAUDE_LEVELS}))
     from cowork.factory.work_item_contracts import WorkItemCreate
     from cowork.factory.work_items import create_work_item
 
@@ -409,7 +445,7 @@ async def test_a_start_on_the_shown_picks_takes_a_suggested_model_only_on_the_me
     api, body, factory_home, case, codex_row, pick,
 ):
     _launch_coordinator(factory_home.db_uri, body["project_id"])
-    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: [], SONNET: []}))
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: CLAUDE_LEVELS, SONNET: CLAUDE_LEVELS}))
     harness = pick.get("harness", "claude_code")
     if codex_row:
         with write_transaction(db_uri=factory_home.db_uri) as session:
