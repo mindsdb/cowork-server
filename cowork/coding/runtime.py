@@ -48,7 +48,9 @@ def _zdr_known_on(credentials: EngineCredentials) -> bool:
     """Codex runs on MindsHub, which drops web search under ZDR: asked only for a session that wants it."""
     from cowork.services.mindshub_zdr import zdr_known_on_blocking
 
-    return zdr_known_on_blocking(bearer_token=credentials.minds_api_key)
+    return zdr_known_on_blocking(
+        bearer_token=credentials.minds_api_key, org_id=credentials.org_id, user_id=credentials.user_id,
+    )
 
 
 class RuntimeManager:
@@ -80,6 +82,10 @@ class RuntimeManager:
         self._session_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
         self._runtimes: dict[str, EngineSession] = {}
         self._fork_writers: set[str] = set()
+        # Sessions whose runtime started with web search on, re-checked for ZDR when a turn reuses it.
+        self._web_search_live: set[str] = set()
+        # Sessions with a /compact Cowork can't see finish; their next turn keeps the runtime.
+        self._compacting: set[str] = set()
         self._terminals: dict[tuple[str, str], TerminalBuffer] = {}
         self._closed = False
 
@@ -87,9 +93,9 @@ class RuntimeManager:
         with self._lock:
             return self._session_locks.setdefault(session_id, threading.RLock())
 
-    def open(self, session: CodingSession, credentials: EngineCredentials) -> EngineSession:
+    def open(self, session: CodingSession, credentials: EngineCredentials, *, recheck_zdr: bool = False) -> EngineSession:
         with self.session_lock(session.id):
-            return self.open_locked(session, credentials)
+            return self.open_locked(session, credentials, recheck_zdr=recheck_zdr)
 
     @contextmanager
     def fork_thread(
@@ -166,20 +172,45 @@ class RuntimeManager:
             )
 
     def open_locked(
-        self, session: CodingSession, credentials: EngineCredentials, *, fork_from_thread_id: str | None = None,
+        self, session: CodingSession, credentials: EngineCredentials, *,
+        fork_from_thread_id: str | None = None, recheck_zdr: bool = False,
     ) -> EngineSession:
-        """Open or reuse a runtime while the caller owns ``session_lock``."""
+        """Open or reuse a runtime while the caller owns ``session_lock``.
+
+        ``recheck_zdr`` (between turns only) restarts a reused runtime without web search once ZDR is on."""
         if fork_from_thread_id is None:
             self._refuse_deleted_engine_thread(session)
+        previous = ExitStack()
         with self._lock:
             if self._closed:
                 raise RuntimeError("The coding runtime manager is shutting down")
             existing = self._runtimes.get(session.id)
-            if existing is not None and not existing.is_closed:
+            live = existing is not None and not existing.is_closed
+            if live:
+                if not (recheck_zdr and session.id in self._web_search_live):
+                    return existing
+                if session.id in self._compacting:
+                    # That turn runs after the compaction, so the turn after it re-checks.
+                    self._compacting.discard(session.id)
+                    return existing
+            else:
+                self._runtimes.pop(session.id, None)
+                self._web_search_live.discard(session.id)
+                self._compacting.discard(session.id)
+                previous = self._take_credentials(session.id)
+        zdr_on = False
+        resume_id = session.engine_session_id
+        if live:
+            assert existing is not None
+            # Read outside the manager lock; a running terminal keeps the runtime, as MindsHub drops the search anyway.
+            if self.terminal_is_running(session.id) or not _zdr_known_on(credentials):
                 return existing
-            self._runtimes.pop(session.id, None)
-            previous = self._take_credentials(session.id)
-        self._close_runtime(existing, previous)
+            # Resume the old runtime's own thread, so the task keeps its history even before it saved one (a first /goal).
+            zdr_on = True
+            resume_id = existing.session_id or resume_id
+            self.close_locked(session.id)
+        else:
+            self._close_runtime(existing, previous)
 
         engine = self._registry.get(session.engine_id)
         runtime_workspace = engine_workspace_path(session)
@@ -206,46 +237,57 @@ class RuntimeManager:
                     db_uri=self._factory_db_uri, session_id=session.id, project_id=session.project_id,
                     instructions=instructions, extra_folders=extra_folders,
                 )
-            opened = engine.open_session(
-                cowork_root=str(self._root),
-                workspace=runtime_workspace,
-                config=EngineSessionConfig(
-                    model=session.model,
-                    permission_mode=session.permission_mode,
-                    task_mode=session.task_mode,
-                    reasoning_effort=session.reasoning_effort,
-                    service_tier=None if session.service_tier == "standard" else session.service_tier,
-                    personality=session.personality,
-                    network_access=session.network_access,
-                    web_search=session.web_search and not _zdr_known_on(credentials),
-                    additional_dirs=(*session.additional_dirs, *extra_folders),
-                    extra_folders=extra_folders,
-                    managed_workspaces=tuple(item.workspace_path for item in workspaces if item.workspace_kind in isolated),
-                    backing_repositories=tuple(item.repository_root for item in workspaces if item.repository_root),
-                    writes_allowed=session.writes_allowed,
-                    developer_instructions=instructions,
-                    skill_roots=None if session.skill_roots is None else tuple(session.skill_roots),
-                    factory_skill_names=tuple(
-                        item.name for item in session.resolved_skills if item.factory_snapshot
-                    ),
-                    environment=tuple(environment.items()),
-                    session_id=session.id,
+            web_search = session.web_search and not (zdr_on or _zdr_known_on(credentials))
+
+            def open_engine(existing_session_id: str | None) -> EngineSession:
+                return engine.open_session(
                     cowork_root=str(self._root),
-                    # The project's MCP server reads the saved task. A fork only
-                    # copies history; its first normal open starts that server.
-                    project_linked=bool(session.project_id or mcp) and fork_from_thread_id is None,
-                    workspace_label=session.project_name or Path(session.source_path).name or "Workspace",
-                    inference_api_key=inference_token,
-                    factory_mcp=mcp,
-                    factory_ports=ports,
-                    factory_workspaces=managed_engine_workspace_paths(session.id, session.workspaces, db_uri=self._factory_db_uri) if mcp else (),
-                    fork_from_thread_id=fork_from_thread_id,
-                ),
-                credentials=credentials,
-                existing_session_id=session.engine_session_id,
-                approval_handler=self._requests_for_session(session.id),
-                on_closed=lambda runtime: self.discard_if_closed(session.id, runtime),
-            )
+                    workspace=runtime_workspace,
+                    config=EngineSessionConfig(
+                        model=session.model,
+                        permission_mode=session.permission_mode,
+                        task_mode=session.task_mode,
+                        reasoning_effort=session.reasoning_effort,
+                        service_tier=None if session.service_tier == "standard" else session.service_tier,
+                        personality=session.personality,
+                        network_access=session.network_access,
+                        web_search=web_search,
+                        additional_dirs=(*session.additional_dirs, *extra_folders),
+                        extra_folders=extra_folders,
+                        managed_workspaces=tuple(item.workspace_path for item in workspaces if item.workspace_kind in isolated),
+                        backing_repositories=tuple(item.repository_root for item in workspaces if item.repository_root),
+                        writes_allowed=session.writes_allowed,
+                        developer_instructions=instructions,
+                        skill_roots=None if session.skill_roots is None else tuple(session.skill_roots),
+                        factory_skill_names=tuple(
+                            item.name for item in session.resolved_skills if item.factory_snapshot
+                        ),
+                        environment=tuple(environment.items()),
+                        session_id=session.id,
+                        cowork_root=str(self._root),
+                        # The project's MCP server reads the saved task. A fork only
+                        # copies history; its first normal open starts that server.
+                        project_linked=bool(session.project_id or mcp) and fork_from_thread_id is None,
+                        workspace_label=session.project_name or Path(session.source_path).name or "Workspace",
+                        inference_api_key=inference_token,
+                        factory_mcp=mcp,
+                        factory_ports=ports,
+                        factory_workspaces=managed_engine_workspace_paths(session.id, session.workspaces, db_uri=self._factory_db_uri) if mcp else (),
+                        fork_from_thread_id=fork_from_thread_id,
+                    ),
+                    credentials=credentials,
+                    existing_session_id=existing_session_id,
+                    approval_handler=self._requests_for_session(session.id),
+                    on_closed=lambda runtime: self.discard_if_closed(session.id, runtime),
+                )
+
+            try:
+                opened = open_engine(resume_id)
+            except Exception:
+                if resume_id == session.engine_session_id:
+                    raise
+                # A command-opened thread may have no history to resume yet; fall back to the task's own.
+                opened = open_engine(session.engine_session_id)
         except BaseException:
             lifetime.close()
             raise
@@ -256,6 +298,10 @@ class RuntimeManager:
             if not closing and not opened.is_closed:
                 self._runtimes[session.id] = opened
                 self._credentials[session.id] = lifetime
+                if web_search:
+                    self._web_search_live.add(session.id)
+                else:
+                    self._web_search_live.discard(session.id)
                 return opened
         if closing:
             try:
@@ -294,6 +340,11 @@ class RuntimeManager:
         finally:
             lifetime.close()
 
+    def mark_compacting(self, session_id: str) -> None:
+        """Keep the runtime through the next turn: a ZDR restart would cut a background compaction short."""
+        with self._lock:
+            self._compacting.add(session_id)
+
     def close_session(self, session_id: str, *, expected_runtime: EngineSession | None = None) -> None:
         with self.session_lock(session_id):
             self.close_locked(session_id, expected_runtime=expected_runtime)
@@ -304,6 +355,8 @@ class RuntimeManager:
             if expected_runtime is not None and self._runtimes.get(session_id) is not expected_runtime:
                 return
             runtime = self._runtimes.pop(session_id, None)
+            self._web_search_live.discard(session_id)
+            self._compacting.discard(session_id)
             lifetime = self._take_credentials(session_id)
             terminals = [
                 self._terminals.pop(key)
@@ -345,6 +398,8 @@ class RuntimeManager:
             if self._runtimes.get(session_id) is not runtime:
                 return
             self._runtimes.pop(session_id, None)
+            self._web_search_live.discard(session_id)
+            self._compacting.discard(session_id)
             lifetime = self._take_credentials(session_id)
         self._close_runtime(runtime, lifetime)
 
@@ -459,6 +514,8 @@ class RuntimeManager:
             ]
             terminals = list(self._terminals.values())
             self._terminals.clear()
+            self._web_search_live.clear()
+            self._compacting.clear()
         try:
             with ExitStack() as closing:
                 for runtime, lifetime in runtimes:

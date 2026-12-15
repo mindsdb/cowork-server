@@ -117,6 +117,26 @@ async def test_a_due_tier_is_compacted_and_its_count_stored(world):
     assert world.revokes == [world.mints[0]["correlation_id"]]
 
 
+async def test_a_zdr_orgs_compaction_runs_on_a_model_zdr_allows(world):
+    import json
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import Provider, UserSettings
+
+    world.settings = UserSettings(
+        memory_enabled=True, memory_mode="autopilot", hub_workspace_id="ws-1",
+        coding_provider=Provider.ANTHROPIC, coding_model="claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: False, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL]),
+    )
+    _lessons(world.root, 25)
+
+    await _compact(world)
+
+    assert world.mints[0]["coding_model"] == "kimi"
+    assert world.mints[0]["zdr_blocked"] == {MINDS_FREE_MODEL}
+
+
 async def test_a_compaction_that_writes_logs_the_tier_and_kept_counts(world, caplog):
     """So a lost entry can be traced back to the compaction that did it."""
     _lessons(world.root, 25)
