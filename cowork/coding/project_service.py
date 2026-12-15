@@ -366,7 +366,7 @@ class CodeProjectService:
             result = self.workspaces.git.run(
                 temporary.parent, "clone", "--quiet", "--", source_url, str(temporary),
                 check=False,
-                environment=credentials.fetch_environment() if credentials else None,
+                environment=credentials.environment if credentials else None,
                 timeout=CLONE_TIMEOUT_SECONDS,
                 started=clone.started,
             )

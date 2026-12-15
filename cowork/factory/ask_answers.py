@@ -50,6 +50,14 @@ class QuestionAnswer(_Body):
     answers: list[AnswerItem] = Field(min_length=1)
 
 
+class ReachesPeopleAnswer(_Body):
+    """The go on a write that other people see. ``allow_once`` is the card's go; a draft PR ask takes
+    ``allow_once`` or ``deny`` only, with no note."""
+
+    decision: Literal["allow_once", "deny", "send_back"]
+    note: str | None = None
+
+
 class PlanAnswer(_Body):
     """A person's answer to a Claude Code agent's plan (its ExitPlanMode): Approve plan, or Keep planning.
 
@@ -61,7 +69,7 @@ class PlanAnswer(_Body):
     note: AskNoteText | None = None
 
 
-WindowAnswer = PermissionAnswer | QuestionAnswer | PlanAnswer
+WindowAnswer = PermissionAnswer | QuestionAnswer | ReachesPeopleAnswer | PlanAnswer
 
 
 class ValidAnswer(NamedTuple):
@@ -135,7 +143,7 @@ def actionable_grant(grant: Grant | None) -> bool:
 
 _DISPLAY_FIELDS = {
     "summary", "grant", "questions", "plan", "parts", "draft_message", "rules", "memory_change",
-    "proposal", "changes", "files",
+    "proposal", "changes", "files", "draft_pr",
 }
 
 
@@ -190,6 +198,10 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
             not actionable_grant(safe.grant) or original["grant"] != display.get("grant")
         )
     ) or (safe.kind == "question" and original["questions"] != display.get("questions")) or (
+        # A draft PR ask's card shows in full what its Allow once may publish: the push, and the title and the body
+        # with its tail for a PR the allow opens. A PR already open on the branch keeps its own title and body.
+        safe.kind == "reaches_people" and (safe.draft_pr is None or original["draft_pr"] != display.get("draft_pr"))
+    ) or (
         # A Claude Code agent's own plan is answered only when it shows whole: redaction or the length cut
         # changed none of it.
         own_plan and (not safe.plan or safe.plan != ask.plan)
@@ -218,6 +230,12 @@ def validate_answer(*, row: AskRow, body: object) -> ValidAnswer:
             elif permission.rule is not None:
                 raise invalid_answer()
             return ValidAnswer(permission, permission.decision, None, None)
+        if ask.kind == "reaches_people":
+            # Only a draft PR ask opens this kind so far, and it takes Allow once or Deny.
+            go = ReachesPeopleAnswer.model_validate(body)
+            if ask.draft_pr is None or ask.secret or go.decision == "send_back" or go.note is not None:
+                raise invalid_answer()
+            return ValidAnswer(go, go.decision, None, None)
         if hook_plan(row=row) and not ask.secret:
             plan = PlanAnswer.model_validate(body)
             return ValidAnswer(plan, plan.decision, len(plan.note) if plan.note is not None else None, None)

@@ -214,6 +214,11 @@ def openers(store, agent) -> list[tuple[int, str]]:
             for event in after_launch(store=store, session_id=agent) if event.kind == "turn.started"]
 
 
+#: A started wrap-up's receipts. ``_deliver`` records ``dispatched`` after the turn's start, so when the adapter
+#: records that start first, the attempt is already past ``authorized`` and the stale receipt is left out.
+STARTED_RECEIPTS = (["claimed", "authorized", "dispatched"], ["claimed", "authorized"])
+
+
 def receipts(store, agent) -> list[str]:
     with read_transaction(db_uri=store.db_uri) as reader:
         return [event.data["outcome"] for event in reader.exec(
@@ -311,7 +316,7 @@ async def test_stop_waits_for_the_reply_then_sends_the_text_once_as_the_wrap_up_
     await opened(adapter, wrap_up)
     assert openers(store, agent) == [(1, "start_line"), (2, "wrap_up")]
     assert row(store, agent).stop_attempt.phase == "wrap_up_running"
-    assert receipts(store, agent) == ["claimed", "authorized", "dispatched"]
+    assert receipts(store, agent) in STARTED_RECEIPTS
     assert (await ready(store)).commands == [] and len(chat.requests) == 1
 
     if wrote:
@@ -803,9 +808,7 @@ async def test_desktop_main_s_stop_ready_poll_starts_the_wrap_up_turn_through_th
     wrap_up, = chat.wrap_ups()
     await opened(adapter, wrap_up)
     assert openers(store, agent) == [(1, "start_line"), (2, "wrap_up")]
-    # The app's worker thread can record ``dispatched`` after the adapter recorded the turn's start, which makes
-    # that receipt stale, so it may be missing.
-    assert receipts(store, agent) in (["claimed", "authorized", "dispatched"], ["claimed", "authorized"])
+    assert receipts(store, agent) in STARTED_RECEIPTS
     await ended(adapter, wrap_up)
     assert row(store, agent).line_code == "stopped_no_note"
 

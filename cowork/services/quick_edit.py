@@ -505,15 +505,18 @@ async def _minted_backend(
     from anton.core.llm.openai import OpenAIProvider
 
     from cowork.common.settings.app_settings import MINDS_FREE_MODEL
-    from cowork.turnqueue.producer import mint_llm_block
+    from cowork.turnqueue.producer import mint_llm_block, turn_coding_model, turn_zdr_blocked
 
     corr = f"quick-edit-{uuid4()}"
+    zdr_blocked = turn_zdr_blocked(settings, scope.org_id)
     block = await mint_llm_block(
         org_id=scope.org_id,
         user_id=scope.user_id,
         correlation_id=corr,
         settings=queue_settings,
         workspace_id=getattr(settings, "hub_workspace_id", "") or None,
+        coding_model=turn_coding_model(settings, scope.org_id, zdr_blocked),
+        zdr_blocked=zdr_blocked,
     )
     backend = QuickEditBackend(llm=None, minted_correlation_id=corr)
     try:

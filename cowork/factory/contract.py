@@ -63,12 +63,15 @@ PastedImageRefusal = Literal[
 
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask
 #: that no one answered: the engine's own closes, a Stop, a quit, a lost
-#: hold, and the session events that end the agent's wait. The desktop
-#: labels each one.
+#: hold, and the session events that end the agent's wait. It also writes
+#: the last one when ``pr_create_draft`` withdraws a Claude Code tab's hook
+#: ask that a newer ask for the same draft PR replaces. The answer history
+#: reports only these reasons, and the desktop labels each one.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 EngineWithdrawal = Literal[
     "Agent withdrew the request", "Approval could not start", "Agent withdrew the question", "Agent interrupted",
     "Cowork restarted", "Hold lost", "Agent ended", "Agent relaunched", "Agent failed",
+    "Superseded by a newer request",
 ]
 
 #: The backup sits beside the database as its file name plus this suffix, so
@@ -809,6 +812,11 @@ MCP_TOKEN_KEY = "mcp"
 #: src/shared/factory-contract.ts.
 COWORK_MCP_SERVER = "cowork"
 
+#: The Cowork MCP tool that pushes a work item's branch and opens its draft PR.
+#: ``mcp_bridge`` keeps its own literal, since it runs on the standard library
+#: alone, and a test pins it to this one.
+DRAFT_PR_TOOL = "pr_create_draft"
+
 #: Cowork's MCP tools that write outside Cowork, to GitHub or Linear. Each opens
 #: its own Reaches other people ask. A hosted session's settings also ask before
 #: each one and allow every other Cowork tool, and an engine session's Codex
@@ -817,8 +825,10 @@ COWORK_MCP_SERVER = "cowork"
 #: here. An Anton agent gets each tool its scope allows through
 #: ``cowork.factory.anton_bridge``, with no ask of its own and no MCP request,
 #: so, as for an engine session, the tool's own ask is the only control.
+#: ``pr_create_draft`` is left off Anton (``mcp_tools.PR_CREATE_DRAFT``), since
+#: its ask holds the call's MCP request.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-COWORK_WRITE_TOOLS = ("pr_create_draft", "linear_issue_create")
+COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, "linear_issue_create")
 
 #: Where a hosted session's OTLP exporter sends, which adds ``/v1/logs`` and
 #: ``/v1/metrics``. Mirrored in cowork's src/shared/factory-contract.ts.

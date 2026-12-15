@@ -1610,6 +1610,23 @@ async def test_llm_mint_and_oauth_connections_fetch_run_concurrently(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_a_turns_mint_passes_the_zdr_blocked_set_through(monkeypatch):
+    # The set is computed once per turn and reaches both the coding-model pick and the llm block.
+    monkeypatch.setenv("COWORK_TURN_MINDS_CODING_MODEL", "sonnet")
+    monkeypatch.setattr(prod, "turn_zdr_blocked", lambda user_settings, org_id: frozenset({"sonnet"}))
+    seen = []
+
+    def coding_model(user_settings, org_id=None, blocked=None):
+        seen.append(blocked)
+        return "kimi"
+
+    monkeypatch.setattr(prod, "turn_coding_model", coding_model)
+    params = await _turn_params(monkeypatch, [], _purpose_keyed_mint([]))
+    assert seen == [frozenset({"sonnet"})]
+    assert params["llm"]["coding_model"] == "kimi"
+
+
+@pytest.mark.asyncio
 async def test_stream_remote_replies_mints_and_attaches_llm_block(monkeypatch):
     fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
     monkeypatch.setattr(prod, "get_redis", lambda: fake)
@@ -1841,6 +1858,96 @@ def test_the_orgs_zdr_answer_covers_a_saved_list_that_predates_it(provider, expe
     try:
         assert prod.turn_coding_model(user_settings, "org-zdr") == expected
         assert prod.turn_coding_model(user_settings, "org-other") is None
+    finally:
+        mindshub_teams._org_zdr_seen.pop("org-zdr", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zdr_blocked", "coding_model", "expected"),
+    [
+        # ZDR blocks the override: the caller's ZDR-allowed model, else the free model when ZDR allows it.
+        (frozenset({"sonnet"}), "kimi", "kimi"),
+        (frozenset({"sonnet"}), None, "mindshub_air"),
+        # The override is allowed, or ZDR blocks other models only: the override still wins.
+        (frozenset(), "kimi", "sonnet"),
+        (frozenset({"mindshub_air"}), "kimi", "sonnet"),
+    ],
+)
+async def test_the_deployment_override_yields_to_zdr(monkeypatch, zdr_blocked, coding_model, expected):
+    from cowork.common.settings.app_settings import TurnQueueSettings
+
+    monkeypatch.setattr(prod, "mint_turn_key_details", AsyncMock(
+        return_value=MintedTurnKey(key="k", prefix="p", ttl_seconds=60),
+    ))
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="sonnet")
+    llm = await prod.mint_turn_llm(
+        org_id="o", user_id="u", correlation_id="c", settings=settings,
+        coding_model=coding_model, zdr_blocked=zdr_blocked,
+    )
+    assert llm.block["coding_model"] == expected
+
+
+def test_a_stale_list_under_zdr_skips_a_resolved_free_model_and_a_blocked_override(caplog):
+    # ZDR just turned on: the saved list still allows the free model, which the caller resolves onto.
+    import time
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.services import mindshub_teams
+
+    user_settings = UserSettings(
+        coding_provider=Provider.MINDS_CLOUD, coding_model=MINDS_FREE_MODEL,
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: True, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([]),
+    )
+    mindshub_teams._org_zdr_seen["org-zdr"] = (ZdrState.ON, time.monotonic())
+    try:
+        blocked = prod.turn_zdr_blocked(user_settings, "org-zdr")
+        coding_model = prod.turn_coding_model(user_settings, "org-zdr", blocked)
+    finally:
+        mindshub_teams._org_zdr_seen.pop("org-zdr", None)
+    assert coding_model == "kimi"
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model=MINDS_FREE_MODEL)
+    with caplog.at_level(logging.INFO, logger=prod.logger.name):
+        block = prod._build_llm_block("k", settings, coding_model, blocked, org_id="org-zdr")
+    assert block["coding_model"] == "kimi"
+    assert "org-zdr" in caplog.text
+
+
+def test_a_zdr_org_with_no_allowed_model_warns_and_mints_on_the_free_model(caplog):
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSettings
+    from cowork.common.settings.user_settings import UserSettings
+
+    # Every listed model is blocked, so there is no ZDR-allowed pick.
+    user_settings = UserSettings(
+        coding_provider=Provider.ANTHROPIC, coding_model="claude-haiku-4-5-20251001",
+        minds_model_enabled=json.dumps({MINDS_FREE_MODEL: True, "kimi": True}),
+        minds_model_zdr_blocked=json.dumps([MINDS_FREE_MODEL, "kimi"]),
+    )
+    blocked = prod.turn_zdr_blocked(user_settings, "org-zdr")
+    coding_model = prod.turn_coding_model(user_settings, "org-zdr", blocked)
+    settings = TurnQueueSettings(minds_base_url="https://x/v1", minds_coding_model="")
+    with caplog.at_level(logging.WARNING, logger=prod.logger.name):
+        block = prod._build_llm_block("k", settings, coding_model, blocked, org_id="org-zdr")
+    assert coding_model is None
+    assert block["coding_model"] == MINDS_FREE_MODEL
+    assert "no ZDR-allowed coding model for org org-zdr" in caplog.text
+
+
+def test_turn_zdr_blocked_adds_the_free_model_when_the_orgs_zdr_is_on():
+    import time
+
+    from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.services import mindshub_teams
+
+    user_settings = UserSettings(minds_model_zdr_blocked=json.dumps(["sonnet"]))
+    assert prod.turn_zdr_blocked(None, "org-zdr") == frozenset()
+    mindshub_teams._org_zdr_seen["org-zdr"] = (ZdrState.ON, time.monotonic())
+    try:
+        assert prod.turn_zdr_blocked(user_settings, "org-zdr") == {"sonnet", MINDS_FREE_MODEL}
+        assert prod.turn_zdr_blocked(user_settings, "org-other") == {"sonnet"}
     finally:
         mindshub_teams._org_zdr_seen.pop("org-zdr", None)
 

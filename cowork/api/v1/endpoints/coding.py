@@ -145,6 +145,7 @@ from cowork.coding.workspace_models import (
 from cowork.common.settings.user_settings import Provider, inference_api_key_str
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
+from cowork.services.mindshub_zdr import zdr_org_id
 from cowork.services.providers import cached_minds_models
 from cowork.services.settings import SettingService
 from cowork.services.skills import CodeSkillService
@@ -202,16 +203,18 @@ def _settings(session: Session, scope: TenantScope):
     return SettingService(session, scope).load()
 
 
-def _credentials(settings) -> EngineCredentials:
+def _credentials(settings, scope: TenantScope) -> EngineCredentials:
     return EngineCredentials(
         minds_url=settings.minds_url,
         minds_api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD),
+        org_id=zdr_org_id(scope),
+        user_id=scope.user_id or "",
     )
 
 
-def engine_credentials(settings) -> EngineCredentials:
+def engine_credentials(settings, scope: TenantScope) -> EngineCredentials:
     """The credentials a Code turn runs with, for a turn the Factory starts itself."""
-    return _credentials(settings)
+    return _credentials(settings, scope)
 
 
 def _model_levels(settings):
@@ -353,7 +356,7 @@ def workspace_modes(
 @router.get("/models")
 def models(session: SessionDep, scope: ScopeDep, engine_id: str = Query(default="codex", alias="engineId")):
     settings = _settings(session, scope)
-    return {"items": _call(_service().discover_models, engine_id, _credentials(settings))}
+    return {"items": _call(_service().discover_models, engine_id, _credentials(settings, scope))}
 
 
 @router.post("/runtime/prepare-shutdown", dependencies=[Depends(require(WindowProof))])
@@ -414,7 +417,7 @@ def issue_connector_capability(run_id: str, body: ConnectorCapabilityIssueReques
 @router.api_route("/inference/{path:path}", methods=["GET", "POST"])
 async def inference_proxy(path: str, request: Request, session: SessionDep, scope: ScopeDep):
     _require_inference_client(request)
-    credentials = _credentials(_settings(session, scope))
+    credentials = _credentials(_settings(session, scope), scope)
     return await proxy_inference(request, path, credentials)
 
 
@@ -730,7 +733,7 @@ def create_coding_task(*, body: SessionCreateRequest, settings, scope: TenantSco
                        factory_workspace: FactoryTaskWorkspace | None = None) -> CodingSession:
     return service.create_session(
         body,
-        _credentials(settings),
+        _credentials(settings, scope),
         default_engine=settings.coding_agent_engine,
         default_model=settings.coding_agent_model,
         code_skills=CodeSkillService(scope),
@@ -814,7 +817,7 @@ def extensions(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().extension_inventory,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -823,7 +826,7 @@ def platform_status(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().platform_status,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -832,7 +835,7 @@ def setup_windows_sandbox(session_id: str, session: SessionDep, scope: ScopeDep)
     return _call(
         _service().setup_windows_sandbox,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -895,7 +898,7 @@ def fork_session(session_id: str, session: SessionDep, scope: ScopeDep):
     return _call(
         _service().fork_session,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -965,7 +968,7 @@ def submit_turn(session_id: str, body: TurnRequest, session: SessionDep, scope: 
         _service().submit_turn,
         session_id,
         body.prompt,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.attachments,
         **_submitted_input(body=body, request=request, session_id=session_id),
     )
@@ -979,7 +982,7 @@ def steer(session_id: str, body: TurnRequest, request: Request):
 
 @router.post("/sessions/{session_id}/mode-turns", dependencies=[Depends(require(WindowProof))])
 def submit_mode_turn(session_id: str, body: ModeTurnRequest, session: SessionDep, scope: ScopeDep):
-    return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope)))
+    return _call(_service().submit_mode_turn, session_id, body, _credentials(_settings(session, scope), scope))
 
 
 @router.post("/sessions/{session_id}/queue", dependencies=[Depends(require(WindowProof))])
@@ -1008,7 +1011,7 @@ def run_next_queued(
     return _call(
         _service().run_next_queued,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         instruction_id=body.instruction_id if body is not None else None,
     )
 
@@ -1084,7 +1087,7 @@ def run_project_action(
         _service().run_project_action,
         session_id,
         body,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
     )
 
 
@@ -1146,7 +1149,7 @@ def start_terminal_tab(
         _service().start_terminal_tab,
         session_id,
         terminal_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.cols,
         body.rows,
         body.shell,
@@ -1205,7 +1208,7 @@ def start_terminal(
     return _call(
         _service().start_terminal,
         session_id,
-        _credentials(_settings(session, scope)),
+        _credentials(_settings(session, scope), scope),
         body.cols,
         body.rows,
         body.shell,

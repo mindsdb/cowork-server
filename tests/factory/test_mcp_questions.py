@@ -322,7 +322,7 @@ async def test_older_bridges_keep_their_tools_without_opening_an_unconfirmable_q
     headers = {MCP_TOKEN_HEADER: token}
     request = {"jsonrpc": "2.0", "id": 7, "method": "tools/list"}
     tools = (await client.post(MCP_PATH, headers=headers, json=request)).json()["result"]["tools"]
-    assert {tool["name"] for tool in tools} == set(mcp_fixture.TOOL_FIELDS) - {"ask_user"}
+    assert {tool["name"] for tool in tools} == set(mcp_fixture.BUILD_TOOL_FIELDS) - {"ask_user"}
     request.update(method="tools/call", params={"name": "ask_user", "arguments": QUESTION})
     result = (await client.post(MCP_PATH, headers=headers, json=request)).json()
     assert result["error"]["code"] == -32602 and not rows(scope)

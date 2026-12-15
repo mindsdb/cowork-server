@@ -32,6 +32,7 @@ from cowork.factory.claude_permission_grants import permission_grant
 from cowork.factory.codex_hook_adapter import tab_launch
 from cowork.factory.codex_hook_inputs import permission_match_key
 from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, CODEX_TAB_INBOX_ANSWERS_VERSION, CodexConversationIdText
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.hook_inputs import PermissionRequest
 from cowork.factory.mcp_questions import RECEIPT_TIMEOUT_SECONDS, RecentCancellations, call_ask_id
@@ -186,15 +187,20 @@ class CodexPermissions:
 
     def open(self, *, capability: CapabilityRecord, call: PermissionCall, ask_id: str) -> PermissionWait | None:
         """Open the call's ask, and return the wait for the Inbox's answer. None when the call decides nothing at
-        once: the launch is stale, runs the trust step or has exited, the call was canceled or repeated, or the
-        ask opened for the tab alone, below ``CODEX_TAB_INBOX_ANSWERS_VERSION`` or with a grant the card can't
-        state."""
+        once: it asks for ``pr_create_draft``, whose call opens its own ask, the launch is stale, runs the trust step
+        or has exited, the call was canceled or repeated, or the ask opened for the tab alone, below
+        ``CODEX_TAB_INBOX_ANSWERS_VERSION`` or with a grant the card can't state."""
         scope = capability.scope
         assert scope is not None and scope.launch_seq is not None
         arguments = call.arguments
         name = arguments.tool_name
         tool = name if name.isprintable() and name == sanitize(name) else None
         network = _network_access(tool_name=name, tool_input=arguments.tool_input)
+        # A ``pr_create_draft`` call opens its own draft PR ask, the one Inbox ask for it, which only the window
+        # answers. A card here would be a second ask for the same call, so the hook decides nothing and Codex's own
+        # prompt stays in the Terminal.
+        if name == DRAFT_PR_HOOK_TOOL:
+            return None
         grant = None
         # A card can't show an ``apply_patch``'s diff, which Codex's own prompt does, nor the host a network-access
         # Allow lets through, which Codex's own prompt names.
