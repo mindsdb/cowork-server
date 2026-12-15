@@ -7,7 +7,8 @@ that configures this server would reach code the agent runs. A local launch
 (``cowork.cli.main``) therefore moves each ``COWORK_*`` and ``MINDSHUB_*``
 variable out of ``os.environ`` into this module once the cached settings have
 loaded (``scrub_launch_environment``), and the server reads them from here
-afterwards.
+afterwards. A desktop protocol-2 launch also captures its connector secrets
+so that launching tools never forwards those values.
 
 ``launch_value`` reads the live environment first, so a test that sets a
 variable still wins, and then the value captured at launch. Every settings
@@ -30,15 +31,37 @@ from types import MappingProxyType
 #: The variable prefixes the scrub moves out of the server's environment.
 SCRUBBED_PREFIXES = ("COWORK_", "MINDSHUB_")
 
+# These desktop connector credentials are consumed by OAuthSettings. Its
+# LaunchEnvironmentSource can read them after the server removes them from
+# the environment inherited by Codex, terminals and other child processes.
+DESKTOP_CONNECTOR_SECRETS = frozenset({
+    "GITHUB_CLIENT_SECRET",
+    "GMAIL_CLIENT_SECRET",
+    "GOOGLE_ADS_CLIENT_SECRET",
+    "GOOGLE_ANALYTICS_CLIENT_SECRET",
+    "GOOGLE_CALENDAR_CLIENT_SECRET",
+    "GOOGLE_DRIVE_CLIENT_SECRET",
+    "GOOGLE_PICKER_API_KEY",
+    "HUBSPOT_CLIENT_SECRET",
+    "LINEAR_CLIENT_SECRET",
+    "SLACK_CLIENT_SECRET",
+    "SUPABASE_CLIENT_SECRET",
+})
+
 _captured: Mapping[str, str] = MappingProxyType({})
 
 
-def scrub_launch_environment() -> None:
+def scrub_launch_environment(*, desktop_handoff: bool = False) -> None:
     """Move every ``COWORK_*`` and ``MINDSHUB_*`` variable out of ``os.environ``
-    into this module. A second call keeps what the first captured and adds
-    what has appeared since."""
+    into this module. On desktop, also capture connector secrets supplied by
+    older launchers or dotenv. Repeated calls retain prior captures."""
     global _captured
-    moved = {name: value for name, value in os.environ.items() if name.startswith(SCRUBBED_PREFIXES)}
+    moved = {
+        name: value
+        for name, value in os.environ.items()
+        if name.startswith(SCRUBBED_PREFIXES)
+        or (desktop_handoff and name.upper() in DESKTOP_CONNECTOR_SECRETS)
+    }
     _captured = MappingProxyType({**_captured, **moved})
     for name in moved:
         os.environ.pop(name, None)

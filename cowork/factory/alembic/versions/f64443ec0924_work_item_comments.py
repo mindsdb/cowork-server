@@ -4,7 +4,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "f64443ec0924"
-down_revision = "a75b245539e9"
+down_revision = "bdc97d44705d"
 branch_labels = None
 depends_on = None
 
@@ -23,7 +23,7 @@ def upgrade() -> None:
     )
     op.create_index(
         "ix_factory_work_item_comments_item", "factory_work_item_comments",
-        ["owner_user_id", "work_item_id", "created_at"],
+        ["work_item_id", "owner_user_id", "created_at"],
     )
 
 

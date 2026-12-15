@@ -6,7 +6,8 @@ Drop and Reopen move a to-do as ``work_item_lifecycle`` says, and Start makes it
 """
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import Future
 from concurrent.futures import TimeoutError as LookupTimeout
 from contextlib import closing
 from datetime import UTC, datetime
@@ -16,14 +17,18 @@ import httpx
 from sqlmodel import Session, col, delete, func, select, update
 
 from cowork.coding.integrations import DeveloperIntegrationService
-from cowork.coding.project_models import SourceContextRequest, selected_linear_connection
+from cowork.coding.project_models import CodeProject, SourceContextRequest, selected_linear_connection
+from cowork.coding.work_discovery import DeveloperItemNotFound
+from cowork.coding.workspace import WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.factory.connector_reads import _team_issue
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     WorkItemCommentAdded, WorkItemCommentAddedData, WorkItemDeleted, WorkItemDeletedData,
 )
 from cowork.factory.library import (
-    LibraryError, delete_work_item_note_in_transaction, owned_page, publish_pending_page,
+    LibraryError, delete_work_item_note_in_transaction, owned_page, page_file_holds_what_cowork_wrote,
+    publish_pending_page,
 )
 from cowork.factory.models import (
     AgentsViewRow,
@@ -39,10 +44,11 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.project_connections import connector_read_scope
-from cowork.factory.source_text import quote_source_text
+from cowork.factory.source_text import quote_source_text, strip_hidden_characters
 from cowork.factory.work_item_contracts import (
     SourceLink, TodoCapture, WorkItem, WorkItemComment, WorkItemComments, WorkItemCreate,
 )
+from cowork.factory.work_item_repositories import resolve_work_item_repositories
 from cowork.factory.work_items import _owned_row, create_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -57,52 +63,84 @@ class OriginPageUnknown(LookupError):
 
 
 class NotRemovable(ValueError):
-    """Only a to-do that never started, with no comments and an unchanged note, can be deleted."""
+    """Only a to-do that never started, with no comments and an unchanged note and note file, can be deleted."""
 
 
 class NotATodo(ValueError):
     """Only a to-do takes comments."""
 
 
-def _look_up_ticket(*, db_uri: str, project_id: str, ticket_ref: str) -> SourceLink | None:
-    project, team = connector_read_scope(db_uri=db_uri, project_id=project_id)
-    connection = selected_linear_connection(project.connections)
-    if connection is None:
-        return None
+def _look_up_tickets(
+    *, project: CodeProject, team: str, connection: str, ticket_refs: list[str],
+) -> SourceLink | None:
+    """The first of ``ticket_refs`` that Linear names in the Project's team, read in order."""
     with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
         # A lookup that outlives the capture's wait still ends soon after it.
         integrations.client.timeout = httpx.Timeout(TICKET_LOOKUP_SECONDS)
-        issue = integrations.read(project, SourceContextRequest(
-            provider="linear", kind="issue", url=ticket_ref, connection_name=connection,
-        ), linear_team=team)
-    if issue.external_id != ticket_ref:
-        return None
-    return SourceLink(provider="linear", ref=issue.external_id, url=issue.url)
+        for ticket_ref in ticket_refs:
+            try:
+                issue = integrations.read(project, SourceContextRequest(
+                    provider="linear", kind="issue", url=ticket_ref, connection_name=connection,
+                ), linear_team=team)
+            except DeveloperItemNotFound:
+                continue
+            if issue.external_id == ticket_ref:
+                return SourceLink(provider="linear", ref=issue.external_id, url=issue.url)
+    return None
 
 
-def ticket_source(*, db_uri: str, project_id: str, ticket_ref: str) -> SourceLink | None:
-    """The Linear issue ``ticket_ref`` names through the Project's selected Linear connection, read outside any write,
-    or None when the Project has no such connection, Linear names no such issue, the read fails or it takes longer
-    than ``TICKET_LOOKUP_SECONDS``. The capture goes on either way, so each of those only logs."""
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="todo-ticket")
+def _look_up_in_a_daemon_thread(
+    *, project: CodeProject, team: str, connection: str, ticket_refs: list[str],
+) -> SourceLink | None:
+    """Run the lookup on a daemon thread and wait at most ``TICKET_LOOKUP_SECONDS`` for it. httpx's timeout bounds
+    each request's connect and read but not its DNS lookup, so a lookup the capture stops waiting for can run on.
+    A daemon thread can't hold up the sidecar's exit while it does."""
+    result: Future[SourceLink | None] = Future()
+
+    def look_up() -> None:
+        try:
+            result.set_result(
+                _look_up_tickets(project=project, team=team, connection=connection, ticket_refs=ticket_refs),
+            )
+        except Exception as error:
+            result.set_exception(error)
+
+    threading.Thread(target=look_up, name="todo-ticket", daemon=True).start()
+    return result.result(timeout=TICKET_LOOKUP_SECONDS)
+
+
+def ticket_source(*, db_uri: str, project_id: str, ticket_refs: list[str]) -> SourceLink | None:
+    """The Linear issue that the first of ``ticket_refs`` Linear names in the Project's team, read through the
+    Project's selected Linear connection outside any write. The canonical connector reader reads only the bound
+    team's issues (``cowork.factory.connector_reads._team_issue``), so a word with another team's prefix costs no
+    network call, and a Project with no team bound looks nothing up.
+
+    None when the Project has no Linear team, no word is that team's, Linear names none of them, the read fails or
+    it takes longer than ``TICKET_LOOKUP_SECONDS``. The capture goes on either way: a timeout or an expected
+    failure logs a warning, and any other error logs its trace."""
     try:
-        return pool.submit(
-            _look_up_ticket, db_uri=db_uri, project_id=project_id, ticket_ref=ticket_ref,
-        ).result(timeout=TICKET_LOOKUP_SECONDS)
+        project, team = connector_read_scope(db_uri=db_uri, project_id=project_id)
+        connection = selected_linear_connection(project.connections)
+        candidates = [ref for ref in ticket_refs if _team_issue(identifier=ref, team=team)]
+        if team is None or connection is None or not candidates:
+            return None
+        return _look_up_in_a_daemon_thread(project=project, team=team, connection=connection, ticket_refs=candidates)
     except LookupTimeout:
-        logger.info("A to-do's ticket lookup timed out, so the to-do links no ticket",
-                    extra={"event": "factory_todo_ticket_unlinked", "reason": "timeout"})
+        logger.warning("A to-do's ticket lookup timed out, so the to-do links no ticket",
+                       extra={"event": "factory_todo_ticket_unlinked", "reason": "timeout"})
+    except (WorkspaceError, httpx.HTTPError) as error:
+        # No usable connection, a refused or unscoped read, or no network.
+        logger.warning("A to-do's ticket lookup failed, so the to-do links no ticket",
+                       extra={"event": "factory_todo_ticket_unlinked", "reason": type(error).__name__})
     except Exception as error:
-        logger.info("A to-do's ticket lookup failed, so the to-do links no ticket",
-                    extra={"event": "factory_todo_ticket_unlinked", "reason": type(error).__name__})
-    finally:
-        pool.shutdown(wait=False)
+        logger.exception("A to-do's ticket lookup failed unexpectedly, so the to-do links no ticket",
+                         extra={"event": "factory_todo_ticket_unlinked", "reason": type(error).__name__})
     return None
 
 
 def _link_text(*, title: str) -> str:
-    """A page title as one line of Markdown link text."""
-    text = " ".join(title.splitlines())
+    """A page title as one line of Markdown link text with no hidden characters, stripped as a quote is."""
+    text = " ".join(strip_hidden_characters(text=title).split())
     return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
 
 
@@ -120,11 +158,15 @@ def _origin_link(*, session: Session, owner: str, capture: TodoCapture) -> str |
     return f"[{title}, line {origin.line}](library:{page.page_id}#L{origin.line})"
 
 
+def _has_text(value: str | None) -> bool:
+    return value is not None and value.strip() != ""
+
+
 def _note_body(*, session: Session, owner: str, capture: TodoCapture) -> str:
-    """The typed note, then the quoted selection, then the link to the page it came from, a blank line apart. With
-    neither a note nor a quote, the title starts the note."""
-    parts = [capture.note] if capture.note else []
-    if capture.quote:
+    """The typed note, then the quoted selection, then the link to the page it came from, a blank line apart. A note
+    or quote of whitespace alone counts as none. With neither a note nor a quote, the title starts the note."""
+    parts = [capture.note] if _has_text(capture.note) else []
+    if _has_text(capture.quote):
         parts.append(quote_source_text(text=capture.quote))
     if not parts:
         parts.append(capture.title)
@@ -135,13 +177,18 @@ def _note_body(*, session: Session, owner: str, capture: TodoCapture) -> str:
 
 
 def capture_todo(*, db_uri: str, owner: str, capture: TodoCapture) -> WorkItem:
-    """Make a Draft to-do with its note in one write. The title is stored as sent.
+    """Make a Draft to-do with its note in one write. ``TodoCapture`` stores the title on one line with no hidden
+    characters.
 
     Raises ``WorkItemProjectNotFound``, ``WorkItemRepositoryError`` and ``OriginPageUnknown``, each before anything
-    is written."""
+    is written and before the ticket lookup calls Linear."""
+    with read_transaction(db_uri=db_uri) as session:
+        # The write checks the same again; a capture it will refuse never calls Linear.
+        resolve_work_item_repositories(session=session, project_id=capture.project_id, selection=None)
+        _origin_link(session=session, owner=owner, capture=capture)
     sources = []
-    if capture.ticket_ref is not None:
-        source = ticket_source(db_uri=db_uri, project_id=capture.project_id, ticket_ref=capture.ticket_ref)
+    if capture.ticket_refs:
+        source = ticket_source(db_uri=db_uri, project_id=capture.project_id, ticket_refs=capture.ticket_refs)
         sources = [source] if source is not None else []
     with write_transaction(db_uri=db_uri) as session:
         created = create_work_item_in_transaction(
@@ -164,7 +211,8 @@ def _exists(session: Session, query) -> bool:
 
 def _removable(*, session: Session, row: FactoryWorkItemRow) -> LibraryPageRow | None:
     """The note page a to-do goes with when nothing else names the to-do: no agent, launch, ask, comment or other
-    page, and its note still holds only the capture's version. None when the to-do must stay."""
+    page, its note still holds only the capture's version, and the note's file holds what Cowork wrote there, as the
+    check before a save reads it. None when the to-do must stay."""
     if row.item_type != "todo" or row.state != "draft" or row.first_launch_id is not None:
         return None
     if (_exists(session, select(FactoryWorkItemMember.id).where(FactoryWorkItemMember.work_item_id == row.id))
@@ -181,7 +229,10 @@ def _removable(*, session: Session, row: FactoryWorkItemRow) -> LibraryPageRow |
     if note is None or note.work_item_id != row.id:
         return None
     versions = session.exec(select(func.count()).where(PageVersionRow.page_id == note.page_id)).one()
-    return note if versions == 1 else None
+    if versions != 1 or not page_file_holds_what_cowork_wrote(session=session, page=note):
+        # An edit made to the note's file outside Cowork, which no version holds yet, stays with its to-do.
+        return None
+    return note
 
 
 def delete_todo(*, db_uri: str, owner: str, work_item_id: str) -> None:

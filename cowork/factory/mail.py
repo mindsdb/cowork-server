@@ -30,21 +30,24 @@ from datetime import UTC, datetime, timedelta
 from typing import NamedTuple, NotRequired, TypedDict
 from uuid import uuid4
 
-from sqlalchemy import func
+from sqlalchemy import and_, case, func, or_, update
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.common.reference_data import PEER_SESSION_MESSAGE
+from cowork.factory.coordinator_successors import successor_id
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import MailRead, MailReadData, MailSent, MailSentData
 from cowork.factory.models import FactoryEventRow, MailKind, MailMessage
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
     OpenAgent,
-    active_launch_named,
+    active_launch_named_in_transaction,
     agent_names,
     another_users_launch_named,
+    coordinator_notice_session_id_in_transaction,
     open_agents,
+    open_session_ids_in_transaction,
 )
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -61,6 +64,8 @@ MAX_WAIT_SECONDS = 50.0
 READ_ALL_LIMIT = 100
 
 _PEER_KINDS: frozenset[MailKind] = frozenset({"mail", "peer_message"})
+#: The subject of the notice that tells a coordinator which coordinator it replaced (``hand_off_mail``).
+REPLACED_SUBJECT = "replaced"
 
 #: One message as ``mail_read`` returns it. A message another session wrote
 #: also carries ``PEER_SESSION_MESSAGE``'s trust and instruction.
@@ -129,7 +134,25 @@ def _unknown_session(*, scope: SessionScope) -> MailError:
     return MailError("unknown_session", names=[agent.name for agent in list_agents(scope=scope)])
 
 
-def _recipient_named(*, scope: SessionScope, to: str) -> str:
+def _current_recipient(*, session: Session, owner: str, project_id: str, session_id: str) -> str:
+    # A reply can name a coordinator several replacements back. Resolve each hop in the
+    # same write as the message, so a switch and a send have a single commit order.
+    seen = {session_id}
+    while successor := successor_id(session=session, owner=owner, project_id=project_id, session_id=session_id):
+        if successor in seen:
+            raise MailError("unknown_session")
+        seen.add(successor)
+        session_id = successor
+    return session_id
+
+
+def _open_recipient(*, session: Session, scope: SessionScope, session_id: str) -> str:
+    if session_id not in open_session_ids_in_transaction(session=session, user_id=scope.user_id, project_id=scope.project_id):
+        raise _unknown_session(scope=scope)
+    return session_id
+
+
+def _recipient_named(*, session: Session, scope: SessionScope, to: str) -> str:
     """The session ID a name reaches inside the caller's user and Cowork project, or ``user``."""
     if to == USER_RECIPIENT:
         # Only the coordinator's panel shows the user's messages, so only the
@@ -137,10 +160,14 @@ def _recipient_named(*, scope: SessionScope, to: str) -> str:
         if scope.flow_agent != "coordinator":
             raise MailError("wrong_agent", message="Only the coordinator sends mail to the user. Mail the coordinator.")
         return USER_RECIPIENT
-    launch = active_launch_named(db_uri=scope.db_uri, user_id=scope.user_id, project_id=scope.project_id, name=to)
+    launch = active_launch_named_in_transaction(session=session, user_id=scope.user_id, project_id=scope.project_id, name=to)
     if launch is not None and launch.session_id is not None:
         return launch.session_id
-    if another_users_launch_named(db_uri=scope.db_uri, user_id=scope.user_id, name=to):
+    # A caller addressing a predecessor by its immutable ID also reaches the successor.
+    current = _current_recipient(session=session, owner=scope.user_id, project_id=scope.project_id, session_id=to)
+    if current != to:
+        return _open_recipient(session=session, scope=scope, session_id=current)
+    if another_users_launch_named(session=session, user_id=scope.user_id, name=to):
         raise MailError("cross_user_refused")
     raise _unknown_session(scope=scope)
 
@@ -148,61 +175,61 @@ def _recipient_named(*, scope: SessionScope, to: str) -> str:
 def send_mail(
     *, scope: SessionScope, session_id: str, to: str, subject: str, body: str, in_reply_to: str | None,
 ) -> Sent:
-    recipient = _recipient_named(scope=scope, to=to)
-    if recipient == session_id:
-        raise MailError("invalid_argument", message="You can't send mail to yourself.")
-    if in_reply_to is not None:
-        with read_transaction(db_uri=scope.db_uri) as session:
+    with write_transaction(db_uri=scope.db_uri) as session:
+        recipient = _recipient_named(session=session, scope=scope, to=to)
+        if recipient == session_id:
+            raise MailError("invalid_argument", message="You can't send mail to yourself.")
+        if in_reply_to is not None:
             _own_message(session=session, scope=scope, session_id=session_id, mail_id=in_reply_to)
-    return _deliver(
-        scope=scope, session_id=session_id, recipient=recipient, subject=subject, body=body, in_reply_to=in_reply_to,
-    )
+        sent = _deliver(session=session, scope=scope, session_id=session_id, recipient=recipient,
+                        subject=subject, body=body, in_reply_to=in_reply_to)
+    notifier_for(db_uri=scope.db_uri).publish()
+    return sent
 
 
 def reply_mail(*, scope: SessionScope, session_id: str, mail_id: str, body: str) -> Sent:
-    """Answer a message the caller received, to the agent that sent it."""
-    with read_transaction(db_uri=scope.db_uri) as session:
+    """Answer a received message, forwarding a replaced coordinator's replies to its successor."""
+    with write_transaction(db_uri=scope.db_uri) as session:
         original = _own_message(session=session, scope=scope, session_id=session_id, mail_id=mail_id)
-    if original.from_session is None:
-        raise MailError("not_found")
-    if original.from_session not in {agent.session_id for agent in list_agents(scope=scope)}:
-        raise _unknown_session(scope=scope)
-    subject = original.subject if original.subject.startswith("Re: ") else f"Re: {original.subject}"
-    return _deliver(
-        scope=scope, session_id=session_id, recipient=original.from_session, subject=subject, body=body,
-        in_reply_to=original.id,
-    )
+        if original.from_session is None:
+            raise MailError("not_found")
+        recipient = _current_recipient(session=session, owner=scope.user_id, project_id=scope.project_id,
+                                       session_id=original.from_session)
+        _open_recipient(session=session, scope=scope, session_id=recipient)
+        subject = original.subject if original.subject.startswith("Re: ") else f"Re: {original.subject}"
+        sent = _deliver(session=session, scope=scope, session_id=session_id, recipient=recipient,
+                        subject=subject, body=body, in_reply_to=original.id)
+    notifier_for(db_uri=scope.db_uri).publish()
+    return sent
 
 
 def _deliver(
-    *, scope: SessionScope, session_id: str, recipient: str, subject: str, body: str, in_reply_to: str | None,
+    *, session: Session, scope: SessionScope, session_id: str, recipient: str, subject: str, body: str, in_reply_to: str | None,
 ) -> Sent:
     rate_key = (scope.db_uri, session_id, recipient)
-    with write_transaction(db_uri=scope.db_uri) as session:
-        now = _now()
-        _check_repeat_and_queue(session=session, scope=scope, session_id=session_id, recipient=recipient, body=body, now=now)
-        wait = _SEND_RATE.wait_seconds(key=rate_key, now=_monotonic())
-        if wait > 0:
-            raise MailError(
-                "rate_limited", retry_after_seconds=math.ceil(wait),
-                message=(
-                    f"You sent this recipient {SEND_BURST} messages at once, or more than {SEND_BURST} a minute. "
-                    "Batch what you have into one message, or wait retry_after_seconds before you send again."
-                ),
-            )
-        mail = MailMessage(
-            id=f"mail_{uuid4().hex}", user_id=scope.user_id, project_id=scope.project_id, from_session=session_id,
-            to_session=recipient, subject=subject, body=body, in_reply_to=in_reply_to, kind="mail",
-            chain_id=_sending_chain(session=session, scope=scope, session_id=session_id), created_at=now,
+    now = _now()
+    _check_repeat_and_queue(session=session, scope=scope, session_id=session_id, recipient=recipient, body=body, now=now)
+    wait = _SEND_RATE.wait_seconds(key=rate_key, now=_monotonic())
+    if wait > 0:
+        raise MailError(
+            "rate_limited", retry_after_seconds=math.ceil(wait),
+            message=(
+                f"You sent this recipient {SEND_BURST} messages at once, or more than {SEND_BURST} a minute. "
+                "Batch what you have into one message, or wait retry_after_seconds before you send again."
+            ),
         )
-        session.add(mail)
-        append_in_transaction(session=session, event=MailSent(
-            user_id=scope.user_id, project_id=scope.project_id, session_id=session_id, harness=scope.harness,
-            work_item_id=scope.work_item_id, source="mcp",
-            data=MailSentData(mail_id=mail.id, to_session_id=recipient),
-        ))
-        _SEND_RATE.take(key=rate_key, now=_monotonic())
-    notifier_for(db_uri=scope.db_uri).publish()
+    mail = MailMessage(
+        id=f"mail_{uuid4().hex}", user_id=scope.user_id, project_id=scope.project_id, from_session=session_id,
+        to_session=recipient, subject=subject, body=body, in_reply_to=in_reply_to, kind="mail",
+        chain_id=_sending_chain(session=session, scope=scope, session_id=session_id), created_at=now,
+    )
+    session.add(mail)
+    append_in_transaction(session=session, event=MailSent(
+        user_id=scope.user_id, project_id=scope.project_id, session_id=session_id, harness=scope.harness,
+        work_item_id=scope.work_item_id, source="mcp",
+        data=MailSentData(mail_id=mail.id, to_session_id=recipient),
+    ))
+    _SEND_RATE.take(key=rate_key, now=_monotonic())
     return Sent(id=mail.id, delivered=True)
 
 
@@ -395,12 +422,56 @@ def write_notice_in_transaction(
     *, session: Session, user_id: str, project_id: str, to_session: str, subject: str, body: str,
 ) -> str:
     """``write_notice`` in the caller's write, under the same rule for its words."""
+    recipient = _current_recipient(session=session, owner=user_id, project_id=project_id, session_id=to_session)
     mail = MailMessage(
-        id=f"mail_{uuid4().hex}", user_id=user_id, project_id=project_id, from_session=None, to_session=to_session,
+        id=f"mail_{uuid4().hex}", user_id=user_id, project_id=project_id, from_session=None, to_session=recipient,
         subject=subject, body=body, kind="notice", created_at=_now(),
     )
     session.add(mail)
     return mail.id
+
+
+def notify_coordinator_in_transaction(
+    *, session: Session, user_id: str, project_id: str, subject: str, body: str,
+) -> str | None:
+    """Write one notice to the project's coordinator, the current one or else the last one that started
+    (``coordinator_notice_session_id_in_transaction``), in the caller's write, and return its id. A project with no
+    such coordinator gets nothing, and the answer is None. ``write_notice``'s rule holds for the words: a
+    caller fills them only with Cowork's own fields, such as a work item's short id, an outcome, an agent's launch
+    name and ``FLOW_AGENT_LABELS``, never a title or any text that a user or an agent wrote."""
+    to_session = coordinator_notice_session_id_in_transaction(session=session, user_id=user_id, project_id=project_id)
+    if to_session is None:
+        return None
+    return write_notice_in_transaction(
+        session=session, user_id=user_id, project_id=project_id, to_session=to_session, subject=subject, body=body,
+    )
+
+
+def hand_off_mail(
+    *, session: Session, owner: str, project_id: str, session_id: str, predecessor_id: str, predecessor_name: str,
+) -> str:
+    """Transfer unread peer messages and Cowork's unread notices, and leave a quiet receipt, in the same write as
+    the switch. The successor keeps the project's pages, so it reads each close, drop, reopen and hand-off notice
+    the predecessor never read. An earlier replacement's receipt names the predecessor and stays with it."""
+    from cowork.factory.mail_wake import refresh_mail
+
+    session.execute(update(MailMessage).where(
+        MailMessage.user_id == owner, MailMessage.project_id == project_id, MailMessage.to_session == predecessor_id,
+        col(MailMessage.read_at).is_(None),
+        or_(col(MailMessage.kind).in_(_PEER_KINDS),
+            and_(MailMessage.kind == "notice", MailMessage.subject != REPLACED_SUBJECT)),
+    ).values(
+        original_to_session=func.coalesce(MailMessage.original_to_session, MailMessage.to_session),
+        prior_wake_session=case((col(MailMessage.announced_at).is_not(None),
+                                 func.coalesce(MailMessage.prior_wake_session, MailMessage.to_session))),
+        to_session=session_id,
+    ))
+    for recipient in (predecessor_id, session_id):
+        refresh_mail(session=session, session_id=recipient, user_id=owner, project_id=project_id)
+    return write_notice_in_transaction(
+        session=session, user_id=owner, project_id=project_id, to_session=session_id, subject=REPLACED_SUBJECT,
+        body=f"You replaced {predecessor_name} (session {predecessor_id}).",
+    )
 
 
 def user_mail_in_transaction(*, session: Session, user_id: str, project_id: str, limit: int) -> list[MailMessage]:

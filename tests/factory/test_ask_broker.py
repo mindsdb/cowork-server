@@ -7,6 +7,7 @@ from threading import Barrier
 import pytest
 
 from cowork.factory import ask_broker as broker_module
+from cowork.factory.ask_answers import claude_dialog
 from cowork.factory.ask_broker import AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, Handoff
 from cowork.factory.event_stream import append_event, events_after
@@ -119,6 +120,20 @@ def test_oldest_open_ask_controls_delivery_and_repeated_confirms_are_noops(broke
     assert [event.kind for event in _events(broker=broker)] == ["ask.opened", "ask.opened", "ask.answered"]
 
 
+def test_a_claude_code_dialog_is_a_permission_question_or_plan_its_hook_raised():
+    """The answer route, the answer's validation and the restart read one rule (``claude_dialog``)."""
+    def row(**fields) -> AskRow:
+        return AskRow(**{"ask_id": "ask", "kind": "plan_review", "harness": "claude_code", "source": "hook",
+                         "handoff": None, **fields})
+
+    assert all(claude_dialog(row=row(kind=kind)) for kind in ("permission", "question", "plan_review"))
+    assert not any(claude_dialog(row=row(**fields)) for fields in (
+        {"kind": "next_agent"}, {"kind": "session_close"}, {"harness": "codex_engine"}, {"harness": "codex_tab"},
+        {"source": "window"}, {"source": "agent_view"}, {"source": "mcp"},
+        {"handoff": Handoff(kind="plan", flow_agent="build", report_written=False).model_dump(mode="json")},
+    ))
+
+
 def test_restart_settles_only_hosted_hook_and_engine_holds(broker):
     held, unsent = Hold(), Hold()
     _open(broker=broker, hold=held)
@@ -146,6 +161,50 @@ def test_restart_settles_only_hosted_hook_and_engine_holds(broker):
         broker.answer(ask_id="unsent", body={"decision": "allow_once"})
     assert (no_hold.value.status_code, no_hold.value.body) == (409, {"reason": "hold_lost"})
     assert broker.answered_in_tab(ask_id="unsent").state == "answered_in_tab"
+
+
+def test_restart_turns_a_codex_tabs_hook_asks_tab_only_sent_ones_included(broker):
+    """The held ``permission_request`` call ended with the previous process, so Codex shows its own prompt, and a
+    sent answer may never have reached Codex."""
+    sent, held = Hold(), Hold()
+    _open(broker=broker, ask=_ask(ask_id="sent", harness="codex_tab", answerable_in=["inbox"]), hold=sent)
+    _open(broker=broker, ask=_ask(ask_id="held", harness="codex_tab", session_id="other", answerable_in=["inbox"]),
+          hold=held)
+    question = _ask(ask_id="question", kind="question", harness="codex_tab", session_id="third",
+                    questions=[AskQuestion(text="Which branch?", options=[], multi_select=False)])
+    _open(broker=broker, ask=question)
+    _open(broker=broker, ask=_ask(ask_id="tab", harness="codex_tab", session_id="fourth", answerable_in=["tab"]))
+    # A request_user_input card opens for the tab alone, and its PostToolUse or turn end closes it.
+    _open(broker=broker, ask=question.model_copy(update={"ask_id": "tab question", "session_id": "fifth",
+                                                          "answerable_in": ["tab"]}))
+    broker.answer(ask_id="sent", body={"decision": "allow_once"})
+    assert _stored(broker=broker, ask_id="sent").sent_at is not None
+    broker.recover()
+    broker.recover()
+    for ask_id in ("sent", "held", "question", "tab", "tab question"):
+        stored = _stored(broker=broker, ask_id=ask_id)
+        assert (stored.state, stored.answerable_in, stored.sent_at, stored.decision) == ("open", ["tab"], None, None)
+    # Only the sent answer ended the agent's wait, so only its return puts the wait back.
+    returned = [(event.data["ask_id"], event.source) for event in _events(broker=broker) if event.kind == "ask.returned"]
+    assert returned == [("sent", "sidecar")]
+    assert (sent.releases, held.releases) == (1, 1)
+    assert not [event for event in _events(broker=broker) if event.kind == "ask.withdrawn"]
+    with pytest.raises(AskError) as tab_only:
+        broker.answer(ask_id="sent", body={"decision": "deny"})
+    assert tab_only.value.status_code == 409
+
+
+def test_the_inbox_answers_a_codex_tabs_hook_asks_in_any_order(broker):
+    """Each held ``permission_request`` call is its own MCP call, so neither card waits behind the other."""
+    first, second = Hold(), Hold()
+    _open(broker=broker, ask=_ask(ask_id="z", harness="codex_tab", answerable_in=["inbox"]), hold=first)
+    _open(broker=broker, ask=_ask(ask_id="b", harness="codex_tab", answerable_in=["inbox"]), hold=second)
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    assert [(ask.ask_id, ask.queue_blocked) for ask in snapshot.open_asks] == [("z", False), ("b", False)]
+    assert broker.answer(ask_id="b", body={"decision": "allow_once"}).sent_at is not None
+    assert (len(first.deliveries), len(second.deliveries)) == (0, 1)
+    assert broker.answer(ask_id="z", body={"decision": "deny"}).sent_at is not None
+    assert [answer.decision for answer in first.deliveries] == ["deny"]
 
 
 def test_end_withdraws_held_ask_and_survives_replayed_late_open_but_page_question_has_own_lifetime(broker):

@@ -18,6 +18,7 @@ from cowork.factory.epoch import next_epoch, settle_stream_epoch
 from cowork.factory.event_stream import (
     TOOL_OUTPUT_BYTES,
     append_event,
+    append_in_transaction,
     bounded_data,
     events_after,
     stream_position,
@@ -284,6 +285,100 @@ def test_a_lone_surrogate_is_stored_as_well_formed_text(db_uri, factory_home):
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(1,)]
 
 
+def _tool(*, output: str | None = None, tool_input: object = None) -> ev.ToolUsed:
+    return ev.ToolUsed(**SESSION, source="hook", data=ev.ToolUsedData(
+        tool_name="Bash", success=True, input=tool_input, output=output,
+    ))
+
+
+def _reply(*, reply: str | None) -> ev.TurnEnded:
+    return ev.TurnEnded(**SESSION, source="hook", data=ev.TurnEndedData(turn_index=0, reason="stop", reply=reply))
+
+
+def _stored_marks(*, factory_home, seq: int) -> str | None:
+    """The ``partial_fields`` column as SQLite holds it."""
+    ((marks,),) = factory_home.rows(sql="SELECT partial_fields FROM factory_events WHERE seq = ?", parameters=(seq,))
+    return marks
+
+
+def test_an_output_of_exactly_8_kib_is_unmarked_and_one_byte_more_is_marked(db_uri, factory_home):
+    whole = append_event(db_uri=db_uri, event=_tool(output="a" * TOOL_OUTPUT_BYTES)).row
+    cut = append_event(db_uri=db_uri, event=_tool(output="a" * (TOOL_OUTPUT_BYTES + 1))).row
+
+    assert (whole.data["output"], whole.partial_fields) == ("a" * TOOL_OUTPUT_BYTES, [])
+    assert (cut.data["output"], cut.partial_fields) == ("a" * TOOL_OUTPUT_BYTES, ["output"])
+    assert [_stored_marks(factory_home=factory_home, seq=row.seq) for row in (whole, cut)] == ["[]", '["output"]']
+
+
+def test_a_multibyte_output_under_8192_characters_but_over_8_kib_is_marked(db_uri):
+    # 3,000 three-byte characters are 9,000 bytes: the byte cut alone shortens it.
+    output = "€" * 3_000
+
+    row = append_event(db_uri=db_uri, event=_tool(output=output)).row
+
+    assert row.data["output"] == "€" * (TOOL_OUTPUT_BYTES // 3)
+    assert row.partial_fields == ["output"]
+
+
+def test_a_credential_in_an_output_is_redacted_and_not_marked(db_uri):
+    row = append_event(db_uri=db_uri, event=_tool(output="Authorization: Bearer sk-test-123")).row
+
+    assert row.data["output"] == "Authorization: Bearer [redacted]"
+    assert row.partial_fields == []
+
+
+@pytest.mark.parametrize(("secret", "length", "marks"), [
+    # Redaction shrinks 8,195 characters to 8,165, which fit whole.
+    ("s" * 40, TOOL_OUTPUT_BYTES + 3, []),
+    # Redaction grows 8,190 characters to 8,198, which the cut shortens.
+    ("ab", TOOL_OUTPUT_BYTES - 2, ["output"]),
+], ids=["redaction-shrinks-it-under", "redaction-grows-it-over"])
+def test_an_output_is_marked_by_its_length_after_redaction_not_before(db_uri, secret, length, marks):
+    head = f"token={secret} "
+    output = head + "x" * (length - len(head))
+
+    row = append_event(db_uri=db_uri, event=_tool(output=output)).row
+
+    assert row.data["output"].startswith("token=[redacted] ")
+    assert row.partial_fields == marks
+
+
+def test_a_prompt_and_a_reply_past_8192_characters_are_marked_and_ones_at_it_are_not(db_uri):
+    rows = [append_event(db_uri=db_uri, event=event).row for event in (
+        _turn(prompt="p" * 8_192), _turn(prompt="p" * 8_193), _reply(reply="r" * 8_192), _reply(reply="r" * 8_193),
+        _reply(reply=None),
+    )]
+
+    assert [row.partial_fields for row in rows] == [[], ["prompt"], [], ["reply"], []]
+
+
+def test_an_input_with_a_long_string_is_marked_before_a_cut_output(db_uri):
+    long_input = append_event(db_uri=db_uri, event=_tool(tool_input={"command": "x" * 9_000}, output="done")).row
+    both = append_event(db_uri=db_uri, event=_tool(tool_input={"command": "x" * 9_000}, output="o" * 9_000)).row
+
+    assert long_input.data["input"] == {"command": "x" * 8_192}
+    assert long_input.partial_fields == ["input"]
+    assert both.partial_fields == ["input", "output"]
+
+
+def test_a_cut_its_producer_made_first_is_marked_among_the_fields_its_kind_marks(db_uri):
+    with write_transaction(db_uri=db_uri) as session:
+        tool = append_in_transaction(session=session, event=_tool(output="[]"), cut_fields=frozenset({"output"})).row
+        turn = append_in_transaction(session=session, event=_turn(prompt="hi"), cut_fields=frozenset({"output"})).row
+
+    assert (tool.data["output"], tool.partial_fields) == ("[]", ["output"])
+    assert turn.partial_fields == []
+
+
+def test_a_kind_with_no_cut_fields_stores_no_marks(db_uri, factory_home):
+    compacted = ev.Compacted(**SESSION, source="hook", data=ev.CompactedData(trigger="auto"))
+
+    row = append_event(db_uri=db_uri, event=compacted).row
+
+    assert row.partial_fields is None
+    assert _stored_marks(factory_home=factory_home, seq=row.seq) is None
+
+
 #: One event of each kind this union types, every field filled.
 EVERY_KIND: list[ev.FactoryEvent] = [
     ev.AskUpdated(user_id="user-1", project_id="proj-1", source="sidecar",
@@ -292,6 +387,7 @@ EVERY_KIND: list[ev.FactoryEvent] = [
         repo="sample/app", number=1, branch="work", linked_by="branch", state="draft", ci="pending")),
     ev.CIState(**SESSION, work_item_id="wi_1", data=ev.CIStateData(
         repo="sample/app", number=1, state="failing", failing_checks=["test"])),
+    ev.PartState(**SESSION, work_item_id="wi_1", data=ev.PartStateData(label="parser", state="done")),
     ev.UsageRequest(**SESSION, source="otel", data=ev.RequestRecord(
         session_id="s-1", conversation_index=1, turn_index=0, request_id="req-1", maker="session",
         model="opus", began_at=datetime(2026, 12, 1, tzinfo=UTC), working_seconds=1, status="ok",

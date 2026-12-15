@@ -10,8 +10,10 @@ from typing import Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from cowork.coding.command_approvals import literal_command_prefix
-from cowork.coding.redaction import REDACTED, sanitize
-from cowork.factory.ask_records import Ask, AskQuestion, Grant
+from cowork.coding.redaction import REDACTED, redact_text, sanitize
+from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, ask_from_row
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS, AskNoteText
+from cowork.factory.models import AskRow
 
 
 class AskError(Exception):
@@ -48,7 +50,26 @@ class QuestionAnswer(_Body):
     answers: list[AnswerItem] = Field(min_length=1)
 
 
-WindowAnswer = PermissionAnswer | QuestionAnswer
+class ReachesPeopleAnswer(_Body):
+    """The go on a write that other people see. ``allow_once`` is the card's go; a draft PR ask takes
+    ``allow_once`` or ``deny`` only, with no note."""
+
+    decision: Literal["allow_once", "deny", "send_back"]
+    note: str | None = None
+
+
+class PlanAnswer(_Body):
+    """A person's answer to a Claude Code agent's plan (its ExitPlanMode): Approve plan, or Keep planning.
+
+    ``note`` is the input the person added. Keep planning sends it to the agent with the deny. After an approval,
+    the desktop types it as the user's next prompt, which is journaled as any prompt is. The ask stores only the
+    note's length."""
+
+    decision: Literal["plan_accepted", "send_back"]
+    note: AskNoteText | None = None
+
+
+WindowAnswer = PermissionAnswer | QuestionAnswer | ReachesPeopleAnswer | PlanAnswer
 
 
 class ValidAnswer(NamedTuple):
@@ -122,8 +143,33 @@ def actionable_grant(grant: Grant | None) -> bool:
 
 _DISPLAY_FIELDS = {
     "summary", "grant", "questions", "plan", "parts", "draft_message", "rules", "memory_change",
-    "proposal", "changes", "files",
+    "proposal", "changes", "files", "draft_pr",
 }
+
+
+#: The dialogs a Claude Code agent's hook raises as asks: a permission prompt, an AskUserQuestion or an MCP
+#: server's form, and an ExitPlanMode.
+CLAUDE_DIALOG_KINDS: frozenset[AskKind] = frozenset({"permission", "question", "plan_review"})
+
+
+def claude_dialog(*, row: AskRow) -> bool:
+    """Whether a Claude Code agent's hook raised the stored ask for one of its own dialogs, which the agent's
+    Terminal shows and answers too (``CLAUDE_DIALOG_KINDS``). Cowork's own asks carry a hand-off or another
+    source."""
+    return (row.harness == "claude_code" and row.source == "hook" and row.handoff is None
+            and row.kind in CLAUDE_DIALOG_KINDS)
+
+
+def hook_plan(*, row: AskRow) -> bool:
+    """Whether the stored ask is a Claude Code agent's own plan, its ExitPlanMode. Cowork's own plan asks carry a
+    hand-off and take their answer on the hand-off route (``cowork.factory.handoff_answers``)."""
+    return claude_dialog(row=row) and row.kind == "plan_review"
+
+
+def _plan_opening(*, ask: Ask) -> bool:
+    """Whether the opening ``ask`` is a Claude Code agent's own plan. An opening has no source until the broker
+    stores it. Only the agent's hook opens a Claude Code plan with no hand-off, so its row is a ``hook_plan``."""
+    return ask.kind == "plan_review" and ask.harness == "claude_code" and ask.handoff is None
 
 
 def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
@@ -132,7 +178,10 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     if grant is not None and tool_name and grant.type in ("mcp_tool", "other"):
         grant = grant.model_copy(update={"tool_name": tool_name})
         ask = ask.model_copy(update={"grant": grant})
-    original = ask.model_dump(mode="json", include=_DISPLAY_FIELDS)
+    # A Claude Code agent's own plan is one text the person reads whole before the go, so it takes its own bound
+    # and none of the other fields' budget. Cowork's own plan asks keep the bound their step_done summary states.
+    own_plan = _plan_opening(ask=ask)
+    original = ask.model_dump(mode="json", include=(_DISPLAY_FIELDS - {"plan"}) if own_plan else _DISPLAY_FIELDS)
     display = sanitize(original)
     identity = ask.model_dump(exclude=_DISPLAY_FIELDS)
     try:
@@ -140,13 +189,23 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     except ValidationError:
         # A truncated nested model can lack required fields. Keep its identity and a safe native fallback.
         return Ask.model_validate({**identity, "summary": display.get("summary", ""), "answerable_in": ["tab"]})
+    if own_plan and ask.plan is not None:
+        safe.plan = redact_text(ask.plan)[:ASK_PLAN_MAX_CHARS]
     if safe.grant is not None and remember_rule(ask=safe) is None:
         safe.grant.remember = None
     if safe.secret or (
         safe.kind == "permission" and (
             not actionable_grant(safe.grant) or original["grant"] != display.get("grant")
         )
-    ) or (safe.kind == "question" and original["questions"] != display.get("questions")):
+    ) or (safe.kind == "question" and original["questions"] != display.get("questions")) or (
+        # A draft PR ask's card shows in full what its Allow once may publish: the push, and the title and the body
+        # with its tail for a PR the allow opens. A PR already open on the branch keeps its own title and body.
+        safe.kind == "reaches_people" and (safe.draft_pr is None or original["draft_pr"] != display.get("draft_pr"))
+    ) or (
+        # A Claude Code agent's own plan is answered only when it shows whole: redaction or the length cut
+        # changed none of it.
+        own_plan and (not safe.plan or safe.plan != ask.plan)
+    ):
         safe.answerable_in = ["tab"]
         if safe.grant is not None:
             safe.grant.remember = None
@@ -158,7 +217,8 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     return safe
 
 
-def validate_answer(*, ask: Ask, body: object) -> ValidAnswer:
+def validate_answer(*, row: AskRow, body: object) -> ValidAnswer:
+    ask = ask_from_row(row=row)
     try:
         if ask.kind == "permission":
             if not actionable_grant(ask.grant):
@@ -170,6 +230,15 @@ def validate_answer(*, ask: Ask, body: object) -> ValidAnswer:
             elif permission.rule is not None:
                 raise invalid_answer()
             return ValidAnswer(permission, permission.decision, None, None)
+        if ask.kind == "reaches_people":
+            # Only a draft PR ask opens this kind so far, and it takes Allow once or Deny.
+            go = ReachesPeopleAnswer.model_validate(body)
+            if ask.draft_pr is None or ask.secret or go.decision == "send_back" or go.note is not None:
+                raise invalid_answer()
+            return ValidAnswer(go, go.decision, None, None)
+        if hook_plan(row=row) and not ask.secret:
+            plan = PlanAnswer.model_validate(body)
+            return ValidAnswer(plan, plan.decision, len(plan.note) if plan.note is not None else None, None)
         if ask.kind != "question" or ask.secret:
             raise invalid_answer()
         question = QuestionAnswer.model_validate(body)

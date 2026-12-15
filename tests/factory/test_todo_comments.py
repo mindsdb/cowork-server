@@ -71,7 +71,8 @@ def test_a_comment_needs_the_proof_and_a_body_within_its_limit(work_item_api, fa
     for headers in ({}, {app_secret.WINDOW_PROOF_HEADER: "incorrect"}):
         denied = client.post(path, headers=headers, json={"body": "Hello"})
         assert (denied.status_code, denied.headers["X-Cowork-Reason"]) == (403, "window_proof_required")
-    for body in ({"body": ""}, {"body": "x" * (COMMENT_BODY_MAX_CHARS + 1)}, {}, {"body": "ok", "extra": 1}):
+    for body in ({"body": ""}, {"body": " "}, {"body": "\n\t \u3000"}, {"body": "x" * (COMMENT_BODY_MAX_CHARS + 1)}, {},
+                 {"body": "ok", "extra": 1}):
         assert client.post(path, headers=PROVED, json=body).status_code == 422
     assert client.get(path).json() == {"comments": []}
     assert stream_position(db_uri=factory_home.db_uri) == position

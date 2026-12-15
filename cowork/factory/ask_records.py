@@ -50,11 +50,13 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
+    "coordinator_replace", "coordinator_restart",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
 #: or cancels in the Inbox (``cowork.factory.session_end``).
-NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close"})
+NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
+                                    "coordinator_replace", "coordinator_restart"})
 MemorySlot = Literal["profile", "rules", "lessons"]
 #: A repository item is a fact an agent learned about one of its work item's
 #: repositories; it lives in that repository's ``lessons`` slot.
@@ -99,6 +101,8 @@ class ProposedPart(BaseModel):
 
 
 class Proposal(BaseModel):
+    #: The predecessor's immutable session ID on a coordinator replacement.
+    replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_agent: FlowAgent
     work_item_id: str | None = None
     work_kind: WorkKind | None = None
@@ -236,6 +240,32 @@ class WorkItemChange(BaseModel):
     selected: bool
 
 
+#: The agents that call ``pr_create_draft``, as a draft PR ask names its asker. ``cowork.factory.draft_prs``'s
+#: ``DRAFT_PR_AGENTS`` holds the same set, and a test checks that the two agree. Mirrored in cowork's
+#: src/shared/factory-contract.ts (``DRAFT_PR_AGENTS`` and ``DraftPrAgent``).
+DraftPrAgent = Literal["build", "debug", "review"]
+
+
+class DraftPr(BaseModel):
+    """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
+    whose title is ``title`` and whose body is ``body`` followed by ``published_body_tail``. When the branch already
+    has an open or draft PR, the allow pushes ``head`` and returns that PR, whose title and body stay as they were.
+    ``merge_after`` names the work item's PRs that merge first, as ``owner/name#number``. ``agent`` is the work item's
+    agent that asks. Mirrored in cowork's src/shared/factory-contract.ts (``DraftPr``, read by ``readDraftPr``)."""
+
+    repo: str
+    head: str
+    base: str
+    title: str
+    body: str
+    merge_after: list[str] = Field(default_factory=list)
+    agent: DraftPrAgent
+    #: The ``Depends-On:`` lines Cowork writes after the caller's body, with a blank line before them when the body
+    #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
+    #: hook, which opens its ask before the call, never holds any. Left off when empty.
+    published_body_tail: str = Field(default="", exclude_if=lambda value: not value)
+
+
 class AskOpening(BaseModel):
     """Fields known at open. The event never carries the user's eventual answer."""
 
@@ -258,6 +288,8 @@ class AskOpening(BaseModel):
     handoff: Handoff | None = Field(default=None, exclude_if=lambda value: value is None)
     changes: list[WorkItemChange] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
+    #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
+    draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
     answerable_in: list[Literal["inbox", "tab"]]
     opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: AwareDatetime | None = None
@@ -289,7 +321,8 @@ class AskOpenedData(AskOpening):
 #: Why an ask went back to its Terminal: ``still_asks`` when Claude Code still
 #: showed its permission prompt after the window's allow
 #: (``cowork.factory.claude_agent_view``), and for that tool's later asks in
-#: the same session. Mirrored in cowork's
+#: the same session, or would still show it, as for an MCP tool whose server
+#: marks it ``requiresUserInteraction``. Mirrored in cowork's
 #: src/renderer/cowork/factory/asks/types.ts (``ASK_TERMINAL_REASONS``).
 TerminalReason = Literal["still_asks"]
 
@@ -326,6 +359,23 @@ class HookMatch(BaseModel):
     #: The user's Esc or Ctrl+C rejected the dialog or stopped its turn (an
     #: Interrupt hook), so no key in the tab answered it.
     interrupted: bool = False
+    #: The digest of the Codex thread whose call waits on the card's
+    #: ``permission_request`` call, when the call named its thread
+    #: (``cowork.factory.codex_permission_asks``). That thread's next sampling
+    #: request closes a card the tab answers.
+    thread: str | None = None
+    #: A Codex tab's hook showed that the agent moved past the card while its
+    #: sent answer waited on the bridge's receipt: the call's PostToolUse, its
+    #: turn's Stop or Interrupt, or the writer's prompt of a new turn. A lost
+    #: receipt then closes the card rather than returning it to the tab
+    #: (``ask_broker._lose_hold``).
+    moved_past: bool = False
+    #: Its thread's next sampling request closed this Codex shell card before
+    #: the PostToolUse of the command's run came. A command that outlasts its
+    #: call reports its run in the PostToolUse of a later ``write_stdin``
+    #: poll, which pairs with this card rather than with a newer card for the
+    #: same command (``cowork.factory.codex_hook_adapter``).
+    run_unreported: bool = False
 
 
 class Ask(AskOpening):
@@ -354,6 +404,8 @@ class Ask(AskOpening):
 
 
 class OpenAsk(Ask):
+    #: A replacement waiting for the incumbent's handoff has no action for the user yet.
+    coordinator_writing: bool = Field(default=False, exclude_if=lambda value: not value)
     rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)
     opened_seq: int = 0
     project_id: str
@@ -410,3 +462,8 @@ def ask_from_row(*, row: AskRow) -> Ask:
 def proposal_of(*, row: AskRow) -> Proposal | None:
     """The stored proposal of a next-agent ask, read as its model; None for an ask that carries none."""
     return None if row.proposal is None else Proposal.model_validate(row.proposal)
+
+
+def draft_pr_of(*, row: AskRow) -> DraftPr | None:
+    """The stored push and PR of a draft PR ask, read as its model; None for an ask that carries none."""
+    return None if row.draft_pr is None else DraftPr.model_validate(row.draft_pr)

@@ -1,0 +1,24 @@
+{
+  "session_id": "263fdf06-f222-4458-9a24-bacfb4436155",
+  "transcript_path": "/home/user/.claude/projects/-project/263fdf06-f222-4458-9a24-bacfb4436155.jsonl",
+  "cwd": "/project",
+  "prompt_id": "a7a4d7f6-cace-4683-bed2-9e92105c2d5f",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "mcp__cowork__pr_create_draft",
+  "tool_input": {
+    "repo": "acme/alpha",
+    "head": "work/feature",
+    "base": "main",
+    "title": "Add retry to the sync job",
+    "body": "Retries the sync job three times.",
+    "merge_after": []
+  },
+  "mcp_server": {
+    "name": "cowork",
+    "source": "dynamic"
+  }
+}

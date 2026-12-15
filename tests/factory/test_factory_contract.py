@@ -10,7 +10,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory import ask_records, contract, hook_inputs, send_record_contracts, tray, tray_contracts
+from cowork.factory import ask_records, contract, hook_inputs, schemas, send_record_contracts, tray, tray_contracts
 from cowork.factory.events import TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 
@@ -36,8 +36,15 @@ def test_the_mirrored_values():
     assert contract.SESSION_CLOSE_KEEP_PATH == "/api/v1/factory/sessions/{session_id}/close-request/keep"
     assert contract.FACTORY_NOTIFIER_CURSOR_PATH == "/api/v1/factory/notifier/cursor"
     assert list(contract.NotifierCursor.model_fields) == ["epoch", "last_notified_seq"]
+    assert contract.REPLACED_SESSION_HEADER == "X-Factory-Replaced-Session"
     assert contract.LAUNCH_SEQ_HEADER == "X-Cowork-Launch-Seq"
+    assert contract.KNOWN_EXIT_HEADER == "X-Cowork-Known-Exit"
     assert contract.SESSION_RECORDS_PATH == "/api/v1/factory/sessions/{session_id}/records"
+    assert contract.SESSION_PICKS_PATH == "/api/v1/factory/sessions/{session_id}/picks"
+    assert contract.SESSION_PICKS_LOCKED == "picks_locked"
+    assert contract.SESSION_PICKS_EFFORT_REQUIRED == "effort_required"
+    assert list(schemas.SessionPicksWrite.model_fields) == ["model", "effort", "ultracode"]
+    assert list(schemas.SessionPicks.model_fields) == ["model", "effort", "ultracode"]
     assert contract.FACTORY_RECORDS_PATH == "/api/v1/factory/records"
     assert get_args(contract.RecordsDeleteRefusal) == ("agent_running", "unknown_agent")
     assert contract.PENDING_RECORDS_DELETE_MARKER == ".pending-records-delete"
@@ -646,6 +653,7 @@ def test_the_launch_routes_and_codes():
     assert contract.SESSION_FOLDER_ENV == "COWORK_SESSION_FOLDER"
     assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
     assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
+    assert contract.DRAFT_PR_TOOL == "pr_create_draft"
     assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create")
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
@@ -894,6 +902,7 @@ def test_the_coordinator_values():
         FactoryCoordinatorStart,
     )
     from cowork.factory.handoff_answers import CoordinatorProposalLink, HandoffStart
+    from cowork.factory.new_work_coordinator import FactoryNewWorkCoordinator
     from cowork.factory.start_box import FactoryCoordinatorStartReceipt, FactoryCoordinatorStartRequest
     from cowork.factory.work_item_contracts import NO_CODE_AGENTS
     from cowork.factory.worktree_routes import PrepareRequest
@@ -903,13 +912,20 @@ def test_the_coordinator_values():
     # test_factory_version.py pins the current markers.
     assert "factory-api-110" in factory_api_markers()
     assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
+    assert contract.FACTORY_NEW_WORK_COORDINATOR_PATH == "/api/v1/factory/new-work-coordinator"
+    assert list(FactoryNewWorkCoordinator.model_fields) == ["use_coordinator"]
+    assert contract.FACTORY_COORDINATOR_LIFECYCLE_PATH == "/api/v1/factory/coordinator/lifecycle"
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
     assert get_args(StartedBy) == ("user", "flow_step", "proposal", "library_update")
     assert list(FactoryCoordinatorStartRequest.model_fields) == ["request_id", "project_id", "pick", "memory_level"]
     assert list(FactoryCoordinatorStartReceipt.model_fields) == ["proposal_ask_id", "name"]
-    assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "replies", "started"]
-    assert list(FactoryCoordinatorSession.model_fields) == ["session_id", "name", "state", "launched_at"]
+    assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "lifecycle", "replies", "started"]
+    assert list(FactoryCoordinatorSession.model_fields) == [
+        "session_id", "name", "state", "launched_at", "launch_seq", "harness", "launch_mode",
+    ]
+    assert get_args(FactoryCoordinatorSession.model_fields["harness"].annotation) == ("claude_code", "codex_tab")
+    assert FactoryCoordinatorSession.model_fields["launch_mode"].annotation == contract.LaunchMode | None
     assert list(FactoryCoordinatorReply.model_fields) == ["id", "sender", "subject", "body", "sent_at"]
     assert list(FactoryCoordinatorStart.model_fields) == [
         "ask_id", "flow_agent", "work_item_id", "work_item_title", "started_at",
@@ -977,8 +993,8 @@ def test_the_startable_agents():
     assert contract.FIRST_AGENTS == {"start_work", "pr_review", "review"}
     assert {first_agent(kind) for kind in get_args(WorkKind)} == contract.FIRST_AGENTS
     assert start_box._STARTABLE_AGENTS == contract.FIRST_AGENTS | {"coordinator"}
-    # A coordinator proposes any agent but itself.
-    assert set(get_args(start_box.ProposableAgent)) == set(get_args(FlowAgent)) - {"coordinator"}
+    # Coordinator proposals can name a project coordinator when the current one proposes its replacement.
+    assert start_box.AgentProposal.model_fields["flow_agent"].annotation == FlowAgent
 
 
 def test_the_effort_sets():

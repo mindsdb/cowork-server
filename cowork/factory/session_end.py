@@ -17,7 +17,7 @@ from concurrent.futures import Future
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from pydantic import BaseModel, NonNegativeInt
+from pydantic import BaseModel, Field, NonNegativeInt
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -26,7 +26,7 @@ from cowork.common.logger import log_context
 from cowork.factory.ask_broker import (
     get_ask_broker, open_session_asks, reopen_launch_ask, settle_in_transaction, withdraw_for_session_event, withdrawable,
 )
-from cowork.factory.ask_records import Ask, AskKind
+from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
@@ -66,6 +66,9 @@ class CloseCheckAsk(BaseModel):
     ask_id: str
     kind: AskKind
     summary: str
+    #: A draft PR ask's push and PR, for the confirm to word its question in the window's language; left off every
+    #: other ask.
+    draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CloseCheck(BaseModel):
@@ -124,7 +127,7 @@ def read_close_check(*, session: Session, session_id: str) -> CloseCheck:
     return CloseCheck(
         session_id=row.session_id, name=row.name,
         open_asks=[
-            CloseCheckAsk(ask_id=ask.ask_id, kind=ask.kind, summary=ask.summary)
+            CloseCheckAsk(ask_id=ask.ask_id, kind=ask.kind, summary=ask.summary, draft_pr=draft_pr_of(row=ask))
             for ask in _withdrawn_by_end(_open_asks(db=session, stored=stored, row=row))
         ],
         # A records delete leaves idle a row whose agent may still run its turn.
@@ -215,6 +218,39 @@ def _cancel_anton_turn(*, session_id: str) -> None:
     cancel.add_done_callback(log_failure)
 
 
+def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[str] | None = None) -> tuple[SessionRow, str, list[str]]:
+    """End the current session in the caller's write; release the returned broker waits after commit."""
+    released = []
+    stored = _stored_row(db=db, session_id=session_id)
+    row = SessionRow.model_validate(stored.projection)
+    if row.state != "done":
+        asks = _open_asks(db=db, stored=stored, row=row)
+        if ask_ids is not None and set(ask_ids) != {ask.ask_id for ask in _withdrawn_by_end(asks)}:
+            raise CloseCheckChanged(session_id)
+        for request in _close_requests(asks):
+            settle_in_transaction(session=db, row=request, decision="end_agent", source="launcher", answered_in="inbox")
+        event = SessionEnded(
+            user_id=stored.user_id, project_id=stored.project_id, session_id=session_id,
+            work_item_id=row.work_item_id, harness=row.harness, source="launcher",
+            data=ReasonData(reason=END_AGENT_REASON),
+        )
+        append_in_transaction(session=db, event=event)
+        released = withdraw_for_session_event(session=db, event=event)
+        # The ended agent's row closes now, so no restart brings it back.
+        # Its pid stays for the exit that desktop main's stop reports.
+        tab = db.get(FactoryHostedTab, session_id)
+        if tab is not None and tab.closed_at is None:
+            tab.closed_at = datetime.now(UTC)
+            db.add(tab)
+        claim = db.exec(select(AskRow).where(
+            AskRow.launch_session_id == session_id, col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
+        )).first()
+        if claim is not None:
+            db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=claim.ask_id))
+            reopen_launch_ask(session=db, row=claim, reason=END_AGENT_REASON)
+    return row, stored.user_id, released
+
+
 def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = None) -> None:
     """End the agent for the user, in one write: answer its ``session_close``
     request, store ``session.ended`` with reason ``end_agent``, and withdraw
@@ -228,35 +264,8 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
     only stops a Codex · MindsHub agent's engine session, or an Anton agent's
     running turn, again.
     """
-    released: list[str] = []
     with write_transaction(db_uri=db_uri) as db:
-        stored = _stored_row(db=db, session_id=session_id)
-        row = SessionRow.model_validate(stored.projection)
-        if row.state != "done":
-            asks = _open_asks(db=db, stored=stored, row=row)
-            if ask_ids is not None and set(ask_ids) != {ask.ask_id for ask in _withdrawn_by_end(asks)}:
-                raise CloseCheckChanged(session_id)
-            for request in _close_requests(asks):
-                settle_in_transaction(session=db, row=request, decision="end_agent", source="launcher", answered_in="inbox")
-            event = SessionEnded(
-                user_id=stored.user_id, project_id=stored.project_id, session_id=session_id,
-                work_item_id=row.work_item_id, harness=row.harness, source="launcher",
-                data=ReasonData(reason=END_AGENT_REASON),
-            )
-            append_in_transaction(session=db, event=event)
-            released = withdraw_for_session_event(session=db, event=event)
-            # The ended agent's row closes now, so no restart brings it back.
-            # Its pid stays for the exit that desktop main's stop reports.
-            tab = db.get(FactoryHostedTab, session_id)
-            if tab is not None and tab.closed_at is None:
-                tab.closed_at = datetime.now(UTC)
-                db.add(tab)
-            claim = db.exec(select(AskRow).where(
-                AskRow.launch_session_id == session_id, col(AskRow.handoff).is_not(None), col(AskRow.go_used_at).is_(None),
-            )).first()
-            if claim is not None:
-                db.add(FactoryLaunchCancellation(session_id=session_id, ask_id=claim.ask_id))
-                reopen_launch_ask(session=db, row=claim, reason=END_AGENT_REASON)
+        row, owner, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids)
     notifier_for(db_uri=db_uri).publish()
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
@@ -266,7 +275,7 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
         _stop_engine_session(db_uri=db_uri, session_id=session_id)
         from cowork.factory.branch_worktrees import release_in_transaction
         with write_transaction(db_uri=db_uri) as db:
-            release_in_transaction(session=db, session_id=session_id, owner=stored.user_id)
+            release_in_transaction(session=db, session_id=session_id, owner=owner)
 
 
 def keep_running(*, db_uri: str, session_id: str) -> None:

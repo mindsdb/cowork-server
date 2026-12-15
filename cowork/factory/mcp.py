@@ -16,8 +16,9 @@ from cowork.factory.mcp_bridge import (
     MAIL_RECEIPT_HEADER, MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
     initialize_result,
 )
+from cowork.factory.draft_prs import draft_pr_calls
 from cowork.factory.mcp_questions import QuestionRequest, question_calls
-from cowork.factory.mcp_tools import ASK_USER, MEMORY_PROPOSE, TOOLS
+from cowork.factory.mcp_tools import ASK_USER, MEMORY_PROPOSE, PR_CREATE_DRAFT, TOOLS
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.streaming.disconnect import DisconnectWatch
 
@@ -41,11 +42,30 @@ class ToolCall(BaseModel):
     meta: dict[str, Any] | None = Field(default=None, alias="_meta")
 
 
-def _error(request_id: int | str | None, code: int, message: str) -> JSONResponse:
+def rpc_error(request_id: int | str | None, code: int, message: str) -> JSONResponse:
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
 
 
-def _question_request(request: Request, request_id: object) -> QuestionRequest | None:
+async def read_rpc_message(request: Request) -> RpcMessage | JSONResponse:
+    """The request's JSON-RPC message, read up to ``MAX_MESSAGE_BYTES`` (413 above it), or the error that answers a
+    body that isn't one: a parse error, or an invalid request such as one whose ``id`` is null."""
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_MESSAGE_BYTES:
+            raise HTTPException(status_code=413, detail="MCP message is too large")
+        body.extend(chunk)
+    try:
+        message = RpcMessage.model_validate_json(body)
+    except ValidationError as exc:
+        if exc.errors(include_input=False)[0]["type"] == "json_invalid":
+            return rpc_error(None, -32700, "Parse error")
+        return rpc_error(None, -32600, "Invalid request")
+    if message.id is None and "id" in message.model_fields_set:
+        return rpc_error(None, -32600, "Invalid request")
+    return message
+
+
+def parse_question_request(request: Request, request_id: object) -> QuestionRequest | None:
     client = request.headers.get("X-Cowork-MCP-Client")
     retry = request.headers.get("X-Cowork-MCP-Retry")
     if isinstance(request_id, bool) or not isinstance(request_id, (int, str)):
@@ -86,23 +106,13 @@ async def receive_mail_wait(request: Request) -> MailWaitAnswer:
 async def receive_mcp(request: Request) -> Response:
     # SocketCapabilityMiddleware resolves this before any body is read.
     capability = request.state.capability
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_MESSAGE_BYTES:
-            raise HTTPException(status_code=413, detail="MCP message is too large")
-        body.extend(chunk)
-    try:
-        message = RpcMessage.model_validate_json(body)
-    except ValidationError as exc:
-        if exc.errors(include_input=False)[0]["type"] == "json_invalid":
-            return _error(None, -32700, "Parse error")
-        return _error(None, -32600, "Invalid request")
+    message = await read_rpc_message(request)
+    if isinstance(message, JSONResponse):
+        return message
 
     if message.id is None:
-        if "id" in message.model_fields_set:
-            return _error(None, -32600, "Invalid request")
         if message.method in {"notifications/cancelled", QUESTION_DISCONNECTED, QUESTION_DELIVERED} and ASK_USER.allows(capability.scope):
-            original = _question_request(request, message.params.get("requestId"))
+            original = parse_question_request(request, message.params.get("requestId"))
             if original is not None:
                 calls = question_calls(db_uri=capability.scope.db_uri)
                 call_id = original.ask_id(scope=capability.scope, session_id=capability.session_id)
@@ -112,6 +122,11 @@ async def receive_mcp(request: Request) -> Response:
                         await asyncio.to_thread(calls.confirm, call_id=call_id, receipt=receipt)
                 else:
                     await asyncio.to_thread(calls.cancel, call_id=call_id, disconnected=message.method == QUESTION_DISCONNECTED)
+        if message.method in {"notifications/cancelled", QUESTION_DISCONNECTED} and PR_CREATE_DRAFT.allows(capability.scope):
+            original = parse_question_request(request, message.params.get("requestId"))
+            if original is not None:
+                call_id = original.ask_id(scope=capability.scope, session_id=capability.session_id)
+                await asyncio.to_thread(draft_pr_calls(db_uri=capability.scope.db_uri).cancel, call_id=call_id)
         return Response(status_code=202)
 
     headers = {}
@@ -130,27 +145,32 @@ async def receive_mcp(request: Request) -> Response:
             try:
                 call = ToolCall.model_validate(message.params)
             except ValidationError:
-                return _error(message.id, -32602, "Invalid params")
+                return rpc_error(message.id, -32602, "Invalid params")
             tool = TOOLS.get(call.name)
             if tool is None:
-                return _error(message.id, -32602, "Unknown tool")
+                return rpc_error(message.id, -32602, "Unknown tool")
             question_request = None
-            if tool is ASK_USER:
-                if not supports_receipts:
-                    return _error(message.id, -32602, "Restart the Cowork MCP bridge to ask a question")
-                question_request = _question_request(request, message.id)
+            if tool is PR_CREATE_DRAFT:
+                # The request's identity lets a cancel withdraw the call's ask, and its start stamp bounds the wait.
+                question_request = parse_question_request(request, message.id)
                 if question_request is None:
-                    return _error(message.id, -32602, "Invalid question request")
+                    return rpc_error(message.id, -32602, "Invalid draft PR request")
+            elif tool is ASK_USER:
+                if not supports_receipts:
+                    return rpc_error(message.id, -32602, "Restart the Cowork MCP bridge to ask a question")
+                question_request = parse_question_request(request, message.id)
+                if question_request is None:
+                    return rpc_error(message.id, -32602, "Invalid question request")
             try:
                 result = await tool.respond(capability=capability, arguments=call.arguments, request=question_request)
                 if question_request is not None and question_request.receipt is not None:
                     headers[QUESTION_RECEIPT_HEADER] = question_request.receipt
             except asyncio.CancelledError:
-                if question_request is None:
+                if question_request is None or tool is not ASK_USER:
                     raise
                 # The private listener cancels ongoing requests during graceful shutdown. Let the
                 # bridge reconnect and check whether recovery withdrew this particular question.
                 return Response(status_code=503)
         case _:
-            return _error(message.id, -32601, "Method not found")
+            return rpc_error(message.id, -32601, "Method not found")
     return JSONResponse({"jsonrpc": "2.0", "id": message.id, "result": result}, headers=headers)

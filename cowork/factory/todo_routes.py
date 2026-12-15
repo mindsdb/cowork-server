@@ -20,6 +20,13 @@ from cowork.factory.work_item_contracts import (
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
 from cowork.factory.work_items import WorkItemNotFound
 
+#: The capture's path under ``/api/v1/factory``. Mirrored as FACTORY_TODOS_PATH in cowork's
+#: src/shared/factory-contract.ts.
+TODO_CAPTURE_PATH = "/work-items/todos"
+#: A work item's comments' path under ``/api/v1/factory``. Mirrored by cowork's comments path in
+#: src/shared/factory-contract.ts.
+TODO_COMMENTS_PATH = "/work-items/{work_item_id}/comments"
+
 router = APIRouter()
 Owner = Annotated[str, Depends(start_owner)]
 _PROVED = [Depends(require(WindowProof))]
@@ -30,10 +37,10 @@ def _db_uri() -> str:
     return get_app_settings().database.uri
 
 
-@router.post("/work-items/todos", dependencies=_PROVED, response_model=WorkItem, status_code=201)
+@router.post(TODO_CAPTURE_PATH, dependencies=_PROVED, response_model=WorkItem, status_code=201)
 def capture(*, body: TodoCapture, owner: Owner) -> WorkItem:
-    """Make a Draft to-do with its note. A ``ticket_ref`` links its Linear issue when the Project's Linear
-    connection finds it within a few seconds; the to-do is made either way."""
+    """Make a Draft to-do with its note. The first of ``ticket_refs`` that the Project's Linear team names links
+    its Linear issue when Linear answers within a few seconds; the to-do is made either way."""
     try:
         return capture_todo(db_uri=_db_uri(), owner=owner, capture=body)
     except WorkItemProjectNotFound:
@@ -62,9 +69,7 @@ def delete(work_item_id: str, owner: Owner) -> Response:
     return Response(status_code=204)
 
 
-@router.get(
-    "/work-items/{work_item_id}/comments", dependencies=[Depends(require_single_user)], response_model=WorkItemComments,
-)
+@router.get(TODO_COMMENTS_PATH, dependencies=[Depends(require_single_user)], response_model=WorkItemComments)
 def read_comments(work_item_id: str, owner: str = Depends(require_factory_owner)) -> WorkItemComments:
     """The comments on one of the signed-in person's work items, oldest first. It writes nothing, so it needs no
     window proof."""
@@ -74,9 +79,7 @@ def read_comments(work_item_id: str, owner: str = Depends(require_factory_owner)
         raise _NOT_FOUND from None
 
 
-@router.post(
-    "/work-items/{work_item_id}/comments", dependencies=_PROVED, response_model=WorkItemComment, status_code=201,
-)
+@router.post(TODO_COMMENTS_PATH, dependencies=_PROVED, response_model=WorkItemComment, status_code=201)
 def comment(work_item_id: str, body: WorkItemCommentCreate, owner: Owner) -> WorkItemComment | JSONResponse:
     """Add the person's comment to one of their to-dos. Any other work item answers 409 ``not_a_todo``."""
     try:

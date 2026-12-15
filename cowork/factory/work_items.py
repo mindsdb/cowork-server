@@ -83,6 +83,10 @@ class NotADraftTodo(ValueError):
     """Start makes a work item of a to-do only while it is a Draft."""
 
 
+class WorkItemClosed(ValueError):
+    """The work item is done, dropped or combined, so it takes no reminder."""
+
+
 def _owned_row(*, session: Session, owner_user_id: str, work_item_id: str) -> FactoryWorkItemRow:
     if canonical_work_item_id(work_item_id=work_item_id) is None:
         raise WorkItemNotFound
@@ -242,10 +246,11 @@ def start_todo_in_transaction(
     *, session: Session, owner_user_id: str, work_item_id: str, project_id: str, item: WorkItemCreate,
     require_checkout: bool = False, branch: str | None = None,
 ) -> WorkItem:
-    """Make the owner's Draft to-do in ``project_id`` the work item ``item`` describes, in place: the fields, the
-    repositories and the branch a new work item takes from it, and Start work as its flow step. The to-do keeps its
-    note and comments, and its sources come before the new ones. Raises ``WorkItemNotFound`` for an item another
-    owner has or one in another Project, and ``NotADraftTodo``."""
+    """Make the owner's Draft to-do in ``project_id`` the work item ``item`` describes, in place: the kind of work,
+    the repositories and the branch a new work item takes from it, and Start work as its flow step. The to-do keeps
+    its title, note and comments, since ``item``'s title is the Start text's, and its sources come before the new
+    ones. Raises ``WorkItemNotFound`` for an item another owner has or one in another Project, and
+    ``NotADraftTodo``."""
     if (item.work_kind == PR_FIX) != (branch is not None):
         raise PrFixNeedsStart
 
@@ -261,7 +266,7 @@ def start_todo_in_transaction(
         for source in item.sources:
             sources.setdefault((source.provider, source.ref.casefold()), source.model_dump(mode="json"))
         row.item_type, row.flow_step = "work_item", "start_work"
-        row.title, row.work_kind, row.work_kind_fixed = item.title, item.work_kind, item.work_kind == PR_FIX
+        row.work_kind, row.work_kind_fixed = item.work_kind, item.work_kind == PR_FIX
         row.branch, row.sources = branch, list(sources.values())
         db.exec(delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id))
         _add_repositories(session=db, row=row, repositories=repositories)
@@ -391,6 +396,30 @@ def _change_in_transaction(*, session: Session, owner_user_id: str, work_item_id
     if event is not None:
         append_in_transaction(session=session, event=event)
     return record
+
+
+def _snooze(until: datetime | None) -> Apply:
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        if until is not None and row.state in CLOSED_WORK_ITEM_STATES:
+            raise WorkItemClosed
+        row.snoozed_until = until
+
+    return apply
+
+
+def set_snooze(*, db_uri: str, owner_user_id: str, work_item_id: str, until: datetime | None) -> WorkItem:
+    """Remind the user about the work item at ``until``, or clear the reminder with None. A closed work item takes
+    no reminder (``WorkItemClosed``), and None always clears."""
+    return _change(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_snooze(until))
+
+
+def set_snooze_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, until: datetime | None,
+) -> WorkItem:
+    """``set_snooze`` in the caller's write: a reminder that came due, or a new ask that brings the item back."""
+    return _change_in_transaction(
+        session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=_snooze(until),
+    )
 
 
 def report_agent_step(*, session: Session, item: WorkItem, agent_step: str) -> WorkItem:

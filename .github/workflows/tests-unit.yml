@@ -275,7 +275,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Run export, migration backup, skill upload boundary, Claude transcript, and Factory skill bundle tests
+      - name: Run export, migration backup, skill upload boundary, Claude transcript, Factory skill bundle, and draft PR tests
         # -rs names every skipped test and its reason in the log. The export
         # service tests and the migration backup tests place files through
         # Windows' rename, which runs only here. The transcript reader opens
@@ -285,6 +285,10 @@ jobs:
         # and Python 3.12 walks into a junction; their link and POSIX mode
         # cases skip here. Codex on Windows can report a skill's path in its
         # verbatim form, which a Factory task's skill hide must still match.
+        # A Factory draft PR's push leaves out the user's global and system
+        # Git config, which Git for Windows' installer writes, through
+        # Windows' null device, and the tests run a remote's hook and a
+        # planted credential helper through Git for Windows' shell.
         run: >-
           uv run python -m pytest -rs
           tests/test_artifact_files.py
@@ -306,6 +310,7 @@ jobs:
           tests/factory/test_team_skill_layer.py
           tests/test_coding_codex_adapter.py::test_a_skill_nested_in_a_bundled_skills_folder_is_hidden
           tests/test_coding_codex_adapter.py::test_a_verbatim_path_codex_reports_for_the_bundled_skill_stays_visible
+          tests/factory/test_draft_prs.py
           ${NATIVE_CASE:+"$NATIVE_CASE"}
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"

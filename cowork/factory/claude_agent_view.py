@@ -44,7 +44,7 @@ import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import (
-    finish_in_transaction, get_ask_broker, record_opening_in_transaction, return_to_tab_in_transaction,
+    awaits_draft_pr_call, finish_in_transaction, get_ask_broker, record_opening_in_transaction, return_to_tab_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, HookMatch
 from cowork.factory.claude_hook_watch import open_window, policy_at
@@ -383,6 +383,9 @@ class _Step:
         for row in waits:
             if row.harness != "claude_code" or row.source not in ("hook", "agent_view") or row.sent_at is not None:
                 continue
+            if awaits_draft_pr_call(row=row):
+                # An answer at the Terminal's prompt never counts as the user's: the call takes the ask over.
+                continue
             if row.ask_id in waited or row.opened_at < self.tracker.started_at:
                 finish_in_transaction(
                     session=self.db, row=row, state="answered_in_tab", source="agent_view", at=self.polled_at,
@@ -533,8 +536,9 @@ def observe_agent_view(*, db_uri: str, poll: AgentViewPoll, now: datetime) -> Ag
 
 
 def open_agent_list_ask_in_transaction(*, db: Session, session_id: str) -> AskRow | None:
-    """The session's open card that the agent list opened for a wait no hook reported, which a hook's report of a
-    wait takes over. The list opens one only while the session has no open wait."""
+    """The session's open card that the agent list opened for a wait no hook reported, which a hook's later report
+    of that wait takes over (``claude_permission_asks._agent_list_card``). The list opens one only while the session
+    has no open wait."""
     return db.exec(select(AskRow).where(
         AskRow.session_id == session_id, AskRow.source == "agent_view", AskRow.state == "open",
     ).order_by(AskRow.opened_seq).limit(1)).first()

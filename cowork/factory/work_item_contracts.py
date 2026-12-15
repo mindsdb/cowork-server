@@ -5,7 +5,9 @@ from datetime import date
 from typing import Annotated, Literal, get_args
 from urllib.parse import urlsplit
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+
+from cowork.factory.source_text import strip_hidden_characters
 
 
 FlowAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_review", "coordinator"]
@@ -214,42 +216,98 @@ class WorkItemCreate(WorkItemFields):
 
 #: The most characters a to-do's typed note or quoted selection may hold.
 TODO_TEXT_MAX_CHARS = 20_000
+#: The most characters a to-do's title may hold as sent, the Library's title limit (``LIBRARY_MAX_TITLE_CHARS``),
+#: since the title also names the to-do's note page. Mirrored as TODO_TITLE_MAX in cowork's
+#: src/shared/factory-contract.ts.
+TODO_TITLE_MAX_CHARS = 512
 #: A Linear identifier the capture may look up, such as ``NW-128``.
 TICKET_REF_PATTERN = r"^[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,8}$"
+#: The most ticket-like words a capture sends for its Linear lookup.
+TICKET_REFS_MAX = 3
+#: The most characters an origin's page or session id may hold.
+ORIGIN_ID_MAX_CHARS = 128
+#: The most characters an origin's web address may hold.
+ORIGIN_URL_MAX_CHARS = 2048
+#: Each refusal the to-do routes and a to-do's Start answer for the to-do itself. Mirrored as TODO_REFUSALS in
+#: cowork's src/shared/factory-contract.ts.
+TODO_REFUSALS: tuple[str, ...] = ("not_removable", "not_a_draft_todo", "not_a_todo", "origin_page_unknown")
+#: Each ``LibraryError`` code a to-do's Start can meet while it saves the Start text as the to-do's note, which
+#: the Start answers as 409 ``{"reason": code}``: a note file replaced by a link, unreadable, not text or over the
+#: size limit (``library._keep_outside_edit_before_save``), and a base version the note doesn't have
+#: (``library._save_as_user``). Mirrored as TODO_NOTE_REFUSALS in cowork's src/shared/factory-contract.ts.
+TODO_NOTE_REFUSALS: tuple[str, ...] = (
+    "page_file_link", "page_file_unreadable", "page_file_not_text", "page_file_too_large", "invalid_argument",
+)
+
+
+def _todo_title(title: str) -> str:
+    """A to-do's title on one line with no hidden characters, as ``normalize_source_title``
+    (``cowork.factory.source_page_body``) makes a source page's title: every control, bidi and Unicode tag character
+    dropped, and every run of whitespace, line ends included, one space."""
+    normalized = " ".join(strip_hidden_characters(text=title).split())
+    if not normalized:
+        raise ValueError("a to-do's title needs visible text")
+    return normalized
+
+
+TodoTitle = Annotated[str, Field(min_length=1, max_length=TODO_TITLE_MAX_CHARS), AfterValidator(_todo_title)]
+TicketRef = Annotated[str, Field(pattern=TICKET_REF_PATTERN)]
 
 
 class TodoCapture(WorkItemFields):
     """The window's capture of a to-do: a Draft with no agent, its note and where it came from."""
 
-    title: NonemptyText
+    title: TodoTitle
     project_id: str
     note: Annotated[str, Field(max_length=TODO_TEXT_MAX_CHARS)] | None = None
     quote: Annotated[str, Field(max_length=TODO_TEXT_MAX_CHARS)] | None = None
-    #: One source at most: a Library page and its line, an agent's session, or a web address.
+    #: One source: a Library page and its line, an agent's session, or a web address.
     origin: Origin | None = None
     priority: Priority = 0
     due: CalendarDate | None = None
-    ticket_ref: Annotated[str, Field(pattern=TICKET_REF_PATTERN)] | None = None
+    #: The ticket-like words of the title, in order. The capture links the first one the Project's Linear team
+    #: names (``cowork.factory.todos.ticket_source``).
+    ticket_refs: Annotated[list[TicketRef], Field(max_length=TICKET_REFS_MAX)] | None = None
 
     @field_validator("origin")
     @classmethod
     def _one_source(cls, origin: Origin | None) -> Origin | None:
+        """A capture's origin names exactly one source, within its bounds. The rules hold here, where a capture
+        writes an origin, so a work item's read never fails on an origin stored before them."""
         if origin is None:
             return None
-        if sum(value is not None for value in (origin.page_id, origin.session_id, origin.url)) > 1:
+        if sum(value is not None for value in (origin.page_id, origin.session_id, origin.url)) != 1:
             raise ValueError("an origin names one source: a page, a session or a web address")
+        if any(len(value) > ORIGIN_ID_MAX_CHARS for value in (origin.page_id, origin.session_id) if value is not None):
+            raise ValueError(f"an origin's page or session id holds at most {ORIGIN_ID_MAX_CHARS} characters")
         if origin.line is not None and (origin.page_id is None or origin.line < 1):
             raise ValueError("a line needs its page and counts from 1")
         if origin.url is not None:
-            parsed = urlsplit(origin.url)
-            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-                raise ValueError("an origin's web address is an http or https link")
+            _origin_url(url=origin.url)
         return origin
+
+
+def _origin_url(*, url: str) -> None:
+    """Refuse a web address that isn't a plain http or https link, or that carries a user name or password, as
+    ``start_box._source`` refuses one."""
+    if len(url) > ORIGIN_URL_MAX_CHARS:
+        raise ValueError(f"an origin's web address holds at most {ORIGIN_URL_MAX_CHARS} characters")
+    try:
+        parsed = urlsplit(url)
+        # A port urlsplit can't read refuses here.
+        parsed.port
+    except ValueError:
+        raise ValueError("an origin's web address is an http or https link") from None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or "\\" in url:
+        raise ValueError("an origin's web address is an http or https link")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("an origin's web address carries no user name or password")
 
 
 #: The most characters one comment on a to-do may hold.
 COMMENT_BODY_MAX_CHARS = 10_000
-CommentBody = Annotated[str, Field(min_length=1, max_length=COMMENT_BODY_MAX_CHARS)]
+#: A comment holds at least one character that isn't whitespace.
+CommentBody = Annotated[str, Field(min_length=1, max_length=COMMENT_BODY_MAX_CHARS, pattern=r"\S")]
 
 
 class WorkItemCommentCreate(WorkItemFields):

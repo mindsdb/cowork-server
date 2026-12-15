@@ -15,7 +15,7 @@ from cowork import app_secret
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import library, start_box
-from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
@@ -91,7 +91,8 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
         assert posted.status_code == replay.status_code == 201, posted.text
         receipt = posted.json()
         assert replay.json() == receipt
-        assert set(receipt) == {"id", "proposal_ask_id"}
+        assert set(receipt) == {"id", "proposal_ask_id", "last_seq"}
+        assert receipt["last_seq"] == _events(home=factory_home)[-1].seq
         assert canonical_work_item_id(work_item_id=receipt["id"]) == receipt["id"]
         assert [event.kind for event in _events(home=factory_home)] == ["work_item.created", "ask.opened", "ask.answered"]
         answered = _events(home=factory_home)[-1].data
@@ -140,7 +141,8 @@ async def test_ask_in_the_inbox_starts_claude_code_in_its_default_permission_mod
         assert launch.json()["permission_mode"] == permission_mode
 
 
-async def test_hosted_start_keeps_the_users_billing_choice_on_replay_and_retry(api, body, factory_home):
+@pytest.mark.parametrize("payer", ["mindshub", "own_login"])
+async def test_retry_after_an_older_sidecars_metering_hold_reuses_the_original_work_item(api, body, factory_home, payer):
     async with api as client:
         request = {**body, "pick": {**PICK, "launch_mode": "mindshub"}}
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
@@ -150,8 +152,9 @@ async def test_hosted_start_keeps_the_users_billing_choice_on_replay_and_retry(a
         personal = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=body)
         assert (personal.status_code, personal.json()["reason"]) == (409, "start_request_conflict")
         ask = posted.json()["proposal_ask_id"]
-        held = await check(client, session_id=str(uuid4()), ask_id=ask)
-        assert (held.status_code, held.json()) == (409, {"detail": "mindshub_cost_records_pending"})
+        # A sidecar upgraded while this ask was open keeps the original proposal and opening.
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            reopen_launch_ask(session=db, row=db.get(AskRow, ask), reason="mindshub_cost_records_pending")
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         assert (card.ask_id, card.proposal.launch_mode, card.proposal.model) == (ask, "mindshub", PICK["model"])
         assert card.launch_failure_reason == "mindshub_cost_records_pending"
@@ -161,6 +164,13 @@ async def test_hosted_start_keeps_the_users_billing_choice_on_replay_and_retry(a
             "mindshub_cost_records_pending", "mindshub",
         )
         assert not any(event.kind == "session.launching" for event in _events(home=factory_home))
+        answer = {"decision": "start", "pick": {**PICK, "launch_mode": payer},
+                  "opened_seq": card.opened_seq, "memory_level": "warning"}
+        result = await client.post(f"/api/v1/factory/asks/{ask}/answer", headers=START, json=answer)
+        assert result.status_code == 200, result.text
+        launch = await check(client, session_id=str(uuid4()), ask_id=ask, expected_opened_seq=card.opened_seq)
+        assert launch.status_code == 200, launch.text
+        assert (launch.json()["work_item_id"], launch.json()["launch_mode"]) == (posted.json()["id"], payer)
 
 
 async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(api, body, factory_home, monkeypatch):
@@ -780,8 +790,9 @@ async def test_start_on_a_todo_makes_it_the_work_item_in_place(api, body, factor
                                     json={"body": "late"})
         assert (refused.status_code, refused.json()) == (409, {"error": "not_a_todo"})
     item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=todo["id"])
+    # The to-do keeps its own title; the Start text is its note, not its name.
     assert (item.item_type, item.state, item.flow_step, item.work_kind, item.title, item.session_ids) == (
-        "work_item", "in_progress", "start_work", "small_fix", body["text"], [session_id])
+        "work_item", "in_progress", "start_work", "small_fix", todo["title"], [session_id])
     assert (item.notes_page_id, item.created_at) == (todo["notes_page_id"], datetime.fromisoformat(todo["created_at"]))
     changed = [row for row in _events(home=factory_home) if row.work_item_id == todo["id"] and row.kind == "work_item.changed"]
     assert changed[0].data["item_type"] == {"old": "todo", "new": "work_item"}
@@ -836,3 +847,164 @@ async def test_start_refuses_a_work_item_a_closed_todo_and_another_owners_or_pro
         assert len(_events(home=factory_home)) == before
     with write_transaction(db_uri=factory_home.db_uri) as session:
         assert session.exec(select(AskRow)).all() == []
+
+
+def _note_versions(home, page_id: str) -> list[tuple[int, str, int | None]]:
+    from cowork.factory.library import list_page_versions
+
+    return [(v.version, v.actor.kind, v.base_version)
+            for v in list_page_versions(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id)]
+
+
+async def test_start_with_a_todos_own_note_keeps_its_title_and_writes_no_version(api, body, factory_home):
+    """The Start box fills in the to-do's note alone, so an unchanged Start sends the note as the capture wrote it:
+    the title alone for a plain capture, or the source-text label, the quote and the line link for a selection."""
+    from cowork.factory.source_text import SOURCE_TEXT_LABEL
+
+    async with api as client:
+        plain = await _todo(client, body["project_id"])
+        quoted = await _todo(client, body["project_id"], title="Look at the cookie parser",
+                             quote="the cookie parser throws\non a second line",
+                             origin={"page_id": plain["notes_page_id"], "line": 42})
+        notes = {todo["id"]: get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER,
+                                      page_id=todo["notes_page_id"]).body_markdown for todo in (plain, quoted)}
+        assert notes[plain["id"]] == "Fix the login test"
+        assert notes[quoted["id"]] == (
+            f"{SOURCE_TEXT_LABEL}\n\n> the cookie parser throws  \n> on a second line\n\n"
+            f"[Fix the login test, line 42](library:{plain['notes_page_id']}#L42)")
+        for todo in (plain, quoted):
+            posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+                **body, "request_id": str(uuid4()), "work_item_id": todo["id"], "text": notes[todo["id"]],
+                "note_base_version": 1,
+            })
+            assert posted.status_code == 201, posted.text
+    for todo in (plain, quoted):
+        item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=todo["id"])
+        assert (item.item_type, item.title, item.sources) == ("work_item", todo["title"], [])
+        assert _note_versions(factory_home, todo["notes_page_id"]) == [(1, "user", None)]
+        changed = [row for row in _events(home=factory_home)
+                   if row.work_item_id == todo["id"] and row.kind == "work_item.changed"]
+        assert all("title" not in row.data for row in changed)
+
+
+async def test_start_on_a_todo_saves_its_text_on_the_note_version_the_box_read(api, body, factory_home):
+    """The person edits the note to version 2 after the Start box read version 1. A changed Start text lands on top
+    with base 1, so version 2 stays among the note's versions; an unchanged one writes nothing over version 2."""
+    async with api as client:
+        changed = await _todo(client, body["project_id"], note="Version one")
+        unchanged = await _todo(client, body["project_id"], note="Version one")
+        for todo in (changed, unchanged):
+            library.save_page_version(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=todo["notes_page_id"],
+                                      base_version=1, markdown="Version two", summary=None, save_id=str(uuid4()))
+        for todo, text in ((changed, "Version one, with more words"), (unchanged, "Version one")):
+            posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+                **body, "request_id": str(uuid4()), "work_item_id": todo["id"], "text": text, "note_base_version": 1,
+            })
+            assert posted.status_code == 201, posted.text
+    assert _note_versions(factory_home, changed["notes_page_id"]) == [(3, "user", 1), (2, "user", 1), (1, "user", None)]
+    assert get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=changed["notes_page_id"]).body_markdown == (
+        "Version one, with more words")
+    assert _note_versions(factory_home, unchanged["notes_page_id"]) == [(2, "user", 1), (1, "user", None)]
+    assert get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=unchanged["notes_page_id"]).body_markdown == (
+        "Version two")
+
+
+@pytest.mark.parametrize("change", [
+    {"note_base_version": 1},
+    {"note_base_version": 0, "work_item_id": "TODO"},
+    {"note_base_version": "1", "work_item_id": "TODO"},
+    {"note_base_version": 1.0, "work_item_id": "TODO"},
+    {"note_base_version": True, "work_item_id": "TODO"},
+])
+async def test_a_note_base_version_needs_its_todo_and_a_version_number(api, body, factory_home, change):
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        if change.get("work_item_id") == "TODO":
+            change = {**change, "work_item_id": todo["id"]}
+        response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, **change})
+        assert response.status_code == 422, response.text
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=todo["id"]).item_type == "todo"
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        assert session.exec(select(AskRow)).all() == []
+
+
+def _make_link(path) -> None:
+    target = path.with_name("elsewhere.md")
+    target.write_text("Somewhere else", encoding="utf-8")
+    path.unlink()
+    path.symlink_to(target)
+
+
+def _unreadable(patch) -> None:
+    def refuse(**_):
+        raise OSError("the disk failed")
+
+    patch.setattr(library, "_page_snapshot", refuse)
+
+
+async def test_start_refuses_a_note_it_cannot_save_with_its_code_and_writes_nothing(api, body, factory_home, monkeypatch):
+    """Each note refusal answers 409 with its code from ``TODO_NOTE_REFUSALS`` instead of a 500, and the whole Start
+    rolls back: the to-do stays a Draft to-do with its one note version."""
+    from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
+    from cowork.factory.library import page_file_path
+    from cowork.factory.work_item_contracts import TODO_NOTE_REFUSALS
+
+    cases = {
+        "page_file_link": lambda path, patch: _make_link(path),
+        "page_file_not_text": lambda path, patch: path.write_bytes(b"\xff\xfe not text"),
+        "page_file_too_large": lambda path, patch: path.write_bytes(b"x" * (LIBRARY_MAX_BODY_BYTES + 1)),
+        "page_file_unreadable": lambda path, patch: _unreadable(patch),
+        "invalid_argument": None,
+    }
+    answered = []
+    async with api as client:
+        for code, spoil in cases.items():
+            todo = await _todo(client, body["project_id"], note="Look at the retry.")
+            with write_transaction(db_uri=factory_home.db_uri) as session:
+                path = page_file_path(session=session, page=session.get(library.LibraryPageRow, todo["notes_page_id"]))
+            before = len(_events(home=factory_home))
+            # A base the note doesn't have refuses as invalid_argument; the other cases send the note's real base.
+            base = 5 if code == "invalid_argument" else 1
+            with monkeypatch.context() as patch:
+                if spoil is not None:
+                    spoil(path, patch)
+                response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+                    **body, "request_id": str(uuid4()), "work_item_id": todo["id"], "text": "Changed words",
+                    "note_base_version": base,
+                })
+            assert (response.status_code, response.json()) == (409, {"reason": code}), code
+            answered.append(response.json()["reason"])
+            item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=todo["id"])
+            assert (item.item_type, item.state, item.title) == ("todo", "draft", "Fix the login test"), code
+            assert len(_events(home=factory_home)) == before, code
+            with write_transaction(db_uri=factory_home.db_uri) as session:
+                assert session.exec(select(AskRow)).all() == [], code
+                assert session.get(library.LibraryPageRow, todo["notes_page_id"]).head_version == 1, code
+    assert sorted(answered) == sorted(TODO_NOTE_REFUSALS)
+
+
+async def test_each_todo_refusal_the_routes_answer_is_one_of_the_todo_refusals(api, body, factory_home):
+    """``TODO_REFUSALS`` holds exactly the codes the to-do routes and a to-do's Start answer, which cowork mirrors."""
+    from cowork.factory.todo_routes import TODO_CAPTURE_PATH, TODO_COMMENTS_PATH
+    from cowork.factory.work_item_contracts import TODO_REFUSALS, WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    root = FACTORY_WORK_ITEMS_PATH.removesuffix("/work-items")
+    async with api as client:
+        work_item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=body["project_id"],
+                                     item=WorkItemCreate(title="Already work"))
+        refusals = [
+            await client.delete(f"{FACTORY_WORK_ITEMS_PATH}/{work_item.id}", headers=START),
+            await client.post(root + TODO_COMMENTS_PATH.format(work_item_id=work_item.id), headers=START,
+                              json={"body": "Hello"}),
+            await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                              json={**body, "work_item_id": work_item.id}),
+            await client.post(root + TODO_CAPTURE_PATH, headers=START, json={
+                "title": "t", "project_id": body["project_id"], "origin": {"page_id": "pg_" + "0" * 32}}),
+        ]
+    codes = []
+    for response in refusals:
+        payload = response.json()
+        codes.append(payload.get("error") or payload.get("reason") or payload.get("detail"))
+    assert [response.status_code for response in refusals] == [409, 409, 409, 422]
+    assert sorted(codes) == sorted(TODO_REFUSALS)

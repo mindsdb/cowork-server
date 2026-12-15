@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from anton.core.browser.config import BrowserConfig
     from anton.core.session import ChatSession
 
+    from cowork.capability_tokens import SessionScope
     from cowork.schemas.artifact_card import ArtifactCard
     from cowork.services.conversations import ReplayHistory
 
@@ -967,6 +968,19 @@ def _live_apps_rule(apps: TurnLiveApps | None) -> str:
     return rule
 
 
+def _factory_agent_scope() -> "SessionScope | None":
+    """The scope of the Factory Anton agent whose turn runs in this context: the
+    launch the turn's observer read once at the turn's start and pinned for its
+    records (``anton_events.turn_launch``). The turn's tools and its records
+    therefore name the same launch. Any other chat gets None, and so does a
+    turn whose launch read failed, which the observer logs and leaves
+    unrecorded, so the chat still answers."""
+    from cowork.factory.anton_events import turn_launch
+
+    launch = turn_launch()
+    return None if launch is None else launch.tool_scope
+
+
 async def _turn_zdr_state(user) -> ZdrState:
     """ZDR for this in-process turn's org, asked with the stored MindsHub key; UNKNOWN when the read fails."""
     from cowork.services.mindshub_zdr import zdr_state_for
@@ -1584,6 +1598,15 @@ class AntonHarness:
             yield SkillCreated(draft)
         if turn_history is not None:
             yield turn_history
+        # Last, once everything the person waits for is out: a rename the
+        # agent made shows on the artifact's shared link too.
+        from cowork.services.artifact_rename import sync_turn_link_titles
+
+        await sync_turn_link_titles(
+            artifacts_base, turn_scope or _units_scope(),
+            project_id=str(conv_project_id) if conv_project_id else None,
+            tracked=set(getattr(session, "artifacts_touched", None) or ()),
+        )
 
     @staticmethod
     def _stamp_message(m) -> dict:
@@ -1870,6 +1893,8 @@ class AntonHarness:
         # Console and pops a webbrowser, both of which die in the FastAPI
         # process. The wrapper exposes the same schema to the LLM but
         # routes through a server-aware handler.
+        from cowork.factory.anton_bridge import agent_prompt, agent_tools
+
         from .tools import (
             build_cowork_connect_datasource_tool,
             build_cowork_publish_tool,
@@ -1881,6 +1906,7 @@ class AntonHarness:
         )
         from .schedule_connector_reporting import build_blocked_connector_tool
         from .schedule_tools import build_schedule_tools
+        from .share_tools import build_share_tool
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
         PUBLISH_TOOL = build_cowork_publish_tool()
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
@@ -1971,8 +1997,15 @@ class AntonHarness:
             if interactive and elicitor is not None and channel_context is None
             else []
         )
+        # Sharing an artifact from chat waits on a card the same way (ENG-5386).
+        if interactive and elicitor is not None and channel_context is None:
+            schedule_tools.append(build_share_tool())
         if scheduled and not interactive and disabled_connections:
             schedule_tools.append(build_blocked_connector_tool(disabled_connections))
+        # A Factory Anton agent's chat gets Cowork's Factory tools and the
+        # Library line (cowork.factory.anton_bridge); every other chat, and a
+        # turn the agent's records don't follow, gets neither.
+        factory_scope = _factory_agent_scope() if interactive else None
 
         _apply_user_credentials(anton_settings, user)
 
@@ -2491,6 +2524,7 @@ class AntonHarness:
                         + _MESSAGE_TIME_CONTEXT
                         + f"{project_context}"
                         + f"{output_context}"
+                        + agent_prompt(scope=factory_scope)
                         + f"{skill_output_context}"
                         + f"{integration_guidance}"
                     ),
@@ -2570,6 +2604,7 @@ class AntonHarness:
                     # UPDATE_FORM_TOOL,
                     *([RECALL_HISTORY_TOOL] if RECALL_HISTORY_TOOL else []),
                     *schedule_tools,
+                    *agent_tools(scope=factory_scope, session_id=str(conversation.id)),
                     *mcp_tool_defs,
                 ],
                 # Same gate as the discovery call above, not a second one:

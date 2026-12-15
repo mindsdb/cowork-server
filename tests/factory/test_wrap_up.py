@@ -443,6 +443,20 @@ def test_stop_now_over_a_claimed_wrap_up_with_no_turn_open_stops_the_agent_at_on
     assert observe(desktop, claimed, "authorized").status_code == 409
 
 
+def test_stop_now_over_an_authorized_wrap_up_sends_the_key_since_the_text_may_be_going_in(desktop, factory_home):
+    """Desktop main holds the grant and may be typing into the agent's terminal, so the turn the text opens counts as
+    about to run. An Anton agent's sidecar starts no turn once replaced (tests/factory/test_anton_wrap_up.py)."""
+    uri = factory_home.db_uri
+    scope = agent(uri, "build")
+    _stop(desktop, "build")
+    _end(uri, scope, 1)
+    claimed, = _ready(desktop)["commands"]
+    assert observe(desktop, claimed, "authorized").status_code == 204
+    command, = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "build"}).json()["commands"]
+    assert command["how"] == "now"
+    assert (_row(uri, "build")["state"], _stopped(uri)) == ("working", [])
+
+
 def test_stop_now_over_a_claimed_wrap_up_after_the_user_started_a_turn_sends_the_key(desktop, factory_home):
     uri = factory_home.db_uri
     scope = agent(uri, "build")
@@ -508,19 +522,22 @@ def test_stop_all_holds_a_row_that_needs_you_and_one_waiting_outside_without_typ
     assert _stopped(uri) == []
 
 
-def test_stop_on_an_anton_agent_is_refused_and_stop_all_stops_it_now(desktop, factory_home):
+def test_stop_on_a_working_anton_agent_waits_for_its_reply_and_stop_all_wraps_up_anton_agents_too(desktop, factory_home):
+    """cowork.factory.anton_wrap_up gives the text once the reply ends (tests/factory/test_anton_wrap_up.py)."""
     uri = factory_home.db_uri
     agent(uri, "anton", harness="anton")
+    reply = _stop(desktop, "anton")
+    assert (reply["commands"], reply["pending"]) == ([], True)
+    row = _row(uri, "anton")
+    assert (row["state"], row["line_code"], row["action_code"]) == ("stopping", "stopping_wrap_up", "stop_now")
+    assert (row["stop_attempt"]["how"], row["stop_attempt"]["phase"]) == ("wrap_up", "awaiting_turn_end")
+    agent(uri, "other-anton", harness="anton")
     agent(uri, "build")
-    response = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "anton", "how": "wrap_up"})
-    assert (response.status_code, response.json()["detail"]) == (422, "wrap_up_unsupported")
-    assert _row(uri, "anton")["stop_attempt"] is None
     response = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"})
     assert response.status_code == 200, response.text
-    command, = response.json()["commands"]
-    assert (command["session_id"], command["how"], command["harness"]) == ("anton", "now", "anton")
-    assert _row(uri, "anton")["stop_attempt"]["how"] == "now"
-    assert (_row(uri, "build")["state"], _row(uri, "build")["stop_attempt"]["how"]) == ("stopping", "wrap_up")
+    assert response.json()["commands"] == []
+    for name in ("other-anton", "build"):
+        assert (_row(uri, name)["state"], _row(uri, name)["stop_attempt"]["how"]) == ("stopping", "wrap_up"), name
 
 
 def test_stop_all_with_no_body_stays_stop_now(desktop, factory_home):

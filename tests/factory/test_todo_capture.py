@@ -6,6 +6,7 @@ import threading
 from datetime import UTC, datetime
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlmodel import col, func, select
 
@@ -29,7 +30,9 @@ from cowork.factory.snapshot import read_factory_state
 from cowork.factory.source_text import SOURCE_TEXT_LABEL
 from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent
 from cowork.factory.todos import add_comment
-from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id
+from cowork.factory.work_item_contracts import (
+    ORIGIN_ID_MAX_CHARS, ORIGIN_URL_MAX_CHARS, TODO_TITLE_MAX_CHARS, WorkItemCreate, new_work_item_id,
+)
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests._launch_handoff import PROOF
@@ -95,6 +98,14 @@ def test_a_capture_with_neither_note_nor_quote_starts_its_note_with_the_title(wo
     assert _note(factory_home.db_uri, web) == f"{SOURCE_TEXT_LABEL}\n\n> a line"
 
 
+def test_a_capture_takes_every_optional_field_as_null(work_item_api, factory_home):
+    """The window sends ``null`` for each field it has no value for, a plain C's capture among them."""
+    client, item = work_item_api
+    todo = _capture(client, item.project_id, note=None, quote=None, origin=None, due=None, ticket_refs=None)
+    assert (todo["origin"], todo["due"], todo["sources"]) == (None, None, [])
+    assert _note(factory_home.db_uri, todo) == "Fix the flaky login test"
+
+
 def test_a_page_title_stays_one_line_of_link_text(work_item_api, factory_home):
     client, item = work_item_api
     with write_transaction(db_uri=factory_home.db_uri) as db:
@@ -102,6 +113,48 @@ def test_a_page_title_stays_one_line_of_link_text(work_item_api, factory_home):
     todo = _capture(client, item.project_id, note="n", origin={"page_id": item.notes_page_id, "line": 1})
     assert _note(factory_home.db_uri, todo).splitlines()[-1] == (
         f"[Notes \\[draft\\] second, line 1](library:{item.notes_page_id}#L1)")
+
+
+def test_a_title_keeps_no_hidden_characters_and_stays_on_one_line(work_item_api, factory_home):
+    """A title prefilled from an agent's text reaches the next agent's frame, so it keeps none of the characters
+    ``quote_source_text`` strips from the quote."""
+    client, item = work_item_api
+    todo = _capture(client, item.project_id, title="\u202eFix\U000e0041 the\u2066 login\n\n  test\x07 ")
+    assert todo["title"] == "Fix the login test"
+    stored = get_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=todo["id"])
+    assert stored.title == "Fix the login test"
+    # With neither a note nor a quote, the clean title starts the note.
+    assert _note(factory_home.db_uri, todo) == "Fix the login test"
+    longest = _capture(client, item.project_id, title="x" * TODO_TITLE_MAX_CHARS)
+    assert len(longest["title"]) == TODO_TITLE_MAX_CHARS
+
+
+def test_a_page_title_in_the_origin_link_keeps_no_hidden_characters(work_item_api, factory_home):
+    client, item = work_item_api
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.get(LibraryPageRow, item.notes_page_id).title = "\u202eNotes\U000e0041 \u2067page"
+    todo = _capture(client, item.project_id, note="n", origin={"page_id": item.notes_page_id, "line": 2})
+    assert _note(factory_home.db_uri, todo).splitlines()[-1] == (
+        f"[Notes page, line 2](library:{item.notes_page_id}#L2)")
+
+
+def test_a_note_or_quote_of_whitespace_alone_counts_as_none(work_item_api, factory_home):
+    client, item = work_item_api
+    blank = _capture(client, item.project_id, note=" \n ", quote="  \n\t")
+    assert _note(factory_home.db_uri, blank) == "Fix the flaky login test"
+    linked = _capture(client, item.project_id, quote="   ", origin={"page_id": item.notes_page_id, "line": 1})
+    assert _note(factory_home.db_uri, linked) == (
+        f"Fix the flaky login test\n\n[First title, line 1](library:{item.notes_page_id}#L1)")
+
+
+def test_an_origin_at_its_bounds_is_kept(work_item_api, factory_home):
+    client, item = work_item_api
+    session_id = "s" * ORIGIN_ID_MAX_CHARS
+    url = "https://example.test/" + "a" * (ORIGIN_URL_MAX_CHARS - len("https://example.test/"))
+    assert _capture(client, item.project_id, origin={"session_id": session_id})["origin"]["session_id"] == session_id
+    assert _capture(client, item.project_id, origin={"url": url})["origin"]["url"] == url
+    assert _capture(client, item.project_id, origin={"url": "http://example.test:8080/a"})["origin"]["url"] == (
+        "http://example.test:8080/a")
 
 
 def test_capture_without_the_proof_writes_nothing(work_item_api, factory_home):
@@ -124,10 +177,23 @@ def test_capture_without_the_proof_writes_nothing(work_item_api, factory_home):
     {"origin": {"session_id": "s-1", "url": "https://example.test"}},
     {"origin": {"page_id": "PAGE", "url": "https://example.test"}},
     {"origin": {"page_id": "PAGE", "column": 1}},
-    {"ticket_ref": "eng-12"}, {"ticket_ref": "ENG-0"}, {"ticket_ref": "ENG-012"}, {"ticket_ref": "ENGINEERING1-2"},
-    {"ticket_ref": "ENG-1234567890"},
+    {"origin": {}}, {"origin": {"line": None}},
+    {"origin": {"session_id": "s" * (ORIGIN_ID_MAX_CHARS + 1)}},
+    {"origin": {"page_id": "p" * (ORIGIN_ID_MAX_CHARS + 1)}},
+    {"origin": {"url": "https://example.test/" + "a" * (ORIGIN_URL_MAX_CHARS - 20)}},
+    {"origin": {"url": "https://user:secret@example.test/a"}},
+    {"origin": {"url": "https://user@example.test/a"}},
+    {"origin": {"url": "https://:secret@example.test/a"}},
+    {"origin": {"url": "https://\\/user:secret@example.test"}},
+    {"origin": {"url": "https://example.test:99999/a"}},
+    {"ticket_refs": ["eng-12"]}, {"ticket_refs": ["ENG-0"]}, {"ticket_refs": ["ENG-012"]},
+    {"ticket_refs": ["ENGINEERING1-2"]}, {"ticket_refs": ["ENG-1234567890"]},
+    {"ticket_refs": ["ENG-1", "ENG-2", "ENG-3", "ENG-4"]}, {"ticket_refs": "ENG-12"},
+    {"ticket_ref": "ENG-12"},
     {"note": "x" * 20_001}, {"quote": "x" * 20_001},
-    {"title": ""}, {"priority": 5}, {"due": "12/20/2026"}, {"owner_user_id": "someone"},
+    {"title": ""}, {"title": " \n\t "}, {"title": "\u202e\u200f\U000e0041\x07"},
+    {"title": "x" * (TODO_TITLE_MAX_CHARS + 1)},
+    {"priority": 5}, {"due": "12/20/2026"}, {"owner_user_id": "someone"},
 ])
 def test_each_invalid_capture_answers_422_and_writes_nothing(work_item_api, factory_home, change):
     client, item = work_item_api
@@ -165,13 +231,13 @@ def test_an_unknown_project_answers_404(work_item_api, factory_home):
 class _Linear:
     """The Project's Linear connection and the integrations helper's issue read, stubbed at the network edge."""
 
-    def __init__(self, monkeypatch, *, connected: bool = True, answer=None) -> None:
+    def __init__(self, monkeypatch, *, connected: bool = True, answer=None, team: str | None = "ENG") -> None:
         self.calls: list[tuple[str, str | None]] = []
         self.answer = answer
         connections = [ProjectConnection(provider="linear", name="acme")] if connected else []
 
         def scope(*, db_uri: str, project_id: str):
-            return CodeProject(id=project_id, name="alpha", connections=connections), "ENG"
+            return CodeProject(id=project_id, name="alpha", connections=connections), team
 
         def issue(service, identifier: str, token: str, *, team: str | None = None) -> dict:
             self.calls.append((identifier, team))
@@ -185,9 +251,9 @@ class _Linear:
         monkeypatch.setattr(DeveloperIntegrationService, "_linear_issue", issue)
 
 
-def _unlinked(caplog) -> list[str]:
+def _unlinked(caplog, level: int = logging.WARNING) -> list[str]:
     return [record.reason for record in caplog.records
-            if record.name == "cowork.factory.todos" and record.levelno == logging.INFO
+            if record.name == "cowork.factory.todos" and record.levelno == level
             and getattr(record, "event", None) == "factory_todo_ticket_unlinked"]
 
 
@@ -195,16 +261,73 @@ def test_a_matching_ticket_becomes_the_todos_linear_source(work_item_api, monkey
     client, item = work_item_api
     url = "https://linear.app/acme/issue/ENG-12/fix-the-login-test"
     linear = _Linear(monkeypatch, answer={"id": "issue-1", "identifier": "ENG-12", "url": url, "title": "Login"})
-    todo = _capture(client, item.project_id, title="ENG-12 fix the login test", ticket_ref="ENG-12")
+    todo = _capture(client, item.project_id, title="ENG-12 fix the login test", ticket_refs=["ENG-12"])
     assert linear.calls == [("ENG-12", "ENG")]
     assert todo["sources"] == [{"provider": "linear", "ref": "ENG-12", "url": url}]
     assert todo["title"] == "ENG-12 fix the login test"
 
 
+def test_the_lookup_tries_only_the_teams_words_in_order_and_links_the_first_linear_names(work_item_api, monkeypatch):
+    client, item = work_item_api
+    url = "https://linear.app/acme/issue/ENG-12/fix-the-export"
+
+    def read(identifier: str):
+        if identifier == "ENG-404":
+            raise DeveloperItemNotFound("Linear could not find this issue")
+        return {"id": "issue-1", "identifier": identifier, "url": url, "title": "Export"}
+
+    linear = _Linear(monkeypatch, answer=read)
+    todo = _capture(client, item.project_id, title="Fix the UTF-8 export for ENG-404 and ENG-12",
+                    ticket_refs=["UTF-8", "ENG-404", "ENG-12"])
+    # UTF-8 is no word of the team's, so it costs no network call; ENG-404 is no issue, so ENG-12 links.
+    assert linear.calls == [("ENG-404", "ENG"), ("ENG-12", "ENG")]
+    assert todo["sources"] == [{"provider": "linear", "ref": "ENG-12", "url": url}]
+
+
+@pytest.mark.parametrize(("team", "refs"), [(None, ["ENG-12"]), ("ENG", ["UTF-8", "SHA-256", "NW-128"])])
+def test_no_bound_team_or_no_word_of_the_teams_looks_nothing_up(work_item_api, monkeypatch, caplog, team, refs):
+    client, item = work_item_api
+    linear = _Linear(monkeypatch, team=team, answer={"id": "issue-1", "identifier": "ENG-12", "url": "u"})
+    with caplog.at_level(logging.INFO, logger="cowork.factory.todos"):
+        todo = _capture(client, item.project_id, ticket_refs=refs)
+    assert (todo["sources"], linear.calls, _unlinked(caplog)) == ([], [], [])
+
+
+def test_a_capture_the_store_refuses_never_calls_linear(work_item_api, factory_home, monkeypatch):
+    client, item = work_item_api
+    linear = _Linear(monkeypatch, answer={"id": "issue-1", "identifier": "ENG-12", "url": "u"})
+    for project_id, origin, expected in (
+        (str(uuid4()), None, (404, {"detail": "project_not_found"})),
+        (item.project_id, {"page_id": "pg_" + "0" * 32}, (422, {"detail": "origin_page_unknown"})),
+    ):
+        response = client.post(TODOS, headers=PROVED, json={
+            "title": "t", "project_id": project_id, "origin": origin, "ticket_refs": ["ENG-12"],
+        })
+        assert (response.status_code, response.json()) == expected
+    assert linear.calls == []
+    assert _todo_rows(factory_home.db_uri) == 0
+
+
+def test_an_unexpected_lookup_error_logs_its_trace_and_still_makes_the_todo(work_item_api, monkeypatch, caplog):
+    client, item = work_item_api
+
+    def read(identifier: str):
+        raise TypeError("a changed contract")
+
+    _Linear(monkeypatch, answer=read)
+    with caplog.at_level(logging.INFO, logger="cowork.factory.todos"):
+        todo = _capture(client, item.project_id, ticket_refs=["ENG-12"])
+    assert todo["sources"] == []
+    assert _unlinked(caplog, logging.ERROR) == ["TypeError"]
+    (record,) = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert record.exc_info is not None and record.exc_info[0] is TypeError
+
+
 @pytest.mark.parametrize(("connected", "answer", "reason"), [
     (False, None, None),
-    (True, DeveloperItemNotFound("Linear could not find this issue"), "DeveloperItemNotFound"),
+    (True, DeveloperItemNotFound("Linear could not find this issue"), None),
     (True, WorkspaceError("The connected developer tool is currently unavailable"), "WorkspaceError"),
+    (True, httpx.ConnectError("no network"), "ConnectError"),
     (True, {"id": "issue-2", "identifier": "ENG-13", "url": "https://linear.app/acme/issue/ENG-13"}, None),
 ])
 def test_a_ticket_with_no_connection_or_no_match_still_makes_the_todo(
@@ -219,25 +342,34 @@ def test_a_ticket_with_no_connection_or_no_match_still_makes_the_todo(
 
     linear = _Linear(monkeypatch, connected=connected, answer=read)
     with caplog.at_level(logging.INFO, logger="cowork.factory.todos"):
-        todo = _capture(client, item.project_id, ticket_ref="ENG-12")
+        todo = _capture(client, item.project_id, ticket_refs=["ENG-12"])
     assert todo["sources"] == []
     assert linear.calls == ([("ENG-12", "ENG")] if connected else [])
+    # An expected failure is a warning, which the default WARNING level keeps; Linear naming no issue logs nothing.
     assert _unlinked(caplog) == ([reason] if reason else [])
 
 
 def test_a_ticket_lookup_past_its_limit_still_makes_the_todo(work_item_api, monkeypatch, caplog):
+    """The capture stops waiting, and the lookup runs on in a daemon thread that can't hold up the sidecar's exit."""
     client, item = work_item_api
     release = threading.Event()
-    linear = _Linear(monkeypatch, answer=lambda identifier: release.wait(10) and None)
+    daemon: list[bool] = []
+
+    def hang(identifier: str):
+        daemon.append(threading.current_thread().daemon)
+        release.wait(10)
+
+    linear = _Linear(monkeypatch, answer=hang)
     monkeypatch.setattr(todos, "TICKET_LOOKUP_SECONDS", 0.2)
     started = datetime.now(UTC)
     try:
         with caplog.at_level(logging.INFO, logger="cowork.factory.todos"):
-            todo = _capture(client, item.project_id, ticket_ref="ENG-12")
+            todo = _capture(client, item.project_id, ticket_refs=["ENG-12"])
     finally:
         release.set()
     assert (datetime.now(UTC) - started).total_seconds() < 5
     assert (todo["sources"], linear.calls, _unlinked(caplog)) == ([], [("ENG-12", "ENG")], ["timeout"])
+    assert daemon == [True]
 
 
 def test_a_coordinator_cannot_propose_an_agent_on_a_todo(work_item_api, factory_home):
@@ -378,6 +510,10 @@ def _other_page(db_uri: str, todo: dict) -> None:
                                  "path": f"sources/other-{uuid4().hex}.md"}))
 
 
+def _edit_note_file(db_uri: str, todo: dict) -> None:
+    _note_file(db_uri, todo["notes_page_id"]).write_text("Words typed in an editor outside Cowork\n", encoding="utf-8")
+
+
 def _detach_note(db_uri: str, todo: dict) -> None:
     with write_transaction(db_uri=db_uri) as db:
         db.get(LibraryPageRow, todo["notes_page_id"]).work_item_id = None
@@ -397,6 +533,7 @@ KEEPERS = {
     "edited_note": lambda db_uri, todo: save_page_version(
         db_uri=db_uri, owner_user_id="owner", page_id=todo["notes_page_id"], base_version=1, markdown="Changed",
         summary=None, save_id="edit-1"),
+    "edited_note_file": _edit_note_file,
     "other_page": _other_page,
     "note_of_no_item": lambda db_uri, todo: _detach_note(db_uri, todo),
 }
@@ -408,12 +545,16 @@ def test_a_todo_that_is_not_removable_stays(work_item_api, factory_home, keeper)
     db_uri = factory_home.db_uri
     todo = _capture(client, item.project_id)
     KEEPERS[keeper](db_uri, todo)
+    note_file = _note_file(db_uri, todo["notes_page_id"])
+    file_body = note_file.read_bytes() if note_file.exists() else None
     position = stream_position(db_uri=db_uri)
     response = client.delete(f"{ITEMS}/{todo['id']}", headers=PROVED)
     assert (response.status_code, response.json()) == (409, {"error": "not_removable"})
     assert _row(db_uri, todo["id"]) is not None
-    assert get_page(db_uri=db_uri, owner_user_id="owner", page_id=todo["notes_page_id"])
     assert stream_position(db_uri=db_uri) == position
+    # The note's file keeps whatever it held, an outside edit included.
+    assert (note_file.read_bytes() if note_file.exists() else None) == file_body
+    assert get_page(db_uri=db_uri, owner_user_id="owner", page_id=todo["notes_page_id"])
 
 
 def test_a_work_item_is_not_removable(work_item_api, factory_home):

@@ -18,9 +18,9 @@ import pytest
 from sqlmodel import select
 
 from cowork.coding.contracts import SessionStatus
-from cowork.factory import ask_routes
+from cowork.factory import ask_routes, mcp_tools
 from cowork.factory.ask_records import Handoff
-from cowork.factory.contract import SESSION_END_PATH
+from cowork.factory.contract import DRAFT_PR_TOOL, SESSION_END_PATH
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.send_record_contracts import FACTORY_MAIL_DELIVERY_TEXT, SIGN_OFF_LINE
 from cowork.factory.session_launches import last_launch_state_in_transaction
@@ -91,6 +91,27 @@ async def test_a_sign_off_asks_for_the_line_only_where_the_agents_own_work_goes_
     assert opened == offered
 
 
+@pytest.mark.parametrize(("kind", "agent"), [("feature", "build"), ("debug", "debug")])
+async def test_an_anton_writers_sign_off_offers_review_since_the_tool_leaves_anton_out(
+    api, factory_home, factory_work_item_project, kind, agent,
+):
+    """The real tool, unlike ``DraftPrTool`` in the cells above, isn't offered on Anton, so an Anton Build's or
+    Debug's Sign off owes no draft PR, asks for no line and offers Review."""
+    assert mcp_tools.TOOLS[DRAFT_PR_TOOL] is mcp_tools.PR_CREATE_DRAFT
+    cell = SignOffCell(work_kind=kind, flow_agent=agent, harness="anton", draft_pr=True, decisions=("sign_off",))
+    db_uri = factory_home.db_uri
+    item_id, session_id = plant_agent(db_uri=db_uri, project_id=factory_work_item_project, cell=cell)
+    sign_off = open_sign_off(db_uri=db_uri, project_id=factory_work_item_project, item_id=item_id,
+                             session_id=session_id, flow_agent=agent)
+    async with api as client:
+        answered = await _answer(client, sign_off, "sign_off")
+    assert answered.status_code == 200, answered.text
+    assert "continue_line" not in answered.json()
+    opened = [(ask.kind, ask.proposal.flow_agent) for ask in read_factory_state(db_uri=db_uri).open_asks
+              if ask.work_item_id == item_id]
+    assert opened == [("next_agent", "review")]
+
+
 async def test_signing_off_a_pr_review_asks_for_its_line_and_its_send_back_is_refused(api, body, factory_home):
     async with api as client:
         item_id, _ = await _start_item(client, body, "pr_review")
@@ -111,10 +132,11 @@ async def test_signing_off_a_pr_review_asks_for_its_line_and_its_send_back_is_re
 
 @pytest.mark.parametrize(("kind", "role"), [("small_fix", "build"), ("debug", "debug")])
 async def test_a_writers_sign_off_and_a_reviews_send_back_send_no_line(
-    api, body, factory_home, kind, role, tmp_path, add_work_item_project_resources,
+    api, body, factory_home, kind, role, tmp_path, add_work_item_project_resources, monkeypatch,
 ):
     """A Build or Debug Sign off with no draft PR tool offers Review, and a Review's Send back offers a redo, so
     neither sends the line."""
+    offer_draft_pr(monkeypatch, offered=False)
     from tests.factory.test_handoff_answers import _branch_start, _launch_writer, _release
     from tests.factory.test_start_box import PICK
     from tests.factory.test_worktrees import make_repository

@@ -102,6 +102,12 @@ WORKDIR /app
 
 COPY --from=builder --chown=app:app /app /app
 
+# Amazon RDS us-east-1 root CAs, from
+# https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem.
+# The hosted environments' database_uri names this file with sslmode=verify-full,
+# so the client rejects any server certificate these CAs did not issue.
+COPY certs/rds-us-east-1-bundle.pem /etc/ssl/rds/us-east-1-bundle.pem
+
 # Put the venv on PATH; run the app directly from it.
 #
 # MALLOC_ARENA_MAX bounds glibc's malloc arenas. Without it, glibc gives each

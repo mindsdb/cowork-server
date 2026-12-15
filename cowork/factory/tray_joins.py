@@ -92,6 +92,7 @@ from sqlalchemy import ColumnElement, and_, or_, true
 from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
+from cowork.factory.claude_hook_mapping import HookObservation
 from cowork.factory.contract import TRAY_QUEUED_CHECK_SECONDS, TRAY_SUBMIT_CHECK_SECONDS
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.events import (
@@ -777,33 +778,35 @@ def _return_restored(*, session: Session, ended: TurnEnded) -> list[TraySendChan
 
 
 def observe_tray_turns(
-    *, session: Session, observations: Sequence[FactoryEvent], relayed_at: datetime | None = None,
-) -> list[FactoryEvent]:
+    *, session: Session, observations: Sequence[HookObservation], relayed_at: datetime | None = None,
+) -> list[HookObservation]:
     """The hook's observations, a prompt the stream will cut with its whole
     digest and a prompt that carries a send's id labeled with the send's
     spans, then the change event of each send the observations read,
     answered or returned, and the restored end of a prompt a take-back key
     put back in the input before its hook landed (``_read``). ``relayed_at``
-    is when the sidecar answers the hook, which ends a prompt's relay."""
-    if not any(isinstance(observation, (TurnStarted, TurnEnded)) for observation in observations):
+    is when the sidecar answers the hook, which ends a prompt's relay. Each
+    observation keeps its cut fields, and the events this adds have none."""
+    if not any(isinstance(observation.event, (TurnStarted, TurnEnded)) for observation in observations):
         return list(observations)
-    observed: list[FactoryEvent] = []
+    observed: list[HookObservation] = []
     changes: list[FactoryEvent] = []
     joined = False
     with _join(session=session, join="turn"):
         for observation in observations:
-            if isinstance(observation, TurnStarted):
-                observation, read = _read(
-                    session=session, started=_with_whole_prompt_digest(started=observation), relayed_at=relayed_at,
+            event = observation.event
+            if isinstance(event, TurnStarted):
+                event, read = _read(
+                    session=session, started=_with_whole_prompt_digest(started=event), relayed_at=relayed_at,
                 )
                 changes.extend(read)
-            elif isinstance(observation, TurnEnded):
-                changes.extend(_answer(session=session, ended=observation))
-                changes.extend(_return_restored(session=session, ended=observation))
-            observed.append(observation)
+            elif isinstance(event, TurnEnded):
+                changes.extend(_answer(session=session, ended=event))
+                changes.extend(_return_restored(session=session, ended=event))
+            observed.append(observation._replace(event=event))
         session.flush()
         joined = True
-    return [*observed, *changes] if joined else list(observations)
+    return [*observed, *(HookObservation(change) for change in changes)] if joined else list(observations)
 
 
 def _reading_prompt(*, session: Session, send: LibraryTraySendRow) -> FactoryEventRow | None:
