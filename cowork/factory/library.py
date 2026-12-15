@@ -4,6 +4,7 @@ import errno
 import hashlib
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -2473,17 +2474,45 @@ def _copy_pasted_image(
     return file_identity(dir_lstat(pinned, name))
 
 
+#: A pasted image's name (``IMAGE_ID``) wherever a page's text has it, as its link does.
+_IMAGE_NAME_IN_TEXT = re.compile(IMAGE_ID.pattern.removeprefix("^").removesuffix("$").encode())
+
+
+def _linked_image_names(*, session: Session, project_id: str, names: Iterable[str]) -> list[str]:
+    """The names among ``names``, sorted, that a stored version of one of
+    the project's pages has in its text, as the link a paste inserts does:
+    a listed page's or an archived page's, whose Restore shows its images
+    again. Each stored body of the project's pages is read once. A page
+    deleted for good has no version left, so the images only it linked stay
+    out, and so does an image no saved version ever linked, such as one
+    whose link the person undid before saving."""
+    wanted = frozenset(names)
+    project_bodies = select(PageVersionRow.sha256).join(
+        LibraryPageRow, col(LibraryPageRow.page_id) == col(PageVersionRow.page_id),
+    ).where(LibraryPageRow.project_id == project_id)
+    linked: set[str] = set()
+    for body in session.exec(select(PageBlobRow.body).where(col(PageBlobRow.sha256).in_(project_bodies))):
+        linked.update(found.group().decode() for found in _IMAGE_NAME_IN_TEXT.finditer(body))
+    return sorted(wanted & linked)
+
+
 def _copy_pasted_images(
-    *, store: Path, project_id: str, folder: Path, images: list[_ImageCopy], folders: list[LibraryFolder],
+    *, session: Session, store: Path, project_id: str, folder: Path, images: list[_ImageCopy],
+    folders: list[LibraryFolder],
 ) -> None:
     """Copy each image a paste stored for the project in the store's Library
-    folder, in ``images/`` in its folder there, to ``images/`` in ``folder``,
-    the project's new Library folder. A page links a pasted image relative
-    to its own folder, so once the page's file lives in the new folder, the
-    link, the image route (``LibraryRoots.project_folder``) and the person's
-    own editor all read the image there. Only a regular file under a name a
-    paste gives an image (``IMAGE_ID``) counts, and each copy is published
-    whole, only where no entry has its name (``_copy_pasted_image``). A
+    folder, in ``images/`` in its folder there, that a stored version of one
+    of the project's pages links, an archived page's included
+    (``_linked_image_names``), to ``images/`` in ``folder``, the project's
+    new Library folder. A page links a pasted image relative to its own
+    folder, so once the page's file lives in the new folder, the link, the
+    image route (``LibraryRoots.project_folder``) and the person's own
+    editor all read the image there. The images no remaining page's version
+    links, such as those of a page deleted for good, stay in the store,
+    private as they are there, so the Save never publishes them in a folder
+    others may read. Only a regular file under a name a paste gives an image
+    (``IMAGE_ID``) counts, and each copy is published whole, only where no
+    entry has its name (``_copy_pasted_image``). A
     regular file there that holds the very same bytes counts as copied, as
     an earlier Save's copy or one from before a rollback does, and any other
     entry at the name refuses with
@@ -2506,11 +2535,12 @@ def _copy_pasted_images(
     source = _store_folder(store=store, project_id=project_id).below(PASTED_IMAGES_DIRNAME)
     try:
         with _page_folder(folder=source, create=False) as pinned, dir_scandir(pinned) as entries:
-            names = sorted(entry.name for entry in entries if IMAGE_ID.fullmatch(entry.name))
+            stored = [entry.name for entry in entries if IMAGE_ID.fullmatch(entry.name)]
     except OSError as error:
         if error.errno in (*_ABSENT_ERRNOS, errno.ELOOP):
             return
         raise
+    names = _linked_image_names(session=session, project_id=project_id, names=stored) if stored else []
     if not names:
         return
     target = _own_folder(folder=folder).below(PASTED_IMAGES_DIRNAME)
@@ -2649,9 +2679,9 @@ def copy_pages_into_folder_in_transaction(
     since its file in the new folder holds its head. Pages keep their paths
     and versions, and their files in the store's Library folder stay where
     they are. Last, each image a paste stored for the project in the store's
-    Library folder is copied to ``images/`` in ``folder``, where its pages'
-    links read it (``_copy_pasted_images``), and a refused copy removes those
-    images too.
+    Library folder that a stored version of one of its pages links is copied
+    to ``images/`` in ``folder``, where its pages' links read it
+    (``_copy_pasted_images``), and a refused copy removes those images too.
     """
     pages = session.exec(
         select(LibraryPageRow).where(LibraryPageRow.project_id == project_id).order_by(LibraryPageRow.path)
@@ -2691,7 +2721,9 @@ def copy_pages_into_folder_in_transaction(
             )
             writes.append(_CopyWrite(location=copy.location, head=head, replaced=copy.earlier))
         current = None
-        _copy_pasted_images(store=store, project_id=project_id, folder=folder, images=images, folders=folders)
+        _copy_pasted_images(
+            session=session, store=store, project_id=project_id, folder=folder, images=images, folders=folders,
+        )
     except BaseException as error:
         FolderCopy(count=len(writes), writes=tuple(writes), folders=tuple(folders), images=tuple(images)).put_back()
         if current is not None and isinstance(error, OSError) and error.errno in (

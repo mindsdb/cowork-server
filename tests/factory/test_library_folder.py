@@ -1422,18 +1422,30 @@ def test_a_save_whose_write_fails_after_the_copy_leaves_the_folder_as_it_found_i
     assert folder_api.get(_path(project_id=project_id)).json()["folder"] is None
 
 
-#: Two images a person pastes, each a PNG by its first bytes.
+#: Images a person pastes, each a PNG by its first bytes.
 SHOT = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8
 DIAGRAM = b"\x89PNG\r\n\x1a\n" + bytes(reversed(range(256))) * 8
+UNSAVED = b"\x89PNG\r\n\x1a\n" + b"pasted, its link never saved" * 8
+SECRET = b"\x89PNG\r\n\x1a\n" + b"on a page deleted for good" * 8
 
 
-def _paste(client: TestClient, *, page_id: str, data: bytes) -> dict[str, str]:
-    """Paste an image into the page's editor through the route the window calls, and return what it stored."""
+def _paste(client: TestClient, *, page_id: str, data: bytes, linked: bool = True) -> dict[str, str]:
+    """Paste an image into the page's editor through the route the window calls, and return what it stored. Then,
+    unless ``linked`` is False, save the page's next version with the link the window inserts, as the page's next
+    save keeps it."""
     response = client.post(
         f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/images", files={"file": ("shot.png", data, "image/png")},
     )
     assert response.status_code == 201, response.text
-    return response.json()
+    pasted = response.json()
+    if linked:
+        page = client.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").json()
+        saved = client.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions", json={
+            "base_version": page["version"], "body_markdown": f"{page['body_markdown']}\n![Pasted]({pasted['link']})\n",
+            "save_id": str(uuid4()),
+        })
+        assert saved.status_code == 201, saved.text
+    return pasted
 
 
 def _umask() -> int:
@@ -1455,7 +1467,6 @@ def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
     archived_page = _store_page(db_uri=db_uri, project_id=project, kind="source")
     shot = _paste(folder_api, page_id=shown_page, data=SHOT)
     diagram = _paste(folder_api, page_id=archived_page, data=DIAGRAM)
-    _save_page(db_uri=db_uri, page_id=shown_page, body=f"# Shot\n\n![The shot]({shot['link']})\n".encode())
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=archived_page)
     store_images = factory_home.home / "library" / project / "images"
     (store_images / "notes.txt").write_bytes(b"No paste made this file.\n")
@@ -1478,6 +1489,36 @@ def test_a_save_copies_the_images_pasted_before_it_so_its_pages_still_show_them(
     assert sorted(entry.name for entry in store_images.iterdir()) == sorted(
         [Path(shot["path"]).name, Path(diagram["path"]).name, "notes.txt"],
     )
+
+
+def test_a_save_copies_only_the_images_a_stored_version_of_a_remaining_page_links(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """The store keeps every image a paste stored, so that a redo or a later draft can link it again, but those images
+    are private there, and the folder the person picks may be shared. So the Save copies only the images a stored
+    version of one of the project's pages links, an archived page's included, since its Restore shows them again. The
+    image of a page the person deleted for good, and one whose link was never saved, stay in the store, and nothing
+    of theirs lands in the folder."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    shown_page = _store_page(db_uri=db_uri, project_id=project, kind="findings")
+    archived_page = _store_page(db_uri=db_uri, project_id=project, kind="source")
+    deleted_page = _store_page(db_uri=db_uri, project_id=project, kind="plan")
+    shot = _paste(folder_api, page_id=shown_page, data=SHOT)
+    unsaved = _paste(folder_api, page_id=shown_page, data=UNSAVED, linked=False)
+    diagram = _paste(folder_api, page_id=archived_page, data=DIAGRAM)
+    secret = _paste(folder_api, page_id=deleted_page, data=SECRET)
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=archived_page)
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=deleted_page)
+    deleted = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{deleted_page}/delete", json={"keep_file": False})
+
+    saved = _save(folder_api, project_id=project, folder=notes)
+
+    assert (deleted.status_code, saved.status_code) == (204, 200), saved.text
+    assert _tree(folder=notes / "images") == {Path(shot["path"]).name: SHOT, Path(diagram["path"]).name: DIAGRAM}
+    assert _tree(folder=factory_home.home / "library" / project / "images") == {
+        Path(image["path"]).name: data
+        for image, data in ((shot, SHOT), (unsaved, UNSAVED), (diagram, DIAGRAM), (secret, SECRET))
+    }
 
 
 def test_a_save_counts_an_image_with_the_same_bytes_at_its_name_as_copied_and_makes_no_images_folder_without_a_paste(
@@ -1586,7 +1627,6 @@ def test_a_save_killed_while_it_copies_an_image_leaves_no_part_of_it_and_the_nex
     db_uri, project = factory_home.db_uri, factory_work_item_project
     page_id = _store_page(db_uri=db_uri, project_id=project)
     shot = _paste(folder_api, page_id=page_id, data=LARGE_SHOT)
-    _save_page(db_uri=db_uri, page_id=page_id, body=f"# Shot\n\n![The shot]({shot['link']})\n".encode())
     write_path.dispose_engines()
 
     killed = subprocess.run(
