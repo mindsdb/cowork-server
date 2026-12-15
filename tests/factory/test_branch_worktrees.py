@@ -107,6 +107,36 @@ async def test_engine_start_failure_keeps_no_confirmed_branch_assignment(
             assert record and record.ended_at and record.confirmed_worktrees == []
 
 
+async def test_engine_checks_the_branch_opening_before_reading_its_folders(
+    api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    from cowork.factory import branch_worktrees
+    from cowork.factory.models import FactoryBranchLease
+    from tests.factory.test_handoff_engine_roles import PICK as engine_pick, prepare, start_engine
+
+    source = make_repository(tmp_path, "source")
+    add_work_item_project_resources(RepositoryResource(
+        id="source", name="source", source_url="https://github.com/example/source", local_path=str(source),
+        default_branch="staging",
+    ))
+    session_id = str(uuid4())
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=engine_pick)).status_code == 200
+        assert (await prepare(client, card, session_id)).status_code == 200
+        monkeypatch.setattr(branch_worktrees, "verify_folder", lambda **_: pytest.fail("Read a different opening's folder"))
+        for ask_id, sequence in [(card.ask_id, card.opened_seq - 1), ("another-opening", card.opened_seq)]:
+            with write_transaction(db_uri=factory_home.db_uri) as session:
+                lease = session.exec(select(FactoryBranchLease).where(FactoryBranchLease.session_id == session_id)).one()
+                lease.ask_id, lease.opened_seq = ask_id, sequence
+            refusal = await start_engine(client, card, session_id)
+            assert (refusal.status_code, refusal.json()["detail"]) == (409, "engine_worktree_not_ready")
+            assert (await client.get(f"{ROUTE}/authority/{session_id}", headers=WINDOW)).json()["authorized"]
+    assert read_session_record(db_uri=factory_home.db_uri, session_id=session_id) is None
+
+
 async def test_old_writer_input_cannot_start_during_end_cleanup(
     api, body, local_engine, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
 ):

@@ -4,8 +4,10 @@ import logging
 import os
 import time
 from contextlib import ExitStack
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from typing import Protocol
+from uuid import UUID
 
 from sqlmodel import select
 
@@ -37,13 +39,19 @@ class EngineTaskCreator(Protocol):
     def __call__(self, *, body: SessionCreateRequest, factory_workspace: FactoryTaskWorkspace) -> CodingSession: ...
 
 
+def _release_preparation(*, db_uri: str, session_id: str, owner: str, opening: tuple[str, int]) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        release_in_transaction(session=session, session_id=session_id, owner=owner, unconfirmed_opening=opening)
+
+
 def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTaskCreator, deadline: float) -> GoCheckAnswer:
-    # The session id is a UUID and the ask id a key, so ``basename`` changes
-    # neither, and an ask id it would change matches no ask. Snyk counts a
-    # returned path leaf as a sanitizer, and then treats the rows they select
-    # as clean.
-    session_id, ask_id = os.path.basename(request.session_id), os.path.basename(request.ask_id)
-    if (session_id, ask_id) != (request.session_id, request.ask_id):
+    # The lock, the prepared worktrees and the snapshot must all use the exact same UUIDv4.
+    try:
+        identity = UUID(os.path.basename(request.session_id))
+    except ValueError:
+        raise GoRefused(status_code=404, detail="go_not_found") from None
+    session_id, ask_id = str(identity), os.path.basename(request.ask_id)
+    if identity.version != 4 or (session_id, ask_id) != (request.session_id, request.ask_id):
         raise GoRefused(status_code=404, detail="go_not_found")
     request = request.model_copy(update={"session_id": session_id, "ask_id": ask_id})
 
@@ -59,7 +67,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
     # The engine's runtime reads the Project's extra folders itself when it
     # opens. Checking them here refuses a go whose folder is unavailable
     # before any write, as a Claude Code go's check does.
-    go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
+    go_extra_folders(db_uri=db_uri, ask_id=ask_id)
     try:
         harness_version = version("openai-codex-cli-bin")
     except PackageNotFoundError:
@@ -83,31 +91,30 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             raise GoRefused(status_code=409, detail=issued)
         answer = issued
 
-    def release_preparation() -> None:
-        with write_transaction(db_uri=db_uri) as session:
-            release_in_transaction(session=session, session_id=request.session_id, owner=owner, unconfirmed_opening=opening)
-
     def start_failed() -> None:
         nonlocal answer
         if answer is not None:
-            fail_launch(db_uri=db_uri, session_id=request.session_id, reason="spawn_failed",
-                        ask_id=request.ask_id, harnesses=("codex_engine",))
+            fail_launch(db_uri=db_uri, session_id=session_id, reason="spawn_failed",
+                        ask_id=ask_id, harnesses=("codex_engine",))
             answer = None
 
-    with session_worktree_lock(request.session_id), writer_lock(db_uri=db_uri), ExitStack() as graph_read:
+    with session_worktree_lock(session_id), writer_lock(db_uri=db_uri), ExitStack() as graph_read:
         check_deadline()
         with read_transaction(db_uri=db_uri) as session:
             row, pick, item = approved_launch(session=session, request=request)
             # Only the coordinator launches on no work item, and it runs in a hosted tab.
             assert item is not None
-            owner, opening = row.user_id, (row.ask_id, row.opened_seq)
+            opening = (ask_id, row.opened_seq)
+            release_preparation = partial(
+                _release_preparation, db_uri=db_uri, session_id=session_id, owner=row.user_id, opening=opening,
+            )
             graph_read.callback(release_preparation)
             try:
                 skill_layers = dependency_layers(session=session, project_id=item.project_id)
                 graph = checked_skill_graph(work_kind=item.work_kind, flow_agent=pick.flow_agent,
                                             layers=skill_layers, harness="codex_engine")
             except SkillUnavailable as error:
-                log_skill_unavailable(error=error, session_id=request.session_id)
+                log_skill_unavailable(error=error, session_id=session_id)
                 raise GoRefused(status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error)) from error
             except TeamSourcesUnreadable as error:
                 # The task's preparation reads the same catalog, so it would fail the start after the yes.
@@ -115,7 +122,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             graph_read.pop_all()
             try:
                 folders = engine_workspaces(
-                    session=session, owner=row.user_id, session_id=request.session_id, item=item,
+                    session=session, owner=row.user_id, session_id=session_id, item=item, opening=opening,
                     flow_agent=pick.flow_agent, allow_failed_setup=request.allow_failed_setup,
                 )
             except (WorktreeRefused, WorktreeHeld):
@@ -134,7 +141,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         try:
             create_task(
                 body=body, factory_workspace=FactoryTaskWorkspace(
-                    session_id=request.session_id, folders=folders, skill_names=names,
+                    session_id=session_id, folders=folders, skill_names=names,
                     skill_layers=skill_layers, skill_graph=graph, skill_snapshot_failed=release_preparation,
                     db_uri=db_uri, before_start=bind, start_failed=start_failed,
                     permission_mode=body.permission_mode, writes_code=pick.flow_agent not in NO_CODE_AGENTS,
@@ -143,7 +150,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         except GoRefused:
             raise
         except SkillUnavailable as error:
-            log_skill_unavailable(error=error, session_id=request.session_id)
+            log_skill_unavailable(error=error, session_id=session_id)
             raise GoRefused(status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error)) from error
         except FolderBusy:
             # Code runs one in-place task per folder: another agent is working in one of these.
@@ -159,7 +166,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             # does, so the card opens again on the current mode.
             if not bound and not _go_still_holds(db_uri=db_uri, row=row, pick=pick):
                 raise PermissionChanged(row.opened_seq) from None
-            logger.warning("Failed to start Factory engine task %s (%s)", request.session_id, type(error).__name__)
+            logger.warning("Failed to start Factory engine task %s (%s)", session_id, type(error).__name__)
             raise GoRefused(status_code=409, detail="engine_start_failed") from None
     assert answer is not None
     notifier_for(db_uri=db_uri).publish()

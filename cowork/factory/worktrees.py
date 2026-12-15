@@ -830,11 +830,15 @@ def managed_engine_workspace_paths(session_id: str, folders: Sequence[TaskWorksp
 
 def engine_workspaces(
     *, session: Session, owner: str, session_id: str, item: WorkItem, flow_agent: FlowAgent, allow_failed_setup: bool,
+    opening: tuple[str, int],
 ) -> tuple[TaskWorkspace, ...]:
     """Read only the folders prepared for this owner, workspace reservation and work item."""
     from cowork.factory.branch_worktrees import session_folders, verify_folder
 
     branch_rows = session_folders(session=session, session_id=session_id, owner=owner)
+    if any(entry.tree.work_item_id != item.id or entry.folder.work_item_id != item.id
+           or (entry.lease.ask_id, entry.lease.opened_seq) != opening for entry in branch_rows):
+        raise WorktreeRefused("checkout_failed", "The branch folders were prepared for a different opening")
     for entry in branch_rows:
         verify_folder(manager=_manager(_row_root(entry.folder)), row=entry.folder, branch=entry.tree.branch)
     if bool(branch_rows) != (flow_agent in WRITERS):

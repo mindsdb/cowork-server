@@ -27,7 +27,7 @@ from cowork.common.structured_logging import make_formatter
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory import engine_launch, launches
-from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH
+from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, GoCheckRequest
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ReasonData, SessionEnded
@@ -160,6 +160,20 @@ def _go(*, receipt, session_id):
         "ask_id": receipt["proposal_ask_id"], "session_id": session_id, "harness": "codex_engine",
         "telemetry": "cowork", "harness_version": None,
     }
+
+
+def test_internal_engine_request_requires_a_canonical_session_uuid(factory_home, monkeypatch):
+    session_id = "60b629b5-87f1-4dfd-abbc-4af5aa06c36e"
+    request = GoCheckRequest.model_validate(_go(receipt={"proposal_ask_id": "opening"}, session_id=session_id))
+    files = Mock(side_effect=AssertionError("An invalid session reached launch preparation"))
+    monkeypatch.setattr(engine_launch, "reinstall_mcp_shim_if_missing", files)
+    for invalid in [session_id.upper(), str(UUID(session_id, version=1)), "old-label"]:
+        # A model copy made by an internal caller has not passed the HTTP field validator.
+        with pytest.raises(launches.GoRefused) as refusal:
+            engine_launch.launch_engine(db_uri=factory_home.db_uri, request=request.model_copy(update={"session_id": invalid}),
+                                        create_task=Mock(), deadline=float("inf"))
+        assert (refusal.value.status_code, refusal.value.detail) == (404, "go_not_found")
+    files.assert_not_called()
 
 
 async def test_hosted_start_hands_a_general_item_to_an_engine_answer(api, body, local_engine, factory_home):
