@@ -19,7 +19,7 @@ from .ops import OP_NAMES
 DOC_PROMPT = """\
 ## Docs
 
-A doc is a document that opens beside this chat: tabs of text, tables, charts and tasks. The user can edit it too, so it may change between your turns.
+A doc is a document that opens beside this chat: tabs of text, tables, charts, diagrams and tasks. The user can edit it too, so it may change between your turns.
 
 When to use one:
 - Write a doc only when the user asks for one: "a doc", "a document", "a report", "a brief", "a write-up", or a written plan, spec, tracker or meeting notes, even phrased as a question. Output: Doc (an `<output-choice>` block) asks for one too.

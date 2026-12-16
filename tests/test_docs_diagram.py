@@ -8,6 +8,7 @@ from cowork.docs.diagram import DIAGRAM_JS, MERMAID_INTEGRITY, MERMAID_URL, has_
 from cowork.docs.export import _document, clipboard, export_bytes
 from cowork.docs.markdown import parse_markdown
 from cowork.docs.model import SCHEMA, normalize_doc
+from cowork.docs.prompt import DOC_PROMPT, DOC_SKILL_MD
 from cowork.docs.render import doc_html
 
 SOURCE = "flowchart LR\n  A[Start] --> B[End]"
@@ -90,3 +91,8 @@ def test_the_other_outputs_keep_the_source_as_code():
 def test_a_fence_comes_back_as_it_was_written():
     (block,) = parse_markdown(f"```mermaid\n{SOURCE}\n```")
     assert is_diagram(block) and block["code"] == SOURCE
+
+
+def test_the_agent_is_told_about_diagrams():
+    assert "tables, charts, diagrams and tasks" in DOC_PROMPT
+    assert "fenced `mermaid` block" in DOC_SKILL_MD
