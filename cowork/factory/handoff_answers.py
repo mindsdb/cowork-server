@@ -26,6 +26,7 @@ from cowork.factory.library import LibraryError, append_to_work_item_note, publi
 from cowork.factory.library_update import update_page_of
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow
 from cowork.factory.notifier import notifier_for
+from cowork.factory.project_connections import connector_read_scope_in_session
 from cowork.factory.session_launches import (
     active_launch_in_transaction, ended_by_user_in_transaction, last_launch_state_in_transaction, started_no_agent,
 )
@@ -34,7 +35,7 @@ from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
 )
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem, makes_branch
-from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, proposal_matches_checkouts
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, proposal_matches_checkouts, report_agent_step
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -154,10 +155,12 @@ def _start_proposal(*, session: Session, row: AskRow, item: WorkItem, answer: Ha
     if answer.opened_seq != row.opened_seq:
         raise AskError(status_code=409, body={"reason": "ask_reopened"})
     proposal = Proposal.model_validate(row.proposal)
-    if item.flow_step == "start_work" and proposal.flow_agent != "start_work" and not handoffs.approved_start_draft(
-        session=session, item=item, subject_session_id=row.session_id,
-    ):
-        raise AskError(status_code=409, body={"reason": "sign_off_required"})
+    if item.flow_step == "start_work" and proposal.flow_agent != "start_work":
+        signed = handoffs.approved_start_draft(session=session, item=item, subject_session_id=row.session_id)
+        if signed is None:
+            raise AskError(status_code=409, body={"reason": "sign_off_required"})
+        if handoffs.linear_ticket_pending(item=item, signed=signed):
+            raise AskError(status_code=409, body={"reason": "linear_ticket_due"})
     if answer.start_line is None:
         # A retry can keep the last prompt while selecting a different launcher.
         try:
@@ -319,6 +322,34 @@ def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
         raise AskError(status_code=409, body={"reason": error.code}) from None
 
 
+def _offers_ticket(*, session: Session, item: WorkItem, row: AskRow) -> bool:
+    from cowork.factory.mcp_tools import TOOLS
+
+    tool = TOOLS.get("linear_issue_create")
+    if (tool is None or not handoffs.step_allowed(work_kind=item.work_kind, flow_agent="start_work", step="create_ticket")
+            or any(source.provider == "linear" for source in item.sources)
+            or not tool.offered_to(flow_agent="start_work", harness=row.harness, work_item_id=item.id)):
+        return False
+    _, team = connector_read_scope_in_session(session=session, project_id=item.project_id)
+    return team is not None
+
+
+def after_linear_ticket_created(*, session: Session, item: WorkItem, session_id: str) -> None:
+    """Offer the successor using the signed draft and picks, in the write that attaches its Linear receipt."""
+    signed = handoffs.approved_start_draft(session=session, item=item, subject_session_id=session_id)
+    if (item.state != "in_progress" or item.flow_step != "start_work" or signed is None
+            or not signed.handoff.get("linear_ticket_due")
+            or not any(source.provider == "linear" for source in item.sources)
+            or handoffs.current_flow_session(session=session, item=item) != session_id
+            or handoffs.outstanding_handoff(session=session, item=item, subject_session_id=session_id)):
+        return
+    handoffs.open_next_in_transaction(
+        session=session, item=item, subject_session_id=session_id,
+        next_agent=handoffs.following_agent(work_kind=item.work_kind, flow_agent="start_work"),
+        summary=signed.summary, suggested=Handoff.model_validate(signed.handoff).suggested,
+    )
+
+
 def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object) -> _Decided:
     _check_subject(session=session, row=row, handoff=handoff, item=item)
 
@@ -383,6 +414,11 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
             if handoff.flow_agent == "start_work" and not row.summary:
                 raise AskError(status_code=409, body={"reason": "draft_required"})
             next_agent = handoffs.sign_off_successor(item=item, flow_agent=handoff.flow_agent, harness=row.harness)
+            if handoff.flow_agent == "start_work" and _offers_ticket(session=session, item=item, row=row):
+                next_agent = None
+                handoff = handoff.model_copy(update={"linear_ticket_due": True})
+                row.handoff = handoff.model_dump(mode="json")
+                item = report_agent_step(session=session, item=item, agent_step="create_ticket")
             # The picks the agent suggested with this sign-off are for the agent after it, never for a run again.
             suggested = handoff.suggested
         case "sign_off", "send_back" if handoff.flow_agent == "start_work":
@@ -601,6 +637,10 @@ def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: 
     if held is not None and handoff is not None:
         return _settle_ended_card(session=session, held=held, handoff=handoff, item=item, again=again)
     if not again:
+        if item.flow_step == "start_work" and handoffs.linear_ticket_pending(
+            item=item, signed=handoffs.approved_start_draft(session=session, item=item, subject_session_id=subject),
+        ):
+            raise NextAgentRefused("linear_ticket_due")
         if handoffs.hand_off_due_after_sign_off(session=session, item=item, subject_session_id=subject):
             # The current agent's Sign off left its draft PR due (``handoffs.sign_off_successor``), and the agent
             # hands off itself once the PR is open. An ask opened here could start the agent after it before the

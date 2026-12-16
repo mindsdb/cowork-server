@@ -1,5 +1,7 @@
 # Cowork Server
 
+Factory lets Plan draft a Linear ticket and lets the user edit the title and description before publishing it. Sign off saves the local draft. Create the ticket sends the approved text to the Project's Linear team and unlocks the next agent. Build can request one approval for its parts’ sub-issues. Assigned agents can show proposed status, description and relation changes for a linked issue before the user approves them. [Factory Linear writes](FACTORY.md#linear-writes)
+
 In the desktop Factory, the private mail wait wakes an eligible idle Claude Code agent once per announcement. The sidecar checks the agent's state, permission class, and message chain before recording a mail-opened turn. Viewing an agent's message history leaves its unread mail available to the agent.
 
 FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manages projects, conversations, files, scheduling, memory, and agent orchestration with a SQLite-backed data layer.

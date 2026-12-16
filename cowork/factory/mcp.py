@@ -11,6 +11,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
 from cowork.factory.credentials import MAIL_WAIT_PATH, MCP_PATH, MCP_TOKEN_HEADER
+from cowork.factory.contract import LINEAR_WRITE_TOOLS
 from cowork.factory.mail_wake import MailWaitAnswer, confirm_wake_receipt, wait_for_idle_mail
 from cowork.factory.mcp_bridge import (
     MAIL_RECEIPT_HEADER, MAX_MESSAGE_BYTES, QUESTION_DELIVERED, QUESTION_DISCONNECTED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED,
@@ -127,6 +128,15 @@ async def receive_mcp(request: Request) -> Response:
             if original is not None:
                 call_id = original.ask_id(scope=capability.scope, session_id=capability.session_id)
                 await asyncio.to_thread(draft_pr_calls(db_uri=capability.scope.db_uri).cancel, call_id=call_id)
+        if message.method in {"notifications/cancelled", QUESTION_DISCONNECTED} and any(
+            tool.allows(capability.scope) for name in LINEAR_WRITE_TOOLS if (tool := TOOLS.get(name)) is not None
+        ):
+            from cowork.factory.linear_writes import cancel
+
+            original = parse_question_request(request, message.params.get("requestId"))
+            if original is not None:
+                call_id = original.ask_id(scope=capability.scope, session_id=capability.session_id)
+                await asyncio.to_thread(cancel, db_uri=capability.scope.db_uri, call_id=call_id)
         return Response(status_code=202)
 
     headers = {}
@@ -150,11 +160,12 @@ async def receive_mcp(request: Request) -> Response:
             if tool is None:
                 return rpc_error(message.id, -32602, "Unknown tool")
             question_request = None
-            if tool is PR_CREATE_DRAFT:
+            if tool is PR_CREATE_DRAFT or tool.name in LINEAR_WRITE_TOOLS:
                 # The request's identity lets a cancel withdraw the call's ask, and its start stamp bounds the wait.
                 question_request = parse_question_request(request, message.id)
                 if question_request is None:
-                    return rpc_error(message.id, -32602, "Invalid draft PR request")
+                    detail = "Invalid draft PR request" if tool is PR_CREATE_DRAFT else "Invalid Linear request"
+                    return rpc_error(message.id, -32602, detail)
             elif tool is ASK_USER:
                 if not supports_receipts:
                     return rpc_error(message.id, -32602, "Restart the Cowork MCP bridge to ask a question")

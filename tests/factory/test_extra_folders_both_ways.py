@@ -2,7 +2,7 @@
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
 below, which the same module captured in an export of c65d15d95, the factory-m0 commit this branch merged in last.
 Its hand-off lines also name `resume_card_write`, and its Review launches include the approval for GitHub thread actions.
-The test reads Review's sign-off stop in the head's words (both_ways_frame.with_head_sign_off_stop), each frame's
+The test reads Review's sign-off stop and Plan's ticket approval in the head's words, each frame's
 sentence on the work item note's append, which the head's sidecar serves and the base's did not
 (both_ways_frame.with_head_note_append), and Start work's hand-off summary, which carries the ticket draft only
 (both_ways_frame.with_head_plan_hand_off). Start work's frame names no append, so it keeps the base's words there.
@@ -40,7 +40,7 @@ from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
 from tests.factory.both_ways_frame import (
-    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_sign_off_stop,
+    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_sign_off_and_ticket,
 )
 from tests.factory.test_standards_both_ways import with_review_findings
 from tests.factory.test_start_box import START
@@ -49,7 +49,7 @@ api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-BASE = ExtraFolderRuns.model_validate_json(with_head_names(with_head_plan_hand_off(with_head_sign_off_stop(
+BASE = ExtraFolderRuns.model_validate_json(with_head_names(with_head_plan_hand_off(with_head_sign_off_and_ticket(
     (Path(__file__).parent / "fixtures" / "extra_folders_engine_c65d15d95.json").read_text(encoding="utf-8"),
 ))))
 

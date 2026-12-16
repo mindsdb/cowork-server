@@ -434,6 +434,7 @@ class AskAnsweredData(AskClosedData):
     #: (``cowork.factory.handoff_answers._decide``): the agent's own work, such as a writer's draft PR, goes on after
     #: it. A work item's page reads a draft PR due from it, as ``handoffs.hand_off_due_after_sign_off`` does.
     continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
+    linear_ticket_due: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class AskWithdrawnData(AskClosedData):

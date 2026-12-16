@@ -19,7 +19,7 @@ from cowork.services.skills import BUILTIN_SKILLS_DIR
 from tests.factory.test_launch_frame import HARNESSES, ITEM_ID, TOOL_NAME, work_item
 
 #: Tools the sidecar does not serve to a work-item agent, so no frame names them.
-UNSERVED_TOOLS = ("linear_issue_create", "part_set")
+UNSERVED_TOOLS = ("part_set",)
 #: The tool that appends to the work item's note, which the sidecar serves every work item's agent.
 NOTE_APPEND = "work_item_note_append"
 #: The frame's one sentence on the note's append, bounded to a few lines of what changed, once, before the agent's
@@ -138,6 +138,9 @@ def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
     named = set(TOOL_NAME.findall(frame))
     assert named, (agent, harness)
     assert named <= served, (agent, harness, named - served)
+    assert ("linear_issue_create" in served) == (agent in {"start_work", "build"})
+    if "linear_issue_create" in frame:
+        assert "linear_issue_create" in served
     for tool in UNSERVED_TOOLS:
         assert tool not in served
         assert tool not in frame

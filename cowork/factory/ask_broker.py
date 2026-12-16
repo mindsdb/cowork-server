@@ -287,7 +287,8 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
                 waited_seconds=row.waited_seconds, answer_chars=row.answer_chars, pick=pick, memory_level=row.memory_level,
                 work_kind=row.proposal["work_kind"] if opening else None, approved=approved,
                 # The mark the answer just stored on the hand-off, so the event carries its cause.
-                continue_line=bool((row.handoff or {}).get("continue_line")), **(opening or {}),
+                continue_line=bool((row.handoff or {}).get("continue_line")),
+                linear_ticket_due=bool((row.handoff or {}).get("linear_ticket_due")), **(opening or {}),
             ),
         )
     elif state == "withdrawn":
@@ -843,6 +844,11 @@ class AskBroker:
             return _Reservation(ask_from_row(row=row), refusal=deadline)
         if "inbox" not in row.answerable_in or row.secret:
             raise _lost()
+        if row.linear_write is not None:
+            from cowork.factory.linear_writes import answer_linear
+
+            answer_linear(db=session, row=row, body=body)
+            return _Reservation(ask_from_row(row=row))
         validated = validate_answer(row=row, body=body)
         if row.session_id is not None and queues_inbox_answers(row=row):
             agent_asks = session.exec(select(AskRow).where(

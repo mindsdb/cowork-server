@@ -520,9 +520,13 @@ def stop_all_agents(request: Request, db_uri: RegistrationStore, body: StopAllRe
 
 
 @router.post(factory_route(STOP_READY_PATH))
-def ready_stops(request: Request, db_uri: RegistrationStore) -> StopBatch:
-    return request_stops(db_uri=db_uri, owner=_owner(), ready_only=True,
-                         agent_warmup=request_agent_warmup(request=request))
+def ready_stops(request: Request, db_uri: RegistrationStore, background: BackgroundTasks) -> StopBatch:
+    from cowork.factory.anton_ticket_line import send_anton_ticket_lines
+
+    owner, warmup = _owner(), request_agent_warmup(request=request)
+    result = request_stops(db_uri=db_uri, owner=owner, ready_only=True, agent_warmup=warmup)
+    background.add_task(send_anton_ticket_lines, db_uri=db_uri, owner=owner, agent_warmup=warmup)
+    return result
 
 
 @router.post(factory_route(STOP_OBSERVATION_PATH), status_code=204)

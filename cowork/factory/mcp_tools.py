@@ -25,7 +25,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.change_proposals import ChangeProposalInput, ChangeRefusal, propose_change
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
 from cowork.factory.contract import (
-    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
+    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
 )
 from cowork.factory.coordinator_suggestions import (
     WorkItemSuggestRefused, read_kind_rows, read_suggestion, store_suggestion,
@@ -59,6 +59,7 @@ from cowork.factory.library_contracts import (
     PageDetail,
     PageSummary,
 )
+from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearUpdateInput
 from cowork.factory.mail import (
     MAX_WAIT_SECONDS,
     UNREAD_LIMIT,
@@ -1010,6 +1011,8 @@ class Tool[Args: BaseModel]:
     allowed_harnesses: frozenset[str] | None = None
     needs_factory_context: bool = False
     requires_work_item: bool = False
+    #: A tool can use one public refusal for every caller outside its role or work item.
+    scope_refusal: str | None = None
     #: False sends the result's text outside ASCII as itself, not as
     #: ``\uXXXX`` escapes, which cost the agent several tokens a character.
     #: Only a tool whose result holds no hidden characters sets it.
@@ -1038,9 +1041,9 @@ class Tool[Args: BaseModel]:
     def _validated(self, *, caller: Callable[[], Caller], arguments: dict) -> tuple[Caller, Args]:
         resolved = caller()
         if self.requires_work_item and resolved.scope.work_item_id is None:
-            raise ToolRefusal("not_your_work_item")
+            raise ToolRefusal(self.scope_refusal or "not_your_work_item")
         if not self.allows(resolved.scope):
-            raise ToolRefusal("wrong_agent")
+            raise ToolRefusal(self.scope_refusal or "wrong_agent")
         try:
             return resolved, self.input_model.model_validate(arguments)
         except ValidationError as error:
@@ -1072,7 +1075,7 @@ class Tool[Args: BaseModel]:
                 payload = await asyncio.to_thread(self._run, caller=caller, arguments=arguments)
         except (HandoffError, RuleRefusal) as refusal:
             return ToolAnswer(text=refusal.agent_text(), is_error=True)
-        except (ToolRefusal, QuestionError, DraftPrRefusal) as refusal:
+        except (ToolRefusal, QuestionError, DraftPrRefusal, LinearRefusal) as refusal:
             return ToolAnswer(text=str(refusal), is_error=True)
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
@@ -1431,6 +1434,29 @@ ASK_USER = Tool(
 )
 
 
+async def _linear_write(caller: Caller, args: LinearCreateInput | LinearUpdateInput) -> dict:
+    from cowork.factory.linear_writes import write_issue
+
+    await asyncio.to_thread(_require_vault_scope, caller)
+    return await write_issue(session_id=caller.session_id, scope=caller.scope, request=caller.request, args=args)
+
+
+LINEAR_WRITES = (
+    Tool(name=LINEAR_CREATE_TOOL, description=(
+        "Create the work item's Linear ticket as Plan at Create the ticket after sign-off, or a split part's"
+        " sub-issue as Build after plan approval. The person sees the complete draft and may edit it before"
+        " creating it. A split's parts share one approval listing each part. Returns id and url."
+    ), input_model=LinearCreateInput, allowed_agents=frozenset({"start_work", "build"}), annotations={}, handler=_linear_write,
+         requires_work_item=True, scope_refusal="not_allowed"),
+    Tool(name=LINEAR_UPDATE_TOOL, description=(
+        "Show an update to this work item's Linear ticket or a recorded part's sub-issue. Specify a team"
+        " status name, an exact description patch, or same-team relations. The person approves the full change"
+        " in Cowork before it is applied. Returns id and url."
+    ), input_model=LinearUpdateInput, allowed_agents=_EVERY_AGENT, annotations={}, handler=_linear_write,
+         requires_work_item=True, scope_refusal="not_allowed"),
+)
+
+
 async def _pr_create_draft(caller: Caller, args: DraftPrInput) -> dict:
     if caller.request is None:
         raise ToolRefusal("invalid_request")
@@ -1500,6 +1526,6 @@ TOOLS = {
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, WORK_ITEM_PROPOSE, STEP_DONE,
         LIBRARY_READ, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, WORK_ITEM_SUGGEST, TRAY_READ,
         MEMORY_PROPOSE, MEMORY_READ,
-        *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, ESTIMATE_SET,
+        *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, *LINEAR_WRITES, ESTIMATE_SET,
     )
 }

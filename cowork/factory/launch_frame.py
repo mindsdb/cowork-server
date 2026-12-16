@@ -225,7 +225,9 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
     elif stop.step == "sign_off":
         how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":
-        how = "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits."
+        how = ("On the sign-off continuation, read the signed draft and call linear_issue_create with its title "
+               "and full description, parent and part_label null. Only the window's separate Create the ticket "
+               "decision publishes it. Reuse an existing Linear source.")
     elif stop.step == "ask_for_reviews":
         how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
                "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "
@@ -240,14 +242,18 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
 def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness, served: frozenset[str]) -> str:
     card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
             "what remains, then " if "resume_card_write" in served else "")
+    ticket = (" When Create the ticket is due, Cowork returns you to the signed draft. Call "
+              "linear_issue_create and wait for the ticket before Cowork offers the next agent. Otherwise the hand-off is immediate." if flow_agent == "start_work" and item.work_kind != "general"
+              and "linear_issue_create" in served else "")
+    near_handoff = " On Sign off, Cowork offers the kind's next agent."
     if _picks_kind(item=item, flow_agent=flow_agent):
         # Start work on a work item with no kind picks the kind with its sign-off, and that kind names the next
         # agent. A hand-off to any other agent needs a kind (``handoffs._start_line_head``). Only `step_done` carries
         # the kind, so Start work on Anton hands off this way too.
         return (f"To hand off: {card}read the work item again with `work_item_get`. If it has a kind of work now, "
                 "submit the sign-off summary. If it still has none, pick one kind other than pr_review or pr_fix and "
-                "send it as work_kind with the sign-off summary. End your turn. On Sign off, Cowork offers the kind's "
-                f"next agent. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next "
+                "send it as work_kind with the sign-off summary. End your turn."
+                f"{ticket or near_handoff} The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next "
                 "agent yourself.")
     if _signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness):
         signs_off = any(stop.step == "sign_off" for stop in frame_stops(item=item, flow_agent=flow_agent))
@@ -261,8 +267,9 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
     target = f"next set to \"{following}\"" if following else "next set to null"
     successor = sign_off_successor(item=item, flow_agent=flow_agent, harness=harness)
     if successor is not None:
-        return (f"To hand off: {card}submit the sign-off summary and end your turn. On Sign off, Cowork offers "
-                f"Start {FLOW_AGENT_LABELS[successor]}. The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
+        successor_text = (ticket + f" The next agent is {FLOW_AGENT_LABELS[successor]}." if ticket else
+                          f" On Sign off, Cowork offers Start {FLOW_AGENT_LABELS[successor]}.")
+        return (f"To hand off: {card}submit the sign-off summary and end your turn.{successor_text} The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
     after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") and DRAFT_PR_TOOL in served else ""
     findings = (" Send raised, confirmed and refuted as numbers in the findings argument, including zeroes."

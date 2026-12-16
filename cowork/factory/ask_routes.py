@@ -13,6 +13,8 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.logger import log_context
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.anton_asks import MORE_TIME_SECONDS, more_time_target, record_more_time, seconds_left
+from cowork.factory.anton_ticket_line import send_anton_ticket_lines
+from cowork.agent_warmup import request_agent_warmup
 from cowork.factory.ask_answers import (
     AnswerItem, AskError, PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer,
 )
@@ -211,6 +213,9 @@ async def answer_ask(
             continue_line = await asyncio.to_thread(continues, db_uri=db_uri, ask_id=ask.ask_id)
             if continue_line and ask.harness == "codex_engine":
                 background.add_task(send_engine_sign_off_line_now, db_uri=db_uri, ask_id=ask.ask_id)
+            if ask.harness == "anton" and ask.handoff and ask.handoff.linear_ticket_due:
+                background.add_task(send_anton_ticket_lines, db_uri=db_uri, owner=owner, ask_id=ask.ask_id,
+                                    agent_warmup=request_agent_warmup(request=request))
         else:
             broker = get_ask_broker(db_uri=db_uri)
             ask = await asyncio.to_thread(broker.answer, ask_id=target, body=body, owner_for_mcp=partial(start_owner, request=request))

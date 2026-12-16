@@ -44,6 +44,8 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
 SERVER_NAME = "cowork"
 SESSION_FOLDER_ENV = "COWORK_SESSION_FOLDER"
 DRAFT_PR_TOOL = "pr_create_draft"
+# Mirrored from the contract. This standalone bridge runs without package imports.
+HELD_WRITE_TOOLS = (DRAFT_PR_TOOL, "linear_issue_create", "linear_issue_update")
 USAGE = "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 CONNECT_SECONDS = 30.0
 MAX_IN_FLIGHT = 8
@@ -381,8 +383,8 @@ class Message:
         params = fields.get("params")
         call = self.method == "tools/call" and self.request_id is not None and isinstance(params, dict)
         self.question = call and params.get("name") == self.HELD_TOOL
-        #: A draft PR call also waits on the user, so the harness's cancel and the session's end reach the sidecar.
-        self.held_call = call and params.get("name") == DRAFT_PR_TOOL
+        # External writes wait for the window, so send the harness's cancellation or disconnect to the sidecar.
+        self.held_call = call and params.get("name") in HELD_WRITE_TOOLS
         # The client's tool timeout includes queuing, dispatch and any reconnect.
         self.started_at = f"{time.time():.6f}" if self.question or self.held_call else None
         target = params.get("requestId") if isinstance(params, dict) else None

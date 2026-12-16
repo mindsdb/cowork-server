@@ -40,7 +40,8 @@ Owner = Annotated[str, Depends(start_owner)]
             "ask_id; go_pending: a Start is recorded and not used yet; agent_running: the current agent still "
             "runs, or a Start again of its Codex tab still applies; redo_session_unavailable: the current agent's "
             "records were deleted; sign_off_required: Plan's draft isn't signed off; draft_pr_due: the "
-            "current agent was signed off with its draft PR due and hasn't handed off since"
+            "current agent was signed off with its draft PR due and hasn't handed off since; linear_ticket_due: "
+            "Plan's signed draft still awaits Create the ticket"
         )},
         422: {"model": NextAgentRefusal, "description": "invalid_agent: the work item's kind doesn't run the agent"},
     },
