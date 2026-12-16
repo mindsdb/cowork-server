@@ -157,6 +157,28 @@ def has_branch_authority(*, session: Session, session_id: str) -> bool:
     return _authorized(session=session, session_id=session_id, leases=branch_leases(session=session, session_id=session_id))
 
 
+class ReleasedBranch(BaseModel):
+    """Why a session can't take back the branch folders it released: one of them was removed, or another agent
+    holds them, whose name or names ``held_by`` gives when its row has one."""
+
+    off: Literal["branch_held", "branch_folder_removed"]
+    held_by: str | None = None
+
+
+def released_branch_block(*, session: Session, session_id: str) -> ReleasedBranch | None:
+    """What keeps the session from taking back the branch folders it leases and no longer holds, as Resume's and a
+    reopen's reacquire refuses it, or None while it holds them, leases none, or may take them back."""
+    leases = branch_leases(session=session, session_id=session_id)
+    if not leases or _authorized(session=session, session_id=session_id, leases=leases):
+        return None
+    if any(entry.folder.removed_at for entry in leases):
+        return ReleasedBranch(off="branch_folder_removed")
+    holder = _holder(session=session, db_uri=None, trees=[entry.tree for entry in leases], incoming=session_id)
+    if holder.held_by or holder.holder_session_id or holder.holder_busy:
+        return ReleasedBranch(off="branch_held", held_by=holder.held_by)
+    return None
+
+
 def approved_writer(*, session: Session, session_id: str, flow_agent: str) -> bool:
     """Whether the session is a code-writing agent that a go approved, which
     starts only in the branch folders it holds."""
@@ -275,10 +297,11 @@ def check_branch_input(*, db_uri: str, session_id: str) -> None:
             raise WorktreeHeld("worktree_not_acquired")
 
 
-def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None, reopening: bool = False) -> None:
+def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None,
+              reopen_send_id: str | None = None) -> None:
     """Give the session its branch folders back, from ``expected``, the agent that holds them now, or from none.
-    ``reopening`` is the tray's reopen of an ended writer, whose End agent released them: it takes them back only
-    while the go to reopen that writer is recorded and unused (``tray_reopen.reopen_go_recorded``)."""
+    ``reopen_send_id`` names the Proposed tray send that reopens an ended writer, whose End agent released them:
+    the reopen takes them back only while that send's go is recorded and unused (``tray_reopen.reopen_go_recorded``)."""
     with read_transaction(db_uri=db_uri) as session:
         leases = branch_leases(session=session, session_id=session_id)
         if not leases or leases[0].folder.owner_user_id != owner:
@@ -286,7 +309,8 @@ def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None,
         item = leases[0].tree.work_item_id
     with branch_operation_lock(db_uri=db_uri, work_item_id=item):
         with read_transaction(db_uri=db_uri) as reader:
-            row, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner, reopening=reopening)
+            row, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner,
+                                            reopen_send_id=reopen_send_id)
             projection = SessionProjection.model_validate(row.projection)
             confined_project = None
             if projection.harness == "anton":
@@ -304,12 +328,12 @@ def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None,
         with _handover(db_uri=db_uri, holder=prior, expected=expected):
             with write_transaction(db_uri=db_uri) as session:
                 _reacquire_in_transaction(session=session, db_uri=db_uri, session_id=session_id, owner=owner,
-                                          expected=expected, reopening=reopening)
+                                          expected=expected, reopen_send_id=reopen_send_id)
         notifier_for(db_uri=db_uri).publish()
 
 
 def _resumable_leases(*, session: Session, session_id: str, owner: str,
-                      reopening: bool = False) -> tuple[FactorySessionRow, list[BranchLease]]:
+                      reopen_send_id: str | None = None) -> tuple[FactorySessionRow, list[BranchLease]]:
     from cowork.factory.tray_reopen import reopen_go_recorded
 
     leases = branch_leases(session=session, session_id=session_id)
@@ -317,12 +341,13 @@ def _resumable_leases(*, session: Session, session_id: str, owner: str,
     if (not leases or not row or row.user_id != owner
             or any(not entry.lease.confirmed or entry.folder.removed_at for entry in leases)):
         raise WorktreeHeld("worktree_not_available")
-    state = row.projection["state"]
-    if state not in {"stopped", "idle", "interrupted"} and not (
-        reopening and state == "done" and reopen_go_recorded(session=session, owner=owner, session_id=session_id)
+    projection = SessionProjection.model_validate(row.projection)
+    if projection.state not in {"stopped", "idle", "interrupted"} and not (
+        reopen_send_id is not None and projection.state == "done"
+        and reopen_go_recorded(session=session, owner=owner, session_id=session_id, send_id=reopen_send_id)
     ):
         raise WorktreeHeld("worktree_not_available")
-    if SessionProjection.model_validate(row.projection).engine_thread_deleted:
+    if projection.engine_thread_deleted:
         # Code refuses every turn of the agent, so it takes no branch back, and the agent that holds it now keeps
         # it and is never stopped for it.
         raise EngineRecordsDeleted()
@@ -334,8 +359,8 @@ def _resumable_leases(*, session: Session, session_id: str, owner: str,
 
 
 def _reacquire_in_transaction(*, session: Session, db_uri: str, session_id: str, owner: str, expected: str | None,
-                              reopening: bool = False) -> None:
-    row, leases = _resumable_leases(session=session, session_id=session_id, owner=owner, reopening=reopening)
+                              reopen_send_id: str | None = None) -> None:
+    row, leases = _resumable_leases(session=session, session_id=session_id, owner=owner, reopen_send_id=reopen_send_id)
     already_held = _authorized(session=session, session_id=session_id, leases=leases)
     _stop_and_transfer(session=session, db_uri=db_uri, trees=[entry.tree for entry in leases], incoming=session_id,
                        expected=expected)

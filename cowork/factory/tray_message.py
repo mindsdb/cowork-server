@@ -319,7 +319,7 @@ def _thread_lines(*, send_id: str, page_id: str, intent: TrayIntent = "discuss")
 
 def build_message(
     *, send_id: str, page_id: str, file_name: str, harness: TrayRecipientHarness, notes: Sequence[TrayMessageNote],
-    summary: str | None = None, intent: TrayIntent = "discuss",
+    summary: str | None = None, intent: TrayIntent = "discuss", prompt_max_bytes: int | None = None,
 ) -> TrayMessage:
     page_texts = [file_name] + [text for item in notes for text in (item.anchor.quote, item.anchor.end_quote) if text]
     fullwidth = any(_mentions_a_file(text=text) for text in page_texts)
@@ -350,7 +350,10 @@ def build_message(
         builder.add(kind="typed", text=f"\n[{where}](library:{page_id}#L{item.line})")
     thread = _thread_lines(send_id=send_id, page_id=page_id, intent=intent)
     builder.add(kind="typed", text=thread)
-    if harness != "claude_code" or builder.length <= TRAY_TYPED_MAX_CHARS:
+    too_long = harness == "claude_code" and builder.length > TRAY_TYPED_MAX_CHARS
+    if prompt_max_bytes is not None:
+        too_long |= sum(len(part.text.encode("utf-8")) for part in builder.parts) > prompt_max_bytes
+    if not too_long:
         return TrayMessage(parts=builder.parts, spans=builder.spans, inline=True, formatted_length=builder.length)
     pointer = (
         f"{_header(send_id=send_id, file_name=file_name)}, too long to type here. Read them with the tray_read"

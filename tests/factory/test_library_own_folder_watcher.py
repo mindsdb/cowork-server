@@ -80,6 +80,7 @@ def test_watcher_matches_path_spellings_that_refer_to_the_same_file(
     case_insensitive = on_disk.parent.samefile(agent_file.parent)
     watcher._process(changes={(Change.modified, os.fspath(on_disk))})
     if not case_insensitive:
+        # Findings and findings are separate watched folders on this volume.
         assert opened == []
         assert _versions(home=home, page_id=agent_id) == [(1, "user")]
         watcher._process(changes={(Change.modified, os.fspath(agent_file))})

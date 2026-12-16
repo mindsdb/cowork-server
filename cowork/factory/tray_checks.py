@@ -3,7 +3,7 @@ move a stalled send to Needs attention.
 
 A ``typed`` tray send, or a ``next_step`` one whose turn ended, that no
 prompt held by its check (``TRAY_SUBMIT_CHECK_SECONDS``) moves to
-``needs_attention`` with ``typed_not_sent``, and a ``queued`` one that waited
+``needs_attention`` with ``typed_not_sent``, an unread reopen to ``reopen_unconfirmed``, and a ``queued`` one that waited
 in desktop main's queue past its check (``TRAY_QUEUED_CHECK_SECONDS``) with
 ``queued_too_long``. A text send's record does the same from ``written`` and
 ``queued`` (``send_records.settle_due_records``). The delivery reports, the
@@ -38,7 +38,7 @@ TRAY_CHECK_INTERVAL_SECONDS = 5.0
 
 def _due(*, now: datetime) -> tuple[ColumnElement[bool], ...]:
     """The sends whose check fell due by ``now`` and that still wait on it:
-    a typed one no prompt holds, and a queued one that doesn't wait on the
+    a typed send or a hosted reopen no prompt holds, and a queued one that doesn't wait on the
     user's dialog (``needs_you``)."""
     send = LibraryTraySendRow
     projection = col(FactorySessionRow.projection)
@@ -55,7 +55,7 @@ def _due(*, now: datetime) -> tuple[ColumnElement[bool], ...]:
                                                col(send.updated_at) <= now - QUEUED_CHECK)),
         ~and_(anton_queue, active_anton),
         or_(
-            and_(col(LibraryTraySendRow.state).in_(("typed", "next_step")),
+            and_(col(LibraryTraySendRow.state).in_(("typed", "next_step", "proposed")),
                  col(LibraryTraySendRow.reading_turn_index).is_(None)),
             and_(LibraryTraySendRow.state == "queued", LibraryTraySendRow.reason != "needs_you"),
         ),
@@ -71,7 +71,8 @@ def _settle(*, session: Session, now: datetime) -> int:
     )).all()
     for send in sends:
         waited = send.state == "queued" or (send.state == "next_step" and send.harness in STREAM_SOURCES)
-        attend(send=send, reason="queued_too_long" if waited else "typed_not_sent", at=now)
+        reason = "queued_too_long" if waited else "typed_not_sent"
+        attend(send=send, reason="reopen_unconfirmed" if send.state == "proposed" else reason, at=now)
         session.add(send)
     session.flush()
     for send in sends:

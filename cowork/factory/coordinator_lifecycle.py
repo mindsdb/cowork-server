@@ -61,17 +61,30 @@ def current_launch(*, session: Session, owner: str, project_id: str) -> FactoryE
     if launch is not None:
         return launch
     # A stopped coordinator can outlive its process. Never revive an earlier coordinator when its successor ends.
-    latest = session.exec(select(FactoryEventRow).where(
-        FactoryEventRow.user_id == owner, FactoryEventRow.project_id == project_id,
-        FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
-        col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator", uncancelled_launch(),
-        visible_coordinator(col(FactoryEventRow.session_id)),
-    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    latest = _newest_coordinator_launch(session=session, owner=owner, project_id=project_id)
     if latest and latest.session_id:
         record = session.get(FactorySessionRow, latest.session_id)
         if record and record.projection.get("state") == "stopped":
             return latest
     return None
+
+
+def _newest_coordinator_launch(*, session: Session, owner: str, project_id: str) -> FactoryEventRow | None:
+    """The project's newest visible, uncancelled coordinator launch, open or not."""
+    return session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.user_id == owner, FactoryEventRow.project_id == project_id,
+        FactoryEventRow.kind == "session.launching", FactoryEventRow.source == "launcher",
+        col(FactoryEventRow.data)["flow_agent"].as_string() == "coordinator", uncancelled_launch(),
+        visible_coordinator(col(FactoryEventRow.session_id)),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def superseded_coordinator(*, session: Session, owner: str, project_id: str, session_id: str) -> bool:
+    """Whether a later coordinator took over the project from the coordinator ``session_id``: the project's newest
+    visible, uncancelled coordinator launch names another session, as after a replacement or a fresh start once
+    it ended. A reopen of the earlier one would run a second coordinator beside the current one."""
+    latest = _newest_coordinator_launch(session=session, owner=owner, project_id=project_id)
+    return latest is not None and latest.session_id != session_id
 
 
 def _asks(*, owner: str, project_id: str, session_id: str):
