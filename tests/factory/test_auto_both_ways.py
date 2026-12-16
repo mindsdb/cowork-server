@@ -50,6 +50,7 @@ from pydantic import BaseModel, ConfigDict
 
 from cowork.db import session as db_session
 from cowork.factory.ask_records import AskKind, Harness
+from cowork.factory.auto_mode import auto_answer
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH
 from cowork.factory.lineage import checkout_commit
 from cowork.factory.models import AskRow
@@ -723,4 +724,5 @@ async def test_auto_never_answers_a_reopen_go(api, bench_parts: BenchParts):
     with read_transaction(db_uri=bench.db_uri) as db:
         row = db.get(AskRow, ask_id)
         assert (row.state, row.go_by, row.go_recorded_at) == ("open", None, None)
+        assert auto_answer(session=db, row=row) is None
     assert auto_log(bench, agent.item_id) == []

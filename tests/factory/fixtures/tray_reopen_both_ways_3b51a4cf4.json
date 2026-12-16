@@ -1,0 +1,487 @@
+{
+ "commit": "3b51a4cf4e9c109c092bce315e7827826525f1c0",
+ "send": [
+  {
+   "cell": "writer-claude_code-idle",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-claude_code-working",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-claude_code-needs_you",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "needs_you",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-claude_code-stopped",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "stopped",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-claude_code-failed_no_resume",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-claude_code-ended",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-claude_code-ended_terminal_running",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "no_input_state",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-idle",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-working",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-needs_you",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "needs_you",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-stopped",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "stopped",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-failed_no_resume",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-codex_tab-ended",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-codex_tab-ended_terminal_running",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "no_input_state",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-idle",
+   "status": 200,
+   "delivered": "started",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-working",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-needs_you",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "needs_you",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-stopped",
+   "status": 422,
+   "delivered": null,
+   "reason": null,
+   "refusal": "engine_unavailable",
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-codex_engine-failed_no_resume",
+   "status": 422,
+   "delivered": null,
+   "reason": null,
+   "refusal": "engine_unavailable",
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-codex_engine-ended",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-anton-idle",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-working",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-needs_you",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-stopped",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-failed_no_resume",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-ended",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "coordinator-claude_code-idle",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "coordinator-codex_tab-idle",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "coordinator-codex_engine-idle",
+   "status": 200,
+   "delivered": "started",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "coordinator-anton-idle",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  }
+ ],
+ "retry": [
+  {
+   "cell": "writer-claude_code-idle",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-claude_code-working",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-claude_code-needs_you",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "needs_you",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-claude_code-stopped",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "stopped",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-claude_code-failed_no_resume",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-claude_code-ended",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-claude_code-ended_terminal_running",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "no_input_state",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-idle",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-working",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-needs_you",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "needs_you",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-stopped",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "stopped",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_tab-failed_no_resume",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-codex_tab-ended",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-codex_tab-ended_terminal_running",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "no_input_state",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-idle",
+   "status": 200,
+   "delivered": "started",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-working",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-needs_you",
+   "status": 200,
+   "delivered": "queued",
+   "reason": "needs_you",
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-stopped",
+   "status": 422,
+   "delivered": null,
+   "reason": null,
+   "refusal": "engine_unavailable",
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-failed_no_resume",
+   "status": 422,
+   "delivered": null,
+   "reason": null,
+   "refusal": "engine_unavailable",
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-codex_engine-ended",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "writer-anton-idle",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-working",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-needs_you",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-stopped",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-failed_no_resume",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "writer-anton-ended",
+   "status": 200,
+   "delivered": "held",
+   "reason": "tab_gone",
+   "refusal": null,
+   "notes_left_tray": false
+  },
+  {
+   "cell": "coordinator-claude_code-idle",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "coordinator-codex_tab-idle",
+   "status": 200,
+   "delivered": "to_type",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "coordinator-codex_engine-idle",
+   "status": 200,
+   "delivered": "started",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  },
+  {
+   "cell": "coordinator-anton-idle",
+   "status": 200,
+   "delivered": "queued",
+   "reason": null,
+   "refusal": null,
+   "notes_left_tray": true
+  }
+ ]
+}

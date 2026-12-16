@@ -12,9 +12,11 @@ from fastapi.testclient import TestClient
 from sqlmodel import col, select
 
 from cowork.factory.contract import FACTORY_TRAY_NOTES_PATH
-from cowork.factory.models import FactoryEventRow, LibraryTrayNoteRow, LibraryTraySendNoteRow
+from cowork.factory.event_stream import append_event
+from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, LibraryTrayNoteRow, LibraryTraySendNoteRow
 from cowork.factory.records_delete import DELETIONS_LOG, delete_agent_records, delete_all_records
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_tray_back_to_tray import _back, _in
 from tests.factory.test_tray_joins import (
     _delivery,
@@ -28,6 +30,7 @@ from tests.factory.test_tray_joins import (
 from tests.factory.tray_setup import (
     MAIN,
     OWNER,
+    PROJECT,
     WINDOW,
     WRITER,
     add_note,
@@ -43,6 +46,7 @@ from tests.factory.tray_setup import (
 #: Every state a send may still change in, with what the delete leaves:
 #: its state, its reason, and whether its notes come back to the tray.
 CLOSES = {
+    "proposed": ("returned", "not_delivered", True),
     # Desktop main's queue holds it; its next release is refused, and desktop main drops it.
     "queued": ("returned", "not_delivered", True),
     "sending": ("returned", "not_delivered", True),
@@ -59,6 +63,18 @@ CLOSES = {
 
 def _open_send(*, state: str, factory_home, library_api, page_id: str, capability, start: datetime) -> dict:
     """A send to the writer in ``state``, the writer's turn ``p-1`` started at ``start``."""
+    if state == "proposed":
+        with write_transaction(db_uri=factory_home.db_uri) as session:
+            tab = session.get(FactoryHostedTab, WRITER)
+            tab.pid, tab.closed_at = None, datetime.now(UTC)
+        append_event(db_uri=factory_home.db_uri, event=SessionEnded(
+            user_id=OWNER, project_id=PROJECT, session_id=WRITER, work_item_id="wi_12", harness="claude_code",
+            source="launcher", data=ReasonData(reason=END_AGENT_REASON),
+        ))
+        answer = send(client=library_api, page_id=page_id, notes=[add_note(client=library_api, page_id=page_id)])
+        assert answer.json()["delivered"] == "proposed"
+        assert answer.json()["reopen"]["go"] == "open"
+        return answer.json()
     if state in ("sending", "queued"):
         if state == "queued":
             set_state(db_uri=factory_home.db_uri, state="needs_you")
@@ -85,12 +101,13 @@ def _open_send(*, state: str, factory_home, library_api, page_id: str, capabilit
                capability=capability, start=start)
 
 
-def _delete(*, operation: str, factory_home) -> None:
+def _delete(*, operation: str, factory_home, state: str) -> None:
     """The writer's records go: Settings' Delete all while it runs, or its row's Delete records once it stopped."""
     if operation == "all":
         delete_all_records(db_uri=factory_home.db_uri, user_id=OWNER)
     else:
-        set_state(db_uri=factory_home.db_uri, state="stopped")
+        if state != "proposed":
+            set_state(db_uri=factory_home.db_uri, state="stopped")
         delete_agent_records(db_uri=factory_home.db_uri, user_id=OWNER, session_id=WRITER)
 
 
@@ -125,7 +142,7 @@ def test_a_records_delete_closes_each_send_that_may_still_change_and_keeps_its_n
     assert [row["send_id"] for row in sends(client=library_api, page_id=page_id)] == [send_id]
     events = tray_events(db_uri=factory_home.db_uri)
 
-    _delete(operation=operation, factory_home=factory_home)
+    _delete(operation=operation, factory_home=factory_home, state=state)
 
     assert _deleted_sessions(factory_home=factory_home) == [WRITER]
     assert _turn_events(factory_home=factory_home) == 0
@@ -138,6 +155,9 @@ def test_a_records_delete_closes_each_send_that_may_still_change_and_keeps_its_n
     assert len(notes) == (1 if in_tray else 0)
     # The person's notes stay, and the send still carries each of them.
     with read_transaction(db_uri=factory_home.db_uri) as session:
+        if state == "proposed":
+            assert before.reopen_ask_id == answer["reopen"]["ask_id"]
+            assert session.get(AskRow, before.reopen_ask_id).state == "withdrawn"
         assert len(session.exec(select(LibraryTrayNoteRow.note_id)).all()) == 1
         assert len(session.exec(select(LibraryTraySendNoteRow.note_id).where(
             LibraryTraySendNoteRow.send_id == send_id,
@@ -182,7 +202,9 @@ def test_nothing_that_lands_after_a_records_delete_changes_a_send_it_closed(
     events = tray_events(db_uri=factory_home.db_uri)
     later = datetime.now(UTC) + timedelta(seconds=3)
 
-    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-9",
+    # A Proposed answer types nothing. Send the actual stored message in the late hook.
+    prompt = "".join(part["text"] for part in stored.parts) if state == "proposed" else _prompt(answer=answer)
+    hook(capability=capability, kind="UserPromptSubmit", prompt=prompt, prompt_id="p-9",
          received_at=later, started_at=later - timedelta(milliseconds=5))
     hook(capability=capability, kind="Stop", last_assistant_message="A late reply.", prompt_id="p-9",
          received_at=later + timedelta(seconds=1))
@@ -240,3 +262,21 @@ def test_a_records_delete_leaves_a_closed_send_as_it_stands(*, factory_home, lib
     assert tray_notes(client=library_api, page_id=page_id) == notes
     assert tray_events(db_uri=factory_home.db_uri) == events
     assert {send_id: _send(factory_home=factory_home, send_id=send_id) for send_id in rows} == rows
+
+
+def test_deleting_an_archived_page_withdraws_its_proposed_sends_ask(factory_home, library_api, writer):
+    from cowork.factory.library import move_to_trash
+    from cowork.factory.library_purge import delete_archived_page
+    from cowork.factory.models import LibraryPageRow
+
+    page_id, capability = writer
+    answer = _open_send(state="proposed", factory_home=factory_home, library_api=library_api, page_id=page_id,
+                        capability=capability, start=datetime.now(UTC))
+    ask_id = answer["reopen"]["ask_id"]
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        assert move_to_trash(session=session, page=session.get(LibraryPageRow, page_id), at=datetime.now(UTC))
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        assert session.get(AskRow, ask_id).state == "open"
+        assert delete_archived_page(session=session, page_id=page_id, keep_file=False)
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        assert session.get(AskRow, ask_id).state == "withdrawn"

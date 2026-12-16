@@ -22,6 +22,7 @@ import anyio
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
@@ -461,21 +462,28 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
 @router.post(factory_route(HOSTED_TAB_REOPEN_PATH), response_model=TrayReopenAnswer, responses={
     404: {"description": "session_not_found, as the relaunch answers it"},
     409: {"description": (
-        "reopen_unavailable: the send no longer waits for the writer's reopen, or the user's Reopen recorded no "
-        "go; go_used: an earlier reopen used that go; branch_not_held: another agent holds the writer's branch "
-        "folders, or they are gone; and every 409 the relaunch answers; nothing was written"
+        "reopen_unavailable: the send no longer waits for the writer's reopen, the user's Reopen recorded no go, "
+        "or the send's Reopen turned off after its go was recorded, as when its work item closed or a later "
+        "coordinator took over from the writer; go_used: only the same send may replay its unregistered reopen; branch_not_held: another "
+        "agent holds the writer's branch folders, they are gone, or git can't read the checkout they came from; "
+        "conversation_unknown: a Codex tab writer has no conversation recorded, or its reopen would run Codex's "
+        "trust step; stale_passage: the notes returned to the tray, with their stale ids in notes; "
+        "page_check_failed: the page could not be checked; and every other 409 the relaunch answers. "
+        "A refusal gives back any branch folders the reopen took back."
     )},
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
     503: {"description": "relaunch_late or mcp_shim_unavailable, as the relaunch answers them"},
 })
 def reopen_hosted_tab(session_id: SessionIdText, body: TrayReopenRequest, request: Request, db_uri: RegistrationStore,
-                      background: BackgroundTasks, launch_seq: LaunchSequence = None) -> TrayReopenAnswer:
+                      background: BackgroundTasks, launch_seq: LaunchSequence = None) -> TrayReopenAnswer | Response:
     """Reopen an ended agent with a Proposed tray send's notes, on the go the user's Reopen recorded, and answer
     how to start its process and the send."""
     try:
         return reopen(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
                       after_response=background.add_task, skill_paging=request.headers.get(SKILL_PAGING_HEADER) == "1")
     except RelaunchRefused as refusal:
+        if refusal.notes is not None:
+            return JSONResponse(status_code=409, content={"detail": refusal.detail, "notes": refusal.notes})
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except StaleRelaunch as stale:
         raise HTTPException(

@@ -6,24 +6,28 @@ turn or the window's chat queue. A writer that runs again, as after another send
 does. Without a recorded go, and for a hosted tab's send, the Send reopens nothing.
 """
 
+import errno
 from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 from sqlmodel import col, select
 
-from cowork.coding.skill_layers import pinned_manifest
+from cowork.coding.skill_layers import SkillUnavailable, pinned_manifest
 from cowork.coding.store import CodingStore
-from cowork.factory import anton_launch, engine_plan_go, engine_wrap_up, events
-from cowork.factory.contract import FACTORY_TRAY_REOPEN_PATH
+from cowork.factory import anton_launch, engine_plan_go, engine_wrap_up, events, launches as factory_launches, tray
+from cowork.factory.contract import ERROR_CODE_HEADER, FACTORY_TRAY_REOPEN_PATH, FACTORY_TRAY_SENDS_PATH
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.event_stream import append_event
 from cowork.factory.input_contracts import EngineSubmission
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow, EngineAdapterWindow, FactoryEventRow, FactoryHostedTab, LibraryTraySendRow
+from cowork.factory.models import (
+    AskRow, EngineAdapterWindow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, LibraryTraySendRow,
+)
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.tray_contracts import TrayRetry
 from cowork.factory.tray_native import reopening_send
-from cowork.factory.tray_reopen import record_reopen_launch_in_transaction
+from cowork.factory.tray_reopen import ReopenRefused, record_reopen_launch_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_engine_events import launch as launch_engine, task as engine_task
 from tests.factory.test_engine_wrap_up import CREDENTIALS, FakeCode
@@ -73,6 +77,21 @@ def proposed(*, client, page: str, harness: str) -> dict:
     return answer
 
 
+def deleted(*, db_uri: str, harness: str) -> None:
+    """The user deletes the ended writer's Code task or Anton chat."""
+    if harness == "anton":
+        append_event(db_uri=db_uri, event=events.SessionEnded(
+            user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", session_id=WRITER, harness=harness,
+            harness_session_id=WRITER, source="anton_stream", source_event_id=f"{WRITER}:deleted",
+            data=events.ReasonData(reason=events.CHAT_DELETED_REASON),
+        ))
+        return
+    append_event(db_uri=db_uri, event=events.SessionEnded(
+        user_id=OWNER, project_id=PROJECT, work_item_id="wi_12", session_id=WRITER, harness=harness, source="engine",
+        data=events.ReasonData(reason="deleted"),
+    ))
+
+
 def give_go(*, client, db_uri: str, ask_id: str):
     with read_transaction(db_uri=db_uri) as db:
         opened_seq = db.get(AskRow, ask_id).opened_seq
@@ -102,6 +121,16 @@ def row_state(*, db_uri: str) -> str:
     return row.state
 
 
+def assert_waiting_for_send(*, db_uri: str, answer: dict) -> None:
+    """The user's Reopen has recorded the go. Only Send in the composer can use it."""
+    assert len(launches(db_uri=db_uri)) == 1
+    assert row_state(db_uri=db_uri) == "done"
+    assert stored(db_uri=db_uri, send_id=answer["send_id"]).state == "proposed"
+    with read_transaction(db_uri=db_uri) as db:
+        ask = db.get(AskRow, answer["reopen"]["ask_id"])
+        assert ask.go_recorded_at is not None and ask.go_used_at is None
+
+
 def test_an_ended_engine_writer_reopens_at_the_composers_send_and_takes_the_notes_as_a_turn(
     *, factory_home, library_api, page, code,
 ):
@@ -109,6 +138,8 @@ def test_an_ended_engine_writer_reopens_at_the_composers_send_and_takes_the_note
     ended(db_uri=db_uri, harness="codex_engine")
     answer = proposed(client=library_api, page=page, harness="codex_engine")
     assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    assert_waiting_for_send(db_uri=db_uri, answer=answer)
+    assert code.turns == []
     attempt_id = "ra_" + uuid4().hex
     reopened = composer_send(client=library_api, send_id=answer["send_id"], attempt_id=attempt_id)
     assert reopened.status_code == 200, reopened.text
@@ -124,8 +155,8 @@ def test_an_ended_engine_writer_reopens_at_the_composers_send_and_takes_the_note
     delivered = stored(db_uri=db_uri, send_id=answer["send_id"])
     assert (recipient, submission.tray_send_id, submission.launch_seq) == (WRITER, answer["send_id"], reopen.seq)
     assert prompt == "".join(part["text"] for part in delivered.parts)
-    assert delivered.state == "read"
-    # Code lets this send alone into the task End agent cancelled.
+    assert delivered.state == "read" and delivered.check_due_at is None
+    # Code checks the launch, writer and send before using the user's reopen.
     assert reopening_send(db_uri=db_uri, session_id=WRITER, submission=submission)
     other = EngineSubmission(launch_seq=reopen.seq, spans=[], tray_send_id="snd_" + uuid4().hex)
     assert not reopening_send(db_uri=db_uri, session_id=WRITER, submission=other)
@@ -146,6 +177,32 @@ def test_an_ended_engine_writer_reopens_at_the_composers_send_and_takes_the_note
                               submission=submission.model_copy(update={"launch_seq": later}))
 
 
+def test_an_engine_reopen_sends_both_passages_on_the_lines_the_reader_found_again(
+    *, factory_home, library_api, page, code,
+):
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness="codex_engine")
+    notes = [
+        add_note(client=library_api, page_id=page),
+        add_note(client=library_api, page_id=page, quote="The cause is the NTP poll.", note="How often?"),
+    ]
+    answer = send(client=library_api, page_id=page, notes=notes).json()
+    assert answer["delivered"] == "proposed"
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    write(db_uri=db_uri, base_version=1,
+          markdown="# Clock test\n\nA new line.\n\nThe clock drifts.\n\nThe cause is the NTP poll.\n")
+    reopened = library_api.post(FACTORY_TRAY_REOPEN_PATH.replace("{send_id}", answer["send_id"]), headers=MAIN,
+                                json={"attempt_id": "ra_" + uuid4().hex, "notes": [
+                                    {"note_id": note["note_id"], "resolved_version": 2, "line": line}
+                                    for note, line in zip(notes, (5, 7), strict=True)
+                                ]})
+    assert (reopened.status_code, reopened.json()["delivered"]) == (200, "started"), reopened.text
+    ((recipient, prompt, _, submission),) = code.turns
+    assert (recipient, submission.tray_send_id) == (WRITER, answer["send_id"])
+    assert f"library:{page}#L5" in prompt and f"library:{page}#L7" in prompt
+    assert f"library:{page}#L3" not in prompt
+
+
 @pytest.mark.parametrize("harness", ["codex_engine", "anton"])
 def test_a_native_reopen_pins_the_skills_end_removed_and_its_launch_names_them(
     *, factory_home, library_api, page, code, anton_installed, harness,
@@ -163,6 +220,71 @@ def test_a_native_reopen_pins_the_skills_end_removed_and_its_launch_names_them(
     assert launches(db_uri=db_uri)[-1].skill_bundle_digest == digest
 
 
+@pytest.mark.parametrize("harness", ["codex_engine", "anton"])
+@pytest.mark.parametrize("reason", ["skill_unavailable", "team_sources_unreadable"])
+def test_a_native_reopen_refuses_at_send_when_its_skills_cannot_be_pinned(
+    *, factory_home, library_api, page, code, anton_installed, monkeypatch, harness, reason,
+):
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness=harness)
+    answer = proposed(client=library_api, page=page, harness=harness)
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    snapshot = hosted_skill_runtime().snapshots / WRITER
+
+    def unavailable(**_):
+        # Even a pin that left a partial snapshot must clean it up.
+        snapshot.mkdir(parents=True, exist_ok=True)
+        if reason == "team_sources_unreadable":
+            raise factory_launches.TeamSourcesUnreadable()
+        raise SkillUnavailable(name="build", layer="yours")
+
+    monkeypatch.setattr(factory_launches, "launch_plugin_skills", unavailable)
+    refused = composer_send(client=library_api, send_id=answer["send_id"])
+    assert (refused.status_code, refused.headers[ERROR_CODE_HEADER], refused.json()["detail"]) == (409, reason, reason)
+    assert_waiting_for_send(db_uri=db_uri, answer=answer)
+    assert code.turns == []
+    assert not snapshot.exists()
+
+
+def test_a_full_disk_during_a_reopen_pin_stays_a_server_error(*, factory_home, library_api, page, code, monkeypatch):
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness="codex_engine")
+    answer = proposed(client=library_api, page=page, harness="codex_engine")
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+
+    def full(**_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(factory_launches, "launch_plugin_skills", full)
+    with pytest.raises(OSError) as failure:
+        tray.retry_send(db_uri=db_uri, owner_user_id=OWNER, send_id=answer["send_id"], reopen=True,
+                        retry=TrayRetry(attempt_id="ra_" + uuid4().hex))
+    assert failure.value.errno == errno.ENOSPC
+    assert_waiting_for_send(db_uri=db_uri, answer=answer)
+    assert code.turns == []
+
+
+def test_a_reopen_refused_after_pinning_removes_its_unused_snapshot(
+    *, factory_home, library_api, page, code, monkeypatch,
+):
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness="codex_engine")
+    answer = proposed(client=library_api, page=page, harness="codex_engine")
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    snapshot = hosted_skill_runtime().snapshots / WRITER
+
+    def refused(**_):
+        assert snapshot.is_dir()
+        raise ReopenRefused("reopen_unavailable")
+
+    monkeypatch.setattr(tray, "claim_reopen_go", refused)
+    response = composer_send(client=library_api, send_id=answer["send_id"])
+    assert (response.status_code, response.json()["detail"]) == (409, "reopen_unavailable")
+    assert_waiting_for_send(db_uri=db_uri, answer=answer)
+    assert not snapshot.exists()
+    assert code.turns == []
+
+
 def test_a_second_sends_reopen_goes_to_the_engine_writer_the_first_ones_reopen_brought_back(
     *, factory_home, library_api, page, code,
 ):
@@ -174,9 +296,9 @@ def test_a_second_sends_reopen_goes_to_the_engine_writer_the_first_ones_reopen_b
         assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
     assert composer_send(client=library_api, send_id=first["send_id"]).json()["delivered"] == "started"
     reopen = launches(db_uri=db_uri)[-1]
-    # Code lets only a send whose go reopened the writer into the task End agent cancelled.
+    # An approved reopen lets Code accept later sends on the same launch.
     waiting = EngineSubmission(launch_seq=reopen.seq, spans=[], tray_send_id=second["send_id"])
-    assert not reopening_send(db_uri=db_uri, session_id=WRITER, submission=waiting)
+    assert reopening_send(db_uri=db_uri, session_id=WRITER, submission=waiting)
     # The running writer's skills stay as its reopen pinned them.
     snapshot = hosted_skill_runtime().snapshots / WRITER
     pinned = {path.relative_to(snapshot): path.stat().st_mtime_ns for path in snapshot.rglob("*")}
@@ -210,6 +332,7 @@ def test_an_ended_anton_writer_reopens_with_the_send_queued_for_its_chat(
     ended(db_uri=db_uri, harness="anton")
     answer = proposed(client=library_api, page=page, harness="anton")
     assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    assert_waiting_for_send(db_uri=db_uri, answer=answer)
     attempt_id = "ra_" + uuid4().hex
     reopened = composer_send(client=library_api, send_id=answer["send_id"], attempt_id=attempt_id)
     assert reopened.status_code == 200, reopened.text
@@ -222,6 +345,10 @@ def test_an_ended_anton_writer_reopens_with_the_send_queued_for_its_chat(
     assert row_state(db_uri=db_uri) != "done"
     waiting = stored(db_uri=db_uri, send_id=answer["send_id"])
     assert (waiting.state, waiting.release_attempt_id) == ("next_step", attempt_id)
+    # Anton uses its normal handoff queue deadline, never a hosted reopen's submit check.
+    from cowork.factory.tray_joins import QUEUED_CHECK
+
+    assert waiting.check_due_at == waiting.entered_at + QUEUED_CHECK
     # The window lost that answer: the same Send gives its chat queue the same handoff again.
     replay = composer_send(client=library_api, send_id=answer["send_id"], attempt_id=attempt_id)
     assert replay.status_code == 200 and replay.json() == handoff
@@ -237,11 +364,74 @@ def test_an_anton_go_waits_for_an_anton_that_can_run_it(*, factory_home, library
 
     monkeypatch.setattr(anton_launch, "installed_anton_version", too_old)
     refused = give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"])
-    assert (refused.status_code, refused.json()) == (
-        409, {"detail": "anton_too_old", "problem": "too_old", "installed": "0.1.0"},
-    )
+    assert (refused.status_code, refused.json()) == (409, {"detail": "anton_too_old"})
     with read_transaction(db_uri=db_uri) as db:
         assert db.get(AskRow, answer["reopen"]["ask_id"]).state == "open"
+
+
+@pytest.mark.parametrize(("harness", "line"), [("codex_engine", "task_deleted"), ("anton", "chat_deleted")])
+def test_a_writer_whose_task_or_chat_was_deleted_offers_no_reopen(
+    *, factory_home, library_api, page, code, anton_installed, harness, line,
+):
+    """A deleted Code task or Anton chat can't come back, so a reopen would record a launch for nothing."""
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness=harness)
+    earlier = proposed(client=library_api, page=page, harness=harness)
+    deleted(db_uri=db_uri, harness=harness)
+    with read_transaction(db_uri=db_uri) as db:
+        assert db.get(FactorySessionRow, WRITER).projection["line_code"] == line
+    # A send after the deletion is held, and its notes stay in the tray.
+    held = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert (held["delivered"], held["reason"], held.get("reopen")) == ("held", "tab_gone", None)
+    with read_transaction(db_uri=db_uri) as db:
+        reopen_asks = db.exec(select(AskRow.ask_id).where(AskRow.kind == "writer_reopen")).all()
+    assert reopen_asks == [earlier["reopen"]["ask_id"]]
+    # The send made before it turns its Reopen off, and neither its go nor the composer's Send reopens the writer.
+    listed = library_api.get(FACTORY_TRAY_SENDS_PATH, params={"page_id": page}, headers=WINDOW).json()["sends"]
+    (row,) = [row for row in listed if row["send_id"] == earlier["send_id"]]
+    assert row["reopen"]["off"] == line
+    refused = give_go(client=library_api, db_uri=db_uri, ask_id=earlier["reopen"]["ask_id"])
+    assert (refused.status_code, refused.json()) == (409, {"reason": "moved_on"})
+    with write_transaction(db_uri=db_uri) as db:
+        ask = db.get(AskRow, earlier["reopen"]["ask_id"])
+        ask.state, ask.decision, ask.go_by, ask.go_recorded_at = "answered", "reopen", "click", datetime.now(UTC)
+        db.add(ask)
+    unavailable = composer_send(client=library_api, send_id=earlier["send_id"])
+    assert (unavailable.status_code, unavailable.json()["detail"]) == (409, "reopen_unavailable")
+    assert len(launches(db_uri=db_uri)) == 1
+    assert (stored(db_uri=db_uri, send_id=earlier["send_id"]).state, row_state(db_uri=db_uri)) == ("proposed", "done")
+
+
+def coordinator_launch(*, db_uri: str, session_id: str) -> None:
+    """The launch of a Codex · MindsHub coordinator of the project."""
+    append_event(db_uri=db_uri, event=events.SessionLaunching(
+        user_id=OWNER, project_id=PROJECT, session_id=session_id, harness="codex_engine", source="launcher",
+        data=events.SessionLaunchingData(name="coord-alpha", mode="manual", flow_agent="coordinator"),
+    ))
+
+
+def test_a_coordinator_a_later_one_took_over_from_reopens_nothing_at_the_composers_send(
+    *, factory_home, library_api, page, code,
+):
+    """The user's Reopen recorded the go before a later coordinator took over, so the composer's Send reaches the
+    go's claim, which refuses it: a reopen would run a second coordinator beside the current one."""
+    db_uri = factory_home.db_uri
+    coordinator_launch(db_uri=db_uri, session_id=WRITER)
+    append_event(db_uri=db_uri, event=events.SessionEnded(
+        user_id=OWNER, project_id=PROJECT, session_id=WRITER, harness="codex_engine", source="launcher",
+        data=events.ReasonData(reason=events.END_AGENT_REASON),
+    ))
+    answer = proposed(client=library_api, page=page, harness="codex_engine")
+    ask_id = answer["reopen"]["ask_id"]
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=ask_id).status_code == 200
+    coordinator_launch(db_uri=db_uri, session_id=str(uuid4()))
+    refused = composer_send(client=library_api, send_id=answer["send_id"])
+    assert (refused.status_code, refused.json()["detail"]) == (409, "reopen_unavailable")
+    with read_transaction(db_uri=db_uri) as db:
+        assert db.get(AskRow, ask_id).go_used_at is None
+    assert len(launches(db_uri=db_uri)) == 1
+    assert (stored(db_uri=db_uri, send_id=answer["send_id"]).state, row_state(db_uri=db_uri)) == ("proposed", "done")
+    assert code.turns == []
 
 
 def test_a_hosted_writers_send_reopens_only_through_desktop_main(*, factory_home, library_api, page):
@@ -290,3 +480,67 @@ def test_an_engine_reopen_launch_opens_the_engines_next_event_window(*, factory_
     assert windows[first.seq].through_seq is not None and windows[reopen.seq].through_seq is None
     (row,) = [row for row in read_factory_state(db_uri=db_uri).sessions if row.session_id == agent.id]
     assert row.state == "starting"
+
+
+def test_the_composer_shows_the_message_that_send_will_deliver(factory_home, library_api, page, code):
+    from cowork.factory.contract import FACTORY_TRAY_SEND_PATH
+    from cowork.factory.models import LibraryTraySendNoteRow
+
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness="codex_engine")
+    notes = [add_note(client=library_api, page_id=page, note=word) for word in ("Keep this", "Removed note")]
+    result = library_api.post(FACTORY_TRAY_SEND_PATH, headers=MAIN, json={
+        "page_id": page, "to": "writer", "summary": "Check the clock", "intent": "start_line",
+        "notes": [{"note_id": note["note_id"], "resolved_version": 1, "line": 3, "number": i}
+                  for i, note in enumerate(notes, start=1)],
+    })
+    assert result.status_code == 200, result.text
+    answer = result.json()
+
+    def preview():
+        listed = library_api.get(FACTORY_TRAY_SENDS_PATH, params={"page_id": page}, headers=WINDOW)
+        return listed.json()["sends"][0]["reopen_message"]
+
+    assert "Removed note" in preview()
+    with write_transaction(db_uri=db_uri) as db:
+        db.delete(db.exec(select(LibraryTraySendNoteRow).where(
+            LibraryTraySendNoteRow.note_id == notes[1]["note_id"],
+        )).one())
+    message = preview()
+    assert "Keep this" in message and "Check the clock" in message and "Removed note" not in message
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    assert composer_send(client=library_api, send_id=answer["send_id"]).status_code == 200
+    assert code.turns[0][1] == message
+
+
+def test_another_send_runs_on_the_reopen_launch_after_a_failed_delivery(factory_home, library_api, page, code, monkeypatch):
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness="codex_engine")
+    answer = proposed(client=library_api, page=page, harness="codex_engine")
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+
+    def fail(*args, **kwargs):
+        raise OSError("Code unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(code, "queue_turn", fail)
+        failed = composer_send(client=library_api, send_id=answer["send_id"])
+        assert failed.json()["detail"] == "engine_unavailable"
+    note = add_note(client=library_api, page_id=page)
+    again = send(client=library_api, page_id=page, notes=[note]).json()
+    assert again["delivered"] == "started"
+    submission = code.turns[0][-1]
+    assert submission.tray_send_id == again["send_id"]
+    assert reopening_send(db_uri=db_uri, session_id=WRITER, submission=submission)
+
+
+def test_an_ended_engine_never_records_a_launch_without_the_skill_pin(factory_home, library_api, page, code, monkeypatch):
+    db_uri = factory_home.db_uri
+    ended(db_uri=db_uri, harness="codex_engine")
+    answer = proposed(client=library_api, page=page, harness="codex_engine")
+    assert give_go(client=library_api, db_uri=db_uri, ask_id=answer["reopen"]["ask_id"]).status_code == 200
+    monkeypatch.setattr(tray, "pin_reopen_skills", lambda **_: None)
+    refused = composer_send(client=library_api, send_id=answer["send_id"])
+    assert (refused.status_code, refused.json()["detail"]) == (409, "skill_unavailable")
+    assert_waiting_for_send(db_uri=db_uri, answer=answer)
+    assert not code.turns

@@ -385,6 +385,9 @@ TRAY_TYPED_MAX_CHARS = 16_000
 TRAY_CODEX_ENGINE_MAX_CHARS = 200_000
 TRAY_CODEX_TAB_MAX_CHARS = 1_048_576
 
+#: UTF-8 bytes in the single prompt argument to a Codex tab reopen.
+TRAY_CODEX_TAB_PROMPT_MAX_BYTES = 262_144
+
 #: The most code points in one note's text. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 TRAY_NOTE_MAX_CHARS = 4_000
@@ -1889,7 +1892,9 @@ RelaunchRefusal = Literal[
     # 409: a code-writing agent a go approved no longer holds its branch
     # folders, as when another agent's Start took them.
     "branch_not_held",
-    # 409: the tab row's conversation is no session id ``--resume`` takes.
+    # 409: the tab row's conversation is no session id ``--resume`` takes, a
+    # Codex tab's reopen finds no conversation recorded, or a reopen with a
+    # tray send's notes would run Codex's trust step in place of ``codex resume``.
     "conversation_unknown",
     # 503: the shim the session's ``mcp.json`` starts can't be repaired.
     "mcp_shim_unavailable",
@@ -1909,10 +1914,15 @@ RelaunchRefusal = Literal[
     # 409: as the go check's, for a relaunch that resolves the agent's skills.
     "team_sources_unreadable",
     # 409: a reopen with a tray send's notes (``HOSTED_TAB_REOPEN_PATH``) whose send no longer waits for the
-    # writer's reopen, or whose go the user's Reopen never recorded.
+    # writer's reopen, whose go the user's Reopen never recorded, or whose Reopen turned off after its go was
+    # recorded (``tray_reopen.reopen_off_refusal``), as when its work item closed or a later coordinator took
+    # over from the writer.
     "reopen_unavailable",
     # 409: an earlier reopen already used that send's go.
     "go_used",
+    # 409: a reopen returned the notes to the tray or could not check the page.
+    "stale_passage",
+    "page_check_failed",
 ]
 
 

@@ -27,6 +27,7 @@ from cowork.factory.work_items import (
     create_work_item,
     get_work_item,
     join_work_item,
+    list_project_work_items,
     owned_work_item_id,
     patch_work_item,
     read_owner_work_items,
@@ -34,6 +35,10 @@ from cowork.factory.work_items import (
     start_work_item,
 )
 from cowork.factory.write_path import dispose_engines, read_transaction
+from tests.factory import test_session_end
+
+
+ask_store = test_session_end.store
 
 
 @pytest.fixture
@@ -167,6 +172,22 @@ def test_owned_work_item_id_names_only_the_owners_item_in_the_project(store, add
         assert owned(elsewhere.id, project) is None
         assert owned(foreign.id) is None
         assert owned(new_work_item_id()) is None
+
+
+def test_a_work_items_open_ask_count_leaves_out_the_trays_reopen_go(ask_store):
+    def count():
+        (summary,) = list_project_work_items(
+            db_uri=ask_store.db_uri, owner_user_id=test_session_end.OWNER, project_id=ask_store.project_id,
+            state=None, limit=10,
+        )
+        assert summary.id == ask_store.work_item_id
+        return summary.open_asks
+
+    go = test_session_end.open_ask(ask_store, "writer", "writer_reopen")
+    assert test_session_end.ask_row(ask_store, go).state == "open"
+    assert count() == 0
+    test_session_end.open_ask(ask_store, "reader", "permission")
+    assert count() == 1
 
 
 def test_two_sessions_join_the_same_item_in_event_order_and_retries_are_noops(store):

@@ -9,6 +9,7 @@ from cowork import app_secret
 from cowork.factory import work_item_lifecycle as lifecycle
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Handoff
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.lifecycle_contracts import Confirmation
@@ -20,6 +21,7 @@ from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item
 from cowork.factory.write_path import dispose_engines, write_transaction
 from tests._launch_handoff import PROOF
+from tests.factory import test_tray_reopen as tray
 from tests.factory.test_ask_broker import Hold
 from tests.factory.test_pr_records import REPO, START, _confirm, _launch, _pr, scope
 from tests.factory.test_session_end import (
@@ -30,6 +32,7 @@ from tests.factory.test_work_item_patch import work_item_api
 
 
 pytestmark = pytest.mark.usefixtures("handoff_held")
+tray_store = tray.store
 ROOT = "/api/v1/factory/work-items"
 PROVED = {app_secret.WINDOW_PROOF_HEADER: PROOF}
 
@@ -62,6 +65,37 @@ def test_clean_close_and_group_undo(work_item_api, factory_home):
     undo = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": result["undo_token"]})
     assert {i["id"]: (i["state"], i["outcome"]) for i in undo.json()["results"]} == {
         draft.id: ("draft", "open"), other.id: ("in_progress", "open")}
+
+
+@pytest.mark.parametrize("action", ["done", "drop"])
+async def test_closing_leaves_a_proposed_sends_go_open_for_undo(tray_store, monkeypatch, action):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, tray.OWNER)
+    async with tray._client() as client:
+        agent, page_id, send = await tray.proposed_send(client=client, store=tray_store)
+        reopen = send["reopen"]
+        assert (reopen["go"], reopen["off"]) == ("open", None)
+
+        closed = await client.post(f"{ROOT}/{tray_store.work_item_id}/{action}", headers=tray.START_HEADERS)
+        assert closed.status_code == 200, closed.text
+        result = closed.json()
+        assert not result["needs_confirm"] and result["open_asks"] == []
+        assert result["closed" if action == "done" else "dropped"]
+        assert ask_row(tray_store, reopen["ask_id"]).state == "open"
+        (row,) = await tray.listed_sends(client=client, page_id=page_id)
+        assert row["reopen"] == {**reopen, "off": "work_item_closed"}
+
+        undo = await client.post(f"{ROOT}/bulk/undo", headers=tray.START_HEADERS,
+                                 json={"undo_token": result["undo_token"]})
+        assert undo.status_code == 200, undo.text
+        assert ask_row(tray_store, reopen["ask_id"]).state == "open"
+        (row,) = await tray.listed_sends(client=client, page_id=page_id)
+        assert row["reopen"] == reopen
+        recorded = await tray.give_go(client=client, store=tray_store, ask_id=reopen["ask_id"])
+        assert recorded.status_code == 200, recorded.text
+        launched = await tray.reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
+                                            send_id=send["send_id"])
+        assert launched.status_code == 200, launched.text
+        assert ask_row(tray_store, reopen["ask_id"]).go_used_at is not None
 
 
 def test_unproved_moves_and_other_owner_change_nothing(work_item_api, factory_home):

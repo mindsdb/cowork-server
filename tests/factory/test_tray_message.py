@@ -9,7 +9,12 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
-from cowork.factory.contract import TRAY_CODEX_ENGINE_MAX_CHARS, TRAY_CODEX_TAB_MAX_CHARS, TRAY_TYPED_MAX_CHARS
+from cowork.factory.contract import (
+    TRAY_CODEX_ENGINE_MAX_CHARS,
+    TRAY_CODEX_TAB_MAX_CHARS,
+    TRAY_CODEX_TAB_PROMPT_MAX_BYTES,
+    TRAY_TYPED_MAX_CHARS,
+)
 from cowork.factory.events import PromptSpan
 from cowork.factory.library_contracts import Anchor
 from cowork.factory.tray import TRAY_READ_NOTICE
@@ -604,6 +609,39 @@ def test_both_codex_harnesses_measure_full_valid_notes_in_code_points(*, harness
     assert exact.inline and over.inline and exact.formatted_length == limit
     assert len(_text(message=over)) == over.formatted_length == limit + 1
     assert "tray_read" not in _text(message=over)
+
+
+@pytest.mark.parametrize("count", [20, 100])
+def test_a_codex_tab_reopen_counts_prompt_bytes_but_a_live_tab_keeps_the_message_inline(count):
+    notes = [
+        TrayMessageNote(anchor=_anchor(quote="The clock drifts."), note="時" * 4_000, line=3, number=i)
+        for i in range(1, count + 1)
+    ]
+
+    def message(budget):
+        return build_message(
+            send_id=SEND_ID, page_id=PAGE_ID, file_name=FILE_NAME, harness="codex_tab",
+            notes=notes, prompt_max_bytes=budget,
+        )
+
+    live = message(None)
+    assert live.inline and live.formatted_length < TRAY_CODEX_TAB_MAX_CHARS
+    full = _text(message=live)
+    if count == 20:
+        # The whole message fits at the exact byte limit, even with three bytes per note character.
+        budget = len(full.encode())
+        assert len(full) < budget < TRAY_CODEX_TAB_PROMPT_MAX_BYTES
+        assert message(budget) == live
+        budget -= 1
+    else:
+        budget = TRAY_CODEX_TAB_PROMPT_MAX_BYTES
+        assert len(full.encode()) > budget
+
+    reopen = message(budget)
+    assert not reopen.inline and reopen.formatted_length == len(full)
+    (part,) = reopen.parts
+    assert part.kind == "typed" and len(part.text.encode()) < budget
+    assert f"tray_read tool: call it with send_id {SEND_ID}" in part.text
 
 
 def test_a_message_over_the_typed_limit_carries_only_the_send_id_and_points_to_tray_read():

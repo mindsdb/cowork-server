@@ -68,6 +68,9 @@ MemorySlot = Literal["profile", "rules", "lessons"]
 #: repositories; it lives in that repository's ``lessons`` slot.
 MemoryScope = Literal["global", "project", "repository"]
 
+#: The tray's reopen go shows on its Sent row alone. No Inbox, History or work item count lists it.
+NOT_IN_INBOX = AskRow.kind != "writer_reopen"
+
 
 class Grant(BaseModel):
     type: Literal["command", "file_write", "network", "mcp_tool", "other"]

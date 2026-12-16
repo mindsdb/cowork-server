@@ -6,23 +6,25 @@ from sqlmodel import select
 
 from cowork.factory.ask_broker import _scope, event_session_id, get_ask_broker, reopen_launch_ask
 from cowork.factory.ask_records import Ask, AskQuestion
-from cowork.factory.contract import FACTORY_ANSWERS_PATH
+from cowork.factory.contract import FACTORY_ANSWERS_PATH, FACTORY_TRAY_RESOLVE_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
 from cowork.factory.models import AskRow
 from cowork.factory.schemas import AnswerCursor
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.tray_reopen import REOPEN_DECISION
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
-from tests.factory import test_start_box
+from tests.factory import test_start_box, test_tray_reopen as tray
 from tests.factory.test_ask_http import CountingHold
 from tests.factory.test_findings_asks import answer, open_by_key, page, questions
 from tests.factory.test_handoff_answers import _answer, _launch, _only_card, _start_item, _submit_draft
-from tests.factory.test_launch_go import BEARER, OWNER
+from tests.factory.test_launch_go import ASK, BEARER, OWNER
 from tests.factory.test_start_box import PICK, START
 
 api = test_start_box.api
 body = test_start_box.body
+tray_store = tray.store
 
 AGENT = "agent-q"
 FREE_TEXT = "Run the unit suite, then the slow one"
@@ -141,6 +143,33 @@ async def test_an_agents_history_lists_only_the_owners_closed_asks_with_their_cl
     assert asks["withdrawn"]["withdrawal_reason"] == "Agent withdrew the question"
     assert "withdrawal_reason" not in asks["revised"]
     assert all(ask.get("go_pick") is None and ask["queue_blocked"] is False for ask in asks.values())
+
+
+async def test_answered_and_withdrawn_reopen_asks_stay_out_of_both_histories(api, tray_store):
+    async with api as client:
+        agent, page_id, first = await tray.proposed_send(client=client, store=tray_store)
+        note = await tray.add_note(client=client, page_id=page_id)
+        second = await tray.send_notes(client=client, page_id=page_id, notes=[note])
+        assert second.status_code == 200, second.text
+        answered = first["reopen"]["ask_id"]
+        withdrawn = second.json()["reopen"]["ask_id"]
+        recorded = await tray.give_go(client=client, store=tray_store, ask_id=answered)
+        assert recorded.status_code == 200, recorded.text
+        path = FACTORY_TRAY_RESOLVE_PATH.format(send_id=second.json()["send_id"])
+        resolved = await client.post(path, headers=tray.TRAY)
+        assert resolved.status_code == 200, resolved.text
+        with read_transaction(db_uri=tray_store.db_uri) as db:
+            ask = db.get(AskRow, answered)
+            assert (ask.state, ask.decision) == ("answered", REOPEN_DECISION)
+            assert db.get(AskRow, withdrawn).state == "withdrawn"
+
+        by_writer = await _history(client, session_id=agent.session_id)
+        by_item = await _history(client, work_item_id=tray_store.work_item_id)
+        for page in (by_writer, by_item):
+            assert {answered, withdrawn}.isdisjoint(ask["ask_id"] for ask in page["asks"])
+        # Hidden closes cannot push the original Start off a one-row page.
+        newest = await _history(client, work_item_id=tray_store.work_item_id, limit=1)
+        assert [ask["ask_id"] for ask in newest["asks"]] == [ASK]
 
 
 async def test_a_reopened_card_leaves_the_history_until_it_closes_again(api, body, factory_home):

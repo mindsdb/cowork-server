@@ -10,7 +10,7 @@ from cowork.coding.project_models import RepositoryResource
 from cowork.factory import measurement_rollup_tables as totals
 from cowork.factory.branch_ownership import record_lifetime
 from cowork.factory.ask_broker import reopen_launch_ask
-from cowork.factory.ask_records import Proposal
+from cowork.factory.ask_records import NOT_IN_INBOX, Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
 from cowork.factory.events import WorkItemChanged, WorkItemChanges, WorkItemCreated
 from cowork.factory.first_start import reopen_for_kind
@@ -341,7 +341,7 @@ def list_project_work_items(
         ids = [row.id for row in rows]
         open_asks = dict(session.exec(
             select(AskRow.work_item_id, func.count()).where(
-                AskRow.user_id == owner_user_id, AskRow.project_id == project_id, AskRow.state == "open",
+                AskRow.user_id == owner_user_id, AskRow.project_id == project_id, AskRow.state == "open", NOT_IN_INBOX,
                 col(AskRow.work_item_id).in_(ids),
             ).group_by(col(AskRow.work_item_id))
         ).all())
