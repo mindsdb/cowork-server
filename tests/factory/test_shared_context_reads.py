@@ -20,7 +20,7 @@ from cowork.factory.library_folder import save_library_folder
 from cowork.factory.library_intake import create_source_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import TOOLS
-from cowork.factory.models import LibraryPageRow
+from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
 from cowork.factory.shared_context_reads import OVERVIEW_TOKENS, PATH_ADDRESS_MAX_CHARS, PROJECT_PAGES_LIMIT
 from cowork.factory.tray import estimated_tokens
 from cowork.factory.work_item_contracts import WorkItemCreate
@@ -367,12 +367,22 @@ def notes(shared, tmp_path):
     ("design/The%20plan.md", "The plan"), ("design/The plan.md#scope", "The plan"), ("./design/../README.md", "Notes"),
     # A listed path is read as it stands before it is read as a link, so a name a link would spell otherwise opens.
     ("design/50%.md", "Half"), ("C# notes.md", "C sharp"), ("C# notes.md#top", "C sharp"), ("C%23%20notes.md", "C sharp"),
-    ("cafe\u0301.md", "Caf\u00e9"),
+    ("caf\u00e9.md", "Caf\u00e9"),
 ])
 async def test_an_agent_opens_a_page_by_the_path_the_list_or_a_link_gives(shared, notes, address, title):
     read = await shared.call("library_read", address=address)
     assert isinstance(read, dict), read
     assert (read["title"], read["trust"]) == (title, DATA)
+
+
+@pytest.mark.parametrize("folds", [True, False])
+async def test_a_name_in_another_normalization_opens_as_the_folder_s_volume_opens_it(shared, notes, folds):
+    """APFS opens a name in NFD and in NFC as one file, and ext4 as two, so a path in NFD finds the NFC file's page
+    only where the volume folds them, by the rule the folder's Save learned."""
+    with write_transaction(db_uri=shared.db_uri) as session:
+        session.get(FactoryProjectLibraryFolder, UUID(shared.project_id)).folds_normalization = folds
+    read = await shared.call("library_read", address="cafe\u0301.md")
+    assert (read["title"] if folds else read) == ("Caf\u00e9" if folds else "not_found")
 
 
 async def test_a_link_resolves_against_the_page_that_holds_it(shared, notes):
