@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
 import re
 import time
 import unicodedata
@@ -19,31 +20,40 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import closing
 from dataclasses import dataclass, replace
+from functools import partial
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
 from typing import Literal, NamedTuple
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.coding.delivery import LfsRefused, ProjectDeliveryService
-from cowork.coding.integrations import DeveloperAccessRefused, DeveloperIntegrationService
-from cowork.coding.project_models import CodeProject
+from cowork.coding.integrations import (
+    DeveloperAccessRefused, DeveloperIntegrationService, github_base_url, github_host, github_origin_matches,
+)
+from cowork.coding.git_transport import is_local_git_source
+from cowork.coding.project_models import CodeProject, RepositoryResource, remote_host, repository_identity
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, sanitize
 from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import ReachesPeopleAnswer, WindowAnswer, prepare_opening
 from cowork.factory.ask_broker import HOLD_LOST, AskHold, HoldLost, finish_in_transaction, get_ask_broker
-from cowork.factory.ask_records import Ask, DraftPr, DraftPrFailure, DraftPrMissing, Grant, Harness, draft_pr_of
+from cowork.factory.ask_records import Ask, DraftPr, DraftPrFailure, DraftPrMissing, Grant, draft_pr_of
 from cowork.factory.branch_worktrees import branch_leases
 from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
 from cowork.factory.connector_reads import (
-    FactoryConnectorRefusal, GitHubConnectionMissing, ProjectGitHubScope, ProjectRepository,
+    FactoryConnectorRefusal, GitHubConnectionMissing, ProjectGitHubScope, ProjectRepository, project_github_repository,
 )
 from cowork.factory.contract import COWORK_MCP_SERVER, DRAFT_PR_TOOL, EngineWithdrawal
-from cowork.factory.draft_pr_access import github_message, missing_reason, own_git_line, pr_missing, push_missing
+from cowork.factory.draft_pr_access import (
+    Lack, OwnGit, ask_rules_dropped, connection_gone_reason, connection_host_reason, connection_twice_reason,
+    git_summary, github_message, missing_reason, not_github_reason, own_git_line, pr_missing, push_missing,
+    reconnect_reason,
+)
 from cowork.factory.launch_frame import builds_a_part
 from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import AskRow
@@ -60,6 +70,8 @@ from cowork.factory.work_item_contracts import (
 from cowork.factory.work_items import WorkItemNotFound, get_agent_work_item
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
+logger = logging.getLogger(__name__)
+
 #: The name a Claude Code tab gives the tool, which its PermissionRequest hook and ask rule carry.
 DRAFT_PR_HOOK_TOOL = f"mcp__{COWORK_MCP_SERVER}__{DRAFT_PR_TOOL}"
 #: The agents that write the work item's branch push it: Build, Debug for a Debug work item, and Review for its fixes.
@@ -74,6 +86,10 @@ _ENGINE_CANCELLED: EngineWithdrawal = "Agent withdrew the request"
 #: Why the call withdraws a tab's hook ask for its draft: the agent's retry raised a newer one, which answers the
 #: call, or the call opens its own ask with the Depends-On lines that the hook's card lacked. The card names it.
 _SUPERSEDED: EngineWithdrawal = "Superseded by a newer request"
+#: What the window shows when the call ended before any ask could hold its answer.
+_CALL_ENDED = "The agent's call ended before Cowork could push, so Cowork pushed nothing."
+#: What the window shows when the call failed after the Allow once in a way Cowork didn't plan for.
+_UNEXPECTED = "Cowork hit an unexpected error after the Allow once and couldn't confirm the push or the PR."
 #: How long before the harness's tool timeout the call's ask closes unanswered. A late Allow once then still has this
 #: long to push, read the branch's PRs and open the draft PR before the harness gives up on the call.
 PUSH_ALLOWANCE_SECONDS = 30
@@ -96,25 +112,34 @@ _MARKS = re.compile(r"[*_`~]")
 
 
 class DraftPrRefusal(Exception):
-    """A refusal code, with any detail after it, that the agent reads as the tool's result."""
+    """A refusal code, with any detail after it, that the agent reads as the tool's result. ``shown`` is what the
+    window shows on the answered ask when the refusal follows an Allow once: whole sentences for the user, which stand
+    alone and never speak to the agent."""
+
+    def __init__(self, text: str, *, shown: str) -> None:
+        super().__init__(text)
+        self.shown = shown
 
     def failure(self) -> DraftPrFailure:
         """What the answered ask records when this refusal follows its Allow once."""
-        text = str(self)
-        return DraftPrFailure(reason=text.partition(": ")[2] or text)
+        return DraftPrFailure(reason=self.shown)
 
 
-class DraftPrAccessRefusal(DraftPrRefusal):
-    """The Project has no GitHub connection for the repository, or GitHub refused the one it has. The text says what
-    is missing, and whether the agent may push with the user's own git and gh instead."""
+class DraftPrNoAsk(DraftPrRefusal):
+    """A refusal that no answer could change, such as a repository on a host that isn't GitHub. A Claude Code or Codex
+    tab's PermissionRequest hook answers it with a deny in place of a card (``hook_refusal``)."""
 
-    def __init__(self, *, code: str, missing: DraftPrMissing, repo: str, head: str, harness: Harness) -> None:
+
+class DraftPrAccessRefusal(DraftPrNoAsk):
+    """The Project has no usable GitHub connection for the repository, or GitHub refused the one it has. The text says
+    what is missing, and whether the agent may push with the user's own git and gh instead."""
+
+    def __init__(self, *, code: str, missing: DraftPrMissing, reason: str, own: OwnGit, pushed: bool = False) -> None:
         self.missing = missing
-        self.reason = missing_reason(missing=missing, repo=repo)
-        super().__init__(f"{code}: {self.reason} {own_git_line(missing=missing, harness=harness, head=head)}")
+        super().__init__(f"{code}: {reason} {own_git_line(own=own, pushed=pushed)}", shown=reason)
 
     def failure(self) -> DraftPrFailure:
-        return DraftPrFailure(missing=self.missing, reason=self.reason)
+        return DraftPrFailure(missing=self.missing, reason=self.shown)
 
 
 class DraftPrInput(BaseModel):
@@ -188,10 +213,11 @@ def ask_summary(*, draft: DraftPr) -> str:
 
 
 def hook_refusal(*, session_id: str, scope: SessionScope, fields: dict[str, JsonValue]) -> HookAnswer | None:
-    """The PermissionRequest hook's deny for a call whose repository has no GitHub connection in the Project, or None
-    for any other call. An Allow once on that call's card could never push, so no card opens, and the agent reads the
-    refusal the tool itself would give. Every other check stays the tool's."""
-    if scope.work_item_id is None:
+    """A tab's PermissionRequest hook's deny for a call that no answer could let push, or None for any other call: the
+    Project has no usable GitHub connection for the repository, as its saved records and connections tell, or the
+    repository's host isn't GitHub. No card opens, and the agent reads the refusal the tool itself would give. Every
+    other check stays the tool's, and so does a call from an agent the tool refuses."""
+    if scope.work_item_id is None or scope.flow_agent not in DRAFT_PR_AGENTS:
         return None
     try:
         args = DraftPrInput.model_validate(fields)
@@ -200,9 +226,14 @@ def hook_refusal(*, session_id: str, scope: SessionScope, fields: dict[str, Json
             work_item_id=scope.work_item_id, session_id=session_id, coordinator=False,
         )
         _place(session_id=session_id, scope=scope, item=item, args=args)
-    except DraftPrAccessRefusal as refusal:
+    except DraftPrNoAsk as refusal:
         return HookAnswer.of(PermissionDecision(behavior="deny", message=str(refusal)))
     except (ValidationError, WorkItemNotFound, DraftPrRefusal):
+        return None
+    except Exception:
+        # Such as a saved connection whose record can't be opened. The hook then opens its card, as it would with no
+        # such check, and the tool meets the same error after the answer.
+        logger.exception("Couldn't check a draft PR call before its ask", extra={"session_id": session_id})
         return None
     return None
 
@@ -251,6 +282,8 @@ class _Place(NamedTuple):
     connection: str
     #: The worktree on the branch that the calling session holds.
     folder: str
+    #: False when this Claude Code launch's managed settings drop Cowork's ask rules (``ask_rules_dropped``).
+    asks_hold: bool
 
 
 @dataclass(frozen=True)
@@ -352,25 +385,85 @@ def _requested(*, draft: DraftPr) -> DraftPr:
     return draft.model_copy(update={"published_body_tail": ""})
 
 
+def _own_git(*, scope: SessionScope, item: WorkItem, args: DraftPrInput, origin: str, asks_hold: bool,
+             body_tail: str = "", known_prs: bool = True) -> OwnGit:
+    """The own-git line's facts. ``known_prs`` is False when GitHub's list of the branch's PRs just showed no open one,
+    so the PRs Cowork's records hold no longer count."""
+    prs = _branch_prs(item=item, repo=args.repo) if known_prs else ()
+    return OwnGit(harness=scope.harness, asks_hold=asks_hold, repo=args.repo, origin=origin, head=args.head,
+                  base=args.base, title=args.title, body_tail=body_tail, shares_item=len(item.repositories) > 1,
+                  prs=prs)
+
+
+class _Remote(NamedTuple):
+    """The Project's remote of one repository: the provider ``repository_identity`` names, and the host."""
+
+    provider: Literal["github", "gitlab", "bitbucket", "git"]
+    host: str
+
+
+def _remote(*, resource: RepositoryResource | None, home: ProjectRepository | None) -> _Remote | None:
+    """``resource``'s remote, with its host as GitHub's API would serve it when ``home``, its GitHub repository, names
+    one, which reads ssh.github.com on port 443 as github.com. None for a repository with no remote or no host."""
+    source = resource.source_url if resource is not None else None
+    if not source or is_local_git_source(source):
+        return None
+    provider, _ = repository_identity(source)
+    host = (urlsplit(home.origin).hostname if home is not None else None) or remote_host(source_url=source)
+    return _Remote(provider=provider, host=host.casefold()) if host else None
+
+
+def _github_hosts(*, integrations: DeveloperIntegrationService) -> set[str]:
+    """The hosts of the user's own GitHub connections in Connect Apps and Data, as the vault on disk saves them."""
+    hosts: set[str] = set()
+    for summary in integrations.connections.list():
+        if summary.engine != "github":
+            continue
+        fields = integrations.connections.runtime_fields("github", summary.name)
+        if fields is not None and (host := github_host(fields=fields)) is not None:
+            hosts.add(host)
+    return hosts
+
+
 def _place(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftPrInput) -> _Place:
-    """The checks that read only Cowork's own records: the caller, the arguments, the repository's binding and the
-    calling session's worktree. The call runs them before its ask opens and again after the allow."""
+    """The checks that read only Cowork's own records and the saved connections in the vault: the caller, the
+    arguments, the calling session's worktree, the repository's host and binding, and the saved state and host of the
+    binding's connection. The call runs them before its ask opens and again after the allow. A Claude Code tab's hook
+    runs them inside its write transaction, so they make no network call and start no Git process."""
     with read_transaction(db_uri=scope.db_uri) as db:
         part_agent = builds_a_part(session=db, session_id=session_id, item=item)
         leases = branch_leases(session=db, session_id=session_id)
+        dropped = scope.harness == "claude_code" and ask_rules_dropped(
+            session=db, session_id=session_id, launch_seq=scope.launch_seq,
+        )
     if part_agent:
         # A part's work reaches the PR through Build's merge of the parts.
-        raise DraftPrRefusal("wrong_agent")
+        raise DraftPrRefusal("wrong_agent", shown=(
+            "This agent builds a part of the work item, whose work reaches the PR through Build, so Cowork pushed"
+            " nothing."
+        ))
     repository = next((row for row in item.repositories if row.repo.casefold() == args.repo.casefold()), None)
     if repository is None:
-        raise DraftPrRefusal("unknown_repository")
+        raise DraftPrRefusal("unknown_repository", shown=(
+            f"The agent asked for {args.repo}, which isn't one of the work item's repositories, so Cowork pushed"
+            " nothing."
+        ))
     if args.repo != repository.repo:
         # The card shows the repository as the work item lists it, the name work_item_get gives the agent.
-        raise DraftPrRefusal(f"invalid_argument: repo is {repository.repo}")
+        raise DraftPrRefusal(f"invalid_argument: repo is {repository.repo}", shown=(
+            f"The agent spelled {repository.repo} as {args.repo}, so Cowork pushed nothing."
+        ))
     if not item.branch or args.head != item.branch:
-        raise DraftPrRefusal(f"invalid_argument: head must be the work item's branch, {item.branch or 'not made yet'}")
+        raise DraftPrRefusal(
+            f"invalid_argument: head must be the work item's branch, {item.branch or 'not made yet'}",
+            shown=f"The agent asked to push {args.head}, which isn't the work item's branch, so Cowork pushed nothing.",
+        )
     if args.base != repository.base_branch:
-        raise DraftPrRefusal(f"invalid_argument: base must be {repository.repo}'s base branch, {repository.base_branch}")
+        raise DraftPrRefusal(
+            f"invalid_argument: base must be {repository.repo}'s base branch, {repository.base_branch}",
+            shown=(f"The agent asked for a PR into {args.base}, but {repository.repo}'s base branch is"
+                   f" {repository.base_branch}, so Cowork pushed nothing."),
+        )
     # Each of the work item's PRs, keyed without case, with its name as the work item lists it.
     linked = {PrRef(repo=pr.repo.casefold(), number=pr.number): pr.repo for pr in item.prs}
     merge_after: list[PrRef] = []
@@ -378,28 +471,30 @@ def _place(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
         parsed = _PR_REF.fullmatch(entry)
         key = PrRef(repo=parsed[1].casefold(), number=int(parsed[2])) if parsed is not None else None
         if key is None or key not in linked or key.repo == repository.repo.casefold():
-            raise DraftPrRefusal(f"invalid_argument: merge_after names {entry!r}, which isn't another of the work item's PRs")
+            raise DraftPrRefusal(
+                f"invalid_argument: merge_after names {entry!r}, which isn't another of the work item's PRs",
+                shown=(f"The agent's merge order named {entry}, which isn't another of the work item's PRs, so Cowork"
+                       " pushed nothing."),
+            )
         ref = PrRef(repo=linked[key], number=key.number)
         if entry != f"{ref.repo}#{ref.number}":
-            raise DraftPrRefusal(f"invalid_argument: merge_after names {entry!r}; write it as {ref.repo}#{ref.number}")
+            raise DraftPrRefusal(
+                f"invalid_argument: merge_after names {entry!r}; write it as {ref.repo}#{ref.number}",
+                shown=(f"The agent's merge order spelled {ref.repo}#{ref.number} as {entry}, so Cowork pushed"
+                       " nothing."),
+            )
         if ref in merge_after:
-            raise DraftPrRefusal(f"invalid_argument: merge_after names {entry!r} twice")
+            raise DraftPrRefusal(f"invalid_argument: merge_after names {entry!r} twice", shown=(
+                f"The agent's merge order named {entry} twice, so Cowork pushed nothing."
+            ))
         merge_after.append(ref)
     if _DEPENDS_ON.search(args.title) or _DEPENDS_ON.search(args.body):
-        raise DraftPrRefusal("invalid_argument: leave Depends-On lines out; Cowork writes them from merge_after")
-    try:
-        project, _ = connector_read_scope(db_uri=scope.db_uri, project_id=scope.project_id)
-    except ValueError:
-        raise DraftPrRefusal("out_of_scope") from None
-    try:
-        binding, connection = ProjectGitHubScope(project=project).binding(repo=repository.repo)
-    except GitHubConnectionMissing as error:
-        raise DraftPrAccessRefusal(
-            code=str(error).partition(":")[0], missing="connection", repo=repository.repo, head=args.head,
-            harness=scope.harness,
-        ) from None
-    except FactoryConnectorRefusal as error:
-        raise DraftPrRefusal(str(error)) from None
+        raise DraftPrRefusal(
+            "invalid_argument: leave Depends-On lines out; Cowork writes them from merge_after",
+            shown="The agent's title or body held a Depends-On line, which only Cowork writes, so Cowork pushed nothing.",
+        )
+    # The worktree comes before the connection: only the session that holds the branch may read that it can push
+    # with the user's own git, and only there did desktop main write a Codex tab's rules that ask before each push.
     folder = next((
         entry.folder.path for entry in leases
         if entry.folder.resource_id == repository.resource_id and entry.tree.branch == args.head
@@ -407,9 +502,58 @@ def _place(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
         and entry.folder.owner_user_id == scope.user_id
     ), None)
     if folder is None:
-        raise DraftPrRefusal(f"invalid_argument: you hold no worktree of {repository.repo} on {args.head}")
+        raise DraftPrRefusal(f"invalid_argument: you hold no worktree of {repository.repo} on {args.head}", shown=(
+            f"This agent no longer holds {args.head} in {repository.repo}, so Cowork pushed nothing."
+        ))
+    try:
+        project, _ = connector_read_scope(db_uri=scope.db_uri, project_id=scope.project_id)
+    except ValueError:
+        raise DraftPrRefusal("out_of_scope", shown=(
+            "Cowork couldn't read this project's settings, so it pushed nothing."
+        )) from None
+    github = ProjectGitHubScope(project=project)
+    resource = next((row for row in project.resources
+                     if isinstance(row, RepositoryResource) and row.id == repository.resource_id), None)
+    home = project_github_repository(row=resource) if resource is not None else None
+    remote = _remote(resource=resource, home=home)
+    own = partial(_own_git, scope=scope, item=item, args=args, asks_hold=not dropped)
+    with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
+        if remote is not None and remote.provider != "github" and remote.host != "github.com" and (
+            remote.provider != "git" or remote.host not in _github_hosts(integrations=integrations)
+        ):
+            # No GitHub account of the user's can serve GitLab, Bitbucket or a self-hosted Gitea, and gh can't open
+            # their PRs.
+            reason = not_github_reason(repo=repository.repo, host=remote.host, provider=remote.provider)
+            raise DraftPrNoAsk(f"out_of_scope: {reason} Keep the commits local and tell the user; don't push them with"
+                               " git or gh.", shown=reason)
+        try:
+            binding, connection = github.binding(repo=repository.repo)
+        except GitHubConnectionMissing as error:
+            reason = (connection_twice_reason(repo=repository.repo) if error.twice else
+                      missing_reason(missing="connection", repo=repository.repo))
+            raise DraftPrAccessRefusal(code=str(error).partition(":")[0], missing="connection", reason=reason,
+                                       own=own(origin=home.origin if home is not None else "https://github.com"),
+                                       ) from None
+        except FactoryConnectorRefusal as error:
+            raise DraftPrRefusal(str(error), shown=(
+                f"This project holds no GitHub repository {repository.repo} that Cowork can push to, so it pushed"
+                " nothing."
+            )) from None
+        fields = integrations.connections.runtime_fields("github", connection)
+    if fields is None:
+        raise DraftPrAccessRefusal(code="connection_missing", missing="connection",
+                                   reason=connection_gone_reason(repo=repository.repo), own=own(origin=binding.origin))
+    if fields.get("status") == "needs_reconnect":
+        raise DraftPrAccessRefusal(code="no_write_access", missing="sign_in",
+                                   reason=reconnect_reason(repo=repository.repo), own=own(origin=binding.origin))
+    if not github_origin_matches(fields=fields, origin=binding.origin):
+        reason = connection_host_reason(repo=repository.repo,
+                                        connection_host=github_base_url(fields=fields).removeprefix("https://"),
+                                        repository_host=binding.origin.removeprefix("https://"))
+        raise DraftPrAccessRefusal(code="connection_missing", missing="connection", reason=reason,
+                                   own=own(origin=binding.origin))
     return _Place(repository=repository, merge_after=merge_after, project=project, binding=binding,
-                  connection=connection, folder=folder)
+                  connection=connection, folder=folder, asks_hold=not dropped)
 
 
 def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftPrInput) -> _Target:
@@ -420,7 +564,15 @@ def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
     depends_on: list[str] = []
     with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
         provider = FactoryPRProvider(project=project, integrations=integrations)
-        own = provider.visibility(repo=binding)
+        access = provider.access(repo=binding)
+        if access.signed_out:
+            # GitHub no longer takes the connection, so every visibility read below would fail too, and the push must.
+            raise DraftPrAccessRefusal(
+                code="no_write_access", missing="sign_in",
+                reason=missing_reason(missing="sign_in", repo=repository.repo),
+                own=_own_git(scope=scope, item=item, args=args, origin=binding.origin, asks_hold=place.asks_hold),
+            )
+        own = access.visibility
         if own != "private":
             # Only a repository GitHub reads as public may be named, so one whose read fails counts as private.
             names = {row.repo.casefold(): row.repo for row in item.repositories
@@ -433,7 +585,9 @@ def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
                 other = others.get(row.repo.casefold())
                 if other is not None and other.visibility != "public" and readings.name(repo=row.repo):
                     raise DraftPrRefusal(
-                        f"invalid_argument: a public PR's title and body can't name the private repository {row.repo}"
+                        f"invalid_argument: a public PR's title and body can't name the private repository {row.repo}",
+                        shown=(f"The PR's title or body named {row.repo}, a private repository that a public PR may"
+                               " not name, so Cowork pushed nothing."),
                     )
             if own == "public":
                 for ref in merge_after:
@@ -442,11 +596,22 @@ def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
                         depends_on.append(f"{other.binding.origin}/{other.binding.repo}/pull/{ref.number}")
     draft = args.draft(agent=scope.flow_agent,
                        published_body_tail=_published_body_tail(body=args.body, depends_on=depends_on))
+    if access.push is False:
+        # GitHub's read says the connection's account can't push, so no ask opens on the Codex harnesses. A Claude
+        # Code tab's hook opened its card before the call, and ``create`` records this refusal on the allowed card. An
+        # unknown answer goes on to the ask, and a fine-grained token's own grants still show only at the push.
+        raise DraftPrAccessRefusal(
+            code="no_write_access", missing="contents", reason=missing_reason(missing="contents", repo=repository.repo),
+            own=_own_git(scope=scope, item=item, args=args, origin=binding.origin, asks_hold=place.asks_hold,
+                         body_tail=draft.published_body_tail),
+        )
     shown = prepare_opening(ask=_ask(ask_id="check", session_id=session_id, scope=scope, draft=draft, expires_at=None))
     if "inbox" not in shown.answerable_in:
         raise DraftPrRefusal(
             "invalid_argument: Cowork can't show the title and body in full. Leave credential-shaped name: value or"
-            " name=value text out of them."
+            " name=value text out of them.",
+            shown=("Cowork couldn't show the PR's title and body in full, since they hold text shaped like a"
+                   " credential, so it pushed nothing."),
         )
     try:
         revision = _tip(folder=place.folder, head=args.head)
@@ -454,7 +619,9 @@ def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
         # Such as a worktree folder that is no longer on disk. A refusal, unlike a crash, lets ``create`` spend a
         # tab's window allow on this call, so a retry asks again.
         raise DraftPrRefusal(
-            f"invalid_argument: your worktree of {repository.repo} on {args.head} can't be read: {_detail(error)}"
+            f"invalid_argument: your worktree of {repository.repo} on {args.head} can't be read: {_detail(error)}",
+            shown=(f"Cowork couldn't read the agent's worktree of {repository.repo} on {args.head}, so it pushed"
+                   " nothing."),
         ) from None
     return _Target(item=item, args=args, place=place, draft=draft, revision=revision)
 
@@ -539,15 +706,19 @@ class DraftPrCalls:
         return [row for row in rows
                 if (stored := draft_pr_of(row=row)) is not None and _requested(draft=stored) == requested]
 
-    def _close_answered_hook_asks(self, *, session_id: str, scope: SessionScope, args: DraftPrInput) -> None:
-        """Close as answered each of the tab's open hook asks for a refused call's draft that holds a window answer.
-        That answer was this call's, so a later call with the same arguments asks again."""
+    def _close_answered_hook_asks(self, *, session_id: str, scope: SessionScope, args: DraftPrInput,
+                                  failure: DraftPrFailure) -> None:
+        """Close as answered each of the tab's open hook asks for a failed call's draft that holds a window answer.
+        That answer was this call's, so a later call with the same arguments asks again. An Allow once among them
+        keeps ``failure`` in the same write, since it didn't end with a PR on the work item."""
         requested = args.draft(agent=scope.flow_agent)
         with writer_lock(db_uri=self.db_uri):
             with write_transaction(db_uri=self.db_uri) as db:
                 spent: list[str] = []
                 for row in self._hook_asks(db=db, session_id=session_id, scope=scope, draft=requested):
                     if row.sent_at is not None:
+                        if _decision(value=row.decision) == "allow_once" and (stored := draft_pr_of(row=row)):
+                            row.draft_pr = stored.model_copy(update={"failure": failure}).model_dump(mode="json")
                         finish_in_transaction(session=db, row=row, state="answered", source="window", at=row.sent_at)
                         spent.append(row.ask_id)
             if spent:
@@ -559,12 +730,12 @@ class DraftPrCalls:
                call_id: str) -> _Wait:
         with writer_lock(db_uri=self.db_uri):
             if self._checking.pop(call_id, False):
-                raise DraftPrRefusal("no_answer")
+                raise DraftPrRefusal("no_answer", shown=_CALL_ENDED)
             now = datetime.now(UTC)
             # Counted as ask_user counts its wait, less the push allowance.
             expires_at = request.deadline(now=now, scope=scope) - timedelta(seconds=PUSH_ALLOWANCE_SECONDS)
             if expires_at <= now:
-                raise DraftPrRefusal("no_answer")
+                raise DraftPrRefusal("no_answer", shown=_CALL_ENDED)
             hold = DraftPrHold()
             with write_transaction(db_uri=self.db_uri) as db:
                 rows = self._hook_asks(db=db, session_id=session_id, scope=scope, draft=draft)
@@ -619,7 +790,9 @@ class DraftPrCalls:
                     hold=hold, tool_name=DRAFT_PR_HOOK_TOOL,
                 )
                 if admitted is None:
-                    raise DraftPrRefusal("unknown_session")
+                    raise DraftPrRefusal("unknown_session", shown=(
+                        "The agent's session ended before Cowork could ask, so Cowork pushed nothing."
+                    ))
             cancel_reason = _ENGINE_CANCELLED if scope.harness == "codex_engine" else HOLD_LOST
             self._live[call_id] = _Held(ask_id=ask_id, cancel_reason=cancel_reason)
             return _Wait(ask_id=ask_id, hold=hold, expires_at=expires_at)
@@ -659,24 +832,55 @@ class DraftPrCalls:
             wait = await asyncio.to_thread(
                 self._admit, session_id=session_id, scope=scope, request=request, draft=target.draft, call_id=call_id,
             )
-        except DraftPrRefusal:
-            await asyncio.to_thread(self._close_answered_hook_asks, session_id=session_id, scope=scope, args=args)
+        except DraftPrRefusal as refusal:
+            await self._close_hook_asks(session_id=session_id, scope=scope, args=args, failure=refusal.failure())
+            raise
+        except Exception:
+            # Such as a saved connection the vault can't open. A Claude Code tab's window may have allowed the hook's
+            # card before this call, and that Allow once must not stay open for a retry to push on.
+            await self._close_hook_asks(session_id=session_id, scope=scope, args=args,
+                                        failure=DraftPrFailure(reason=_UNEXPECTED))
             raise
         finally:
             await asyncio.to_thread(self._end, call_id=call_id)
         decision = await self._answer(wait=wait, call_id=call_id)
         if decision is None:
-            raise DraftPrRefusal("no_answer")
+            raise DraftPrRefusal("no_answer", shown="Nobody answered the ask in time, so Cowork pushed nothing.")
         if decision != "allow_once":
-            raise DraftPrRefusal("ask_denied")
+            raise DraftPrRefusal("ask_denied", shown="The ask was denied, so Cowork pushed nothing.")
         try:
             return await asyncio.to_thread(_push_and_open, session_id=session_id, scope=scope, target=target)
         except DraftPrRefusal as refusal:
-            await asyncio.to_thread(self._record_failure, ask_id=wait.ask_id, failure=refusal.failure())
+            await self._keep_failure(ask_id=wait.ask_id, failure=refusal.failure())
+            raise
+        except Exception:
+            # Such as a full disk under the push or a failed write that links the PR. What happened on GitHub is
+            # unknown, so the words claim neither a push nor a PR.
+            await self._keep_failure(ask_id=wait.ask_id, failure=DraftPrFailure(reason=_UNEXPECTED))
             raise
 
+    async def _close_hook_asks(self, *, session_id: str, scope: SessionScope, args: DraftPrInput,
+                               failure: DraftPrFailure) -> None:
+        """Close the tab's answered hook asks for a call that failed before its own ask. A write that fails is logged,
+        so the agent still reads the refusal or the error that called it."""
+        try:
+            await asyncio.to_thread(
+                self._close_answered_hook_asks, session_id=session_id, scope=scope, args=args, failure=failure,
+            )
+        except Exception:
+            logger.exception("Couldn't close a refused draft PR call's answered asks", extra={"session_id": session_id})
+
+    async def _keep_failure(self, *, ask_id: str, failure: DraftPrFailure) -> None:
+        """Record ``failure``. A write that fails is logged, so the agent still reads the refusal that called it."""
+        try:
+            await asyncio.to_thread(self._record_failure, ask_id=ask_id, failure=failure)
+        except Exception:
+            logger.exception("Couldn't record why a draft PR's Allow once ended with no PR on the work item",
+                             extra={"ask_id": ask_id})
+
     def _record_failure(self, *, ask_id: str, failure: DraftPrFailure) -> None:
-        """Keep on the answered ask why its Allow once opened no PR, so the window says so too."""
+        """Keep on the answered ask why its Allow once didn't end with a PR on the work item, so the window says so
+        too."""
         with write_transaction(db_uri=self.db_uri) as db:
             row = db.get(AskRow, ask_id)
             draft = draft_pr_of(row=row) if row is not None else None
@@ -703,6 +907,21 @@ def _own_prs(*, item: WorkItem, repo: str) -> set[int]:
     return own
 
 
+def _branch_prs(*, item: WorkItem, repo: str) -> tuple[int, ...]:
+    """The numbers of the branch's open PRs in ``repo`` that Cowork's records know, which a push of the branch
+    updates: the work item's open and draft PRs on its branch, and a Fix my PR item's PR unless the work item records
+    it merged or closed."""
+    key = repo.casefold()
+    mine = [pr for pr in item.prs if pr.repo.casefold() == key]
+    found = {pr.number for pr in mine if pr.branch == item.branch and pr.state in ("draft", "open")}
+    fixed = _fixed_pr(item=item)
+    if fixed is not None and fixed.repo.casefold() == key and not any(
+        pr.number == fixed.number and pr.state in ("merged", "closed") for pr in mine
+    ):
+        found.add(fixed.number)
+    return tuple(sorted(found))
+
+
 def _branch_pr(*, provider: FactoryPRProvider, target: _Target) -> PRSnapshot | None:
     """The oldest open or draft PR on the branch that the call returns: one of the work item's own PRs whatever its
     age, or another opened since the branch was made. A closed PR stays closed, and an open one from before the
@@ -726,16 +945,22 @@ def _recheck(*, session_id: str, scope: SessionScope, target: _Target) -> _Targe
             session_id=session_id, coordinator=False,
         )
     except WorkItemNotFound:
-        raise DraftPrRefusal("not_your_work_item") from None
+        raise DraftPrRefusal("not_your_work_item", shown=(
+            "The work item no longer lists this agent, so Cowork pushed nothing."
+        )) from None
     place = _place(session_id=session_id, scope=scope, item=item, args=target.args)
     if (place.binding, place.connection) != (target.place.binding, target.place.connection):
         raise DraftPrRefusal(
-            f"connection_ambiguous: {target.draft.repo}'s GitHub connection changed while the ask was open"
+            f"connection_ambiguous: {target.draft.repo}'s GitHub connection changed while the ask was open",
+            shown=(f"This project's GitHub connection for {target.draft.repo} changed while the ask was open, so"
+                   " Cowork pushed nothing."),
         )
     if place.folder != target.place.folder:
         raise DraftPrRefusal(
             f"invalid_argument: your worktree of {target.draft.repo} on {target.draft.head} changed while the ask was"
-            " open"
+            " open",
+            shown=(f"The agent's worktree of {target.draft.repo} on {target.draft.head} changed while the ask was"
+                   " open, so Cowork pushed nothing."),
         )
     return replace(target, item=item, place=place)
 
@@ -752,12 +977,18 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
     try:
         revision = _tip(folder=place.folder, head=draft.head)
     except WorkspaceError as error:
-        raise DraftPrRefusal(f"push_failed: {_detail(error)}") from None
+        raise DraftPrRefusal(f"push_failed: {_detail(error)}", shown=(
+            f"Cowork couldn't read {draft.head} in the agent's worktree, so it pushed nothing."
+        )) from None
     if revision != target.revision:
         # The allow covered the branch as the call found it.
-        raise DraftPrRefusal(f"push_failed: {draft.head} moved while the ask was open")
+        raise DraftPrRefusal(f"push_failed: {draft.head} moved while the ask was open", shown=(
+            f"{draft.head} got new commits while the ask was open, so Cowork pushed nothing."
+        ))
     if revision is None:
-        raise DraftPrRefusal(f"push_failed: {draft.head} has no commit in your worktree")
+        raise DraftPrRefusal(f"push_failed: {draft.head} has no commit in your worktree", shown=(
+            f"{draft.head} has no commit in the agent's worktree, so Cowork pushed nothing."
+        ))
     with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
         try:
             credentials = integrations.git_push_credentials(
@@ -767,20 +998,28 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
                 place.folder, revision, draft.head, credentials.remote_url, credentials.environment,
             )
         except LfsRefused:
-            # Code mode's text tells the user to push the branch, which no agent may do.
+            # Code mode's text tells the user to push the branch, and this refusal lets no agent push it.
             raise DraftPrRefusal(
                 f"push_failed: {draft.repo} uses Git LFS, which Cowork can't push. Keep the commits local and tell the"
-                " user; don't push it yourself."
+                " user; don't push it yourself.",
+                shown=f"{draft.repo} uses Git LFS, which Cowork can't push, so it pushed nothing.",
             ) from None
         except WorkspaceError as error:
-            if (missing := push_missing(error=error)) is not None:
-                raise _no_write_access(missing=missing, scope=scope, draft=draft) from None
-            raise DraftPrRefusal(f"push_failed: {_detail(error)}") from None
+            if (lack := push_missing(error=error)) is not None:
+                raise _no_write_access(lack=lack, scope=scope, target=target, pushed=False) from None
+            detail = _detail(error)
+            raise DraftPrRefusal(f"push_failed: {detail}", shown=(
+                f"The push of {draft.head} to {draft.repo} failed, so no PR opened."
+                f' Git said: "{git_summary(text=detail)}"'
+            )) from None
         provider = FactoryPRProvider(project=project, integrations=integrations)
+        # Whether GitHub was opening the PR when it failed, as opposed to listing the branch's PRs.
+        opening = False
         try:
             pr = _branch_pr(provider=provider, target=target)
             existing = pr is not None
             if pr is None:
+                opening = True
                 try:
                     pr = provider.open_draft(
                         repo=binding, head=draft.head, base=draft.base, title=draft.title,
@@ -789,28 +1028,37 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
                 except PullRequestRefused as refused:
                     # GitHub refuses a second open PR on the same head and base, so a call that lost the race to
                     # open the branch's PR returns the one the other call opened.
+                    opening = False
                     pr = _branch_pr(provider=provider, target=target)
                     if pr is None:
-                        raise DraftPrRefusal(f"pr_refused: {_detail(refused)}") from None
+                        detail = _detail(refused)
+                        raise DraftPrRefusal(f"pr_refused: {detail}", shown=(
+                            "The push landed, but GitHub refused the draft PR."
+                            f' GitHub said: "{git_summary(text=detail)}"'
+                        )) from None
                     existing = True
         except PullRequestAccessRefused as error:
-            if (missing := pr_missing(error=error.refused)) is not None:
-                raise _no_write_access(missing=missing, scope=scope, draft=draft) from None
-            raise DraftPrRefusal(
-                f"provider_unavailable: GitHub refused the draft PR: {_detail(_githubs_words(error.refused))}"
-            ) from None
+            raise _pr_step_refusal(error=error.refused, scope=scope, target=target, opening=opening) from None
         except FactoryConnectorRefusal as error:
-            raise DraftPrRefusal(str(error)) from None
-        except WorkspaceError as error:
-            if (missing := pr_missing(error=error)) is not None:
-                raise _no_write_access(missing=missing, scope=scope, draft=draft) from None
+            code = str(error)
+            failed = ("GitHub didn't answer" if code == "provider_unavailable" else
+                      "Cowork couldn't use GitHub's answer to")
             raise DraftPrRefusal(
-                f"provider_unavailable: GitHub refused the draft PR: {_detail(_githubs_words(error))}"
+                f"{code}: the push of {draft.head} landed, but {failed} the request for the draft PR, so the PR may be"
+                " open" if opening else
+                f"{code}: the push of {draft.head} landed, but {failed} the read of the branch's PRs, so no PR opened",
+                shown=(f"The push landed, but Cowork couldn't read GitHub's answer to the new draft PR on {draft.repo},"
+                       " so the PR may be open there." if opening else
+                       f"The push landed, but Cowork couldn't read {draft.repo}'s PRs on GitHub, so it opened none."),
             ) from None
+        except WorkspaceError as error:
+            raise _pr_step_refusal(error=error, scope=scope, target=target, opening=opening) from None
     state = pr.state
     if state == "closed" or state == "merged":
         # GitHub lists and opens only open PRs here, so the call never links or returns another.
-        raise DraftPrRefusal(f"provider_unavailable: GitHub answered with {pr.repo}#{pr.number}, which is {state}")
+        raise DraftPrRefusal(f"provider_unavailable: GitHub answered with {pr.repo}#{pr.number}, which is {state}",
+                             shown=(f"The push landed, but GitHub answered with {pr.repo}#{pr.number}, which is"
+                                    f" {state}, so no PR opened."))
     link = _link(session_id=session_id, scope=scope, item=target.item, pr=pr, merge_after=draft.merge_after)
     fixed = _fixed_pr(item=target.item)
     if link is None and fixed is not None and (fixed.repo.casefold(), fixed.number) == (pr.repo.casefold(), pr.number):
@@ -825,15 +1073,61 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
         raise DraftPrRefusal(
             f"pr_unlinked: the push landed and {pr.repo}#{pr.number} is open, but Cowork couldn't link it to the work"
             " item",
+            shown=(f"The push landed and {pr.repo}#{pr.number} is open on GitHub, but Cowork couldn't link it to this"
+                   " work item. Another work item may already list it."),
         )
     return DraftPrResult(repo=pr.repo, number=pr.number, url=f"{pr.origin}/{pr.repo}/pull/{pr.number}", state=state,
                          merge_order=len(link.merge_after) + 1, existing=existing,
                          note=_existing_note(pr=pr) if existing else None)
 
 
-def _no_write_access(*, missing: DraftPrMissing, scope: SessionScope, draft: DraftPr) -> DraftPrAccessRefusal:
+def _no_write_access(*, lack: Lack, scope: SessionScope, target: _Target, pushed: bool,
+                     known_prs: bool = True) -> DraftPrAccessRefusal:
+    """GitHub's refusal of the push, or of the PR after the push landed, for what the connection lacks. ``known_prs``
+    is False when GitHub's list of the branch's PRs showed no open one."""
+    draft = target.draft
+    # GitHub's own words, with any credential removed, as every other refusal quotes them.
+    said = _detail(WorkspaceError(lack.said)) if lack.said else None
     return DraftPrAccessRefusal(
-        code="no_write_access", missing=missing, repo=draft.repo, head=draft.head, harness=scope.harness,
+        code="no_write_access", missing=lack.missing,
+        reason=missing_reason(missing=lack.missing, repo=draft.repo, pushed=pushed, said=said),
+        own=_own_git(scope=scope, item=target.item, args=target.args, origin=target.place.binding.origin,
+                     asks_hold=target.place.asks_hold, body_tail=draft.published_body_tail, known_prs=known_prs),
+        pushed=pushed,
+    )
+
+
+def _pr_step_refusal(*, error: WorkspaceError, scope: SessionScope, target: _Target, opening: bool) -> DraftPrRefusal:
+    """GitHub's refusal of the branch's PR read or of the new PR, which come after the push landed."""
+    if (lack := pr_missing(error=error)) is not None:
+        # Cowork opens a PR only after GitHub's list of the branch's PRs showed no open one.
+        return _no_write_access(lack=lack, scope=scope, target=target, pushed=True, known_prs=not opening)
+    words = _detail(_githubs_words(error))
+    draft = target.draft
+    if isinstance(error, DeveloperAccessRefused) and opening:
+        return DraftPrRefusal(f"provider_unavailable: GitHub refused the draft PR: {words}", shown=(
+            f"The push landed, but GitHub refused the draft PR on {draft.repo}."
+            f' GitHub said: "{git_summary(text=words)}"'
+        ))
+    if isinstance(error, DeveloperAccessRefused):
+        return DraftPrRefusal(
+            f"provider_unavailable: the push of {draft.head} landed, but GitHub refused the read of the branch's PRs,"
+            f" so no PR opened: {words}",
+            shown=(f"The push landed, but GitHub refused Cowork's read of {draft.repo}'s PRs, so it opened none."
+                   f' GitHub said: "{git_summary(text=words)}"'),
+        )
+    if opening:
+        # No answer, or one that isn't GitHub's: GitHub may have opened the PR before it went quiet.
+        return DraftPrRefusal(
+            f"provider_unavailable: the push of {draft.head} landed, but GitHub didn't answer the request for the draft"
+            f" PR, so the PR may be open: {words}",
+            shown=(f"The push landed, but GitHub didn't answer when Cowork opened the draft PR on {draft.repo}, so the"
+                   " PR may be open there."),
+        )
+    return DraftPrRefusal(
+        f"provider_unavailable: the push of {draft.head} landed, but GitHub didn't answer the read of the branch's PRs,"
+        f" so no PR opened: {words}",
+        shown=f"The push landed, but GitHub didn't answer when Cowork read {draft.repo}'s PRs, so it opened none.",
     )
 
 

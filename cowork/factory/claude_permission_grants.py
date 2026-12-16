@@ -12,6 +12,7 @@ from cowork.coding.redaction import REDACTED, sanitize
 from cowork.factory.ask_answers import _INTERPRETER, PermissionAnswer, actionable_grant
 from cowork.factory.ask_records import Grant
 from cowork.factory.claude_hook_decisions import DIALOG_TOOLS, AddRules, AllowedRule, HookAnswer, PermissionDecision
+from cowork.factory.contract import ASKED_COMMANDS
 from cowork.factory.hook_inputs import PermissionRequest
 
 
@@ -127,7 +128,19 @@ def _exact_rule(command: str) -> str | None:
     words = command.split(" ")
     if _INTERPRETER.fullmatch(posixpath.basename(words[0])) or literal_command_prefix(command, words) is None:
         return None
+    # Each Factory launch asks before ``git push`` and gh's writes, and an ask rule wins over an allow rule, so a
+    # remembered allow there would never take effect. gh's reads keep it.
+    if any(_asked(command, words=asked) for asked in ASKED_COMMANDS):
+        return None
     return f"Bash({command})"
+
+
+def _asked(command: str, *, words: tuple[str, ...]) -> bool:
+    """Whether the launch's ask rules for ``words`` match ``command``, in the forms cowork's
+    src/main/factory/ask-rules.ts writes them: the words in order, any of them after a global option, which starts
+    with ``-`` and may run on to the next word, and then anything."""
+    gaps = "".join(rf"(?: -.*)? {re.escape(word)}" for word in words[1:])
+    return re.fullmatch(rf"{re.escape(words[0])}{gaps}(?: .*)?", command) is not None
 
 
 def _host(value: object) -> str | None:

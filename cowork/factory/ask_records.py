@@ -333,11 +333,14 @@ DraftPrMissing = Literal["connection", "sign_in", "contents", "workflow", "pull_
 
 
 class DraftPrFailure(BaseModel):
-    """Why the user's Allow once opened no PR. Mirrored in cowork's src/shared/factory-contract.ts."""
+    """Why the user's Allow once didn't end with a PR on the work item: no push, no PR, or a PR Cowork couldn't link.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
 
     #: What the user can fix on GitHub or in Project settings; None for any other failure.
     missing: DraftPrMissing | None = None
-    #: The refusal's own words, with any credential removed, which the window shows when ``missing`` is None.
+    #: Whole sentences for the user that stand alone and never speak to the agent, with any credential removed, such
+    #: as one that quotes a failed push's first line from the remote. The window shows them as they are when
+    #: ``missing`` is None, and its own words for ``missing`` otherwise.
     reason: str
 
 
@@ -359,7 +362,7 @@ class DraftPr(BaseModel):
     #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
     #: hook, which opens its ask before the call, never holds any. Left off when empty.
     published_body_tail: str = Field(default="", exclude_if=lambda value: not value)
-    #: Set on the answered ask when its Allow once opened no PR. Left off until then.
+    #: Set on the answered ask when its Allow once didn't end with a PR on the work item. Left off until then.
     failure: DraftPrFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 
 

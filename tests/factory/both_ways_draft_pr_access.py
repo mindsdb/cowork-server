@@ -2,8 +2,8 @@
 on each harness that is offered the tool, recording how often the user is asked, what is pushed and what the agent
 reads.
 
-The module imports only what the base commit 5c8ba0577 had. It ran in an export of that commit to capture
-fixtures/draft_pr_access_both_ways_5c8ba0577.json, and test_draft_pr_access_both_ways.py runs it at the head and
+The module imports only what the base commit 2f6dd2870 had. It ran in an export of that commit to capture
+fixtures/draft_pr_access_both_ways_2f6dd2870.json, and test_draft_pr_access_both_ways.py runs it at the head and
 compares. To capture the base again, export the commit with `git archive`, copy this module, draft_pr_world.py and
 tests/support/git_https.py into it, and run this module there as a test file, without xdist, with
 DRAFT_PR_ACCESS_CAPTURE naming the fixture's path and DRAFT_PR_ACCESS_COMMIT the full commit.
@@ -26,8 +26,8 @@ from pydantic import BaseModel
 from cowork.capability_tokens import SessionScope
 from cowork.factory.ask_answers import ReachesPeopleAnswer
 from tests.factory.draft_pr_world import (  # noqa: F401 - world is the capture's fixture
-    CALL, Refused, World, answer, asks, call, launch, permission_request, set_connections, short_deadline, token,
-    tool_call, world,
+    CALL, Refused, World, answer, asks, call, launch, managed_settings, move_repository, permission_request,
+    set_connections, short_deadline, token, tool_call, world,
 )
 from tests.support.git_https import Refusal, git_https_remote
 
@@ -41,6 +41,8 @@ class AccessRun(BaseModel):
     results: list[str]
     #: Each draft PR ask's state and answer, in order.
     asks: list[str]
+    #: Each answered ask's ``failure``, as ``<missing>: <reason>`` with the reason's first line, in order.
+    failures: list[str]
     pushes: int
     posts: int
 
@@ -74,11 +76,15 @@ async def _ask_and_call(world: World, harness: str, *, decision: str = "allow_on
     return result.text if isinstance(result, Refused) else f"{result.repo}#{result.number} {result.state}"
 
 
-def _refusing_remote(refusal: Refusal) -> Callable[[World, str, pytest.MonkeyPatch], Awaitable[list[str]]]:
+def _refusing_remote(refusal: Refusal, *, path: str = "acme/alpha.git",
+                     before: Callable[[World], object] = lambda world: None,
+                     ) -> Callable[[World, str, pytest.MonkeyPatch], Awaitable[list[str]]]:
+    """A push to a remote that answers ``refusal``, at ``path`` on it, after ``before`` set up the world."""
     async def run(world: World, harness: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
+        before(world)
         with TemporaryDirectory() as folder, git_https_remote(folder=Path(folder) / "remote", refusal=refusal) as github:
-            world.github.push_urls["alpha"] = f"{github.origin}/acme/alpha.git"
+            world.github.push_urls["alpha"] = f"{github.origin}/{path}"
             return [await _ask_and_call(world, harness)]
     return run
 
@@ -104,6 +110,44 @@ def _pr_refused(status: int, message: str) -> Callable[[World, str, pytest.Monke
         world.github.denied["alpha"] = (status, message)
         return [await _ask_and_call(world, harness)]
     return run
+
+
+def _pr_read_refused(status: int, message: str) -> Callable[[World, str, pytest.MonkeyPatch], Awaitable[list[str]]]:
+    async def run(world: World, harness: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        world.github.denied_reads["alpha"] = (status, message)
+        return [await _ask_and_call(world, harness)]
+    return run
+
+
+def _stored(fields: dict | None) -> Callable[[World, str, pytest.MonkeyPatch], Awaitable[list[str]]]:
+    """The Project's connection ``work`` as Connect Apps and Data saves it: None when it is gone."""
+    async def run(world: World, harness: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        world.github.stored["work"] = fields
+        return [await _ask_and_call(world, harness)]
+    return run
+
+
+async def _not_github(world: World, harness: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """``alpha`` is on a self-hosted Git server, and the user's only GitHub connection is for github.com."""
+    move_repository(world, "alpha", "https://git.acme.com/acme/alpha.git")
+    world.github.accounts = ["work"]
+    return [await _ask_and_call(world, harness)]
+
+
+async def _managed_rules_only(world: World, harness: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """No connection, in a launch whose organization's managed Claude Code settings drop the ask rules."""
+    set_connections(world)
+    scope = launch(world, "build-1", harness=harness)
+    managed_settings(world, scope, "build-1", settings={"allowManagedPermissionRulesOnly": True})
+    return [await _ask_and_call(world, harness, scope=scope)]
+
+
+def _cant_push(world: World) -> None:
+    world.github.can_push["alpha"] = False
+
+
+def _signed_out(world: World) -> None:
+    world.github.repository_refused["alpha"] = (401, "Bad credentials")
 
 
 async def _allow(world: World, harness: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -167,7 +211,18 @@ BLOCKED: dict[str, Callable[[World, str, pytest.MonkeyPatch], Awaitable[list[str
         "refusing to allow an OAuth App to create or update workflow .github/workflows/ci.yml without workflow scope"),
     "pr_permission_missing": _pr_refused(403, "Resource not accessible by personal access token"),
     "pr_scope_missing": _pr_refused(404, "Not Found"),
+    "pr_unknown_refusal": _pr_refused(403, "Organization policy forbids it."),
+    "pr_read_permission_missing": _pr_read_refused(403, "Resource not accessible by personal access token"),
+    "pr_read_scope_missing": _pr_read_refused(404, "Not Found"),
     "read_with_no_connection": _read("acme/alpha"),
+    "archived_in_the_name": _refusing_remote(Refusal(status=403), path="acme/archived-docs.git"),
+    "deleted_connection": _stored(None),
+    "needs_reconnect": _stored({"access_token": "work-fixture", "status": "needs_reconnect"}),
+    "not_github": _not_github,
+    "push_permission_false": _refusing_remote(
+        Refusal(status=403, text="Permission to acme/alpha.git denied to octocat."), before=_cant_push),
+    "repository_read_signed_out": _refusing_remote(Refusal(status=401), before=_signed_out),
+    "managed_rules_only": _managed_rules_only,
 }
 CASES = {
     **BLOCKED,
@@ -192,9 +247,12 @@ CASES = {
 
 async def run_case(world: World, case: str, harness: str, monkeypatch: pytest.MonkeyPatch) -> AccessRun:
     results = await CASES[case](world, harness, monkeypatch)
+    rows = asks(world)
     return AccessRun(
         case=case, harness=harness, results=[result.splitlines()[0].rstrip() for result in results],
-        asks=[f"{row.state} {row.decision}" for row in asks(world)],
+        asks=[f"{row.state} {row.decision}" for row in rows],
+        failures=[f"{failure['missing']}: {failure['reason'].splitlines()[0].rstrip()}" for row in rows
+                  if (failure := (row.draft_pr or {}).get("failure")) is not None],
         pushes=len(world.github.pushes), posts=len(world.github.posted),
     )
 

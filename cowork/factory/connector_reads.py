@@ -30,7 +30,12 @@ class FactoryConnectorRefusal(Exception):
 
 class GitHubConnectionMissing(FactoryConnectorRefusal):
     """The Project holds the repository but settles on no GitHub account for it. The user picks one in Project
-    settings."""
+    settings, or keeps one of the repository's entries when ``twice``: the Project holds it more than once, under
+    different GitHub hosts or accounts."""
+
+    def __init__(self, text: str, *, twice: bool = False) -> None:
+        super().__init__(text)
+        self.twice = twice
 
 
 LINEAR_CONNECTION_MISSING = (
@@ -164,8 +169,9 @@ class ProjectGitHubScope:
             raise FactoryConnectorRefusal("out_of_scope")
         bindings = {(row.origin, self.connection(target=row)) for row in targets}
         if len(bindings) > 1:
-            raise FactoryConnectorRefusal(
-                f"connection_ambiguous: {repo} matches multiple GitHub hosts or accounts in Project settings"
+            raise GitHubConnectionMissing(
+                f"connection_ambiguous: {repo} matches multiple GitHub hosts or accounts in Project settings",
+                twice=True,
             )
         _, connection = next(iter(bindings))
         return targets[0], connection

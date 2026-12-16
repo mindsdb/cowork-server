@@ -62,7 +62,11 @@ _LOG_KEYS = frozenset({
     "managed_settings.settings", "managed_settings.settings_truncated", "tool_name", "tool_use_id", "success",
     "mcp_server_scope",
 })
-_SETTINGS = ("disableSideloadFlags", "allowManagedHooksOnly", "disableAllHooks", "allowManagedModsOnly")
+#: The managed Claude Code setting under which Claude Code ignores the ask, allow and deny rules a launch passes with
+#: ``--settings``, Cowork's ask before each ``git push`` included (``draft_pr_access.ask_rules_dropped``).
+MANAGED_RULES_ONLY = "allowManagedPermissionRulesOnly"
+_SETTINGS = ("disableSideloadFlags", "allowManagedHooksOnly", "disableAllHooks", "allowManagedModsOnly",
+             MANAGED_RULES_ONLY)
 FACTORY_INLINE_PLUGIN = f"{FACTORY_PLUGIN_NAME}@inline"
 _BUILTIN_AGENTS = frozenset({
     "Explore", "Plan", "general-purpose", "claude", "statusline-setup", "claude-code-guide", "web-fetch",
