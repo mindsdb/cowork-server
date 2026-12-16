@@ -21,7 +21,7 @@ from cowork.coding.project_models import CodeProject, SourceContextRequest, sele
 from cowork.coding.work_discovery import DeveloperItemNotFound
 from cowork.coding.workspace import WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory.connector_reads import _team_issue
+from cowork.factory.connector_reads import team_issue
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     WorkItemCommentAdded, WorkItemCommentAddedData, WorkItemDeleted, WorkItemDeletedData,
@@ -113,7 +113,7 @@ def _look_up_in_a_daemon_thread(
 def ticket_source(*, db_uri: str, project_id: str, ticket_refs: list[str]) -> SourceLink | None:
     """The Linear issue that the first of ``ticket_refs`` Linear names in the Project's team, read through the
     Project's selected Linear connection outside any write. The canonical connector reader reads only the bound
-    team's issues (``cowork.factory.connector_reads._team_issue``), so a word with another team's prefix costs no
+    team's issues (``cowork.factory.connector_reads.team_issue``), so a word with another team's prefix costs no
     network call, and a Project with no team bound looks nothing up.
 
     None when the Project has no Linear team, no word is that team's, Linear names none of them, the read fails or
@@ -122,7 +122,7 @@ def ticket_source(*, db_uri: str, project_id: str, ticket_refs: list[str]) -> So
     try:
         project, team = connector_read_scope(db_uri=db_uri, project_id=project_id)
         connection = selected_linear_connection(project.connections)
-        candidates = [ref for ref in ticket_refs if _team_issue(identifier=ref, team=team)]
+        candidates = [ref for ref in ticket_refs if team_issue(identifier=ref, team=team)]
         if team is None or connection is None or not candidates:
             return None
         return _look_up_in_a_daemon_thread(project=project, team=team, connection=connection, ticket_refs=candidates)
