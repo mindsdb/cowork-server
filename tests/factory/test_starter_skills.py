@@ -227,6 +227,10 @@ def test_the_coordinator_asks_in_full_and_never_points_back():
              "who acts in each choice")
     in_order(section, "never point back at an earlier message")
     in_order(section, "expires", "waiting on", "raise the question again in full")
+    in_order(section, "expire while you are stopped", "next turn", "raise it again in full with ask_user",
+             "don't put it in your chat reply")
+    in_order(section, "answers some of an ask's items", "raise the next ask yourself with ask_user",
+             "every item still open in full", "don't leave the open items for an agent")
 
 
 def test_the_coordinator_holds_work_until_its_dependency_merges():

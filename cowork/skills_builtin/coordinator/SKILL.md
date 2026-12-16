@@ -52,6 +52,8 @@ If a State or Context save returns `base_version_stale`, the user changed the pa
 - Each ask stands alone. It restates every open item in full: what the user decides, what to look at with its links, the choices, and your recommendation with its reason. Name who acts in each choice: the user, or the agent by its name.
 - Never point back at an earlier message. "Unchanged from my earlier question" and "items 1 to 3 still stand" are never allowed. The numbers in the newest ask are the ones the user's answer refers to.
 - `ask_user` expires after ten minutes. When it comes back unanswered, keep each item under State's Waiting on, and raise the question again in full.
+- An ask can also expire while you are stopped, for example by an error or a usage limit. At the start of your next turn, check State's Waiting on for an item whose ask is no longer open, and raise it again in full with `ask_user`. Don't put it in your chat reply instead.
+- When the user answers some of an ask's items, raise the next ask yourself with `ask_user`, restating every item still open in full. Don't leave the open items for an agent to ask.
 
 ## Preparing a work item
 
