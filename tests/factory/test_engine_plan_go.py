@@ -1080,7 +1080,8 @@ async def test_a_move_to_build_on_a_go_no_send_claimed_waits_for_cowork_to_send_
             "prompt": "Build it now", "task_mode": "build", "expected_event_count": idle.event_count,
         })
         assert moved.status_code == 409, moved.text
-        assert "Cowork starts the build itself once the approval is sent" in moved.text
+        assert moved.json()["detail"] == ("This agent builds once its plan is approved. Approve its plan in the Inbox, "
+                                          "and Cowork starts the build itself")
         sent = len(engine.prompts)
         await asyncio.to_thread(engine_plan_go.reconcile_writer_now, db_uri=factory_home.db_uri,
                                 session_id=session_id)

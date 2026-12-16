@@ -102,6 +102,7 @@ class SkillSourceAssignmentsRequest(BaseModel):
 
 
 class SkillResolution(BaseModel):
+    factory_bundle_digest: str | None = Field(default=None, exclude=True)
     items: list[ResolvedSkill] = Field(default_factory=list)
     roots: list[str] = Field(default_factory=list)
     developer_instructions: str = ""

@@ -20,10 +20,10 @@ from cowork.factory.branch_worktrees import WorktreeHeld, release_in_transaction
 from cowork.factory.contract import GoCheckAnswer, GoCheckRequest
 from cowork.factory.go_records import GoPick, engine_go_holds, engine_task_mode
 from cowork.factory.launches import (
-    GoRefused, PermissionChanged, TeamSourcesUnreadable, approved_launch, checked_skill_graph, dependency_layers, fail_launch,
+    GoRefused, PermissionChanged, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     reinstall_mcp_shim_if_missing, skill_refusal_headers, use_go_in_transaction,
 )
-from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactoryWorktree
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation, FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.project_extra_folders import go_extra_folders
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction
@@ -74,15 +74,19 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
         harness_version = None
     answer = None
 
-    def bind() -> None:
+    def bind(bundle_digest: str | None) -> None:
         nonlocal answer
         # The coding store already holds the first prompt. The background engine
         # starts only after this callback returns, and its adapter waits for the writer.
         with write_transaction(db_uri=db_uri) as session:
             issued = use_go_in_transaction(
                 session=session, request=request.model_copy(update={"harness_version": harness_version}), memory_md="",
-                extra_folders=[], engine_start_line=start_line,
+                extra_folders=[], library_folders=[], engine_start_line=start_line,
             )
+            if isinstance(issued, GoCheckAnswer):
+                if bundle_digest is None:
+                    raise GoRefused(status_code=409, detail="skill_unavailable")
+                session.get_one(FactoryEventRow, issued.launch_seq).skill_bundle_digest = bundle_digest
             check_deadline()
         if not isinstance(issued, GoCheckAnswer):
             # A first agent's refusal committed its write above: its ask closed,
@@ -113,6 +117,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
                 skill_layers = dependency_layers(session=session, project_id=item.project_id)
                 graph = checked_skill_graph(work_kind=item.work_kind, flow_agent=pick.flow_agent,
                                             layers=skill_layers, harness="codex_engine")
+                check_skill_warnings(graph, request.skill_warning_revision)
             except SkillUnavailable as error:
                 log_skill_unavailable(error=error, session_id=session_id)
                 raise GoRefused(status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error)) from error

@@ -8,12 +8,10 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.exc import OperationalError
 
-from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import library_watcher
 from cowork.factory.library import get_page, write_page
 from cowork.factory.library_action_contracts import LibraryActionRequest
 from cowork.factory.library_actions import apply_action, undo_action
-from cowork.factory.lineage import run_factory_migrations
 
 
 async def _until(check, *, timeout=5):
@@ -34,17 +32,6 @@ async def _running(*, home):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
-
-
-@pytest.fixture
-def watched_home(factory_home, monkeypatch):
-    memory = factory_home.home / "memory"
-    memory.mkdir()
-    monkeypatch.setenv("COWORK_MEMORY_DIR", str(memory))
-    monkeypatch.setenv("COWORK_FACTORY_OWNER_USER_ID", "owner")
-    get_app_settings.cache_clear()
-    run_factory_migrations(db_uri=factory_home.db_uri)
-    return factory_home
 
 
 def _page(*, home, project="alpha", kind="findings"):
@@ -165,7 +152,7 @@ async def test_only_over_limit_project_stops_once_memory_stays_live_and_restart_
         await _until(lambda: len(watcher.entries.get(path.parent, ())) == 2)
         assert library_watcher.watcher_status(db_uri=home.db_uri, owner="owner", project_id="alpha") is None
         (path.parent / ".second").touch()
-        await _until(lambda: path.parent not in watcher.roots and "alpha" in watcher.stops)
+        await _until(lambda: path.parent not in watcher.roots and path.parent in watcher.stops)
         status = library_watcher.watcher_status(db_uri=home.db_uri, owner="owner", project_id="alpha")
         assert status and (status.entries, status.largest_folder) == (3, "findings")
         assert library_watcher.watcher_status(db_uri=home.db_uri, owner="another", project_id="alpha") is None
@@ -294,7 +281,7 @@ def test_missing_notifications_recover_registered_edits_and_direct_counts(watche
         watcher._audit(now=10)
     (path.parent / "another").touch()
     watcher._audit(now=31)
-    assert watcher.stops["alpha"].entries == 3
+    assert watcher.stops[path.parent].status.entries == 3
 
 
 def test_transient_open_retries_the_registered_file_and_terminal_refusals_stay_quiet(watched_home, monkeypatch):
@@ -321,11 +308,13 @@ def test_transient_open_retries_the_registered_file_and_terminal_refusals_stay_q
     assert path not in watcher.retry_files
 
 
-def test_registration_wakes_only_its_store_and_skips_stopped_projects(watched_home, monkeypatch):
+def test_registration_wakes_only_its_store_and_skips_stopped_folders(watched_home, monkeypatch):
     home = watched_home
     _, path = _page(home=home)
     watcher = _configured(home=home, monkeypatch=monkeypatch)
-    watcher.stops["alpha"] = library_watcher.WatcherStopStatus(entries=10_001, largest_folder="findings")
+    watcher.stops[path.parent] = library_watcher.StoppedFolder(
+        project_id="alpha", status=library_watcher.WatcherStopStatus(entries=10_001, largest_folder="findings"),
+    )
     other = library_watcher.LibraryWatcher(db_uri="sqlite:///" + str(home.home / "other.db"))
     monkeypatch.setitem(library_watcher._active, home.db_uri, watcher)
     monkeypatch.setitem(library_watcher._active, other.db_uri, other)
@@ -413,3 +402,77 @@ def test_configured_library_and_adopted_project_may_have_a_backslash(watched_hom
     watcher._process(changes={(library_watcher.Change.modified, str(path)), (library_watcher.Change.added, str(slot))})
     assert len(_versions(home=home, page_id=page)) == 2
     assert home.rows(sql="SELECT slot,version FROM factory_memory_slot_versions") == [("rules", 1)]
+
+
+def test_discovery_reads_each_pages_project_and_waits_for_a_page_folder_gone_from_a_projects_own_folder(
+    watched_home, factory_work_item_project, tmp_path,
+):
+    import shutil
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from cowork.factory.models import FactoryProjectLibraryFolder
+    from cowork.factory.write_path import write_transaction
+
+    home = watched_home
+    own = tmp_path / "Team notes"
+    own.mkdir()
+    with write_transaction(db_uri=home.db_uri) as session:
+        session.add(FactoryProjectLibraryFolder(
+            project_id=UUID(factory_work_item_project), owner_user_id="owner", folder=str(own),
+            saved_at=datetime.now(UTC),
+        ))
+    store_page, store_path = _page(home=home)
+    own_page, _ = _page(home=home, project=factory_work_item_project)
+    ((relative,),) = home.rows(sql="SELECT path FROM library_pages WHERE page_id=?", parameters=(own_page,))
+    own_path = own / relative
+    assert own_path.read_text() == "original"
+    # A git switch to a branch without the folder takes it away for a while.
+    shutil.rmtree(own_path.parent)
+
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    page_folders, _ = watcher._discover()
+
+    assert watcher.pages == {store_path: store_page, own_path: own_page}
+    assert watcher.page_projects == {store_path: "alpha", own_path: factory_work_item_project}
+    assert page_folders == {store_path.parent}
+    assert watcher.missing_page_folders == {own_path.parent}
+    # The project with its own folder gets no kind folders in the store's Library folder.
+    assert {folder.project_id for folder in watcher.folders.values()} == {"alpha", factory_work_item_project}
+    assert [path for path, folder in watcher.folders.items() if folder.project_id == factory_work_item_project] == [
+        own_path.parent,
+    ]
+    own_path.parent.mkdir()
+    assert watcher._page_folder_exists(folder=own_path.parent)
+
+
+def test_a_publish_into_a_projects_own_folder_wakes_the_watch_only_for_a_page_it_does_not_know(
+    watched_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """A publish into a folder the watch already watches, for a page it
+    already registered, leaves the watch as it is."""
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from cowork.factory.models import FactoryProjectLibraryFolder
+    from cowork.factory.write_path import write_transaction
+
+    home = watched_home
+    own = tmp_path / "Team notes"
+    own.mkdir()
+    with write_transaction(db_uri=home.db_uri) as session:
+        session.add(FactoryProjectLibraryFolder(
+            project_id=UUID(factory_work_item_project), owner_user_id="owner", folder=str(own),
+            saved_at=datetime.now(UTC),
+        ))
+    own_page, _ = _page(home=home, project=factory_work_item_project)
+    ((relative,),) = home.rows(sql="SELECT path FROM library_pages WHERE page_id=?", parameters=(own_page,))
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    monkeypatch.setitem(library_watcher._active, home.db_uri, watcher)
+    assert watcher.pages[own / relative] == own_page
+
+    watcher.refresh.clear()
+    library_watcher.refresh_watch_targets(db_uri=home.db_uri, path=own / relative)
+    assert not watcher.refresh.is_set()
+    library_watcher.refresh_watch_targets(db_uri=home.db_uri, path=own / "findings" / "new.md")
+    assert watcher.refresh.is_set()

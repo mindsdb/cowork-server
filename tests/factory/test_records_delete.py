@@ -1479,19 +1479,21 @@ def test_a_start_applies_a_quarantine_buckets_marker_on_the_buckets_own_store_an
     assert read_session_record(db_uri=linked.db_uri, session_id="build") is not None
 
 
-def test_another_stores_marker_removes_its_claude_code_agents_snapshots_from_its_own_code_root(
-    store, factory_work_item_project, coding_root,
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab", "anton"])
+def test_another_stores_marker_removes_its_agents_snapshots_from_its_own_code_root(
+    store, factory_work_item_project, coding_root, harness,
 ):
-    """A Claude Code agent's skills sit in its own store's Code root. An organization's ended agent keeps no
+    """A Factory agent's skills sit in its own store's Code root. An organization's ended agent keeps no
     launch, and no process serves a quarantine bucket again, so its live agent never relaunches, and both lose
     their snapshots there. The organization's live agent keeps its own, and the served store's folder, which
     holds snapshots of the same ids, is left alone."""
     org = _other_store(home=store.home / "orgs" / "org-a", app_chain=True)
     bucket = _other_store(home=store.home / "orgs" / "_unresolved-x", app_chain=True)
-    _ended(store=org, project=factory_work_item_project, session_id="ended")
+    _ended(store=org, project=factory_work_item_project, session_id="ended", harness=harness)
     for other, session_id in ((org, "live"), (bucket, "bucket-live")):
         launch_without_item(store=other, project=factory_work_item_project, session_id=session_id, work_item_id=None,
-                            harness="claude_code", at=_at(0))
+                            harness=harness, at=_at(0))
+    _stopped(store=org, session_id="live")
     snapshots = {
         (root, session_id): root / "skill-library" / "snapshots" / session_id / "start-work" / "SKILL.md"
         for root in (org.home / "coding", bucket.home / "coding", coding_root)
@@ -1759,7 +1761,8 @@ def test_what_a_cut_off_copy_left_goes_at_the_next_start(store, factory_work_ite
     dispose_engines()
     connection = bucket.connect()
     try:
-        connection.execute("UPDATE alembic_version_factory SET version_num = 'ffffffffffff'")
+        connection.execute("DELETE FROM alembic_version_factory")
+        connection.execute("INSERT INTO alembic_version_factory (version_num) VALUES ('ffffffffffff')")
         connection.commit()
     finally:
         connection.close()
@@ -1807,7 +1810,8 @@ def test_a_store_that_waits_for_its_own_start_keeps_its_marker_and_logs_the_defe
     if waits == "bucket_from_a_newer_build":
         connection = bucket.connect()
         try:
-            connection.execute("UPDATE alembic_version_factory SET version_num = 'ffffffffffff'")
+            connection.execute("DELETE FROM alembic_version_factory")
+            connection.execute("INSERT INTO alembic_version_factory (version_num) VALUES ('ffffffffffff')")
             connection.commit()
         finally:
             connection.close()

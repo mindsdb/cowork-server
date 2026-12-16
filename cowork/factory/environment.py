@@ -3,6 +3,8 @@ owner."""
 
 from __future__ import annotations
 
+import os
+
 from fastapi import HTTPException
 
 from cowork.common.launch_environment import launch_value
@@ -35,5 +37,13 @@ def factory_desktop_owner() -> str | None:
 
 def process_quarantine_bucket() -> str | None:
     """The folder name of the quarantine bucket the desktop process that spawned this sidecar makes, which that
-    process can serve again (``PROCESS_QUARANTINE_BUCKET_ENV``). None when the variable is unset or empty."""
-    return launch_value(PROCESS_QUARANTINE_BUCKET_ENV) or None
+    process can serve again (``PROCESS_QUARANTINE_BUCKET_ENV``). None when the variable is unset or empty, or holds
+    anything but one folder name. ``.`` and ``..`` pass, since ``basename`` leaves them as they are; that is harmless,
+    since each caller compares the value with the name of a folder ``iterdir`` listed, and ``iterdir`` never lists
+    ``.`` or ``..``."""
+    value = launch_value(PROCESS_QUARANTINE_BUCKET_ENV) or None
+    # A bucket's folder name is one name, which ``basename`` never changes, and each caller compares the value with a
+    # folder's name, which a value it would change never equals, so None answers the same. It is here because Snyk
+    # counts a returned path leaf as a sanitizer.
+    name = os.path.basename(value) if value else None
+    return name if name == value else None

@@ -32,6 +32,7 @@ from collections.abc import Collection
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict
 from urllib.parse import quote
@@ -114,7 +115,7 @@ from cowork.factory.session_launches import (
     last_launch_state_in_transaction,
     taken_launch_names,
 )
-from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
+from cowork.factory.standards import desktop_library_folders, effective_memory_folder, launch_standards, with_standards
 from cowork.factory.start_box import (
     NotStarted,
     coordinator_proposal_starts,
@@ -329,11 +330,74 @@ def checked_skill_graph(*, work_kind: WorkKind | None, flow_agent: FlowAgent, la
     return graph
 
 
+def check_skill_warnings(graph: FactorySkillGraph, acknowledged: str | None) -> None:
+    if graph.preview.warning_revision is not None and graph.preview.warning_revision != acknowledged:
+        raise GoRefused(status_code=409, detail="skill_warnings_changed")
+
+
+def hosted_skill_names(bundle: SkillBundle, *, harness: Harness, plugin_enabled: bool | None) -> set[str]:
+    if harness == "claude_code" and plugin_enabled is False:
+        return set()
+    return {entry.name for entry in bundle.skills}
+
+
+def _hosted_start_lines(
+    *, line: str, proposal: Proposal | None, harness: Harness, work_kind: WorkKind | None, flow_agent: FlowAgent,
+    role: str, names: set[str], locked: bool,
+) -> tuple[str, str | None]:
+    """Render the recorded generated head. A user-edited head and everything after the head stay as approved."""
+    head = (proposal.start_line_heads or {}).get(harness) if proposal is not None else None
+    if harness == "codex_tab" and flow_agent == "coordinator" and proposal is not None:
+        head = proposal.start_line
+    render = partial(launch_skills_instruction, flow_agent=flow_agent, role=role, work_kind=work_kind,
+                     harness=harness, namespace_skill=not locked, generated_head=head)
+    if harness != "claude_code":
+        return render(line=line, available_names=names), None
+    if not head or not line.startswith(head):
+        return line, None
+    suffix = line[len(head):]
+    primary = render(line=head, available_names=names)
+    without = render(line=head, available_names=()) if names else primary
+    return primary + suffix, without + suffix if without != primary else None
+
+
+def hosted_prompt_memory(
+    *, session: Session, memory: str, harness: Harness, item: WorkItem | None, flow_agent: FlowAgent,
+    part_label: str | None, role: str | None, role_available: bool, locked: bool,
+) -> tuple[str, str | None]:
+    """The launch frame and shared memory, plus Claude's alternative if desktop omits the selected skill."""
+    memory = with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent)
+    if harness != "claude_code" or item is None or flow_agent == "coordinator":
+        return memory, None
+    frame = partial(agent_frame, item=item, flow_agent=flow_agent, harness="claude_code", part_label=part_label,
+                    skill_slug=role, namespace_skill=not locked)
+    without = with_frame(frame(skill_available=False), memory)
+    if not role_available:
+        return without, None
+    return with_frame(frame(skill_available=True), memory), without
+
+
+def check_skill_delivery(bundle: SkillBundle, *, harness: Harness, paging: bool) -> int | None:
+    if harness == "codex_tab":
+        for skill in bundle.skills:
+            if skill.skipped_files:
+                raise GoRefused(status_code=409, detail="skill_files_unsupported",
+                                headers={ERROR_SKILL_HEADER: quote(skill.name, safe="")})
+    if len(bundle.skills) <= PLUGIN_SKILLS_MAX:
+        return None
+    if not paging:
+        raise GoRefused(status_code=409, detail="skill_paging_required")
+    return PLUGIN_SKILLS_MAX
+
+
 def resolve_plugin_skills(
     *, runtime: SkillRuntimeResolver, session_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
     layers: SkillLayers, harness: Harness = "claude_code", namespace_requires: bool = False,
+    go: GoCheckRequest | None = None,
 ) -> list[PluginSkill]:
     graph = checked_skill_graph(work_kind=work_kind, flow_agent=flow_agent, layers=layers, harness=harness)
+    if go is not None:
+        check_skill_warnings(graph, go.skill_warning_revision)
     runtime.resolve(session_id, None, factory_graph=graph)
     try:
         return bundle_plugin_skills(snapshot=runtime.snapshots / session_id, bundle=runtime.factory_bundle(session_id),
@@ -346,11 +410,12 @@ def resolve_plugin_skills(
 def launch_plugin_skills(
     *, session: Session, session_id: str, project_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
     harness: Harness = "claude_code", namespace_requires: bool = False,
+    go: GoCheckRequest | None = None,
 ) -> list[PluginSkill]:
     return resolve_plugin_skills(
         runtime=hosted_skill_runtime(), session_id=session_id, work_kind=work_kind, flow_agent=flow_agent,
         layers=dependency_layers(session=session, project_id=project_id), harness=harness,
-        namespace_requires=namespace_requires,
+        namespace_requires=namespace_requires, go=go,
     )
 
 
@@ -358,15 +423,18 @@ def dependency_layers(*, session: Session, project_id: str) -> SkillLayers:
     layers = factory_skill_layers(session=session, project_id=project_id)
     if tenant_scope_required() or layers.project_name is None:
         return layers
-    try:
-        catalog = desktop_skill_library().list()
-    except (OSError, ValueError) as error:
-        if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
-            raise
-        raise TeamSourcesUnreadable("The team's skill sources could not be read") from error
-    disabled = frozenset(skill.name for skill in catalog.items if skill.kind == "skill"
+
+    def disabled_team_names() -> frozenset[str]:
+        try:
+            catalog = desktop_skill_library().list()
+        except (OSError, ValueError) as error:
+            if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
+                raise
+            raise TeamSourcesUnreadable("The team's skill sources could not be read") from error
+        return frozenset(skill.name for skill in catalog.items if skill.kind == "skill"
                          and project_id not in skill.enabled_project_ids)
-    return replace(layers, disabled_team_names=disabled)
+
+    return replace(layers, disabled_team_names=disabled_team_names)
 
 
 class RelaunchSkills(NamedTuple):
@@ -802,20 +870,22 @@ class GoWrite(NamedTuple):
 
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
-    auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
+    library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
     engine_start_line: str | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write (``go_write_in_transaction``) for a caller that publishes no project pages: a Codex
-    engine session's go, which ``approved_launch`` never lets launch the coordinator, so it creates none."""
+    engine session's go or an Anton agent's, which ``approved_launch`` never lets launch the coordinator, so it creates
+    none."""
     return go_write_in_transaction(
         session=session, request=request, memory_md=memory_md, extra_folders=extra_folders,
-        auto_memory_directory=auto_memory_directory, released_asks=released_asks, engine_start_line=engine_start_line,
+        library_folders=library_folders, auto_memory_directory=auto_memory_directory, released_asks=released_asks,
+        engine_start_line=engine_start_line,
     ).answer
 
 
 def go_write_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
-    auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
+    library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
     engine_start_line: str | None = None, rollback: ExitStack | None = None,
 ) -> GoWrite:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
@@ -825,7 +895,9 @@ def go_write_in_transaction(
     (``library.create_project_pages_in_transaction``), so a refusal later in this write takes them back with it.
 
     ``auto_memory_directory`` is the Claude Code memory folder the caller read and checked before the write
-    (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none."""
+    (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none.
+    ``library_folders`` are every saved Library folder on this desktop, which the caller read before the write
+    (``standards.desktop_library_folders``); a Codex engine session's caller and an Anton agent's pass none."""
     row, pick, work_item = approved_launch(session=session, request=request)
     proposal = proposal_of(row=row)
     if pick.flow_agent == "coordinator" and row.note_continuation is None:
@@ -896,8 +968,9 @@ def go_write_in_transaction(
         if not deliver_skills:
             # A plain folder gets no Codex copies. A missing skill or cycle still refuses the go.
             try:
-                checked_skill_graph(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
+                graph = checked_skill_graph(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
                                    layers=dependency_layers(session=session, project_id=row.project_id), harness=pick.harness)
+                check_skill_warnings(graph, request.skill_warning_revision)
             except TeamSourcesUnreadable as error:
                 raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
             except SkillUnavailable as error:
@@ -909,7 +982,7 @@ def go_write_in_transaction(
             plugin_skills = launch_plugin_skills(
                 session=session, session_id=request.session_id, project_id=row.project_id,
                 work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
-                harness=pick.harness, namespace_requires=pick.harness == "claude_code" and not locked,
+                harness=pick.harness, namespace_requires=pick.harness == "claude_code" and not locked, go=request,
             )
         except SkillUnavailable as error:
             # Raised inside the write, so the go stays unused for a click once the skill is fixed.
@@ -921,6 +994,7 @@ def go_write_in_transaction(
             raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
     role = AGENT_SKILLS[pick.flow_agent]
     next_offset = None
+    start_line_without_plugin = None
     start_line = engine_start_line or row.go_start_line
     role_available = True
     bundle_digest = ""
@@ -929,20 +1003,12 @@ def go_write_in_transaction(
             rollback.callback(hosted_skill_runtime().cleanup, request.session_id)
         manifest, bundle_digest = pinned_manifest(hosted_skill_runtime().snapshots / request.session_id)
         role = manifest.agent_skill or role
-        names = {entry.name for entry in manifest.skills}
-        if pick.harness == "claude_code" and plugin_enabled is False:
-            names.clear()
+        names = hosted_skill_names(manifest, harness=pick.harness, plugin_enabled=plugin_enabled)
         role_available = role in names
-        next_offset = PLUGIN_SKILLS_MAX if len(manifest.skills) > PLUGIN_SKILLS_MAX else None
-        generated_head = None
-        if proposal is not None:
-            generated_head = (proposal.start_line_heads or {}).get(pick.harness)
-            if pick.flow_agent == "coordinator":
-                generated_head = proposal.start_line
-        start_line = launch_skills_instruction(
-            line=start_line, role=role, work_kind=work_item.work_kind if work_item else None,
-            flow_agent=pick.flow_agent, harness=pick.harness, generated_head=generated_head,
-            namespace_skill=not locked, available_names=names,
+        next_offset = check_skill_delivery(manifest, harness=pick.harness, paging=request.skill_paging)
+        start_line, start_line_without_plugin = _hosted_start_lines(
+            line=start_line, proposal=proposal, harness=pick.harness, work_kind=work_item.work_kind if work_item else None,
+            flow_agent=pick.flow_agent, role=role, names=names, locked=locked,
         )
     row.go_start_line = start_line
 
@@ -995,29 +1061,25 @@ def go_write_in_transaction(
 
         mark_resume_confirmed_in_transaction(session=session, owner=row.user_id, session_id=request.session_id,
                                              turn_seq=0, expected_input=row.go_start_line)
-    if pick.harness == "claude_code":
-        # The engine reads its frame when its runtime opens. A Codex tab receives the memory slots on SessionStart.
-        memory_md = with_frame(agent_frame(
-            item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
-            skill_slug=role, namespace_skill=not locked, skill_available=role_available,
-            part_label=proposal.part_label if proposal is not None else None,
-        ), memory_md)
-    # A hosted tab's memory.md takes the standards here, where the pick names the agent. A Codex engine
-    # session gets its memory and standards in its instructions (``engine_memory_instructions``).
-    answer_memory = (
-        with_standards(memory_md=memory_md, standards=launch_standards(session=session), flow_agent=pick.flow_agent)
-        if pick.harness in HOSTED_HARNESSES else memory_md
-    )
+    answer_memory = memory_md
+    memory_without_plugin = None
+    if pick.harness in HOSTED_HARNESSES:
+        answer_memory, memory_without_plugin = hosted_prompt_memory(
+            session=session, memory=memory_md, harness=pick.harness, item=work_item, flow_agent=pick.flow_agent,
+            role=role, role_available=role_available, locked=locked, part_label=proposal.part_label if proposal else None,
+        )
     return GoWrite(answer=GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         project_id=row.project_id if pick.launch_mode == "mindshub" else None,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=start_line,
-        memory_md=answer_memory,
+        memory_md=answer_memory, memory_without_plugin=memory_without_plugin,
+        start_line_without_plugin=start_line_without_plugin,
         # Codex has no memory folder setting, so only Claude Code's answer names one.
         auto_memory_directory=auto_memory_directory if pick.harness == "claude_code" else None,
-        extra_folders=extra_folders, plugin_skills=plugin_skills, plugin_skills_next=next_offset, sideload_locked=locked,
+        extra_folders=extra_folders, library_folders=library_folders, plugin_skills=plugin_skills,
+        plugin_skills_next=next_offset, sideload_locked=locked,
         factory_plugin_enabled=plugin_enabled if pick.harness == "claude_code" else None,
     ), created_page_ids=created_page_ids)
 
@@ -1048,12 +1110,14 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
     (``go_changed``), closes the go's ask and leaves a coordinator proposer its
     notice.
 
-    Prepare the shim, the memory, Claude Code's memory folder and the
-    Project's extra folders first, outside the writer lock, since the
-    folders' checks read the disk. A listed folder that fails its check
-    raises ``ExtraFolderUnavailable`` before any write, and a memory folder
-    Cowork now refuses answers None. Reading the approved bundle inside the
-    transaction keeps a failed plugin read from consuming the go.
+    Prepare the shim, the memory, Claude Code's memory folder, the
+    Project's extra folders and every saved Library folder on this desktop
+    first, outside the writer lock, since the folders' checks read the disk
+    and the Library folders come from every store. A listed folder that
+    fails its check raises ``ExtraFolderUnavailable`` before any write, and
+    a memory folder Cowork now refuses answers None. Reading the approved
+    bundle inside the transaction keeps a failed plugin read from consuming
+    the go.
     """
     if request.harness not in HOSTED_HARNESSES:
         raise GoRefused(status_code=409, detail="go_unsupported")
@@ -1068,6 +1132,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
         go_memory_folder(db_uri=db_uri, ask_id=request.ask_id) if request.harness == "claude_code" else None
     )
     extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
+    library_folders = [str(folder) for folder in desktop_library_folders(db_uri=db_uri)]
     released_asks: list[str] = []
     written: GoWrite | None = None
 
@@ -1077,7 +1142,8 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
             with write_transaction(db_uri=db_uri) as db:
                 written = go_write_in_transaction(
                     session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
-                    auto_memory_directory=auto_memory_directory, released_asks=released_asks, rollback=rollback,
+                    library_folders=library_folders, auto_memory_directory=auto_memory_directory,
+                    released_asks=released_asks, rollback=rollback,
                 )
                 if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                     raise GoRefused(status_code=503, detail="go_check_late")

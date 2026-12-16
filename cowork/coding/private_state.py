@@ -10,38 +10,33 @@ shell snapshots. Only those task paths are excepted inside a private home.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from cowork.common.paths import cowork_home
-
-# Every build kind's data home (cowork's channels.ts), and the folder the
-# installer stages server credentials in for one account.
-_DATA_HOMES = (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable", ".cowork-provision")
-# Electron's user data for every build kind. prod's is frozen to `anton`.
-_ELECTRON_PROFILES = (
-    "anton", "cowork", "MindsHub Cowork", "MindsHub Cowork (Dev)",
-    "MindsHub Cowork (Preview)", "MindsHub Cowork (Staging)",
-)
-# Where a pkg installed with nobody signed in stages server credentials for every account.
-_SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
+from cowork.common.paths import cowork_data_by_prefix, cowork_data_locations, cowork_home, shared_cowork_home
 
 
-def private_roots() -> list[Path]:
+def private_roots(*, platform: str | None = None) -> list[Path]:
     """Every folder that holds Cowork's private state, present or not.
 
-    The sandbox denies a path that does not exist yet, so a home or profile
-    another build creates while a task runs is denied from the start. Homes a
-    developer made by hand are found by prefix.
+    Cowork's data at the names every build gives it comes from
+    ``cowork_data_locations``, for ``platform``, this machine's when None. A
+    sandbox profile built for a named platform (``prepare_launch``'s
+    ``platform``) names that platform, so it denies the folders that
+    platform keeps Cowork's data in whatever machine builds it. The sandbox
+    denies a path that does not exist yet, so a home or profile another
+    build creates while a task runs is denied from the start. Homes a
+    developer made by hand are found by prefix (``cowork_data_by_prefix``).
+    A second account's sidecar runs on its own root inside the desktop's
+    shared home, which holds the other accounts' data, so the shared home
+    desktop main names (``shared_cowork_home``) is private too, wherever a
+    developer put it.
     """
-    user = Path.home()
-    support = user / "Library" / "Application Support"
-    # ~/.anton/.env holds the CLI's provider keys.
-    roots = [cowork_home(), user / ".anton", _SYSTEM_PROVISION]
-    roots += [user / name for name in _DATA_HOMES]
-    roots += [support / name for name in _ELECTRON_PROFILES]
-    roots += sorted(user.glob(".cowork*"))
-    roots += sorted(support.glob("MindsHub Cowork*")) if support.is_dir() else []
+    platform = platform or sys.platform
+    shared = shared_cowork_home()
+    roots = [cowork_home(), *([] if shared is None else [shared])]
+    roots += [*cowork_data_locations(platform=platform), *cowork_data_by_prefix(platform=platform)]
     return list(dict.fromkeys(_real(root) for root in roots))
 
 

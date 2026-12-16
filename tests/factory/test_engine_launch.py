@@ -529,6 +529,51 @@ async def test_an_engine_agent_resolves_its_skills_through_the_layers(api, body,
     assert "start-work" in engine.configs[0].factory_skill_names
 
 
+@pytest.mark.parametrize("damage", ["missing", "manifest", "skill_file", "task_roots"])
+async def test_engine_reopen_and_agent_page_refuse_a_damaged_confirmed_pin(
+    api, body, local_engine, factory_home, monkeypatch, damage,
+):
+    from cowork.coding.skill_layers import pinned_manifest
+    from cowork.factory.skill_layer_contract import FACTORY_SESSION_SKILLS_PATH
+    from cowork.factory.models import FactoryEventRow
+
+    service, engine = local_engine
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True)
+    monkeypatch.setattr(launches, "desktop_coding_root", lambda: service.store.root)
+    sid = str(uuid4())
+    async with api as client:
+        receipt = await _start(client=client, body=body)
+        await _prepare(client=client, receipt=receipt, session_id=sid)
+        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt=receipt, session_id=sid))
+        assert launched.status_code == 200, launched.text
+        task = await asyncio.to_thread(wait_for_status, service, sid, SessionStatus.completed)
+        snapshot = service.skill_runtime.snapshots / sid
+        bundle, digest = pinned_manifest(snapshot)
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert db.get(FactoryEventRow, launched.json()["launch_seq"]).skill_bundle_digest == digest
+        url = FACTORY_SESSION_SKILLS_PATH.format(session_id=sid)
+        response = await client.get(url, headers=BEARER)
+        assert [item["name"] for item in response.json()["skills"]] == [item.name for item in bundle.skills]
+
+        service.runtimes.close_session(sid)
+        before = len(engine.configs)
+        if damage == "task_roots":
+            task.skill_roots = [str(snapshot.parent)]
+        elif damage == "missing":
+            shutil.rmtree(snapshot)
+        elif damage == "manifest":
+            with (snapshot / "bundle.json").open("ab") as f:
+                f.write(b" ")
+        else:
+            (snapshot / bundle.skills[0].name / "SKILL.md").write_text("edited role")
+        if damage != "task_roots":
+            refused = await client.get(url, headers=BEARER)
+            assert (refused.status_code, refused.json()) == (409, {"detail": "skill_unavailable"})
+        with pytest.raises((ValueError, FileNotFoundError)):
+            await asyncio.to_thread(service.runtimes.open, task, CREDS)
+        assert len(engine.configs) == before
+
+
 def _codex_lists(*, root: Path) -> set[str]:
     """The skills a Codex ``skills/list`` finds under ``root``: a ``SKILL.md`` without both a ``name`` and a
     ``description`` is skipped as invalid, as Codex documents."""
@@ -818,7 +863,7 @@ async def test_an_engine_start_that_fails_after_its_item_closed_keeps_the_go_ans
 
     def closing_creator(*, db_uri):
         def create_task(*, body, factory_workspace):
-            factory_workspace.before_start()
+            factory_workspace.before_start("0" * 64)
             with write_transaction(db_uri=db_uri) as db:
                 db.get(FactoryWorkItemRow, receipt["id"]).state = "dropped"
             raise RuntimeError("thread start failed")

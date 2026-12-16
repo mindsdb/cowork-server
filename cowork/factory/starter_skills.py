@@ -80,7 +80,8 @@ def launch_skills_instruction(
             return line
         return f"{generated_head} Load your Factory skills {' and '.join(names)}." + line[len(generated_head):]
     if not names:
-        return line.replace(skills_instruction(work_kind, flow_agent, harness=harness), "follow the work item's instructions", 1)
+        return line.replace(skills_instruction(work_kind, flow_agent, harness=harness),
+                            "follow the work item's instructions", 1).replace(", as start-work says.", ".", 1)
     if names == role_skill_names(work_kind, flow_agent) and namespace_skill:
         return line
     old = skills_instruction(work_kind, flow_agent, harness=harness)
@@ -107,11 +108,12 @@ def review_facts_instruction(flow_agent: FlowAgent, *, harness: "Harness") -> st
 
 
 def approval_instruction(flow_agent: FlowAgent, *, harness: "Harness") -> str:
-    """How Start work submits the saved draft on a harness, including those without the role skill."""
+    """How Start work submits its draft on a harness, including those without the role skill."""
     if flow_agent != "start_work":
         return ""
     skill = ", as start-work says" if factory_skills_reach(harness) else ""
     return (
-        ' Save the draft on the item and open its sign-off with step_done(agent_step="sign_off", summary=<draft>)'
-        f"{skill}. Omit next and end your turn. Cowork opens the next prompt when the person signs off."
+        ' Open the draft\'s sign-off with step_done(agent_step="sign_off", summary=<draft>)'
+        f"{skill}. Omit next and end your turn. Cowork adds the draft to the work item's description and opens the "
+        "next prompt when the person signs off."
     )

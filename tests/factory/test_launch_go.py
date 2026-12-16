@@ -55,6 +55,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.first_start import FactoryStartPick, first_proposal
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick, record_go
 from cowork.factory.hooks import create_hook_app
@@ -75,7 +76,7 @@ from cowork.factory.records import (
 )
 from cowork.factory.repository_memory import memory_root
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.starter_skills import starter_skill_names
+from cowork.factory.starter_skills import skills_instruction, starter_skill_names
 from cowork.factory.work_item_contracts import (
     RepositorySelection, WorkItemCreate, WorkItemPatch, short_work_item_id,
 )
@@ -85,6 +86,7 @@ from cowork.models.skill_user_setting import SkillUserSetting
 from cowork.server import create_app
 from cowork.services.skill_user_settings import stage_enabled_for_me
 from cowork.services.skills import BUILTIN_SKILLS_DIR, SkillService
+from cowork.schemas.skills import FactorySkillFields
 
 HANDOFF = app_secret.LaunchHandoff(app_secret="a" * 64, auth_token="b" * 64, window_proof="c" * 64)
 BEARER = {"Authorization": "Bearer " + HANDOFF.auth_token}
@@ -285,8 +287,10 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "work_item_id": store.work_item_id, "harness": "claude_code", "launch_mode": "own_login",
             "model": "claude-opus-5-5", "effort": "xhigh", "ultracode": True, "mode": "manual",
             "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
+            "memory_without_plugin": start_work_frame(store, skill_available=False) + answer["memory_md"].removeprefix(start_work_frame(store)),
             "auto_memory_directory": None,
             "extra_folders": [],
+            "library_folders": [],
             "plugin_skills": answer["plugin_skills"],
             "sideload_locked": False,
         }
@@ -449,9 +453,45 @@ async def test_a_check_without_a_readable_version_field_is_refused_and_marks_not
     assert_nothing_used(store)
 
 
-def start_work_frame(store: Store) -> str:
+def start_work_frame(store: Store, *, skill_available: bool = True) -> str:
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
-    return agent_frame(item=item, flow_agent="start_work", harness="claude_code")
+    return agent_frame(item=item, flow_agent="start_work", harness="claude_code", skill_available=skill_available)
+
+
+@pytest.mark.parametrize(("managed", "edited_head"), [(None, False), (False, False), (None, True)])
+async def test_claude_rewrites_only_the_factory_head_and_keeps_the_approved_suffix(store, monkeypatch, managed, edited_head):
+    monkeypatch.setattr(launches, "skill_switches", lambda **_: (False, managed))
+    item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
+    proposal = first_proposal(item=item, pick=FactoryStartPick(model=None, effort=None, ultracode=False))
+    head = proposal.start_line_heads["claude_code"]
+    clause = skills_instruction(item.work_kind, "start_work", harness="claude_code")
+    assert clause in head
+    suffix = f'\n\nUser note: Quote "{clause}", as start-work says.\n'
+    approved = ("My own opening. " if edited_head else "") + head + suffix
+    get_ask_broker(db_uri=store.db_uri).open(
+        ask=Ask(ask_id=ASK, kind="next_agent", summary="Start work", answerable_in=["inbox"],
+                work_item_id=item.id, proposal=proposal),
+        user_id=OWNER, project_id=store.project_id, source="sidecar",
+    )
+    record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=approved, go_by="click")
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    without_plugin = answer.get("start_line_without_plugin", answer["start_line"])
+    if edited_head:
+        assert without_plugin == approved
+    else:
+        assert without_plugin.endswith(suffix)
+        assert clause not in without_plugin.removesuffix(suffix)
+        assert ", as start-work says." not in without_plugin.removesuffix(suffix)
+    if managed is False:
+        assert answer["start_line"] == without_plugin
+        assert "start_line_without_plugin" not in answer and "memory_without_plugin" not in answer
+        assert "Your job skill is" not in answer["memory_md"]
+    else:
+        assert answer["start_line"] == approved
+        assert "Your job skill is" not in answer["memory_without_plugin"]
 
 
 async def test_memory_md_holds_the_frame_alone_without_memory_files(store):
@@ -811,6 +851,40 @@ def _your_start_work(*, metadata: str = "") -> Path:
     )
     (folder / "references" / "checklist.md").write_text("Check twice.\n", encoding="utf-8")
     return folder
+
+
+async def test_changed_skill_warnings_keep_the_same_approval_until_the_user_reviews_them(store):
+    service = SkillService(LOCAL_SCOPE)
+    _your_start_work()
+    recorded_go(store)
+    session_id = _session()
+    body = {"ask_id": ASK, "expected_opened_seq": stored_ask(store).opened_seq, "session_id": session_id,
+            "telemetry": "cowork", "harness_version": HARNESS_VERSION}
+
+    def preview():
+        with read_transaction(db_uri=store.db_uri) as db:
+            return launches.checked_skill_graph(work_kind=None, flow_agent="start_work", harness="claude_code",
+                                                layers=launches.dependency_layers(session=db, project_id=store.project_id)).preview
+
+    assert preview().warning_revision is None
+    for name, child in (("one", "two"), ("two", "three"), ("three", "four"), ("four", "five"), ("five", "")):
+        service.create_skill(name, name, factory_fields=FactorySkillFields(factory_requires=child))
+    service.update_skill("start-work", factory_fields=FactorySkillFields(factory_requires="one"))
+    async with _client() as client:
+        refused = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=body)
+        assert (refused.status_code, refused.json()) == (409, {"detail": "skill_warnings_changed"})
+        assert_nothing_used(store)
+        assert not (launches.hosted_skill_runtime().snapshots / session_id).exists()
+
+        reviewed = preview()
+        assert [warning.code for warning in reviewed.warnings] == ["skill_depth"]
+        assert reviewed.warning_revision
+        service.create_skill("optional", "Notes.", enabled=False)
+        service.update_skill("start-work", factory_fields=FactorySkillFields(factory_requires="optional, one"))
+        assert preview().warning_revision == reviewed.warning_revision
+        started = await client.post(GO_CHECK_PATH, headers=DESKTOP, json={**body, "skill_warning_revision": reviewed.warning_revision})
+        assert started.status_code == 200, started.text
+        assert stored_ask(store).launch_session_id == session_id
 
 
 async def test_a_yes_bundles_your_skill_in_place_of_the_built_in(store):

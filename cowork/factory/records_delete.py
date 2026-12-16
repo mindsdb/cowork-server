@@ -121,6 +121,7 @@ from cowork.db.session import sqlite_database_file
 from cowork.factory import measurement_rollup_tables as rollups
 from cowork.factory.backup import backup_path, backup_temp_path, flush_file, write_snapshot
 from cowork.factory.contract import (
+    HOSTED_HARNESSES,
     ORGS_FOLDER,
     PENDING_RECORDS_DELETE_MARKER,
     QUARANTINE_PREFIX,
@@ -128,6 +129,7 @@ from cowork.factory.contract import (
     SET_ASIDE_SUFFIX,
     SQLITE_COMPANION_SUFFIXES,
     STORE_CODING_FOLDER,
+    STORE_DATABASE,
     PendingRecordsDelete,
     RecordsDeleteRefusal,
 )
@@ -203,13 +205,6 @@ _hook_times_deleted_lock = threading.Lock()
 #: The most a ``PENDING_RECORDS_DELETE_MARKER`` body is read up to; desktop
 #: main writes about a hundred bytes.
 MARKER_MAX_BYTES = 4096
-
-#: An account's stores, as desktop main lays them out, are the account root,
-#: which is the sidecar's ``COWORK_HOME``, and each folder in the root's
-#: ``ORGS_FOLDER``, quarantine buckets (``_unresolved-*``) included. Each
-#: store keeps its database under this name and its Code root in
-#: ``STORE_CODING_FOLDER`` (both folder names are in ``cowork.factory.contract``).
-STORE_DATABASE = "cowork.db"
 
 #: The copy of a quarantine bucket's database that a start brings to this
 #: build's heads and applies the bucket's marker on, beside the database,
@@ -493,10 +488,9 @@ class SessionDeletion(BaseModel):
         return bool(self.deleted_rows or self.deleted_events)
 
     def skill_snapshot_now(self, *, other_store: OtherStore | None) -> bool:
-        """A Claude Code agent's skill snapshot goes after the commit once no relaunch can use it: when the
-        delete took its closed launch, so the agent keeps none, or in a store no process serves again."""
+        """Release a hosted or Anton snapshot when its launch is gone or its store is permanently offline."""
         never_served = other_store is not None and other_store.never_served
-        return self.harness == "claude_code" and (not self.live or never_served)
+        return (self.harness in HOSTED_HARNESSES or self.harness == "anton") and (not self.live or never_served)
 
     def engine_files_now(self, *, other_store: OtherStore | None) -> bool:
         """A Codex · MindsHub agent loses its Code task after the commit when nothing uses it: when it is
