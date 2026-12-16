@@ -218,6 +218,9 @@ FACTORY_TRAY_RELEASE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/release"
 FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
 #: The user's Retry or Ask again (``tray_contracts.TrayRetry``).
 FACTORY_TRAY_RETRY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/retry"
+#: The user's Send from the Chat composer that holds a Proposed send's notes, which reopens its ended Codex ·
+#: MindsHub or Anton writer (``tray_contracts.TrayRetry``).
+FACTORY_TRAY_REOPEN_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/reopen"
 
 #: Desktop main's record of a text send, the user's text from Chat or the
 #: coordinator's panel that waits in a hosted tab's queue, its mark that a
@@ -1632,6 +1635,9 @@ HOSTED_TABS_RESTORABLE_PATH = "/api/v1/factory/hosted-tabs/restorable"
 #: launch in ``X-Cowork-Launch-Seq``. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 HOSTED_TAB_RELAUNCH_PATH = "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
+#: Reopen an ended hosted writer with a Proposed tray send's notes, on the user's go
+#: (``tray_contracts.TrayReopenRequest``).
+HOSTED_TAB_REOPEN_PATH = "/api/v1/factory/hosted-tabs/{session_id}/reopen"
 
 #: The relaunch's 412 names the session's newest launch seq in this header,
 #: so desktop main can retry, on that launch, a relaunch whose answer it
@@ -1694,6 +1700,11 @@ RelaunchRefusal = Literal[
     "skill_paging_required",
     # 409: as the go check's, for a relaunch that resolves the agent's skills.
     "team_sources_unreadable",
+    # 409: a reopen with a tray send's notes (``HOSTED_TAB_REOPEN_PATH``) whose send no longer waits for the
+    # writer's reopen, or whose go the user's Reopen never recorded.
+    "reopen_unavailable",
+    # 409: an earlier reopen already used that send's go.
+    "go_used",
 ]
 
 
@@ -1800,7 +1811,7 @@ class RelaunchAnswerFields(BaseModel):
 
 
 #: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
-PLAN_GO_LINE = "Your plan has the go. Go on to Code."
+PLAN_GO_LINE = "Your plan is approved. Go on to Code."
 
 
 class HeldPlanGo(BaseModel):

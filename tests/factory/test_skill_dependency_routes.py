@@ -24,6 +24,7 @@ from tests.factory.test_launch_go import (
     check, recorded_go, store, stored_ask,
 )
 from tests.factory.test_start_box import START, api, body
+from tests.factory.test_tray_reopen import give_go, listed_sends, proposed_send, reopen_writer
 from tests.factory.test_writer_relaunch import _build, _exit, _relaunch
 from tests.factory.test_worktrees import make_repository
 
@@ -61,8 +62,7 @@ async def test_start_and_go_reject_the_same_graph_and_leave_the_approval_unused(
         assert (await check(client, session_id=session_id)).status_code == 200
 
 
-async def test_a_wide_graph_pages_only_the_owners_pin_without_recording_another_launch(store, monkeypatch):
-    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+def _wide_start_work() -> list[str]:
     names = [f"helper-{n:02}" for n in range(32)]
     _your_start_work(metadata=f'  cowork.requires: "{", ".join(names)}"\n')
     root = SkillService(LOCAL_SCOPE).root
@@ -70,6 +70,12 @@ async def test_a_wide_graph_pages_only_the_owners_pin_without_recording_another_
         skill = root / name
         skill.mkdir()
         (skill / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Helper.\n---\nOriginal.\n")
+    return names
+
+
+async def test_a_wide_graph_pages_only_the_owners_pin_without_recording_another_launch(store, monkeypatch):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    names = _wide_start_work()
     recorded_go(store)
     sid = _session()
     url = FACTORY_SESSION_SKILL_FILES_PATH.format(session_id=sid)
@@ -84,7 +90,7 @@ async def test_a_wide_graph_pages_only_the_owners_pin_without_recording_another_
         assert first["plugin_skills_next"] == len(first["plugin_skills"]) == 32
         events = events_after(db_uri=store.db_uri, after=0)
         go_time = stored_ask(store).go_used_at
-        (root / names[-1] / "SKILL.md").write_text("Edited after launch.")
+        (SkillService(LOCAL_SCOPE).root / names[-1] / "SKILL.md").write_text("Edited after launch.")
         newer = first["launch_seq"] + 1
         stale = await client.get(url, params={"offset": 32}, headers=seq_headers(seq=newer))
         assert stale.status_code == 412
@@ -120,6 +126,38 @@ async def test_a_wide_graph_pages_only_the_owners_pin_without_recording_another_
         for response in (await client.get(url, params={"offset": 0}, headers=DESKTOP),
                          await client.get(metadata, headers=BEARER)):
             assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
+
+
+async def test_a_tray_reopen_keeps_its_go_until_the_desktop_can_page_the_ended_writers_skills(store, monkeypatch):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    async with _client() as client:
+        agent, page_id, send = await proposed_send(client=client, store=store)
+        names = ["start-work", *_wide_start_work()]
+        recorded = await give_go(client=client, store=store, ask_id=send["reopen"]["ask_id"])
+        assert recorded.status_code == 200, recorded.text
+        request = dict(client=client, session_id=agent.session_id, seq=agent.launch_seq, send_id=send["send_id"])
+
+        refused = await reopen_writer(**request)
+        assert (refused.status_code, refused.json()) == (409, {"detail": "skill_paging_required"})
+        (row,) = await listed_sends(client=client, page_id=page_id)
+        assert row["reopen"]["go"] == "recorded"
+
+        client.headers["X-Cowork-Skill-Paging"] = "1"
+        reopened = await reopen_writer(**request)
+        assert reopened.status_code == 200, reopened.text
+        answer = reopened.json()
+        assert answer["send"]["send_id"] == send["send_id"]
+        launch = answer["launch"]
+        assert [skill["name"] for skill in launch["plugin_skills"]] == names[:32]
+        assert launch["plugin_skills_next"] == 32
+        remaining = await client.get(FACTORY_SESSION_SKILL_FILES_PATH.format(session_id=agent.session_id),
+                                     params={"offset": launch["plugin_skills_next"]},
+                                     headers=seq_headers(seq=launch["launch_seq"]))
+        assert remaining.status_code == 200, remaining.text
+        assert [skill["name"] for skill in remaining.json()["skills"]] == names[32:]
+        assert remaining.json()["next"] is None
+        (row,) = await listed_sends(client=client, page_id=page_id)
+        assert row["reopen"]["go"] == "used"
 
 
 async def test_agent_page_shows_the_skills_the_last_process_actually_loaded(store, monkeypatch):

@@ -9,6 +9,7 @@ from cowork.factory import measurement_writer
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.lineage import factory_alembic_config
 from cowork.factory.measurement_writer import flush_due_requests
+from cowork.factory.price_refresh import seed_prices
 from tests.factory.test_measurement_timing import call, credited, emit, when
 from tests.factory.test_session_records import _launch
 
@@ -21,17 +22,53 @@ def turn_times(measurement_store):
 
 
 @contextmanager
-def previous_measurement_schema(store):
+def previous_measurement_schema(store, revision="aa09f73c815b"):
     engine = migration_engine(db_uri=store.db_uri)
     try:
         with engine.begin() as db:
             config = factory_alembic_config()
             config.attributes["connection"] = db
-            command.downgrade(config, "aa09f73c815b")
+            command.downgrade(config, revision)
             yield db
             command.upgrade(config, "heads")
     finally:
         engine.dispose()
+
+
+def test_anton_accounting_upgrade_keeps_older_settled_and_pending_data(measurement_store):
+    store = measurement_store
+    seed_prices(db_uri=store.db_uri)
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "settled", 0)
+    call(store, "pending", 10)
+    emit(store, "turn.ended", 20, turn_index=0, reason="stop")
+    with previous_measurement_schema(store, revision="d6b9ae850cab") as db:
+        assert db.exec_driver_sql("SELECT request_id, usd_list FROM factory_request_records").all() == [("settled", 5000)]
+        assert db.exec_driver_sql("""
+            SELECT count(*) FROM factory_price_entries WHERE json_type(details, '$.usd_per_mtok_image_input') IS NOT NULL
+              OR json_type(details, '$.usd_per_mtok_image_output') IS NOT NULL
+        """).scalar_one() == 0
+        assert db.exec_driver_sql("""
+            UPDATE factory_pending_requests SET payload = json_remove(payload, '$.gateway_session_id',
+                '$.anton_role', '$.usage_known', '$.tokens.image_input', '$.tokens.image_output')
+            WHERE request_id = 'pending'
+        """).rowcount == 1
+    assert flush_due_requests(db_uri=store.db_uri, now=when(50)) == 1
+    assert store.rows(sql="SELECT request_id, usd_list, payer, usage_known FROM factory_request_records ORDER BY request_id") == [
+        ("pending", 5000, None, 1), ("settled", 5000, None, 1),
+    ]
+    assert store.rows(sql="SELECT DISTINCT image_input, image_output FROM factory_measurement_slices") == [(0, 0)]
+    assert store.rows(sql="SELECT anton_mindshub_used FROM factory_session_records") == [(0,)]
+    for cycle in range(2):
+        if cycle:
+            with previous_measurement_schema(store, revision="d6b9ae850cab"):
+                pass
+        seed_prices(db_uri=store.db_uri)
+        seed_prices(db_uri=store.db_uri)
+        assert store.rows(sql="""
+            SELECT count(*), count(json_extract(details, '$.usd_per_mtok_image_output')) FROM factory_price_entries
+            WHERE alias = 'gpt-image-2.6-flare'
+        """) == [(cycle + 2, 1)]
 
 
 def test_upgrade_restores_claimed_time_for_later_ask_correction(measurement_store):

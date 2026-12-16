@@ -10,6 +10,6 @@ metadata:
 
 # Refactor
 
-Start work names the behavior to preserve, including existing inputs. Build captures it with checks, reorganizes the implementation, and compares results. Review follows callers and checks the before and after behavior.
+Plan names the behavior to preserve, including existing inputs. Build captures it with checks, reorganizes the implementation, and compares results. Review follows callers and checks the before and after behavior.
 
-Start work saves the draft on the work item, opens its sign-off with `step_done(agent_step="sign_off", summary=...)`, and ends its turn. Cowork offers the next agent when the person signs off.
+Plan saves the draft on the work item, opens its sign-off with `step_done(agent_step="sign_off", summary=...)`, and ends its turn. Cowork offers the next agent when the person signs off.

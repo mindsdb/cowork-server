@@ -13,19 +13,22 @@ import pytest
 
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory.contract import (
-    HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, HOSTED_TAB_RELAUNCH_PATH, HOSTED_TABS_RESTORABLE_PATH, LAUNCH_SEQ_HEADER,
-    SESSION_END_PATH,
+    HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, HOSTED_TAB_RELAUNCH_PATH, HOSTED_TAB_REOPEN_PATH, HOSTED_TABS_RESTORABLE_PATH,
+    LAUNCH_SEQ_HEADER, SESSION_END_PATH,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SessionStarted, SessionStartedData
-from cowork.factory.models import FactoryHostedTab
+from cowork.factory.library import write_page
+from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.worktree_ports import session_ports
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from tests.factory import test_start_box
 from tests.factory.test_handoff_answers import _answer, _branch_start, _gate, _launch, _only_card, _set_state, _start_item
-from tests.factory.test_launch_go import DESKTOP, HARNESS_VERSION, OWNER, WINDOW
+from tests.factory.test_launch_go import DESKTOP, HARNESS_VERSION, OWNER, START_HEADERS, WINDOW
+from tests.factory.test_tray_reopen import add_note, send_notes
+from tests.factory.tray_setup import FIRST
 from tests.factory.test_start_box import PICK
 from tests.factory.test_worktrees import make_repository
 
@@ -187,3 +190,51 @@ async def test_a_writer_another_start_displaced_is_neither_restored_nor_resumed(
         await _exit(client, build, 1)
         refused = await _relaunch(client, factory_home, build, "resume")
         assert (refused.status_code, refused.json()) == (409, {"detail": "branch_not_held"})
+
+
+async def test_an_ended_build_reopened_with_a_tray_send_takes_its_folders_and_ports_back(
+    api, body, factory_home, repository,
+):
+    """End agent released Build's folders and ports, so a plain reopen finds no branch to start in. The tray's
+    reopen, on the go its send's Reopen recorded, takes them back first, as Resume's reacquire does."""
+    async with api as client:
+        item, build, prepared = await _build(client, body, factory_home)
+        _started(factory_home, build)
+        assert (await client.post(SESSION_END_PATH.format(session_id=build), headers=DESKTOP)).status_code == 204
+        await _exit(client, build, 129)
+        assert not await _authorized(client, build)
+        refused = await _relaunch(client, factory_home, build, "reopen")
+        assert (refused.status_code, refused.json()) == (409, {"detail": "branch_not_held"})
+
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            tab = db.get(FactoryHostedTab, build)
+            project_id, seq = tab.project_id, tab.launch_seq
+        page = write_page(
+            db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=project_id, session_id=build,
+            flow_agent="build", harness="claude_code", work_item_id=item, kind="findings", title="Clock test",
+            markdown=FIRST, base_version=None,
+        )
+        note = await add_note(client=client, page_id=page.page_id)
+        answer = (await send_notes(client=client, page_id=page.page_id, notes=[note])).json()
+        assert answer["delivered"] == "proposed"
+        ask_id = answer["reopen"]["ask_id"]
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            opened_seq = db.get(AskRow, ask_id).opened_seq
+        reopen = {"send_id": answer["send_id"], "harness_version": HARNESS_VERSION, "telemetry": "cowork"}
+        reopen_path, reopen_headers = HOSTED_TAB_REOPEN_PATH.format(session_id=build), {
+            **DESKTOP, LAUNCH_SEQ_HEADER: str(seq),
+        }
+        # Before the user's Reopen, the reopen takes nothing back and names the missing go.
+        early = await client.post(reopen_path, headers=reopen_headers, json=reopen)
+        assert (early.status_code, early.json()) == (409, {"detail": "reopen_unavailable"})
+        assert not await _authorized(client, build)
+        go = await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START_HEADERS,
+                               json={"decision": "reopen", "opened_seq": opened_seq})
+        assert go.status_code == 200, go.text
+        reopened = await client.post(reopen_path, headers=reopen_headers, json=reopen)
+        assert reopened.status_code == 200, reopened.text
+        launch = reopened.json()["launch"]
+        assert launch["cwd"] == prepared["worktrees"][0]["path"]
+        assert await _authorized(client, build)
+        assert set(_ports(factory_home, build)) == {"PORT"}
+        assert launch["ports"] == _ports(factory_home, build)

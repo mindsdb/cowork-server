@@ -102,7 +102,7 @@ class MindshubFigures(_Fields):
     sessions: NonNegativeInt = 0
     truncated_sessions: NonNegativeInt = 0
     unpriced_requests: NonNegativeInt = 0
-    #: Factory's own priced spend for the same sessions, for the difference.
+    #: Factory list prices for every call in the same sessions, including key-paid and untagged calls.
     usd_priced_same_sessions: NonNegativeInt = 0
 
 

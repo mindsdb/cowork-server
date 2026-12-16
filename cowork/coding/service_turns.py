@@ -423,7 +423,7 @@ class CodingTurnOperations:
             session = self.get_session(session_id)
             if factory_input and factory_input.tray_send_id and session.status in {
                 SessionStatus.cancelled, SessionStatus.interrupted, SessionStatus.failed,
-            }:
+            } and not self._tray_reopening(session_id=session_id, origin=factory_input):
                 raise StateConflict("Resume the stopped agent before sending it Library notes.")
             self._require_tray_question_closed(session=session, origin=factory_input)
             if session_id in self._maintenance and not maintenance_reserved:
@@ -877,6 +877,14 @@ class CodingTurnOperations:
         from cowork.factory.tray_native import current_instruction
 
         return self.factory_db_uri is not None and current_instruction(
+            db_uri=self.factory_db_uri, session_id=session_id, submission=origin,
+        )
+
+    def _tray_reopening(self, *, session_id: str, origin: EngineSubmission) -> bool:
+        """The Library send whose go reopened its ended Factory agent, which End agent's cancel left cancelled."""
+        from cowork.factory.tray_native import reopening_send
+
+        return self.factory_db_uri is not None and reopening_send(
             db_uri=self.factory_db_uri, session_id=session_id, submission=origin,
         )
 

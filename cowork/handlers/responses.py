@@ -84,9 +84,10 @@ from cowork.streaming.sse import sse_from_buffer
 from cowork.streaming import liveness
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, WORKER_ALIVE_PHASE, ModelWaitTicker
 from cowork.streaming.records import TerminalReason
-from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved
+from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved, observe_collected_turn
 from cowork.factory.input_contracts import TrayInput
-from cowork.streaming.turn_observers import TurnPicks
+from cowork.streaming.turn_observers import TurnContext as ObservedTurnContext
+from cowork.streaming.turn_observers import TurnObservation, TurnPicks
 from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
 from cowork.turnqueue.preview_checks import ARTIFACT_CHECK_STEP, register_remote_check
@@ -694,13 +695,15 @@ def _factory_anton_turn(session: ScopedSession, conversation_id: UUID, conversat
     store = registered_anton_store()
     if store is None or store != str(session.get_bind().url):
         return False
-    from cowork.factory.anton_launch import AntonWorkspaceUnavailable, requires_anton_turn
+    from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, requires_anton_turn
 
     try:
         return requires_anton_turn(session=unsafe_unscoped_session(session), conversation_id=str(conversation_id),
                                    project_id=str(conversation.project_id) if conversation is not None else None)
     except AntonWorkspaceUnavailable as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except AntonTooOld as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail, headers=error.headers) from None
 
 
 def _start_turn(
@@ -1523,6 +1526,16 @@ class ResponsesHandler:
                     docs=_client_shows_docs(request),
                     zdr=self.turn_zdr,
                 )
+                if start.factory_anton and self.interactive and self.schedule_id is None and self.harness_name == "anton":
+                    context = ObservedTurnContext(
+                        conversation_id=str(start.conversation_id), turn_id=start.turn_id, run_id=str(uuid4()),
+                        interactive=True, harness=self.harness_name, user_id=self.scope.user_id,
+                        org_id=self.scope.org_id, picks=start.picks, wrap_up_attempt_id=self.wrap_up_attempt_id,
+                        tray_input=self.tray_input,
+                    )
+                    async with observe_collected_turn(context=context) as observation:
+                        return await self._collect(stream, start.conversation_id, request.model, original_content,
+                                                   observation=observation)
                 return await self._collect(stream, start.conversation_id, request.model, original_content)
 
     def _read_turn_start(
@@ -4980,6 +4993,7 @@ class ResponsesHandler:
         conversation_id: UUID,
         model: str,
         original_content,
+        *, observation: TurnObservation | None = None,
     ) -> Response:
         collected_text: list[str] = []
         collected_events: list[dict] = []
@@ -5003,8 +5017,11 @@ class ResponsesHandler:
                 figure_sources = FigureSources.model_validate(data)
 
         try:
-            async for _ in self._get_harness().formatter(stream, model, event_sink):
-                pass
+            async for frame in self._get_harness().formatter(stream, model, event_sink):
+                if observation is not None:
+                    frame = self._inject_created(frame, conversation_id, observation.context.harness,
+                                                 run_id=observation.context.run_id)
+                    observation.record(type_="sse", data={"sse": frame})
         except PoolTimeoutError:
             # No database connection freed in time: the app answers 503 with
             # the wait, not a turn failure.
