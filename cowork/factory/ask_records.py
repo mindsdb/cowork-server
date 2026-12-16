@@ -290,6 +290,10 @@ class SuggestedPicks(BaseModel):
         return all(value is None for value in (self.harness, self.model, self.effort, self.ultracode))
 
 
+#: What a Send back's next-agent ask does with the person's go (``Handoff.sent_back``).
+SentBack = Literal["starts", "waits"]
+
+
 class Handoff(BaseModel):
     kind: Literal["next", "sign_off", "ended", "final", "plan"]
     flow_agent: FlowAgent
@@ -309,6 +313,11 @@ class Handoff(BaseModel):
     #: The note the user typed with Send back, which Send back stores when it answers a sign-off, so the answered
     #: sign-off shows what the agent was asked to redo. It is never part of an opening.
     note: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set on the next-agent ask a Send back opens for the agent's new attempt. ``starts`` while the Send back is the
+    #: person's go: the ask opened on the sent-back attempt's own picks, so the window starts it at once with
+    #: ``HandoffStart.by_send_back``. ``waits`` when the ask waits on the person's Start: the attempt's picks can't
+    #: start again, or the ask opened again after its go (``ask_broker.reopen_launch_ask``).
+    sent_back: SentBack | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RuleItem(BaseModel):

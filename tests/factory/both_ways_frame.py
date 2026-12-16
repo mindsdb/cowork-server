@@ -138,3 +138,23 @@ def with_head_names(fixture: str) -> str:
     for base, head in pairs:
         fixture = fixture.replace(base, head)
     return fixture
+
+
+#: What the frame tells a writer Cowork does on Send back, as the base wrote it and as the head writes it now that a
+#: Send back starts the agent's new attempt itself.
+SEND_BACK_WORDS: tuple[tuple[str, str], ...] = (
+    ("On Send back, Cowork offers a new Plan attempt with their note.",
+     "On Send back, Cowork starts a new Plan attempt with their note."),
+    ("On Send back, Cowork offers another attempt with the person's note.",
+     "On Send back, Cowork starts another attempt with the person's note."),
+)
+
+
+def with_head_send_back(fixture: str) -> str:
+    """``fixture``, a base's JSON read through ``with_head_names``, with what Cowork does on Send back in the head's
+    words."""
+    for before, after in SEND_BACK_WORDS:
+        base = _json_text(before)
+        assert base in fixture, f"the base no longer holds the words this substitution replaces: {before}"
+        fixture = fixture.replace(base, _json_text(after))
+    return fixture

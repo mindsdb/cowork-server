@@ -47,7 +47,7 @@ from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_frame import (
-    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_sign_off_and_ticket,
+    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_send_back, with_head_sign_off_and_ticket,
 )
 from tests.factory.both_ways_standards import (
     CASES,
@@ -61,9 +61,9 @@ from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F
 from tests.factory.test_start_box import START
 
 BASE_COMMIT = "4ce9ed78f41e923061241559b04bb97873ed938b"
-BASE = StandardsLaunches.model_validate_json(with_head_names(with_head_plan_hand_off(with_head_sign_off_and_ticket(
+BASE = StandardsLaunches.model_validate_json(with_head_send_back(with_head_names(with_head_plan_hand_off(with_head_sign_off_and_ticket(
     (Path(__file__).parent / "fixtures" / "standards_launches_4ce9ed78f.json").read_text(encoding="utf-8"),
-))))
+)))))
 CODING, WRITING, REVIEW = StandardSlot.CODING, StandardSlot.WRITING, StandardSlot.REVIEW
 #: Each standard as the user saves it.
 TEXTS = {

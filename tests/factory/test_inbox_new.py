@@ -235,6 +235,17 @@ def test_a_gate_the_user_opens_from_the_window_marks_nothing(store, kind, handof
     assert store.changed_seq() == before
 
 
+@pytest.mark.parametrize("sent_back", ["starts", "waits"])
+def test_a_send_backs_redo_says_the_agent_revises(store, sent_back):
+    """The person's Send back opens the redo from the window, and its line names the agent that revises, never
+    "Plan is done. Plan is next."."""
+    store.ask(kind="next_agent", source="window", summary="", proposal=_proposal(store, "start_work"),
+              handoff=Handoff(kind="next", flow_agent="start_work", report_written=True, redo_of="plan-1",
+                              sent_back=sent_back))
+
+    assert store.unread() == {store.item_id: ("ask.next_agent_sent_back", {"agent": "start_work"})}
+
+
 def test_the_start_boxs_own_proposal_marks_nothing(store):
     before = store.changed_seq()
     store.append(ev.AskOpened(
