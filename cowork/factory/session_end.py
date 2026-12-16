@@ -31,15 +31,16 @@ from cowork.factory.ask_broker import (
     get_ask_broker, open_session_asks, reopen_launch_ask, settle_in_transaction, withdraw_for_session_event, withdrawable,
 )
 from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of, linear_kind_of
-from cowork.factory.contract import HOSTED_HARNESSES, session_key
+from cowork.factory.contract import HOSTED_HARNESSES, SessionCloseEnd, session_key
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
+from cowork.factory.events import CLOSE_END_REASON, END_AGENT_REASON, ReasonData, SessionEnded
 from cowork.factory.library import publish_auto_log
 from cowork.factory.linear_contracts import LinearWriteKind
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records_delete import remove_pending_engine_files
 from cowork.factory.session_state import SessionProjection, SessionRow
+from cowork.factory.work_item_close_ends import owed_end, settle_in_transaction as settle_close_end
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
@@ -63,6 +64,10 @@ class CloseRequestNotFound(LookupError):
 
 class CloseCheckChanged(Exception):
     """The asks the end would withdraw differ from the ones End agent's confirm named."""
+
+
+class CloseEndNotDue(Exception):
+    """A close's end names a launch whose end the close doesn't owe now (``work_item_close_ends``)."""
 
 
 class CloseCheckAsk(BaseModel):
@@ -231,14 +236,24 @@ def _cancel_anton_turn(*, session_id: str) -> None:
     cancel.add_done_callback(log_failure)
 
 
-def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[str] | None = None) -> tuple[SessionRow, str, list[str]]:
-    """End the current session in the caller's write; release the returned broker waits after commit."""
+def end_session_in_transaction(
+    *, db: Session, session_id: str, ask_ids: list[str] | None = None, close: SessionCloseEnd | None = None,
+) -> tuple[SessionRow, str, list[str]]:
+    """End the current session in the caller's write; release the returned broker waits after commit.
+
+    ``close`` ends the agent for its work item's close, once the close's end is due, and raises ``CloseEndNotDue``
+    with nothing written when it isn't. The end then stores ``CLOSE_END_REASON``."""
     released = []
     stored = _stored_row(db=db, session_id=session_id)
     row = SessionRow.model_validate(stored.projection)
     if row.session_id != stored.session_id:
         raise SessionNotFound(session_id)
     if row.state != "done":
+        if close is not None:
+            owed = owed_end(session=db, owner=stored.user_id, work_item_id=close.work_item_id, session_id=session_id,
+                            launch_seq=close.launch_seq)
+            if owed is None or owed.due_at is None or owed.due_at > datetime.now(UTC):
+                raise CloseEndNotDue(session_id)
         asks = _open_asks(db=db, stored=stored, row=row)
         if ask_ids is not None and set(ask_ids) != {ask.ask_id for ask in _withdrawn_by_end(asks)}:
             raise CloseCheckChanged(session_id)
@@ -257,10 +272,11 @@ def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[st
         event = SessionEnded(
             user_id=stored.user_id, project_id=stored.project_id, session_id=session_id,
             work_item_id=row.work_item_id, harness=row.harness, source="launcher",
-            data=ReasonData(reason=END_AGENT_REASON),
+            data=ReasonData(reason=END_AGENT_REASON if close is None else CLOSE_END_REASON),
         )
         append_in_transaction(session=db, event=event)
         released = withdraw_for_session_event(session=db, event=event)
+        settle_close_end(session=db, owner=stored.user_id, work_item_id=row.work_item_id, session_id=session_id)
         # The ended agent's row closes now, so no restart brings it back.
         # Its pid stays for the exit that desktop main's stop reports.
         tab = db.get(FactoryHostedTab, session_id)
@@ -273,7 +289,8 @@ def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[st
     return row, stored.user_id, released
 
 
-def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = None) -> None:
+def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = None,
+                close: SessionCloseEnd | None = None) -> None:
     """End the agent for the user, in one write: answer its ``session_close``
     request, store ``session.ended`` with reason ``end_agent``, and withdraw
     the asks the close check lists. The session record's ``end`` intervention
@@ -283,10 +300,12 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
     as a set with the asks it would withdraw, inside its write, and raises
     ``CloseCheckChanged`` with nothing written when they differ. None ends
     without comparing. A repeated End retries runtime and file cleanup for the ended agent.
+
+    ``close`` ends the agent for its work item's close instead (``end_session_in_transaction``).
     """
     with ExitStack() as after_commit, writer_lock(db_uri=db_uri):
         with write_transaction(db_uri=db_uri) as db:
-            row, owner, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids)
+            row, owner, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids, close=close)
             key = session_key(row.session_id)
             if row.harness == "codex_tab" and key is not None:
                 from cowork.factory.work_item_cleanup import remove_tab_skill_copies
