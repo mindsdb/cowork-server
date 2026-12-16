@@ -159,7 +159,7 @@ class Writer:
 
     def hook(self, received_at: datetime, kind: str, **fields: JsonValue) -> HookReply | None:
         return self.hooks.send(received_at=received_at, fields={
-            "session_id": CONVERSATION, "hook_event_name": kind, "cwd": "/work/wt",
+            "session_id": self.agent.conversation, "hook_event_name": kind, "cwd": "/work/wt",
             "transcript_path": str(self.transcript), **fields,
         })
 
@@ -179,12 +179,16 @@ class Writer:
     def reported(self, *, sent: datetime, tool_use_id: str | None = None) -> HookReply | None:
         """Claude Code runs the newest plan's call on the window's approval and reports it with PostToolUse. It
         writes the call's result only after the hook answered, and answers the hook's reply."""
-        call = self.calls[-1]
-        reply = self.hook(sent + SETTLES_IN, "PostToolUse", prompt_id="p1", tool_name="ExitPlanMode",
-                          tool_use_id=tool_use_id or call.tool_use_id, tool_input={"plan": call.plan},
-                          tool_response={"plan": call.plan}, permission_mode="acceptEdits")
+        reply = self.post_tool_use(sent + SETTLES_IN, tool_use_id=tool_use_id)
         self.settled(sent=sent, by="hook_allow")
         return reply
+
+    def post_tool_use(self, received_at: datetime, *, tool_use_id: str | None = None) -> HookReply | None:
+        """The PostToolUse of the newest plan's call, with the transcript as it stands."""
+        call = self.calls[-1]
+        return self.hook(received_at, "PostToolUse", prompt_id="p1", tool_name="ExitPlanMode",
+                         tool_use_id=tool_use_id or call.tool_use_id, tool_input={"plan": call.plan},
+                         tool_response={"plan": call.plan}, permission_mode="acceptEdits")
 
     def next_plan_at(self) -> datetime:
         """When the agent's next plan opens: after the newest one settled, and never ahead of the real clock by
@@ -195,9 +199,12 @@ class Writer:
 
 
 async def launched_writer(client: httpx.AsyncClient, store: Store, tmp_path: Path, *, flow_agent: FlowAgent = "build",
-                          ultracode: bool = False, register: bool = True, launch_mode: LaunchMode = "own_login") -> Writer:
+                          ultracode: bool = False, register: bool = True, launch_mode: LaunchMode = "own_login",
+                          conversation: str = CONVERSATION, prompt_id: str = "p1",
+                          harness_version: str = VERSION) -> Writer:
     """A writer that started in ``acceptEdits`` and plans in plan mode, as its work item's current agent. With
-    ``register`` off, desktop main hasn't registered its process yet."""
+    ``register`` off, desktop main hasn't registered its process yet. ``conversation``, ``prompt_id`` and
+    ``harness_version`` are those of the Claude Code session whose hooks the test sends, such as a recording's."""
     session_id = str(uuid4())
     # A work item with no kind runs Start work alone, and Build's relaunch resolves the skills of a flow that holds it.
     # The item is where the writer runs: in progress, at the writer's own step, with the writer as the newest
@@ -216,22 +223,22 @@ async def launched_writer(client: httpx.AsyncClient, store: Store, tmp_path: Pat
         work_item_id=None if flow_agent == "coordinator" else store.work_item_id, at=START,
         data=ev.SessionLaunchingData(
             name=f"{flow_agent}-1", flow_agent=flow_agent, mode="manual", model="claude-opus-5-5", effort=RUNNING_EFFORT,
-            ultracode=ultracode, launch_mode=launch_mode, harness_version=VERSION, launch=launch_pick(launched=pick),
+            ultracode=ultracode, launch_mode=launch_mode, harness_version=harness_version, launch=launch_pick(launched=pick),
             started_by="user",
         ),
     )).row
-    agent = Agent(session_id=session_id, launch_seq=launch.seq, conversation=CONVERSATION)
+    agent = Agent(session_id=session_id, launch_seq=launch.seq, conversation=conversation)
     if register:
         # No permission flag, so Approve plan goes on in the mode the agent started in.
         await spawned(client=client, agent=agent, seq=launch.seq, permission_pick=None)
     capability = CapabilityRecord(purpose="hooks", session_id=session_id, scope=launch_scope(db_uri=store.db_uri, launch=launch))
-    writer = Writer(store=store, agent=agent, transcript=_transcript_path(tmp_path), calls=[], hooks=LaunchedAgent(
+    writer = Writer(store=store, agent=agent, transcript=_transcript_path(tmp_path, conversation), calls=[], hooks=LaunchedAgent(
         db_uri=store.db_uri, session_id=session_id, name=f"{flow_agent}-1", flow_agent=flow_agent,
         work_item_id=launch.work_item_id, launched_at=START, launch_seq=launch.seq, capability=capability,
         permissions=ClaudePermissions(store.db_uri),
     ))
     writer.hook(at(1), "SessionStart", source="startup")
-    writer.hook(at(2), "UserPromptSubmit", prompt="Plan the ticket", prompt_id="p1", permission_mode="acceptEdits")
+    writer.hook(at(2), "UserPromptSubmit", prompt="Plan the ticket", prompt_id=prompt_id, permission_mode="acceptEdits")
     return writer
 
 
@@ -1258,6 +1265,29 @@ async def test_a_held_approval_the_terminal_answered_first_holds_no_go(store, tm
                                   seq=writer.agent.launch_seq)
         assert response.status_code == 200, response.text
         assert "held_plan_go" not in response.json()
+
+
+async def test_a_terminal_yes_before_a_held_approvals_report_gets_no_stop_and_saves_no_picks(store, tmp_path):
+    """The person picked Yes in the Terminal while the window's held approval was on its way, so the transcript
+    already holds the Terminal's result of the plan's call when the call's PostToolUse arrives. The ask closes as the
+    Terminal's, the report gets the hook's empty answer, so the agent goes on in the process it runs in, the held
+    rows are not saved as its picks, and the snapshot asks the window for no restart."""
+    async with _client() as client:
+        writer = await launched_writer(client, store, tmp_path)
+        writer.plan(at(3))
+        running = picks(writer)
+        held = await answer(client, newest_ask(writer).ask_id, HELD)
+        assert held.status_code == 200, held.text
+        assert held.json()["restart"] is True
+        sent_at = newest_ask(writer).sent_at
+        writer.settled(sent=sent_at, by="user_accept")
+        assert stop_of(writer.post_tool_use(sent_at + timedelta(milliseconds=2))) is None
+        row = newest_ask(writer)
+        mark = HookMatch.model_validate(row.hook_match)
+        assert (row.state, row.answered_in, row.decision, mark.held, mark.held_restart) == (
+            "answered_in_tab", "tab", None, False, None,
+        )
+        assert (picks(writer), window_picks(writer), row_restart(writer)) == (running, [], None)
 
 
 async def test_one_query_reads_the_held_go_of_every_row(store, tmp_path):
