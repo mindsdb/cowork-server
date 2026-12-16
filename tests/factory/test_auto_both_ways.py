@@ -212,7 +212,7 @@ def auto_answers(cell: AutoCell) -> Expected | None:
                         line=f"Approved {_label(CODEX_PLAN_AGENTS[cell.opener])}'s plan as written.")
     if cell.opener == "ask_user_suggested":
         return Expected(decision="answer", option=OPTIONS[1], line=(
-            f'Answered Start work\'s question "{QUESTION}" with its suggested option, "{OPTIONS[1]}".'))
+            f'Answered Plan\'s question "{QUESTION}" with its suggested option, "{OPTIONS[1]}".'))
     return None
 
 

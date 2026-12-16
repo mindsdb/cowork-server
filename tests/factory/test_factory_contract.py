@@ -158,7 +158,7 @@ def test_every_snapshot_agent_row_says_whether_a_held_plan_approval_waits_for_it
     note = contract.HeldPlanGo.model_fields["note"]
     assert (note.annotation, note.default) == (str | None, None)
     go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)
-    assert go.model_dump() == {"permission_mode": "default", "line": "Your plan has the go. Go on to Code.", "note": None}
+    assert go.model_dump() == {"permission_mode": "default", "line": "Your plan is approved. Go on to Code.", "note": None}
     with pytest.raises(ValidationError):
         contract.HeldPlanGo(permission_mode="plan", line=contract.PLAN_GO_LINE)
 

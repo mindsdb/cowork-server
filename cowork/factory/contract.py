@@ -1767,7 +1767,7 @@ class RelaunchAnswerFields(BaseModel):
 
 
 #: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
-PLAN_GO_LINE = "Your plan has the go. Go on to Code."
+PLAN_GO_LINE = "Your plan is approved. Go on to Code."
 
 
 class HeldPlanGo(BaseModel):

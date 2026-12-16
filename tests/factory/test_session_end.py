@@ -765,7 +765,7 @@ async def test_session_close_without_an_open_ask_still_waits_for_the_user(store,
     ("build", "build-3f9a1c2e", "End Build?"),
     ("build", "build-3f9a1c2e-b", "End Build?"),
     ("build", "build-3f9a1c2e-27", "End Build?"),
-    ("start_work", "start-work-3f9a1c2e", "End Start work?"),
+    ("start_work", "start-work-3f9a1c2e", "End Plan?"),
     ("pr_review", "pr-review-3f9a1c2e-c", "End PR review?"),
 ])
 def test_the_close_request_names_the_agents_kind_not_its_handle(store, flow_agent, name, summary):

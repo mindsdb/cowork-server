@@ -121,8 +121,8 @@ async def test_a_codex_tab_writer_is_told_to_read_its_plans_go_with_work_item_ge
     description = tools["step_done"]["description"]
     assert ("In a Codex tab in the person's terminal, the person approves the plan in Cowork's Inbox and then tells "
             "you to go on, so read plan_review with work_item_get before you build: the decision approve_review_edits "
-            "is the go.") in description
-    assert "In Code, the go starts your build turn, and Code refuses a move to build until then." in description
+            "is the approval.") in description
+    assert "In Code, the approval starts your build turn, and Code refuses a move to build until then." in description
 
     async def plan_review() -> dict:
         return (await mcp.library_call(client, token, "work_item_get", work_item_id=item.id))["plan_review"]
@@ -310,7 +310,7 @@ async def test_a_codex_writer_builds_only_after_its_plan_go(
             "prompt": "Build it now", "task_mode": "build", "expected_event_count": planned.event_count,
         })
         assert early.status_code == 409, early.text
-        assert "once its plan has the go" in early.text
+        assert "once its plan is approved" in early.text
         sent = len(engine.prompts)
         plan = await asyncio.to_thread(open_plan, db_uri=factory_home.db_uri, service=service, session_id=session_id,
                                        flow_agent=role)
@@ -639,7 +639,7 @@ async def test_a_plan_revised_after_its_go_needs_a_go_of_its_own(
         assert _agent_step(db_uri=factory_home.db_uri, owner_user_id=revised.user_id,
                            work_item_id=revised.work_item_id) == "plan"
         # A Chat move to build waits for the revised plan's go too.
-        with pytest.raises(StateConflict, match="once its plan has the go"):
+        with pytest.raises(StateConflict, match="once its plan is approved"):
             service.submit_mode_turn(session_id, ModeTurnRequest(
                 prompt="Build", task_mode="build", expected_event_count=held.event_count,
             ), CREDS)
@@ -1080,7 +1080,7 @@ async def test_a_move_to_build_on_a_go_no_send_claimed_waits_for_cowork_to_send_
             "prompt": "Build it now", "task_mode": "build", "expected_event_count": idle.event_count,
         })
         assert moved.status_code == 409, moved.text
-        assert "Cowork starts the build itself once the go is sent" in moved.text
+        assert "Cowork starts the build itself once the approval is sent" in moved.text
         sent = len(engine.prompts)
         await asyncio.to_thread(engine_plan_go.reconcile_writer_now, db_uri=factory_home.db_uri,
                                 session_id=session_id)
@@ -1151,14 +1151,14 @@ async def test_a_revised_plan_or_an_ended_writer_gets_no_build_turn(
     # Neither tried a build turn: an ended agent has nothing to build.
     assert _warnings(caplog) == []
     task = service.get_session(revising)
-    with pytest.raises(StateConflict, match="once its plan has the go"):
+    with pytest.raises(StateConflict, match="once its plan is approved"):
         service.submit_mode_turn(revising, ModeTurnRequest(
             prompt="Build", task_mode="build", expected_event_count=task.event_count,
         ), CREDS)
     # A task stored before Code saved the Factory marker reads its launch instead, and waits all the same.
     unmarked = service.store.update_session(revising, lambda current: setattr(current, "factory_owned", False))
     assert unmarked.factory_owned is False
-    with pytest.raises(StateConflict, match="once its plan has the go"):
+    with pytest.raises(StateConflict, match="once its plan is approved"):
         service.submit_mode_turn(revising, ModeTurnRequest(
             prompt="Build", task_mode="build", expected_event_count=unmarked.event_count,
         ), CREDS)

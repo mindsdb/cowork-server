@@ -22,18 +22,18 @@ KINDS = {
     "pr-fix": {"review": "review-own-pr"},
 }
 STEPS = {
-    "start-work": ("Draft", "Ticket draft", "Your sign-off", "Create the ticket"),
-    "kickoff-ticket": ("Plan", "Code", "Your sign-off"),
-    "review-own-pr": ("Verify", "Fix plan", "Push fixes", "Your sign-off", "Ask for reviews"),
-    "find-and-fix": ("Reproduce", "Find the cause", "Plan the fix", "Fix", "Your sign-off"),
+    "start-work": ("Draft", "Ticket draft", "Sign-off", "Create the ticket"),
+    "kickoff-ticket": ("Build plan", "Code", "Sign-off"),
+    "review-own-pr": ("Verify", "Fix plan", "Push fixes", "Sign-off", "Ask for reviews"),
+    "find-and-fix": ("Reproduce", "Find the cause", "Plan the fix", "Fix", "Sign-off"),
     "answer-question": ("Answer",),
-    "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Your sign-off", "Post"),
+    "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
 }
 AGENTS = (*STEPS, "coordinator")
 SHARED = {"findings-format", "cowork-review", "anton-git-pr"}
 PICKS = {"recommended_harness", "recommended_model", "recommended_effort", "recommended_mode"}
 STEP_IDS = {
-    "Create the ticket": "create_ticket", "Your sign-off": "sign_off", "Find the cause": "find_cause",
+    "Create the ticket": "create_ticket", "Sign-off": "sign_off", "Build plan": "plan", "Find the cause": "find_cause",
     "Plan the fix": "plan_fix", "Read the ask": "read_ask",
 }
 #: The tools the coordinator's skill may name, each one the sidecar serves the coordinator.
@@ -148,7 +148,7 @@ def test_the_coordinator_reads_gates_and_only_treats_the_persons_decision_as_app
     body = prose("coordinator")
     assert "gates" in body and "work_item_get" in body
     assert "mail_send" in body and re.search(r"never (use )?sendmessage", body)
-    assert re.search(r"peer message[^.]*never grants the user's go", body)
+    assert re.search(r"peer message[^.]*never grants the user's approval", body)
     assert "missing tool" in body and "never substitute a shell command" in body
 
 
@@ -201,7 +201,7 @@ def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_fram
     assert body.count(HAND_OFF_TAKES_THE_PICKS) == (1 if name in SUGGESTERS else 0), name
     body = body.replace(HAND_OFF_TAKES_THE_PICKS, "")
     for line in ("read the work item, its description and its gates", "work_item_note_append", "sendmessage",
-                 "peer message", "never grants the user's go", "never substitute a shell command",
+                 "peer message", "never grants the user's approval", "never substitute a shell command",
                  "for the next agent", "immediately before the final step_done", "never start that agent"):
         assert line not in body, (name, line)
     assert not re.search(r"send next as", body), name
@@ -298,7 +298,7 @@ def test_build_and_debug_refresh_only_an_unstarted_branch_and_estimate_the_plan(
     body = prose(name)
     in_order(body, "fetch", "base first", "no commits of its own", "fast-forward", "own commits",
              "leave the branch", "merge on the pr branch", "never rebase pushed commits")
-    in_order(body, "plan page", "estimate_set", "plan go", "sign-off", "pr_create_draft")
+    in_order(body, "plan page", "estimate_set", "plan approval", "sign-off", "pr_create_draft")
 
 
 #: What every job skill says about a progress report, word for word.
@@ -308,7 +308,8 @@ PLAN_MODE_REPORTS = (
 )
 #: What Build's skill adds to it, word for word.
 SPLIT_REPORT = (
-    " The one exception is a split's `step_done`, which you make in plan mode before the go, as the Plan step says."
+    " The one exception is a split's `step_done`, which you make in plan mode before the approval, as the Build plan "
+    "step says."
 )
 
 
@@ -327,8 +328,8 @@ def test_every_job_skill_says_plan_mode_asks_before_a_progress_report(name):
 #: Each writer's skill, the pages it saves before plan mode, and when it saves them once it is in plan mode.
 CLAUDE_CODE_PLAN_PAGES = {
     "kickoff-ticket": ("the page", "after the user approves your plan in ExitPlanMode"),
-    "find-and-fix": ("your pages", "after the go"),
-    "review-own-pr": ("the findings page", "after the go"),
+    "find-and-fix": ("your pages", "after the approval"),
+    "review-own-pr": ("the findings page", "after the approval"),
 }
 
 
@@ -344,12 +345,13 @@ def test_claude_code_writers_report_after_the_go_and_keep_their_plan_whole(name,
                  f"`step_done` progress reports included. So write {pages} and report your steps before you call "
                  f"EnterPlanMode, or {after} if you are already in plan mode.")
     split = ("A split's `step_done` is the one exception: it opens the plan ask, so in plan mode make that call before "
-             "the go, and it runs once the user allows it. The plan ask's decision is the split's go. That go leaves "
-             "you in plan mode, so then present the approved plan with ExitPlanMode before your next write.")
+             "the approval, and it runs once the user allows it. The plan ask's decision is the split's approval. That "
+             "approval leaves you in plan mode, so then present the approved plan with ExitPlanMode before your next write.")
     present = "plan with ExitPlanMode and wait for the answer, which comes from the Inbox or the tab."
     whole = (f"Keep the plan under {ASK_PLAN_MAX_CHARS:,} characters, and leave credential-shaped `name: value` or "
              "`name=value` text, such as a `token: str` field or `password=…`, out of it, since the Inbox answers "
-             "only a plan it can show in full, and only the tab answers any other. An ExitPlanMode error is never a go.")
+             "only a plan it can show in full, and only the tab answers any other. An ExitPlanMode error is never an "
+             "approval.")
     assert (split in text) == (name == "kickoff-ticket")
     # The plan-mode rule, Build's split, the ExitPlanMode plan and its bound, then the Codex sentence with its own.
     in_order(text, plan_mode, *([split] if name == "kickoff-ticket" else []), present, whole, "In a Codex session")
@@ -362,24 +364,24 @@ def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs()
     in_order(plan, "part label", "child instructions", "only the parent", "step_done(agent_step)")
     part_plan = plan[plan.index("entry in parts"):]
     assert PICKS <= set(re.findall(r"recommended_\w+", part_plan))
-    in_order(part_plan, "step_done", "proposed parts", "plan ask", "plan go")
+    in_order(part_plan, "step_done", "proposed parts", "plan ask", "plan approval")
     in_order(child, "worktree", "part_set", "label", "agent_step", "code", "omit state",
              "commit", "checks", "resume_card_write", "part_set", "done", "mail_send", "parent")
     assert "pr_create_draft" not in child and "step_done" not in child
-    in_order(parent, "linear_issue_create", "user's own go", "part_set", "sub_issue",
+    in_order(parent, "linear_issue_create", "user's own approval", "part_set", "sub_issue",
              "merge every completed part", "git merge --no-ff", "every repository that part changed",
              "cannot resolve a conflict", "ask_user", "conflicting files", "wait for the answer",
              "finish the merge in each affected repository", "part_set", "merged", "checks on the combined result",
-             "parts passed separately", "failing combined check blocks your sign-off, draft pr requests and hand-off",
+             "parts passed separately", "failing combined check blocks the sign-off, draft pr requests and hand-off",
              "fix the failure", "ask_user", "repository and failing command", "repeat the checks",
-             "pass in every repository", "after your sign-off", "one draft pr per", "pr_create_draft", "merge order", "allow once")
+             "pass in every repository", "after the sign-off", "one draft pr per", "pr_create_draft", "merge order", "allow once")
     in_order(parent, "tool is missing", "no git push or gh", "no draft pr opened")
 
 
 def test_review_reads_threads_at_fix_plan_and_leaves_public_actions_to_the_person():
     review = prose("review-own-pr")
     in_order(review, "2. fix plan.", "github_pr_status", "unresolved_threads", "fix, reply, resolve, or leave",
-             "fold each fix", "exact draft reply", "go before editing",
+             "fold each fix", "exact draft reply", "approval before editing",
              "sign-off", "after sign off", "already resolved", "already posted", "target and exact reply",
              "reaches other people ask", "prompts for this exact action", "person's approval", "auto sign-off leaves the draft pending",
              "unanswered ask", "missing tool", "keep the draft", "copy message")
@@ -387,7 +389,7 @@ def test_review_reads_threads_at_fix_plan_and_leaves_public_actions_to_the_perso
 
 def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_the_existing_pr():
     body = prose("review-own-pr")
-    in_order(body, "preceding agent's worktree", "debug's for a debug work item", "build's otherwise", "verify on a debug", "reproduction", "fix plan", "go before editing",
+    in_order(body, "preceding agent's worktree", "debug's for a debug work item", "build's otherwise", "verify on a debug", "reproduction", "fix plan", "approval before editing",
              "push fixes", "pr_create_draft", "allow once", "existing pr", "only for a repository that has none",
              "tool is missing", "no git push or gh", "fixes were not pushed",
              "send back", "redo by debug on a debug work item", "by build on other kinds", "ask for reviews", "copy message")
