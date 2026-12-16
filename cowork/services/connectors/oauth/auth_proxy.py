@@ -245,25 +245,6 @@ async def proxy_datasource_share(
     )
 
 
-# The organization's switch. Unlike the routes above, auth registers this path
-# with its trailing slash.
-
-
-async def proxy_org_connection_sharing(
-    org_id: str, request: Request, settings: OAuthSettings, *, enabled: bool | None = None
-) -> dict:
-    """Read the switch, or set it when ``enabled`` is given. auth answers 404
-    while datasource sharing is off and 403 to a caller who cannot manage the
-    organization."""
-    path = f"/v1/organizations/{quote(org_id, safe='')}/connection-sharing/"
-    if enabled is None:
-        return await _relay("GET", path, request=request, settings=settings, keep_code=True)
-    return await _relay(
-        "PUT", path, request=request, settings=settings,
-        json_body={"members_can_share_connections": enabled}, keep_code=True,
-    )
-
-
 async def proxy_datasource_detail(connection_id: int, request: Request, settings: OAuthSettings) -> dict:
     return await _relay(
         "GET", f"/v1/datasources/{connection_id}", request=request, settings=settings, keep_code=True,

@@ -17,8 +17,6 @@ interface excludes it from every conversation.
 The list stays an array of the connections the caller manages, so an app from
 before sharing reads it unchanged. The connections shared with the caller, and
 whether they may share, come from their own route, which that app never calls.
-The organization's switch is changed from a web sign-in only, as the
-organization's appearance is: an API key gets 403.
 """
 
 from __future__ import annotations
@@ -30,7 +28,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
 from cowork.common.settings.app_settings import OAuthSettings
 from cowork.db.scoped import TenantScope, get_tenant_scope
-from cowork.principal import hub_credential_for, is_session_jwt
 from cowork.schemas.connectors import (
     DatasourceConnectionResponse,
     DatasourceCreateRequest,
@@ -38,8 +35,6 @@ from cowork.schemas.connectors import (
     DatasourceSharedResponse,
     DatasourceSharingRequest,
     DatasourceSharingResponse,
-    OrgConnectionSharingUpdate,
-    OrgConnectionSharingView,
 )
 from cowork.services.connectors.datasource_validation import validate_and_reread
 from cowork.services.connectors.datasources import (
@@ -50,8 +45,6 @@ from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.skill_sharing import normalize_team_ids, normalize_user_ids
 
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
-
-SIGN_IN_TO_CHANGE = "Sign in to Cowork on the web to change this setting."
 
 
 async def _require_org(scope: ScopeDep) -> None:
@@ -100,46 +93,6 @@ async def list_shared_datasource_connections(request: Request) -> DatasourceShar
             "shared_with_you": shared if isinstance(shared, list) else [],
             "sharing": sharing if isinstance(sharing, dict) else None,
         }
-    )
-
-
-def _session_credential(request: Request, scope: TenantScope) -> str:
-    """The caller's MindsHub credential, refused with 403 unless it is a web sign-in."""
-    credential = hub_credential_for(request, org_mode=scope.org_mode, org_id=scope.org_id)
-    if not is_session_jwt(credential):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SIGN_IN_TO_CHANGE)
-    return credential
-
-
-async def _org_switch(request: Request, scope: TenantScope, *, enabled: bool | None) -> dict:
-    """Relay the organization's switch; auth's 401 is answered as 403, never as a sign-out."""
-    try:
-        return await auth_proxy.proxy_org_connection_sharing(
-            scope.org_id or "", request, OAuthSettings(), enabled=enabled
-        )
-    except HTTPException as refused:
-        if refused.status_code == status.HTTP_401_UNAUTHORIZED:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SIGN_IN_TO_CHANGE) from refused
-        raise
-
-
-@router.get("/org-sharing", response_model=OrgConnectionSharingView)
-async def get_org_connection_sharing(request: Request, scope: ScopeDep) -> OrgConnectionSharingView:
-    """Whether members may share their connections, and how many they share;
-    404 while datasource sharing is off, 403 to anyone who cannot manage the organization."""
-    _session_credential(request, scope)
-    return OrgConnectionSharingView.model_validate(await _org_switch(request, scope, enabled=None))
-
-
-@router.put("/org-sharing", response_model=OrgConnectionSharingView)
-async def put_org_connection_sharing(
-    body: OrgConnectionSharingUpdate, request: Request, scope: ScopeDep
-) -> OrgConnectionSharingView:
-    """Let members share their connections, or stop them; auth cuts off everyone
-    using a member's shared connection when it is turned off."""
-    _session_credential(request, scope)
-    return OrgConnectionSharingView.model_validate(
-        await _org_switch(request, scope, enabled=body.members_can_share_connections)
     )
 
 

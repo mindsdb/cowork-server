@@ -730,8 +730,6 @@ class DatasourceSharingAbility(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     can_share: bool
-    shares_to_admins: bool
-    members_can_share: bool
 
 
 class DatasourceSharedResponse(BaseModel):
@@ -770,24 +768,6 @@ class DatasourceSharingResponse(BaseModel):
     org_allowed: bool
     allowed_team_ids: list[str]
     allowed_user_ids: list[str]
-
-
-class OrgConnectionSharingUpdate(BaseModel):
-    """The organization's switch for members sharing their database connections."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    members_can_share_connections: bool
-
-
-class OrgConnectionSharingView(BaseModel):
-    """The switch, and on a read how many connections turning it off would
-    stop sharing (absent from a write's answer)."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    members_can_share_connections: bool
-    member_shared_connections: int | None = None
 
 
 class ConnectorTestAnswer(BaseModel):

@@ -70,7 +70,7 @@ SHARED_ITEM = {
     "editable": False,
 }
 
-ABILITY = {"can_share": True, "shares_to_admins": False, "members_can_share": True}
+ABILITY = {"can_share": True}
 
 
 def _session_jwt(subject: str) -> str:
@@ -394,8 +394,6 @@ def test_an_org_request_without_identity_headers_never_reaches_auth(org_client, 
         ("post", "/api/v1/connectors/datasources/7/validation-retry", None),
         ("get", "/api/v1/connectors/datasources/shared", None),
         ("put", "/api/v1/connectors/datasources/7/sharing", NOBODY),
-        ("get", "/api/v1/connectors/datasources/org-sharing", None),
-        ("put", "/api/v1/connectors/datasources/org-sharing", {"members_can_share_connections": False}),
     ],
 )
 def test_every_route_is_absent_in_local_mode(local_client, relay, method, path, body):
@@ -722,50 +720,19 @@ def test_sharing_off_answers_the_share_route_with_auths_404(org_client, relay):
     assert res.status_code == 404
 
 
-def test_the_org_switch_is_read_and_set_at_auths_exact_path(org_client, relay):
-    recorded, scripted = relay
-    org = MEMBER_HEADERS["X-Organization-Id"]
-    scripted["body"] = {"members_can_share_connections": True, "member_shared_connections": 3}
-
-    read = org_client.get("/api/v1/connectors/datasources/org-sharing", headers=SESSION_HEADERS)
-    scripted["body"] = {"members_can_share_connections": False}
-    write = org_client.put(
-        "/api/v1/connectors/datasources/org-sharing",
-        json={"members_can_share_connections": False},
-        headers=SESSION_HEADERS,
-    )
-
-    assert read.json() == {"members_can_share_connections": True, "member_shared_connections": 3}
-    assert write.json() == {"members_can_share_connections": False, "member_shared_connections": None}
-    path = f"/v1/organizations/{org}/connection-sharing/"
-    assert [f"{r.method} {r.url.path}" for r in recorded] == [f"GET {path}", f"PUT {path}"]
-    assert json.loads(recorded[1].content) == {"members_can_share_connections": False}
-
-
 @pytest.mark.parametrize("method", ["get", "put"])
-def test_the_org_switch_takes_a_web_sign_in_only(org_client, relay, method):
+def test_there_is_no_org_switch_to_relay(org_client, relay, method):
     recorded, _ = relay
 
     res = org_client.request(
         method.upper(),
         "/api/v1/connectors/datasources/org-sharing",
-        json={"members_can_share_connections": True} if method == "put" else None,
-        headers={**MEMBER_HEADERS, "Authorization": "Bearer mdb_an_api_key"},
+        json={"members_can_share_connections": False} if method == "put" else None,
+        headers=SESSION_HEADERS,
     )
 
-    assert res.status_code == 403
+    assert res.status_code in (404, 405, 422)
     assert recorded == []
-
-
-@pytest.mark.parametrize(("auth_status", "expected"), [(401, 403), (403, 403), (404, 404)])
-def test_the_org_switch_never_answers_a_sign_out(org_client, relay, auth_status, expected):
-    """auth's 401 is answered as 403, which the app never reads as its own sign-out; 404 means no switch."""
-    _, scripted = relay
-    scripted["status"], scripted["body"] = auth_status, {"detail": "no"}
-
-    res = org_client.get("/api/v1/connectors/datasources/org-sharing", headers=SESSION_HEADERS)
-
-    assert res.status_code == expected
 
 
 def test_create_sends_the_budget_only_when_given(org_client, relay):
