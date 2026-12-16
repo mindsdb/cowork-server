@@ -28,6 +28,7 @@ from cowork.factory.usage_summary import (
 )
 from cowork.factory.work_item_cost import read_cost_lines
 from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory.test_factory_lineage import LIBRARY_FOLDER_ROLLBACK
 
 REVISION = "dd04e91744fa"
 PREVIOUS = "db28220a71ff"
@@ -289,6 +290,10 @@ def test_each_upgrade_and_downgrade_shapes_the_table_and_keeps_only_owned_rows(f
         assert table() == unowned_shape
         assert rows() == [("Stop", 2.5)]
 
+        # A project's own Library folder rolls back too, as FACTORY.md says: its joins build on the base's heads, which
+        # descend from the usage summary's revision, so these downgrades drop those joins and alone would leave its
+        # revision bd938e5909bb as a head.
+        downgrade(LIBRARY_FOLDER_ROLLBACK)
         downgrade(PREVIOUS)
         assert table() is None
         assert factory_home.rows(sql="SELECT version_num FROM alembic_version_factory") == [(PREVIOUS,)]

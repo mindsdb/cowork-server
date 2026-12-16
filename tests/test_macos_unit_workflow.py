@@ -27,10 +27,19 @@ CHECK_STEP = "Check the inventory and require the native cases to pass"
 PLATFORMS = ("darwin", "linux", "win32")
 
 # These skip themselves at run time on a case-sensitive volume, which every
-# Linux runner has, so no marker names macOS.
+# Linux runner has, so no marker names macOS. The both-ways rows also skip
+# away from APFS's one spelling of a name in NFC and NFD, and from macOS's
+# /var link, which a pytest.param can't mark.
+_BOTH_WAYS = "tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must"
 CASE_INSENSITIVE_VOLUME_CASES = frozenset({
     "tests/test_artifact_workspace_identity_gate.py::test_a_case_mismatched_primary_reports_the_disk_spelling",
     "tests/test_artifact_workspace_identity_gate.py::test_the_recorded_primary_is_accepted_on_a_case_insensitive_volume",
+    f"{_BOTH_WAYS}[the-notes-by-macos-var-spelling]",
+    f"{_BOTH_WAYS}[the-data-folder-in-another-case]",
+    f"{_BOTH_WAYS}[another-projects-folder-in-another-case]",
+    f"{_BOTH_WAYS}[a-different-file-at-that-path-in-another-case]",
+    f"{_BOTH_WAYS}[a-folder-named-with-an-accent-picked-in-nfd]",
+    f"{_BOTH_WAYS}[look-after-a-case-only-rename-of-the-folder]",
 })
 # A macOS-only case the job doesn't require, mapped to the reason.
 NOT_REQUIRED: dict[str, str] = {

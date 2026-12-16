@@ -7,6 +7,7 @@ free is checked beside all of it."""
 
 import os
 import subprocess
+import sys
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
@@ -126,10 +127,12 @@ def disk(
     monkeypatch,
 ) -> Disk:
     """The disk of a user who runs Claude Code, Codex and the Cowork desktop. The home holds Claude Code's settings and
-    skills, the user's keys, the desktop's data folder and app profile, and the Anton CLI's folder. Codex's settings
-    are a link into a dotfiles folder, and ``CLAUDE_CONFIG_DIR`` moves Claude Code's settings to a folder of the
-    user's own. The Project lists a repository checkout at ``~/Projects/cowork`` and a plain folder at ``~/Sites/blog``,
-    and a second Project's own folder is ``~/beta``."""
+    skills, the user's keys, the desktop's data folder and its app profile where macOS keeps it, and the Anton CLI's
+    folder. Codex's settings are a link into a dotfiles folder, and ``CLAUDE_CONFIG_DIR`` moves Claude Code's settings
+    to a folder of the user's own. The Project lists a repository checkout at ``~/Projects/cowork`` and a plain folder
+    at ``~/Sites/blog``, and a second Project's own folder is ``~/beta``. No variable moves ``~/.config``, which holds
+    the desktop's app profile on Linux, so a runner's own ``XDG_CONFIG_HOME`` changes no answer."""
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     for names in (
         (".claude", "skills"), (".ssh",), (".aws",), (".gnupg",), (".kube",), (".config", "gh"),
         ("Library", "Keychains"), (".cowork",), (".anton",), ("Library", "Application Support", "MindsHub Cowork"),
@@ -311,15 +314,6 @@ COWORK = [
     refuse("desktop_data_folder_by_name", Code.inside_private_storage, _in_home(".cowork")),
     refuse("inside_desktop_data_folder", Code.inside_private_storage, _in_home(".cowork", "notes")),
     refuse("anton_cli_folder", Code.inside_private_storage, _in_home(".anton")),
-    refuse(
-        "desktop_app_profile", Code.inside_private_storage,
-        _in_home("Library", "Application Support", "MindsHub Cowork"),
-    ),
-    # The released desktop's Electron profile keeps its first name, anton.
-    refuse(
-        "released_desktop_app_profile", Code.inside_private_storage,
-        _in_home("Library", "Application Support", "anton"),
-    ),
 ]
 
 
@@ -364,9 +358,6 @@ CONFIG = [
     refuse("holds_moved_claude_settings", Code.user_config_folder, _in_home("agents")),
     refuse("moved_codex_settings", Code.user_config_folder, _moved_by("CODEX_HOME", "agents", "codex-work")),
     refuse(
-        "moved_xdg_config", Code.user_config_folder, _moved_by("XDG_CONFIG_HOME", "dotfiles", "config"),
-    ),
-    refuse(
         "moved_gnupg", Code.user_config_folder, _moved_by("GNUPGHOME", "dotfiles", "gnupg"),
     ),
     accept("prompts_in_dotfiles", _in_home("dotfiles", "prompts")),
@@ -382,13 +373,9 @@ CONFIG = [
     refuse("aws", Code.user_config_folder, _in_home(".aws")),
     refuse("gnupg", Code.user_config_folder, _in_home(".gnupg")),
     refuse("kube", Code.user_config_folder, _in_home(".kube")),
-    refuse("config", Code.user_config_folder, _in_home(".config")),
     refuse("prompts_under_config", Code.user_config_folder, _in_home(".config", "fabric", "patterns")),
     accept("icloud_drive_notes", _in_home("Library", "Mobile Documents", "com~apple~CloudDocs", "Notes")),
     refuse("keychains", Code.user_config_folder, _in_home("Library", "Keychains")),
-    # ~/Library holds the keychains and the desktop's app profile, and the profile's check comes first.
-    refuse("library_of_the_home", Code.contains_private_storage, _in_home("Library")),
-    refuse("application_support", Code.contains_private_storage, _in_home("Library", "Application Support")),
     # A sandboxed writing app keeps its local documents in its container.
     accept("ia_writer_local_documents", _in_home("Library", "Containers", "pro.writer.mac", "Data", "Documents")),
     # launchd runs what a user puts in ~/Library/LaunchAgents at the next login. Listing it is a choice to let agents
@@ -407,8 +394,62 @@ CONFIG = [
 @pytest.mark.parametrize("row", CONFIG)
 async def test_save_refuses_agent_settings_and_keys_and_keeps_folders_beside_them_free(api, disk, row):
     """Save refuses the user's agent settings and keys wherever a link or a variable puts them, a folder inside one, and
-    a folder that holds one, such as ``~/Library``. A folder beside one, or whose name only starts like one, stays
+    a folder that holds one, such as ``~/dotfiles``. A folder beside one, or whose name only starts like one, stays
     free, and so do the cloud folders and app containers under ``~/Library`` beside the keychains."""
+    await _check(api=api, disk=disk, row=row)
+
+
+# The desktop's Electron profile sits in the platform's app-data folder (``cowork.common.paths.electron_app_data``):
+# ~/Library/Application Support on macOS, and ~/.config, or the folder ``XDG_CONFIG_HOME`` names, on Linux.
+MACOS_APP_DATA = [
+    refuse(
+        "desktop_app_profile", Code.inside_private_storage,
+        _in_home("Library", "Application Support", "MindsHub Cowork"),
+    ),
+    # The released desktop's Electron profile keeps its first name, anton.
+    refuse(
+        "released_desktop_app_profile", Code.inside_private_storage,
+        _in_home("Library", "Application Support", "anton"),
+    ),
+    refuse("application_support", Code.contains_private_storage, _in_home("Library", "Application Support")),
+    # ~/Library holds the keychains and the desktop's app profile, and the profile's check comes first.
+    refuse("library_of_the_home", Code.contains_private_storage, _in_home("Library")),
+    refuse("config", Code.user_config_folder, _in_home(".config")),
+    refuse("moved_xdg_config", Code.user_config_folder, _moved_by("XDG_CONFIG_HOME", "dotfiles", "config")),
+]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the desktop keeps its app profile in ~/Library on macOS only")
+@pytest.mark.parametrize("row", MACOS_APP_DATA)
+async def test_save_refuses_the_desktop_s_app_profile_where_macos_keeps_it(api, disk, row):
+    """On macOS the desktop's app profile is in ~/Library/Application Support, so Save refuses it and each folder
+    that holds it as Cowork's storage, and ~/.config, wherever ``XDG_CONFIG_HOME`` moves it, as the user's settings."""
+    await _check(api=api, disk=disk, row=row)
+
+
+def _profile_in_moved_xdg_config(disk: Disk) -> str:
+    """The desktop's app profile in the folder ``XDG_CONFIG_HOME`` moves ~/.config to."""
+    return str(_folder(Path(_moved_by("XDG_CONFIG_HOME", "dotfiles", "config")(disk)) / "MindsHub Cowork"))
+
+
+LINUX_APP_DATA = [
+    refuse("desktop_app_profile", Code.inside_private_storage, _in_home(".config", "MindsHub Cowork")),
+    # The released desktop's Electron profile keeps its first name, anton.
+    refuse("released_desktop_app_profile", Code.inside_private_storage, _in_home(".config", "anton")),
+    # ~/.config holds the desktop's app profile, and the profile's check comes before the settings check.
+    refuse("config", Code.contains_private_storage, _in_home(".config")),
+    refuse("moved_xdg_config", Code.contains_private_storage, _moved_by("XDG_CONFIG_HOME", "dotfiles", "config")),
+    refuse("profile_in_moved_xdg_config", Code.inside_private_storage, _profile_in_moved_xdg_config),
+    # Linux keeps no app profile in ~/Library/Application Support, so a folder of that name is the user's own.
+    accept("application_support", _in_home("Library", "Application Support")),
+]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the desktop keeps its app profile in ~/.config on Linux")
+@pytest.mark.parametrize("row", LINUX_APP_DATA)
+async def test_save_refuses_the_desktop_s_app_profile_where_linux_keeps_it(api, disk, row):
+    """On Linux the desktop's app profile is in ~/.config, or the folder ``XDG_CONFIG_HOME`` names, so Save refuses it
+    and each folder that holds it as Cowork's storage. A folder named as macOS's app-data folder is the user's own."""
     await _check(api=api, disk=disk, row=row)
 
 

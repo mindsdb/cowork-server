@@ -191,6 +191,44 @@ class ProjectPathNotAllowedError(ValueError):
     """A caller chose a project folder on a deployment that does not allow one."""
 
 
+def library_folder_overlap(*, folder: str | Path, project_name: str, removes_a_remote: bool = False) -> str:
+    """Why a project can't take `folder`, which equals, sits inside or holds
+    the own Library folder of the project `project_name`
+    (`overlapping_library_folder_project`). With `removes_a_remote`, the
+    change only removes a checkout's remote, so the text says why that
+    matters and what the person can do instead."""
+    overlap = f"'{folder}' is the Library folder of the project '{project_name}', sits inside it, or holds it."
+    if removes_a_remote:
+        return f"{overlap} A checkout with no remote is where agents work in place, so keep its remote."
+    return f"{overlap} Choose another folder."
+
+
+def overlapping_library_folder_project(session: ScopedSession, *, path: Path) -> str | None:
+    """The name of the project whose own Factory Library folder `path`
+    equals, sits inside or holds, or None when it overlaps none. A project's
+    chats and agents work in its own folder in place, and Factory's agents in
+    each folder it lists and each checkout with no remote, so the files they
+    work on would list as the project's pages, as a worktree's would. A
+    project refuses such a folder, and the Library folder's Save refuses the
+    same overlap from its side (`cowork.factory.library_folder`). Both
+    compare folders as their volume opens them (`folders_overlap`), so on a
+    volume that tells case apart `Notes` neither is nor holds `notes`."""
+    from cowork.factory.library_folder import folders_overlap, real_folder
+    from cowork.factory.models import FactoryProjectLibraryFolder
+
+    if not session.has_table(FactoryProjectLibraryFolder):
+        return None
+    real = real_folder(folder=path)
+    rows = session.exec(
+        session.select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)
+    ).all()
+    for row in rows:
+        if folders_overlap(left=real, right=real_folder(folder=Path(row.folder))):
+            owner = session.get(Project, row.project_id)
+            return display_label(owner) if owner else str(row.project_id)
+    return None
+
+
 class ProjectInUseError(Exception):
     """Another person still has conversations or schedules in a shared project.
 
@@ -982,6 +1020,33 @@ class ProjectService:
                 continue
         return False
 
+    def _republish_library_pages_in_the_store(self, project_id: UUID) -> None:
+        """Mark each Factory Library page Cowork made in the project's own
+        Library folder as waiting for its publish, before the delete's
+        cascade takes the folder's row. Each such page then has its file in
+        the store's Library folder again, where a page copied at the folder's
+        Save still has its file from before the Save. The mark makes the next
+        open, list or start write the head there
+        (`cowork.factory.library.publish_pending_page`), where the
+        outside-change check would keep that older file as an `external`
+        version on top of the head. A page listed from the folder fits no
+        place in the store, so the Library leaves it out instead."""
+        from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
+
+        if (
+            not self.session.has_table(FactoryProjectLibraryFolder)
+            or self.session.get(FactoryProjectLibraryFolder, project_id) is None
+        ):
+            return
+        pages = self.session.select(LibraryPageRow).where(
+            LibraryPageRow.project_id == str(project_id),
+            LibraryPageRow.file_origin == "cowork",
+            LibraryPageRow.head_version > 0,
+        )
+        for page in self.session.exec(pages).all():
+            page.pending_version = page.head_version
+            self.session.add(page)
+
     def _adopt_project_dir(self, base: str, path: Path) -> tuple[str, Path]:
         """Take a folder the user already has, creating nothing.
 
@@ -1009,6 +1074,8 @@ class ProjectService:
             raise ValueError("Choose a folder outside the Cowork projects directory")
         if self._path_in_use(resolved):
             raise ValueError("Another project already uses this folder")
+        if (owner := overlapping_library_folder_project(self.session, path=resolved)) is not None:
+            raise ValueError(library_folder_overlap(folder=resolved, project_name=owner))
         # Refused rather than bumped to `<name>-2`. The allocated path can
         # safely bump because `mkdir` arbitrates a concurrent pair; adoption
         # creates nothing, so it has no such backstop and `projects` has no
@@ -1515,6 +1582,7 @@ class ProjectService:
                     self.session.add(general)
             if before_commit is not None:
                 before_commit()
+            self._republish_library_pages_in_the_store(project_id)
             self.session.delete(project)
             from cowork.factory.models import KindOfWorkRow, MemoryFolderRow
 

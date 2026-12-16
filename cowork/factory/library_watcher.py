@@ -12,23 +12,32 @@ from collections.abc import Generator, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import monotonic
+from typing import NamedTuple
 
 from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 from watchfiles import Change, watch
 
-from cowork.common.paths import PinnedDir, dir_scandir, is_child_name
+from cowork.common.paths import PinnedDir, dir_scandir
 from cowork.factory.contract import LIBRARY_WATCH_ENTRY_LIMIT
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import LibraryWatcherStopped, LibraryWatcherStoppedData
-from cowork.factory.library import _library_directory, _sqlite_busy, check_page_file, page_watch_targets
-from cowork.factory.library_contracts import PAGE_KINDS, PageKind
+from cowork.factory.library import (
+    PageLocationError,
+    WatchedFolder,
+    _page_folder,
+    _sqlite_busy,
+    check_page_file,
+    kind_folders,
+    page_watch_targets,
+)
+from cowork.factory.library_contracts import path_key
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.watch_inventory import FileStamp, child_stamp, directory_count, directory_stamp
-from cowork.factory.watched_files import is_project_key, memory_tier_folder, named_folder
+from cowork.factory.watched_files import is_project_key, memory_tier_folder
 from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
@@ -53,8 +62,26 @@ def _sample(*, queue: deque[Path], limit: int) -> Iterator[Path]:
 
 
 class WatcherStopStatus(BaseModel):
+    """A stopped watch of one of a project's page folders: its direct entries
+    when it stopped, and the folder's path in the project's Library folder
+    (``WatchedFolder.relative``), such as ``findings`` in the store's
+    Library folder or ``reports/2026`` in a project's own folder."""
+
     entries: int
-    largest_folder: PageKind
+    largest_folder: str
+
+
+class StoppedFolder(NamedTuple):
+    """A page folder whose watch stopped past ``LIBRARY_WATCH_ENTRY_LIMIT``, and its project."""
+
+    project_id: str
+    status: WatcherStopStatus
+
+
+def _path_key(*, path: Path) -> str:
+    """The key every spelling of one path shares on APFS, read from the path
+    alone: case-folded, in one Unicode normalization (``path_key``)."""
+    return path_key(path=os.fspath(path))
 
 
 # The route reads the active run's snapshot. Stops from prior runs remain in the event stream.
@@ -63,39 +90,51 @@ _registry_lock = threading.Lock()
 
 
 def refresh_watch_targets(*, db_uri: str, path: Path | None = None) -> None:
-    """Wake the store watcher after a folder, page, or memory tier becomes available."""
+    """Wake the store watcher after a folder, page, or memory tier becomes
+    available. A page's file wakes it while the watcher has yet to register
+    the page or watch its folder, unless that folder's watch stopped."""
     with _registry_lock:
         watcher = _active.get(db_uri)
         if watcher is None:
             return
-        if path is None or (path.parent.parent.name not in watcher.stops and (
+        if path is None or (path.parent not in watcher.stops and (
             path not in watcher.pages or path.parent not in watcher.roots
         )):
             watcher.refresh.set()
 
 
 def watcher_status(*, db_uri: str, owner: str, project_id: str | None) -> WatcherStopStatus | None:
+    """The stopped watch of the project's page folders with the most entries, or None."""
     with _registry_lock:
         watcher = _active.get(db_uri)
-        if watcher is not None and project_id and watcher.owners.get(project_id) == owner:
-            return watcher.stops.get(project_id)
-    return None
+        if watcher is None or not project_id or watcher.owners.get(project_id) != owner:
+            return None
+        stops = [stop.status for stop in list(watcher.stops.values()) if stop.project_id == project_id]
+    return min(stops, key=lambda status: (-status.entries, status.largest_folder), default=None)
 
 
 class LibraryWatcher:
     def __init__(self, *, db_uri: str) -> None:
         self.db_uri = db_uri
-        self.root = _library_directory(db_uri=db_uri).expanduser().absolute()
         self.refresh = threading.Event()
         self.recover_legacy_memory = True
         self.done = threading.Event()
         self.pages: dict[Path, str] = {}
+        #: The project of each page in ``pages``, read from the page record.
+        self.page_projects: dict[Path, str] = {}
         self.slots: dict[Path, tuple[str, str]] = {}
         self.owners: dict[str, str] = {}
-        self.stops: dict[str, WatcherStopStatus] = {}
+        #: Each page folder the watch may cover, whether or not it exists, by
+        #: its path in its stored spelling. Each one is watched on its own.
+        self.folders: dict[Path, WatchedFolder] = {}
+        #: Each page folder whose watch stopped for the rest of the run.
+        self.stops: dict[Path, StoppedFolder] = {}
         self.entries: dict[Path, set[str]] = {}
         self.roots: frozenset[Path] = frozenset()
-        self.aliases: dict[Path, Path] = {}
+        #: The watched folders by ``_path_key`` of each path the system may
+        #: report them under: their stored spelling and their real path. Two
+        #: stored spellings of one folder are two watched folders.
+        self.aliases: dict[str, tuple[Path, ...]] = {}
         self.replaced_roots: set[Path] = set()
         self.unavailable_roots: set[Path] = set()
         self.subscription: _Subscription | None = None
@@ -112,7 +151,8 @@ class LibraryWatcher:
         self.audit_files: deque[Path] = deque()
 
     def _page_folder(self, *, folder: Path):
-        return named_folder(base=self.root.parent, parts=folder.relative_to(self.root.parent).parts, host_root=bool(self.root.name))
+        """Open a page folder through its Library folder, following no link below its base."""
+        return _page_folder(folder=self.folders[folder].folder, create=False)
 
     def _page_folder_exists(self, *, folder: Path) -> bool:
         try:
@@ -129,7 +169,8 @@ class LibraryWatcher:
         recover_memory_change_asks(db_uri=self.db_uri, include_legacy=self.recover_legacy_memory)
         if factory_owner_user_id():
             self.recover_legacy_memory = False
-        pages = page_watch_targets(db_uri=self.db_uri)
+        targets = page_watch_targets(db_uri=self.db_uri)
+        pages = {path: target.page_id for path, target in targets.pages.items()}
         slots = memory_watch_targets(db_uri=self.db_uri)
         with read_transaction(db_uri=self.db_uri) as db:
             rows = db.exec(select(LibraryPageRow.project_id, LibraryPageRow.owner_user_id).distinct()).all()
@@ -142,59 +183,66 @@ class LibraryWatcher:
                     owners.setdefault(project, owner)
         self.owners = owners
         self.pages, self.slots = pages, slots
+        self.page_projects = {path: target.project_id for path, target in targets.pages.items()}
         tiers = {path.parent: project for path, (project, _) in slots.items()}
         live_tiers = {folder for folder, key in tiers.items() if memory_tier_exists(directory=folder, project_key=key)}
         self.tiers = tiers
         self.missing_tiers = {folder: key for folder, key in tiers.items() if folder not in live_tiers}
 
-        page_folders: set[Path] = set()
+        # A project in the store's Library folder has its kind folders watched,
+        # and every folder that holds a registered page is watched, at any depth
+        # in a project's own folder. The project comes from the page record.
+        # A loop, not a comprehension over ``owners``, which holds the owner the
+        # launch names: Snyk counts what ``kind_folders`` returns as sanitized,
+        # but not a comprehension over a collection that holds such a value.
+        folders: dict[Path, WatchedFolder] = {}
         for project in owners:
-            if project in self.stops or not is_child_name(project):
-                continue
-            for kind in PAGE_KINDS:
-                folder = self.root / project / kind
-                if self._page_folder_exists(folder=folder):
-                    page_folders.add(folder)
-        self.missing_page_folders = {path.parent for path in pages if path.parent.parent.name not in self.stops} - page_folders
+            for watched in kind_folders(roots=targets.roots, project_id=project):
+                folders[watched.folder.path()] = watched
+        for path, target in targets.pages.items():
+            folders.setdefault(path.parent, target.folder)
+        self.folders = {folder: watched for folder, watched in folders.items() if folder not in self.stops}
+        page_folders = {folder for folder in self.folders if self._page_folder_exists(folder=folder)}
+        self.missing_page_folders = {path.parent for path in targets.pages if path.parent in self.folders} - page_folders
         return page_folders, live_tiers
 
-    def _stop_large_projects(self) -> None:
-        by_project: dict[str, list[tuple[int, str]]] = defaultdict(list)
-        for folder, names in self.entries.items():
-            by_project[folder.parent.name].append((len(names), folder.name))
-        for project, sizes in by_project.items():
-            total = sum(count for count, _ in sizes)
-            if total <= LIBRARY_WATCH_ENTRY_LIMIT or project in self.stops or project not in self.owners:
+    def _stop_large_folders(self) -> None:
+        """Stop the watch of each page folder past ``LIBRARY_WATCH_ENTRY_LIMIT``
+        direct entries for the rest of the run. The project's other folders,
+        and every other project, stay watched."""
+        for folder, names in list(self.entries.items()):
+            watched = self.folders.get(folder)
+            if (len(names) <= LIBRARY_WATCH_ENTRY_LIMIT or folder in self.stops or watched is None
+                    or watched.project_id not in self.owners):
                 continue
             # A delayed native batch can name a file already gone. Confirm the
-            # permanent stop against the current direct counts once at the boundary.
-            expected_folders = len(sizes)
-            sizes = []
-            for folder in self.entries:
-                if folder.parent.name == project:
-                    with self._watch_folder(folder=folder) as pinned:
-                        if pinned is None:
-                            break
-                        count = directory_count(folder=pinned)
-                        if count is None or count != len(self.entries[folder]):
-                            self._list_entries(folder=folder, pinned=pinned)
-                            count = len(self.entries[folder])
-                        sizes.append((count, folder.name))
-            total = sum(count for count, _ in sizes)
-            if len(sizes) != expected_folders or total <= LIBRARY_WATCH_ENTRY_LIMIT:
+            # permanent stop against the current direct count once at the boundary.
+            with self._watch_folder(folder=folder) as pinned:
+                if pinned is None:
+                    continue
+                count = directory_count(folder=pinned)
+                if count is None or count != len(names):
+                    self._list_entries(folder=folder, pinned=pinned)
+                    count = len(self.entries[folder])
+            if count <= LIBRARY_WATCH_ENTRY_LIMIT:
                 continue
-            largest = min(sizes, key=lambda item: (-item[0], item[1]))[1]
-            status = WatcherStopStatus(entries=total, largest_folder=largest)
+            status = WatcherStopStatus(entries=count, largest_folder=watched.relative)
+            project = watched.project_id
             append_event(db_uri=self.db_uri, event=LibraryWatcherStopped(
                 user_id=self.owners[project], project_id=project,
                 data=LibraryWatcherStoppedData(project_id=project, **status.model_dump()),
             ))
-            self.stops[project] = status
+            self.stops[folder] = StoppedFolder(project_id=project, status=status)
             notifier_for(db_uri=self.db_uri).publish_state_change()
             self.refresh.set()
 
     @contextmanager
     def _watch_folder(self, *, folder: Path) -> Iterator[PinnedDir | None]:
+        if folder not in self.tiers and folder not in self.folders:
+            # The last discovery dropped the folder, which an earlier
+            # subscription's last batch or a queued recheck still names.
+            yield None
+            return
         context = (memory_tier_folder(directory=folder, project_key=self.tiers[folder])
                    if folder in self.tiers else self._page_folder(folder=folder))
         with ExitStack() as stack:
@@ -223,12 +271,13 @@ class LibraryWatcher:
             self.entries[folder] = {entry.name for entry in entries}
 
     def _registered(self, *, path: Path, pinned: PinnedDir) -> Iterable[Path]:
-        for candidate in self.names_by_folder.get(path.parent, {}).get(path.name.casefold(), ()):
+        for candidate in self.names_by_folder.get(path.parent, {}).get(path_key(path=path.name), ()):
             if candidate.name == path.name:
                 yield candidate
                 continue
-            # Confirm aliases against this volume. A differently cased file on a
-            # case-sensitive volume isn't an event for the registered name.
+            # Confirm aliases against this volume. A file whose name differs in case
+            # or Unicode normalization on a sensitive volume isn't an event for the
+            # registered name.
             observed = child_stamp(folder=pinned, name=path.name)
             canonical = child_stamp(folder=pinned, name=candidate.name)
             if observed is None and canonical is None:
@@ -247,17 +296,25 @@ class LibraryWatcher:
         from cowork.factory.memory_watch import check_memory_slot
 
         page = self.pages.get(path)
-        if page is not None and path.parent.parent.name in self.stops:
+        if page is not None and path.parent in self.stops:
             page = None
         try:
             if path in self.slots:
                 key, slot = self.slots[path]
                 check_memory_slot(db_uri=self.db_uri, project_key=key, slot=slot)
             state = check_page_file(db_uri=self.db_uri, page_id=page, notify=False) if page is not None else None
-        except (OSError, OperationalError) as error:
-            retry = _sqlite_busy(error=error) if isinstance(error, OperationalError) else (
-                error.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EINVAL, errno.ENAMETOOLONG)
-            )
+        except (OSError, OperationalError, PageLocationError) as error:
+            if isinstance(error, PageLocationError):
+                # No Library folder holds the page's stored path any more, as
+                # when a delete of its project took the project's own folder
+                # row. A retry can't change that, so the watch reads its
+                # targets again, which leave the page out.
+                retry = False
+                self.refresh.set()
+            elif isinstance(error, OperationalError):
+                retry = _sqlite_busy(error=error)
+            else:
+                retry = error.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EINVAL, errno.ENAMETOOLONG)
             if retry:
                 delay = min(self.retry_files.get(path, (0.0, 0.25))[1] * 2, 30.0)
                 self.retry_files[path] = (monotonic() + delay, delay)
@@ -281,18 +338,21 @@ class LibraryWatcher:
             return
         touched: dict[Path, dict[str, set[Change]]] = defaultdict(lambda: defaultdict(set))
         for change, name in changes:
+            # Drop each event by its path alone, before any read. A folder the
+            # system spells differently from its stored path, such as
+            # Findings/ for findings/ or a name in NFD, keys the same.
             observed = Path(name)
-            folder = self.aliases.get(observed.parent)
-            if folder is not None:
+            for folder in self.aliases.get(_path_key(path=observed.parent), ()):
                 touched[folder][observed.name].add(change)
-            if observed in self.aliases and change in (Change.added, Change.deleted):
-                self.replaced_roots.add(self.aliases[observed])
-                self.refresh.set()
+            if change in (Change.added, Change.deleted):
+                for folder in self.aliases.get(_path_key(path=observed), ()):
+                    self.replaced_roots.add(folder)
+                    self.refresh.set()
 
         registered: dict[Path, FileStamp | None] = {}
         for folder, changed_names in touched.items():
             names = self.entries.get(folder)
-            if not any(name.casefold() in self.names_by_folder.get(folder, {}) or
+            if not any(path_key(path=name) in self.names_by_folder.get(folder, {}) or
                        (names is not None and kinds != {Change.modified}) for name, kinds in changed_names.items()):
                 continue
             try:
@@ -313,7 +373,7 @@ class LibraryWatcher:
                             registered[path] = child_stamp(folder=pinned, name=path.name)
             except OSError as error:
                 logger.warning("Could not inspect a watched entry", extra={"error_class": type(error).__name__})
-        self._stop_large_projects()
+        self._stop_large_folders()
         changed_page = False
         for path, stamp in registered.items():
             changed_page |= self._reconcile(path=path, stamp=stamp)
@@ -360,7 +420,7 @@ class LibraryWatcher:
                             changed.add((Change.modified, os.fspath(path)))
             except OSError as error:
                 logger.warning("Could not inspect a watched entry", extra={"error_class": type(error).__name__})
-        self._stop_large_projects()
+        self._stop_large_folders()
         self._process(changes=changed)
 
     def _configure(self) -> None:
@@ -393,11 +453,15 @@ class LibraryWatcher:
         new_roots = (roots - self.roots) | (roots & replaced)
         self.roots = roots
         self.unavailable_roots.intersection_update(roots)
-        self.aliases = {alias: folder for folder in roots for alias in (folder, Path(os.path.realpath(folder)))}
+        aliases: dict[str, list[Path]] = defaultdict(list)
+        for folder in sorted(roots):
+            for alias in {_path_key(path=folder), _path_key(path=Path(os.path.realpath(folder)))}:
+                aliases[alias].append(folder)
+        self.aliases = {alias: tuple(folders) for alias, folders in aliases.items()}
         self.names_by_folder = {}
         for path in self.pages.keys() | self.slots.keys():
             if path.parent in roots:
-                self.names_by_folder.setdefault(path.parent, {}).setdefault(path.name.casefold(), []).append(path)
+                self.names_by_folder.setdefault(path.parent, {}).setdefault(path_key(path=path.name), []).append(path)
         self.retry_files = {p: retry for p, retry in self.retry_files.items() if p.parent in roots and (p in self.slots or p in self.pages)}
         self.file_stamps = {p: stamp for p, stamp in self.file_stamps.items() if p in self.slots or p in self.pages}
         live_pages = set(self.pages.values())
@@ -420,7 +484,7 @@ class LibraryWatcher:
                 if path.parent in roots and (path.parent in new_roots or old.get(path) != identity):
                     initial.add((Change.modified, os.fspath(path)))
         self._process(changes=initial, overlap=True)
-        self._stop_large_projects()
+        self._stop_large_folders()
 
     def run(self) -> None:
         from cowork.factory.memory_watch import memory_tier_exists, track_memory_projects

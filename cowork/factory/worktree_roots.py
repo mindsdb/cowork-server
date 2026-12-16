@@ -11,15 +11,18 @@ from pathlib import Path
 
 from cowork.coding.engines.codex_config import inside_private_storage
 from cowork.common.paths import PinnedDir, cowork_home, is_child_name, open_pinned_child, pinned_dir
+from cowork.factory.contract import WorktreesFolderRefusal
 
 FACTORY_FOLDER = "_cowork-factory"
 _MANAGER_DIRS = ("workspaces", "snapshots", "baselines", "pending-removal", "pending-removal-errors")
 
 
 class WorktreeFolderError(ValueError):
-    def __init__(self, code: str, message: str) -> None:
+    """A picked worktrees folder's refusal, which the routes answer with 422."""
+
+    def __init__(self, code: WorktreesFolderRefusal, message: str) -> None:
         super().__init__(message)
-        self.code = code
+        self.code: WorktreesFolderRefusal = code
 
 
 def _unwritable() -> WorktreeFolderError:

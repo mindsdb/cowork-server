@@ -228,6 +228,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "permission_pick": "default", "permission_mode": None, "conversation_empty": False, "memory_md": answer["memory_md"],
             "auto_memory_directory": None,
             "extra_folders": [],
+            "library_folders": [],
             "plugin_skills": answer["plugin_skills"],
             "tab_open": True, "ports": {}, "sideload_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
             "plan_approved": False, "pick_hint": None,

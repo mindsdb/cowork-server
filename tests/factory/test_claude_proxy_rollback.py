@@ -9,6 +9,7 @@ from cowork.factory import lineage, otlp_store
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.measurement_writer import flush_due_requests
 from tests.factory.test_engine_mindshub_total import priced_store
+from tests.factory.test_factory_lineage import LIBRARY_FOLDER_ROLLBACK
 from tests.factory.test_measurement_timing import when
 from tests.factory.test_otlp_store import boundary, launch, request
 
@@ -29,6 +30,11 @@ def test_downgrade_waits_for_hosted_evidence_and_converts_personal_queues(priced
         with engine.begin() as db:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = db
+            # A project's own Library folder rolls back first, as FACTORY.md says: its joins 7a86acf07a58 and
+            # e325783e7cd2 build on the base's heads 56c8dfc6713b and 7c3f82a8683d, which the metering rollback drops
+            # first, so that rollback alone would leave the Library folder's revision bd938e5909bb as a head.
+            # A refused metering rollback undoes it too, in the same write.
+            command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
             command.downgrade(config, "c6835d42ea91@a6e9c78b1510")
 
     try:
