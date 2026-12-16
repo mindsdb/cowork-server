@@ -76,6 +76,8 @@ from cowork.factory.models import (
     FactoryHostedTab,
     FactorySessionRow,
     LibraryPageRow,
+    LibraryThreadReplyRow,
+    LibraryThreadRow,
     LibraryTrayNoteRow,
     LibraryTraySendNoteRow,
     LibraryTraySendRow,
@@ -114,11 +116,13 @@ from cowork.factory.tray_contracts import (
     TrayScreenRead,
     TrayScreenTurn,
     TraySendAnswer,
+    TraySendNote,
     TraySendRequest,
     TraySendRow,
     TraySendRowNote,
     TraySentPassage,
     TrayTakeBackEvidence,
+    TrayThreadReply,
     TrayWriter,
     TrayWriterContext,
     TrayWriterHarness,
@@ -398,15 +402,21 @@ def _owned_page(*, session: Session, owner_user_id: str, page_id: str, trashed: 
     raise TrayError(code="not_found")
 
 
+# Tray request ids are UUIDs. A reply snapshot instead belongs to its thread
+# even after Remove, Back to tray, a lost delivery or an interrupted send.
+_REPLY_PREFIX = "reply:"
+
+
 def _carried(*, not_carrying: frozenset[str] = frozenset({"returned"})) -> ColumnElement[bool]:
     """A send in a state outside ``not_carrying`` carries the note: by
-    default, a send that isn't returned."""
-    return select(LibraryTraySendNoteRow.note_id).join(
+    default, a send that isn't returned. A thread always carries its snapshot."""
+    carried = select(LibraryTraySendNoteRow.note_id).join(
         LibraryTraySendRow, col(LibraryTraySendRow.send_id) == col(LibraryTraySendNoteRow.send_id),
     ).where(
         LibraryTraySendNoteRow.note_id == LibraryTrayNoteRow.note_id,
         col(LibraryTraySendRow.state).not_in(sorted(not_carrying)),
     ).exists()
+    return or_(col(LibraryTrayNoteRow.request_id).startswith(_REPLY_PREFIX), carried)
 
 
 #: The send states in which a repeated note request still answers the note:
@@ -821,10 +831,10 @@ def _check_size(*, message: TrayMessage, harness: TrayWriterHarness) -> None:
         raise TrayError(code="message_too_long")
 
 
-def _request_message(
-    *, session: Session, page: LibraryPageRow, send_id: str, request: TraySendRequest,
-    harness: TrayWriterHarness, prompt_max_bytes: int | None = None,
-) -> tuple[TrayMessage, dict[str, LibraryTrayNoteRow]]:
+_Passages = list[tuple[TraySendNote, LibraryTrayNoteRow]]
+
+
+def _tray_passages(*, session: Session, page: LibraryPageRow, request: TraySendRequest) -> _Passages:
     note_ids = [note.note_id for note in request.notes]
     if len(set(note_ids)) != len(note_ids):
         raise TrayError(code="invalid_argument")
@@ -834,27 +844,67 @@ def _request_message(
     stale = [note.note_id for note in request.notes if note.resolved_version < page.head_version]
     if stale:
         raise TrayStale(note_ids=stale)
+    return [(note, rows[note.note_id]) for note in request.notes]
+
+
+def _reply_passage(
+    *, session: Session, page: LibraryPageRow, reply: TrayThreadReply,
+) -> _Passages | TraySendAnswer:
+    """Snapshot this reply's passage without adding it to the user's tray.
+
+    The snapshot participates in the same write as the send and its link.
+    Only the main-process attempt still waiting for its handoff may recover it.
+    """
+    from cowork.factory.library_threads import prepare_reply
+
+    try:
+        anchor, existing = prepare_reply(
+            session=session, owner_user_id=page.owner_user_id, page_id=page.page_id, thread_id=reply.thread_id,
+            revision=reply.revision, version=reply.version, request_id=reply.request_id,
+            to=reply.to, text=reply.text, to_explicit=reply.to_explicit,
+        )
+    except TrayError as refused:
+        if refused.code == "stale_passage":
+            raise TrayStale(note_ids=[]) from refused
+        raise
+    if existing is not None:
+        send = _owned_send(session=session, owner_user_id=page.owner_user_id, send_id=existing)
+        return _reply_handoff(session=session, send=send, reply=reply)
+    row = LibraryTrayNoteRow(
+        note_id=f"tn_{uuid4().hex}", owner_user_id=page.owner_user_id, project_id=page.project_id,
+        page_id=page.page_id, request_id=f"{_REPLY_PREFIX}{reply.request_id}", created_at=datetime.now(UTC),
+        anchor=anchor.model_dump(mode="json"), note=reply.text,
+    )
+    session.add(row)
+    return [(TraySendNote(note_id=row.note_id, resolved_version=reply.version, line=reply.line, number=1), row)]
+
+
+def _request_message(
+    *, page: LibraryPageRow, send_id: str, request: TraySendRequest, harness: TrayWriterHarness, passages: _Passages,
+    prompt_max_bytes: int | None = None,
+) -> TrayMessage:
     notes = [
         TrayMessageNote(
-            anchor=Anchor.model_validate(rows[note.note_id].anchor), note=rows[note.note_id].note,
-            line=note.line, number=note.number,
-        ) for note in request.notes
+            anchor=Anchor.model_validate(row.anchor), note=row.note, line=note.line, number=note.number,
+        ) for note, row in passages
     ]
-    message = _message(
+    return _message(
         send_id=send_id, page=page, harness=harness, summary=request.summary, intent=request.intent, notes=notes,
         prompt_max_bytes=prompt_max_bytes,
     )
-    return message, rows
 
 
 def preview_send(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> TrayPreview:
     """Measure the same UTF-32 code-point length Send checks, without reserving notes or starting delivery."""
+    if request.thread_reply is not None:
+        raise TrayError(code="invalid_argument")
     with read_transaction(db_uri=db_uri) as session:
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=request.page_id)
         recipient = _recipient(session=session, page=page, to=request.to, screen=None, preview=True)
         harness = recipient.launch.harness
-        message, _ = _request_message(
-            session=session, page=page, send_id="snd_" + "0" * 32, request=request, harness=harness,
+        message = _request_message(
+            page=page, send_id="snd_" + "0" * 32, request=request, harness=harness,
+            passages=_tray_passages(session=session, page=page, request=request),
         )
         return TrayPreview(length=message.formatted_length, limit=_limit(harness=harness))
 
@@ -862,6 +912,43 @@ def preview_send(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -
 def _stored_parts(*, send: LibraryTraySendRow) -> list[TrayPart]:
     """The send's stored message parts as desktop main types them."""
     return [TrayPart(kind=part.kind, text=part.text) for part in map(TrayMessagePart.model_validate, send.parts)]
+
+
+def _reply_handoff(*, session: Session, send: LibraryTraySendRow, reply: TrayThreadReply) -> TraySendAnswer:
+    """Main retires its transport attempt before acting on a handoff. A later UI retry reads a receipt."""
+    if (reply.handoff_attempt is not None and send.release_attempt_id == reply.handoff_attempt
+            and send.harness in ("claude_code", "codex_tab") and send.closed_at is None):
+        if send.state == "queued":
+            # Joining is keyed by send id. The release rechecks the recipient before typing.
+            return _released(send=send, reads=NO_TYPING_READS)
+        if _repeats_attempt(send=send, attempt_id=reply.handoff_attempt):
+            latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
+            if (latest is not None and latest[1] and (latest[0].user_id, latest[0].project_id, latest[0].harness)
+                    == (send.owner_user_id, send.project_id, send.harness)):
+                return _released(send=send, reads=typing_reads(session=session, launch=latest[0]))
+    return _handoff_replayed(send=send)
+
+
+def _reply_receipt(
+    *, session: Session, page: LibraryPageRow, reply: TrayThreadReply,
+) -> TraySendAnswer | None:
+    """Recover a lost receipt even if the page file or the recipient is unavailable now."""
+    from cowork.factory.library_threads import replayed_reply
+
+    _require_utf8(texts=(reply.thread_id, reply.text))
+    if typed_note(note=reply.text) is None:
+        raise TrayError(code="invalid_argument")
+    existing = replayed_reply(
+        session=session, owner_user_id=page.owner_user_id, thread_id=reply.thread_id,
+        revision=reply.revision, version=reply.version, request_id=reply.request_id,
+        to=reply.to, text=reply.text, to_explicit=reply.to_explicit,
+    )
+    if existing is None:
+        return None
+    send = _owned_send(session=session, owner_user_id=page.owner_user_id, send_id=existing)
+    if send.page_id != page.page_id:
+        raise TrayError(code="request_conflict")
+    return _reply_handoff(session=session, send=send, reply=reply)
 
 
 def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> TraySendAnswer:
@@ -880,18 +967,27 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
     page_id = os.path.basename(request.page_id)
     if page_id != request.page_id:
         raise TrayError(code="not_found")
+    reply = request.thread_reply
     with read_transaction(db_uri=db_uri) as session:
-        _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+        if reply is not None:
+            receipt = _reply_receipt(session=session, page=page, reply=reply)
+            if receipt is not None:
+                return receipt
     _return_lost_sends(db_uri=db_uri, owner_user_id=owner_user_id, page_id=page_id)
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     with write_transaction(db_uri=db_uri) as session:
         page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+        snapshot = _reply_passage(session=session, page=page, reply=reply) if reply is not None else None
+        if isinstance(snapshot, TraySendAnswer):
+            return snapshot
         recipient = _recipient(session=session, page=page, to=request.to, screen=request.screen)
         send_id = f"snd_{uuid4().hex}"
         harness = recipient.launch.harness
+        passages = snapshot if snapshot is not None else _tray_passages(session=session, page=page, request=request)
         proposed = request.to == "writer" and recipient.ended
-        message, rows = _request_message(
-            session=session, page=page, send_id=send_id, request=request, harness=harness,
+        message = _request_message(
+            page=page, send_id=send_id, request=request, harness=harness, passages=passages,
             prompt_max_bytes=TRAY_CODEX_TAB_PROMPT_MAX_BYTES if proposed and harness == "codex_tab" else None,
         )
         _check_size(message=message, harness=harness)
@@ -908,13 +1004,14 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         send = LibraryTraySendRow(
             send_id=send_id, owner_user_id=owner_user_id, project_id=page.project_id, page_id=page.page_id,
             session_id=recipient.session_id, agent_name=recipient.agent_name, harness=harness,
+            release_attempt_id=reply.handoff_attempt if reply and harness in ("claude_code", "codex_tab") else None,
             recipient_kind=request.to, recipient_reason="wrote_page" if request.to == "writer" else "project_coordinator",
             summary=typed_note(note=request.summary), intent=request.intent,
             writer_context=_writer_context(session=session, page=page),
             work_item_id=page.work_item_id,
             state="sending" if to_type else "queued" if queued else "proposed" if proposed else "returned",
             reason=None if to_type or proposed else recipient.answer, writer_state=outcome.writer_state,
-            inline=message.inline if message else True, note_count=len(request.notes),
+            inline=message.inline if message else True, note_count=len(passages),
             parts=[part.model_dump() for part in message.parts] if message else [],
             spans=[span.model_dump() for span in message.spans] if message else [],
             created_at=now, updated_at=now,
@@ -927,11 +1024,19 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         session.add_all(
             LibraryTraySendNoteRow(
                 send_id=send_id, note_id=note.note_id, position=position, resolved_version=note.resolved_version,
-                line=note.line, number=note.number, note=rows[note.note_id].note,
+                line=note.line, number=note.number, note=row.note,
             )
-            for position, note in enumerate(request.notes)
+            for position, (note, row) in enumerate(passages)
         )
         session.flush()
+        if reply is not None:
+            from cowork.factory.library_threads import link_reply
+
+            link_reply(
+                session=session, owner_user_id=owner_user_id, page_id=page_id, thread_id=reply.thread_id,
+                request_id=reply.request_id, send_id=send_id, to=reply.to, text=reply.text,
+                to_explicit=reply.to_explicit,
+            )
         append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
         if proposed:
             open_reopen_ask(session=session, send=send, at=now)
@@ -1098,6 +1203,10 @@ def _closed(*, session: Session, send: LibraryTraySendRow) -> bool:
 _Carried = tuple[LibraryTraySendNoteRow, LibraryTrayNoteRow]
 
 
+def opening_message(*, send: LibraryTraySendRow, carried: Sequence[_Carried]) -> str:
+    return "\n\n".join(part for part in [send.summary, *(link.note for link, _ in carried)] if part)
+
+
 def _carried_by_send(*, session: Session, send_ids: Sequence[str]) -> dict[str, list[_Carried]]:
     """The notes each of ``send_ids`` still carries, in the send's note
     order, by send id, read in one query."""
@@ -1121,22 +1230,28 @@ def _carried_notes(*, session: Session, send_id: str) -> list[_Carried]:
 def _send_rows(*, session: Session, sends: Sequence[tuple[LibraryTraySendRow, bool]]) -> list[TraySendRow]:
     """Each of ``sends``, with whether the sidecar closed it, as the Sent tab
     lists it (``_send_row``), with the notes of all of them read at once."""
-    carried = _carried_by_send(session=session, send_ids=[send.send_id for send, _ in sends])
+    send_ids = [send.send_id for send, _ in sends]
+    carried = _carried_by_send(session=session, send_ids=send_ids)
+    threads = dict(session.exec(select(LibraryThreadReplyRow.send_id, LibraryThreadReplyRow.thread_id).where(
+        col(LibraryThreadReplyRow.send_id).in_(send_ids),
+    )).all()) if send_ids else {}
     composers = {send.send_id: send.page_id for send, _ in sends
                  if _waits_on_reopen(send=send) and send.harness in ("codex_engine", "anton")}
     pages = {page.page_id: page for page in session.exec(select(LibraryPageRow).where(
         col(LibraryPageRow.page_id).in_(set(composers.values())),
     ))} if composers else {}
     return [
-        _send_row(send=send, closed=closed, carried=carried[send.send_id], reopen=reopen_of(session=session, send=send),
-                  composer_page=pages.get(send.page_id) if send.send_id in composers else None)
+        _send_row(
+            send=send, closed=closed, carried=carried[send.send_id], reopen=reopen_of(session=session, send=send),
+            thread_id=threads.get(send.send_id), composer_page=pages.get(send.page_id) if send.send_id in composers else None,
+        )
         for send, closed in sends
     ]
 
 
 def _send_row(
     *, send: LibraryTraySendRow, closed: bool, carried: Sequence[_Carried], reopen: TrayReopen | None,
-    composer_page: LibraryPageRow | None,
+    thread_id: str | None, composer_page: LibraryPageRow | None,
 ) -> TraySendRow:
     """The send as the Sent tab lists it, with the notes it still carries
     (``carried``): each with the words the send carried, which are its
@@ -1149,7 +1264,7 @@ def _send_row(
     ]
     return TraySendRow(
         send_id=send.send_id, page_id=send.page_id, project_id=send.project_id, work_item_id=send.work_item_id,
-        session_id=send.session_id, agent_name=send.agent_name, state=send.state, reason=send.reason,
+        thread_id=thread_id, session_id=send.session_id, agent_name=send.agent_name, state=send.state, reason=send.reason,
         harness=send.harness, to=send.recipient_kind, intent=send.intent,
         note_count=send.note_count, created_at=send.created_at, updated_at=send.updated_at, read_at=send.read_at,
         answered_at=send.answered_at, resolved_at=send.resolved_at, reply=send.reply,
@@ -1965,6 +2080,10 @@ def edit_send_notes(*, db_uri: str, owner_user_id: str, send_id: str, edit: Tray
         page = session.get(LibraryPageRow, send.page_id)
         assert page is not None
         _rebuild_message(send=send, page=page, carried=carried)
+        thread = session.get(LibraryThreadRow, send.send_id)
+        if thread is not None:
+            thread.opening_text = opening_message(send=send, carried=carried)
+            session.add(thread)
         return True
 
     return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=change)
@@ -2203,30 +2322,45 @@ def _take_back(
     return True
 
 
+def resolve_wait(*, send: LibraryTraySendRow) -> Literal["sending", "queued"] | None:
+    from cowork.factory.tray_native import native_input_pending
+
+    if send.state == "sending":
+        return "sending"
+    if send.state == "queued" or native_input_pending(send=send):
+        return "queued"
+    return None
+
+
+def resolve_in_transaction(*, session: Session, send: LibraryTraySendRow) -> tuple[bool, str | None]:
+    """Report the change and any ended writer whose branch must be released after commit."""
+    if send.state == "resolved":
+        return False, None
+    wait = resolve_wait(send=send)
+    if wait == "queued":
+        raise TrayError(code="send_queued")
+    if wait == "sending":
+        raise TrayError(code="delivery_pending")
+    if send.state == "returned" and not _closed(session=session, send=send):
+        # Preserve the returned text, reason and history. A later submit of the recalled input
+        # still runs a normal turn but can no longer reopen this delivery.
+        send.closed_at = datetime.now(UTC)
+        return True, None
+    if send.state not in TRAY_OPEN_STATES:
+        raise TrayError(code="send_not_open")
+    give_back = _leave_proposed(session=session, send=send) if send.state == "proposed" else None
+    send.state = "resolved"
+    send.resolved_at = datetime.now(UTC)
+    return True, give_back
+
+
 def resolve_send(*, db_uri: str, owner_user_id: str, send_id: str) -> TraySendRow:
-    """Close an open send. A send in ``sending`` waits for its delivery
-    report, so its notes can still come back, and a ``queued`` one is
-    refused with ``send_queued``, since desktop main may be typing it; a
-    resolved send answers as it stands. A Proposed send gives back the
-    branch folders a reopen on its go may have left with its Ended writer
-    (``_leave_proposed``)."""
     give_back: str | None = None
 
     def resolve(*, session: Session, send: LibraryTraySendRow) -> bool:
         nonlocal give_back
-        if send.state == "resolved":
-            return False
-        if send.state == "queued":
-            raise TrayError(code="send_queued")
-        if send.state == "sending":
-            raise TrayError(code="delivery_pending")
-        if send.state not in TRAY_OPEN_STATES:
-            raise TrayError(code="send_not_open")
-        if send.state == "proposed":
-            give_back = _leave_proposed(session=session, send=send)
-        send.state = "resolved"
-        send.resolved_at = datetime.now(UTC)
-        return True
+        changed, give_back = resolve_in_transaction(session=session, send=send)
+        return changed
 
     row = _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=resolve)
     if give_back is not None:

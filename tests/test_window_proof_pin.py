@@ -158,6 +158,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/pages/{page_id}/versions/{version}/restore", ("POST",)): (
         "save a Library page version as the person, so the agent rolls a page back and its history says the person did"
     ),
+    ("/api/v1/factory/library/pages/{page_id}/threads", ("GET",)): "read private comments before the user shares them",
+    ("/api/v1/factory/library/pages/{page_id}/threads", ("POST",)): "leave a local comment in the user's name",
+    ("/api/v1/factory/library/pages/{page_id}/threads/{thread_id}", ("PATCH",)): (
+        "move, resolve or reopen the person's conversation and settle its outstanding sends"
+    ),
     ("/api/v1/factory/library/tray/notes", ("POST",)): "add a note to a Library tray in the person's words",
     ("/api/v1/factory/library/tray/notes/{note_id}", ("DELETE",)): "remove a note the person left in a Library tray",
     ("/api/v1/factory/library/tray/preview", ("POST",)): "preview an owner's selected notes for a recipient",
@@ -673,6 +678,14 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/ops", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/docs/{project_ref}/{artifact_id}/history/{rev}/restore", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
+    # Anton: the person's own doc themes, which the agent is never given (set_theme is the person's alone).
+    ("/api/v1/doc-themes/", ("POST",)): "save a doc theme in the person's list, which only the person's editor writes",
+    ("/api/v1/doc-themes/{theme_id}", ("PUT",)): (
+        "overwrite one of the person's saved doc themes, which only the person's editor writes"
+    ),
+    ("/api/v1/doc-themes/{theme_id}", ("DELETE",)): (
+        "delete one of the person's saved doc themes, which only the person's editor writes"
+    ),
     # Anton: run a program on this computer.
     ("/api/v1/artifacts/preview-mount", ("POST",)): (
         "start a full-stack artifact's backend, a program that runs on this computer outside any sandbox"

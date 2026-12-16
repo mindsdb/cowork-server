@@ -334,6 +334,9 @@ LIBRARY_MAX_TITLE_CHARS = 512
 #: src/main/server-token-listener.ts).
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_LIBRARY_PAGES_PATH = "/api/v1/factory/library/pages"
+#: The Library reader's margin conversations. Mirrored by cowork's src/shared/library-threads.ts.
+FACTORY_LIBRARY_THREADS_PATH = FACTORY_LIBRARY_PAGES_PATH + "/{page_id}/threads"
+FACTORY_LIBRARY_THREAD_PATH = FACTORY_LIBRARY_THREADS_PATH + "/{thread_id}"
 FACTORY_LIBRARY_ATTACHMENT_PATH = FACTORY_LIBRARY_PAGES_PATH + "/attachment"
 FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH = FACTORY_LIBRARY_ATTACHMENT_PATH + "/availability"
 

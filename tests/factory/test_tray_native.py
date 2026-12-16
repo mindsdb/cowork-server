@@ -14,6 +14,7 @@ from cowork.factory.engine_events import EngineEventAdapter
 from cowork.factory.input_contracts import EngineSubmission, TrayInput
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryEventRow, LibraryTraySendRow
+from cowork.factory.tray import TrayError, resolve_send
 from cowork.factory.tray_checks import settle_due_sends
 from cowork.factory.tray_native import current_instruction, deliver_engine_send
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -120,6 +121,8 @@ def test_replay_reads_only_the_engine_send_confirmed_in_that_turn(factory_home, 
     assert settle_due_sends(db_uri=uri, now=ended_at + timedelta(seconds=599)) == 0
     assert settle_due_sends(db_uri=uri, now=ended_at + timedelta(seconds=600)) == 1
     assert _row(uri, other).reason == "queued_too_long"
+    with pytest.raises(TrayError, match="send_queued"):
+        resolve_send(db_uri=uri, owner_user_id="user", send_id=other)
 
 
 @pytest.mark.parametrize("answer", ["The clock was corrected.", ""])
@@ -144,6 +147,8 @@ async def test_anton_matches_the_complete_input_in_its_own_chat_and_settles_its_
     assert settle_due_sends(db_uri=store.db_uri, now=deadline - timedelta(seconds=1)) == 0
     assert settle_due_sends(db_uri=store.db_uri, now=deadline) == 1
     assert _row(store.db_uri, send_id).reason == "queued_too_long"
+    with pytest.raises(TrayError, match="send_queued"):
+        resolve_send(db_uri=store.db_uri, owner_user_id="user", send_id=send_id)
 
     turn = AntonTurnDriver(adapter=adapter, conversation_id=agent, tray_input=TrayInput.from_text(text=prompt))
     frames = await turn.frames(*([StreamTextDelta(text=answer)] if answer else []))

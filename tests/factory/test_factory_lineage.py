@@ -60,6 +60,7 @@ LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
 #: The heads that rollback leaves, sorted: the base's own, the coordinator suggestions join ``33340991466e``, which
 #: the preceding sidecar starts on.
 LIBRARY_FOLDER_ROLLBACK_HEADS = ("33340991466e",)
+THREAD_TABLES = {"library_threads", "library_thread_replies"}
 
 
 def _factory_heads() -> tuple[str, ...]:
@@ -1236,7 +1237,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - HARNESS_MEASUREMENT_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
@@ -1244,7 +1245,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
-                "reopen_transcript_missing_at",
+                "reopen_transcript_missing_at", "reply_at",
             }
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -1622,6 +1623,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_project_worktree_folders", "factory_project_extra_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
+        *THREAD_TABLES,
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
         "factory_project_library_folders", "library_unlisted_files",
         "factory_branch_worktrees", "factory_branch_leases", "factory_worktree_ports", "factory_lifecycle_operations",
@@ -2134,7 +2136,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             command.downgrade(config, "3f6c2a9d8e14@-1")
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
-            assert set(inspect(connection).get_table_names()) == head_tables - HARNESS_MEASUREMENT_TABLES - {
+            assert set(inspect(connection).get_table_names()) == head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - {
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                 "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_plan_estimates", "factory_work_item_comments",
@@ -2189,7 +2191,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - HARNESS_MEASUREMENT_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
                                "factory_coordinator_suggestions", "factory_linear_writes"} - tray_tables

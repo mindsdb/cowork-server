@@ -135,6 +135,13 @@ def _waiting(*, send: LibraryTraySendRow) -> bool:
     )
 
 
+def native_input_pending(*, send: LibraryTraySendRow) -> bool:
+    """Both native harnesses can still consume timed-out input. A started engine turn
+    is already admitted even while its turn-start event is on its way."""
+    return (send.harness in {"anton", "codex_engine"} and send.reading_turn_index is None
+            and send.state != "read" and _waiting(send=send))
+
+
 def deliver_engine_send(*, db_uri: str, send_id: str) -> Literal["queued", "started"]:
     """Claim the send before giving Code its input. A replay reads the accepted outcome."""
     from cowork.factory.engine_plan_go import desktop_code_service
