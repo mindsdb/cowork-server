@@ -733,7 +733,7 @@ class Trace:
                                  harness="codex_engine")
         try:
             with writer_lock(db_uri=self.bench.db_uri), write_transaction(db_uri=self.bench.db_uri) as db:
-                answer = use_go_in_transaction(session=db, request=request, memory_md="", extra_folders=[])
+                answer = use_go_in_transaction(session=db, request=request, memory_md="", extra_folders=[], library_folders=[])
         except GoRefused as refused:
             self.steps.append(StepResult(step="go", status=refused.status_code, code=refused.detail))
             return False

@@ -70,7 +70,9 @@ def _trash(*, library_api, page_id, headers=WINDOW):
 
 
 def _delete(*, library_api, page_id, headers=WINDOW):
-    return library_api.post(f"{PAGES}/{page_id}/delete", headers=headers)
+    """Delete for good as the window does once its dialog said the page's file goes, which it says for every page
+    of the store's Library folder."""
+    return library_api.post(f"{PAGES}/{page_id}/delete", headers=headers, json={"keep_file": False})
 
 
 def _trashed_at(*, factory_home, page_id, at):
@@ -276,9 +278,9 @@ def test_the_start_check_skips_a_page_in_the_trash_without_reading_its_file(fact
     read = library._read_page_file
     names = []
 
-    def recorded(*, directory, file):
-        names.append(file.name)
-        return read(directory=directory, file=file)
+    def recorded(*, location):
+        names.append(location.name)
+        return read(location=location)
 
     monkeypatch.setattr(library, "_read_page_file", recorded)
     capture_outside_edits(db_uri=factory_home.db_uri)
@@ -291,9 +293,9 @@ def test_the_start_check_leaves_a_page_moved_to_the_trash_while_it_ran(factory_h
     _file(factory_home=factory_home, page_id=clock_test).write_bytes(b"edited outside Cowork")
     read = library._read_page_file
 
-    def trashed_during_the_read(*, directory, file):
+    def trashed_during_the_read(*, location):
         _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(0))
-        return read(directory=directory, file=file)
+        return read(location=location)
 
     monkeypatch.setattr(library, "_read_page_file", trashed_during_the_read)
     capture_outside_edits(db_uri=factory_home.db_uri)
@@ -307,8 +309,8 @@ def test_the_file_check_answers_missing_for_a_page_in_the_trash_without_reading_
     _trash(library_api=library_api, page_id=clock_test)
     names = []
 
-    def recorded(*, directory, file):
-        names.append(file.name)
+    def recorded(*, location):
+        names.append(location.name)
         return b"three"
 
     monkeypatch.setattr(library, "_read_page_file", recorded)
@@ -535,8 +537,13 @@ def test_the_delete_removes_the_temporary_copy_a_crashed_publish_left(
         write_report(markdown="four", page_id=clock_test, base_version=3)
     leftover, = (entry for entry in path.parent.iterdir() if entry.name.endswith(".tmp"))
     assert leftover.read_bytes() == b"four"
-    # Names that only look like a copy of this page's file belong to someone else.
-    others = [path.parent / f".{path.name}.draft.tmp", path.parent / f".{path.name}x.{'0' * 32}.tmp"]
+    # Names that only look like a copy of this page's file belong to someone else: a copy of another file
+    # beside it, and an editor's own temporary file.
+    others = [
+        path.parent / f"{paths._staged_copy_prefix(f'{path.name}x')}{'0' * 16}.tmp",
+        path.parent / f"{paths._staged_copy_prefix(path.name)}draft.tmp",
+        path.parent / f".{path.name}.{'0' * 32}.tmp",
+    ]
     for other in others:
         other.write_bytes(b"not this page's")
     _trash(library_api=library_api, page_id=clock_test)

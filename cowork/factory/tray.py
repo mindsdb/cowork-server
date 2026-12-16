@@ -66,7 +66,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.coordinator import project_coordinator_launch
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.library import LibraryError, OutsideCheck, check_page_file, owned_page
+from cowork.factory.library import LibraryError, OutsideCheck, PageLocationError, check_page_file, owned_page
 from cowork.factory.library_contracts import Anchor
 from cowork.factory.models import (
     FactoryEventRow,
@@ -766,7 +766,7 @@ def _check_page_for_a_send(*, db_uri: str, page_id: str) -> None:
     failure: str | None
     try:
         failure = _UNCHECKED.get(check_page_file(db_uri=db_uri, page_id=page_id))
-    except (OSError, OperationalError) as error:
+    except (OSError, OperationalError, PageLocationError) as error:
         failure = type(error).__name__
     if failure is not None:
         logger.warning(

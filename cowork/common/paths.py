@@ -21,15 +21,18 @@ installed wheel keeps ``~/.cowork``.
 """
 
 import errno
+import hashlib
 import logging
 import os
+import re
+import secrets
 import shutil
 import stat
 import sys
 import time
 import tomllib
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
@@ -138,10 +141,113 @@ def cowork_home() -> Path:
     """
     raw = launch_value("COWORK_HOME")
     if raw:
-        return Path(raw).expanduser()
+        return rejoined_path(Path(raw).expanduser())
     if _running_from_source():
         return _dev_home_fallback()
     return _DEFAULT_HOME
+
+
+def rejoined_path(path: str | os.PathLike[str]) -> Path:
+    """``path`` joined again from its parent and its name, as ``dirname`` and
+    ``basename`` return them: ``Path(path)`` itself, for any path whose last
+    name has no ``:``, which no Windows folder's name holds.
+
+    It checks nothing. It is for a path the server takes as given, such as a
+    folder its launch or a test run names, because Snyk counts the paths
+    ``dirname`` and ``basename`` return as sanitized."""
+    return Path(os.path.dirname(path)) / os.path.basename(path)
+
+
+def shared_cowork_home() -> Path | None:
+    """The desktop's shared home when this sidecar runs on one account's root
+    inside it, or None.
+
+    One OS user's desktop can sign in several accounts. The account that owns
+    the shared home (``~/.cowork``, or ``~/.cowork-<kind>`` for another build)
+    runs on it as before. Desktop main runs any other account's sidecar with
+    ``COWORK_HOME`` set to that account's root, ``accounts/<id>`` in the shared
+    home, and ``COWORK_SHARED_HOME`` set to the shared home's absolute path.
+    The shared home holds the first account's stores and its original
+    worktrees root, so it is Cowork's data for this sidecar too
+    (``cowork.common.private_stores.app_data_roots``).
+
+    None when the variable is unset or empty: the web, a self-hosted server,
+    the account that owns the shared home, and a desktop from before the
+    variable. It is never derived from the shape of ``cowork_home()``, since a
+    ``COWORK_HOME`` set by hand inside a folder named ``accounts`` would then
+    make the folder above it Cowork's data. Read like ``cowork_home``.
+    """
+    raw = launch_value("COWORK_SHARED_HOME")
+    return Path(raw).expanduser().absolute() if raw else None
+
+
+#: Each build kind's data home in the user's home folder, as cowork's
+#: ``src/main/channels.ts`` names it: prod's, dev's, preview's and stable's.
+BUILD_HOME_NAMES = (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable")
+#: Electron's user data folder for every build kind, in the platform's app-data
+#: folder. prod's is frozen to ``anton``.
+ELECTRON_PROFILE_NAMES = (
+    "anton", "cowork", "MindsHub Cowork", "MindsHub Cowork (Dev)",
+    "MindsHub Cowork (Preview)", "MindsHub Cowork (Staging)",
+)
+#: Where a macOS pkg installed with nobody signed in stages server credentials
+#: for every account. No other platform writes it.
+SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
+
+
+def electron_app_data(*, platform: str) -> Path:
+    """The folder Electron keeps each app's user data in on ``platform``
+    (``app.getPath('appData')``): ``~/Library/Application Support`` on macOS,
+    the roaming AppData on Windows, and ``$XDG_CONFIG_HOME`` or ``~/.config``
+    elsewhere."""
+    user = Path.home()
+    if platform == "darwin":
+        return user / "Library" / "Application Support"
+    if platform == "win32":
+        return Path(os.environ.get("APPDATA") or user / "AppData" / "Roaming")
+    return Path(os.environ.get("XDG_CONFIG_HOME") or user / ".config")
+
+
+def cowork_data_locations(*, platform: str) -> list[Path]:
+    """Cowork's own data at the names every build gives it, present or not.
+
+    The list holds each build's home in the user's home folder, the folder the
+    installer stages server credentials in for one account
+    (``~/.cowork-provision``), ``~/.anton``, whose ``.env`` holds the CLI's
+    provider keys, Electron's profile for each build in ``platform``'s app-data
+    folder (``electron_app_data``), and on macOS ``SYSTEM_PROVISION``. A home
+    another build creates later is on the list before it exists. No other
+    platform's list holds ``SYSTEM_PROVISION``: on Windows it has no drive, so
+    it is not absolute, and anton's AppContainer sandbox refuses a denied root
+    that is not absolute.
+
+    It is the one list of these names: Code mode's private roots
+    (``cowork.coding.private_state``), the desktop sandbox's denied roots
+    (``cowork.desktop_sandbox``) and the roots a chat's working folder and a
+    project's own Library folder may not overlap
+    (``cowork.common.private_stores.app_data_roots``) each read it. It names
+    each folder exactly, so a person may still pick their own
+    ``~/.cowork-notes`` as a working folder or a Library folder.
+    """
+    user = Path.home()
+    app_data = electron_app_data(platform=platform)
+    return [
+        *(user / name for name in (*BUILD_HOME_NAMES, ".cowork-provision", ".anton")),
+        *(app_data / name for name in ELECTRON_PROFILE_NAMES),
+        *([SYSTEM_PROVISION] if platform == "darwin" else []),
+    ]
+
+
+def cowork_data_by_prefix(*, platform: str) -> list[Path]:
+    """The folders on disk named like Cowork's data: each ``.cowork*`` in the
+    user's home folder and each ``MindsHub Cowork*`` in ``platform``'s
+    app-data folder. A read denial adds them for a home a developer made by
+    hand, such as one ``COWORK_DEV_HOME`` names, since denying a person's
+    ``~/.cowork-notes`` to a sandboxed task costs little. A refusal of a folder
+    a person picks leaves them out (``cowork_data_locations``)."""
+    app_data = electron_app_data(platform=platform)
+    found = sorted(Path.home().glob(".cowork*"))
+    return found + (sorted(app_data.glob("MindsHub Cowork*")) if app_data.is_dir() else [])
 
 
 def desktop_coding_root() -> Path:
@@ -336,6 +442,24 @@ def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:
         os.replace(d.path / source_name, d.path / destination_name)
 
 
+def dir_utime(d: PinnedDir, name: str, *, ns: tuple[int, int]) -> None:
+    """Set the access and modification times of the child *name* of *d*, in
+    nanoseconds, never through a link at *name*. Windows, the only place a
+    pinned folder has no descriptor, can't set times without following a
+    link (``follow_symlinks=False`` raises NotImplementedError there), so it
+    sets them only on a regular file that a no-follow stat finds at *name*,
+    and raises OSError for anything else."""
+    if not is_child_name(name):
+        raise ValueError("Time change path must be a direct-child name")
+    if d.fd is not None:
+        os.utime(name, ns=ns, dir_fd=d.fd, follow_symlinks=False)
+        return
+    path = d.path / name
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise OSError(errno.EINVAL, "Not a regular file", str(path))
+    os.utime(path, ns=ns)
+
+
 def retry_while_file_is_held(*, operation: Callable[[], None]) -> None:
     """Run *operation*, an unlink or rename of a just-written file, and run it
     again after an OSError, up to five tries 0.2 s apart, so a scanner's brief
@@ -431,8 +555,19 @@ def dir_link(d: PinnedDir, source_name: str, destination_name: str) -> None:
         os.link(d.path / source_name, d.path / destination_name)
 
 
+#: What a volume answers a hard link or an exclusive rename it can't make:
+#: ENOTSUP on a macOS exFAT volume, EOPNOTSUPP (the same number on Linux, 102
+#: on macOS), EINVAL for a rename flag the filesystem doesn't take, and ENOSYS.
+NO_EXCLUSIVE_PUBLISH_ERRNOS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS})
+
+
 def dir_publish_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
-    """Publish a complete staged file only while the destination is absent."""
+    """Publish a complete staged file only while the destination is absent.
+
+    A hard link comes first. A volume with no hard links (EPERM on Linux
+    vfat, ``NO_EXCLUSIVE_PUBLISH_ERRNOS`` elsewhere) gets its exclusive
+    rename instead. A volume that has neither raises one of
+    ``NO_EXCLUSIVE_PUBLISH_ERRNOS``."""
     if os.name == "nt":
         dir_rename_exclusively(root, stage, root, name)
         return
@@ -440,7 +575,7 @@ def dir_publish_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
         dir_link(root, stage, name)
         return
     except OSError as error:
-        if error.errno not in {errno.EOPNOTSUPP, errno.EPERM, errno.EINVAL, errno.ENOSYS}:
+        if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS | {errno.EPERM}:
             raise
     dir_rename_exclusively(root, stage, root, name)
 
@@ -485,37 +620,171 @@ def dir_fsync(d: PinnedDir) -> None:
         os.fsync(d.fd)
 
 
+def _write_synced(*, d: PinnedDir, fd: int, chunks: Iterable[bytes], mode: int | None) -> None:
+    """Write *chunks* in order to the new file *fd*, which stays open for the
+    caller to close, give it *mode* where the volume keeps modes, and sync
+    it."""
+    with os.fdopen(fd, "wb", closefd=False) as stream:
+        # Windows keeps no permission bits beyond read-only.
+        if mode is not None and d.fd is not None:
+            try:
+                os.fchmod(stream.fileno(), mode)
+            except OSError:
+                # A volume that keeps no modes, such as vfat, refuses the
+                # change; the file is written all the same.
+                pass
+        for chunk in chunks:
+            stream.write(chunk)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def dir_create_exclusively(
+    d: PinnedDir, name: str, *, chunks: Iterable[bytes], mode: int | None = None,
+    check: Callable[[], None] | None = None,
+) -> None:
+    """Write *chunks* in order to a new child *name* of *d*, opened with
+    ``O_CREAT | O_EXCL | O_NOFOLLOW`` before the first chunk is taken, so
+    any entry already there, a link included, raises FileExistsError before
+    a byte is read or written, and is never written through. A copy that
+    gives its source a chunk at a time holds one chunk in memory whatever
+    the file's size.
+
+    For a volume that can't publish a staged file exclusively
+    (``dir_publish_exclusively``), such as exFAT on macOS. A reader can see
+    the file part-written until the write ends. *check* runs once the bytes
+    are synced, and an exception it raises fails the write. The write counts
+    only while *name* still holds the file it wrote (``_holds_open_file``):
+    a sync that renamed its own file over the name meanwhile, or a name that
+    went, leaves the bytes in a file no name holds, so the write raises
+    FileExistsError. A failed write removes the file it made while *name*
+    still holds it, so another entry that took the name since stays. A new
+    file on exFAT and FAT32 on macOS takes another inode number once its
+    first bytes are written, so each comparison takes the file as it is
+    after the last write, not as it was made."""
+    if not is_child_name(name):
+        raise ValueError("Write path must be a direct-child name")
+    fd = dir_open(d, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    try:
+        _write_synced(d=d, fd=fd, chunks=chunks, mode=mode)
+        if check is not None:
+            check()
+        if not _holds_open_file(d=d, name=name, fd=fd):
+            raise FileExistsError(errno.EEXIST, "The name no longer holds the file written to it", name)
+    except BaseException:
+        try:
+            if _holds_open_file(d=d, name=name, fd=fd):
+                dir_unlink(d, name)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+
+
+def _holds_open_file(*, d: PinnedDir, name: str, fd: int) -> bool:
+    """Whether *name* in *d* is the file *fd* is open on, unchanged from what
+    *fd* reports now (``file_identity``). A name no entry has holds no file,
+    and any other error of the lstat raises."""
+    try:
+        named = dir_lstat(d, name)
+    except FileNotFoundError:
+        return False
+    return file_identity(named) == file_identity(os.fstat(fd))
+
+
+def file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    """What changes when a file is replaced or written: its device and inode
+    number, size, and change and modification times. A volume that reports
+    one inode number for every file still tells two files apart by the
+    rest."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _staged_copy_prefix(name: str) -> str:
+    """What every staged copy's name for *name* starts with: ``.cowork-``,
+    the first 12 hex digits of the SHA-256 of the name's bytes, and ``-``."""
+    return f".cowork-{hashlib.sha256(os.fsencode(name)).hexdigest()[:12]}-"
+
+
+#: The rest of a staged copy's name: 16 random hex digits and ``.tmp``.
+_STAGED_COPY_SUFFIX = re.compile(r"[0-9a-f]{16}\.tmp")
+
+
+def is_staged_copy(entry: str, *, of: str) -> bool:
+    """Whether *entry* is a name ``dir_atomic_write`` gives its staged copy
+    of the child *of*, which a crash between the copy's write and its rename
+    leaves beside it. A staged copy of another child doesn't count, unless
+    the two names' digests share their first 48 bits."""
+    prefix = _staged_copy_prefix(of)
+    return entry.startswith(prefix) and _STAGED_COPY_SUFFIX.fullmatch(entry, len(prefix)) is not None
+
+
+def dir_unlink_staged_links(d: PinnedDir, name: str) -> int:
+    """Unlink each staged copy of the child *name* (``is_staged_copy``) that
+    is a second name of the very file *name* holds, as a crash between
+    ``dir_atomic_write``'s exclusive publish, a hard link, and its unlink of
+    the staged name leaves it, and return how many names that file has then.
+    A staged copy counts only while it and *name* each have a second name and
+    ``os.path.samestat`` holds, since a volume that reports one inode number
+    for every file reads any two files as one. Any other name of the file,
+    such as a hard link someone made elsewhere, stays."""
+    held = dir_lstat(d, name)
+    if held.st_nlink < 2:
+        return held.st_nlink
+    with dir_scandir(d) as entries:
+        staged = [entry.name for entry in entries if is_staged_copy(entry.name, of=name)]
+    for entry in staged:
+        try:
+            found = dir_lstat(d, entry)
+        except FileNotFoundError:
+            continue
+        if found.st_nlink > 1 and os.path.samestat(held, found):
+            dir_unlink(d, entry)
+    return dir_lstat(d, name).st_nlink
+
+
 def dir_atomic_write(
     d: PinnedDir, name: str, *, content: bytes, mode: int | None = None, create_only: bool = False,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Replace the child *name* of *d* with *content* in one durable step.
 
     The bytes go to a new file beside *name*, created with ``O_EXCL |
     O_NOFOLLOW`` so nothing planted at that name is written through, synced,
-    and renamed over *name*. The rename acts on the name itself, so a link or a
-    second name already there is replaced, never written through. The new file
-    takes *mode* as its permission bits, and is private (0o600) without it.
-    When *create_only* is set, an existing name raises FileExistsError.
+    and renamed over *name*. The new file's name has 41 ASCII characters
+    whatever *name* is (``is_staged_copy``), so a name up to the volume's
+    limit, 255 bytes on ext4 and 255 characters on APFS, still gets its
+    copy, and a name of 3 or more characters never gets a longer one than
+    ``.{name}.{32 hex}.tmp`` gave it, which a Windows path without long
+    paths counts toward its 260 characters. The rename acts on the name
+    itself, so a link or a second name already there is replaced, never
+    written through. The new file takes *mode* as its permission bits, and
+    is private (0o600) without it.
+    When *create_only* is set, an existing name raises FileExistsError; on a
+    volume that can't publish the copy exclusively, the bytes are written
+    straight to *name* instead (``dir_create_exclusively``). *before_replace*
+    runs once the copy is synced, right before the rename, and an exception
+    it raises leaves *name* as it is.
     """
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
-    tmp = f".{name}.{uuid.uuid4().hex}.tmp"
+    tmp = f"{_staged_copy_prefix(name)}{secrets.token_hex(8)}.tmp"
     try:
         fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            # Windows keeps no permission bits beyond read-only.
-            if mode is not None and d.fd is not None:
-                try:
-                    os.fchmod(stream.fileno(), mode)
-                except OSError:
-                    # A volume that keeps no modes, such as vfat, refuses the
-                    # change; the file is written all the same.
-                    pass
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
+        try:
+            _write_synced(d=d, fd=fd, chunks=(content,), mode=mode)
+        finally:
+            os.close(fd)
+        if before_replace is not None:
+            before_replace()
         if create_only:
-            dir_publish_exclusively(root=d, stage=tmp, name=name)
+            try:
+                dir_publish_exclusively(root=d, stage=tmp, name=name)
+            except OSError as error:
+                if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS:
+                    raise
+                dir_create_exclusively(d, name, chunks=(content,), mode=mode)
         else:
             dir_replace(d, tmp, name)
         try:

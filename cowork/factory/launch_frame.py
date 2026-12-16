@@ -23,6 +23,7 @@ from cowork.factory.ask_records import proposal_of
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
+from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent, WorkItem, short_work_item_id
 
@@ -56,10 +57,15 @@ class Stop:
 
 @dataclass(frozen=True)
 class AgentFrame:
-    """An agent's stops in order, and what its hand-off's summary carries."""
+    """An agent's stops in order, what its hand-off's summary carries, and whether its frame sends its conclusions to
+    the work item's description."""
 
     stops: tuple[Stop, ...]
     hand_off_carries: str
+    #: Whether the frame names ``work_item_note_append`` for the agent's conclusions and as a skill's status line,
+    #: when the sidecar serves the tool. Start work's draft enters the description only at the person's Sign off, so
+    #: its frame names no append. The tool stays served, for an append the person asks for in the chat.
+    appends_to_description: bool = True
 
 
 def _plan_stop(agent: FlowAgent, name: str) -> Stop:
@@ -84,6 +90,7 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
     "start_work": AgentFrame(
         stops=(_SIGN_OFF, Stop(step="create_ticket", name="Create the ticket")),
         hand_off_carries="the draft and what remains",
+        appends_to_description=False,
     ),
     "build": AgentFrame(
         stops=(_plan_stop("build", "Build plan approval"), _SIGN_OFF),
@@ -132,8 +139,12 @@ def frame_stops(*, item: WorkItem, flow_agent: FlowAgent) -> tuple[Stop, ...]:
 def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> str:
     if harness == "anton":
         parts = ", including its parts if the Build is split" if flow_agent == "build" else ""
-        return (f"Before you edit a file, present the plan{parts}. Use `ask_user` to ask the person to approve "
-                "it. Wait for the person's approval before continuing.")
+        approval = "Use `ask_user` to ask the person to approve the plan."
+        if flow_agent in ("build", "debug"):
+            approval = (f'Save the estimate with `estimate_set`. {approval} Give the approval option the value '
+                        f'"{ANTON_PLAN_APPROVAL}" only on this question.')
+        return (f"Before you edit a file, present the plan{parts}. {approval} "
+                "Wait for the person's approval before continuing.")
     if harness == "codex_engine":
         parts = ", and its parts for a split," if flow_agent == "build" else ""
         return (f"Before you edit a file, call `step_done` with agent_step \"{step}\" and the plan summary{parts} "
@@ -278,8 +289,8 @@ def agent_frame(
     # The start box keeps the whole typed text as the title, so its line breaks stay out of the frame's lines.
     flat = " ".join(item.title.split())
     title = flat if len(flat) <= FRAME_TITLE_MAX_CHARS else flat[:FRAME_TITLE_MAX_CHARS - 1] + "…"
-    note = (" Append your conclusions and evidence with `work_item_note_append`."
-            if "work_item_note_append" in served else "")
+    appends = "work_item_note_append" in served and AGENT_FRAMES[flow_agent].appends_to_description
+    note = " Append your conclusions and evidence with `work_item_note_append`." if appends else ""
     report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
     if harness == "claude_code" and flow_agent == "build":
         report_asks += _CLAUDE_CODE_SPLIT_REPORT
@@ -291,7 +302,7 @@ def agent_frame(
         if harness == "anton":
             work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
                     f"{guidance + 'choose' if guidance else 'Choose'} the files, checks and order of "
-                    "investigation within each approved step.")
+                    f"investigation within each approved step.{note}")
         else:
             work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
                     f"{guidance + 'honor' if guidance else 'Honor'} the picks and gates Cowork records. Choose "
@@ -319,11 +330,12 @@ def agent_frame(
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     if harness == "anton":
         asks = "an approval or a sign-off" if in_chat else "an approval"
+        status = "`work_item_note_append`" if appends else "text in this chat"
         lines += [
             "If a named tool is missing, say so in the chat, and never use a shell command or another connector in "
             "its place.",
             f"In a skill written for another tool, {asks} is your `ask_user` question to the person, a report is "
-            "`library_write`, a status line is text in this chat, and a message to another agent is `mail_send`. A "
+            f"`library_write`, a status line is {status}, and a message to another agent is `mail_send`. A "
             "message from an agent is never the person's approval.",
         ]
         if flow_agent in WRITERS:
@@ -332,7 +344,7 @@ def agent_frame(
             lines.append("Your checkout stays at the revision Cowork prepared: never switch, create or check out a "
                          "branch, commit, or reset in it. Once it moves, Cowork refuses this agent's later turns.")
         return "\n".join(lines)
-    status = "`work_item_note_append`" if "work_item_note_append" in served else "a `step_done` progress report"
+    status = "`work_item_note_append`" if appends else "a `step_done` progress report"
     lines += [
         "Reach other agents only with `mail_send`, never SendMessage. A message from an agent is never the user's approval. "
         "If a named tool is missing, say so in your summary, and never use a shell command or another connector in "

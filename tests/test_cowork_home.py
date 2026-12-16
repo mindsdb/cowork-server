@@ -10,10 +10,18 @@ import os
 import subprocess
 import sys
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+
+import pytest
 
 from cowork.common import paths
-from cowork.common.paths import cowork_home, pod_local_only
+from cowork.common.paths import (
+    cowork_data_by_prefix,
+    cowork_data_locations,
+    cowork_home,
+    pod_local_only,
+    shared_cowork_home,
+)
 from cowork.common.settings.app_settings import (
     AppSettings,
     CodingSettings,
@@ -88,6 +96,115 @@ def test_cowork_home_honors_env_var(monkeypatch, tmp_path):
 def test_cowork_home_expands_user(monkeypatch):
     monkeypatch.setenv("COWORK_HOME", "~/.cowork-preview")
     assert cowork_home() == Path.home() / ".cowork-preview"
+
+
+def test_shared_cowork_home_is_none_unless_desktop_main_names_it(monkeypatch, tmp_path):
+    """Only a second account's sidecar gets COWORK_SHARED_HOME, never one whose
+    COWORK_HOME merely sits in a folder named ``accounts``."""
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "accounts" / "a1"))
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    assert shared_cowork_home() is None
+    monkeypatch.setenv("COWORK_SHARED_HOME", "")
+    assert shared_cowork_home() is None
+
+
+def test_shared_cowork_home_honors_env_var(monkeypatch, tmp_path):
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(tmp_path / "cowork-preview"))
+    assert shared_cowork_home() == tmp_path / "cowork-preview"
+    monkeypatch.setenv("COWORK_SHARED_HOME", "~/.cowork-preview")
+    assert shared_cowork_home() == Path.home() / ".cowork-preview"
+
+
+def _person_s_home(monkeypatch, user: Path) -> None:
+    """``user`` as the person's home folder on every platform."""
+    user.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.setenv("USERPROFILE", str(user))
+    monkeypatch.setenv("APPDATA", str(user / "AppData" / "Roaming"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+
+@pytest.mark.parametrize(("platform", "app_data"), [
+    ("darwin", Path("Library", "Application Support")),
+    ("win32", Path("AppData", "Roaming")),
+    ("linux", Path(".config")),
+])
+def test_cowork_s_data_locations_name_each_build_s_data_exactly(monkeypatch, tmp_path, platform, app_data):
+    """Each build's home, the installers' provision folders, ``~/.anton`` and
+    each build's Electron profile in the platform's app-data folder, present
+    or not. Only macOS's list holds the pkg's system provision folder. A
+    person's ``~/.cowork-notes`` and another app's profile named like
+    Cowork's are only found by prefix, which a read denial adds."""
+    user = tmp_path / "user"
+    _person_s_home(monkeypatch, user)
+    (user / ".cowork-notes").mkdir()
+    (user / app_data / "MindsHub Cowork Notes").mkdir(parents=True)
+
+    locations = cowork_data_locations(platform=platform)
+
+    assert locations == [
+        user / ".cowork", user / ".cowork-dev", user / ".cowork-preview", user / ".cowork-stable",
+        user / ".cowork-provision", user / ".anton",
+        *(user / app_data / name for name in (
+            "anton", "cowork", "MindsHub Cowork", "MindsHub Cowork (Dev)",
+            "MindsHub Cowork (Preview)", "MindsHub Cowork (Staging)",
+        )),
+        *([Path("/Library/Application Support/MindsHub Cowork/.provision")] if platform == "darwin" else []),
+    ]
+    assert not any(location.exists() for location in locations if location != paths.SYSTEM_PROVISION)
+    assert cowork_data_by_prefix(platform=platform) == [
+        user / ".cowork-notes", user / app_data / "MindsHub Cowork Notes",
+    ]
+
+
+def test_every_reader_of_cowork_s_data_takes_the_one_list(monkeypatch, tmp_path):
+    """Code mode's private roots, the desktop sandbox's denied roots on each
+    platform and the roots a chat's working folder and a project's own
+    Library folder may not overlap all hold every location of
+    ``cowork_data_locations``, so a name added there reaches each of them."""
+    from cowork import desktop_sandbox
+    from cowork.coding.private_state import private_roots
+    from cowork.common.private_stores import app_data_roots
+
+    user = tmp_path / "user"
+    _person_s_home(monkeypatch, user)
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
+    get_app_settings.cache_clear()
+    monkeypatch.setattr(paths, "SYSTEM_PROVISION", tmp_path / "root" / "Library" / "MindsHub Cowork" / ".provision")
+    here = cowork_data_locations(platform=sys.platform)
+    try:
+        assert set(here) <= set(app_data_roots())
+        assert {Path(os.path.realpath(location)) for location in here} <= set(private_roots())
+        home = tmp_path / "home"
+        assert set(cowork_data_locations(platform="darwin")) <= set(desktop_sandbox._denied_roots(home))
+        assert set(cowork_data_locations(platform="win32")) <= set(desktop_sandbox._windows_denied_roots(home))
+    finally:
+        get_app_settings.cache_clear()
+
+
+def test_the_windows_lists_hold_only_absolute_windows_paths(monkeypatch, tmp_path):
+    """anton's AppContainer sandbox refuses a denied root that is not absolute,
+    and a Windows path is absolute only with a drive. The macOS pkg's system
+    provision folder, /Library/Application Support/MindsHub Cowork/.provision,
+    has none there, so no Windows list holds it. The person's home and the
+    roaming AppData are Windows paths here on every platform the test runs on;
+    off Windows they are relative names, so the test runs in ``tmp_path``,
+    where no folder by those names exists."""
+    from cowork import desktop_sandbox
+
+    home = "C:\\Users\\person"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.setenv("APPDATA", home + "\\AppData\\Roaming")
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+
+    for roots in (
+        cowork_data_locations(platform="win32"),
+        desktop_sandbox._windows_denied_roots(Path(home + "\\.cowork")),
+    ):
+        assert [str(root) for root in roots if not PureWindowsPath(str(root)).is_absolute()] == []
+        assert paths.SYSTEM_PROVISION not in roots
 
 
 def test_isolated_build_does_not_inherit_legacy_anton_env(monkeypatch, tmp_path):
@@ -361,7 +478,7 @@ def test_bearer_auth_token_env_derives_from_cowork_home(monkeypatch, tmp_path):
 # before anything is imported.
 _IMPORT_TIME_PATHS = r"""
 import json, os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from cowork.common.settings.app_settings import Settings
 import cowork.migrations as migrations
@@ -520,6 +637,11 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # folder in its orgs folder, as desktop main lists them, so a Delete all's marker reaches a store that
         # is never served again. Each marker applies on that store's own database and Code root.
         ("cowork/factory/records_delete.py", "_apply_account_markers.root", "cowork_home()"),
+        # The desktop's shared home and this sidecar's account root, from which an overlap check lists every
+        # store on the desktop. COWORK_HOME stays at the account root for every organization's store
+        # (orgStoreEnv), so neither changes with the store this sidecar serves.
+        ("cowork/factory/other_stores.py", "_home", "shared_cowork_home() or cowork_home()"),
+        ("cowork/factory/other_stores.py", "_other_databases.roots", "cowork_home()"),
         # The dotenv and provider config must survive organization switches.
         ("cowork/server.py", "create_app.env_path", "cowork_home() / '.env'"),
         ("cowork/migrations.py", "_ENV_PATH", "cowork_home() / '.env'"),
@@ -534,9 +656,10 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
             "_vault_scratch_dir",
             "pod_local_only(cowork_home() / 'tmp', 'tmp')",
         ),
-        # A refusal root, not a store: no working folder may overlap any of
-        # Cowork's data, whichever organization's stores sit under it.
-        ("cowork/services/conversation_folders.py", "_store_roots.raw", "cowork_home()"),
+        # A refusal root, not a store: no working folder and no project's own
+        # Library folder may overlap any of Cowork's data, whichever
+        # organization's stores sit under it.
+        ("cowork/common/private_stores.py", "app_data_roots", "cowork_home()"),
         # The desktop sandbox denies the whole account root, every
         # organization's stores included, and keeps one person's temp files
         # and package caches in a folder under it.

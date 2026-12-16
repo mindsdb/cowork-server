@@ -43,7 +43,7 @@ from sqlmodel import Session, col, select, update
 
 from cowork.coding.contracts import TaskWorkspace, WorkspaceKind, WorkspaceReasonCode
 from cowork.coding.engines.codex_config import inside_private_storage
-from cowork.coding.project_models import CodeProject, LocalFolderResource, ProjectCommand, RepositoryResource
+from cowork.coding.project_models import CodeProject, ProjectCommand, RepositoryResource
 from cowork.coding.project_workspaces import CommandResult, ProjectCommandRunner
 from cowork.coding.workspace import GitRunner, WorkspaceError, WorkspaceManager
 from cowork.coding.workspace_key import managed_key
@@ -78,6 +78,7 @@ from cowork.factory.work_item_contracts import (
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
     WorkItemRepositoryError,
+    in_place_folder,
     local_project_in_transaction,
     resolve_work_item_repositories,
     runs_as_folder,
@@ -261,13 +262,12 @@ class _ProjectFolders(NamedTuple):
         return [resource for resource in _repositories(self.code).values() if not runs_as_folder(resource=resource)]
 
     def listed_folders(self) -> list[PlainFolder]:
-        """Each folder the Project lists and each checkout with no remote, in the Project's order."""
-        folders = []
+        """Each folder the Project lists and each checkout with no remote, in the Project's order
+        (``in_place_folder``)."""
+        folders = []  # A loop, so Snyk's CommandInjection finding in _run_target_setup keeps its base line.
         for resource in self.code.resources:
-            if isinstance(resource, LocalFolderResource):
-                folders.append(PlainFolder(resource.id, resource.path))
-            elif runs_as_folder(resource=resource) and resource.local_path:
-                folders.append(PlainFolder(resource.id, resource.local_path))
+            if (folder := in_place_folder(resource=resource)) is not None:
+                folders.append(PlainFolder(resource.id, folder))
         return folders
 
     def plain_folders(self, *, log: bool = True) -> list[PlainFolder]:

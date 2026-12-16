@@ -538,8 +538,10 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                                 part_label=checked_proposal.part_label if checked_proposal else None)
             line = launch_skills_instruction(line=row.go_start_line, role=graph.agent_skill, work_kind=item.work_kind,
                                              flow_agent=pick.flow_agent, harness="anton", available_names=names)
+            # The agent runs in this sidecar with its own environment, as a Codex engine session does, so its go
+            # answers no Library folders for desktop main to compare with a tab's config folders.
             issued = use_go_in_transaction(session=db, request=request.model_copy(update={"harness_version": installed}),
-                                           memory_md="", extra_folders=[], engine_start_line=line)
+                                           memory_md="", extra_folders=[], library_folders=[], engine_start_line=line)
             if isinstance(issued, GoCheckAnswer):
                 db.get_one(FactoryEventRow, issued.launch_seq).skill_bundle_digest = digest
                 # launch_session_id spends this click immediately. The opening becomes

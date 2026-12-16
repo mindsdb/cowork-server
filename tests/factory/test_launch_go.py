@@ -290,6 +290,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "memory_without_plugin": start_work_frame(store, skill_available=False) + answer["memory_md"].removeprefix(start_work_frame(store)),
             "auto_memory_directory": None,
             "extra_folders": [],
+            "library_folders": [],
             "plugin_skills": answer["plugin_skills"],
             "sideload_locked": False,
         }

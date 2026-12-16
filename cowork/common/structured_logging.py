@@ -40,6 +40,15 @@ EVENT_FIELDS = frozenset(
         "page_id",
         # A Library page's version (cowork.factory.library).
         "version",
+        # The Library folder and the hidden file in it that a Library page's
+        # delete marker records, when nothing could look for the file there
+        # (cowork.factory.library_purge._set_aside_folder), and the hidden
+        # file a delete could not put back (_put_back).
+        "library_folder",
+        "set_aside_file",
+        # The file a Library page's delete put back beside a file that took
+        # its name, under a kept name (cowork.factory.library_purge._put_back).
+        "kept_file",
         # Basename of a legacy Code project skipped by the desktop import.
         "project_file",
         "schedule_id",
@@ -137,7 +146,9 @@ EVENT_FIELDS = frozenset(
         "deleted_events",
         # The store a records marker belongs to, as its folder from the
         # account root: "." or orgs/<organization id or bucket name>
-        # (cowork.factory.records_delete._store_folder).
+        # (cowork.factory.records_delete._store_folder); or a store whose
+        # folders an overlap check could not read, as its folder from the
+        # desktop's shared home (cowork.factory.other_stores._store_label).
         "store_folder",
         # A Factory ask whose stored deadline More time could not move
         # (cowork.factory.ask_routes.more_time).
@@ -154,6 +165,9 @@ EVENT_FIELDS = frozenset(
         # (factory_team_source_unavailable, in cowork.coding.skill_layers,
         # cowork.coding.skill_runtime and cowork.factory.launches).
         "source_id",
+        # A tray send join that failed or left out a page's file
+        # (cowork.factory.tray_joins).
+        "join",
     ]
 )
 HEALTH_PATHS = frozenset(

@@ -43,6 +43,7 @@ from cowork.common.paths import (
     dir_rmtree,
     dir_scandir,
     dir_unlink,
+    is_staged_copy,
     opened_subdir_nofollow,
     pinned_dir,
     read_bounded,
@@ -239,8 +240,12 @@ def builtin_fingerprint(skill_dir: Path) -> str | None:
 
 
 def _is_skill_write_temp(name: str) -> bool:
-    """A temp file a skill write leaves beside SKILL.md if it is interrupted."""
-    return name.startswith(f".{SKILL_FILE}.") and name.endswith((".tmp", ".restore"))
+    """A temp file a skill write leaves beside SKILL.md if it is interrupted:
+    a builtin's update stages its copy through ``dir_atomic_write``
+    (``is_staged_copy``), and the other writes beside it."""
+    return is_staged_copy(name, of=SKILL_FILE) or (
+        name.startswith(f".{SKILL_FILE}.") and name.endswith((".tmp", ".restore"))
+    )
 
 
 #: The metadata keys the store's own writes stamp into a skill (``create_skill``, ``update_skill``, ``_write``):

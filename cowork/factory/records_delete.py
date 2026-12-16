@@ -129,6 +129,7 @@ from cowork.factory.contract import (
     SET_ASIDE_SUFFIX,
     SQLITE_COMPANION_SUFFIXES,
     STORE_CODING_FOLDER,
+    STORE_DATABASE,
     PendingRecordsDelete,
     RecordsDeleteRefusal,
 )
@@ -204,13 +205,6 @@ _hook_times_deleted_lock = threading.Lock()
 #: The most a ``PENDING_RECORDS_DELETE_MARKER`` body is read up to; desktop
 #: main writes about a hundred bytes.
 MARKER_MAX_BYTES = 4096
-
-#: An account's stores, as desktop main lays them out, are the account root,
-#: which is the sidecar's ``COWORK_HOME``, and each folder in the root's
-#: ``ORGS_FOLDER``, quarantine buckets (``_unresolved-*``) included. Each
-#: store keeps its database under this name and its Code root in
-#: ``STORE_CODING_FOLDER`` (both folder names are in ``cowork.factory.contract``).
-STORE_DATABASE = "cowork.db"
 
 #: The copy of a quarantine bucket's database that a start brings to this
 #: build's heads and applies the bucket's marker on, beside the database,

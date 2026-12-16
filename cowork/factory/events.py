@@ -39,7 +39,7 @@ from pydantic import (
 from cowork.factory.ask_records import AskKind, AskOpenedData, Harness
 from cowork.factory.contract import LaunchMode as LaunchMode
 from cowork.factory.contract import RelaunchIntent, StopHow
-from cowork.factory.library_contracts import PageActorKind, PageId, PageKind
+from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
 from cowork.factory.tray_contracts import TrayReason, TraySendState
@@ -716,7 +716,9 @@ class WorkItemChanges(RootModel[dict[str, WorkItemFieldChange]]):
 class LibraryWatcherStoppedData(EventData):
     project_id: str
     entries: int = Field(ge=0)
-    largest_folder: PageKind
+    #: The stopped folder's path in the project's Library folder, such as
+    #: ``findings``, or ``reports/2026`` in a project's own folder.
+    largest_folder: str = Field(min_length=1)
 
 
 class LibraryWatcherStopped(_Envelope):

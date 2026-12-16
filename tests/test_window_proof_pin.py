@@ -255,6 +255,15 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/extra-folders", ("PUT",)): (
         "change which folders outside the Project every agent of the Project can read and write"
     ),
+    ("/api/v1/factory/projects/{project_id}/library-folder", ("PATCH",)): (
+        "point a Cowork project's Library at a folder on this computer, so Cowork writes every page's file there"
+        " and lists its Markdown files as source pages, recorded as outside versions rather than the person's,"
+        " which every agent in the project reads"
+    ),
+    ("/api/v1/factory/projects/{project_id}/library-folder/listing", ("POST",)): (
+        "list a Library folder's new Markdown files as source pages, recorded as outside versions rather than the"
+        " person's, so a file an agent dropped there reaches every agent in the project as source material"
+    ),
     ("/api/v1/factory/work-items/{work_item_id}/first-start", ("GET",)): "read the signed-in window’s current first-agent approval and session",
     ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
     ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",
