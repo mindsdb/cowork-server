@@ -48,6 +48,14 @@ def _terminal_row(option: str) -> tuple[str, list[str]]:
     raise AssertionError(f"An unknown row: {option!r}")
 
 
+#: Recorded commands that each Factory launch asks before. The recording ran with no Factory ask rule, so their prompts
+#: offered a lasting row. In a launch the ask rule leaves the prompt only Yes and No, and the card offers none either.
+ASKED_IN_A_LAUNCH = frozenset({
+    "gh pr create --fill", "gh api repos/octo/repo", "git push origin main", "git push origin main && gh pr create --fill",
+    "gh repo clone owner/repo",
+})
+
+
 def _request(command: str, suggestions: list[dict] | None) -> PermissionRequest:
     return PermissionRequest(session_id="s", hook_event_name="PermissionRequest", tool_name="Bash",
                              tool_input={"command": command}, permission_suggestions=suggestions, cwd=RECORDED["cwd"],
@@ -60,8 +68,9 @@ def _request(command: str, suggestions: list[dict] | None) -> PermissionRequest:
 def test_the_card_offers_the_row_claude_codes_own_prompt_showed(row):
     offered = [item.choice for item in offered_choices(_request(row["command"], row["suggestions"]), home="/Users/me")]
     lasting = [(choice.decision, choice.keeps) for choice in offered if choice.decision != "allow_auto"]
-    assert lasting == ([] if row["option"] is None else [_terminal_row(row["option"])])
-    assert any(choice.decision == "allow_auto" for choice in offered) == row["auto"]
+    asked = row["command"] in ASKED_IN_A_LAUNCH
+    assert lasting == ([] if row["option"] is None or asked else [_terminal_row(row["option"])])
+    assert any(choice.decision == "allow_auto" for choice in offered) == (row["auto"] and not asked)
 
 
 def test_the_recording_covers_every_branch():
@@ -69,6 +78,7 @@ def test_the_recording_covers_every_branch():
     rows = RECORDED["prompts"]
     options = [row["option"] or "" for row in rows]
     assert sum(1 for row in rows if row.get("held_out")) == 15
+    assert ASKED_IN_A_LAUNCH <= {row["command"] for row in rows if row["option"]}
     assert any(option.startswith("Yes, and don't ask again for ") for option in options)
     assert any(option.startswith("Yes, and allow access to ") for option in options)
     assert any(not row["auto"] for row in rows)
