@@ -27,11 +27,11 @@ def with_head_sign_off_and_ticket(fixture: str) -> str:
         (
             "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits.",
             "This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
-            "Linear ticket. Read the signed draft and call `linear_issue_create` with a short title you write for it, "
-            "the full draft as description, and parent and part_label null. Only the window's separate Create the "
-            "ticket decision publishes it. Reuse an existing Linear source. When you run again and `work_item_get` "
-            "already shows your sign_off answered with decision sign_off, submit no new draft: report this step and "
-            "create the ticket from that signed draft.",
+            "Linear ticket. Read the signed draft in signed_draft from `work_item_get` and call `linear_issue_create` "
+            "with a short title you write for it, the full draft as description, and parent and part_label null. Only "
+            "the window's separate Create the ticket decision publishes it. Reuse an existing Linear source. When you "
+            "run again and `work_item_get` already shows your sign_off answered with decision sign_off, submit no new "
+            "draft: report this step and create the ticket from its signed_draft.",
         ),
         (
             "On Sign off, Cowork offers Start Build. The summary carries the draft and what remains.",

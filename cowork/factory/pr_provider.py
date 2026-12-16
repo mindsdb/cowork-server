@@ -4,16 +4,18 @@ from collections.abc import Callable, Iterator
 from datetime import datetime
 from functools import partial
 from threading import Event
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from cowork.coding.github_pull_requests import GitHubPullRequests
 from cowork.coding.integrations import (
-    DeveloperAccessRefused, DeveloperIntegrationService, DeveloperRequestRefused, ProjectSourceOutOfScope,
+    DeveloperAccessRefused, DeveloperConnectionUnusable, DeveloperIntegrationService, DeveloperRequestRefused,
+    ProjectSourceOutOfScope,
 )
 from cowork.coding.project_models import CodeProject
+from cowork.coding.work_discovery import DeveloperItemNotFound
 from cowork.coding.workspace import WorkspaceError
 from cowork.factory.connector_reads import FactoryConnectorRefusal, ProjectGitHubScope, ProjectRepository
 from cowork.services.connectors.developer_validation import DeveloperProviderUnavailable
@@ -120,12 +122,26 @@ class PullRequestRefused(Exception):
 
 
 class PullRequestAccessRefused(FactoryConnectorRefusal):
-    """GitHub refused the connection itself. It reads as ``provider_unavailable``, and ``refused`` holds GitHub's
-    answer for a caller that names what the connection lacks."""
+    """GitHub refused the connection itself or answered not found, or the connection can't sign in. It reads as
+    ``provider_unavailable``, and ``refused`` holds the error for a caller that names what the connection lacks."""
 
-    def __init__(self, *, refused: DeveloperAccessRefused) -> None:
+    def __init__(
+        self, *, refused: DeveloperAccessRefused | DeveloperItemNotFound | DeveloperConnectionUnusable,
+    ) -> None:
         super().__init__("provider_unavailable")
         self.refused = refused
+
+
+class RepositoryAccess(NamedTuple):
+    """What GitHub's read of a repository says before a push: its visibility, and what the connection's account
+    may do there."""
+
+    visibility: Literal["public", "private", "unknown"]
+    #: GitHub's ``permissions.push`` for the connection's account; None when the answer holds no such field or the
+    #: read failed. It describes the account's role, never a fine-grained token's own grants.
+    push: bool | None = None
+    #: True when GitHub answered the read with 401: it no longer accepts the connection.
+    signed_out: bool = False
 
 
 _Get = Callable[..., httpx.Response]
@@ -230,7 +246,7 @@ class FactoryPRProvider:
                 result.append(pull.snapshot(target=target))
         except ProjectSourceOutOfScope:
             raise FactoryConnectorRefusal("out_of_scope") from None
-        except DeveloperAccessRefused as refused:
+        except (DeveloperAccessRefused, DeveloperItemNotFound, DeveloperConnectionUnusable) as refused:
             raise PullRequestAccessRefused(refused=refused) from None
         except _UNAVAILABLE:
             raise FactoryConnectorRefusal("provider_unavailable") from None
@@ -239,14 +255,25 @@ class FactoryPRProvider:
     def visibility(self, *, repo: str | ProjectRepository) -> Literal["public", "private", "unknown"]:
         """The repository's visibility as GitHub reads it now: ``unknown`` when the read fails, and ``private``
         for an internal repository, which only its enterprise's members see."""
+        return self.access(repo=repo).visibility
+
+    def access(self, *, repo: str | ProjectRepository) -> RepositoryAccess:
+        """One read of the repository: its visibility, the account's ``permissions.push``, and whether GitHub answered
+        401. Any other failed read is ``unknown``, with the push unknown too."""
         try:
             target, get = self._repository(repo=repo)
             payload = get(path=()).json()
+        except DeveloperAccessRefused as refused:
+            return RepositoryAccess(visibility="unknown", signed_out=refused.response.status_code == 401)
         except (FactoryConnectorRefusal, *_UNAVAILABLE):
-            return "unknown"
+            return RepositoryAccess(visibility="unknown")
         if not isinstance(payload, dict) or not isinstance(payload.get("private"), bool):
-            return "unknown"
-        return "public" if payload["private"] is False and payload.get("visibility", "public") == "public" else "private"
+            return RepositoryAccess(visibility="unknown")
+        visibility = ("public" if payload["private"] is False and payload.get("visibility", "public") == "public"
+                      else "private")
+        permissions = payload.get("permissions")
+        push = permissions.get("push") if isinstance(permissions, dict) else None
+        return RepositoryAccess(visibility=visibility, push=push if isinstance(push, bool) else None)
 
     def open_draft(
         self, *, repo: ProjectRepository, head: str, base: str, title: str, body: str,

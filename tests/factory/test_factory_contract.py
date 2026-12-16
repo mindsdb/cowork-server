@@ -1567,6 +1567,7 @@ def test_the_linear_write_values_the_window_reads():
     """The names the window mirrors for a Linear ask outside its card: the New lines, the close check's field and the
     work item's."""
     from cowork.factory.inbox_new import NewLineCode
+    from cowork.factory.lifecycle_contracts import OpenAsk
     from cowork.factory.linear_contracts import LinearWriteKind
     from cowork.factory.session_end import CloseCheckAsk
 
@@ -1575,8 +1576,11 @@ def test_the_linear_write_values_the_window_reads():
         f"ask.linear_{kind}" for kind in get_args(LinearWriteKind)
     ]
     assert CloseCheckAsk.model_fields["linear_kind"].annotation == LinearWriteKind | None
+    assert OpenAsk.model_fields["linear_kind"].annotation == LinearWriteKind | None
     takes_ticket = schemas.SnapshotWorkItem.model_fields["takes_linear_ticket"]
     assert takes_ticket.annotation is bool and takes_ticket.is_required()
+    assert list(schemas.StartSignOff.model_fields) == ["session_id", "linear_ticket_due"]
+    assert schemas.SnapshotWorkItem.model_fields["start_sign_off"].is_required()
 
 
 def test_the_coordinator_prepares_new_work_values():

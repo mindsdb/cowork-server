@@ -500,7 +500,7 @@ class TraySendRequest(BaseModel):
     notes: list[TraySendNote] = Field(max_length=TRAY_SEND_MAX_NOTES)
     thread_reply: TrayThreadReply | None = None
     #: The writer's screen just before the send; None when the screen can't
-    #: tell, as with no mirror, an unrecognized screen or a Codex tab.
+    #: tell, as with no mirror or an unrecognized screen.
     screen: TrayScreenRead | None = None
 
     @model_validator(mode="before")

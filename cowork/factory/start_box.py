@@ -23,7 +23,7 @@ from cowork.factory.ask_broker import (
     open_proposal_from, record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction,
 )
 from cowork.factory.ask_records import (
-    Ask, Harness, Proposal, StartOwnPicks, ask_from_row, harness_offers, proposal_of,
+    Ask, Harness, OwnEffort, Proposal, StartOwnPicks, ask_from_row, harness_offers, proposal_of,
 )
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
@@ -384,9 +384,13 @@ def _open_start(
     the row."""
     opening = request.opening
     own_picks = request.own_picks if request.waits_for_the_coordinator else None
-    proposal_pick = request.pick if opening is None or own_picks else displayed_pick(opening.prefill.model_dump())
+    proposal_pick = request.pick if opening is None or own_picks is not None else displayed_pick(
+        opening.prefill.model_dump())
+    own_effort = OwnEffort(effort=request.pick.effort, ultracode=request.pick.ultracode) if (
+        own_picks is not None and own_picks.effort) else None
     proposal = first_proposal(
         item=item, pick=proposal_pick, update_page_id=request.update_page_id, own_picks=own_picks,
+        own_effort=own_effort,
     )
     row = _open_proposal(
         session=session, ask_id=ask_id, owner=item.owner_user_id, project_id=item.project_id, proposal=proposal,

@@ -37,6 +37,8 @@ def _record_ask(
     if kind == "ask.opened":
         window.began_at = min(at, window.began_at or at)
     elif kind == "ask.returned":
+        # The sub-issues' card opens ahead of Build's calls, so its window begins when a part first waits on it.
+        window.began_at = window.began_at or at
         window.resolved_at = None
     else:
         window.resolved_at = min(at, window.resolved_at or at)

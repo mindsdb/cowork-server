@@ -42,6 +42,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.epoch import settle_stream_epoch
 from cowork.factory.foreign_keys import ForeignKeyCheckFailed, RepairAction, check_foreign_keys, repair_orphans
+from cowork.factory.handoffs import close_waiting_final_handoffs_at_start
 from cowork.factory.library import capture_outside_edits, recover_pending_pages
 from cowork.factory.library_folder import remove_leftover_files_at_start
 from cowork.factory.library_intake import recover_source_attachments
@@ -442,3 +443,4 @@ def after_public_migrations(*, db_uri: str) -> None:
         capture_outside_slots(db_uri=db_uri)
     capture_outside_edits(db_uri=db_uri)
     expire_reminders_at_start(db_uri=db_uri)
+    close_waiting_final_handoffs_at_start(db_uri=db_uri)

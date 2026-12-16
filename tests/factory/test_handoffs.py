@@ -9,7 +9,7 @@ import pytest
 from sqlmodel import col, select
 
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
-from cowork.factory.contract import START_DRAFT_MAX_CHARS
+from cowork.factory.contract import FINAL_HANDOFF_WITHDRAWAL, START_DRAFT_MAX_CHARS
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ConversationEnded, SessionEnded
 from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH
@@ -148,11 +148,17 @@ async def test_closed_items_and_final_summary(caller, factory_work_item_project,
     receipt = await mcp.library_call(client, token, "step_done", summary="Answered", next=None)
     final, = asks(scope)
     assert final.ask_id == receipt["gate_ask_id"] and final.handoff["kind"] == "final" and final.proposal is None
+    # The closing note asks nothing: it closes as it opens, and stays in History with its note.
+    assert (final.state, final.summary) == ("withdrawn", "Answered")
+    closed = events_after(db_uri=scope.db_uri, after=0)[-1]
+    assert (closed.kind, closed.data["reason"]) == ("ask.withdrawn", FINAL_HANDOFF_WITHDRAWAL)
+    assert await mcp.library_call(client, token, "step_done", summary="Answered", next=None) == receipt
+    assert len(asks(scope)) == 1
     async with api as web:
         for body in ({"decision": "start", "pick": start_box.PICK}, {"decision": "not_now"}):
             refused = await web.post(f"/api/v1/factory/asks/{final.ask_id}/answer", headers=start_box.START,
                                      json={**body, "opened_seq": final.opened_seq})
-            assert refused.status_code == 422
+            assert refused.status_code == 409, refused.json()
         for state in ("done", "dropped", "combined"):
             with write_transaction(db_uri=scope.db_uri) as db:
                 row = db.get(FactoryWorkItemRow, item.id)

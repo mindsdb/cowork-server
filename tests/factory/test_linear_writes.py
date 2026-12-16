@@ -1,30 +1,35 @@
 """Linear writes use exactly the changes the person approved, with one receipt per external issue."""
 
 import asyncio
+import threading
 from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID
 
 import pytest
-from sqlmodel import select
+from sqlmodel import delete, select
 
 from cowork import capability_tokens
-from cowork.factory import handoff_answers, linear_provider, linear_writes
+from cowork.factory import auto_mode, handoff_answers, linear_provider, linear_writes
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
 from cowork.factory.ask_records import Ask, Proposal
-from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING
+from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_CONNECTION_UNUSABLE, LINEAR_TEAM_MISSING
 from cowork.factory.contract import LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearTextChange, LinearUpdateInput
 from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import AskRow, FactoryProjectLinearTeam, FactoryWorkItemRow, LinearWriteReceipt
 from cowork.factory.session_launches import active_launch_in_transaction
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.work_item_contracts import SourceLink, WorkItemPatch
+from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import get_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
+from cowork.services.connectors.connections import ConnectionsService
 from tests.factory import test_factory_mcp as mcp
 from tests.factory.draft_pr_world import BRIDGE
 from tests.factory.test_handoffs import asks, running
@@ -41,19 +46,23 @@ class FakeLinear:
     def __init__(self):
         self.created = []
         self.updated = []
-        self.team = None
-        #: Issues whose reply was lost, by their team and their reserved UUID.
+        #: Issues whose reply was lost, by the team they are in now and their reserved UUID.
         self.left = {}
+        #: The reserved UUIDs whose issue the person archived since.
+        self.archived = set()
         self.unreachable = False
+        #: Each issue's status as Linear holds it.
+        self.statuses = {}
 
-    def open(self, *, team, **_):
-        self.team = team
+    def open(self, **_):
         return self
 
     def reserved(self, id):
+        """As ``LinearProvider.reserved``: the issue at the UUID in any team, archived or not."""
         if self.unreachable:
             raise LinearRefusal("linear_failed: no reply")
-        return self.left.get((self.team, id))
+        return next((linear_provider.ReservedIssue(source=source, team=team, archived=id in self.archived)
+                     for (team, left_id), source in self.left.items() if left_id == id), None)
 
     def __enter__(self):
         return self
@@ -69,10 +78,15 @@ class FakeLinear:
         return "Engineering"
 
     def preview(self, args):
-        return linear_provider.UpdatePreview([LinearTextChange(label="status", before="Backlog", after=args.status)], None)
+        """What the issue lacks, as ``LinearProvider.preview`` reads it: a status it already has is no change."""
+        before = self.statuses.get(args.issue, "Backlog")
+        if args.status == before:
+            raise LinearRefusal("invalid_argument: the issue already has every change")
+        return linear_provider.UpdatePreview([LinearTextChange(label="status", before=before, after=args.status)], None)
 
     def update(self, args, changes, description_digest):
         self.updated.append((args, changes))
+        self.statuses[args.issue] = args.status
         return self.issue(args.issue)
 
     @staticmethod
@@ -115,17 +129,24 @@ def link_nothing(monkeypatch):
     monkeypatch.setattr(handoff_answers, "after_linear_ticket_created", lambda **kwargs: None)
 
 
-async def wait_for_ask(scope, task):
+async def wait_for_asks(scope, tasks, count):
+    """The ``count`` open Linear cards that ``tasks`` wait on, oldest first."""
     async with asyncio.timeout(8):
         while True:
-            if task.done():
-                await task
-                pytest.fail("The call completed before the person answered")
+            for task in tasks:
+                if task.done():
+                    await task
+                    pytest.fail("The call completed before the person answered")
             found = [row for row in asks(scope) if row.linear_write and row.state == "open"]
-            if found:
-                row, = found
-                return row
+            if len(found) >= count:
+                assert len(found) == count
+                return found
             await asyncio.sleep(0.01)
+
+
+async def wait_for_ask(scope, task):
+    row, = await wait_for_asks(scope, [task], 1)
+    return row
 
 
 def call(scope, sid, args, n=1):
@@ -136,8 +157,8 @@ def call(scope, sid, args, n=1):
 @pytest.mark.parametrize("accounts,team,issue,refusal", [
     ([], None, None, LINEAR_CONNECTION_MISSING),
     ([], None, "ENG-1", LINEAR_CONNECTION_MISSING),
-    (["team"], None, None, "out_of_scope"),
-    (["team"], None, "ENG-1", "out_of_scope"),
+    (["team"], None, None, LINEAR_TEAM_MISSING),
+    (["team"], None, "ENG-1", LINEAR_TEAM_MISSING),
     (["team", "other"], None, None, "connection_ambiguous"),
     (["team", "other"], None, "ENG-1", "connection_ambiguous"),
     (["team"], "ENG", "OPS-1", "out_of_scope: This project's Linear team is ENG."),
@@ -157,6 +178,25 @@ async def test_mcp_linear_write_refusals_precede_approval_and_provider_calls(
         pytest.fail("A refused Linear write contacted the provider")
 
     monkeypatch.setattr(linear_provider.LinearProvider, "_query", unexpected_request)
+    await _refused_before_approval(caller, scope, sid, monkeypatch, issue=issue, refusal=refusal)
+
+
+@pytest.mark.parametrize("fields", [None, {"access_token": "expired", "status": "needs_reconnect"}])
+@pytest.mark.parametrize("issue", [None, "ENG-1"])
+async def test_mcp_linear_write_on_a_gone_or_expired_account_refuses_before_approval(
+    caller, factory_work_item_project, monkeypatch, fields, issue,
+):
+    item, scope, sid = await signed(caller, factory_work_item_project)
+    if issue:
+        with write_transaction(db_uri=scope.db_uri) as db:
+            db.get(FactoryWorkItemRow, item.id).sources = [FakeLinear.issue(issue).model_dump(mode="json")]
+    monkeypatch.setattr(ConnectionsService, "runtime_fields", lambda self, engine, name: fields)
+    monkeypatch.setattr(DeveloperIntegrationService, "_request",
+                        lambda *args, **kwargs: pytest.fail("A refused Linear write contacted the provider"))
+    await _refused_before_approval(caller, scope, sid, monkeypatch, issue=issue, refusal=LINEAR_CONNECTION_UNUSABLE)
+
+
+async def _refused_before_approval(caller, scope, sid, monkeypatch, *, issue, refusal):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, scope.user_id)
     token = capability_tokens.mint(purpose="mcp", session_id=sid, scope=scope)
     client = caller[2]
@@ -194,6 +234,31 @@ async def test_only_window_approval_posts_edited_text_once(caller, factory_work_
     assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).sources == linked[0]
     with pytest.raises(LinearRefusal, match="not_allowed"):
         await asyncio.wait_for(call(scope, sid, CREATE, 2), 2)
+
+
+async def test_auto_leaves_the_ticket_card_to_the_person(caller, factory_work_item_project, provider, monkeypatch):
+    """Auto answers a Claude · MindsHub agent's asks in an Auto work item, but never a write that reaches people."""
+    on_mindshub = (replace(caller[0], launch_mode="mindshub"), *caller[1:])
+    item, scope, sid = await signed(on_mindshub, factory_work_item_project, harness="claude_code")
+    link_nothing(monkeypatch)
+    patch_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id,
+                    patch=WorkItemPatch(mode="auto"))
+    task = call(scope, sid, CREATE)
+    row = await wait_for_ask(scope, task)
+    with read_transaction(db_uri=scope.db_uri) as db:
+        stored = db.get(AskRow, row.ask_id)
+        # Auto reads this card: its work item is in Auto, it opened after the switch, and its agent runs on MindsHub.
+        assert auto_mode._auto_item(session=db, row=stored, anton_payer=lambda **_: None) is not None
+        assert auto_mode.auto_offer(session=db, row=stored) is None
+    card, = [ask for ask in read_factory_state(db_uri=scope.db_uri).open_asks if ask.ask_id == row.ask_id]
+    assert (card.auto, card.queue_blocked) == (None, False)
+    with pytest.raises(AskError):
+        ask_answer(scope, row.ask_id, decision="allow_once", by_auto=True, title=CREATE.title,
+                   description=CREATE.description)
+    assert provider.created == []
+    ask_answer(scope, row.ask_id, decision="allow_once", title=CREATE.title, description=CREATE.description)
+    assert (await task)["id"] == "ENG-1"
+    assert len(provider.created) == 1
 
 
 async def test_same_hook_card_holds_original_inputs_and_edited_decision(caller, factory_work_item_project, provider, monkeypatch):
@@ -238,6 +303,29 @@ async def test_deny_timeout_and_scope_refusals_make_no_writes(caller, factory_wo
     with pytest.raises(LinearRefusal, match="not_allowed"):
         await call(scope, sid, LinearUpdateInput(issue="BUG-2", status="Todo"), 4)
     assert provider.created == provider.updated == []
+
+
+async def test_a_deleted_project_or_an_unreadable_connection_is_a_refusal(caller, factory_work_item_project, provider):
+    """Neither reaches the agent as a server error, and neither lets the open card write."""
+    _, scope, sid = await signed(caller, factory_work_item_project)
+    task = call(scope, sid, CREATE)
+    row = await wait_for_ask(scope, task)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(Project, UUID(scope.project_id)).code_connections = [{"provider": "linear", "name": ""}]
+    with pytest.raises(LinearRefusal, match="^out_of_scope$"):
+        await call(scope, sid, CREATE, 2)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.exec(delete(Project).where(Project.id == UUID(scope.project_id)))
+    with pytest.raises(LinearRefusal, match="^not_allowed$"):
+        await call(scope, sid, CREATE, 3)
+    with pytest.raises(AskError) as refused:
+        ask_answer(scope, row.ask_id, decision="allow_once", title=CREATE.title, description=CREATE.description)
+    assert (refused.value.status_code, refused.value.body) == (409, {"reason": "linear_changed"})
+    # The card stays open for the person's Not now.
+    ask_answer(scope, row.ask_id, decision="deny")
+    with pytest.raises(LinearRefusal, match="ask_denied"):
+        await task
+    assert provider.created == []
 
 
 async def test_update_uses_shown_changes_and_rechecks_project(caller, factory_work_item_project, provider):
@@ -313,7 +401,7 @@ async def test_parts_share_one_approval_and_partial_receipts_survive(caller, fac
     assert len(provider.created) == 2
 
 
-async def test_an_update_whose_reply_was_lost_asks_again_and_a_finished_one_answers_its_replay(
+async def test_an_update_whose_reply_was_lost_asks_again_and_a_spent_approval_writes_nothing_more(
     caller, factory_work_item_project, provider, monkeypatch,
 ):
     item, scope, sid, _, _ = world(caller, factory_work_item_project, agent="build")
@@ -337,9 +425,51 @@ async def test_an_update_whose_reply_was_lost_asks_again_and_a_finished_one_answ
     second = await wait_for_ask(scope, task)
     assert second.ask_id != first.ask_id
     ask_answer(scope, second.ask_id, decision="allow_once")
-    done = await task
-    assert await call(scope, sid, args, 2) == done
+    assert (await task)["id"] == "ENG-1"
+    # The same call again reads the issue first, which already has the change.
+    with pytest.raises(LinearRefusal, match="invalid_argument: the issue already has every change"):
+        await call(scope, sid, args, 2)
+    # After someone sets the status back, its card matches again, but its approval was spent on the first update.
+    provider.statuses["ENG-1"] = "Backlog"
+    with pytest.raises(LinearRefusal, match="^go_changed$"):
+        await call(scope, sid, args, 2)
     assert len(provider.updated) == 1
+
+
+async def test_two_approved_updates_of_the_work_item_wait_for_each_other(
+    caller, factory_work_item_project, provider, monkeypatch,
+):
+    """Each update checks the issue as it reads it and then writes, as a description patch sends the whole description
+    built from its own read. Two at once would both read the issue before either wrote, so the second could undo the
+    first."""
+    item, scope, sid, _, _ = world(caller, factory_work_item_project, agent="build")
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(FactoryWorkItemRow, item.id).sources = [provider.issue("ENG-1").model_dump()]
+    update = provider.update
+    started, in_update, seen_in_update = [], set(), []
+    second_started = threading.Event()
+
+    def slow_update(args, changes, description_digest):
+        started.append(args.status)
+        in_update.add(args.status)
+        if len(started) == 2:
+            second_started.set()
+        else:
+            # Whichever update starts first waits for the other, which can start only while the two may overlap.
+            second_started.wait(timeout=2)
+        seen_in_update.append(len(in_update))
+        in_update.discard(args.status)
+        return update(args, changes, description_digest)
+
+    monkeypatch.setattr(provider, "update", slow_update)
+    tasks = []
+    for n, status in enumerate(("In Progress", "Done"), 1):
+        tasks.append(call(scope, sid, LinearUpdateInput(issue="ENG-1", status=status), n))
+        rows = await wait_for_asks(scope, tasks, n)
+    for row in rows:
+        ask_answer(scope, row.ask_id, decision="allow_once")
+    await asyncio.gather(*tasks)
+    assert seen_in_update == [1, 1]
 
 
 async def approved_split(caller, project, provider, *, parts=PARTS, priority=0):
@@ -358,6 +488,20 @@ async def approved_split(caller, project, provider, *, parts=PARTS, priority=0):
 
 def part_call(label):
     return LinearCreateInput(parent="ENG-12", part_label=label, title="Agent text", description="Ignored")
+
+
+async def test_an_identifier_in_lowercase_names_the_work_items_issue(caller, factory_work_item_project, provider):
+    """Linear writes ENG-12, and an agent may send eng-12 as a sub-issue's parent or as the issue to update."""
+    _, scope, sid, group = await approved_split(caller, factory_work_item_project, provider)
+    ask_answer(scope, group.ask_id, decision="allow_once")
+    lowercase_parent = LinearCreateInput(parent="eng-12", part_label="a", title="Agent text", description="Ignored")
+    assert (await call(scope, sid, lowercase_parent, 1))["id"]
+    assert [(made["parent"], made["title"]) for made in provider.created] == [("ENG-12", "Build a")]
+    task = call(scope, sid, LinearUpdateInput(issue="eng-12", status="Done"), 2)
+    row = await wait_for_ask(scope, task)
+    assert row.linear_write["issue"] == "ENG-12"
+    ask_answer(scope, row.ask_id, decision="allow_once")
+    assert (await task)["id"] == "ENG-12"
 
 
 async def test_a_priority_change_shows_on_the_open_card_and_keeps_the_persons_click(
@@ -609,8 +753,8 @@ async def test_an_issue_an_earlier_create_left_behind_gets_no_twin(failed_create
     with pytest.raises(LinearRefusal, match="go_changed: an earlier approval already created ENG-7 in team ENG"):
         await approve_ticket(scope, sid, 2)
     assert provider.created == []
-    # Once the person archives it, Linear no longer lists it and the ticket can be created.
-    provider.left.clear()
+    # Once the person archives it, the ticket can be created at a new UUID.
+    provider.archived.add(first_id)
     assert (await approve_ticket(scope, sid, 3))["id"] == "ENG-1"
     assert provider.created[0]["id"] != first_id
 
@@ -634,3 +778,48 @@ async def test_a_failed_lookup_keeps_the_reserved_id_for_the_next_try(failed_cre
         assert db.get(LinearWriteReceipt, (scope.work_item_id, "ticket")).provider_id == first_id
     provider.unreachable = False
     assert (await approve_ticket(scope, sid, 3))["id"] == "ENG-1"
+
+
+async def test_an_issue_moved_to_the_projects_new_team_is_taken_over(failed_create, provider):
+    """A lost reply left the ticket in ENG. The person moved it to OPS in Linear, which keeps its UUID and names it
+    OPS-4, and then selected OPS in the Project."""
+    scope, sid, first_id = await failed_create(reason="linear_failed: no reply")
+    provider.left[("OPS", first_id)] = provider.issue("OPS-4")
+    select_team(scope, team="OPS")
+    await approve_ticket(scope, sid, 2)
+    assert [made["id"] for made in provider.created] == [first_id]
+
+
+async def test_an_issue_moved_out_of_the_projects_team_refuses_the_create_by_name(failed_create, provider):
+    """The person moved the ticket that a lost reply left in ENG to OPS, and the Project still selects ENG."""
+    scope, sid, first_id = await failed_create(reason="linear_failed: no reply")
+    provider.left[("OPS", first_id)] = provider.issue("OPS-4")
+    with pytest.raises(LinearRefusal, match="go_changed: an earlier approval already created OPS-4 in team OPS"):
+        await approve_ticket(scope, sid, 2)
+    assert provider.created == []
+
+
+async def test_the_work_items_lock_stays_free_while_linear_answers(
+    caller, factory_work_item_project, provider, monkeypatch,
+):
+    """A click on the work item, such as a hand-off's answer (``handoff_answers.answer_gate``), takes the work item's
+    lock, so it must not wait for Linear's reply."""
+    _, scope, sid = await signed(caller, factory_work_item_project)
+    link_nothing(monkeypatch)
+    create = provider.create
+    free = []
+
+    def slow_create(**kwargs):
+        clicked = threading.Event()
+
+        def click():
+            with work_item_lock(scope.work_item_id):
+                clicked.set()
+
+        threading.Thread(target=click, daemon=True).start()
+        free.append(clicked.wait(timeout=2))
+        return create(**kwargs)
+
+    monkeypatch.setattr(provider, "create", slow_create)
+    assert (await approve_ticket(scope, sid, 1))["id"] == "ENG-1"
+    assert free == [True]

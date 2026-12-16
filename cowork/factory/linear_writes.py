@@ -21,10 +21,12 @@ from cowork.factory.ask_broker import (
     HOLD_LOST, get_ask_broker, record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction,
 )
 from cowork.factory.ask_records import Ask, Grant, ask_from_row
-from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING
+from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_TEAM_MISSING
 from cowork.factory.contract import (
     ASK_USER_TIMEOUT_SECONDS, DIALOG_PROMPT_GRACE_SECONDS, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL,
 )
+from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.events import AskReturned, AskReturnedData
 from cowork.factory.handoffs import approved_start_draft, current_flow_session, latest_writer_plan
 from cowork.factory.linear_contracts import (
     LINEAR_DECISIONS, LINEAR_TITLE_MAX_CHARS, LinearBinding, LinearCard, LinearChange, LinearCreateInput, LinearDraft,
@@ -81,7 +83,7 @@ def _connection(*, db: Session, project_id: str) -> tuple[CodeProject, str, str]
     if not names:
         raise LinearRefusal(LINEAR_CONNECTION_MISSING)
     if not team:
-        raise LinearRefusal("out_of_scope")
+        raise LinearRefusal(LINEAR_TEAM_MISSING)
     return project, names.pop(), team
 
 
@@ -332,6 +334,8 @@ def _open(*, db: Session, target: _Target, scope: SessionScope, session_id: str,
                 _bind(db=db, row=row, call_id=call.id)
             if row.state == "open":
                 _bind(db=db, row=row, description_digest=description_digest)
+                # The tab's prompt answered it alone while nothing held the call (``LinearHookWait._card_to_tab``).
+                row.answerable_in = ["inbox", "tab"]
                 if call is not None:
                     row.expires_at, row.expiry_effect = call.expires, "no_answer"
             return ask_from_row(row=row)
@@ -397,7 +401,17 @@ def _part_ask(*, db: Session, target: _Target, scope: SessionScope, session_id: 
     binding = _binding(row)
     if (binding.connection, binding.team) != (target.connection, target.team):
         raise LinearRefusal("go_changed")
-    return ask_from_row(row=row)
+    ask = ask_from_row(row=row)
+    if row.state == "open":
+        # Cowork opened the card before Build waited on it (``ask_records.opened_ahead``), so it held nothing until
+        # this hook or call. Build waits on it now, until its answer or its close.
+        append_in_transaction(session=db, event=AskReturned(
+            user_id=row.user_id, project_id=row.project_id, session_id=row.session_id, work_item_id=row.work_item_id,
+            harness=row.harness, source="sidecar", at=datetime.now(UTC),
+            data=AskReturnedData(ask_id=row.ask_id, opened_seq=row.opened_seq or None,
+                                 tool_name=ask.grant.tool_name if ask.grant is not None else None),
+        ))
+    return ask
 
 
 def _prepare(*, db: Session, session_id: str, scope: SessionScope, tool_name: str, arguments: dict, ask_id: str,
@@ -440,10 +454,14 @@ def _drop_unused(*, db: Session, row: AskRow, reason: str) -> None:
 def drop_unused_hook_asks_in_transaction(*, db: Session, end: FactoryEventRow) -> None:
     """Close the hook cards that the agent moved past without their tool call, as after a No in the Terminal: the turn
     that raised them ended, or another began. A prompt the person queued just before the dialog opened can land after
-    the dialog's hook, so a new turn closes only the cards that opened well before it, as other dialogs' do."""
-    grace = DIALOG_PROMPT_GRACE_SECONDS if end.kind == "turn.started" else 0
+    the dialog's hook, so a new turn closes only the cards that opened well before it, as other dialogs' do. A prompt
+    typed while the turn runs starts one too, so a new turn leaves an answer alone: the window's approval already let
+    the call through, which takes it over once it reaches the tool. Only the turn's end, a stop or a failure shows that
+    the call never came."""
+    started = end.kind == "turn.started"
+    grace = DIALOG_PROMPT_GRACE_SECONDS if started else 0
     for row in db.exec(select(AskRow).where(
-        AskRow.session_id == end.session_id, col(AskRow.state).in_(("open", "answered")),
+        AskRow.session_id == end.session_id, col(AskRow.state).in_(("open",) if started else ("open", "answered")),
         AskRow.opened_at <= end.at - timedelta(seconds=grace),
         col(AskRow.linear_binding)["hook"].as_boolean().is_(True),
         col(AskRow.linear_binding)["call_id"].as_string().is_(None),
@@ -507,7 +525,8 @@ def _admit(*, scope: SessionScope, session_id: str, tool_name: str, arguments: d
             raise LinearRefusal("no_answer")
         ask = _prepare(db=db, session_id=session_id, scope=scope, tool_name=tool_name, arguments=arguments,
                        ask_id=call.id, preview=preview, hook=False, call=call)
-    notifier_for(db_uri=scope.db_uri).publish()
+    # A card the call took over changes its deadline and where it is answered, which no event carries.
+    notifier_for(db_uri=scope.db_uri).publish_state_change()
     return ask
 
 
@@ -568,33 +587,39 @@ def _receipt_key(*, ask_id: str, args: LinearCreateInput | LinearUpdateInput) ->
 
 
 def _refuse_a_second_issue(receipt: LinearWriteReceipt | None) -> None:
+    """Refuse what the receipt already made: the ticket and each part get one issue, and an approval one update."""
     if receipt is not None and receipt.source:
-        created = SourceLink.model_validate(receipt.source).ref
         kind, _, label = receipt.target.partition(":")
+        if kind == "update":
+            # The approval is spent. Its card matches again only after someone undid the update, so a new call asks.
+            raise LinearRefusal("go_changed")
+        created = SourceLink.model_validate(receipt.source).ref
         owner = f"part {label}" if kind == "part" else "the work item"
         raise LinearRefusal(f"not_allowed: {owner} already has {created}")
 
 
 def _needs_new_issue_id(*, approved: _Approved, earlier: LinearBinding, provider_id: str) -> bool:
-    """Whether the issue UUID that ``earlier`` reserved was for another connection or team than this approval's, with no
-    issue there that this connection can read. Linear may refuse a UUID it saw elsewhere, so the create then needs a new
-    one. An issue left in the earlier team refuses the create, so the work item never gets two.
+    """Whether the create needs another issue UUID than the one ``earlier``'s approval reserved. The issue a lost reply
+    left at that UUID decides, in whatever team it is now, since a person may have moved it. In this approval's team the
+    create takes it over, and in another team it refuses the create and is named, so the work item never gets two. An
+    archived one needs a new UUID. With no issue there, the UUID stays for the same connection and team. Another one
+    needs a new UUID, since Linear may refuse a UUID it saw elsewhere.
 
     A Project holds one Linear connection, so a replaced one can no longer be asked."""
     from cowork.factory.linear_provider import LinearProvider
 
     target = approved.target
-    if (earlier.connection, earlier.team) == (target.connection, target.team):
-        return False
-    with LinearProvider(project=target.project, connection=target.connection, team=earlier.team,
+    with LinearProvider(project=target.project, connection=target.connection, team=target.team,
                         sources=target.item.sources) as provider:
         left = provider.reserved(provider_id)
     if left is None:
+        return (earlier.connection, earlier.team) != (target.connection, target.team)
+    if left.archived:
         return True
-    if earlier.team == target.team:
+    if left.team == target.team:
         return False  # The create takes over its own issue.
-    raise LinearRefusal(f"go_changed: an earlier approval already created {left.ref} in team {earlier.team}. Archive it "
-                        "in Linear to create another, or select that team in the Project again to link it.")
+    raise LinearRefusal(f"go_changed: an earlier approval already created {left.source.ref} in team {left.team}. "
+                        "Archive it in Linear to create another, or select that team in the Project to link it.")
 
 
 def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call: _Call,
@@ -620,13 +645,13 @@ def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call: _Call,
             db.add(receipt)
             return approved, receipt.provider_id
 
-    with linear_write_lock(work_item_id=work_item_id, target=key):
+    # Each update checks the issue as it reads it, then writes, and a description patch sends the whole description
+    # built from that read. So the work item's updates take one lock, and the second reads what the first wrote.
+    lock = "update" if isinstance(args, LinearUpdateInput) else key
+    with linear_write_lock(work_item_id=work_item_id, target=lock):
         with read_transaction(db_uri=scope.db_uri) as db:
             approved = _approved(db=db, scope=scope, session_id=session_id, ask_id=ask_id, args=args, call=call)
             receipt = db.get(LinearWriteReceipt, (work_item_id, key))
-            if isinstance(args, LinearUpdateInput) and receipt is not None and receipt.source:
-                # The same request again, whose approval is spent: it gets the answer it already had.
-                return _result(SourceLink.model_validate(receipt.source))
             _refuse_a_second_issue(receipt)
             asked = db.get(AskRow, receipt.ask_id) if receipt is not None else None
             earlier = _binding(asked) if asked is not None and asked.linear_binding else None

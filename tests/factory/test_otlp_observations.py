@@ -212,7 +212,8 @@ def test_private_tool_name_never_reaches_pending_events_or_rollups(factory_home,
 def test_managed_settings_store_only_the_selected_flags_and_plugin():
     settings = {
         "disableSideloadFlags": False, "allowManagedHooksOnly": True, "disableAllHooks": True,
-        "allowManagedModsOnly": False, "enabledPlugins": {"cowork-factory@inline": False, "never-store-this": True},
+        "allowManagedModsOnly": False, "allowManagedPermissionRulesOnly": True,
+        "enabledPlugins": {"cowork-factory@inline": False, "never-store-this": True},
         "env": {"never-store-this": "never-store-this"}, "hooks": {"never-store-this": True},
     }
     record = _record("managed_settings_resolved", **{
@@ -222,7 +223,7 @@ def test_managed_settings_store_only_the_selected_flags_and_plugin():
     observed, = decode_logs(payload={"resourceLogs": [_group(record)]})
     assert observed.attributes == {
         "disableSideloadFlags": False, "allowManagedHooksOnly": True, "disableAllHooks": True,
-        "allowManagedModsOnly": False, "cowork-factory@inline": False,
+        "allowManagedModsOnly": False, "allowManagedPermissionRulesOnly": True, "cowork-factory@inline": False,
     }
     assert observed.prompt_id is None
     assert observed.settings_sequence == 1
