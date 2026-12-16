@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from pydantic import ValidationError
@@ -40,6 +41,7 @@ from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.project_workspaces import ProjectWorkspaceManager
 from cowork.coding.session_factory import project_instructions, task_title
 from cowork.coding.workspace import GitIdentityMissingError, GitRunner, WorkspaceError, WorkspaceManager
+from cowork.common.structured_logging import make_formatter
 from tests.support.coding.service_fakes import copy_folders_without_git
 
 
@@ -56,15 +58,21 @@ def git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+def quiet_test_settings(repo: Path) -> None:
+    """Keep background changes out of a test repository's object store, and
+    give it a commit identity."""
+    git(repo, "config", "maintenance.auto", "false")
+    git(repo, "config", "gc.auto", "0")
+    git(repo, "config", "user.email", "cowork@example.invalid")
+    git(repo, "config", "user.name", "Cowork Test")
+
+
 def repository(root: Path, name: str) -> Path:
     """Create a disposable repository without background changes to its object store."""
     repo = root / name
     repo.mkdir()
     git(repo, "init")
-    git(repo, "config", "maintenance.auto", "false")
-    git(repo, "config", "gc.auto", "0")
-    git(repo, "config", "user.email", "cowork@example.invalid")
-    git(repo, "config", "user.name", "Cowork Test")
+    quiet_test_settings(repo)
     # A commit starts a detached `git maintenance`, which since git 2.55 holds
     # .git/objects/maintenance.lock after the commit returns.
     git(repo, "config", "maintenance.auto", "false")
@@ -1229,48 +1237,72 @@ def test_a_clone_answers_the_row_of_a_checkout_of_the_same_repository_already_th
     assert sorted(path.name for path in parent.iterdir()) == ["app"]
 
 
-def cloned_then_moved_on(tmp_path: Path) -> tuple[Path, Path]:
-    """A repository, and a checkout cloned from it one commit ago."""
+class ClonedRepository(NamedTuple):
+    """A repository, and a checkout cloned from it before its newest commit."""
+
+    source: Path
+    checkout: Path
+
+
+def cloned_then_moved_on(tmp_path: Path) -> ClonedRepository:
+    """A repository, and a checkout cloned from it one commit ago. The newer
+    commit adds ``notes.py``."""
     source = repository(tmp_path, "app")
     parent = tmp_path / "Projects"
     parent.mkdir()
     git(parent, "clone", "--quiet", str(source), "app")
     checkout = parent / "app"
-    git(checkout, "config", "user.email", "cowork@example.invalid")
-    git(checkout, "config", "user.name", "Cowork Test")
+    quiet_test_settings(checkout)
     (source / "notes.py").write_text("new\n", encoding="utf-8")
     git(source, "add", ".")
     git(source, "commit", "-m", "add notes")
     git(source, "branch", "feature")
-    return source, checkout
+    return ClonedRepository(source=source, checkout=checkout)
 
 
-def reuse_checkout(tmp_path: Path, *, source: Path, checkout: Path, update: bool = True) -> None:
+def reuse_checkout(tmp_path: Path, cloned: ClonedRepository, *, update: bool = True) -> None:
     row = CodeProjectService(tmp_path / "coding").clone_repository(request=RepositoryClone(
-        id="app-1", source_url=str(source), parent_path=str(checkout.parent), update_existing=update,
+        id="app-1", source_url=str(cloned.source), parent_path=str(cloned.checkout.parent), update_existing=update,
     ))
     assert isinstance(row, RepositoryResource)
-    assert row.local_path == str(checkout.resolve())
+    assert row.local_path == str(cloned.checkout.resolve())
+
+
+def kept_lines(caplog: pytest.LogCaptureFixture) -> list[dict[str, str | None]]:
+    """The clone service's log lines as the server's formatter prints them,
+    by the fields an operator reads."""
+    lines = [
+        json.loads(make_formatter().format(record))
+        for record in caplog.records if record.name == project_service.logger.name
+    ]
+    return [{field: line.get(field) for field in ("log_level", "message", "event", "reason", "error_type")} for line in lines]
+
+
+def kept_line(*, level: str, reason: str, error_type: str | None = None) -> dict[str, str | None]:
+    return {
+        "log_level": level, "message": "Kept a reused checkout as it was",
+        "event": "coding_checkout_update_kept", "reason": reason, "error_type": error_type,
+    }
 
 
 def test_an_update_brings_a_reused_checkouts_unchanged_default_branch_up_to_date(tmp_path: Path) -> None:
-    source, checkout = cloned_then_moved_on(tmp_path)
+    cloned = cloned_then_moved_on(tmp_path)
 
-    reuse_checkout(tmp_path, source=source, checkout=checkout)
+    reuse_checkout(tmp_path, cloned)
 
-    assert git(checkout, "rev-parse", "HEAD") == git(source, "rev-parse", "HEAD")
-    assert (checkout / "notes.py").read_text(encoding="utf-8") == "new\n"
-    assert git(checkout, "status", "--porcelain") == ""
+    assert git(cloned.checkout, "rev-parse", "HEAD") == git(cloned.source, "rev-parse", "HEAD")
+    assert (cloned.checkout / "notes.py").read_text(encoding="utf-8") == "new\n"
+    assert git(cloned.checkout, "status", "--porcelain") == ""
 
 
 def test_a_reused_checkout_stays_as_it_is_when_no_update_is_asked(tmp_path: Path) -> None:
-    source, checkout = cloned_then_moved_on(tmp_path)
-    before = git(checkout, "for-each-ref")
+    cloned = cloned_then_moved_on(tmp_path)
+    before = git(cloned.checkout, "for-each-ref")
 
-    reuse_checkout(tmp_path, source=source, checkout=checkout, update=False)
+    reuse_checkout(tmp_path, cloned, update=False)
 
-    assert git(checkout, "for-each-ref") == before
-    assert not (checkout / "notes.py").exists()
+    assert git(cloned.checkout, "for-each-ref") == before
+    assert not (cloned.checkout / "notes.py").exists()
 
 
 def _edit(checkout: Path) -> None:
@@ -1293,30 +1325,92 @@ def _detached(checkout: Path) -> None:
     git(checkout, "switch", "--quiet", "--detach")
 
 
-@pytest.mark.parametrize("change", [_edit, _untracked, _own_commit, _other_branch, _detached])
-def test_an_update_leaves_a_checkout_the_user_changed_as_it_is(tmp_path: Path, change: Callable[[Path], None]) -> None:
-    source, checkout = cloned_then_moved_on(tmp_path)
+SKIPPED = kept_line(level="INFO", reason="not_on_clean_default_branch")
+
+
+@pytest.mark.parametrize(("change", "kept"), [
+    (_edit, SKIPPED),
+    (_untracked, SKIPPED),
+    # Only the fast-forward finds a commit of the user's own.
+    (_own_commit, kept_line(level="WARNING", reason="git_failed", error_type="WorkspaceError")),
+    (_other_branch, SKIPPED),
+    (_detached, SKIPPED),
+])
+def test_an_update_leaves_a_checkout_the_user_changed_as_it_is(
+    tmp_path: Path, caplog, change: Callable[[Path], None], kept: dict[str, str | None],
+) -> None:
+    caplog.set_level(logging.INFO, logger=project_service.logger.name)
+    cloned = cloned_then_moved_on(tmp_path)
+    checkout = cloned.checkout
     change(checkout)
     before = (git(checkout, "rev-parse", "HEAD"), git(checkout, "for-each-ref", "refs/heads"), git(checkout, "status", "--porcelain"))
 
-    reuse_checkout(tmp_path, source=source, checkout=checkout)
+    reuse_checkout(tmp_path, cloned)
 
     assert (
         git(checkout, "rev-parse", "HEAD"), git(checkout, "for-each-ref", "refs/heads"), git(checkout, "status", "--porcelain"),
     ) == before
     assert not (checkout / "notes.py").exists()
+    assert kept_lines(caplog) == [kept]
+
+
+def test_an_update_never_overwrites_a_file_the_checkouts_git_ignores(tmp_path: Path, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=project_service.logger.name)
+    cloned = cloned_then_moved_on(tmp_path)
+    checkout = cloned.checkout
+    # The newer commit adds notes.py, where this checkout holds an ignored
+    # file of the user's, so Git's status reads the checkout as clean.
+    (checkout / ".git" / "info").mkdir(exist_ok=True)
+    with (checkout / ".git" / "info" / "exclude").open("a", encoding="utf-8", newline="\n") as exclude:
+        exclude.write("notes.py\n")
+    (checkout / "notes.py").write_text("mine\n", encoding="utf-8")
+    assert git(checkout, "status", "--porcelain", "--untracked-files=all") == ""
+    before = git(checkout, "rev-parse", "HEAD")
+
+    reuse_checkout(tmp_path, cloned)
+
+    assert (checkout / "notes.py").read_text(encoding="utf-8") == "mine\n"
+    assert git(checkout, "rev-parse", "HEAD") == before
+    assert kept_lines(caplog) == [kept_line(level="WARNING", reason="git_failed", error_type="WorkspaceError")]
 
 
 def test_a_checkout_whose_remote_cannot_be_reached_is_still_reused(tmp_path: Path, caplog) -> None:
-    source, checkout = cloned_then_moved_on(tmp_path)
-    before = git(checkout, "rev-parse", "HEAD")
-    source.rename(tmp_path / "moved")
+    caplog.set_level(logging.INFO, logger=project_service.logger.name)
+    cloned = cloned_then_moved_on(tmp_path)
+    before = git(cloned.checkout, "rev-parse", "HEAD")
+    cloned.source.rename(tmp_path / "moved")
     (tmp_path / "app").symlink_to(tmp_path / "nowhere")
 
-    reuse_checkout(tmp_path, source=source, checkout=checkout)
+    reuse_checkout(tmp_path, cloned)
 
-    assert git(checkout, "rev-parse", "HEAD") == before
-    assert "Kept the checkout app as it was" in caplog.text
+    assert git(cloned.checkout, "rev-parse", "HEAD") == before
+    assert kept_lines(caplog) == [kept_line(level="WARNING", reason="git_failed", error_type="WorkspaceError")]
+
+
+def test_an_update_waits_for_its_remote_no_longer_than_its_bound(tmp_path: Path, monkeypatch, caplog) -> None:
+    caplog.set_level(logging.INFO, logger=project_service.logger.name)
+    cloned = cloned_then_moved_on(tmp_path)
+    before = git(cloned.checkout, "rev-parse", "HEAD")
+    fetches: list[dict[str, object]] = []
+    run = GitRunner.run
+
+    def fetch_past_its_bound(self: GitRunner, cwd: Path, *args: str, **kwargs):
+        if args[:1] != ("fetch",):
+            return run(self, cwd, *args, **kwargs)
+        fetches.append(kwargs)
+        raise WorkspaceError("Git could not run") from subprocess.TimeoutExpired(["git", *args], kwargs["timeout"])
+
+    monkeypatch.setattr(GitRunner, "run", fetch_past_its_bound)
+
+    reuse_checkout(tmp_path, cloned)
+
+    assert git(cloned.checkout, "rev-parse", "HEAD") == before
+    [fetch] = fetches
+    assert fetch["timeout"] == project_service.UPDATE_TIMEOUT_SECONDS
+    # A run that hands out its process also ends the helpers Git started
+    # when it times out.
+    assert callable(fetch.get("started"))
+    assert kept_lines(caplog) == [kept_line(level="WARNING", reason="timed_out", error_type="WorkspaceError")]
 
 
 def test_a_clone_refuses_a_checkout_of_another_repository_already_there(tmp_path: Path) -> None:
