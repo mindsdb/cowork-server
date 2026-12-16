@@ -35,7 +35,7 @@ from cowork.factory.contract import (
 from cowork.factory.hosted_tabs import set_visibility
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import (
-    FactoryHostedTab, FactorySessionRow, LibraryPageRow, LibraryTrayNoteRow, LibraryTraySendRow,
+    FactoryEventRow, FactoryHostedTab, FactorySessionRow, LibraryPageRow, LibraryTrayNoteRow, LibraryTraySendRow,
 )
 from cowork.factory.session_state import SessionProjection, SessionState
 from cowork.factory.tray_checks import settle_due_sends
@@ -179,6 +179,20 @@ def test_a_repeated_request_while_its_send_still_types_answers_the_note_it_carri
     ))
     assert (other.status_code, other.json()["detail"]) == (409, "request_conflict")
     library_api.post(_delivery(send_id=sent["send_id"]), json={"result": "queued", "reason": "not_delivered"}, headers=MAIN)
+    assert tray_notes(client=library_api, page_id=page) == [first["note_id"]]
+
+
+def test_a_repeated_save_while_a_send_waits_proposed_answers_the_note_it_carries(
+    *, factory_home, library_api, page, writer,
+):
+    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
+    first = add_note(client=library_api, page_id=page, request_id=REQUEST)
+    sent = send(client=library_api, page_id=page, notes=[first]).json()
+    assert sent["delivered"] == "proposed"
+    assert add_note(client=library_api, page_id=page, request_id=REQUEST) == first
+    assert tray_notes(client=library_api, page_id=page) == []
+    returned = library_api.post(_back_to_tray(send_id=sent["send_id"]), headers=WINDOW)
+    assert returned.status_code == 200, returned.text
     assert tray_notes(client=library_api, page_id=page) == [first["note_id"]]
 
 
@@ -946,6 +960,20 @@ def test_preview_measures_the_complete_message_and_send_rechecks_the_limit(*, fa
     assert sends(client=library_api, page_id=page) == []
 
 
+def test_a_truncated_launch_snapshot_still_identifies_the_pages_writer(*, factory_home, library_api, page, writer):
+    """Older launches kept the writer's role even when the nested picks were truncated."""
+    exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        event = session.get(FactoryEventRow, writer)
+        event.data = {**event.data, "launch": "[truncated]"}
+    listed = library_api.get(FACTORY_TRAY_NOTES_PATH, params={"page_id": page}, headers=WINDOW)
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["writer"]["session_id"] == WRITER
+    note = add_note(client=library_api, page_id=page)
+    answer = send(client=library_api, page_id=page, notes=[note]).json()
+    assert (answer["delivered"], answer["session_id"]) == ("proposed", WRITER)
+
+
 def test_a_writer_whose_terminal_exited_on_its_end_takes_the_send_proposed(*, factory_home, library_api, page, writer):
     """Exit 0 is the agent's end, so the send waits for the user's go to reopen it (``test_tray_reopen``)."""
     exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
@@ -1177,11 +1205,20 @@ def test_every_refusal_code_has_its_status_and_the_tray_raises_no_other():
     assert set(tray_routes.REFUSAL_STATUS) == allowed
     assert {tray_routes.REFUSAL_STATUS[refusal] for refusal in send_refusals} == {422}
     source = Path(tray.__file__).read_text(encoding="utf-8")
-    raised = {
-        keyword.value.value for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "TrayError"
-        for keyword in node.keywords if keyword.arg == "code"
-    }
+    from cowork.factory.tray_reopen import ReopenRefusal
+
+    raised = set()
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "TrayError"):
+            continue
+        code, = [keyword.value for keyword in node.keywords if keyword.arg == "code"]
+        if isinstance(code, ast.Constant):
+            raised.add(code.value)
+        else:
+            # Reopen passes through the typed refusal at the page check, take-back and claim.
+            assert ast.unparse(code) in ("refusal", "refused.code")
+            raised.update(get_args(ReopenRefusal))
+    assert {tray_routes.REFUSAL_STATUS[code] for code in get_args(ReopenRefusal)} == {409}
     assert raised and raised <= allowed, raised - allowed
 
 

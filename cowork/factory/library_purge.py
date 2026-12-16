@@ -63,7 +63,7 @@ from cowork.factory.library import (
 )
 from cowork.factory.library_contracts import path_key
 from cowork.factory.library_folder import walk_skips_folder
-from cowork.factory.models import LibraryPageRow, MemorySlotVersion, PageBlobRow, PageVersionRow
+from cowork.factory.models import LibraryPageRow, LibraryTraySendRow, MemorySlotVersion, PageBlobRow, PageVersionRow
 from cowork.factory.write_path import startup_sessions, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -1410,6 +1410,12 @@ def _delete_rows(*, session: Session, page: LibraryPageRow, digests: frozenset[s
     """Delete the page's versions, its row and each of its blobs, of
     ``digests``, that no other version and no memory slot version names, in
     the caller's write."""
+    from cowork.factory.tray_reopen import withdraw_reopen
+
+    for send in session.exec(select(LibraryTraySendRow).where(
+        LibraryTraySendRow.page_id == page.page_id, LibraryTraySendRow.state == "proposed",
+    )).all():
+        withdraw_reopen(session=session, send=send)
     session.exec(delete(PageVersionRow).where(col(PageVersionRow.page_id) == page.page_id))
     session.delete(page)
     # Delete the versions before the blobs they name, so the blob check below sees them gone.

@@ -881,7 +881,7 @@ class CodingTurnOperations:
         )
 
     def _tray_reopening(self, *, session_id: str, origin: EngineSubmission) -> bool:
-        """The Library send whose go reopened its ended Factory agent, which End agent's cancel left cancelled."""
+        """A Library send on the user's reopen launch, including a retry after a failed first delivery."""
         from cowork.factory.tray_native import reopening_send
 
         return self.factory_db_uri is not None and reopening_send(

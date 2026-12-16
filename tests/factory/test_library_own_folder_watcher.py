@@ -81,6 +81,11 @@ def test_an_event_that_spells_a_watched_folder_or_name_another_way_still_matches
     on_disk = folder / "Findings" / agent_file.name
     case_insensitive = on_disk.exists()
     watcher._process(changes={(Change.modified, os.fspath(on_disk))})
+    if not case_insensitive:
+        # Findings and findings are separate watched folders on this volume.
+        assert opened == []
+        assert _versions(home=home, page_id=agent_id) == [(1, "user")]
+        watcher._process(changes={(Change.modified, os.fspath(agent_file))})
     assert opened == [agent_id]
     assert _versions(home=home, page_id=agent_id) == [(1, "user"), (2, "external")]
 

@@ -194,14 +194,15 @@ async def _deliver(server: _Server, *, run: int) -> list[float]:
 async def test_ten_streaming_tasks_get_their_events_within_a_second(server: _Server) -> None:
     """Ten tasks print steadily while five finished tasks, each with a long
     history, keep their windows open. Every event reaches its own stream within
-    a second at the 95th percentile. That fails when an append to one task
-    wakes every stream and an idle stream answers the wake by reading its
-    whole history under the lock every append needs.
+    a second at the 95th percentile. An append to one task can delay other
+    streams if it wakes every stream and each idle stream reads its whole
+    history under the lock every append needs.
 
     A busy machine, such as a CI shard on four workers under coverage, can
     stall every stream at once for over a second while most events arrive in
     tens of milliseconds, so a run that misses a bound gets one more run, on
-    new tasks. A stream that wakes on every append misses in both."""
+    new tasks. A regression that misses on every run still fails. One that
+    misses only now and then can pass on the second run."""
     runs: list[str] = []
     for run in range(2):
         latencies = await _deliver(server, run=run)
