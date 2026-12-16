@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlparse
@@ -29,6 +29,16 @@ LEGACY_MODEL_IDS = {"gpt-5.6-sol": "gpt"}
 
 def canonical_model_id(model: str) -> str:
     return LEGACY_MODEL_IDS.get(model, model)
+
+
+def refuse_router_model(model: str | None, routers: Collection[str]) -> None:
+    """Raise ValueError for a router model (Auto), with or without ``latest:``: Code runs one fixed model."""
+    bare = model.removeprefix("latest:") if model else model
+    if bare and bare in routers:
+        raise ValueError(
+            f"{bare} picks a model per request, so Code can't run on it. "
+            "Choose a fixed model for the task, its project or Code's model in Settings."
+        )
 
 
 def _valid_environment_name(name: str) -> bool:

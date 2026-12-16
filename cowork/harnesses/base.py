@@ -45,7 +45,7 @@ class ChannelContext:
 class HarnessProvider(Protocol):
     id: str
     label: str
-    # Called as formatter(stream, model, event_sink, form_blocks=...); the
+    # Called as formatter(stream, model, event_sink, form_blocks=..., routers=...); the
     # in-process UI turn passes form_blocks=True (format_responses_stream).
     formatter: AsyncIterator[str]
     # Whether this harness is offered in org (multi-tenant) deployments.

@@ -2,7 +2,7 @@
 name: kickoff-ticket
 description: Plan, implement and verify an approved Factory work item on its branch, then hand the result to Review.
 metadata:
-  version: "13"
+  version: "14"
   cowork.builtin: "kickoff-ticket"
   cowork.requires: "cowork-review, findings-format"
 ---
@@ -31,4 +31,4 @@ Once every part is done or explicitly dropped, merge every completed part into t
 
 Run the checks on the combined result in every affected repository. Even if the parts passed separately, a failing combined check blocks the sign-off, draft PR requests and hand-off to Review. Fix the failure on the work item's branch or call `ask_user` with the repository and failing command. Repeat the checks; proceed only when they pass in every repository. For an unsplit item, apply the same checks to the committed change. Review your changes with the shared review skill and write a findings page.
 
-When a draft PR request is available and due after the sign-off, request one draft PR per changed repository through `pr_create_draft` with the work item's branch, repository base and merge order, and wait for Allow once on each. Keep already-open PRs if a later call fails. If the call is refused because the GitHub connection is missing or can't write, tell the user what the refusal names. Run no `git push` or `gh` except the commands a refusal names in that repository. Each of those commands asks the user or is refused: if one is refused with no ask, keep the commits local and tell the user. After a deny or no answer, push nothing. If the tool is missing, run no `git push` or `gh`, and say in the summary that no draft PR opened.
+When a draft PR request is available and due after the sign-off, request one draft PR per changed repository through `pr_create_draft` with the work item's branch, repository base and merge order, and wait for Allow once on each. Keep already-open PRs if a later call fails. If the call is refused because the GitHub connection is missing or can't write, tell the user what the refusal names. Run no `git push` or `gh` except the commands a refusal names in that repository. After a deny or no answer, push nothing. If the tool is missing, run no `git push` or `gh`, and say in the summary that no draft PR opened.
