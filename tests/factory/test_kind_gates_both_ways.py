@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, ConfigDict
 
+from cowork.factory.handoffs import flow_agents
 from cowork.factory.work_item_contracts import PR_FIX, WorkKind
 from tests.factory.both_ways_frame import with_head_names
 from tests.factory.both_ways_kind_gates import (  # noqa: F401 - caller and api are the run's fixtures
@@ -390,6 +391,26 @@ GROUPS: list[ExpectedChange] = [
         cells=_go("rerun_no_kind_change", GO_CHANGES["rerun_no_kind_change"]),
     ),
 ]
+#: A flow's last agent with a Sign-off step: Review on each kind that runs it, and PR review.
+SIGNED_LAST_AGENTS = [*((kind, "review") for kind in KINDS if "review" in flow_agents(kind)), ("pr_review", "pr_review")]
+#: The cells where a last agent's closing note comes before the person's Sign off (ENG-5602).
+SIGN_OFF_FIRST = ExpectedChange(
+    reason="New refusal: a Review or PR review closing note before the person's Sign off answers sign_off_required "
+           "(handoffs._check_final_note) and opens nothing; the base took it and left its final ask open. The note "
+           "closes as it opens, so nothing else would show that the work was never signed off. The rule holds "
+           "whatever the kind.",
+    cells=[*_hand_off("next", SIGNED_LAST_AGENTS), *_hand_off("reopened_next", SIGNED_LAST_AGENTS)],
+)
+GROUPS.extend([
+    SIGN_OFF_FIRST,
+    ExpectedChange(
+        reason="State only: Answer's closing note closes as it opens (handoffs.finish_final_handoff), so its final "
+               "ask reads withdrawn with 'Work done' and not open, and the work item leaves Needs you (ENG-5602).",
+        cells=[*_hand_off("next", [("general", "answer")]), *_hand_off("reopened_next", [("general", "answer")]),
+               *_go("flow", [("general", None)]), *_go("flow_rerun", [("general", None)]),
+               *_go("flow_send_back", [("general", None)])],
+    ),
+])
 #: Each cell whose outcome differs from the base's, with the reason.
 EXPECTED: dict[str, str] = {cell: group.reason for group in GROUPS for cell in group.cells}
 
@@ -454,6 +475,7 @@ async def test_the_head_changes_only_the_expected_cells(
     changed = {cell_id(change.cell) for change in found}
     expected = {cell for cell in EXPECTED if cell.startswith(f"{gate}:")}
     assert (sorted(changed - expected), sorted(expected - changed)) == ([], [])
-    # The bar: no new refusal on a work item that holds a kind, where the base's routes reach the cell.
+    # The bar: no new refusal on a work item that holds a kind, where the base's routes reach the cell. A closing
+    # note before the Sign off is refused whatever the kind (``SIGN_OFF_FIRST``), so the bar leaves it out.
     assert [cell_id(change.cell) for change in found if change.change == "new_refusal" and holds_a_kind(change.cell)
-            and reach(change.cell) == "both"] == []
+            and reach(change.cell) == "both" and cell_id(change.cell) not in SIGN_OFF_FIRST.cells] == []
