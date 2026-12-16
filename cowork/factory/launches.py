@@ -545,7 +545,8 @@ class _Recommended(TypedDict):
 def _recommended(*, proposal: Proposal | None) -> _Recommended:
     """What the start's proposal recommended, for the launch's ``LaunchPick``: the picks an agent's hand-off
     suggested (``Proposal.suggested_by``), or a coordinator's ``session_propose`` suggestion. None of each when
-    the proposal holds no suggestion, as it does while "Suggest each agent's picks" is off."""
+    the proposal holds no suggestion, as it does while "Suggest each agent's picks" is off. A ``session_propose`` card
+    starts on Claude Code alone and never applies its suggested harness, so that harness doesn't decide ``took``."""
     if proposal is None or all(value is None for value in (
         proposal.recommended_harness, proposal.recommended_model, proposal.recommended_effort,
         proposal.recommended_ultracode,
@@ -553,7 +554,8 @@ def _recommended(*, proposal: Proposal | None) -> _Recommended:
         return _Recommended(recommended=None, recommended_ultracode=None, recommended_harness=None, agent_suggested=False)
     return _Recommended(
         recommended=SuggestedModelEffort(model=proposal.recommended_model, effort=proposal.recommended_effort),
-        recommended_ultracode=proposal.recommended_ultracode, recommended_harness=proposal.recommended_harness,
+        recommended_ultracode=proposal.recommended_ultracode,
+        recommended_harness=proposal.recommended_harness if proposal.proposed_by_session_id is None else None,
         agent_suggested=proposal.suggested_by is not None,
     )
 

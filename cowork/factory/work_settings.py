@@ -2,7 +2,9 @@
 
 "Suggest each agent's picks" is on until the person turns it off. With it on, a hand-off's next-agent ask opens on
 the picks the agent that hands off suggests, and a plan ask on the effort and Ultracode the plan suggests
-(``cowork.factory.suggested_picks``). With it off, the sidecar drops each suggestion where it arrives.
+(``cowork.factory.suggested_picks``). With it off, the sidecar drops each of those suggestions
+where it arrives. It still stores the project coordinator's suggestions for work items and to-dos, but the window shows
+none and a start records none (``cowork.factory.coordinator_suggestions``).
 
 "Mode for new work items" is Manual until the person picks Auto. A work item started with no kind of work starts
 in it (``cowork.factory.kind_of_work.starting_mode``).

@@ -18,7 +18,7 @@ from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import CoverageUnpricedReason, Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
-from cowork.factory.work_item_contracts import WorkItem
+from cowork.factory.work_item_contracts import CoordinatorSuggestion, WorkItem
 
 #: The folder of contract markers, one ``<marker>.md`` file for each change to
 #: the factory API. It ships in the wheel with the rest of the ``cowork`` package.
@@ -130,6 +130,9 @@ class SnapshotWorkItem(WorkItem):
     #: agents', or of its creation or the user's last change to a field in
     #: ``INBOX_USER_FIELDS``, whichever is newest; 0 when none is left.
     changed_seq: NonNegativeInt
+    #: The project coordinator's newest suggestion for the work item or to-do (``coordinator_suggestions``), or
+    #: None, as always while "Suggest each agent's picks" is off.
+    suggestion: CoordinatorSuggestion | None = None
 
 
 class LatestPage(BaseModel):

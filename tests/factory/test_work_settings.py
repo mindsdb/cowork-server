@@ -2,9 +2,10 @@
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import SQLModel
+from sqlmodel import Session, SQLModel
 
 from cowork import app_secret
+from cowork.common.settings.user_settings import UserSettings
 from cowork.db import session as db_session
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH as PATH
 from cowork.models.setting import Setting
@@ -114,3 +115,20 @@ def test_one_persons_settings_leave_anothers_unchanged(client, factory_home, tmp
     assert client.put(PATH, headers=WINDOW, json=DEFAULTS).status_code == 200
     on(other_uri)
     assert client.get(PATH).json() == theirs
+
+
+@pytest.mark.parametrize("value", ["False", "True", "not a bool"])
+def test_a_store_that_kept_the_retired_coordinator_setting_still_loads(client, factory_home, value):
+    """"Use a coordinator for new work" is gone: a row an older build stored is read past, so every settings read
+    still loads, and its route is gone."""
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        session.add(Setting(key="factory_new_work_coordinator", value=value))
+        session.commit()
+    assert "factory_new_work_coordinator" not in UserSettings.model_fields
+    assert client.get(PATH).json() == DEFAULTS
+    listed = client.get("/api/v1/settings/")
+    assert listed.status_code == 200, listed.text
+    assert "factory_new_work_coordinator" not in {setting["key"] for setting in listed.json()}
+    assert client.get("/api/v1/factory/new-work-coordinator").status_code == 404
+    assert client.put("/api/v1/factory/new-work-coordinator", headers=WINDOW,
+                      json={"use_coordinator": False}).status_code == 404

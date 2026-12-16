@@ -606,10 +606,11 @@ FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
 FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 
-#: Whether the Start box starts the project's coordinator before new work: GET
-#: reads the user's setting and PUT stores it. Mirrored in cowork
+#: The models the default harness's model menu lists, with the effort levels it offers each: the window's PUT names
+#: them, the coordinator's ``work_item_suggest`` refuses a model outside the newest menu, and a start maps a suggested
+#: depth onto the levels it offers the start's model (``cowork.factory.model_menu``). Mirrored in cowork
 #: src/shared/factory-contract.ts.
-FACTORY_NEW_WORK_COORDINATOR_PATH = "/api/v1/factory/new-work-coordinator"
+FACTORY_MODEL_MENU_PATH = "/api/v1/factory/model-menu"
 
 #: The person's "Suggest each agent's picks" and "Mode for new work items": GET reads them and PUT stores both.
 #: Mirrored in cowork src/shared/factory-contract.ts.
@@ -662,6 +663,11 @@ FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
 #: also answers it while the project's coordinator exited with an error and
 #: still offers Resume. Mirrored in cowork's src/shared/factory-contract.ts.
 COORDINATOR_RUNNING = "coordinator_running"
+
+#: The 409 ``reason`` of a Start whose ``coordinator_prepares`` asks for no go on a project that has no
+#: coordinator session at all (``coordinator.project_coordinator_launch``), so no coordinator could prepare the work.
+#: Nothing is created.
+NO_COORDINATOR = "no_coordinator"
 
 #: What the user's answer did with one row of a coordinator's change card: the
 #: row ran (``applied``), the sidecar refused it (``refused``), or the user

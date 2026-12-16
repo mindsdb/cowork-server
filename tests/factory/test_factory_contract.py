@@ -459,8 +459,12 @@ def test_the_queue_s_tray_bodies():
 def test_the_send_record_literals_and_bodies():
     """The send record's literals and bodies desktop main writes and reads under these names."""
     records = send_record_contracts
-    assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery", "sign_off_delivery")
+    assert get_args(records.SendBox) == (
+        "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
+    )
     assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
+    assert records.COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Plan"
+    assert records.COORDINATOR_SUGGEST_LINE == "Suggest a kind of work, a model and a depth for to-do {short_id}"
     assert get_args(records.SendRecordState) == (
         "queued", "written", "tab_gone", "removed", "read", "answered", "needs_attention", "finished_unanswered",
         "resolved",
@@ -486,6 +490,7 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
         "ask_id", "box", "entered_at", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state", "text",
+        "work_item_id",
     ]
     with pytest.raises(ValidationError):
         records.SendRecordWrite.model_validate({
@@ -1213,7 +1218,6 @@ def test_the_coordinator_values():
         FactoryCoordinatorStart,
     )
     from cowork.factory.handoff_answers import CoordinatorProposalLink, HandoffStart
-    from cowork.factory.new_work_coordinator import FactoryNewWorkCoordinator
     from cowork.factory.start_box import FactoryCoordinatorStartReceipt, FactoryCoordinatorStartRequest
     from cowork.factory.work_item_contracts import NO_CODE_AGENTS
     from cowork.factory.worktree_routes import PrepareRequest
@@ -1223,8 +1227,7 @@ def test_the_coordinator_values():
     # test_factory_version.py pins the current markers.
     assert "factory-api-110" in factory_api_markers()
     assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
-    assert contract.FACTORY_NEW_WORK_COORDINATOR_PATH == "/api/v1/factory/new-work-coordinator"
-    assert list(FactoryNewWorkCoordinator.model_fields) == ["use_coordinator"]
+    assert not hasattr(contract, "FACTORY_NEW_WORK_COORDINATOR_PATH")
     assert contract.FACTORY_COORDINATOR_LIFECYCLE_PATH == "/api/v1/factory/coordinator/lifecycle"
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
@@ -1499,3 +1502,33 @@ def test_every_tool_that_can_write_outside_cowork_is_a_write_tool():
         )
     }
     assert outside_writers <= set(contract.COWORK_WRITE_TOOLS)
+
+
+def test_the_coordinator_prepares_new_work_values():
+    """The names the window mirrors for the coordinator's preparation of new work: Start's field and its refusal,
+    the model menu's route and body, the suggestion's shape and the API marker."""
+    from cowork.factory.coordinator_suggestions import CoordinatorSuggestion
+    from cowork.factory.model_menu import MODEL_MENU_MAX_MODELS, FactoryModelMenu, ModelMenuEntry
+    from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
+    from cowork.factory.start_box import FactoryStartRequest
+    from cowork.factory.work_item_contracts import Depth
+
+    assert contract.FACTORY_MODEL_MENU_PATH == "/api/v1/factory/model-menu"
+    assert list(FactoryModelMenu.model_fields) == ["harness", "models"]
+    assert list(ModelMenuEntry.model_fields) == ["id", "efforts"]
+    assert MODEL_MENU_MAX_MODELS == 200
+    assert contract.NO_COORDINATOR == "no_coordinator"
+    assert list(FactoryStartRequest.model_fields)[-1] == "coordinator_prepares"
+    assert FactoryStartRequest.model_fields["coordinator_prepares"].default is False
+    assert list(CoordinatorSuggestion.model_fields) == [
+        "work_kind", "model", "depth", "reason", "coordinator_name", "stored_at",
+    ]
+    assert get_args(Depth) == ("lean", "thorough")
+    assert SnapshotWorkItem.model_fields["suggestion"].default is None
+    assert "coordinator-prepares-new-work" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "coordinator-prepares-new-work.md").read_text(encoding="utf-8") == (
+        "work_item_suggest stores the coordinator's suggestion for a work item or a to-do, PUT "
+        "/api/v1/factory/model-menu names the default harness's models with each one's effort levels, work items and "
+        "to-dos carry suggestion, Start takes coordinator_prepares, and the send queue takes the coordinator_prepare "
+        "and coordinator_suggest lines.\n"
+    )

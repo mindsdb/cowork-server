@@ -24,7 +24,10 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.change_proposals import ChangeProposalInput, ChangeRefusal, propose_change
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
 from cowork.factory.contract import (
-    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD,
+    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
+)
+from cowork.factory.coordinator_suggestions import (
+    WorkItemSuggestRefused, read_kind_rows, read_suggestion, store_suggestion,
 )
 from cowork.factory.draft_prs import (
     DRAFT_PR_AGENTS, DRAFT_PR_TITLE_MAX_CHARS, DRAFT_PR_TOOL, PUSH_ALLOWANCE_SECONDS, DraftPrInput, DraftPrRefusal,
@@ -69,6 +72,7 @@ from cowork.factory.mail import (
 )
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
+from cowork.factory.model_menu import model_menu
 from cowork.factory.notifier import notifier_for
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
@@ -82,9 +86,12 @@ from cowork.factory.session_rows import (
     list_project_sessions,
     read_session_state,
 )
+from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent
 from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes, send_key
-from cowork.factory.work_item_contracts import WorkItem, WorkItemState, WorkItemSummary
+from cowork.factory.work_item_contracts import (
+    SUGGESTION_REASON_MAX_CHARS, Depth, WorkItem, WorkItemState, WorkItemSummary, WorkKind,
+)
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
     has_remote_identity,
@@ -248,6 +255,39 @@ class WorkItemNoteAppendInput(ToolInput):
 class WorkItemNoteAppendResult(ToolResult):
     #: The note's version this append made.
     version: int
+
+
+class WorkItemSuggestInput(ToolInput):
+    work_item_id: str = Field(
+        min_length=1, description="The work item's or the to-do's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
+    )
+    work_kind: WorkKind | None = Field(default=None, description=(
+        "Only when the work item or to-do has no kind of work: the kind you suggest. Leave it out when it has one."
+    ))
+    model: ModelId | None = Field(default=None, description=(
+        "A model from the default harness's model menu, only where the kind's row sets another one."
+    ))
+    depth: Depth | None = Field(default=None, description=(
+        "lean runs Plan at the lowest effort the model takes, from low up, with Ultracode off. thorough runs it"
+        " at the kind's row's effort with the row's Ultracode. Leave it out where the row's effort and Ultracode fit."
+    ))
+    reason: str = Field(
+        min_length=1, max_length=SUGGESTION_REASON_MAX_CHARS,
+        description="One sentence on why. Line breaks become spaces.",
+    )
+
+    @field_validator("reason")
+    @classmethod
+    def _one_line(cls, value: str) -> str:
+        line = " ".join(strip_hidden_characters(text=value).split())
+        if not line:
+            raise ValueError("The reason must contain text")
+        return line
+
+
+class WorkItemSuggestResult(ToolResult):
+    #: The suggestion is stored, in place of any older one.
+    stored: Literal[True] = True
 
 
 class GitHubItemInput(ToolInput):
@@ -490,11 +530,19 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     # that runs after it reads it here.
     sent_back = (read_sent_back_draft(db_uri=caller.scope.db_uri, item=item)
                  if caller.scope.flow_agent == "start_work" else None)
+    suggestion = read_suggestion(db_uri=caller.scope.db_uri, item=item)
+    # The coordinator compares its suggestion with each kind's row and picks its model from the menu, which no other
+    # agent needs.
+    picks = {}
+    if caller.scope.flow_agent == "coordinator":
+        rows = read_kind_rows(db_uri=caller.scope.db_uri, owner=item.owner_user_id, project_id=item.project_id)
+        menu = model_menu(db_uri=caller.scope.db_uri, owner=item.owner_user_id)
+        picks = {"kind_rows": [row.model_dump(mode="json") for row in rows], "model_menu": menu.ids if menu else None}
     return {
         "gates": {agent: "ask_me" for agent in flow_agents(item.work_kind)},
         **decisions,
         **item.model_dump(mode="json", include={
-            "id", "title", "state", "flow_step", "agent_step", "work_kind", "mode",
+            "id", "item_type", "title", "state", "flow_step", "agent_step", "work_kind", "mode",
             "sources", "branch", "parts", "combined_from",
         }),
         "repositories": [
@@ -503,6 +551,9 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         "prs": [pr.model_dump(include={"repo", "number", "state", "ci", "merge_after"}) for pr in item.prs],
         "note": note,
         **({"sent_back_draft": sent_back.model_dump(mode="json")} if sent_back is not None else {}),
+        # The coordinator's own suggestion, whatever "Suggest each agent's picks" says.
+        "suggestion": suggestion.model_dump(mode="json") if suggestion is not None else None,
+        **picks,
     }
 
 
@@ -558,6 +609,19 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
     notifier_for(db_uri=scope.db_uri).publish()
     publish_pending_page(db_uri=scope.db_uri, page_id=appended.page_id)
     return WorkItemNoteAppendResult(version=appended.version)
+
+
+def _work_item_suggest(caller: Caller, args: WorkItemSuggestInput) -> WorkItemSuggestResult:
+    scope = caller.scope
+    try:
+        store_suggestion(
+            db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
+            work_item_id=args.work_item_id, work_kind=args.work_kind, model=args.model, depth=args.depth,
+            reason=args.reason,
+        )
+    except WorkItemSuggestRefused as refusal:
+        raise ToolRefusal(str(refusal)) from None
+    return WorkItemSuggestResult()
 
 
 def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
@@ -817,8 +881,8 @@ WORK_ITEM_LIST = Tool(
     name="work_item_list",
     description=(
         "List the work items in the project you coordinate, newest first, each with its count of asks still"
-        " open. Read one in full with work_item_get. Also returns the project's label and the repositories its"
-        " Repositories settings list."
+        " open and whether you suggested for it. A to-do has item_type todo. Read one in full with work_item_get."
+        " Also returns the project's label and the repositories its Repositories settings list."
     ),
     input_model=WorkItemListInput,
     allowed_agents=frozenset({"coordinator"}),
@@ -862,7 +926,10 @@ WORK_ITEM_GET = Tool(
         "Read your work item, or a work item in the project you coordinate. When the person sent the Plan agent's"
         " draft back, or an earlier Plan agent ended while its draft waited for their answer, the Plan agent also gets"
         " sent_back_draft: that draft, whole, and the note the person sent it back with, which is null for a draft"
-        " they never answered."
+        " they never answered. suggestion is the coordinator's newest work_item_suggest for it, or null. The"
+        " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
+        " box opens its first agent on, where a null model or effort is the harness's own, and"
+        " model_menu: the ids of the models work_item_suggest takes, or null while Cowork doesn't know them yet."
     ),
     input_model=WorkItemGetInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
@@ -967,6 +1034,26 @@ WORK_ITEM_NOTE_APPEND = Tool(
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=_work_item_note_append,
     needs_factory_context=True,
+)
+
+WORK_ITEM_SUGGEST = Tool(
+    name="work_item_suggest",
+    description=(
+        "Store your suggestion for a work item or a to-do in the project you coordinate: a kind of work, a model from"
+        " the default harness's model menu and a depth, with one sentence on why. The kind's row already sets Plan's"
+        " model, effort and Ultracode, for the kind the user picked or else the kind you suggest, and"
+        " work_item_get's kind_rows lists each kind's row, and its model_menu each model you can suggest. Leave out"
+        " each pick that equals that row: work_kind when the item has a kind, model when the row's model fits, and"
+        " depth when the row's effort and Ultracode fit. Send only the reason when every pick fits. Pick"
+        " thorough for a change across several modules, a security change, or work you can't size, and"
+        " lean otherwise. A newer call replaces your older suggestion. Storing changes nothing: no"
+        " kind, pick or mode changes, no agent starts and no ask opens, and only the user's Start applies it."
+    ),
+    input_model=WorkItemSuggestInput,
+    allowed_agents=frozenset({"coordinator"}),
+    annotations={"destructiveHint": False, "openWorldHint": False},
+    handler=_work_item_suggest,
+    explains_invalid_arguments=True,
 )
 
 
@@ -1151,7 +1238,8 @@ TOOLS = {
     tool.name: tool
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, WORK_ITEM_PROPOSE, STEP_DONE,
-        LIBRARY_READ, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, TRAY_READ, MEMORY_PROPOSE, MEMORY_READ,
+        LIBRARY_READ, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, WORK_ITEM_SUGGEST, TRAY_READ,
+        MEMORY_PROPOSE, MEMORY_READ,
         *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, ESTIMATE_SET,
     )
 }

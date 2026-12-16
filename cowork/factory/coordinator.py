@@ -19,6 +19,7 @@ from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, 
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
+from cowork.factory.send_record_contracts import COORDINATOR_PREPARE_LINE, COORDINATOR_SUGGEST_LINE
 from cowork.factory.session_launches import agent_names, coordinator_launch_in_transaction, hosted_launch_mode
 from cowork.factory.session_rows import read_session_row_in_transaction
 from cowork.factory.session_state import SessionState
@@ -165,13 +166,24 @@ def coordinator_name(*, label: str, slug: str) -> str:
     return COORDINATOR_NAME_PREFIX + (_name_part(text=label) or _name_part(text=slug) or "project")
 
 
+#: The words the start line uses for the short id in each typed line.
+_SHORT_ID_WORDS = "<short id>"
+
+
 def coordinator_start_line(*, label: str) -> str:
-    """The coordinator's first prompt, which names its project, its tools and the project pages it keeps.
+    """The coordinator's first prompt, which names its project, its tools, the project pages it keeps, and what the
+    two typed lines of new work ask (``send_record_contracts.COORDINATOR_PREPARE_LINE`` and
+    ``COORDINATOR_SUGGEST_LINE``). On either line, and in its first turn, it first suggests for each open to-do that
+    has no suggestion, since no line reached it for a to-do added while it was down. A resumed coordinator keeps its
+    conversation and this line with it, and Start's resume is always followed by the prepare line, so the sweep runs
+    whether the coordinator was started again or resumed.
 
     No Factory skill reaches a Codex tab (``factory_skills_reach``), so the line itself carries the project pages'
     rules for a Codex tab coordinator, and names no skill.
     """
     project = " ".join(label.split())
+    prepare = COORDINATOR_PREPARE_LINE.format(short_id=_SHORT_ID_WORDS)
+    suggest = COORDINATOR_SUGGEST_LINE.format(short_id=_SHORT_ID_WORDS)
     return (
         f'You are the coordinator for the Cowork project "{project}". Answer the user\'s questions about '
         "this project's agents and work items. Read them with session_list, work_item_list and work_item_get. "
@@ -182,7 +194,17 @@ def coordinator_start_line(*, label: str) -> str:
         "them with library_read as project:state, project:log and project:context. Add one Log entry with "
         "library_write and kind log for each close, drop, reopen or hand-off, and check work_item_list's done and "
         "dropped work items against the Log. Keep Context's Repositories section equal to work_item_list's "
-        "project.repositories, and never write the README."
+        "project.repositories, and never write the README. "
+        f'When the user types "{prepare}", the user just created that work item: read it with work_item_get, add '
+        "what you know about it to its description with work_item_note_append, and store your suggestion with "
+        f'work_item_suggest. When the user types "{suggest}", the user just added that to-do: read it with '
+        "work_item_get and store your suggestion with work_item_suggest. Each line names the item by its short id, "
+        "the first eight characters of the id work_item_list gives, and neither asks you to start anything. "
+        "On either line, first store a suggestion with work_item_suggest for every open to-do of this project that "
+        "has none, then answer the line, so a to-do added while you were stopped or not running gets one. "
+        "In this first turn, store a suggestion with work_item_suggest for every open to-do of this project that has "
+        "none: work_item_list with state draft and limit 200 lists each to-do with item_type todo, and suggested false "
+        "for one with no suggestion."
     )
 
 

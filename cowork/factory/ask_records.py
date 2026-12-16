@@ -128,9 +128,10 @@ class Proposal(BaseModel):
     working_folder: str
     recommendation: str | None = None
     checks: list[str] = Field(default_factory=list)
-    #: The proposer's suggested picks, stored with the proposal. No card shows
-    #: them yet, and the card opens on ``harness``, ``model`` and ``effort``,
-    #: never on these.
+    #: The proposer's suggested picks, stored with the proposal. The card opens
+    #: on ``harness``, ``model`` and ``effort``, never on these, and shows them
+    #: only with ``suggested_by``. On the Start box's own proposal they are the
+    #: coordinator's suggestion, kept at the click for the launch's record.
     recommended_harness: Harness | None = None
     recommended_model: ModelId | None = None
     recommended_effort: ClaudeStartEffort | CodexEffort | None = None
