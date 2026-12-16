@@ -156,13 +156,15 @@ TrayReason = Literal[
     "turn_error",
     # The writer's launch ended while the send waited or was read.
     "writer_ended",
+    # The reopened hosted writer has not reported a prompt with the notes.
+    "reopen_unconfirmed",
 ]
 
 #: Why a send is ``needs_attention``. ``tab_gone`` here is a send whose
 #: terminal went away while desktop main was typing it.
 TrayAttentionReason = Literal[
     "typed_not_sent", "queued_too_long", "tab_gone", "writer_stopped", "writer_interrupted", "writer_failed",
-    "writer_limited", "turn_error", "writer_ended",
+    "writer_limited", "turn_error", "writer_ended", "reopen_unconfirmed",
 ]
 
 #: The reasons a queued send carries: the sidecar's own answer of the
@@ -263,11 +265,16 @@ TrayRefusal = Literal[
     "send_not_retryable",
     "work_item_not_found",
     # The user's Send from the Chat composer that holds a Proposed send's notes (``tray.retry_send`` with ``reopen``):
-    # the send no longer waits on its ended Codex · MindsHub or Anton writer's reopen, or no go is recorded for it;
+    # the send no longer waits on its ended Codex · MindsHub or Anton writer's reopen, no go is recorded for it, or
+    # its Reopen turned off after the go was recorded (``tray_reopen.reopen_off_refusal``), as when its work item
+    # closed, the writer's Code task or Anton chat was deleted, or a later coordinator took over from the writer;
     # an earlier Send used that go; or the writer's branch folders can't come back.
     "reopen_unavailable",
     "go_used",
     "branch_not_held",
+    # A composer reopen could not pin its skills. The go stays unused.
+    "skill_unavailable",
+    "team_sources_unreadable",
 ]
 
 #: The harnesses a page's writer can run, as its launch names them
@@ -310,20 +317,42 @@ TrayDelivered = Literal["to_type", "queued", "held", "started", "already_dispatc
 #: Where a Proposed send's go stands: ``open`` until the user's Reopen
 #: records it, ``recorded`` until the reopen's launch uses it, then ``used``.
 TrayReopenGo = Literal["open", "recorded", "used"]
-#: Why a Proposed send's Reopen is off: the writer's Claude Code transcript is
-#: gone, which desktop main found at an earlier Reopen.
-TrayReopenOff = Literal["transcript_missing"]
+#: Why a Proposed send's Reopen is off, in the order ``tray_reopen.reopen_of``
+#: tests them: the first that applies names it.
+TrayReopenOff = Literal[
+    # The send's work item is Done, Dropped or Combined, at any go state.
+    "work_item_closed",
+    # The ended Codex · MindsHub writer's Code task was deleted, at any go state.
+    "task_deleted",
+    # The ended Anton writer's chat was deleted, at any go state.
+    "chat_deleted",
+    # The writer is a coordinator, and a later coordinator of the project took over from it, at any go state.
+    "coordinator_replaced",
+    # The ended Codex tab writer never recorded its conversation, so ``codex resume`` has none to open.
+    "conversation_unknown",
+    # Desktop main's check at a Reopen found the ended writer's conversation file gone, a Claude Code transcript or
+    # a Codex rollout, while this send waited on its reopen. It applies to this send alone while its go is not used,
+    # and the send's next go clears it. The window keeps Reopen clickable for this off alone, as a check again.
+    "transcript_missing",
+    # A branch folder the ended writer released was removed, so it can't take the branch back.
+    "branch_folder_removed",
+    # Another agent holds the branch the ended writer released (``TrayReopen.held_by``).
+    "branch_held",
+]
 
 
 class TrayReopen(BaseModel):
     """A Proposed send's reopen of its ended writer: the go the user's Reopen
     answers at ``opened_seq`` (``TrayReopenGoAnswer``), its state, and why
-    Reopen is off, if it is."""
+    Reopen is off. ``off`` is always sent, null while Reopen is on.
+    ``held_by`` names the agent or agents that hold the writer's branch, set
+    only with ``off`` ``branch_held``, and is null otherwise."""
 
     ask_id: str
     opened_seq: int
     go: TrayReopenGo
     off: TrayReopenOff | None = None
+    held_by: str | None = None
 
 TrayRecipient = Literal["writer", "coordinator"]
 TrayIntent = Literal["discuss", "start_line"]
@@ -552,16 +581,29 @@ class TrayReopenGoAnswer(BaseModel):
     opened_seq: int = Field(gt=0)
 
 
+class TrayRetryNote(BaseModel):
+    """One note a send carries, as the reader resolved it again on the page's
+    head just before the user's Retry or Ask again."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note_id: str = Field(min_length=1)
+    resolved_version: int = Field(ge=1)
+    #: The source line of the passage's block on ``resolved_version``.
+    line: int = Field(ge=1, le=TRAY_LINE_MAX)
+
+
 class TrayReopenRequest(BaseModel):
     """Desktop main's reopen of an ended hosted writer with a Proposed send's notes, after the user's go. The
     relaunch fields are the relaunch's own (``RelaunchRequest``), whose intent is ``reopen``."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    send_id: str
+    send_id: str = Field(pattern=r'^snd_[0-9a-f]{32}$')
     harness_version: HarnessVersionText | None
     telemetry: TelemetryChoice
     shell_effort_override: ClaudeStartEffort | None = None
+    notes: list[TrayRetryNote] = Field(default_factory=list, max_length=TRAY_SEND_MAX_NOTES)
 
 
 class TrayReopenAnswer(BaseModel):
@@ -735,6 +777,8 @@ class TraySendRow(BaseModel):
     passages: list[TraySentPassage] | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Set only while the send is ``proposed``.
     reopen: TrayReopen | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The exact message the Chat composer will send with the notes it still carries.
+    reopen_message: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TraySendList(BaseModel):
@@ -762,18 +806,6 @@ class TrayRelease(BaseModel):
     #: answers ``to_type`` again with the stored parts rather than refuse
     #: with ``send_not_queued``.
     attempt_id: str | None = Field(default=None, pattern=TRAY_RELEASE_ATTEMPT_ID_PATTERN)
-
-
-class TrayRetryNote(BaseModel):
-    """One note a send carries, as the reader resolved it again on the page's
-    head just before the user's Retry or Ask again."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    note_id: str = Field(min_length=1)
-    resolved_version: int = Field(ge=1)
-    #: The source line of the passage's block on ``resolved_version``.
-    line: int = Field(ge=1, le=TRAY_LINE_MAX)
 
 
 class TrayRetry(BaseModel):

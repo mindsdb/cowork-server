@@ -173,6 +173,8 @@ class SessionLaunchingData(EventData):
     #: it starts a Codex tab's agent after its trust step with its go's start
     #: line.
     relaunch: RelaunchIntent | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Only this send can replay an unregistered reopen whose answer was lost.
+    reopen_send_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Codex tab only: the launch opened Codex's trust step, with Cowork's
     #: hook definitions and no start line. Left out of the stored data when
     #: False, so every other launch stores the keys it always did.

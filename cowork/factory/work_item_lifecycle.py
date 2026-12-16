@@ -70,7 +70,7 @@ def _asks(session: Session, item: WorkItem, action: Action) -> list[AskRow]:
     # Older hook asks can name just their session. A row explicitly owned by another item stays there.
     found = session.exec(select(AskRow).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.state == "open",
-        AskRow.kind != "rule_proposal",
+        col(AskRow.kind).not_in(("rule_proposal", "writer_reopen")),
         or_(AskRow.work_item_id == item.id,
             col(AskRow.work_item_id).is_(None) & col(AskRow.session_id).in_(item.session_ids)),
     ).order_by(col(AskRow.ask_id))).all()

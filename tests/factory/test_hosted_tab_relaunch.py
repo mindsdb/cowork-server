@@ -715,6 +715,26 @@ async def test_a_cancelled_launch_is_never_relaunched(store):
     assert len(launches_of(store)) == 1
 
 
+async def test_an_ended_agent_a_later_one_continues_is_not_reopened(store):
+    """The resume preview refuses such an agent too (``session_resume._target``), so the reopen agrees with it."""
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        ended = await client.post(SESSION_END_PATH.format(session_id=agent.session_id), headers=DESKTOP)
+        assert ended.status_code == 204
+        await exited(client=client, agent=agent, quitting=False, exit_code=None)
+        append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
+            user_id=OWNER, project_id=store.project_id, session_id=str(uuid4()), work_item_id=store.work_item_id,
+            harness="claude_code", source="launcher", data=ev.SessionLaunchingData(
+                name="start-continued", flow_agent="start_work", mode="manual", launch_mode="own_login",
+                continues=agent.session_id,
+            ),
+        ))
+        before = len(launches_of(store))
+        refused = await relaunch(client=client, session_id=agent.session_id, intent="reopen", seq=agent.launch_seq)
+    assert (refused.status_code, refused.json()) == (409, {"detail": "not_reopenable"})
+    assert len(launches_of(store)) == before
+
+
 async def test_a_launch_still_open_is_not_reopened(store):
     async with _client() as client:
         agent = await launched(client=client, store=store)

@@ -444,6 +444,12 @@ async def test_only_a_relaunch_with_a_start_line_or_the_trust_step_waits_on_a_qu
 ):
     async with _client() as client:
         session_id, first = await codex_launched(client, store, trust_step=trust_step)
+        if intent == "reopen":
+            # A reopen resumes the conversation by id, which its notes ride as the prompt, so it needs one recorded.
+            with write_transaction(db_uri=store.db_uri) as db:
+                tab = db.get(FactoryHostedTab, session_id)
+                tab.harness_session_id = CODEX_CONVERSATION
+                db.add(tab)
         await exit_tab(client, session_id=session_id, seq=first, quitting=quitting, exit_code=exit_code)
         answer = await relaunch(client=client, session_id=session_id, intent=intent, seq=first)
         assert answer.status_code == 200, answer.text

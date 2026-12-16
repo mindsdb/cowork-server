@@ -39,7 +39,8 @@ from cowork.factory.ask_broker import (
     queues_inbox_answers,
 )
 from cowork.factory.ask_records import (
-    NONBLOCKING_ASK_KINDS, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
+    NONBLOCKING_ASK_KINDS, NOT_IN_INBOX, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange,
+    proposal_of, terminal_reason,
 )
 from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
@@ -228,7 +229,7 @@ def read_answer_history(*, db_uri: str, owner_user_id: str | None, query: Answer
     else:
         subject = AskRow.session_id == query.session_id
     newest = select(AskRow.ask_id).where(
-        AskRow.user_id == owner_user_id, col(AskRow.state).in_(_CLOSED_STATES), AskRow.opened_seq > 0,
+        AskRow.user_id == owner_user_id, col(AskRow.state).in_(_CLOSED_STATES), AskRow.opened_seq > 0, NOT_IN_INBOX,
         col(AskRow.closed_at).is_not(None), subject,
     )
     if (cursor := query.cursor) is not None:
@@ -471,7 +472,7 @@ def _open_asks(
                 AskRow.state == "open",
                 or_(col(AskRow.kind).not_in(OWNER_ONLY_ASK_KINDS), AskRow.user_id == owner),
                 # A tray send's reopen go shows on that send's Sent row alone.
-                AskRow.kind != "writer_reopen",
+                NOT_IN_INBOX,
             ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]

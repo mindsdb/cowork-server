@@ -1,29 +1,31 @@
-"""The tray send's routing grid, run end to end through a store, for the both-ways check of a send to an ended writer.
+"""Send and Retry to each kind of tray recipient through the Library routes.
 
-Each cell is one recipient of a new tray send: a page's writer of each harness in each Agents state, and the
-project's coordinator of each harness. ``routing_grid`` sends one note to it through the real routes and records
-what the send answered and whether the note left the tray. ``test_tray_reopen_both_ways`` runs it at the head and
-compares it with the base's run, stored in ``fixtures/``. This file runs alone at any commit whose tray routes take
-a send, so the base's column comes from that commit's own code:
+Each cell names a page writer in one Agents state, or an idle project coordinator. The Send column sends a new
+note. The Retry column first sends it to the idle recipient, puts the send in Needs attention, then retries it
+in the cell's state. Each column records the answer and whether the note left the tray.
 
-    TRAY_ROUTING_OUT=<file> python -m pytest tests/factory/both_ways_tray_reopen.py
+To capture the base, copy this module into tests/factory in a ``git archive`` export of 3b51a4cf4 and run there:
+
+    TRAY_ROUTING_COMMIT=<full SHA> TRAY_ROUTING_OUT=<file> python -m pytest tests/factory/both_ways_tray_reopen.py
 """
 
-import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 
 from cowork.factory import engine_plan_go, engine_wrap_up, events
-from cowork.factory.contract import FACTORY_TRAY_SEND_PATH
+from cowork.factory.contract import FACTORY_TRAY_RETRY_PATH, FACTORY_TRAY_SEND_PATH
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryHostedTab
+from cowork.factory.models import FactoryHostedTab, LibraryTraySendRow
+from cowork.factory.tray_joins import attend
 from cowork.factory.write_path import write_transaction
 from tests.factory.test_engine_wrap_up import CREDENTIALS, FakeCode
-from tests.factory.tray_setup import MAIN, OWNER, PROJECT, add_note, launch, set_state, spawn, tray_notes, write
+from tests.factory.tray_setup import MAIN, OWNER, PROJECT, add_note, set_state, spawn, tray_notes, write
 
 HARNESSES = ("claude_code", "codex_tab", "codex_engine", "anton")
 HOSTED = ("claude_code", "codex_tab")
@@ -33,7 +35,26 @@ HOSTED = ("claude_code", "codex_tab")
 WRITER_STATES = ("idle", "working", "needs_you", "stopped", "failed_no_resume", "ended", "ended_terminal_running")
 
 
-def cells() -> list[tuple[str, str, str]]:
+class Cell(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cell: str
+    status: int
+    delivered: str | None
+    reason: str | None
+    refusal: str | None
+    notes_left_tray: bool
+
+
+class Grid(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    commit: str
+    send: list[Cell]
+    retry: list[Cell]
+
+
+def cells() -> list[tuple[str, str, str, str]]:
     """Every cell: its id, the recipient (``writer`` or ``coordinator``), the harness and the writer's state."""
     grid = [(f"writer-{harness}-{state}", "writer", harness, state)
             for harness in HARNESSES for state in WRITER_STATES
@@ -49,8 +70,7 @@ def _close_tab(*, db_uri: str, session_id: str) -> None:
         db.add(tab)
 
 
-def _agent(*, db_uri: str, session_id: str, project: str, harness: str, state: str, flow_agent: str) -> None:
-    """Launch ``session_id`` and put its Agents row in ``state`` as its events would."""
+def _launch(*, db_uri: str, session_id: str, project: str, harness: str, flow_agent: str) -> None:
     seq = append_event(db_uri=db_uri, event=events.SessionLaunching(
         user_id=OWNER, project_id=project, session_id=session_id, harness=harness, source="launcher",
         work_item_id=None if flow_agent == "coordinator" else "wi_12",
@@ -61,6 +81,10 @@ def _agent(*, db_uri: str, session_id: str, project: str, harness: str, state: s
     )).row.seq
     if harness in HOSTED:
         spawn(db_uri=db_uri, session_id=session_id, expected_seq=seq)
+
+
+def _place(*, db_uri: str, session_id: str, project: str, harness: str, state: str) -> None:
+    """Put the recipient's Agents row in the cell's state as its events would."""
     if state in ("idle", "working", "stopped"):
         set_state(db_uri=db_uri, state=state, session_id=session_id)
     elif state == "needs_you":
@@ -80,33 +104,59 @@ def _agent(*, db_uri: str, session_id: str, project: str, harness: str, state: s
         set_state(db_uri=db_uri, state="done", session_id=session_id)
 
 
-def routing_grid(*, db_uri: str, client, code: FakeCode) -> list[dict]:
-    """Send one note to every cell's recipient, each on its own page, and record what the send answered."""
+def routing_grid(*, db_uri: str, client, code: FakeCode) -> list[Cell]:
+    """Send one note to each recipient, each on its own page."""
+    return _grid(db_uri=db_uri, client=client, code=code, retry=False)
+
+
+def retry_grid(*, db_uri: str, client, code: FakeCode) -> list[Cell]:
+    """Retry a stalled send to each recipient, each on its own page."""
+    return _grid(db_uri=db_uri, client=client, code=code, retry=True)
+
+
+def _grid(*, db_uri: str, client, code: FakeCode, retry: bool) -> list[Cell]:
     run_factory_migrations(db_uri=db_uri)
     results = []
-    for index, (cell_id, to, harness, state) in enumerate(cells()):
+    # The two columns share a store. Give each its own sessions, pages and coordinator projects.
+    grid = cells()
+    prefix = "retry-" if retry else ""
+    for index, (cell_id, to, harness, state) in enumerate(grid, start=len(grid) if retry else 0):
         session_id = f"{index:08x}-0000-4000-8000-000000000000"
-        project = PROJECT if to == "writer" else f"coordinated-{harness}"
-        _agent(db_uri=db_uri, session_id=session_id, project=project, harness=harness, state=state,
-               flow_agent="build" if to == "writer" else "coordinator")
-        # A coordinator's page is another agent's, in the coordinator's Project.
+        project = PROJECT if to == "writer" else f"{prefix}coordinated-{harness}"
+        _launch(db_uri=db_uri, session_id=session_id, project=project, harness=harness,
+                flow_agent="build" if to == "writer" else "coordinator")
+        initial = "idle" if retry else state
+        _place(db_uri=db_uri, session_id=session_id, project=project, harness=harness, state=initial)
+        # A coordinator's page is another agent's, in the coordinator's project.
         writer = session_id if to == "writer" else f"{index:08x}-0000-4000-8000-0000000000ff"
-        page = write(db_uri=db_uri, session_id=writer, project=project, title=cell_id).page_id
+        page = write(db_uri=db_uri, session_id=writer, project=project, title=prefix + cell_id).page_id
         note = add_note(client=client, page_id=page)
-        code.turn_running = state == "working"
+        code.turn_running = initial == "working"
         response = client.post(FACTORY_TRAY_SEND_PATH, headers=MAIN, json={
             "page_id": page, "to": to,
             "notes": [{"note_id": note["note_id"], "resolved_version": 1, "line": 3, "number": 1}],
         })
+        if retry:
+            assert response.status_code == 200, (cell_id, response.text)
+            send_id = response.json()["send_id"]
+            with write_transaction(db_uri=db_uri) as db:
+                send = db.get(LibraryTraySendRow, send_id)
+                assert send is not None and send.session_id == session_id
+                attend(send=send, reason="writer_ended", at=datetime.now(UTC))
+                db.add(send)
+            _place(db_uri=db_uri, session_id=session_id, project=project, harness=harness, state=state)
+            code.turn_running = state == "working"
+            response = client.post(FACTORY_TRAY_RETRY_PATH.format(send_id=send_id), headers=MAIN,
+                                   json={"attempt_id": "ra_" + uuid4().hex})
         body = response.json()
         answered = response.status_code == 200
-        results.append({
-            "cell": cell_id, "status": response.status_code,
-            "delivered": body["delivered"] if answered else None,
-            "reason": body["reason"] if answered else None,
-            "refusal": None if answered else response.headers.get("X-Cowork-Reason", body.get("detail")),
-            "notes_left_tray": tray_notes(client=client, page_id=page) == [],
-        })
+        results.append(Cell(
+            cell=cell_id, status=response.status_code,
+            delivered=body["delivered"] if answered else None,
+            reason=body["reason"] if answered else None,
+            refusal=None if answered else response.headers.get("X-Cowork-Reason", body.get("detail")),
+            notes_left_tray=tray_notes(client=client, page_id=page) == [],
+        ))
     return results
 
 
@@ -122,5 +172,9 @@ def code(monkeypatch) -> FakeCode:
 
 @pytest.mark.skipif("TRAY_ROUTING_OUT" not in os.environ, reason="writes a commit's routing grid on request")
 def test_write_the_routing_grid(factory_home, library_api, handoff_held, code):
-    grid = routing_grid(db_uri=factory_home.db_uri, client=library_api, code=code)
-    Path(os.environ["TRAY_ROUTING_OUT"]).write_text(json.dumps({"cells": grid}, indent=1) + "\n")
+    grid = Grid(
+        commit=os.environ["TRAY_ROUTING_COMMIT"],
+        send=routing_grid(db_uri=factory_home.db_uri, client=library_api, code=code),
+        retry=retry_grid(db_uri=factory_home.db_uri, client=library_api, code=code),
+    )
+    Path(os.environ["TRAY_ROUTING_OUT"]).write_text(grid.model_dump_json(indent=1) + "\n", encoding="utf-8")

@@ -1590,6 +1590,12 @@ class LibraryTraySendRow(FactoryModel, table=True):
     #: The ``writer_reopen`` ask of a send made to an ended writer: the go
     #: that reopens that writer with the send's notes (``tray_reopen``).
     reopen_ask_id: str | None = None
+    #: When desktop main's check at a Reopen found the ended writer's
+    #: conversation file gone while this send waited on its reopen
+    #: (``tray_reopen.mark_reopens_transcript_missing_in_transaction``), or
+    #: when the send went to a writer whose row already said so. It turns the
+    #: send's Reopen off, and the send's next go clears it.
+    reopen_transcript_missing_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: The current recipient authorized to read the carried notes.
     session_id: str
     agent_name: str

@@ -578,9 +578,10 @@ def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_p
             # Every other revision stays, the repository facts', the send checks' and the tray reopen's among them,
             # with their tables and columns.
             assert {"factory_memory_sources", "factory_send_records"} <= set(inspect(connection).get_table_names())
-            assert {"check_due_at", "reopen_ask_id"} <= {
-                column["name"] for column in inspect(connection).get_columns("library_tray_sends")
-            }
+            send_columns = {column["name"] for column in inspect(connection).get_columns("library_tray_sends")}
+            assert {"check_due_at", "reopen_ask_id"} <= send_columns
+            # The tray reopen check's revision builds on the join this rollback drops, so the rollback drops it first.
+            assert "reopen_transcript_missing_at" not in send_columns
             assert not added & set(inspect(connection).get_table_names())
             assert not {"path_key", "file_origin"} & page_columns(connection)
 
@@ -1152,6 +1153,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
+                "reopen_transcript_missing_at",
             }
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)

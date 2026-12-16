@@ -12,7 +12,7 @@ from sqlmodel import Session, col, select
 from cowork.common.paths import is_child_name
 from cowork.factory import branch_worktrees, library
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
-from cowork.factory.contract import HOSTED_HARNESSES, TRAY_RECENT_PROMPTS, LaunchMode, SessionIdText
+from cowork.factory.contract import HOSTED_HARNESSES, TRAY_RECENT_PROMPTS, CodexConversationIdText, LaunchMode
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.events import STREAM_SOURCES, ReasonData, Resumed, ResumedData, SessionEnded
@@ -32,7 +32,7 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_state import AgentHarness, SessionProjection, SessionState
 from cowork.factory.tray_contracts import TrayPrompt
 from cowork.factory.tray_message import prompt_digest
-from cowork.factory.tray_reopen import reopen_pending
+from cowork.factory.tray_reopen import mark_reopens_transcript_missing_in_transaction, reopen_pending
 from cowork.factory.tray_turns import stored_prompt_digest, typing_reads
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -81,6 +81,9 @@ class ResumeTarget(ResumeSignal):
     claude_config_dir: str | None = None
     launch_mode: LaunchMode | None
     conversation_empty: bool
+    #: The Codex home of the tab's process, where desktop main finds a Codex tab's rollout file; None for any other
+    #: harness, and when the tab row is on another launch.
+    codex_home: str | None = None
 
 
 class ResumePreview(BaseModel):
@@ -115,7 +118,9 @@ class ResumeReceipt(BaseModel):
 class MissingTranscript(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     launch_seq: int = Field(gt=0)
-    harness_session_id: SessionIdText
+    #: A Claude Code session id or a Codex conversation id: the Codex pattern takes every UUID form, a Claude Code
+    #: session id's included.
+    harness_session_id: CodexConversationIdText
 
 
 def _owned(*, session: Session, owner: str, session_id: str) -> FactorySessionRow:
@@ -287,7 +292,8 @@ def _target(*, session: Session, owner: str, row: SessionProjection, allow_ended
                         pid=tab.pid if same_tab and not exited and tab.closed_at is None else None,
                         claude_config_dir=tab.claude_config_dir if same_tab and row.harness == "claude_code" else None,
                         launch_mode=None if row.harness == "codex_tab" else mode,
-                        conversation_empty=empty)
+                        conversation_empty=empty,
+                        codex_home=tab.codex_home if same_tab and row.harness == "codex_tab" else None)
 
 
 def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> SessionProjection | None:
@@ -312,16 +318,19 @@ def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> Ses
 
 def resume_preview_in_transaction(*, session: Session, owner: str, session_id: str,
                                   missing_transcript: bool = False, reopen: bool = False) -> ResumePreview:
-    """The resume preview of the owner's agent ``session_id``. An Ended Claude Code agent answers only with
-    ``missing_transcript`` once its row says the transcript is gone, or with ``reopen`` while a tray send waits on a
-    go to reopen it (``tray_reopen.reopen_pending``), so desktop main can check its transcript before the reopen."""
+    """The resume preview of the owner's agent ``session_id``. An Ended Claude Code agent answers with
+    ``missing_transcript`` once its row says the transcript is gone. An Ended hosted agent answers with ``reopen``
+    while a tray send waits on a go to reopen it (``tray_reopen.reopen_pending``), so desktop main can check its
+    conversation file (Claude Code transcript or Codex rollout) before the reopen. That preview names no
+    coordinator, which the reopen never resumes."""
     row = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=session_id).projection)
-    ended = row.harness == "claude_code" and (
-        (missing_transcript and row.line_code == "transcript_missing")
-        or (reopen and reopen_pending(session=session, owner=owner, session_id=session_id))
+    ended = (
+        (row.harness == "claude_code" and missing_transcript and row.line_code == "transcript_missing")
+        or (row.harness in HOSTED_HARNESSES and reopen
+            and reopen_pending(session=session, owner=owner, session_id=session_id))
     )
     agent = _target(session=session, owner=owner, row=row, allow_ended=ended)
-    companion = _coordinator(session=session, owner=owner, row=row)
+    companion = None if reopen else _coordinator(session=session, owner=owner, row=row)
     coordinator = (_target(session=session, owner=owner, row=companion, allow_ended=True)
                    if companion is not None else None)
     preview = ResumePreview(agent=agent, coordinator=coordinator, revision="")
@@ -339,15 +348,18 @@ def preview_resume(
 
 def mark_missing_transcript_in_transaction(*, session: Session, owner: str, session_id: str,
                                            evidence: MissingTranscript) -> list[str]:
-    """Close the exact nonempty Claude conversation whose transcript the desktop verified as missing. An Ended agent
-    whose tray send waits on a go to reopen it (``tray_reopen.reopen_pending``) takes the same report at its Reopen:
-    its row stays Ended and says the transcript is gone, so Reopen turns off."""
+    """Close the exact nonempty Claude conversation whose transcript the desktop verified as missing. An Ended Claude
+    Code or Codex tab agent whose tray send waits on a go to reopen it (``tray_reopen.reopen_pending``) takes the
+    same report for its conversation file (Claude Code transcript or Codex rollout) at a Reopen: its row stays Ended
+    and says the transcript is gone, and Reopen turns off for each send then waiting on its reopen
+    (``tray_reopen.mark_reopens_transcript_missing_in_transaction``), also when the row already says so."""
     row = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=session_id).projection)
     latest = last_launch_state_in_transaction(session=session, session_id=session_id)
     tab = session.get(FactoryHostedTab, session_id)
     reopening = (row.state == "done" and latest is not None and not latest[1]
                  and reopen_pending(session=session, owner=owner, session_id=session_id))
-    if (latest is None or tab is None or row.harness != "claude_code"
+    checked = row.harness == "claude_code" or (row.harness == "codex_tab" and reopening)
+    if (latest is None or tab is None or not checked
             or (row.launch_seq, row.harness_session_id) != (evidence.launch_seq, evidence.harness_session_id)
             or (tab.user_id, tab.project_id, tab.launch_seq, tab.harness_session_id)
             != (owner, row.project_id, evidence.launch_seq, evidence.harness_session_id)
@@ -355,6 +367,9 @@ def mark_missing_transcript_in_transaction(*, session: Session, owner: str, sess
             or session.get(FactoryLaunchCancellation, session_id) is not None
             or (ended_by_user_in_transaction(session=session, launch=latest[0]) and not reopening)):
         raise ResumeError("resume_changed")
+    at = datetime.now(UTC)
+    if reopening:
+        mark_reopens_transcript_missing_in_transaction(session=session, owner=owner, session_id=session_id, at=at)
     if row.state == "done" and row.line_code == "transcript_missing":
         return []
     exit_row = session.get(FactoryHostedExit, session_id)
@@ -364,7 +379,6 @@ def mark_missing_transcript_in_transaction(*, session: Session, owner: str, sess
                 session=session, session_id=session_id, conversation=evidence.harness_session_id,
             )):
         raise ResumeError("resume_changed")
-    at = datetime.now(UTC)
     end = SessionEnded(user_id=owner, project_id=row.project_id, session_id=session_id, work_item_id=row.work_item_id,
                        harness=row.harness, harness_session_id=evidence.harness_session_id, source="launcher", at=at,
                        source_event_id=f"transcript_missing:{evidence.launch_seq}", data=ReasonData(reason="transcript_missing"))

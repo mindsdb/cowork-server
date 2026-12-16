@@ -4,7 +4,8 @@ Codex (``codex_tab``) in its tab.
 
 A relaunch starts the agent's process again on its recorded conversation
 (``claude --resume``, or ``codex resume``, which opens Codex's own picker in
-the tab's folder while no conversation id reached Cowork), under the same
+the tab's folder while no conversation id reached Cowork, and which a reopen
+then refuses with ``conversation_unknown``), under the same
 Cowork session id, as a new launch: one
 launcher ``session.launching`` that keeps the agent's stable name, its role,
 its start's picks, its attempt and the Library page an update agent may save
@@ -35,7 +36,9 @@ launch (``hosted_tabs.record_exit``), which appends ``failed`` and
 process never registered, or whose process ran the trust step in its place
 while Codex didn't trust Cowork's hooks, still owes the agent its start line
 (``session_launches.owes_start_line``): the next Start again sends it, and a
-restore, Resume or reopen opens the trust step again. The agent's row in the
+restore, Resume or reopen opens the trust step again. A reopen with a tray
+send's notes is refused there with ``conversation_unknown`` instead, since
+the trust step would take its notes to no conversation. The agent's row in the
 state snapshot says so (``SnapshotSessionRow.owes_start_line``), so desktop
 main can offer Start again on it after a restart.
 
@@ -108,6 +111,7 @@ from cowork.factory.records import (
 )
 from cowork.factory.session_launches import (
     LaunchSequenceError,
+    continued_predecessors,
     ended_by_user_in_transaction,
     hosted_launch_mode,
     last_launch_state_in_transaction,
@@ -120,9 +124,11 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import desktop_library_folders, effective_memory_folder
 from cowork.factory.starter_skills import AGENT_SKILLS
-from cowork.factory.tray import reopen_send_in_transaction
+from cowork.factory.tray import (
+    TrayError, TrayStale, check_reopen_in_transaction, check_reopen_send, reopen_send_in_transaction,
+)
 from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest, TraySendAnswer
-from cowork.factory.tray_reopen import ReopenRefused, claim_reopen_go, take_branch_back
+from cowork.factory.tray_reopen import ReopenRefused, claim_reopen_go, give_branch_back, take_branch_back
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -148,16 +154,17 @@ _MODEL_CHANGE_SOURCES = ("hook", "window")
 
 
 class RelaunchRefused(Exception):
-    """The relaunch's no, having written nothing. ``detail`` is the contract's
+    """The relaunch recorded no launch. A stale send has returned to the tray. ``detail`` is the contract's
     ``RelaunchRefusal``, or ``relaunch_late`` when the write ran past the go
     check's budget. ``headers`` go on the answer, as the go check's
     ``skill_refusal_headers`` for ``skill_unavailable``."""
 
     def __init__(
         self, *, status_code: int, detail: RelaunchRefusal | Literal["relaunch_late"],
-        headers: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None, notes: list[str] | None = None,
     ) -> None:
         super().__init__(detail)
+        self.notes = notes
         self.status_code = status_code
         self.detail = detail
         self.headers = headers
@@ -191,6 +198,9 @@ class _NewestLaunch:
     #: False for a writer that a go approved and that no longer holds its
     #: branch folders, as when another agent's Start took them.
     holds_branch: bool
+    #: A later agent's launch continues this one from its resume card
+    #: (``session_launches.continued_predecessors``), so it is never reopened.
+    continued: bool
 
     @property
     def unregistered_relaunch(self) -> bool:
@@ -221,6 +231,9 @@ def _newest_launch(*, session: Session, launch: FactoryEventRow, active: bool) -
         projection=SessionProjection.model_validate(stored.projection) if stored is not None else None,
         ended_by_user=ended_by_user_in_transaction(session=session, launch=launch),
         holds_branch=_holds_branch(session=session, launch=launch, data=data),
+        continued=bool(continued_predecessors(
+            session=session, candidates=[(launch.user_id, launch.project_id, launch.session_id)],
+        )),
     )
 
 
@@ -239,8 +252,8 @@ def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch) -> RelaunchRefusa
     would relaunch still needs, for a writer a go approved, the branch folders
     it holds (``branch_not_held``), and a conversation the tab row recorded
     that its harness's resume takes (``conversation_unknown``): a session id
-    for ``claude --resume``, and for a Codex tab either none or an id
-    ``codex resume`` takes."""
+    for ``claude --resume``, and for a Codex tab an id ``codex resume``
+    takes, or none for any intent but a reopen."""
     if newest.tab is None or newest.projection is None:
         return _REFUSED_INTENT[intent]
     match intent:
@@ -260,8 +273,10 @@ def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch) -> RelaunchRefusa
         case "reopen":
             # After End agent the launch is closed. A reopen whose answer was
             # lost leaves its own launch open with no process on it, and the
-            # retry naming that launch reopens it.
-            allowed = not newest.active or (newest.unregistered_relaunch and newest.data.relaunch == "reopen")
+            # retry naming that launch reopens it. An agent a later one
+            # continues is never reopened, as its resume preview refuses it.
+            allowed = ((not newest.active or (newest.unregistered_relaunch and newest.data.relaunch == "reopen"))
+                       and not newest.continued)
         case "start_again":
             # Whatever ended the trust step's process: the user quitting
             # Codex, desktop main stopping it, or a crash that left no receipt.
@@ -276,7 +291,9 @@ def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch) -> RelaunchRefusa
         return None
     conversation = newest.tab.harness_session_id
     if newest.launch.harness == "codex_tab":
-        known = conversation is None or _known(adapter=_CODEX_CONVERSATION, value=conversation) is not None
+        # A reopen's notes ride ``codex resume`` as its prompt, which needs the conversation.
+        known = ((conversation is None and intent != "reopen")
+                 or _known(adapter=_CODEX_CONVERSATION, value=conversation) is not None)
     else:
         known = _known(adapter=_SESSION_ID, value=conversation) is not None
     if not known:
@@ -470,7 +487,7 @@ def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
     memory_md: str, extra_folders: list[str], library_folders: list[str], auto_memory_directory: str | None,
     rollback: ExitStack, reopen_send_id: str | None = None,
-) -> _Relaunched:
+) -> _Relaunched | TrayStale:
     """The relaunch's write. ``auto_memory_directory`` is the Claude Code memory folder ``relaunch`` read and
     checked before the write, and ``library_folders`` every saved Library folder on this desktop, which it read
     then too. ``reopen_send_id`` names the Proposed tray send whose recorded go this reopen uses
@@ -486,16 +503,23 @@ def _relaunch_in_transaction(
     newest = _newest_launch(session=session, launch=launch, active=active)
     reopened = None
     if reopen_send_id is not None:
+        # A page can change during take-back. Return it in this write, before spending the go.
+        stale = check_reopen_in_transaction(
+            session=session, owner=owner, session_id=session_id, send_id=reopen_send_id,
+        )
+        if stale:
+            return stale
         # The go's own refusals come first, so a reopen with no go names it rather than the folders it would
         # take back. Any refusal below rolls the claim back with the rest of the write. A retry of a reopen whose
         # answer desktop main lost runs on that reopen's own launch, whose go is used.
-        replay = newest.active and newest.unregistered_relaunch and newest.data.relaunch == "reopen"
+        replay = (newest.active and newest.unregistered_relaunch and newest.data.relaunch == "reopen"
+                  and newest.data.reopen_send_id == reopen_send_id)
         try:
             send = claim_reopen_go(session=session, owner=owner, send_id=reopen_send_id, session_id=session_id,
                                    replay=replay)
         except ReopenRefused as refused:
             raise RelaunchRefused(status_code=409, detail=refused.code) from None
-        reopened = reopen_send_in_transaction(session=session, send=send)
+        reopened = reopen_send_in_transaction(session=session, send=send, replay=replay)
     refusal = _refusal(intent=request.intent, newest=newest)
     if refusal is not None:
         raise RelaunchRefused(status_code=409, detail=refusal)
@@ -520,8 +544,11 @@ def _relaunch_in_transaction(
             raise RelaunchRefused(status_code=409, detail="not_startable_again")
         start_line = go.go_start_line
     # A restore, Resume or reopen of the trust step, or of a Start again no process registered on, opens the
-    # trust step again; Start again leaves it.
+    # trust step again, and Start again leaves it. A reopen with a tray send's notes is refused there instead:
+    # the trust step runs in place of ``codex resume``, so the notes would reach no conversation.
     trust_step = newest.owes_start_line and start_line is None
+    if reopen_send_id is not None and trust_step:
+        raise RelaunchRefused(status_code=409, detail="conversation_unknown")
     item = _work_item(session=session, owner=owner, work_item_id=launch.work_item_id)
     plan_approved = False
     if (codex and ask_first and request.intent in ("restore", "resume") and not trust_step and tab.harness_session_id
@@ -558,7 +585,7 @@ def _relaunch_in_transaction(
             launch=launch_pick, started_by=started.started_by, update_page_id=started.update_page_id,
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
-            telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step,
+            telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step, reopen_send_id=reopen_send_id,
             replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
@@ -680,6 +707,15 @@ def relaunch(
                      after_response=after_response).answer
 
 
+def _tray_refusal(error: TrayError) -> RelaunchRefused:
+    if isinstance(error, TrayStale):
+        return RelaunchRefused(status_code=409, detail="stale_passage", notes=error.note_ids)
+    if error.code in ("branch_not_held", "page_check_failed"):
+        return RelaunchRefused(status_code=409, detail=error.code)
+    # A missing send and invalid note ids must not expose another writer's state.
+    return RelaunchRefused(status_code=409, detail="reopen_unavailable")
+
+
 def reopen(
     *, db_uri: str, owner: str, session_id: str, request: TrayReopenRequest, expected_seq: int | None,
     after_response: AfterResponse | None = None, skill_paging: bool = False,
@@ -687,31 +723,52 @@ def reopen(
     """Reopen the ended hosted writer ``session_id`` with the Proposed tray send ``request.send_id``, on the go the
     user's Reopen recorded: the relaunch with intent ``reopen``, which uses that go in its write. A code-writing
     writer whose End agent released its branch folders takes them back first, as Resume's reacquire does, while
-    no other agent holds them and they are still on disk; otherwise the reopen answers ``branch_not_held``."""
+    no other agent holds them and they are still on disk; otherwise the reopen answers ``branch_not_held``. A send
+    whose Reopen turned off once its go was recorded is refused as ``tray_reopen.reopen_off_refusal`` names it, and
+    a Codex tab writer with no conversation recorded, or whose reopen would run Codex's trust step, with
+    ``conversation_unknown``. Every refusal leaves the go unused, and gives back the branch folders the reopen took
+    back (``tray_reopen.give_branch_back``). The relaunch's budget, ``GO_CHECK_BUDGET_SECONDS``, counts from
+    before the take-back, so a slow take-back answers ``relaunch_late`` with the go unused rather than commit a
+    launch after desktop main stopped waiting for it."""
+    started = time.monotonic()
     try:
-        take_branch_back(db_uri=db_uri, owner=owner, session_id=session_id)
+        check_reopen_send(db_uri=db_uri, owner_user_id=owner, session_id=session_id,
+                          send_id=request.send_id, notes=request.notes)
+        took = take_branch_back(db_uri=db_uri, owner=owner, session_id=session_id, send_id=request.send_id)
+    except TrayError as error:
+        raise _tray_refusal(error) from None
     except ReopenRefused as refused:
         raise RelaunchRefused(status_code=409, detail=refused.code) from None
-    relaunched = _relaunch(
-        db_uri=db_uri, owner=owner, session_id=session_id, expected_seq=expected_seq, after_response=after_response,
-        request=RelaunchRequest(
-            intent="reopen", harness_version=request.harness_version, telemetry=request.telemetry,
-            shell_effort_override=request.shell_effort_override, skill_paging=skill_paging,
-        ),
-        reopen_send_id=request.send_id,
-    )
+    try:
+        relaunched = _relaunch(
+            db_uri=db_uri, owner=owner, session_id=session_id, expected_seq=expected_seq, after_response=after_response,
+            request=RelaunchRequest(
+                intent="reopen", harness_version=request.harness_version, telemetry=request.telemetry,
+                shell_effort_override=request.shell_effort_override, skill_paging=skill_paging,
+            ),
+            reopen_send_id=request.send_id, started=started,
+        )
+    except BaseException as error:
+        if took:
+            # A refusal records no launch, so it gives back the folders the take-back took. A relaunch that
+            # recorded its launch keeps them, and its answer never waits on the branch's lock to check.
+            give_branch_back(db_uri=db_uri, owner=owner, session_id=session_id)
+        if isinstance(error, TrayError):
+            raise _tray_refusal(error) from None
+        raise
     assert relaunched.reopened is not None
     return TrayReopenAnswer(launch=relaunched.answer, send=relaunched.reopened)
 
 
 def _relaunch(
     *, db_uri: str, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
-    after_response: AfterResponse | None = None, reopen_send_id: str | None = None,
+    after_response: AfterResponse | None = None, reopen_send_id: str | None = None, started: float | None = None,
 ) -> _Relaunched:
     """Record a new launch of the session for ``request.intent``, and with
     ``reopen_send_id`` use that tray send's go, and answer what desktop main
     needs to start it. A refusal raises ``RelaunchRefused``
-    or ``LaunchSequenceError`` and writes nothing.
+    or ``LaunchSequenceError`` and writes nothing. ``started`` is the
+    ``time.monotonic()`` the budget counts from, now when None.
 
     The shim, the memory, Claude Code's memory folder, the Project's extra
     folders and every saved Library folder on this desktop are prepared
@@ -728,7 +785,7 @@ def _relaunch(
     relaunch resolves them again rather than read back files no launch ran
     with.
     """
-    started = time.monotonic()
+    started = time.monotonic() if started is None else started
     with read_transaction(db_uri=db_uri) as db:
         launch, _ = _owned_newest_launch(
             session=db, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
@@ -764,6 +821,8 @@ def _relaunch(
                 raise RelaunchRefused(status_code=503, detail="relaunch_late")
         rollback.pop_all()
     notifier_for(db_uri=db_uri).publish()
+    if isinstance(relaunched, TrayStale):
+        raise relaunched
     publish_new_pages_after(db_uri=db_uri, page_ids=relaunched.created_page_ids, after_response=after_response)
     if relaunched.withdrawn:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=relaunched.withdrawn)

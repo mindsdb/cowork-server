@@ -74,7 +74,7 @@ _MAX_BUNDLED_FOLDER_BYTES = BUNDLED_FOLDER_MAX_BYTES
 _MAX_INSTRUCTION_BYTES = 120_000
 #: A failed copy with one of these is the server's own trouble, out of room, files or memory, though copying a file
 #: can report it under the file's own name (``shutil``'s fast copies do), so it never blames the skill.
-_SERVERS_OWN_ERRNOS = EXHAUSTED_ERRNOS | {errno.ENOSPC, errno.EDQUOT}
+SERVERS_OWN_ERRNOS = EXHAUSTED_ERRNOS | {errno.ENOSPC, errno.EDQUOT}
 
 #: The origin a Code task records for each layer's winner (``ResolvedSkill.origin``), which no desktop screen shows
 #: today. That field has no managed origin, so the operator's managed skills, which are the organization's as a
@@ -476,8 +476,8 @@ def _clear(*, path: Path) -> None:
 def _failed_read_of(*, error: OSError, candidates: Sequence[LayerCandidate]) -> LayerCandidate | None:
     """The skill above the built-in in ``candidates`` whose own folder ``error`` failed to read, which is that
     skill's to fix. None for every other failure, which stays the server's: a write into Cowork's own snapshot, one
-    that names no path, and the server's own trouble (``_SERVERS_OWN_ERRNOS``)."""
-    if error.errno in _SERVERS_OWN_ERRNOS or not isinstance(error.filename, str):
+    that names no path, and the server's own trouble (``SERVERS_OWN_ERRNOS``)."""
+    if error.errno in SERVERS_OWN_ERRNOS or not isinstance(error.filename, str):
         return None
     failed = Path(error.filename)
     return next((
