@@ -116,7 +116,7 @@ def _open_card(
     return row
 
 
-def _cancelled_since(session: Session, record: FactorySessionRow, kind: LifecycleKind, since: datetime) -> bool:
+def _canceled_since(session: Session, record: FactorySessionRow, kind: LifecycleKind, since: datetime) -> bool:
     """Whether the person closed a ``kind`` card of the coordinator ``record`` with its cancel at or after ``since``."""
     return session.exec(_asks(owner=record.user_id, project_id=record.project_id, session_id=record.session_id)
                         .where(AskRow.kind == kind, AskRow.state == "answered", AskRow.decision == "cancel",
@@ -132,7 +132,7 @@ def _restart_offered(session: Session, record: FactorySessionRow) -> bool:
     ):
         return False
     stopped = SessionProjection.model_validate(record.projection).state_since
-    return not _cancelled_since(session, record, "coordinator_restart", stopped)
+    return not _canceled_since(session, record, "coordinator_restart", stopped)
 
 
 def _offer_for_current(session: Session, launch: FactoryEventRow, reason: ReplaceReason) -> AskRow | None:
@@ -343,7 +343,7 @@ def _due(session: Session, now: datetime) -> Iterator[tuple[FactoryEventRow, Lif
         else:
             first = record.coordinator_first_started_at
             assert first is not None
-            if _cancelled_since(session, record, "coordinator_replace", first + ((now - first) // INTERVAL) * INTERVAL):
+            if _canceled_since(session, record, "coordinator_replace", first + ((now - first) // INTERVAL) * INTERVAL):
                 continue
             kind = "coordinator_replace"
         launch = current_launch(session=session, owner=record.user_id, project_id=record.project_id)
