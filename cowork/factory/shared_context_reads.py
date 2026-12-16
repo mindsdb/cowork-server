@@ -378,13 +378,15 @@ def page_named_by_path(
     # A link's fragment starts at its first "#", since a link spells a "#" in a name as %23. A listed path keeps a
     # name's "#" as it is, so it may end at any "#" before an anchor, the whole address first.
     path, _, anchor = address.partition("#")
-    stored_paths = [(address, ""), *((address[:at], address[at + 1:]) for at in reversed(range(len(address)))
-                                     if address[at] == "#")]
-    stored_paths = [(stored, rest) for stored, rest in stored_paths if names_markdown_file(path=stored)]
-    if not (stored_paths or names_markdown_file(path=path)) or not _is_on(scope=scope):
+    # Where a listed path can end, by position, so an address of any length costs one pass before the cap: a name's
+    # last three characters tell a Markdown file.
+    ends = [end for end in (len(address), *(at for at in reversed(range(len(address))) if address[at] == "#"))
+            if names_markdown_file(path=address[max(end - 3, 0):end])]
+    if not (ends or names_markdown_file(path=path)) or not _is_on(scope=scope):
         return None
     if len(address) > PATH_ADDRESS_MAX_CHARS:
         raise LibraryError("not_found")
+    stored_paths = [(address[:end], address[end + 1:]) for end in ends]
     if from_page_id is None:
         for stored, rest in stored_paths:
             page_id = _page_id_at(scope=scope, path=stored)

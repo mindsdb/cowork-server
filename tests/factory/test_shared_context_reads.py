@@ -1,6 +1,7 @@
 """What ``project_context``, ``session_findings`` and a page's path give an agent while Shared context is on."""
 
 import json
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
@@ -13,6 +14,7 @@ from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.common.reference_data import PEER_SESSION_MESSAGE, UNTRUSTED_REFERENCE
 from cowork.factory import library, shared_context_reads
+from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_folder import save_library_folder
 from cowork.factory.library_intake import create_source_page
@@ -21,7 +23,6 @@ from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.shared_context_reads import OVERVIEW_TOKENS, PATH_ADDRESS_MAX_CHARS, PROJECT_PAGES_LIMIT
 from cowork.factory.tray import estimated_tokens
-from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -402,6 +403,15 @@ async def test_any_other_path_is_not_found_and_is_no_security_denial(shared, not
     """The Log's path finds its page, which Shared context opens to no agent."""
     assert await shared.call("library_read", address=address) == "not_found"
     assert denials(shared.home, "build") == []
+
+
+async def test_an_address_far_past_the_cap_answers_not_found_at_once(shared, notes):
+    """Each "#" after a Markdown file's name could end a listed path, so an address of many of them is refused by its
+    length before any of those paths is built."""
+    address = "a.md#" * 400_000
+    started = time.monotonic()
+    assert await shared.call("library_read", address=address) == "not_found"
+    assert time.monotonic() - started < 5
 
 
 async def test_a_path_holding_a_lone_surrogate_is_refused_as_any_address_is(shared, notes):
