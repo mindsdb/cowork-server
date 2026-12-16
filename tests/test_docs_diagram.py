@@ -2,14 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+
 import pytest
 
-from cowork.docs.diagram import DIAGRAM_JS, MERMAID_INTEGRITY, MERMAID_URL, has_diagram, is_diagram
+from cowork.docs.diagram import (
+    CONFIG,
+    DIAGRAM_JS,
+    MERMAID_INTEGRITY,
+    MERMAID_URL,
+    THEME_TOKENS,
+    has_diagram,
+    is_diagram,
+)
 from cowork.docs.export import _document, clipboard, export_bytes
 from cowork.docs.markdown import parse_markdown
 from cowork.docs.model import SCHEMA, normalize_doc
 from cowork.docs.prompt import DOC_PROMPT, DOC_SKILL_MD
-from cowork.docs.render import doc_html
+from cowork.docs.render import PAGE_CSS, doc_html
+
+# Shared with cowork (components/markdown/drawMermaid.js); see its README. The
+# same digest is pinned in cowork's components/markdown/drawMermaid.test.js.
+_CONTRACT_BYTES = (Path(__file__).parent / "fixtures" / "docs_diagram" / "contract.json").read_bytes()
+_CONTRACT_SHA256 = "f5078aa3060b1c55bf36805b14cb28b8e962bc084f8a3537fcc002b94cbdba0c"
+_CONTRACT = json.loads(_CONTRACT_BYTES)
 
 SOURCE = "flowchart LR\n  A[Start] --> B[End]"
 
@@ -63,7 +81,6 @@ def test_a_page_with_nothing_to_draw_loads_nothing_from_outside(blocks):
 
 
 def test_the_script_is_pinned_and_waits_for_the_page():
-    assert MERMAID_URL == "https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js"
     assert MERMAID_INTEGRITY.startswith("sha384-")
     assert MERMAID_URL in DIAGRAM_JS and MERMAID_INTEGRITY in DIAGRAM_JS
     # Never a <script src>: one in the page holds its load event until the CDN answers.
@@ -98,12 +115,16 @@ def test_the_agent_is_told_about_diagrams():
     assert "fenced `mermaid` block" in DOC_SKILL_MD
 
 
-def test_both_font_settings_name_the_one_font():
-    assert "startOnLoad:false,fontFamily:FONT" in DIAGRAM_JS
-    assert "fontFamily:FONT,primaryColor" in DIAGRAM_JS
+def test_the_fixture_is_the_copy_cowork_pins():
+    assert hashlib.sha256(_CONTRACT_BYTES).hexdigest() == _CONTRACT_SHA256
+
+
+def test_the_version_settings_and_colours_are_the_contracts():
+    assert MERMAID_URL == f"https://cdn.jsdelivr.net/npm/mermaid@{_CONTRACT['mermaid_version']}/dist/mermaid.min.js"
+    assert CONFIG == _CONTRACT["config"]
+    assert THEME_TOKENS == _CONTRACT["theme_variables"]
 
 
 def test_mermaids_scratch_node_stays_out_of_the_layout():
-    from cowork.docs.render import PAGE_CSS
     assert ("body>[id^=ddiagram-]{position:absolute;top:0;left:0;width:100%;"
             "visibility:hidden;pointer-events:none}") in PAGE_CSS
