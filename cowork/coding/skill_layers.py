@@ -19,14 +19,14 @@ import json
 import logging
 import re
 import stat
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, get_args
 
 import yaml
-from yaml.tokens import AliasToken, FlowMappingStartToken, ScalarToken
+from yaml.tokens import AliasToken, AnchorToken, FlowMappingStartToken, ScalarToken, TagToken
 from anton.core.tools.skill_format import SKILL_FILE, parse_skill_text
 from anton.core.utils.yaml_cache import safe_load_cached
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -123,8 +123,8 @@ class SkillLayers:
     #: The team's Git skill sources switched on for the Project. One Project switches on at most one team skill of
     #: a name across its sources (``SkillLibraryService``), so at most one of them holds a name.
     team: tuple[TeamLayerSource, ...] = ()
-    #: Helpers visible in the library whose team source is off for this Project.
-    disabled_team_names: frozenset[str] = frozenset()
+    #: Read the broader catalog only to classify a name that none of this project's layers supplied.
+    disabled_team_names: Callable[[], frozenset[str]] = frozenset
 
 
 @dataclass(frozen=True)
@@ -344,10 +344,8 @@ def _own_candidate(*, name: str, layers: SkillLayers, disabled: set[str], packag
         if not skill.enabled or name in own.off_for_me() or not reaches_project(skill, project_name=layers.project_name):
             disabled.add(name)
             return None
-        if not shared and packaged:
-            seeded = own.is_shipped_copy(slug=name) if name in FACTORY_SKILL_SLUGS else own.is_packaged_skill(skill)
-            if seeded:
-                return None
+        if not shared and packaged and own.is_shipped_copy(slug=name):
+            return None
     return LayerCandidate(
         layer="yours", folder=folder, metadata=skill.metadata, description=skill.description,
         version=skill.updated_at.isoformat() if skill.updated_at else None, document=document.content,
@@ -650,7 +648,7 @@ def read_bundle(*, snapshot: Path) -> SkillBundle:
     return SkillBundle.model_validate_json((snapshot / BUNDLE_FILE).read_bytes())
 
 
-def pinned_manifest(snapshot: Path, expected: str | None = None) -> tuple[SkillBundle, str]:
+def pinned_manifest(snapshot: Path, expected: str | None = None, *, verify_files: bool = False) -> tuple[SkillBundle, str]:
     path = snapshot / BUNDLE_FILE
     if snapshot.is_symlink() or snapshot.is_junction() or not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError("The pinned skill manifest is no longer in the session folder")
@@ -658,7 +656,10 @@ def pinned_manifest(snapshot: Path, expected: str | None = None) -> tuple[SkillB
     digest = hashlib.sha256(content).hexdigest()
     if expected is not None and digest != expected:
         raise ValueError("The pinned skill manifest changed")
-    return SkillBundle.model_validate_json(content), digest
+    bundle = SkillBundle.model_validate_json(content)
+    if verify_files:
+        verified_plugin_page(snapshot=snapshot, bundle=bundle, offset=0, limit=0, namespace_requires=False, verify_all=True)
+    return bundle, digest
 
 
 def hash_file_header(relative: str, *, size: int, executable: bool, version: int) -> bytes:
@@ -747,12 +748,34 @@ def _plugin_requirements(markdown: str, name: str) -> str:
     # defining node in the composed tree, so scope the edit to the value token after this key.
     if field and (not nested or metadata[1].start_mark.index >= metadata[0].end_mark.index):
         key, value = field
-        token = next(token for token in tokens
-                     if token.start_mark.index >= key.end_mark.index and isinstance(token, (ScalarToken, AliasToken)))
+        properties = []
+        for token in tokens:
+            if token.start_mark.index < key.end_mark.index:
+                continue
+            if isinstance(token, (AnchorToken, TagToken)):
+                properties.append(token)
+            elif isinstance(token, (ScalarToken, AliasToken)):
+                break
         start, end = token.start_mark.index, token.end_mark.index
         if isinstance(value, yaml.ScalarNode) and value.style in ("|", ">"):
             encoded += front[start:end][len(front[start:end].rstrip("\r\n")):]
-        return split.opening + front[:start] + encoded + front[end:] + split.rest
+        tail = front[end:]
+        anchor = next((prop for prop in properties if isinstance(prop, AnchorToken)), None)
+        if anchor is not None and isinstance(value, yaml.ScalarNode):
+            # Move the original definition to its first use. Further aliases still resolve to
+            # the same scalar, including its YAML type and the contents of a folded block.
+            alias = next((t for t in tokens if isinstance(t, AliasToken) and t.value == anchor.value), None)
+            if alias is not None:
+                original = json.dumps(value.value, ensure_ascii=False)
+                if value.tag != "tag:yaml.org,2002:str":
+                    original = f"!<{value.tag}> {original}"
+                tail = front[end:alias.start_mark.index] + f"&{anchor.value} {original}" + front[alias.end_mark.index:]
+            else:
+                properties.remove(anchor)
+        prefix = front[:start]
+        for prop in reversed(properties):
+            prefix = prefix[:prop.start_mark.index] + prefix[prop.end_mark.index:]
+        return split.opening + prefix + encoded + tail + split.rest
     # An aliased mapping needs a local override. Leave the anchor and its other users alone.
     pair = f"cowork.requires: {encoded}"
     if in_metadata and metadata and metadata[1].start_mark.index < metadata[0].end_mark.index:

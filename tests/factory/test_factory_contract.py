@@ -873,13 +873,15 @@ def test_the_launch_routes_and_codes():
     assert contract.HOSTED_TAB_PATH == "/api/v1/factory/hosted-tabs/{session_id}"
     assert contract.HOSTED_TAB_EXIT_PATH == "/api/v1/factory/hosted-tabs/{session_id}/exit"
     assert contract.SESSION_END_PATH == "/api/v1/factory/sessions/{session_id}/end"
+    assert contract.SKILL_PAGING_HEADER == "X-Cowork-Skill-Paging"
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_auto_skips_asks", "go_unsupported", "go_invalid_origin",
         "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "anton_too_old",
         "anton_git_source_unwritable", "anton_port_name_not_supported", "anton_worktree_not_ready",
         "anton_start_failed", "engine_worktree_not_ready",
         "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
-        "mindshub_cost_records_pending", "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable",
+        "mindshub_cost_records_pending", "skill_unavailable", "skill_warnings_changed", "skill_missing", "skill_cycle",
+        "skill_files_unsupported", "skill_paging_required", "team_sources_unreadable",
     )
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
     # A 409 skill_unavailable names the skill, its layer and a team skill's source.
@@ -963,14 +965,14 @@ def test_a_windows_sidecar_takes_a_codex_home_only_with_its_drive(monkeypatch, h
 
 def test_the_launch_bodies():
     assert list(contract.GoCheckRequest.model_fields) == [
-        "ask_id", "session_id", "telemetry", "harness_version", "expected_opened_seq",
+        "ask_id", "session_id", "telemetry", "harness_version", "skill_warning_revision", "skill_paging", "expected_opened_seq",
         "harness", "allow_failed_setup", "shell_effort_override", "trust_step",
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md",
         "auto_memory_directory", "extra_folders", "library_folders", "plugin_skills", "plugin_skills_next",
-        "sideload_locked", "factory_plugin_enabled",
+        "sideload_locked", "start_line_without_plugin", "memory_without_plugin", "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
     assert list(contract.PluginSkillFile.model_fields) == ["path", "text", "executable"]
@@ -1021,6 +1023,16 @@ def test_the_launch_bodies():
         "harness": "codex_tab", "trust_step": True,
     })
     assert (check.harness, check.trust_step) == ("codex_tab", True)
+    assert (check.skill_paging, check.skill_warning_revision) == (False, None)
+    body = {**check.model_dump(), "skill_paging": True, "skill_warning_revision": "a" * 64}
+    capable = contract.GoCheckRequest.model_validate(body)
+    assert capable.skill_paging and capable.skill_warning_revision == "a" * 64
+    for field in ({"skill_paging": "true"}, {"skill_warning_revision": "a" * 63}):
+        with pytest.raises(ValidationError):
+            contract.GoCheckRequest.model_validate({**body, **field})
+    fallback = {"start_line_without_plugin": "Coordinate.", "memory_without_plugin": ""}
+    assert contract.GoCheckAnswer.model_validate(_go_answer()).model_dump(include=set(fallback)) == {}
+    assert contract.GoCheckAnswer.model_validate(_go_answer(**fallback)).model_dump(include=set(fallback)) == fallback
     assert contract.HostedTabSpawned.model_fields["cowork_tools"].is_required()
     assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "factory_plugin_enabled", "project_folder"]
     assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid"]
@@ -1047,7 +1059,8 @@ def test_the_relaunch_routes_and_values():
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
         "extra_folder_unavailable", "mindshub_cost_records_pending",
-        "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable", "reopen_unavailable", "go_used",
+        "skill_unavailable", "skill_missing", "skill_cycle", "skill_files_unsupported", "skill_paging_required",
+        "team_sources_unreadable", "reopen_unavailable", "go_used",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -1063,7 +1076,7 @@ def test_the_relaunch_bodies():
     ]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
-        "intent", "launch_mode", "harness_version", "telemetry", "shell_effort_override",
+        "intent", "skill_paging", "launch_mode", "harness_version", "telemetry", "shell_effort_override",
     ]
     # Only Claude needs a billing path and the project owning its config.
     fields = sorted([
@@ -1071,7 +1084,7 @@ def test_the_relaunch_bodies():
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders",
         "library_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports", "sideload_locked",
-        "factory_plugin_enabled", "start_line",
+        "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
@@ -1095,13 +1108,18 @@ def test_the_relaunch_bodies():
     assert (type(codex), codex.harness_session_id, codex.effort) == (
         contract.CodexRelaunchAnswer, CODEX_CONVERSATION, "ultra",
     )
-    # Desktop main sends every field but the override, which an older desktop leaves out.
+    # A legacy request still supplies the harness version and telemetry.
     with pytest.raises(ValidationError):
         contract.RelaunchRequest.model_validate_json('{"intent":"restore","telemetry":"cowork"}')
     request = contract.RelaunchRequest.model_validate_json(
         '{"intent":"restore","harness_version":null,"telemetry":"cowork"}'
     )
-    assert request.shell_effort_override is None
+    assert request.shell_effort_override is None and request.skill_paging is False
+    assert contract.RelaunchRequest.model_validate({**request.model_dump(), "skill_paging": True}).skill_paging
+    with pytest.raises(ValidationError):
+        contract.RelaunchRequest.model_validate({**request.model_dump(), "skill_paging": "true"})
+    fallback = RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "memory_without_plugin": ""})
+    assert RELAUNCH_ANSWER.dump_python(fallback, mode="json")["memory_without_plugin"] == ""
 
 
 @pytest.mark.parametrize("change", [
@@ -1259,9 +1277,9 @@ def test_the_start_pick_and_engine_permission():
     assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
     with pytest.raises(ValidationError):
         AgentFolder(path=None, base_ref="main")
-    assert list(OpenAsk.model_fields)[-7:] == [
+    assert list(OpenAsk.model_fields)[-8:] == [
         "permission", "agent_folder", "claude_mindshub_skips_asks", "anton_write_approval", "plan_picks", "auto",
-        "auto_start_hold",
+        "auto_start_hold", "auto_start_hold_personal_row",
     ]
     legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
     own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")

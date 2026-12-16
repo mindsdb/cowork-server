@@ -181,9 +181,8 @@ def _start_pick(
     if (handoff is None or handoff.kind != "next" or handoff.redo_of is not None or row.source != "sidecar"
             or proposal is None or proposal.proposed_by_session_id is not None):
         return None
-    # A start that failed, or that the person ended while it started, opens its ask again. Starting it again
-    # is theirs to click, or a launch that keeps failing would start without end.
-    if row.launch_failure_reason is not None:
+    # A reopened start always waits for a click. A change away from MindsHub can still explain its kind row.
+    if row.launch_failure_reason not in (None, GO_OWN_LOGIN_CHANGED):
         return None
     assert row.session_id is not None
     if (item.flow_step == "start_work" and proposal.flow_agent != "start_work"
@@ -201,10 +200,11 @@ def _start_pick(
             opening.prefill_source == "kind_of_work_table" and item.work_kind is not None
             and proposal.work_kind == item.work_kind
         ):
-            return "kind_own_key" if own.harness == "anton" else "kind_own_login"
+            return "kind_anton_outside_mindshub" if own.harness == "anton" else "kind_own_login"
         return None
     if (
-        not _asker_on_mindshub(session=session, row=row) or proposal.harness not in _HARNESS_LABELS
+        row.launch_failure_reason is not None or not _asker_on_mindshub(session=session, row=row)
+        or proposal.harness not in _HARNESS_LABELS
         or not runs_on_mindshub(session=session, harness=proposal.harness, launch_mode=proposal.launch_mode)
     ):
         return None

@@ -228,7 +228,7 @@ class RuntimeManager:
                 ))
                 instructions = engine_memory_instructions(
                     db_uri=self._factory_db_uri, session_id=session.id, project_id=session.project_id,
-                    instructions=instructions, extra_folders=extra_folders, coding_root=self._root,
+                    instructions=instructions, extra_folders=extra_folders, coding_root=self._root, task=session,
                 )
             web_search = session.web_search and not (zdr_on or _zdr_known_on(credentials))
 

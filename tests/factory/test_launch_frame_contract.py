@@ -19,9 +19,9 @@ from cowork.services.skills import BUILTIN_SKILLS_DIR
 from tests.factory.test_launch_frame import HARNESSES, ITEM_ID, TOOL_NAME, work_item
 
 #: Tools the sidecar does not serve to a work-item agent, so no frame names them.
-UNSERVED_TOOLS = (
-    "work_item_note_append", "linear_issue_create", "part_set",
-)
+UNSERVED_TOOLS = ("linear_issue_create", "part_set")
+#: The tool that appends to the work item's note, which the sidecar serves every work item's agent.
+NOTE_APPEND = "work_item_note_append"
 WORK_AGENTS: tuple[FlowAgent, ...] = tuple(agent for agent in AGENT_SKILLS if agent != "coordinator")
 #: A numbered step in a job skill, such as "1. **Picks.** `picks`." or "2. **Verify** on a Debug work item. `verify`."
 NUMBERED_STEP = re.compile(r"^\d+\. \*\*.*$", re.MULTILINE)
@@ -129,7 +129,52 @@ def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
     for tool in UNSERVED_TOOLS:
         assert tool not in served
         assert tool not in frame
-    if harness != "anton":
+    # The sidecar serves the note's append to every work item's agent, Start work's included.
+    assert NOTE_APPEND in served
+    if agent == "start_work":
+        # Start work's draft enters the description only at the person's Sign off, so its frame sends nothing there,
+        # and a skill's status line stays what it is with no append.
+        assert NOTE_APPEND not in frame and "Append your conclusions" not in frame
+        assert ("a status line is text in this chat" if harness == "anton"
+                else "a status line is a `step_done` progress report") in frame
+        return
+    # Every other agent's frame sends conclusions there and names it as a skill's status line, in place of a
+    # step_done progress report.
+    assert f"within each approved step. Append your conclusions and evidence with `{NOTE_APPEND}`." in frame
+    if harness == "anton":
+        assert f"a status line is `{NOTE_APPEND}`, and a message to another agent is `mail_send`" in frame
+    else:
+        assert f"within each approved step. Append your conclusions and evidence with `{NOTE_APPEND}`. Report each" in frame
+        assert f"a status line is `{NOTE_APPEND}`, a report is `library_write`" in frame
+    assert "a status line is a `step_done` progress report" not in frame
+    assert "a status line is text in this chat" not in frame
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_start_works_frame_names_no_append_while_builds_and_reviews_do(harness):
+    """Start work's draft enters the description only at the person's Sign off, so its frame sends neither its
+    conclusions nor a skill's status line there, on every harness. Build's and Review's frames send both. The sidecar
+    still serves Start work the tool, for an append the person asks for in the chat."""
+    frames = {agent: agent_frame(item=work_item(kind="feature"), flow_agent=agent, harness=harness)
+              for agent in ("start_work", "build", "review")}
+
+    assert NOTE_APPEND in served_tools(flow_agent="start_work", harness=harness, work_item_id=ITEM_ID)
+    assert NOTE_APPEND not in frames["start_work"]
+    for agent in ("build", "review"):
+        assert f"Append your conclusions and evidence with `{NOTE_APPEND}`." in frames[agent], agent
+        assert f"a status line is `{NOTE_APPEND}`" in frames[agent], agent
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("kind", "agent"), [("feature", "start_work"), ("feature", "build"), ("general", "answer")])
+def test_a_frame_names_no_note_append_the_sidecar_does_not_serve(kind, agent, harness, monkeypatch):
+    monkeypatch.delitem(TOOLS, NOTE_APPEND)
+    frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness=harness)
+    assert NOTE_APPEND not in frame and "Append your conclusions" not in frame
+    if harness == "anton":
+        assert "a status line is text in this chat" in frame
+    else:
+        assert "within each approved step. Report each" in frame
         assert "a status line is a `step_done` progress report" in frame
 
 

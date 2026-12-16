@@ -171,7 +171,9 @@ def test_slack_message_in_org_mode_gets_a_reply(monkeypatch, org_mode):
                     headers=_signed_slack_headers(body, SIGNING_SECRET),
                 )
                 assert r.status_code == 200
-                await drain_background_tasks()
+                # A loaded runner can take past the default 3 s, when the drain would cancel
+                # the turn after its reply and before it records the event as routed.
+                await drain_background_tasks(timeout=30)
 
         asyncio.run(flow())
 

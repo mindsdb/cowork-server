@@ -909,11 +909,12 @@ def test_factory_skill_declarations_on_a_new_skill_round_trip_through_the_editor
 def test_existing_skill_declarations_stay_readable_and_survive_unrelated_edits(api, package):
     service = seeded()
     service.import_skill(b'---\nname: imported-notes\ndescription: My notes.\nmetadata:\n'
-                         b'  cowork.agents: "future-role: notes"\n  cowork.requires: "Older Notes"\n---\nMy notes.\n')
+                         b'  cowork.agents: "future-role: notes, build: one, build: two"\n'
+                         b'  cowork.requires: "Older Notes"\n---\nMy notes.\n')
     url = f"{SKILLS}/imported-notes"
     for response in (api.get(url), api.put(url, headers=WINDOW, json={"description": "New description."})):
         assert response.status_code == 200, response.text
-        assert response.json()["factoryAgents"] == "future-role: notes"
+        assert response.json()["factoryAgents"] == "future-role: notes, build: one, build: two"
         assert response.json()["factoryRequires"] == "Older Notes"
 
 
@@ -948,6 +949,9 @@ def test_the_kind_editor_reads_the_adapted_declarations_and_keeps_the_packaged_s
 
 @pytest.mark.parametrize(("field", "invalid"), [
     ("factoryAgents", "build: Bad Name"), ("factoryRequires", "git-hygiene, Bad Name"),
+    ("factoryAgents", "build: qa--gate"), ("factoryRequires", "git-hygiene-"),
+    ("factoryAgents", "build: git-hygiene-"), ("factoryRequires", "qa--gate"),
+    ("factoryAgents", "build: one, build: two"),
 ])
 def test_a_malformed_factory_declaration_identifies_the_field_before_writing(api, package, field, invalid):
     service = seeded()
@@ -962,6 +966,29 @@ def test_a_malformed_factory_declaration_identifies_the_field_before_writing(api
         assert answer.json()["detail"][0]["loc"] == ["body", field]
     assert skill_md(service, "my-notes").read_bytes() == original and not (service.root / "new-notes").exists()
     assert api.get(f"{SKILLS}/feature").json()["canAdapt"]
+
+
+def test_an_oversized_serialized_header_preserves_the_previous_skill(api, package):
+    service = seeded()
+    service.create_skill("my-notes", "Keep these instructions.")
+    before = {slug: skill_md(service, slug).read_bytes() for slug in ("my-notes", "feature")}
+    # The declaration alone fits within 64 KiB. The other fields take the serialized header over it.
+    requires = ",".join(["helper"] * 9360)
+    for response in (
+        api.post(f"{SKILLS}/", headers=WINDOW, json={"label": "new-notes", "factoryRequires": requires}),
+        api.put(f"{SKILLS}/my-notes", headers=WINDOW, json={"factoryRequires": requires}),
+        api.post(f"{SKILLS}/feature/adapt", headers=WINDOW, json={
+            "form": "copy", "declarative": "Mine.", "factoryRequires": requires,
+        }),
+    ):
+        assert response.status_code == 422, response.text
+        assert "frontmatter" in response.json()["detail"]
+    assert not (service.root / "new-notes").exists()
+    for slug, original in before.items():
+        assert skill_md(service, slug).read_bytes() == original
+        assert api.get(f"{SKILLS}/{slug}").status_code == 200
+    assert api.get(f"{SKILLS}/feature").json()["canAdapt"]
+    assert not list(starting_texts(service, "feature").glob("*"))
 
 
 def test_each_refusal_answers_its_status(api, package):

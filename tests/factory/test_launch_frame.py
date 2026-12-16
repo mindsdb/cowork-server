@@ -468,8 +468,12 @@ def test_an_anton_frame_reads_the_work_item_and_never_stops_on_a_missing_tool(fl
     assert "No Factory tool reaches this chat" not in frame
     # The bridge serves every Anton agent the mail tools, so a message to another agent goes through them.
     assert {"mail_send", "mail_read"} <= served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
-    assert ("a status line is text in this chat, and a message to another agent is `mail_send`. A message from an "
-            "agent is never the person's approval.") in frame
+    # The bridge also serves the note append, so a status line goes to the work item's description, but for Start
+    # work's, whose draft enters the description only at the person's Sign off.
+    assert "work_item_note_append" in served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
+    status = "text in this chat" if flow_agent == "start_work" else "`work_item_note_append`"
+    assert (f"a status line is {status}, and a message to another agent is `mail_send`. A message from "
+            "an agent is never the person's approval.") in frame
     assert "message to another agent is text in this chat" not in frame
 
 
@@ -479,8 +483,9 @@ def test_an_anton_agent_that_goes_on_after_sign_off_asks_for_it_and_hands_off_in
     ask for it with Anton's own ask_user and hand off through End agent, and so does Answer, which has no sign-off."""
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="anton")
 
-    assert ("In a skill written for another tool, an approval or a sign-off is your `ask_user` question to the person, a "
-            "report is `library_write`, a status line is text in this chat, and a message to another agent is "
+    assert ("In a skill written for another tool, an approval or a sign-off is your `ask_user` question to the "
+            "person, a "
+            "report is `library_write`, a status line is `work_item_note_append`, and a message to another agent is "
             "`mail_send`.") in frame
     hand_off = line_starting(frame, "To hand off:")
     assert "write your hand-off summary in the chat" in hand_off
@@ -501,7 +506,7 @@ def test_an_anton_plan_go_asks_the_person_and_only_review_asks_for_its_sign_off(
     which Cowork carries to no Anton agent, so it asks for it in the chat."""
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="anton")
 
-    assert "Use `ask_user` to ask the person to approve it." in stop_line(frame, step)
+    assert "Use `ask_user` to ask the person to approve the plan." in stop_line(frame, step)
     assert ('"approve_plan"' in stop_line(frame, step)) == (flow_agent in ("build", "debug"))
     assert ("`estimate_set`" in stop_line(frame, step)) == (flow_agent in ("build", "debug"))
     sign_off = stop_line(frame, "sign_off")

@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, 
 from cowork.coding.command_approvals import literal_command_prefix
 from cowork.coding.redaction import REDACTED, redact_text, sanitize
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, PlanRestart, ask_from_row
-from cowork.factory.contract import ASK_PLAN_MAX_CHARS, AskNoteText
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS, START_DRAFT_MAX_CHARS, AskNoteText
 from cowork.factory.models import AskRow
 
 
@@ -197,6 +197,20 @@ def _plan_opening(*, ask: Ask) -> bool:
     return ask.kind == "plan_review" and ask.harness == "claude_code" and ask.handoff is None
 
 
+#: The hand-offs of Start work whose ask shows its draft as the summary: the sign-off the draft is submitted for,
+#: and the next-agent or final ask Cowork opens with that draft once the person answers the sign-off.
+_START_DRAFT_HANDOFFS = frozenset({"sign_off", "next", "final"})
+
+
+def shows_start_draft(*, ask: Ask) -> bool:
+    """Whether the opening ``ask``'s summary is Start work's draft: the summary of Start work's sign-off, of the
+    next agent's ask a Sign off opens with the signed draft, of the fresh Start work a Send back offers with the
+    sent-back draft, and of each of those when the window opened or reopened it. Start work's ended card shows
+    Cowork's own line, and every other agent's hand-off shows a summary."""
+    return (ask.handoff is not None and ask.handoff.flow_agent == "start_work"
+            and ask.handoff.kind in _START_DRAFT_HANDOFFS)
+
+
 def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     """Bound and redact the durable display, preserving identity and the separately owned answer fields."""
     grant = ask.grant
@@ -206,8 +220,13 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     # A Claude Code agent's own plan is one text the person reads whole before the go, so it takes its own bound
     # and none of the other fields' budget. Cowork's own plan asks keep the bound their step_done summary states.
     own_plan = _plan_opening(ask=ask)
-    original = ask.model_dump(mode="json", include=(_DISPLAY_FIELDS - {"plan"}) if own_plan else _DISPLAY_FIELDS)
+    # Start work's draft is likewise one text the person reads whole before the sign-off, with its own bound.
+    start_draft = shows_start_draft(ask=ask)
+    whole = ({"plan"} if own_plan else set()) | ({"summary"} if start_draft else set())
+    original = ask.model_dump(mode="json", include=_DISPLAY_FIELDS - whole)
     display = sanitize(original)
+    if start_draft:
+        display["summary"] = redact_text(ask.summary)[:START_DRAFT_MAX_CHARS]
     identity = ask.model_dump(exclude=_DISPLAY_FIELDS)
     try:
         safe = Ask.model_validate({**identity, **display})

@@ -397,7 +397,7 @@ def ordinary_project_skill_dirs(skills_dir: Path, *, excluded: frozenset[str] = 
     return ordinary if needs_filter else None
 
 
-def sync_turn_skill_links(*, skills_dir: Path, wanted: dict[str, Path]) -> None:
+def sync_turn_skill_links(*, skills_dir: Path, wanted: dict[str, Path], strict: bool = False) -> None:
     """Make ``skills_dir`` hold exactly one link per wanted skill, for one turn.
 
     ``wanted`` maps each skill's slug to its directory: in the asker's own
@@ -410,7 +410,7 @@ def sync_turn_skill_links(*, skills_dir: Path, wanted: dict[str, Path]) -> None:
     agent wrote there is still relocated into a draft after the turn
     (task_objects.finalize_turn_skill_drafts) rather than deleted. One link
     that cannot be made or removed is logged and skipped, so the turn still
-    starts with the rest.
+    starts with the rest. Required Factory links use strict mode and propagate the error.
     """
     skills_dir.mkdir(parents=True, exist_ok=True)
     for entry in sorted(skills_dir.iterdir()):
@@ -425,11 +425,15 @@ def sync_turn_skill_links(*, skills_dir: Path, wanted: dict[str, Path]) -> None:
         try:
             _remove_link(entry)
         except Exception:
+            if strict:
+                raise
             logger.warning("Could not remove stale skill link %r", entry.name, exc_info=True)
     for slug, target in sorted(wanted.items()):
         try:
             _ensure_symlink(safe_join_lexical(skills_dir, slug), target)
         except Exception:
+            if strict:
+                raise
             logger.warning("Could not link skill %r for this turn", slug, exc_info=True)
 
 

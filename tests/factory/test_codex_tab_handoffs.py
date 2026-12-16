@@ -144,8 +144,9 @@ async def test_the_start_box_records_a_codex_tabs_line_with_no_factory_skill(api
     assert _row(factory_home, ask_id).go_start_line == (
         f"Plan on work item {short_work_item_id(item_id)} (docs). Read it with work_item_get for {item_id}. "
         "Then save your findings with "
-        "library_write. Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
-        "Omit next and end your turn. Cowork opens the next prompt when the person signs off."
+        "library_write. Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
+        "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt "
+        "when the person signs off."
     )
     assert item_of(factory_home, item_id).prompts[-1].text == _row(factory_home, ask_id).go_start_line
 
@@ -164,7 +165,10 @@ async def test_the_start_box_names_the_skills_again_when_the_click_leaves_a_code
     assert "Factory skills" not in row.proposal["start_line"]
     assert row.go_start_line == row.proposal["start_line_heads"]["claude_code"]
     assert "load your Factory skills docs and start-work (in Claude Code," in row.go_start_line
-    assert row.go_start_line.endswith("as start-work says. Omit next and end your turn. Cowork opens the next prompt when the person signs off.")
+    assert row.go_start_line.endswith(
+        "as start-work says. Omit next and end your turn. Cowork adds the draft to the work item's description and "
+        "opens the next prompt when the person signs off."
+    )
 
 
 def test_a_hand_offs_proposal_carries_its_opening_words_on_each_harness_its_card_can_pick(store):
@@ -466,6 +470,35 @@ async def test_a_start_again_that_ran_and_exited_opens_the_ended_card(api, body,
 
 
 # A Codex writer that holds the branch.
+
+
+@pytest.mark.parametrize("resource", ["binary", "wide"])
+async def test_codex_go_refuses_an_incomplete_native_skill(api, body, factory_home, parser_checkout, resource):
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.services.skills import SkillService
+
+    folder = SkillService(LOCAL_SCOPE).root / "kickoff-ticket"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text("---\nname: kickoff-ticket\ndescription: Custom build.\nmetadata:\n  cowork.builtin: kickoff-ticket\n---\nBuild instructions.")
+    if resource == "binary":
+        (folder / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    else:
+        for index in range(257):
+            (folder / f"resource-{index}").write_text("support")
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        assert (await _branch_start(client, card, pick=CODEX)).status_code == 200
+        sid = str(uuid4())
+        issue = await client.post(GO_CHECK_PATH, headers=DESKTOP, json={
+            "ask_id": card.ask_id, "session_id": sid, "harness": "codex_tab",
+            "harness_version": "0.173.0", "telemetry": "cowork",
+        })
+        assert issue.status_code == 409, issue.text
+        assert issue.json()["detail"] == "skill_files_unsupported"
+        assert issue.headers["X-MindsHub-Error-Skill"] == "kickoff-ticket"
+        assert _row(factory_home, card.ask_id).launch_session_id is None
 
 
 async def test_a_codex_writer_holding_the_branch_names_its_terminal_until_the_user_ends_it(
