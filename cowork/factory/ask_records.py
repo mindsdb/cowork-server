@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from typing import Literal, Self, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
 from cowork.factory.linear_contracts import LinearCard
@@ -112,6 +112,26 @@ class ProposedPart(BaseModel):
     effort: str | None = None
 
 
+class StartOwnPicks(BaseModel):
+    """Which of a Start's picks the user made in the Start box. The picks themselves also hold the defaults the box
+    filled in, so their values can't say. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The harness, with Claude Code's sign-in.
+    harness: StrictBool
+    #: The model, which comes from its harness's menu, so it goes with ``harness``.
+    model: StrictBool
+    #: The effort, with Ultracode.
+    effort: StrictBool
+
+    @model_validator(mode="after")
+    def _a_model_names_its_harness(self) -> Self:
+        if self.model and not self.harness:
+            raise ValueError("a picked model goes with its harness")
+        return self
+
+
 class Proposal(BaseModel):
     #: The predecessor's immutable session ID on a coordinator replacement.
     replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -165,6 +185,11 @@ class Proposal(BaseModel):
     #: title. Its ``recommended_*`` fields then hold those picks in full, and ``harness``, ``model``, ``effort``
     #: and ``ultracode`` equal them. None for every other proposal. Mirrored in cowork's parseAskProposal.
     suggested_by: FlowAgent | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Which of this proposal's picks the user made in the Start box, on Plan's card while the coordinator prepares
+    #: the work item. The card keeps those over the kind's row and the coordinator's suggestion, and so does a
+    #: change of kind (``first_start.reopen_for_kind``). None where the user made none, and on every other proposal.
+    #: Mirrored in cowork's parseAskProposal.
+    own_picks: StartOwnPicks | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _effort_fits_the_harness(self) -> Self:
