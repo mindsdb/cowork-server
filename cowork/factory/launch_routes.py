@@ -31,6 +31,7 @@ from cowork.coding.skill_layers import BUNDLE_FILE, EXHAUSTED_ERRNOS, pinned_man
 from cowork.agent_warmup import request_agent_warmup
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox, require_single_user
 from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.ui_locale import UI_LOCALE_HEADER, normalize_ui_locale
 from cowork.factory.contract import (
     EXTRA_FOLDER_UNAVAILABLE,
@@ -94,7 +95,7 @@ from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, re
 from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest
 from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_session
 from cowork.factory.session_launches import LaunchSequenceError
-from cowork.factory.token_routes import LaunchSequence, RegistrationStore
+from cowork.factory.token_routes import LaunchSequence, RegistrationStore, require_registration_store
 from cowork.factory.work_items import WorkItemNotFound
 from cowork.schemas.responses import ResponsesRequest
 
@@ -459,7 +460,9 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
         raise _extra_folder_unavailable(unavailable) from None
 
 
-@router.post(factory_route(HOSTED_TAB_REOPEN_PATH), response_model=TrayReopenAnswer, responses={
+@router.post(factory_route(HOSTED_TAB_REOPEN_PATH), response_model=TrayReopenAnswer, dependencies=[
+    Depends(require_registration_store),
+], responses={
     404: {"description": "session_not_found, as the relaunch answers it"},
     409: {"description": (
         "reopen_unavailable: the send no longer waits for the writer's reopen, the user's Reopen recorded no go, "
@@ -474,10 +477,13 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
     412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
     503: {"description": "relaunch_late or mcp_shim_unavailable, as the relaunch answers them"},
 })
-def reopen_hosted_tab(session_id: SessionIdText, body: TrayReopenRequest, request: Request, db_uri: RegistrationStore,
+def reopen_hosted_tab(session_id: SessionIdText, body: TrayReopenRequest, request: Request,
                       background: BackgroundTasks, launch_seq: LaunchSequence = None) -> TrayReopenAnswer | Response:
     """Reopen an ended agent with a Proposed tray send's notes, on the go the user's Reopen recorded, and answer
     how to start its process and the send."""
+    # The address ``RegistrationStore`` gives, read from the settings it comes from: Snyk counts a route's parameter
+    # as request text, and the reopen's git and setup commands use rows read from this store.
+    db_uri = get_app_settings().database.uri
     try:
         return reopen(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
                       after_response=background.add_task, skill_paging=request.headers.get(SKILL_PAGING_HEADER) == "1")

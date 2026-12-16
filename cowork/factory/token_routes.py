@@ -35,6 +35,12 @@ def _registration_store(request: Request) -> str:
 
 
 RegistrationStore = Annotated[str, Depends(_registration_store)]
+
+
+def require_registration_store(db_uri: RegistrationStore) -> None:
+    """Refuse a request the bearer middleware never admitted, for a route that reads the store from the settings."""
+
+
 LaunchSequence = Annotated[int | None, Header(
     alias=LAUNCH_SEQ_HEADER, gt=0,
     description="The seq of this process's recorded session.launching event. Required after a relaunch.",
