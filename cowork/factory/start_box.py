@@ -22,7 +22,9 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import (
     open_proposal_from, record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction,
 )
-from cowork.factory.ask_records import Ask, Harness, Proposal, ask_from_row, harness_offers, proposal_of
+from cowork.factory.ask_records import (
+    Ask, Harness, OwnEffort, Proposal, StartOwnPicks, ask_from_row, harness_offers, proposal_of,
+)
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
     FIRST_AGENTS,
@@ -135,6 +137,10 @@ class FactoryStartRequest(BaseModel):
     #: reads it as false where the first agent isn't Plan (``waits_for_the_coordinator``). Left out at its
     #: default, so a retry from an older window still hashes to its stored digest.
     coordinator_prepares: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    #: Which of ``pick``'s picks the user made in the box, where Plan's card waits for the user's Start: the card
+    #: opens on them and keeps them over the coordinator's suggestion. None where the user made none. Only a Start
+    #: with ``coordinator_prepares`` sends it, since any other Start launches ``pick`` itself.
+    own_picks: StartOwnPicks | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def waits_for_the_coordinator(self) -> bool:
@@ -167,6 +173,12 @@ class FactoryStartRequest(BaseModel):
     def _note_base_names_a_todo(self) -> Self:
         if self.note_base_version is not None and self.work_item_id is None:
             raise ValueError("note_base_version goes with the work_item_id of the to-do whose note it names")
+        return self
+
+    @model_validator(mode="after")
+    def _own_picks_wait_on_a_card(self) -> Self:
+        if self.own_picks is not None and not self.coordinator_prepares:
+            raise ValueError("own_picks goes with a Start the coordinator prepares")
         return self
 
 
@@ -368,10 +380,18 @@ def _open_start(
     *, session: Session, item: WorkItem, ask_id: str, request: FactoryStartRequest, digest: str,
 ) -> tuple[AskRow, Proposal]:
     """Open the Start box's proposal on the opening the box displayed, or on the click's pick when the request
-    carries none, and keep that opening and the Library page it may update on the row."""
+    carries none or the card waits on picks the user made, and keep that opening and the Library page it may update on
+    the row."""
     opening = request.opening
-    proposal_pick = displayed_pick(opening.prefill.model_dump()) if opening else request.pick
-    proposal = first_proposal(item=item, pick=proposal_pick, update_page_id=request.update_page_id)
+    own_picks = request.own_picks if request.waits_for_the_coordinator else None
+    proposal_pick = request.pick if opening is None or own_picks is not None else displayed_pick(
+        opening.prefill.model_dump())
+    own_effort = OwnEffort(effort=request.pick.effort, ultracode=request.pick.ultracode) if (
+        own_picks is not None and own_picks.effort) else None
+    proposal = first_proposal(
+        item=item, pick=proposal_pick, update_page_id=request.update_page_id, own_picks=own_picks,
+        own_effort=own_effort,
+    )
     row = _open_proposal(
         session=session, ask_id=ask_id, owner=item.owner_user_id, project_id=item.project_id, proposal=proposal,
     )

@@ -64,12 +64,15 @@ CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_upda
 #: each of them that its twin lists, ``work_item_note_append`` included, as the twin test below checks, and the test
 #: below that lists each tool in a fresh interpreter holds their text to the registry.
 ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
-    # These work-item agents are Plan. They can propose a Linear ticket or an update and append to the note.
-    **{chat: ("linear_issue_create", "linear_issue_update", "work_item_note_append")
+    # These work-item agents are Plan. They can propose a Linear ticket or an update and append to the note. Every
+    # agent reads the project's pages and the other agents' notes and findings once the project shares them.
+    **{chat: ("linear_issue_create", "linear_issue_update", "work_item_note_append", "project_context",
+              "session_findings")
        for chat in ("claude_code", "claude_code_updater", "claude_code_ended")},
     # The coordinator proposes a change to a work item's card. The coordinator also stores its suggestion
     # for a work item or a to-do.
-    "claude_code_coordinator": ("work_item_propose", "work_item_note_append", "work_item_suggest"),
+    "claude_code_coordinator": ("work_item_propose", "work_item_note_append", "work_item_suggest", "project_context",
+                                "session_findings"),
 }
 #: The Anton chats with a launch that stays open, each with its Claude Code twin.
 LIVE_TWINS = {chat: twin for chat, twin in TWINS.items() if chat != "anton_ended"}

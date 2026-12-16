@@ -45,6 +45,7 @@ from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancella
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.shared_context import shared_context_instruction
 from cowork.factory.standards import STANDARDS_BEFORE_MEMORY_PRECEDENCE, launch_standards, with_standards
 from cowork.factory.start_box import go_item_closed
 from cowork.factory.starter_skills import launch_skills_instruction
@@ -536,6 +537,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             frame = agent_frame(item=item, flow_agent=pick.flow_agent, harness="anton", skill_slug=graph.agent_skill,
                                 skill_available=graph.agent_skill in names,
                                 part_label=checked_proposal.part_label if checked_proposal else None)
+            shared = shared_context_instruction(session=db, project_id=item.project_id)
             line = launch_skills_instruction(line=row.go_start_line, role=graph.agent_skill, work_kind=item.work_kind,
                                              flow_agent=pick.flow_agent, harness="anton", available_names=names)
             # The agent runs in this sidecar with its own environment, as a Codex engine session does, so its go
@@ -562,7 +564,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
         raise GoRefused(status_code=409, detail=issued)
     try:
         notifier_for(db_uri=db_uri).publish()
-        prompt = with_frame(frame, issued.start_line)
+        prompt = with_frame(frame, shared, issued.start_line)
         if len(workspace.folders) > 1:
             extra_folders = "\n".join(str(path) for path in workspace.folders[1:])
             prompt += f"\n\nAdditional repository worktrees:\n{extra_folders}"

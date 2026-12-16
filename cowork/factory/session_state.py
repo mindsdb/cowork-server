@@ -86,7 +86,8 @@ INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"}
 _TURN_STATES = frozenset({"working", "stopping", "needs_you", "limit_reached"})
 _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted": "task_deleted", "task_deleted": "task_deleted"}
 #: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
-#: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``).
+#: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``) until a part's hook or call waits
+#: on it, which its ``ask.returned`` says (``linear_writes._part_ask``).
 WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "reaches_people"})
 #: A harness's permission mode name, such as ``acceptEdits`` or ``read_only``.
 #: Anything else, a redacted or cut value included, leaves the row's mode as it was.
@@ -408,7 +409,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         return previous
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
-    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "trust_step")
+    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step")
     launch_fields = {key: event.data[key] for key in fields if key in event.data}
     if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
         launch_fields["name"] = event.session_id
@@ -426,10 +427,10 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     fresh = launch.relaunch == "start_again" or launch.trust_step
     # A trust step's exit leaves the row Stopped, though no agent ran in its
     # process, so the relaunch after it brings the agent back as a restore does.
-    # A Resume is the user's own go on a Stopped agent, so the agent leaves
-    # Stopped: it comes back at its prompt, and a later quit restores it.
+    # Resume and an approved Library follow-up bring the stopped agent back at its prompt.
+    tray_reopen = launch.relaunch == "reopen" and launch.reopen_send_id is not None
     stopped = (previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
-               and launch.relaunch != "resume")
+               and launch.relaunch != "resume" and not tray_reopen)
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.
@@ -543,7 +544,8 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         row = row.model_copy(update={"blocking_asks": outstanding, "idle_under_ask": between_turns})
         return _transition(row, "needs_you", "needs_you", event.at)
     if event.kind == "ask.returned":
-        # The tab never applied the sent answer, so it still asks and the agent waits again.
+        # The tab never applied the sent answer, so it still asks and the agent waits again, or a part's call waits on
+        # the sub-issues' card that opened ahead of it.
         opened_seq = data.get("opened_seq")
         if not isinstance(opened_seq, int) or opened_seq in outstanding:
             return row

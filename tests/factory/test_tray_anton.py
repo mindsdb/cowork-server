@@ -177,3 +177,16 @@ def test_a_live_turn_keeps_its_queue_and_a_human_question_holds_admission(handof
     assert library_api.get(url, params={"send_id": send_id}, headers=headers).json() == {"ready": False}
     assert library_api.post(url, json=body, headers=headers).status_code == 409
     assert _stored(uri, send_id).state == "next_step"
+
+
+def test_stop_after_queue_but_before_private_chat_admission(handoff, factory_home, library_api, monkeypatch):
+    send_id, headers, body = handoff
+    set_state(db_uri=factory_home.db_uri, state="stopped")
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("A user-stopped agent must await approval before the private chat starts")
+
+    monkeypatch.setattr(import_module("cowork.api.v1.endpoints.responses"), "_respond", unexpected)
+    refused = library_api.post(FACTORY_TRAY_ANTON_RESPONSE_PATH, headers=headers, json=body)
+    assert (refused.status_code, refused.json()["detail"]) == (409, "tray_handoff_changed")
+    assert _stored(factory_home.db_uri, send_id).state == "next_step"

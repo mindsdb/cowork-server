@@ -359,7 +359,8 @@ def test_start_work_says_what_to_do_after_each_answer_that_creates_no_ticket():
              "not now, the call returns ask_denied", "ask again only when the person asks for the ticket",
              "on no_answer, nothing was written", "say in the chat that the ticket still waits, end your turn, and call "
              "again when the person returns",
-             "on go_changed, nothing was written either", "read the work item again, then call again",
+             "on go_changed, nothing was written either", "when a message follows the code",
+             "tell them what it says, end your turn", "otherwise read the work item again, then call again",
              "on linear_failed, report linear's message, and call again when the person asks")
 
 
@@ -367,7 +368,7 @@ def test_a_plan_that_runs_again_creates_the_ticket_from_the_draft_the_person_alr
     body = prose("start-work")
     in_order(body[body.index("4. create the ticket."):], "when you run again, work_item_get already shows your sign_off "
              "answered with decision sign_off, and the work item has no linear issue", "write no new draft", "report create_ticket",
-             "linear_issue_create with that signed draft from work_item_get")
+             "linear_issue_create with the signed_draft from work_item_get")
 
 
 def test_start_work_puts_its_hand_off_remarks_on_the_resume_card_not_in_the_draft():

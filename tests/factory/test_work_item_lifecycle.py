@@ -69,7 +69,7 @@ def test_clean_close_and_group_undo(work_item_api, factory_home):
 
 
 @pytest.mark.parametrize("action", ["done", "drop"])
-async def test_closing_leaves_a_proposed_sends_go_open_for_undo(tray_store, monkeypatch, action):
+async def test_done_preserves_the_writers_go_and_drop_disables_it_until_undo(tray_store, monkeypatch, action):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, tray.OWNER)
     async with tray._client() as client:
         agent, page_id, send = await tray.proposed_send(client=client, store=tray_store)
@@ -83,7 +83,7 @@ async def test_closing_leaves_a_proposed_sends_go_open_for_undo(tray_store, monk
         assert result["closed" if action == "done" else "dropped"]
         assert ask_row(tray_store, reopen["ask_id"]).state == "open"
         (row,) = await tray.listed_sends(client=client, page_id=page_id)
-        assert row["reopen"] == {**reopen, "off": "work_item_closed"}
+        assert row["reopen"] == {**reopen, "off": "work_item_closed" if action == "drop" else None}
 
         undo = await client.post(f"{ROOT}/bulk/undo", headers=tray.START_HEADERS,
                                  json={"undo_token": result["undo_token"]})

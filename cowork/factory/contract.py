@@ -81,6 +81,12 @@ EngineWithdrawal = Literal[
     "Superseded by a newer request",
 ]
 
+#: The reason the sidecar closes a flow's last hand-off with, in the write that
+#: records it (``handoffs.finish_final_handoff``): the agent's closing note is
+#: on record and in History, and it waits on no one. Mirrored in cowork's
+#: src/shared/factory-contract.ts as FINAL_HANDOFF_WITHDRAWAL.
+FINAL_HANDOFF_WITHDRAWAL = "Work done"
+
 #: The backup sits beside the database as its file name plus this suffix, so
 #: ``cowork.db`` backs up to ``cowork.db.factory-backup``.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
@@ -325,6 +331,11 @@ WorktreesFolderRefusal = Literal[
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_PROJECT_LIBRARY_FOLDER_PATH = "/api/v1/factory/projects/{project_id}/library-folder"
 FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH + "/listing"
+
+#: A project's Shared context setting: GET reads it and PATCH saves it. The
+#: PATCH needs the window's proof and ``FACTORY_SIGNED_IN_HEADER``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_SHARED_CONTEXT_PATH = "/api/v1/factory/projects/{project_id}/shared-context"
 
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
@@ -1958,6 +1969,8 @@ RelaunchRefusal = Literal[
     # 409: a reopen returned the notes to the tray or could not check the page.
     "stale_passage",
     "page_check_failed",
+    # 409: a detached checkout required by the writer of a completed item is unavailable.
+    "checkout_unavailable",
 ]
 
 

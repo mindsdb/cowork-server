@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from typing import Literal, Self, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
 from cowork.factory.linear_contracts import LinearCard, LinearWriteKind
@@ -121,6 +121,38 @@ class ProposedPart(BaseModel):
     effort: str | None = None
 
 
+class StartOwnPicks(BaseModel):
+    """Which of a Start's picks the user made in the Start box. The picks themselves also hold the defaults the box
+    filled in, so their values can't say. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The harness, with Claude Code's sign-in.
+    harness: StrictBool
+    #: The model, which comes from its harness's menu, so it goes with ``harness``.
+    model: StrictBool
+    #: The effort, with Ultracode.
+    effort: StrictBool
+
+    @model_validator(mode="after")
+    def _a_model_names_its_harness(self) -> Self:
+        if self.model and not self.harness:
+            raise ValueError("a picked model goes with its harness")
+        if not (self.harness or self.effort):
+            raise ValueError("own_picks names at least one pick; leave it out when the user made none")
+        return self
+
+
+class OwnEffort(BaseModel):
+    """The effort and Ultracode the user picked in the Start box. Each change of kind lays them over the new row where
+    it can take them, so a row that can't doesn't lose them for the next kind (``first_start._proposal_on_row``)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    effort: ReasoningEffort | None
+    ultracode: StrictBool
+
+
 class Proposal(BaseModel):
     #: The predecessor's immutable session ID on a coordinator replacement.
     replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -174,6 +206,16 @@ class Proposal(BaseModel):
     #: title. Its ``recommended_*`` fields then hold those picks in full, and ``harness``, ``model``, ``effort``
     #: and ``ultracode`` equal them. None for every other proposal. Mirrored in cowork's parseAskProposal.
     suggested_by: FlowAgent | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Which of this proposal's picks the user made in the Start box, on a Draft's first start while the coordinator
+    #: prepares the work item: Plan's card, or PR review's once the kind changes to it. The card keeps those over the
+    #: kind's row and the coordinator's suggestion, and so does a change of kind (``first_start.reopen_for_kind``).
+    #: None where none of this proposal's picks is the user's, and on every other proposal. Mirrored in cowork's
+    #: parseAskProposal.
+    own_picks: StartOwnPicks | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The effort and Ultracode the user picked in the Start box, on the same proposals as ``own_picks``. They stay
+    #: where the kind's row can't take them, so a later kind may take them again. The sidecar's own: the window reads
+    #: ``own_picks``.
+    own_effort: OwnEffort | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _effort_fits_the_harness(self) -> Self:

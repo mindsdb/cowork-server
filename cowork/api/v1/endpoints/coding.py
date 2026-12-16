@@ -579,7 +579,10 @@ def clone_project_resource(body: RepositoryClone, integrations: IntegrationsDep)
     """Clone a repository the user named into a new folder inside the one they
     picked, and answer the checkout's row. A repository picked from a GitHub
     account clones through that account, whether or not a Project holds it.
-    For a typed URL, Git uses the person's own sign-in."""
+    For a typed URL, Git uses the person's own sign-in. When the new folder is
+    already a checkout of the same repository, the route answers its row, and
+    ``update_existing`` first fast-forwards its default branch from
+    ``origin`` (CodeProjectService._update_checkout)."""
     credentials = None
     if body.connector_name:
         credentials = _call(

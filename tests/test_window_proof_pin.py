@@ -275,6 +275,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "list a Library folder's new Markdown files as source pages, recorded as outside versions rather than the"
         " person's, so a file an agent dropped there reaches every agent in the project as source material"
     ),
+    ("/api/v1/factory/projects/{project_id}/shared-context", ("PATCH",)): (
+        "open the Project's pages and each agent's note and findings to every agent in the Project"
+    ),
     ("/api/v1/factory/work-items/{work_item_id}/first-start", ("GET",)): "read the signed-in window’s current first-agent approval and session",
     ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
     ("/api/v1/search/factory", ("GET",)): "search the signed-in user’s work and agent correspondence across projects",
@@ -465,7 +468,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/coding/project-resources/clone", ("POST",)): (
         "clone any repository into a new folder anywhere on this computer, with the person's own Git sign-in "
-        "or a GitHub account they connected, including copying any local repository"
+        "or a GitHub account they connected, including copying any local repository, or fast-forward a clean "
+        "checkout of that repository already there"
     ),
     ("/api/v1/coding/project-resources/clone/{clone_id}/stop", ("POST",)): "stop a clone the window started",
     ("/api/v1/coding/workspace/initialize-git", ("POST",)): "make any folder on this computer a Git repository",

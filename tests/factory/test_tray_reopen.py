@@ -16,7 +16,10 @@ import pytest
 from cowork import app_secret
 from cowork.factory import events as ev
 from cowork.factory.contract import (
+    FACTORY_LIBRARY_THREADS_PATH,
     FACTORY_SIGNED_IN_HEADER,
+    FACTORY_WORK_ITEMS_PATH,
+    STOP_NOW_PATH,
     FACTORY_TRAY_COORDINATOR_PATH,
     FACTORY_TRAY_NOTES_PATH,
     FACTORY_TRAY_REOPEN_PATH,
@@ -138,6 +141,86 @@ def record_go(*, store: Store, ask_id: str) -> None:
         ask = db.get(AskRow, ask_id)
         ask.state, ask.decision, ask.go_by, ask.go_recorded_at = "answered", "reopen", "click", datetime.now(UTC)
         db.add(ask)
+
+
+@pytest.mark.parametrize("quitting,cleanup_delayed", [(False, False), (True, True)],
+                         ids=["closed-tab", "quit-receipt-and-late-cleanup"])
+async def test_closed_claude_writer_answers_on_its_passage(
+    store, monkeypatch, quitting, cleanup_delayed,
+):
+    from cowork.coding.skill_layers import pinned_manifest
+    from cowork.factory import work_item_lifecycle as lifecycle
+    from cowork.factory.launches import hosted_skill_runtime
+    from cowork.factory.work_item_cleanup import CleanupResult
+    from cowork.factory.work_items import get_work_item
+
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        page = write_page(
+            db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id, session_id=agent.session_id,
+            flow_agent="start_work", harness="claude_code", work_item_id=store.work_item_id, kind="findings",
+            title="Clock test", markdown=FIRST, base_version=None,
+        )
+        url = f"{FACTORY_WORK_ITEMS_PATH}/{store.work_item_id}/done"
+        checked = await client.post(url, headers=START_HEADERS, json={})
+        assert checked.status_code == 200 and checked.json()["needs_confirm"]
+        with monkeypatch.context() as patch:
+            if cleanup_delayed:
+                patch.setattr(lifecycle, "apply_item", lambda *, confirmed, **_: CleanupResult(status="held", remaining=confirmed))
+            closed = await client.post(url, headers=START_HEADERS, json={
+                "confirm": True, "confirmation_token": checked.json()["confirmation_token"],
+            })
+        assert closed.status_code == 200 and closed.json()["closed"]
+        selected = {"session_id": agent.session_id, "close_work_item_id": store.work_item_id}
+        stopped = await client.post(STOP_NOW_PATH, headers=seq_headers(seq=agent.launch_seq), json=selected)
+        assert stopped.status_code == 200 and _row(store=store, session_id=agent.session_id).projection["state"] == "stopped"
+        await exited(client=client, agent=agent, quitting=quitting)
+
+        snapshot = hosted_skill_runtime().snapshots / agent.session_id
+        assert snapshot.exists() == cleanup_delayed
+        added = await add_note(client=client, page_id=page.page_id)
+        sent = await send_notes(client=client, page_id=page.page_id, notes=[added])
+        assert sent.status_code == 200, sent.text
+        answer = sent.json()
+        assert answer["delivered"] == "proposed" and answer["reopen"]["off"] is None
+        before = len(launches_of(store))
+        refused = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq, send_id=answer["send_id"])
+        assert refused.status_code == 409 and len(launches_of(store)) == before
+        preview = await client.get(SESSION_RESUME_PATH.format(session_id=agent.session_id),
+                                   params={"reopen": "true"}, headers=START_HEADERS)
+        assert preview.status_code == 200 and preview.json()["agent"]["harness_session_id"] == agent.conversation
+        if quitting:
+            marked = await report_missing(client=client, session_id=agent.session_id, launch_seq=agent.launch_seq,
+                                          conversation=agent.conversation)
+            assert marked.status_code == 204, marked.text
+            (row,) = await listed_sends(client=client, page_id=page.page_id)
+            assert row["reopen"]["off"] == "transcript_missing"
+
+        # Desktop checked the original transcript and now records the go for exactly this send.
+        seq = await reopened_with_go(client=client, store=store, agent=agent, answer=answer)
+        assert _row(store=store, session_id=agent.session_id).projection["state"] == "idle"
+        assert len(launches_of(store)) == before + 1
+        again = await reopen_writer(client=client, session_id=agent.session_id, seq=seq, send_id=answer["send_id"])
+        assert again.status_code == 409 and len(launches_of(store)) == before + 1
+        old_stop = await client.post(STOP_NOW_PATH, headers=seq_headers(seq=agent.launch_seq), json=selected)
+        assert old_stop.status_code == 412
+        lifecycle.retry_cleanup(db_uri=store.db_uri, owner=OWNER, work_item_id=store.work_item_id)
+        bundle, _ = pinned_manifest(snapshot, launches_of(store)[-1].skill_bundle_digest)
+        assert bundle.skills
+
+        message = "".join(part["text"] for part in _send(store=store, send_id=answer["send_id"]).parts)
+        capability = hook_capability(db_uri=store.db_uri, seq=seq, session_id=agent.session_id)
+        hook(capability=capability, kind="UserPromptSubmit", prompt=message, prompt_id="clock", session_id=agent.conversation)
+        hook(capability=capability, kind="Stop", last_assistant_message="The clock is UTC.", session_id=agent.conversation)
+        threads = await client.get(FACTORY_LIBRARY_THREADS_PATH.format(page_id=page.page_id), headers=TRAY)
+        assert threads.status_code == 200
+        (thread,) = threads.json()
+        assert thread["anchor"] == added["anchor"]
+        reply = thread["entries"][-1]
+        assert (reply["author"], reply["text"], reply["send_id"]) == (answer["agent_name"], "The clock is UTC.", answer["send_id"])
+        item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
+        closed_at = datetime.fromisoformat(closed.json()["results"][0]["finished_at"])
+        assert (item.state, item.outcome, item.finished_at) == ("done", "accepted", closed_at)
 
 
 async def test_a_send_to_an_ended_writer_waits_proposed_on_its_own_reopen_go(store):

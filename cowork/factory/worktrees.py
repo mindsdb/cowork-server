@@ -869,6 +869,25 @@ def _at_revision(*, row: FactoryWorktree, path: Path) -> bool:
             and git.run(path, "symbolic-ref", "--quiet", "HEAD", check=False).returncode == 1)
 
 
+def followup_folder_available(*, row: FactoryWorktree) -> bool:
+    """Recheck a recorded reader checkout before a Library follow-up, after releasing the database snapshot."""
+    if row.removed_at is not None:
+        return False
+    path = Path(row.path)
+    try:
+        if not path.is_dir():
+            return False
+        if row.kind == "project_folder":
+            return True
+        name = row.resource_id if row.kind == "worktree" else PRIVATE_FOLDER_NAME
+        if name is None:
+            return False
+        expected = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{name}")
+        return path.resolve() == expected and (row.kind != "worktree" or _at_revision(row=row, path=expected))
+    except (WorktreeRefused, WorkspaceError, OSError, ValueError):
+        return False
+
+
 def reader_left_revision(*, session: Session, owner: str, session_id: str) -> bool:
     """Whether one of a reader's detached checkouts now holds another revision or a branch. A checkout Git can't
     read here is left to ``checkout_gone`` when its folder is gone, and to the turn's own check otherwise."""

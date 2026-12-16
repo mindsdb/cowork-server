@@ -88,6 +88,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_page_answer_in_transaction
 from cowork.factory.session_launches import active_agent_launch_in_transaction
 from cowork.factory.session_rows import agents_row_name
+from cowork.factory.shared_context import SHARED_PAGE_KINDS, shared_context_enabled
 from cowork.factory.source_page_body import inline_text
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
 from cowork.factory.watched_files import (
@@ -388,7 +389,14 @@ def _project_page(*, session: Session, owner_user_id: str, project_id: str, kind
     ).order_by(col(LibraryPageRow.created_at), LibraryPageRow.page_id)).first()
 
 
-def _is_current_coordinator(*, session: Session, owner_user_id: str, project_id: str, session_id: str) -> bool:
+def project_page_ids(*, session: Session, owner_user_id: str, project_id: str, kinds: Sequence[str]) -> dict[str, str]:
+    """The id of the project's page of each of ``kinds`` it has (``_project_page``), by kind."""
+    pages = {kind: _project_page(session=session, owner_user_id=owner_user_id, project_id=project_id, kind=kind)
+             for kind in kinds}
+    return {kind: page.page_id for kind, page in pages.items() if page is not None}
+
+
+def is_current_coordinator(*, session: Session, owner_user_id: str, project_id: str, session_id: str) -> bool:
     """Whether ``session_id`` is the project's current coordinator: the session of its newest open coordinator
     launch. Only that session reads and writes the project's Context, State and Log."""
     current = active_agent_launch_in_transaction(
@@ -1899,7 +1907,7 @@ def _write_project_page(
     entry = " ".join(markdown.split()) if kind == "log" else None
     with write_transaction(db_uri=db_uri) as session:
         # Who writes comes first, so any other session gets not_your_page whatever it sent.
-        if not _is_current_coordinator(
+        if not is_current_coordinator(
             session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
         ):
             raise LibraryError("not_your_page")
@@ -2339,7 +2347,10 @@ def get_agent_page(
     a source page for the project's agents to read; ``library_read`` marks its
     text as data. The project's coordinator also reads any work item's
     description in its project, and the project's current coordinator reads
-    the project's README, Context, State, Log and listed findings pages."""
+    the project's README, Context, State, Log and listed findings pages.
+    While the project's Shared context is on, every agent reads the README,
+    Context and State. The query that selects the page reads the setting, so
+    a page it opened is gone once the setting is off."""
     note_item = select(FactoryWorkItemRow.id).where(
         FactoryWorkItemRow.owner_user_id == owner_user_id, FactoryWorkItemRow.project_id == project_id,
         FactoryWorkItemRow.notes_page_id == LibraryPageRow.page_id,
@@ -2353,10 +2364,11 @@ def get_agent_page(
     readable_pages = [
         LibraryPageRow.writer_session_id == session_id, and_(LibraryPageRow.kind == "note", note_item.exists()),
         LibraryPageRow.kind == "source",
+        and_(col(LibraryPageRow.kind).in_(SHARED_PAGE_KINDS), shared_context_enabled(project_id=project_id)),
     ]
     if coordinator:
         with read_transaction(db_uri=db_uri) as session:
-            current = _is_current_coordinator(
+            current = is_current_coordinator(
                 session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
             )
         if current:
@@ -2386,7 +2398,7 @@ def get_project_page(
     current coordinator gets ``invalid_argument`` for a kind other than the
     project's four pages."""
     with read_transaction(db_uri=db_uri) as session:
-        if not _is_current_coordinator(
+        if not is_current_coordinator(
             session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
         ):
             raise LibraryError("not_found")

@@ -245,7 +245,7 @@ def test_the_tray_literals_and_bodies():
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
         "removed_by_user", "restarted", "switched_accounts",
         "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
-        "turn_error", "writer_ended", "reopen_unconfirmed",
+        "turn_error", "writer_ended", "reopen_unconfirmed", "checkout_unavailable",
     )
     assert get_args(tray_contracts.TrayAttentionReason) == (
         "typed_not_sent", "queued_too_long", "tab_gone", "writer_stopped", "writer_interrupted", "writer_failed",
@@ -267,7 +267,7 @@ def test_the_tray_literals_and_bodies():
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
         "send_not_retryable", "work_item_not_found", "reopen_unavailable", "go_used", "branch_not_held",
-        "skill_unavailable", "team_sources_unreadable",
+        "skill_unavailable", "team_sources_unreadable", "checkout_unavailable",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -281,7 +281,7 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayReopenGo) == ("open", "recorded", "used")
     assert get_args(tray_contracts.TrayReopenOff) == (
         "work_item_closed", "task_deleted", "chat_deleted", "coordinator_replaced", "conversation_unknown",
-        "transcript_missing", "branch_folder_removed", "branch_held",
+        "transcript_missing", "branch_folder_removed", "branch_held", "checkout_unavailable",
     )
     assert list(tray_contracts.TrayReopen.model_fields) == ["ask_id", "opened_seq", "go", "off", "held_by"]
     assert list(tray_contracts.TrayReopenGoAnswer.model_fields) == ["decision", "opened_seq"]
@@ -317,7 +317,9 @@ def test_the_tray_literals_and_bodies():
     ]
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["coordinator", "notes", "returned", "writer"]
-    assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id", "state"]
+    assert sorted(tray_contracts.TrayWriter.model_fields) == [
+        "agent_name", "closed_item_reopen", "harness", "session_id", "state",
+    ]
     assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "note_count", "reason", "returned_at", "send_id"]
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
@@ -1111,6 +1113,7 @@ def test_the_relaunch_routes_and_values():
         "extra_folder_unavailable", "mindshub_cost_records_pending",
         "skill_unavailable", "skill_missing", "skill_cycle", "skill_files_unsupported", "skill_paging_required",
         "team_sources_unreadable", "reopen_unavailable", "go_used", "stale_passage", "page_check_failed",
+        "checkout_unavailable",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -1556,6 +1559,7 @@ def test_the_linear_write_values_the_window_reads():
     """The names the window mirrors for a Linear ask outside its card: the New lines, the close check's field and the
     work item's."""
     from cowork.factory.inbox_new import NewLineCode
+    from cowork.factory.lifecycle_contracts import OpenAsk
     from cowork.factory.linear_contracts import LinearWriteKind
     from cowork.factory.session_end import CloseCheckAsk
 
@@ -1564,13 +1568,17 @@ def test_the_linear_write_values_the_window_reads():
         f"ask.linear_{kind}" for kind in get_args(LinearWriteKind)
     ]
     assert CloseCheckAsk.model_fields["linear_kind"].annotation == LinearWriteKind | None
+    assert OpenAsk.model_fields["linear_kind"].annotation == LinearWriteKind | None
     takes_ticket = schemas.SnapshotWorkItem.model_fields["takes_linear_ticket"]
     assert takes_ticket.annotation is bool and takes_ticket.is_required()
+    assert list(schemas.StartSignOff.model_fields) == ["session_id", "linear_ticket_due"]
+    assert schemas.SnapshotWorkItem.model_fields["start_sign_off"].is_required()
 
 
 def test_the_coordinator_prepares_new_work_values():
     """The names the window mirrors for the coordinator's preparation of new work: Start's field and its refusal,
-    the model menu's route and body, the suggestion's shape and the API marker."""
+    the model menu's route and body, the suggestion's shape, the user's own picks and the API markers."""
+    from cowork.factory.ask_records import Proposal, StartOwnPicks
     from cowork.factory.coordinator_suggestions import CoordinatorSuggestion
     from cowork.factory.model_menu import MODEL_MENU_MAX_MODELS, FactoryModelMenu, ModelMenuEntry
     from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
@@ -1582,8 +1590,11 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(ModelMenuEntry.model_fields) == ["id", "efforts"]
     assert MODEL_MENU_MAX_MODELS == 200
     assert contract.NO_COORDINATOR == "no_coordinator"
-    assert list(FactoryStartRequest.model_fields)[-1] == "coordinator_prepares"
+    assert list(FactoryStartRequest.model_fields)[-2:] == ["coordinator_prepares", "own_picks"]
     assert FactoryStartRequest.model_fields["coordinator_prepares"].default is False
+    assert FactoryStartRequest.model_fields["own_picks"].default is None
+    assert list(StartOwnPicks.model_fields) == ["harness", "model", "effort"]
+    assert Proposal.model_fields["own_picks"].default is None
     assert list(CoordinatorSuggestion.model_fields) == [
         "work_kind", "model", "depth", "reason", "coordinator_name", "stored_at",
     ]
@@ -1596,3 +1607,4 @@ def test_the_coordinator_prepares_new_work_values():
         "to-dos carry suggestion, Start takes coordinator_prepares, and the send queue takes the coordinator_prepare "
         "and coordinator_suggest lines.\n"
     )
+    assert "start-own-picks" in factory_api_markers()

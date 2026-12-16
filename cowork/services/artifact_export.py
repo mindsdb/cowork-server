@@ -38,6 +38,7 @@ from cowork.schemas.artifact_export import (
     HTML_SOURCES,
     MARKDOWN_SOURCES,
     MAX_TITLE_LENGTH,
+    DeckExportFormat,
     ExportFormat,
     ExportPdfSettings,
     ExportResult,
@@ -173,11 +174,29 @@ class ExportSource:
 
     source_name: str
     is_backend: bool
+    is_deck: bool = False
 
 
 def is_backend_type(artifact_type: object) -> bool:
     """Whether metadata's ``type`` names a full-stack app, which never exports."""
     return str(artifact_type or "").startswith("fullstack-")
+
+
+def metadata_is_deck(metadata: ArtifactMetadata) -> bool:
+    """Whether metadata marks the artifact a slide deck that deck exports apply to."""
+    return metadata.presentation and not is_backend_type(metadata.type)
+
+
+def deck_export_formats(*, source: ExportSource, can_edit: bool) -> list[DeckExportFormat]:
+    """A slide deck's own exports, in menu order, independent of org export.
+
+    PDF prints the page the viewer already shows, so anyone who can preview
+    it gets it. PowerPoint and Google Slides run a turn in the deck's task,
+    which only someone who can edit may start.
+    """
+    if not source.is_deck or source.is_backend:
+        return []
+    return ["pdf", "pptx", "google-slides"] if can_edit else ["pdf"]
 
 
 def export_formats(
@@ -279,6 +298,7 @@ def primary_export_source(*, folder: Path, metadata: ArtifactMetadata) -> Export
     return ExportSource(
         source_name="/".join(parts or ()),
         is_backend=is_backend_type(metadata.type),
+        is_deck=metadata_is_deck(metadata),
     )
 
 
@@ -303,6 +323,7 @@ def card_export_source(card: ArtifactCard) -> ExportSource:
     return ExportSource(
         source_name="/".join(relative.parts),
         is_backend=is_backend_type(card.type),
+        is_deck=bool(card.presentation) and not is_backend_type(card.type),
     )
 
 
