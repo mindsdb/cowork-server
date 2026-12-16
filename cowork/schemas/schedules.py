@@ -127,6 +127,8 @@ class AttemptOutcome(str, Enum):
     # automatic continuations) with nobody there to say "keep going".
     stopped_at_limit = "stopped_at_limit"
     waiting_for_user = "waiting_for_user"
+    # The assistant declined some or all of the request without asking for input.
+    task_refused = "task_refused"
     # The turn ended on its own, but a change it asked approval for was
     # refused: nobody approved it while the run waited, so it wasn't made.
     writes_refused = "writes_refused"

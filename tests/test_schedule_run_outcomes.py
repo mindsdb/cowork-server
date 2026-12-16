@@ -179,6 +179,18 @@ async def test_a_turn_that_stops_at_a_limit_is_not_a_success(schedule_id, turns,
     assert (schedule.consecutive_failures, schedule.auto_paused_at) == (1, None)
 
 
+async def test_declined_task_is_neither_success_nor_waiting(schedule_id, turns):
+    turns.ending.stopped_by = "task_refused"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+    assert (run.status, run.outcome) == (RunStatus.failed, AttemptOutcome.task_refused)
+    assert "declined" in run.error
+    assert str(run.conversation_id) == turns.started[0]
+    assert _schedule(schedule_id).consecutive_failures == 1
+    assert _poll(schedule_id) == []
+
+
 async def test_run_waiting_for_an_answer_keeps_its_conversation(schedule_id, turns):
     from cowork.models.notice import Notice
     from sqlmodel import select

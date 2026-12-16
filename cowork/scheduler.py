@@ -498,6 +498,11 @@ def _classify(evidence: _TurnEvidence) -> _AttemptEnd:
         limit_error = _LIMIT_ERRORS.get(evidence.stopped_by or "")
         if limit_error:
             return _AttemptEnd(outcome=AttemptOutcome.stopped_at_limit, error=limit_error)
+        if evidence.stopped_by == "task_refused":
+            return _AttemptEnd(
+                outcome=AttemptOutcome.task_refused,
+                error="The assistant declined some or all of this task. Open the conversation for details.",
+            )
         if evidence.stopped_by == "question_unanswered":
             return _AttemptEnd(
                 outcome=AttemptOutcome.waiting_for_user,
@@ -1226,6 +1231,7 @@ async def _execute_schedule(
                             AttemptOutcome.interrupted,
                             AttemptOutcome.stopped_at_limit,
                             AttemptOutcome.writes_refused,
+                            AttemptOutcome.task_refused,
                             AttemptOutcome.connector_blocked,
                         }
                         and not shutdown_interrupted
