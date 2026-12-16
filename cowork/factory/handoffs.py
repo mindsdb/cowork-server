@@ -1,5 +1,6 @@
 """Work-item progress and the asks that hand control from one Factory agent to the next."""
 
+import re
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal, NamedTuple, get_args
@@ -9,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
+from cowork.coding.redaction import MAX_REDACTION_INPUT_CHARS, REDACTED, redact_text
 from cowork.factory.ask_answers import prepare_opening
 from cowork.factory.ask_broker import (
     finish_in_transaction, pending_start_draft, record_opening_in_transaction, reopen_launch_ask,
@@ -20,6 +22,7 @@ from cowork.factory.contract import (
     DRAFT_PR_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason, ModelId, StartHarness,
 )
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, SessionEnded
+from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
@@ -318,8 +321,16 @@ def outstanding_handoff(*, session: Session, item: WorkItem, subject_session_id:
     ).limit(1)).first()
 
 
-def _report_written(*, session: Session, item: WorkItem, subject_session_id: str) -> bool:
-    """Whether the subject wrote a page on the work item, or saved a version of the page it was started to update."""
+def _report_written(*, session: Session, item: WorkItem, subject_session_id: str, draft: str = "") -> bool:
+    """Whether the subject wrote its report: a page on the work item, or a version of the page it was started to
+    update. Start work's report is its ticket draft, which no page holds until the person signs it off, so a Start
+    work subject wrote its report once it submitted a draft: ``draft``, the one its sign-off submits now, or the draft
+    an earlier sign-off of its holds, whether the person signed it off, sent it back or never answered it."""
+    if item.flow_step == "start_work" and (draft or session.exec(select(AskRow.ask_id).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        AskRow.session_id == subject_session_id, AskRow.kind == "sign_off", AskRow.summary != "",
+    ).limit(1)).first() is not None):
+        return True
     if session.exec(select(LibraryPageRow.page_id).where(
         LibraryPageRow.owner_user_id == item.owner_user_id, LibraryPageRow.project_id == item.project_id,
         LibraryPageRow.work_item_id == item.id, LibraryPageRow.writer_session_id == subject_session_id,
@@ -547,7 +558,10 @@ def _open(
             session_id=subject_session_id, work_item_id=item.id, harness=launch.harness, summary=summary,
             proposal=proposal, answerable_in=["inbox", "tab"],
             handoff=Handoff(kind=kind, flow_agent=item.flow_step, redo_of=redo_of, report_digest=report_digest,
-                            report_written=_report_written(session=session, item=item, subject_session_id=subject_session_id),
+                            report_written=_report_written(
+                                session=session, item=item, subject_session_id=subject_session_id,
+                                draft=summary if kind == "sign_off" else "",
+                            ),
                             suggested=kept),
         ),
     )
@@ -907,6 +921,7 @@ def _submit(
             existing.summary = update.summary
             handoff = Handoff.model_validate(existing.handoff).model_copy(update={"report_written": _report_written(
                 session=session, item=item, subject_session_id=session_id,
+                draft=existing.summary if kind == "sign_off" else "",
             )})
             if sign_off_digest:
                 handoff = handoff.model_copy(update={"report_digest": sign_off_digest})
@@ -955,6 +970,57 @@ def _record_findings(
     return record.findings
 
 
+#: The name before a value that redaction replaced, read in the text before the redaction marker on its line: the
+#: last name there, such as ``password``, ``API_KEY`` or ``X-Cowork-Hook-Token``, with the separator, the quotes and
+#: any auth scheme that may stand between it and the marker.
+_NAME_BEFORE_VALUE = re.compile(r"([\w.-]+)[\"'\s>]*[:=]?[\"'\s]*(?:(?:bearer|basic|token)\s+)?\Z", re.IGNORECASE)
+#: How much of a line's end ``_NAME_BEFORE_VALUE`` reads, so a long line costs no more than a short one.
+_NAME_WINDOW_CHARS = 256
+
+
+def _name_before_value(text: str) -> str | None:
+    match = _NAME_BEFORE_VALUE.search(text[-_NAME_WINDOW_CHARS:])
+    return match.group(1) if match else None
+
+
+def _first_redacted_line(*, draft: str) -> tuple[int, str | None] | None:
+    """The first line of ``draft`` that redaction changes, counted from 1 as the window counts lines
+    (``page_lines``), and the name before the first value redaction replaced there, or None when redaction changes
+    no line. A value on the line after its name takes the name from the line before. Both sides are read within the
+    redactor's input limit, so its own cut changes no line."""
+    text = draft[:MAX_REDACTION_INPUT_CHARS]
+    shown = page_lines(redact_text(text))
+    for number, line in enumerate(page_lines(text), start=1):
+        redacted = shown[number - 1] if number <= len(shown) else ""
+        if redacted == line:
+            continue
+        marker = redacted.find(REDACTED)
+        while marker >= 0 and line.startswith(REDACTED, marker):
+            marker = redacted.find(REDACTED, marker + len(REDACTED))
+        name = _name_before_value(redacted[:marker]) if marker >= 0 else None
+        if name is None and marker >= 0 and number > 1:
+            name = _name_before_value(shown[number - 2])
+        return number, name
+    return None
+
+
+def draft_refusal_hint(*, draft: str) -> str:
+    """What ``draft_not_shown_in_full`` tells Start work about ``draft``: the draft's bound and the rule on
+    credential-shaped text, the draft's length when it passes the bound, and the first line that redaction changes,
+    by its number and the name before the value. The hint never holds a value, which the person's card would hide."""
+    hint = (f"Keep the draft within {START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or "
+            "name=value text out of it.")
+    if len(draft) > START_DRAFT_MAX_CHARS:
+        hint += f" This draft holds {len(draft):,} characters."
+    changed = _first_redacted_line(draft=draft)
+    if changed is not None:
+        number, name = changed
+        after = f" after `{name}`" if name else ""
+        hint += (f" Line {number} holds credential-shaped text{after}, which the sign-off would hide. Rephrase that "
+                 "line so no value follows a name.")
+    return hint
+
+
 def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> dict:
     if scope.work_item_id is None:
         raise HandoffError("wrong_agent")
@@ -990,10 +1056,7 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
             # description (``handoff_answers``), so a draft the ask cut or redacted opens no sign-off.
             ask = db.get(AskRow, result["gate_ask_id"])
             if ask.summary != args.summary:
-                raise HandoffError("draft_not_shown_in_full", hint=(
-                    f"Keep the draft within {START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped "
-                    "name: value or name=value text out of it."
-                ))
+                raise HandoffError("draft_not_shown_in_full", hint=draft_refusal_hint(draft=args.summary))
     # A late agent summary enriches the window's existing opening without a second ask.opened event.
     if notification == "refresh":
         notifier_for(db_uri=scope.db_uri).publish_state_change()
@@ -1029,26 +1092,59 @@ def read_sent_back_draft(*, db_uri: str, item: WorkItem) -> SentBackDraft | None
     with their note, or the draft they never answered before its agent ended, with no note. Neither draft is in any
     page, so this is where that agent reads it.
 
-    It is the summary of the work item's newest Start work sign-off that the person answered, or that closed
-    unanswered with a draft in it. End agent closes a waiting draft that way (``agent_ended``), and so does closing
-    the work item, while an end the person did not choose leaves the draft open for their answer
-    (``ask_broker.pending_start_draft``). A later draft of either kind replaces an earlier one. A sign-off that
-    closed unanswered with no draft replaces nothing. A draft the person signed off is in the description, so that
-    answer carries nothing and ends the carrying of any draft before it."""
+    It is the summary of the work item's newest Start work sign-off with a draft in it that the person answered, or
+    that closed unanswered. End agent closes a waiting draft that way (``agent_ended``), and so does marking the work
+    item Done (``work_item_lifecycle``). Drop leaves the draft open, so Reopen finds it still waiting for the
+    person's answer, and an end the person did not choose leaves it open too (``ask_broker.pending_start_draft``). A
+    later draft of either kind replaces an earlier one. A sign-off with no draft in it, as one the person opened by
+    hand, replaces nothing, whether it closed unanswered or the person sent it back. A draft the person signed off
+    is in the description, so that answer carries nothing and ends the carrying of any draft before it."""
     with read_transaction(db_uri=db_uri) as db:
         newest = db.exec(select(AskRow).where(
             AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
             AskRow.work_item_id == item.id, AskRow.kind == "sign_off",
             col(AskRow.handoff)["flow_agent"].as_string() == "start_work",
-            (AskRow.state == "answered") | ((AskRow.state == "withdrawn") & (AskRow.summary != "")),
+            col(AskRow.state).in_(("answered", "withdrawn")), AskRow.summary != "",
         ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
-        if newest is None or not newest.summary:
+        if newest is None:
             return None
         if newest.state == "withdrawn":
             return SentBackDraft(draft=newest.summary, note=None)
         if newest.decision != "send_back":
             return None
         return SentBackDraft(draft=newest.summary, note=Handoff.model_validate(newest.handoff).note)
+
+
+class SignedDraft(BaseModel):
+    """The Start work draft the person signed off last, read from its answered sign-off."""
+
+    #: The draft as its sign-off showed it to the person, whole.
+    draft: str
+
+
+def signed_draft_in_transaction(*, session: Session, item: WorkItem, excluding: str | None = None) -> SignedDraft | None:
+    """The draft of the work item's newest Start work sign-off that the person signed off, leaving out the ask
+    ``excluding`` names, in the caller's transaction, or None before any Sign off. Each such sign-off holds a draft,
+    since Sign off refuses one with none (``draft_required``), and its Sign off added that draft to the description
+    (``handoff_answers``)."""
+    query = select(AskRow).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
+        AskRow.work_item_id == item.id, AskRow.kind == "sign_off",
+        col(AskRow.handoff)["flow_agent"].as_string() == "start_work",
+        AskRow.state == "answered", AskRow.decision == "sign_off", AskRow.summary != "",
+    )
+    if excluding is not None:
+        query = query.where(AskRow.ask_id != excluding)
+    signed = session.exec(query.order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+    return None if signed is None else SignedDraft(draft=signed.summary)
+
+
+def read_signed_draft(*, db_uri: str, item: WorkItem) -> SignedDraft | None:
+    """The Start work draft the person signed off last on ``item`` (``signed_draft_in_transaction``). The
+    description may read as untrusted reference data after an outside edit, and the person's signed ticket is
+    their own word, so an agent reads it here unmarked."""
+    with read_transaction(db_uri=db_uri) as db:
+        return signed_draft_in_transaction(session=db, item=item)
 
 
 def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) -> None:

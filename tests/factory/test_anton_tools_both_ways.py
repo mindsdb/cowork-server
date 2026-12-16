@@ -60,8 +60,9 @@ BASE = MatrixRun.model_validate_json(
     (Path(__file__).parent / "fixtures" / f"anton_tools_both_ways_{BASE_COMMIT[:9]}.json").read_text(encoding="utf-8"),
 )
 CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_updater", "claude_code_ended")
-#: The tools a later ticket gave a Claude Code agent after the base commit, by chat. The bridge gives none of them, and
-#: the test below that lists each tool in a fresh interpreter holds their text to the registry.
+#: The tools a later ticket gave a Claude Code agent after the base commit, by chat. The bridge gives an Anton chat
+#: each of them that its twin lists, ``work_item_note_append`` included, as the twin test below checks, and the test
+#: below that lists each tool in a fresh interpreter holds their text to the registry.
 ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
     # Every work item's agent and the coordinator append to a work item's note.
     **{chat: ("work_item_note_append",) for chat in CLAUDE_CODE_CHATS},

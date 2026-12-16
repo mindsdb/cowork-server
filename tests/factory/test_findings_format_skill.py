@@ -112,7 +112,12 @@ def test_the_skill_orders_the_sections_and_keeps_the_day_one_save():
     positions = [body.index(f"`{heading}`") for heading in SECTION_HEADINGS]
     assert positions == sorted(positions)
     assert "`library_write`" in body and "kind `findings`" in body
-    assert "Before ending the turn that answers your start line" in body
+    assert "Plan's report is its ticket draft" in body
+    assert "Plan writes a findings page only for its replies to the user's notes" in body
+    assert (
+        "Every other agent writes its report to the Library with `library_write` "
+        "before ending the turn that answers its start line."
+    ) in body
     assert "step_done" not in body
     assert "`# <title>`" not in body
     assert "start the Markdown with the first section" in body

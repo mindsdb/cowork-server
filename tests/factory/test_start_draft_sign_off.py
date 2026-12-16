@@ -1,7 +1,6 @@
 """Start work's draft waits in its sign-off, and enters the work item's description when the person signs off."""
 
 import ast
-import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,7 +16,7 @@ from cowork.factory.contract import (
     LIBRARY_MAX_BODY_BYTES, SESSION_END_PATH, START_DRAFT_MAX_CHARS, START_DRAFT_SIGN_OFF_REFUSALS,
 )
 from cowork.factory.mcp_tools import STEP_DONE, TOOLS
-from cowork.factory.models import AskRow
+from cowork.factory.models import AskRow, FactoryWorkItemRow, LibraryPageRow
 from cowork.factory.session_launches import active_launch_in_transaction
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -26,7 +25,8 @@ from tests.factory import test_handoff_answers as handoff_answers
 from tests.factory import test_start_box as start_box
 from tests.factory.test_handoffs import asks, end_event, running
 from tests.factory.test_launch_go import DESKTOP, OWNER
-from tests.factory.test_work_item_note_append import member, note_reports, note_text, versions
+from tests.factory.test_work_item_note_append import TOOL, member, note_reports, note_text, versions
+from tests.factory.work_item_reads import mcp_call, read_whole
 
 caller = mcp.caller
 api = start_box.api
@@ -41,8 +41,13 @@ def draft_of(size: int) -> str:
     return text[:size - 1] + "."
 
 
+async def work_item_get(client, token, item):
+    """``work_item_get`` over MCP, read whole."""
+    return await read_whole(mcp_call(client, token), item.id)
+
+
 async def note(client, token, item):
-    return (await mcp.library_call(client, token, "work_item_get", work_item_id=item.id))["note"]
+    return (await work_item_get(client, token, item))["note"]
 
 
 async def answer(web, ask, decision, **fields):
@@ -88,16 +93,19 @@ async def test_signing_off_adds_the_whole_draft_to_the_description_once(
         assert signed.status_code == 200, signed.text
         expected = {"version": original["version"] + 1, "markdown": f"{original['markdown']}\n\n{draft}"}
         # The Sign off itself writes the description's file, before any read asks for the page.
-        assert note_text(factory_home, item.notes_page_id) == expected["markdown"]
+        held = note_text(factory_home, item.notes_page_id)
+        assert held == expected["markdown"]
         assert await note(client, token, item) == expected
-        assert expected["markdown"].count(draft) == 1 and "Start work draft" not in expected["markdown"]
+        # The draft enters once and under no heading of Cowork's.
+        assert held.count(draft) == 1 and "## Plan draft" not in held
         assert versions(factory_home, item.notes_page_id)[-1] == (expected["version"], original["version"], "session", sid)
         # The Sign off emits exactly one report.written, of kind note, which is what tells an open description to
-        # read again. The version is Start work's, and the event carries the source of the click that caused it.
+        # read again. The version is Start work's, the event names Start work's launch as other saves name theirs,
+        # and it carries the source of the click that caused it.
         assert reports(factory_home, item) == [(item.notes_page_id, "note")]
         assert note_reports(factory_home, item.notes_page_id) == [(sid, "window", item.id, {
             "page_id": item.notes_page_id, "report_kind": "note", "version": expected["version"],
-            "concurrent_with": None, "concurrent_actor": None,
+            "concurrent_with": None, "concurrent_actor": None, "actor_name": sid,
         })]
         # The next agent's ask shows the signed draft whole too.
         _, following = asks(scope)
@@ -113,23 +121,45 @@ async def test_signing_off_adds_the_whole_draft_to_the_description_once(
         assert reports(factory_home, item) == [(item.notes_page_id, "note")]
 
 
-@pytest.mark.parametrize(("draft", "why"), [
-    ("x" * (START_DRAFT_MAX_CHARS + 1), "one character over the bound"),
-    (draft_of(9_000) + "\n\npassword: correct-horse-battery-staple\n", "credential-shaped text"),
-    ("Deploy with the service account.\n\nAPI_KEY=sk-live-0123456789abcdef0123456789\n", "credential-shaped text"),
-])
+#: The first sentence of every ``draft_not_shown_in_full`` hint.
+BOUND_RULE = (
+    "draft_not_shown_in_full: Keep the draft within 65,536 characters and leave credential-shaped name: value or "
+    "name=value text out of it."
+)
+PASSWORD_LINE = "password: correct-horse-battery-staple"
+WITH_A_PASSWORD = draft_of(9_000) + f"\n\n{PASSWORD_LINE}\n"
+WITH_A_HOOK_TOKEN = "Send the hook.\n\nCall it with X-Cowork-Hook-Token: <token> in the header.\n"
+
+
+def credential_line(number: int, name: str) -> str:
+    """The hint's sentence for the first line redaction changes, which names the line and the name, never the value."""
+    return (f" Line {number} holds credential-shaped text after `{name}`, which the sign-off would hide. Rephrase that "
+            "line so no value follows a name.")
+
+
+@pytest.mark.parametrize(("draft", "hint"), [
+    ("x" * (START_DRAFT_MAX_CHARS + 1), BOUND_RULE + " This draft holds 65,537 characters."),
+    (WITH_A_PASSWORD, BOUND_RULE + credential_line(WITH_A_PASSWORD.split("\n").index(PASSWORD_LINE) + 1, "password")),
+    ("Deploy with the service account.\n\nAPI_KEY=sample-value\n",
+     BOUND_RULE + credential_line(3, "API_KEY")),
+    (WITH_A_HOOK_TOKEN, BOUND_RULE + credential_line(3, "X-Cowork-Hook-Token")),
+    ("Log in.\n\nAuthorization: Bearer abc123def456\n", BOUND_RULE + credential_line(3, "Authorization")),
+    ("Prior [redacted] password: <placeholder>", BOUND_RULE + credential_line(1, "password")),
+], ids=["one character over the bound", "a password line", "an env line", "a header placeholder", "a bearer token",
+        "an existing redaction marker"])
 async def test_a_draft_the_sign_off_cannot_show_in_full_opens_nothing(
-    caller, factory_home, factory_work_item_project, draft, why,
+    caller, factory_home, factory_work_item_project, draft, hint,
 ):
     item, scope, _, token, client = running(caller, factory_work_item_project)
     before = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
 
     refused = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
 
-    assert refused == (
-        "draft_not_shown_in_full: Keep the draft within 65,536 characters and leave credential-shaped name: value or "
-        "name=value text out of it."
-    ), why
+    # The hint names the first line redaction changes, by its number and the name before the value, so the agent
+    # knows which line to rephrase. It never holds the value.
+    assert refused == hint
+    for value in ("correct-horse", "sample-value", "<token>", "abc123"):
+        assert value not in refused
     assert asks(scope) == []
     after = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
     assert (after["note"], after["agent_step"]) == (before["note"], before["agent_step"])
@@ -267,6 +297,89 @@ async def test_a_description_that_cannot_take_the_draft_refuses_the_sign_off_and
     assert note_text(factory_home, item.notes_page_id) == f"The person's own words\n\n{draft_of(9_000)}"
 
 
+def _store_path(scope, item, path):
+    """Store ``path`` as the description page's path."""
+    with write_transaction(db_uri=scope.db_uri) as db:
+        page = db.get(LibraryPageRow, item.notes_page_id)
+        page.path = path
+        db.add(page)
+
+
+def _notes_page(scope, item, page_id):
+    """Point the work item's description at ``page_id``, or at no page with None."""
+    with write_transaction(db_uri=scope.db_uri) as db:
+        row = db.get(FactoryWorkItemRow, item.id)
+        row.notes_page_id = page_id
+        db.add(row)
+
+
+@pytest.mark.parametrize("reason", ["page_file_unreadable", "not_found"])
+async def test_a_description_the_sign_off_cannot_read_or_find_refuses_it_and_keeps_it_open(
+    caller, api, factory_home, factory_work_item_project, reason,
+):
+    """The last two of the six codes that reach the answer route: a description whose stored path no Library folder
+    holds, so its file can't be read, and a work item that holds no description page."""
+    item, scope, _, token, client = running(caller, factory_work_item_project)
+    draft = draft_of(9_000)
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
+    gate, = asks(scope)
+    file = mcp._page_file(factory_home, item.notes_page_id)
+    held = file.read_bytes()
+    with read_transaction(db_uri=scope.db_uri) as db:
+        path = db.get(LibraryPageRow, item.notes_page_id).path
+    if reason == "page_file_unreadable":
+        # A page's file lives in the folder of its kind, so a note under the findings folder names no file.
+        _store_path(scope, item, f"findings/{Path(path).name}")
+    else:
+        _notes_page(scope, item, None)
+
+    async with api as web:
+        refused = await answer(web, gate, "sign_off")
+        assert (refused.status_code, refused.json()) == (409, {"reason": reason})
+        assert reason in START_DRAFT_SIGN_OFF_REFUSALS
+        # Nothing of the answer stays: the sign-off is still open, no next ask opened, and the file is as it was.
+        gate, = asks(scope)
+        assert (gate.state, gate.decision) == ("open", None)
+        assert file.read_bytes() == held
+        assert len(versions(factory_home, item.notes_page_id)) == 1
+        assert note_reports(factory_home, item.notes_page_id) == []
+
+        # Once the description's path and the work item's page are whole again, the same sign-off signs off.
+        _store_path(scope, item, path)
+        _notes_page(scope, item, item.notes_page_id)
+        assert (await answer(web, gate, "sign_off")).status_code == 200
+    assert note_text(factory_home, item.notes_page_id) == f"{held.decode()}\n\n{draft}"
+
+
+async def test_a_signed_draft_then_build_and_review_appends_each_land_in_turn(
+    caller, api, factory_home, factory_work_item_project,
+):
+    """The signed ticket stands first, and what Build and then Review append follows it, each as its own version
+    under its agent's session, with its own report.written."""
+    item, scope, sid, token, client = running(caller, factory_work_item_project)
+    original = note_text(factory_home, item.notes_page_id)
+    draft = draft_of(9_000)
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
+    gate, = asks(scope)
+    async with api as web:
+        assert (await answer(web, gate, "sign_off")).status_code == 200
+    built, reviewed = "Built the retry, and a test that fails without it.", "Reviewed the retry: one finding, fixed."
+    builder = member(scope, "builder", flow_agent="build")
+    reviewer = member(scope, "reviewer", flow_agent="review")
+
+    assert await mcp.library_call(client, builder, TOOL, work_item_id=item.id, markdown=built) == {"version": 3}
+    assert await mcp.library_call(client, reviewer, TOOL, work_item_id=item.id, markdown=reviewed) == {"version": 4}
+
+    assert note_text(factory_home, item.notes_page_id) == f"{original}\n\n{draft}\n\n{built}\n\n{reviewed}"
+    assert versions(factory_home, item.notes_page_id)[1:] == [
+        (2, 1, "session", sid), (3, 2, "session", "builder"), (4, 3, "session", "reviewer"),
+    ]
+    assert [(session, source, data["version"], data["actor_name"])
+            for session, source, _, data in note_reports(factory_home, item.notes_page_id)] == [
+        (sid, "window", 2, sid), ("builder", "mcp", 3, "builder"), ("reviewer", "mcp", 4, "reviewer"),
+    ]
+
+
 def library_error_codes(*, entry: str) -> set[str]:
     """Each code of a ``LibraryError("...")`` in cowork/factory/library.py's function ``entry`` and in every function
     of that module it reaches, by a call or by passing the function on. A ``LibraryError`` whose code isn't a string
@@ -302,7 +415,7 @@ def test_the_sign_off_refusals_are_every_code_the_description_append_raises():
 
 
 async def work_item_get_as(home, session_id, item_id):
-    """``work_item_get`` as the launched session ``session_id`` reads it over MCP."""
+    """``work_item_get`` as the launched session ``session_id`` reads it over MCP, read whole."""
     with read_transaction(db_uri=home.db_uri) as db:
         launch = active_launch_in_transaction(session=db, session_id=session_id)
     scope = SessionScope(
@@ -310,11 +423,15 @@ async def work_item_get_as(home, session_id, item_id):
         harness=launch.harness, flow_agent=launch.data["flow_agent"], launch_mode=launch.data.get("launch_mode"),
         launch_seq=launch.seq,
     )
-    result = await TOOLS["work_item_get"].respond(
-        capability=CapabilityRecord("mcp", session_id, scope), arguments={"work_item_id": item_id},
-    )
-    assert not result["isError"], result
-    return json.loads(result["content"][0]["text"])
+
+    async def call(arguments: dict) -> str:
+        result = await TOOLS["work_item_get"].respond(
+            capability=CapabilityRecord("mcp", session_id, scope), arguments=arguments,
+        )
+        assert not result["isError"], result
+        return result["content"][0]["text"]
+
+    return await read_whole(call, item_id)
 
 
 async def start_from(client, card):
@@ -439,6 +556,29 @@ async def test_a_sign_off_closed_unanswered_with_no_draft_keeps_the_sent_back_dr
     assert read["sent_back_draft"] == {"draft": draft, "note": sent_with}
 
 
+async def test_an_empty_sign_off_sent_back_keeps_the_earlier_sent_back_draft(caller, api, factory_work_item_project):
+    """As a sign-off closed unanswered with no draft, a sign-off the person opened by hand and sent back before the
+    agent sent a draft replaces nothing: the next Start work agent still reads the draft sent back before it."""
+    item, scope, _, token, client = running(caller, factory_work_item_project, kind="docs")
+    draft, sent_with = draft_of(9_000), "Name the audience."
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
+    gate, = asks(scope)
+    async with api as web:
+        assert (await answer(web, gate, "send_back", note=sent_with)).status_code == 200
+        _, redo = asks(scope)
+        assert (await answer(web, redo, "not_now")).status_code == 200
+        opened = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START,
+                                json={"kind": "sign_off"})
+        assert opened.status_code == 201, opened.text
+        by_hand, = (row for row in asks(scope) if row.ask_id == opened.json()["gate_ask_id"])
+        assert by_hand.summary == ""
+        assert (await answer(web, by_hand, "send_back", note="Try once more.")).status_code == 200
+
+    again = member(scope, "next-attempt", flow_agent="start_work")
+    read = await mcp.library_call(client, again, "work_item_get", work_item_id=item.id)
+    assert read["sent_back_draft"] == {"draft": draft, "note": sent_with}
+
+
 async def test_only_start_work_reads_the_sent_back_draft(caller, api, factory_work_item_project):
     item, scope, _, token, client = running(caller, factory_work_item_project, kind="docs")
     draft, sent_with = draft_of(9_000), "Name the audience."
@@ -472,6 +612,46 @@ async def test_a_sign_off_sent_back_with_no_draft_carries_none(caller, api, fact
     assert "sent_back_draft" not in await mcp.library_call(client, again, "work_item_get", work_item_id=item.id)
 
 
+@pytest.mark.parametrize("decision", ["sign_off", "send_back"])
+@pytest.mark.parametrize("opened_by", ["agent", "window"])
+async def test_plans_draft_is_its_report_on_its_sign_off_and_the_ask_after_it(
+    caller, api, factory_work_item_project, opened_by, decision,
+):
+    """Start work writes no findings page, since its ticket draft is its report. So its sign-off and the ask that the
+    person's answer opens after it each say a report was written, and no card after Plan's draft reads "No report
+    written", whether the agent or the person opened the sign-off."""
+    item, scope, sid, token, client = running(caller, factory_work_item_project)
+    async with api as web:
+        if opened_by == "window":
+            opened = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START,
+                                    json={"kind": "sign_off"})
+            assert opened.status_code == 201, opened.text
+            waiting, = asks(scope)
+            assert (waiting.summary, waiting.handoff["report_written"]) == ("", False)
+        await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft_of(9_000))
+        gate, = asks(scope)
+        assert gate.handoff["report_written"] is True
+        sent_with = {"note": "Name the audience."} if decision == "send_back" else {}
+        assert (await answer(web, gate, decision, **sent_with)).status_code == 200
+    _, following = asks(scope)
+    assert (following.session_id, following.handoff["kind"], following.handoff["report_written"]) == (sid, "next", True)
+
+
+async def test_a_plan_that_sent_no_draft_wrote_no_report(caller, api, factory_work_item_project):
+    """A sign-off the person opened and sent back before Plan sent its draft holds no report, so the ask after it
+    still says none was written."""
+    item, scope, sid, _, _ = running(caller, factory_work_item_project)
+    async with api as web:
+        opened = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START,
+                                json={"kind": "sign_off"})
+        assert opened.status_code == 201, opened.text
+        gate, = asks(scope)
+        assert (await answer(web, gate, "send_back", note="Start over.")).status_code == 200
+    _, following = asks(scope)
+    assert (following.session_id, following.handoff["kind"]) == (sid, "next")
+    assert following.handoff["report_written"] is False
+
+
 async def test_another_agents_sent_back_summary_is_no_start_work_draft(caller, factory_work_item_project):
     item, scope, _, token, client = running(caller, factory_work_item_project, role="build", kind="docs")
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Checks pass")
@@ -497,16 +677,18 @@ def opening(*, kind, flow_agent, summary=LONG, proposal=None, ask_kind=None):
     )
 
 
-@pytest.mark.parametrize("kind", ["sign_off", "next", "final"])
+@pytest.mark.parametrize("kind", ["sign_off", "next"])
 def test_each_start_work_hand_off_that_carries_the_draft_shows_it_whole(kind):
     ask = opening(kind=kind, flow_agent="start_work")
     assert shows_start_draft(ask=ask)
     assert prepare_opening(ask=ask).summary == LONG
 
 
+# Start work always has a next agent once its work item has a kind, so it never sends a final hand-off, and an ask
+# that names one keeps the bound every summary keeps.
 @pytest.mark.parametrize(("kind", "flow_agent"), [
-    ("ended", "start_work"), ("sign_off", "build"), ("next", "build"), ("sign_off", "review"), ("plan", "build"),
-    ("next", "answer"),
+    ("ended", "start_work"), ("final", "start_work"), ("sign_off", "build"), ("next", "build"),
+    ("sign_off", "review"), ("plan", "build"), ("next", "answer"),
 ])
 def test_every_other_hand_off_keeps_the_display_bound(kind, flow_agent):
     ask = opening(kind=kind, flow_agent=flow_agent, ask_kind="plan_review" if kind == "plan" else None)
