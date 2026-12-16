@@ -3,8 +3,10 @@
 Each part can arrive through a separate hook. Waiting on the row lets all of
 them read the grouped approval without replacing another caller's hold. A hook
 that ends first leaves its card open, with the person's edits in it, for the
-tool call that the tab's own prompt may still let through. The turn's end
-closes a card that no call took over (``event_stream``).
+tool call that the tab's own prompt may still let through. While that prompt
+asks, only the tab answers the card, so a click in the window never lands
+where nothing waits for it. The turn's end closes a card that no call took
+over (``event_stream``).
 """
 
 import asyncio
@@ -17,9 +19,10 @@ from pydantic import JsonValue
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
+from cowork.factory.ask_broker import tab_only_in_transaction
 from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
 from cowork.factory.contract import COWORK_MCP_SERVER, LINEAR_WRITE_TOOLS
-from cowork.factory.linear_contracts import LINEAR_DECISIONS, LinearRefusal
+from cowork.factory.linear_contracts import LINEAR_DECISIONS, LinearBinding, LinearRefusal
 from cowork.factory.models import AskRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
@@ -74,7 +77,8 @@ class LinearHookWait:
                 ask = prepare_hook(db=db, session_id=self.session_id, scope=self.scope, tool_name=self.tool_name,
                                    arguments=self.arguments, ask_id=self.request_id, preview=preview)
             self._ask_id = ask.ask_id
-        notifier_for(db_uri=self.scope.db_uri).publish()
+        # A hook that takes over a card the tab's prompt held makes it the window's again, which no event carries.
+        notifier_for(db_uri=self.scope.db_uri).publish_state_change()
 
     def _decision(self, ask_id: str) -> HookAnswer | None:
         with read_transaction(db_uri=self.scope.db_uri) as db:
@@ -88,6 +92,23 @@ class LinearHookWait:
                 # Only the native call is admitted. The tool consumes the stored window-approved payload.
                 return HookAnswer.of(PermissionDecision(behavior="allow"))
             return _deny("ask_denied")
+
+    def _card_to_tab(self, ask_id: str) -> None:
+        """The harness's own prompt now asks whether to let the call through, as after its hold ran out, so nothing
+        waits on a click in the window. A card this hook opened stays open for that prompt alone, with the person's
+        edits in it, until the call the prompt lets through takes it over for the window again
+        (``linear_writes._open``)."""
+        with writer_lock(db_uri=self.scope.db_uri):
+            with write_transaction(db_uri=self.scope.db_uri) as db:
+                row = db.get(AskRow, ask_id)
+                if row is None or row.state != "open" or not row.linear_binding:
+                    return
+                binding = LinearBinding.model_validate(row.linear_binding)
+                # The sub-issues card waits for every part's call, and a call's own card has its call.
+                if not binding.hook or binding.call_id is not None or binding.abandoned:
+                    return
+                tab_only_in_transaction(session=db, row=row)
+        notifier_for(db_uri=self.scope.db_uri).publish_state_change()
 
     async def wait(self) -> HookAnswer | None:
         key = self.scope.db_uri, self.session_id
@@ -115,7 +136,9 @@ class LinearHookWait:
                     return answer
                 remaining = None if deadline is None else deadline - monotonic()
                 if (remaining is not None and remaining <= 0) or not await wake.wait(timeout=remaining):
-                    break
+                    # The writer lock picks the winner when the window's answer lands as the hold ends.
+                    await asyncio.to_thread(self._card_to_tab, ask_id)
+                    return await asyncio.to_thread(self._decision, ask_id)
         # The tab may now show its prompt. An allow there still goes through the tool's own ask, which is this card.
         return None
 
@@ -124,6 +147,14 @@ class LinearHookWait:
         with writer_lock(db_uri=self.scope.db_uri):
             self._cancelled.set()
         notifier_for(db_uri=self.scope.db_uri).publish()
+
+    def to_tab(self) -> None:
+        """Stop waiting because the harness took the call back and shows its own prompt, as Codex does when it cancels
+        the hook's call or its bridge goes away. ``_open`` sets the card under the writer lock that ``cancel`` takes,
+        so the card is known once ``cancel`` returns."""
+        self.cancel()
+        if self._ask_id is not None:
+            self._card_to_tab(self._ask_id)
 
     async def disconnect(self) -> None:
         await asyncio.to_thread(self.cancel)
