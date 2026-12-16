@@ -10,6 +10,6 @@ metadata:
 
 # Small Fix
 
-Start work drafts a short ticket with one expected outcome and a way to check it. Build gives a short plan, makes the smallest complete change after its go, and runs a focused regression check. Review checks the changed case and one nearby case that must keep working.
+Plan drafts a short ticket with one expected outcome and a way to check it. Build gives a short plan, makes the smallest complete change once its plan is approved, and runs a focused regression check. Review checks the changed case and one nearby case that must keep working.
 
-Start work opens its sign-off with `step_done(agent_step="sign_off", summary=...)` and ends its turn. When the person signs off, Cowork adds the draft to the work item's description and offers the next agent.
+Plan opens its sign-off with `step_done(agent_step="sign_off", summary=...)` and ends its turn. When the person signs off, Cowork adds the draft to the work item's description and offers the next agent.

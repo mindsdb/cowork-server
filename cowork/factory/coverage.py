@@ -10,7 +10,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from itertools import batched
-from typing import Any
+from typing import Any, get_args
 
 import sqlalchemy as sa
 from pydantic import TypeAdapter, ValidationError
@@ -29,10 +29,8 @@ from cowork.factory.models import (
     PendingMeasurement,
     UTCDateTime,
 )
-from cowork.factory.prices import UnpricedReason
+from cowork.factory.measurement_contracts import AntonPayer, CoverageUnpricedReason, RecordedUnpricedReason, UnpricedReason
 from cowork.factory.schemas import (
-    AntonPayer,
-    CountedUnpricedReason,
     CoverageGroup,
     EngineerCount,
     EngineerHarness,
@@ -68,10 +66,12 @@ ENGINEER_PATHS: dict[EngineerHarness, tuple[LaunchPath, ...]] = {
 _MOMENTS_PER_READ = 200
 
 
+_HEALTH_REASONS = frozenset((*get_args(CoverageUnpricedReason), "unknown"))
+_RECORDED_PAYERS = frozenset(get_args(AntonPayer))
 _UNPRICED_REASON: TypeAdapter[UnpricedReason] = TypeAdapter(UnpricedReason)
 
 
-def counted_unpriced_reason(reason: str | None) -> CountedUnpricedReason:
+def counted_unpriced_reason(reason: str | None) -> RecordedUnpricedReason:
     """A stored ``unpriced_reason`` as the coverage groups and the usage
     summary count it: the reason itself when the pricing gives it, else
     ``unknown``. A NULL reason, which a rollback through ``c6835d42ea91``
@@ -83,26 +83,17 @@ def counted_unpriced_reason(reason: str | None) -> CountedUnpricedReason:
         return "unknown"
 
 
-def anton_payer(agent: Harness) -> AntonPayer | None:
-    """Who pays for an agent's requests when it is an Anton agent, else None.
-    An Anton launch records no MindsHub-or-key choice, so every Anton agent's
-    requests count under ``mindshub`` until key-paid calls are recorded."""
-    return "mindshub" if agent == "anton" else None
-
-
 @dataclass
 class RequestTally:
-    """Requests as the coverage groups and the usage summary's days count them:
-    by maker, priced, unpriced by ``counted_unpriced_reason``, and an Anton
-    agent's by ``anton_payer``. Both read through ``add``, so their counts can't
-    drift apart."""
+    """Tally stored receipts by maker, price, reason and recorded Anton payer."""
 
     by_maker: Counter[str] = field(default_factory=Counter)
     priced: int = 0
     unpriced_by_reason: Counter[str] = field(default_factory=Counter)
     anton_by_payer: Counter[str] = field(default_factory=Counter)
 
-    def add(self, *, agent: Harness, maker: str, priced: bool, reason: str | None, requests: int) -> None:
+    def add(self, *, agent: Harness, maker: str, priced: bool, reason: str | None,
+            payer: str | None, requests: int) -> None:
         """Count ``requests`` of ``agent``'s by ``maker``. ``priced`` is whether
         they have a list price (``usd_list`` set); ``reason`` is their stored
         ``unpriced_reason``."""
@@ -111,8 +102,7 @@ class RequestTally:
             self.priced += requests
         else:
             self.unpriced_by_reason[counted_unpriced_reason(reason)] += requests
-        payer = anton_payer(agent)
-        if payer is not None:
+        if agent == "anton" and payer in _RECORDED_PAYERS:
             self.anton_by_payer[payer] += requests
 
 
@@ -423,8 +413,8 @@ def read_factory_coverage(*, session: Session, user_id: str, now: datetime) -> F
 
     priced = col(request.usd_list).is_not(None)
     source = sa.func.coalesce(col(turn.source), col(clock.source))
-    for session_id, turn_source, maker, is_priced, reason, requests in session.execute(
-        sa.select(col(request.session_id), source, col(request.maker), priced, col(request.unpriced_reason),
+    for session_id, turn_source, maker, payer, is_priced, reason, requests in session.execute(
+        sa.select(col(request.session_id), source, col(request.maker), col(request.payer), priced, col(request.unpriced_reason),
                   sa.func.count())
         .select_from(request)
         .outerjoin(turn, sa.and_(
@@ -435,11 +425,11 @@ def read_factory_coverage(*, session: Session, user_id: str, now: datetime) -> F
         ))
         .join(record, col(record.session_id) == col(request.session_id))
         .where(record.user_id == user_id, source.is_not(None))
-        .group_by(col(request.session_id), source, col(request.maker), priced, col(request.unpriced_reason))
+        .group_by(col(request.session_id), source, col(request.maker), col(request.payer), priced, col(request.unpriced_reason))
     ):
         key = sessions[session_id]
         group = counts[_GroupKey(session=key, source=turn_source)]
-        group.requests.add(agent=key.agent, maker=maker, priced=is_priced, reason=reason, requests=requests)
+        group.requests.add(agent=key.agent, maker=maker, priced=is_priced, reason=reason, payer=payer, requests=requests)
 
     groups = [
         CoverageGroup(
@@ -448,8 +438,10 @@ def read_factory_coverage(*, session: Session, user_id: str, now: datetime) -> F
             turns=counts[key].turns, turns_with_requests=counts[key].turns_with_requests,
             incomplete_turns=counts[key].incomplete_turns,
             requests_by_maker=dict(counts[key].requests.by_maker), priced_requests=counts[key].requests.priced,
-            unpriced_requests_by_reason=dict(counts[key].requests.unpriced_by_reason),
-            anton_requests_by_payer=dict(counts[key].requests.anton_by_payer),
+            unpriced_requests_by_reason={reason: n for reason, n in counts[key].requests.unpriced_by_reason.items()
+                                        if reason in _HEALTH_REASONS},
+            anton_requests_by_payer={payer: n for payer, n in counts[key].requests.anton_by_payer.items()
+                                    if payer == "mindshub"},
         )
         for key in sorted(counts, key=_GroupKey.sort_key)
     ]

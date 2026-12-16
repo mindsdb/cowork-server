@@ -180,6 +180,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/retry", ("POST",)): (
         "type a stalled Library tray send's notes into the page writer's terminal again as the person's own input"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/reopen", ("POST",)): (
+        "use the person's go to reopen an ended agent and deliver a Library tray send's notes to it as the person's input"
+    ),
     ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
         "rewrite the person's words in a queued Library tray send's notes before they are typed"
     ),
@@ -793,6 +796,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/hosted-tabs/{session_id}", ("PUT",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/hosted-tabs/{session_id}/exit", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/hosted-tabs/{session_id}/relaunch", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/hosted-tabs/{session_id}/reopen", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/sessions/{session_id}/end", ("POST",)): DESKTOP_MAIN_LAUNCH,
     # Artifacts.
     ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,

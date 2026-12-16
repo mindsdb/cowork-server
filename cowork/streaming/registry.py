@@ -21,8 +21,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -34,6 +34,7 @@ from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
 from cowork.streaming import answers, turn_claim
 from cowork.streaming.buffer import RedisStreamBuffer, StreamBuffer
+from cowork.streaming.records import REASON_TO_TYPE
 from cowork.streaming.turn_claim import TurnClaim, TurnClaimUnavailable
 from cowork.factory.input_contracts import TrayInput
 from cowork.streaming.turn_observers import TurnContext, TurnObservation, TurnPicks, observe_turn
@@ -657,6 +658,26 @@ def running_observation() -> TurnObservation | None:
     turn that runs without observers: one no factory follows, or one whose
     observers took too long to build."""
     return _running_observation.get()
+
+
+@asynccontextmanager
+async def observe_collected_turn(*, context: TurnContext) -> AsyncIterator[TurnObservation | None]:
+    """Give a local, non-streaming agent turn its observers while the request collects its answer."""
+    observation = await observe_turn(context=context)
+    token = _running_observation.set(observation)
+    reason = "error"
+    try:
+        yield observation
+    except asyncio.CancelledError:
+        reason = "cancelled"
+        raise
+    else:
+        reason = "completed"
+    finally:
+        _running_observation.reset(token)
+        if observation is not None:
+            observation.record(type_=REASON_TO_TYPE[reason], data={"reason": reason})
+            _end_observation(observation=observation, lifecycle=TurnLifecycle())
 
 
 def _end_observation(*, observation: TurnObservation, lifecycle: TurnLifecycle) -> None:

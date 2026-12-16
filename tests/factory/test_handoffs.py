@@ -187,7 +187,7 @@ async def test_combined_sign_off_and_handoff_explains_the_sign_off(
     item, scope, _, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
     combined = {"agent_step": "sign_off", "summary": "Checks pass", "next": next_agent}
     refused = await mcp.library_call(client, token, "step_done", **combined)
-    opening = 'invalid_argument: Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
+    opening = 'invalid_argument: Open Sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
     if offered:
         assert refused == f"{opening} End your turn. On Sign off, Cowork offers Start {next_agent.capitalize()}."
     else:

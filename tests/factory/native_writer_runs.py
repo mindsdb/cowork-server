@@ -193,7 +193,7 @@ async def run_writer(*, client, service, factory_home, body, agent: str, monkeyp
     return WriterRun(
         agent=agent, plan_mode_instructions=PLAN_MODE in plan_turn, page_saved=pages == [("plan",)],
         plan_ask_opened=bool(plan_asks), worktree_unchanged_before_go=unchanged,
-        early_build_refused=early.status_code == 409 and "once its plan has the go" in early.text,
+        early_build_refused=early.status_code == 409 and "once its plan is approved" in early.text,
         build_started_by=started_by,
         write_landed=(workspace / "BUILT.md").exists(), escalation_asked=asked == ["command"],
     )

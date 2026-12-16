@@ -233,7 +233,7 @@ def anton_on_own_key(home) -> None:
 
 
 #: The line Auto's start of ``_auto_next_ask``'s ask writes, which names Start work's suggestion.
-STARTED_ANSWER = "Started Answer on Claude · MindsHub, high effort, as Start work suggested."
+STARTED_ANSWER = "Started Answer on Claude · MindsHub, high effort, as Plan suggested."
 
 
 async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, body, factory_home):
@@ -257,7 +257,7 @@ async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, bo
         with read_transaction(db_uri=factory_home.db_uri) as db:
             row = db.get(AskRow, ask_id)
             assert (row.state, row.decision, row.go_by, row.answered_in) == ("answered", "start", "auto", "auto")
-        assert _log(factory_home, item_id) == ["Started Answer on Claude · MindsHub, high effort, as Start work suggested."]
+        assert _log(factory_home, item_id) == ["Started Answer on Claude · MindsHub, high effort, as Plan suggested."]
         launched = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
         assert launched.status_code == 200, launched.text
 
@@ -685,7 +685,7 @@ async def test_auto_starts_a_writer_on_codex_mindshub_only_while_its_writes_ask(
             assert answered.status_code == 200, answered.text
             with read_transaction(db_uri=factory_home.db_uri) as db:
                 assert (db.get(AskRow, ask_id).go_by, db.get(AskRow, ask_id).answered_in) == ("auto", "auto")
-            assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Start work suggested."]
+            assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Plan suggested."]
         else:
             assert (answered.status_code, answered.json()) == (409, {"error": "auto_declined"})
             # A start Auto declines makes no branch and writes no line.
@@ -723,9 +723,9 @@ async def _launch_on_anton(client, *, item_id: str, ask_id: str, flow_agent: str
 
 
 #: The line Auto's start of Answer on Anton writes, after Start work suggested high effort.
-STARTED_ANSWER_ON_ANTON = "Started Answer on Anton, high effort, as Start work suggested."
+STARTED_ANSWER_ON_ANTON = "Started Answer on Anton, high effort, as Plan suggested."
 #: The line Auto's start of Build on Anton writes, after Start work suggested high effort.
-STARTED_BUILD_ON_ANTON = "Started Build on Anton, high effort, as Start work suggested."
+STARTED_BUILD_ON_ANTON = "Started Build on Anton, high effort, as Plan suggested."
 
 #: Auto's start of an Answer whose ask opened on Anton, as the window sends it, and each change to it that Auto
 #: never sends: the change to the pick, the fields the body adds, and whether the route takes the start.
@@ -1250,7 +1250,7 @@ async def test_auto_runs_the_tickets_chain_from_start_work_to_reviews_sign_off(
     assert _log(factory_home, item.id) == [
         "Signed off Review's work.", "Approved Review's plan as written.", "Started Review on Claude · MindsHub.",
         "Signed off Build's work.", "Approved Build's plan as written.",
-        "Started Build on Codex · MindsHub, high effort, as Start work suggested.",
+        "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
     ]
 
 
@@ -1278,7 +1278,7 @@ async def test_a_hand_off_that_suggests_build_on_codex_mindshub_warns_and_waits_
         if starts:
             assert answered.status_code == 200, answered.text
             assert _log(factory_home, item_id) == [
-                "Started Build on Codex · MindsHub, high effort, as Start work suggested.",
+                "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
             ]
             return
         assert (answered.status_code, answered.json()) == (409, {"error": "auto_declined"})

@@ -142,7 +142,7 @@ async def test_the_start_box_records_a_codex_tabs_line_with_no_factory_skill(api
     row = _row(factory_home, ask_id)
     assert row.go_start_line == row.proposal["start_line_heads"]["codex_tab"]
     assert _row(factory_home, ask_id).go_start_line == (
-        f"Start work on work item {short_work_item_id(item_id)} (docs). Read it with work_item_get for {item_id}. "
+        f"Plan on work item {short_work_item_id(item_id)} (docs). Read it with work_item_get for {item_id}. "
         "Then save your findings with "
         "library_write. Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
         "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt "

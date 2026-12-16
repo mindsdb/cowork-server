@@ -47,6 +47,8 @@ def _token_columns():
             "cache_write_unsplit",
             "output",
             "reasoning_output",
+            "image_input",
+            "image_output",
         )
     ]
 
@@ -74,6 +76,7 @@ runs = sa.Table(
     *_price_columns(),
     sa.Column("usd_mindshub_total", sa.BigInteger),
     sa.Column("mindshub_unpriced_requests", sa.Integer),
+    sa.Column("mindshub_included_requests", sa.Integer),
     _count("mindshub_truncated", sa.Boolean),
     sa.Column("findings", sa.JSON(none_as_null=True)),
     _json("interventions", "{}"),

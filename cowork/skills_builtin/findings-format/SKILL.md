@@ -37,7 +37,7 @@ If a save returns `page_file_link`, tell the user that the page or a folder on i
 
 ## Needs your word
 
-Put a question here only when the user alone can answer it: a choice between options, a priority, or a fact only the user knows. Answer everything else yourself. A sign-off, an approval or a go that your agent's own steps ask for never goes here, even when its ask isn't available; report it as those steps say. Whether to merge is such a sign-off, and when your steps ask a go on a plan or a fix plan, which fix to make belongs in that plan. Work outside your work item, such as a follow-up work item, never goes here either: recommend it under `## What I recommend`. A question you need answered before your next step goes through `ask_user`. This section holds the ones the work can go on without, and never repeats an `ask_user` question. Cowork turns each open question into an ask in the user's Inbox, and writes the user's answer back under the question. Write no section when you have no such question.
+Put a question here only when the user alone can answer it: a choice between options, a priority, or a fact only the user knows. Answer everything else yourself. A sign-off or an approval that your agent's own steps ask for never goes here, even when its ask isn't available; report it as those steps say. Whether to merge is such a sign-off, and when your steps ask for approval of a plan or a fix plan, which fix to make belongs in that plan. Work outside your work item, such as a follow-up work item, never goes here either: recommend it under `## What I recommend`. A question you need answered before your next step goes through `ask_user`. This section holds the ones the work can go on without, and never repeats an `ask_user` question. Cowork turns each open question into an ask in the user's Inbox, and writes the user's answer back under the question. Write no section when you have no such question.
 
 The section looks like this:
 
@@ -104,5 +104,5 @@ Build: Yes. Staging's session store restarts nightly, so the header comes back e
 - Number each passage as the message numbers it. With `tray_read`, use each note's `number`.
 - Link the send's thread with the address on the message's `Thread:` line.
 - Quote the passage's text with `>` at the start of each line.
-- Put the user's note after `You:`, and your answer after your agent's name, the one your start line opens with, such as `Start work:`, `Build:` or `Review:`. Use that name even when your work item's kind is Debug or General.
+- Put the user's note after `You:`, and your answer after your agent's name, the one your start line opens with, such as `Plan:`, `Build:` or `Review:`. Use that name even when your work item's kind is Debug or General.
 - Write the replies only on your own findings page. When you have none, create it with `library_write`, kind `findings`. Never write them on a page another agent wrote.

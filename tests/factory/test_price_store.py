@@ -171,6 +171,39 @@ def test_import_rolls_back_prices_and_current_catalog_together(db_uri):
         assert versions(session=session) == []
 
 
+@pytest.mark.parametrize("publication_time", [None, 200], ids=["bundled", "live"])
+def test_first_upgrade_recovers_image_rates_from_the_same_catalog_once(db_uri, publication_time):
+    from cowork.factory.price_catalog import load_snapshot
+
+    alias = "gpt-image-2.6-flare"
+    image = load_snapshot()[alias]
+    if publication_time:
+        # A live catalog can have different image rates than the bundled copy.
+        image = image.model_copy(update={"usd_per_mtok_image_output": Decimal("32")})
+    with write_transaction(db_uri=db_uri) as session:
+        import_prices(session=session, effective_from=START, entries={alias: image}, publication_time=publication_time)
+        row = session.exec(select(FactoryPriceRow)).one()
+        row.details = {key: value for key, value in row.details.items() if key not in {
+            "usd_per_mtok_image_input", "usd_per_mtok_image_output",
+        }}
+        session.get(FactoryPriceCatalog, 1).image_rates_loaded = False
+    with write_transaction(db_uri=db_uri) as session:
+        old_row, = versions(session=session)
+        assert current_prices(session=session)[alias].usd_per_mtok_image_output is None
+        assert should_seed_snapshot(session=session, snapshot_date=START) == (publication_time is None)
+        if publication_time:
+            for stale_time in (None, 199):
+                assert import_prices(session=session, entries=load_snapshot(), effective_from=START + DAY,
+                                     publication_time=stale_time) == 0
+        assert import_prices(session=session, entries={alias: image}, effective_from=START, publication_time=publication_time) == 1
+        assert current_prices(session=session)[alias] == image
+        assert not should_seed_snapshot(session=session, snapshot_date=START)
+        assert import_prices(session=session, entries={alias: image}, effective_from=START, publication_time=publication_time) == 0
+        before, after = versions(session=session)
+        assert before == old_row
+        assert after.effective_from > before.effective_from
+
+
 def test_concurrent_imports_keep_the_newest_complete_catalog(db_uri):
     def refresh(day: int) -> None:
         entry = price(alias=f"model-{day}")
