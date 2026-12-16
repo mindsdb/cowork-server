@@ -46,15 +46,16 @@ from cowork.factory.hosted_tabs import record_spawned
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_bridge import QUESTION_RECEIPTS_SUPPORTED
 from cowork.factory.models import (
-    AskRow, FactoryBranchLease, FactoryBranchWorktree, FactoryWorkItemRepositoryRow, FactoryWorkItemRow,
-    FactoryWorktree,
+    AskRow, ClaudeManagedSettings, FactoryBranchLease, FactoryBranchWorktree, FactoryWorkItemRepositoryRow,
+    FactoryWorkItemRow, FactoryWorktree,
 )
 from cowork.factory.records import confirm_session_worktrees, launch_pick
-from cowork.factory.work_item_contracts import ConfirmedWorktree, RepositorySelection, WorkItemCreate
+from cowork.factory.work_item_contracts import ConfirmedWorktree, RepositorySelection, SourceLink, WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository as ProjectRepositoryRow
+from cowork.schemas.connectors import ConnectionSummaryResponse
 
 if TYPE_CHECKING:
     from cowork.factory.draft_prs import DraftPrResult
@@ -160,6 +161,18 @@ class GitHub:
         self.refused: dict[str, str] = {}
         #: The status and message GitHub refuses a new PR's credential with, by repository.
         self.denied: dict[str, tuple[int, str]] = {}
+        #: The status and message GitHub refuses the branch's PR list with, by repository.
+        self.denied_reads: dict[str, tuple[int, str]] = {}
+        #: The status and message GitHub answers a repository's own read with, by repository.
+        self.repository_refused: dict[str, tuple[int, str]] = {}
+        #: GitHub's ``permissions.push`` in a repository's read, by repository; a repository not here answers none.
+        self.can_push: dict[str, bool] = {}
+        #: The saved fields of each named connection, or None for one gone from Connect Apps and Data. A name not here
+        #: holds a fixture token for github.com.
+        self.stored: dict[str, dict[str, JsonValue] | None] = {}
+        #: The user's GitHub connections in Connect Apps and Data, which only a repository on another host reads. None
+        #: fails the read.
+        self.accounts: list[str] | None = None
         #: The time GitHub gives the PRs it opens, when its clock runs behind the sidecar's; None for now.
         self.opens_at: datetime | None = None
         #: Runs once when the next PR create call arrives, as another caller's work that lands first.
@@ -177,8 +190,16 @@ class GitHub:
 
     def integrations(self, scope):
         service = DeveloperIntegrationService(scope, transport=httpx.MockTransport(self.respond))
-        service.connections.runtime_fields = lambda provider, name: {"access_token": f"{name}-fixture"}
-        service.connections.list = lambda: pytest.fail("pr_create_draft must use the repository's own connection")
+        service.connections.runtime_fields = lambda provider, name: self.stored.get(
+            name, {"access_token": f"{name}-fixture"},
+        )
+
+        def accounts() -> list[ConnectionSummaryResponse]:
+            if self.accounts is None:
+                pytest.fail("pr_create_draft must use the repository's own connection")
+            return [ConnectionSummaryResponse(engine="github", name=name) for name in self.accounts]
+
+        service.connections.list = accounts
         connection_credentials = service.git_push_credentials
 
         def credentials(project, repository_url, connection_name=None):
@@ -200,12 +221,21 @@ class GitHub:
         if not path:
             if repo in self.unreadable:
                 return httpx.Response(503)
+            if repo in self.repository_refused:
+                status, message = self.repository_refused[repo]
+                return httpx.Response(status, json={"message": message, "status": str(status)})
             private = self.private[repo]
-            return httpx.Response(200, json={"full_name": f"acme/{repo}", "private": private,
-                                             "visibility": "private" if private else "public"})
+            payload: dict[str, JsonValue] = {"full_name": f"acme/{repo}", "private": private,
+                                             "visibility": "private" if private else "public"}
+            if repo in self.can_push:
+                payload["permissions"] = {"admin": False, "push": self.can_push[repo], "pull": True}
+            return httpx.Response(200, json=payload)
         assert path == ["pulls"]
         if request.method == "GET":
             assert request.url.params["head"] == f"acme:{BRANCH}"
+            if repo in self.denied_reads:
+                status, message = self.denied_reads[repo]
+                return httpx.Response(status, json={"message": message, "status": str(status)})
             state = request.url.params["state"]
             return httpx.Response(200, json=[
                 self.payload(pr) for pr in self.pulls if pr.repo == repo and (state == "all" or not pr.closed)
@@ -341,9 +371,38 @@ def set_connections(world: World, *names: str, alpha: str | None = None) -> None
         session.commit()
 
 
-def launch(world: World, session_id: str, *, flow_agent="build", harness="codex_engine", hold=True) -> SessionScope:
+def move_repository(world: World, name: str, source_url: str) -> None:
+    """Point the Project's repository ``name`` at ``source_url``, such as a host that isn't GitHub."""
+    with Session(db_session.get_engine(world.db_uri)) as session:
+        row = session.exec(select(ProjectRepositoryRow).where(
+            ProjectRepositoryRow.project_id == UUID(world.project_id), ProjectRepositoryRow.resource_id == name,
+        )).one()
+        row.resource = {**row.resource, "source_url": source_url}
+        session.commit()
+
+
+def make_pr_fix(world: World) -> None:
+    """Turn the work item into Fix my PR on acme/alpha#100, the user's own PR."""
+    source = SourceLink(provider="github", ref="acme/alpha#100", url="https://github.com/acme/alpha/pull/100",
+                        kind="pull_request")
+    with write_transaction(db_uri=world.db_uri) as db:
+        row = db.get(FactoryWorkItemRow, world.item_id)
+        row.work_kind, row.sources = "pr_fix", [source.model_dump(mode="json")]
+
+
+def managed_settings(world: World, scope: SessionScope, session_id: str, *, settings: dict[str, bool],
+                     truncated: bool = False) -> None:
+    """Record the managed settings report of ``session_id``'s launch, as Claude Code's telemetry sends it."""
+    with write_transaction(db_uri=world.db_uri) as db:
+        db.add(ClaudeManagedSettings(session_id=session_id, launch_seq=scope.launch_seq, at=START, settings=settings,
+                                     settings_truncated=truncated))
+
+
+def launch(world: World, session_id: str, *, flow_agent="build", harness="codex_engine", hold=True,
+           harness_version: str | None = None) -> SessionScope:
     """Start ``session_id`` on the work item, holding its branch in both repositories unless ``hold`` is false. Each
-    launch starts a millisecond after the one before, all within a second of ``START``."""
+    launch starts a millisecond after the one before, all within a second of ``START``. A Claude Code launch records
+    version 2.1.337 unless ``harness_version`` names another, and a Codex one records ``harness_version`` alone."""
     join_work_item(db_uri=world.db_uri, owner_user_id="owner", work_item_id=world.item_id, session_id=session_id)
     pick = events.HarnessPick(harness=harness, mode="manual",
                               launch_mode="own_login" if harness == "claude_code" else None)
@@ -354,7 +413,8 @@ def launch(world: World, session_id: str, *, flow_agent="build", harness="codex_
         harness=harness, source="launcher", at=started, data=events.SessionLaunchingData(
             name=session_id, mode="manual", flow_agent=flow_agent, started_by="user",
             launch_mode="own_login" if harness == "claude_code" else None,
-            harness_version="2.1.337" if harness == "claude_code" else None, launch=launch_pick(launched=pick),
+            harness_version=harness_version or ("2.1.337" if harness == "claude_code" else None),
+            launch=launch_pick(launched=pick),
         ),
     )).row.seq
     if harness == "claude_code":

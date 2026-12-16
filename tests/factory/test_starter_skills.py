@@ -646,7 +646,9 @@ def test_answer_pr_review_coordinator_and_anton_follow_their_distinct_endings():
     assert "session_propose" in coordinator and "resume_card_write" in coordinator
     assert "step_done" not in coordinator
     anton = prose("anton-git-pr")
-    in_order(anton, "commit", "tests", "pr_create_draft", "allow once", "missing", "never run git push or gh")
+    in_order(anton, "commit", "tests", "cowork opens no draft pr for an anton agent", "keep the commits local and say so",
+             "never run git push or gh")
+    assert "pr_create_draft" not in anton
 
 
 def test_no_skill_holds_a_picks_step():

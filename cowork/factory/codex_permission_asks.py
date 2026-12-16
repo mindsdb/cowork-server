@@ -32,7 +32,7 @@ from cowork.factory.claude_permission_grants import permission_grant
 from cowork.factory.codex_hook_adapter import tab_launch
 from cowork.factory.codex_hook_inputs import permission_match_key
 from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, CODEX_TAB_INBOX_ANSWERS_VERSION, CodexConversationIdText
-from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, hook_refusal
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.hook_inputs import PermissionRequest
 from cowork.factory.mcp_questions import RECEIPT_TIMEOUT_SECONDS, RecentCancellations, call_ask_id
@@ -189,7 +189,8 @@ class CodexPermissions:
 
     def open(self, *, capability: CapabilityRecord, call: PermissionCall, ask_id: str) -> PermissionWait | None:
         """Open the call's ask, and return the wait for the Inbox's answer. None when the call decides nothing at
-        once: it asks for ``pr_create_draft``, whose call opens its own ask, the launch is stale, runs the trust step
+        once: it asks for ``pr_create_draft``, whose call opens its own ask (``_draft_pr_refusal`` answers one that no
+        answer could let push), the launch is stale, runs the trust step
         or has exited, the call was canceled or repeated, or the ask opened for the tab alone, below
         ``CODEX_TAB_INBOX_ANSWERS_VERSION`` or with a grant the card can't state."""
         scope = capability.scope
@@ -200,7 +201,7 @@ class CodexPermissions:
         network = _network_access(tool_name=name, tool_input=arguments.tool_input)
         # A ``pr_create_draft`` call opens its own draft PR ask, the one Inbox ask for it, which only the window
         # answers. A card here would be a second ask for the same call, so the hook decides nothing and Codex's own
-        # prompt stays in the Terminal.
+        # prompt stays in the Terminal, unless ``_draft_pr_refusal`` already denied the call.
         if name == DRAFT_PR_HOOK_TOOL:
             return None
         grant = None
@@ -277,7 +278,24 @@ class CodexPermissions:
             self._linear.pop(ask_id, None)
             self._cancelled.add(ask_id)
 
+    def _draft_pr_refusal(self, *, capability: CapabilityRecord, call: PermissionCall) -> str:
+        """The deny for a ``pr_create_draft`` call that no answer could let push, as a Claude Code tab's hook gives it
+        (``hook_refusal``), so Codex's own prompt doesn't ask first; "" for any other call."""
+        scope = capability.scope
+        assert scope is not None
+        with read_transaction(db_uri=self.db_uri) as db:
+            launch = tab_launch(db=db, capability=capability)
+            version = SessionLaunchingData.model_validate(launch.data).harness_version if launch is not None else None
+        if launch is None or not inbox_answers(version):
+            return ""
+        refused = hook_refusal(session_id=capability.session_id, scope=scope, fields=call.arguments.tool_input)
+        return refused.model_dump_json(by_alias=True, exclude_none=True) if refused is not None else ""
+
     async def ask(self, *, capability: CapabilityRecord, call: PermissionCall, ask_id: str) -> PermissionOutcome:
+        if call.arguments.tool_name == DRAFT_PR_HOOK_TOOL:
+            text = await asyncio.to_thread(self._draft_pr_refusal, capability=capability, call=call)
+            if text:
+                return PermissionOutcome(text=text)
         if call.arguments.tool_name in LINEAR_HOOK_TOOLS:
             wait = await asyncio.to_thread(self._linear_wait, capability=capability, call=call, ask_id=ask_id)
             if wait is None:

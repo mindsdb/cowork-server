@@ -90,6 +90,28 @@ def test_only_unambiguous_literal_commands_can_be_remembered(command):
     assert grant.remember is None
 
 
+@pytest.mark.parametrize("command", [
+    "git push origin work/feature:refs/heads/work/feature", "git push", "git -C /project push origin main",
+    "gh pr create --draft --repo acme/alpha --base main --head work/feature --body-file /tmp/body.md",
+    "gh -R acme/alpha pr merge 5", "gh pr --repo=acme/alpha comment 5 --body-file /tmp/reply.md", "gh api user",
+    "gh issue artifact create 7", "gh run rerun 12",
+])
+def test_a_git_push_or_a_gh_write_offers_no_remember(command):
+    """A launch's ask rule for ``git push`` and gh's writes wins over any allow rule, so a remembered allow would never
+    take effect."""
+    grant = permission_grant(_request("Bash", {"command": command}))
+    assert grant.command == command
+    assert grant.remember is None
+
+
+@pytest.mark.parametrize("command", [
+    "git commit -m push", "git log --grep=push", "git status", "git pushx", "gh pr view 5", "gh pr checks 12",
+    "gh -R acme/alpha pr view 5", "gh run view 5", "gh issue list", "gh apix",
+])
+def test_a_git_or_gh_command_no_ask_rule_names_can_be_remembered(command):
+    assert permission_grant(_request("Bash", {"command": command})).remember == f"Bash({command})"
+
+
 def test_remember_translates_only_the_exact_confirmed_rule_for_this_session():
     grant = permission_grant(_request("Bash", {"command": "pnpm test"}))
     answer = PermissionAnswer(decision="allow_rule", rule="Bash(pnpm test)")
