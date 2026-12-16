@@ -4,15 +4,17 @@ The note is recorded as the agent's final hand-off and closed in the same write
 (``handoffs.finish_final_handoff``), so its work item leaves Needs you and the
 note stays in History. The step moves to the agent's last step, so a Review
 that skipped its Ask for reviews report no longer reads Sign-off."""
+import pytest
 from sqlmodel import col, select
 
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.contract import FINAL_HANDOFF_WITHDRAWAL
 from cowork.factory.event_stream import append_event, events_after
-from cowork.factory.events import WaitingUser
+from cowork.factory.events import END_AGENT_REASON, WaitingUser
 from cowork.factory.handoffs import close_waiting_final_handoffs
 from cowork.factory.inbox_new import read_unread
 from cowork.factory.models import AskRow
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import write_transaction
 from tests.factory import test_factory_mcp as mcp
@@ -174,3 +176,25 @@ async def test_a_note_for_a_hand_off_the_person_opened_before_any_sign_off_leave
     assert await mcp.library_call(client, token, "step_done", summary="Stopped early", next=None,
                                   findings=FINDINGS) == opened.json()
     assert open_asks(scope) == [] and step(scope, item) == "push_fixes"
+
+
+@pytest.mark.parametrize(("role", "kind", "last"), [
+    ("answer", "general", "answer"), ("review", "feature", "ask_for_reviews"), ("pr_review", "pr_review", "post"),
+])
+def test_the_persons_end_of_an_anton_agent_that_hands_off_in_its_chat_is_its_closing_note(
+    caller, factory_work_item_project, role, kind, last,
+):
+    item, scope, name, _, _ = running(caller, factory_work_item_project, role=role, kind=kind, harness="anton")
+    end_event(scope, name, END_AGENT_REASON)
+    assert open_asks(scope) == [] and step(scope, item) == last
+    [note] = asks(scope)
+    assert (note.handoff["kind"], note.state, note.summary) == ("final", "withdrawn", f"{FLOW_AGENT_LABELS[role]} handed off in its chat.")
+    withdrawn = [event for event in events_after(db_uri=scope.db_uri, after=0) if event.kind == "ask.withdrawn"]
+    assert withdrawn[-1].data["reason"] == FINAL_HANDOFF_WITHDRAWAL
+
+
+@pytest.mark.parametrize(("harness", "reason"), [("anton", "process_exit"), ("claude_code", END_AGENT_REASON)])
+def test_an_end_that_is_no_chat_hand_off_still_opens_the_ended_card(caller, factory_work_item_project, harness, reason):
+    _, scope, name, _, _ = running(caller, factory_work_item_project, role="answer", kind="general", harness=harness)
+    end_event(scope, name, reason)
+    assert [(row.handoff["kind"], row.state) for row in open_asks(scope)] == [("ended", "open")]

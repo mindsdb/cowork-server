@@ -1319,6 +1319,35 @@ def open_ended_card(*, session: Session, item: WorkItem, subject_session_id: str
                  summary=f"{FLOW_AGENT_LABELS[item.flow_step]} ended without a hand-off.")
 
 
+def _hands_off_in_chat(*, item: WorkItem, harness: Harness) -> bool:
+    """Whether the agent's frame has it write its hand-off in the chat and ask the person to End it
+    (``launch_frame.signs_off_in_chat``): an Anton agent that ends its work item's flow."""
+    from cowork.factory.launch_frame import signs_off_in_chat
+
+    return (harness == "anton" and item.flow_step in LAST_STEPS
+            and signs_off_in_chat(item=item, flow_agent=item.flow_step, harness=harness))
+
+
+def close_chat_handoff(*, session: Session, item: WorkItem, subject_session_id: str) -> None:
+    """Record the person's End of an agent that hands off in its chat (``_hands_off_in_chat``) as its closing note, in
+    the caller's write. The agent wrote its hand-off in the chat and asked the person to End it, so the End is the
+    hand-off: the note points at the chat, closes as ``finish_final_handoff`` closes one, and the step moves to the
+    agent's last step. Cowork never sees a Sign off asked with Anton's own ``ask_user``, so the End stands for it.
+    Any ask the agent left open closes as the agent's end closes it."""
+    assert item.flow_step is not None
+    for gate in session.exec(_subject_asks(item=item, subject_session_id=subject_session_id).where(
+        AskRow.state == "open",
+    )).all():
+        finish_in_transaction(session=session, row=gate, state="withdrawn", reason="Agent ended", source="sidecar")
+    opened = _open(session=session, item=item, subject_session_id=subject_session_id, kind="final", next_agent=None,
+                   summary=f"{FLOW_AGENT_LABELS[item.flow_step]} handed off in its chat.")
+    row = session.get(AskRow, opened.ask_id)
+    assert row is not None
+    finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
+    if item.agent_step != LAST_STEPS[item.flow_step]:
+        report_agent_step(session=session, item=item, agent_step=LAST_STEPS[item.flow_step])
+
+
 def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) -> None:
     if (not event.work_item_id or not event.session_id or event.data.reason in {"clear", "resume", "fork", "branch"}
             or event.source == "launcher" and event.data.reason in get_args(LaunchFailedReason)):
@@ -1344,6 +1373,9 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
         # nothing. The user's Start again starts or resumes this agent, and an ended card's Run again would start
         # a second one beside it. End agent rules Start again out, so it opens the ended card, whose Run again
         # runs the step again on any harness.
+        return
+    if users_end and _hands_off_in_chat(item=item, harness=event.harness):
+        close_chat_handoff(session=session, item=item, subject_session_id=event.session_id)
         return
     asks = _subject_asks(item=item, subject_session_id=event.session_id)
     saw_sign_off = False
