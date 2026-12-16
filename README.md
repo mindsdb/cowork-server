@@ -1477,6 +1477,26 @@ release name one exact pre-release of a project, as `anton-agent =
 any other pre-release, a newer candidate of the same project included. The anton
 relock removes anton-agent's entry when it locks a final.
 
+On the weekly release PR from `staging` into `main`, `final-release-lock` also
+runs `scripts/anton_final_lock.py --check-release`. It fails unless the lock
+names the newest final anton-agent PyPI can install. An allowed candidate passes
+only while anton has published no final since it, so a candidate ships on
+purpose in a week with no anton final, never by accident. The job summary names
+the locked version, PyPI's newest final with its upload time, and whether the
+allowance applied. PRs into `main` from any other branch, such as hotfixes, keep
+the pre-release rule only.
+
+`.github/workflows/anton-final-lock.yml` relocks staging when anton publishes a
+final, and on a six-hour schedule. Outside the freeze it replaces a locked candidate
+with a final that sorts above it. While staging is frozen (the `staging_frozen`
+repository property), it relocks to PyPI's newest final whenever the locked
+version was uploaded before it, which covers an older final. A candidate anton
+cut after its final stays, and ships only under an allowance. Each run then
+reruns `final-release-lock` on the open release PR when its result is out of
+date, so the check goes red within minutes of anton's notice of a newer final,
+or at the next six-hourly run. `release-lock-ready.yml` reruns it when the
+release PR is marked ready for review.
+
 A repository administrator must also require the `final-release-lock` GitHub
 Actions status check on `main`. This is a branch-rule setting, not something
 merging this workflow enables. Preserve existing protections when adding it.
