@@ -211,9 +211,14 @@ async def post_branch(
         return _refusal(422, "invalid_branch_name")
     except AskError as error:
         reason = error.body.get("reason")
-        return JSONResponse(status_code=error.status_code, content={
-            "error": reason if reason in ("code_worktree_unavailable", AUTO_DECLINED) else "ask_changed",
-        })
+        refusal: AutoDeclinedRefusal | WorktreeUnavailableRefusal | AskChangedRefusal
+        if reason == AUTO_DECLINED:
+            refusal = AutoDeclinedRefusal(error="auto_declined")
+        elif reason == "code_worktree_unavailable":
+            refusal = WorktreeUnavailableRefusal(error="code_worktree_unavailable")
+        else:
+            refusal = AskChangedRefusal(error="ask_changed")
+        return JSONResponse(status_code=error.status_code, content=refusal.model_dump())
     except AskChanged:
         return JSONResponse(status_code=409, content=AskChangedRefusal(error="ask_changed").model_dump())
     except NoRepository as refusal:

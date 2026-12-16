@@ -40,6 +40,7 @@ from cowork.turnqueue.redis_client import SYNC_CALL_BUDGET_S, redis_deadline
 
 if TYPE_CHECKING:
     from cowork.coding.project_models import ProjectResource
+    from cowork.factory.other_stores import ProjectFolder
     from cowork.services.skills import ProjectReferenceRewrite
 
 logger = logging.getLogger(__name__)
@@ -194,7 +195,7 @@ class ProjectPathNotAllowedError(ValueError):
 def library_folder_overlap(*, folder: str | Path, project_name: str, removes_a_remote: bool = False) -> str:
     """Why a project can't take `folder`, which equals, sits inside or holds
     the own Library folder of the project `project_name`
-    (`overlapping_library_folder_project`). With `removes_a_remote`, the
+    (`LibraryFolderOwners`). With `removes_a_remote`, the
     change only removes a checkout's remote, so the text says why that
     matters and what the person can do instead."""
     overlap = f"'{folder}' is the Library folder of the project '{project_name}', sits inside it, or holds it."
@@ -203,30 +204,76 @@ def library_folder_overlap(*, folder: str | Path, project_name: str, removes_a_r
     return f"{overlap} Choose another folder."
 
 
-def overlapping_library_folder_project(session: ScopedSession, *, path: Path) -> str | None:
-    """The name of the project whose own Factory Library folder `path`
-    equals, sits inside or holds, or None when it overlaps none. A project's
-    chats and agents work in its own folder in place, and Factory's agents in
-    each folder it lists and each checkout with no remote, so the files they
-    work on would list as the project's pages, as a worktree's would. A
-    project refuses such a folder, and the Library folder's Save refuses the
-    same overlap from its side (`cowork.factory.library_folder`). Both
-    compare folders as their volume opens them (`folders_overlap`), so on a
-    volume that tells case apart `Notes` neither is nor holds `notes`."""
-    from cowork.factory.library_folder import folders_overlap, real_folder
-    from cowork.factory.models import FactoryProjectLibraryFolder
+class LibraryFolderOwners:
+    """The projects whose own Factory Library folder a folder equals, sits
+    inside or holds: in this store, and in the other stores of this build
+    (``cowork.factory.other_stores``). A project's chats and agents work in
+    its own folder in place, and Factory's agents in each folder it lists and
+    each checkout with no remote, so the files they work on would list as the
+    Library folder's project's pages, as a worktree's would. A project refuses
+    such a folder, and the Library folder's Save refuses the same overlap from
+    its side (``cowork.factory.library_folder``). Both compare folders as
+    their volume opens them (``real_folders_overlap``), so on a volume that
+    tells case apart ``Notes`` neither is nor holds ``notes``.
 
-    if not session.has_table(FactoryProjectLibraryFolder):
+    A comparison reads the disk, and a saved Library folder may sit on a slow
+    share, so each pair of folders is compared once per instance. The other
+    stores are read once per instance (``read_other_stores``), since this
+    store's lock doesn't guard them. A caller that must check under the
+    store's writer lock reads the other stores, and checks each folder it
+    knows of, before it takes the lock, so the check under the lock reads the
+    disk only for a row saved since."""
+
+    def __init__(self, session: ScopedSession) -> None:
+        self.session = session
+        self._others: list[ProjectFolder] | None = None
+        self._overlaps: dict[tuple[str, str], bool] = {}
+
+    def read_other_stores(self) -> list[ProjectFolder]:
+        """The other stores' Library folders, read once per instance. A
+        caller that checks a folder under this store's writer lock calls this
+        before it takes the lock."""
+        from cowork.factory.other_stores import other_stores_library_folders
+
+        if self._others is None:
+            url = self.session.get_bind().url.render_as_string(hide_password=False)
+            self._others = other_stores_library_folders(db_uri=url)
+        return self._others
+
+    def _saved(self) -> list[ProjectFolder]:
+        from cowork.factory.models import FactoryProjectLibraryFolder
+        from cowork.factory.other_stores import ProjectFolder
+
+        others = self.read_other_stores()
+        rows = self.session.exec(
+            self.session.select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)
+        ).all()
+        here = []
+        for row in rows:
+            owner = self.session.get(Project, row.project_id)
+            name = display_label(owner) if owner else str(row.project_id)
+            here.append(ProjectFolder(folder=Path(row.folder), project_name=name))
+        return [*here, *others]
+
+    def _overlap(self, *, path: Path, saved: Path) -> bool:
+        from cowork.factory.library_folder import real_folder, real_folders_overlap
+
+        key = (str(path), str(saved))
+        if key not in self._overlaps:
+            self._overlaps[key] = real_folders_overlap(left=real_folder(folder=path), right=real_folder(folder=saved))
+        return self._overlaps[key]
+
+    def owner(self, *, path: Path) -> str | None:
+        """The name of the first project whose own Library folder ``path``
+        equals, sits inside or holds, or None when it overlaps none."""
+        from cowork.factory.models import FactoryProjectLibraryFolder
+
+        if not self.session.has_table(FactoryProjectLibraryFolder):
+            return None
+        for saved in self._saved():
+            if self._overlap(path=path, saved=saved.folder):
+                return saved.project_name
         return None
-    real = real_folder(folder=path)
-    rows = session.exec(
-        session.select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)
-    ).all()
-    for row in rows:
-        if folders_overlap(left=real, right=real_folder(folder=Path(row.folder))):
-            owner = session.get(Project, row.project_id)
-            return display_label(owner) if owner else str(row.project_id)
-    return None
 
 
 class ProjectInUseError(Exception):
@@ -321,6 +368,11 @@ def sits_in_another_partition(
 class ProjectService:
     def __init__(self, session: ScopedSession) -> None:
         self.session = session
+        #: The projects whose own Library folder an adopted folder, or a
+        #: folder a new project lists, overlaps. A caller that stages a
+        #: project's folders hands this to its ``ProjectRepositoryService``,
+        #: so the other stores are read once.
+        self.library_folders = LibraryFolderOwners(session)
 
     def ensure_general_for_scope(self) -> Project | None:
         """The caller's default project, provisioned on demand.
@@ -1029,8 +1081,14 @@ class ProjectService:
         open, list or start write the head there
         (`cowork.factory.library.publish_pending_page`), where the
         outside-change check would keep that older file as an `external`
-        version on top of the head. A page listed from the folder fits no
-        place in the store, so the Library leaves it out instead."""
+        version on top of the head. A page whose file the Save found at its
+        path, which the person's file there makes `file_origin` `folder`,
+        counts too: Cowork made it in the store, where its file lives from now
+        on, so it takes `file_origin` `cowork` again, and the person's file in
+        the folder stays as it is. A page a listing made from the folder fits
+        no place in the store, so the Library leaves it out instead
+        (`cowork.factory.library.made_by_a_listing`)."""
+        from cowork.factory.library import made_by_a_listing
         from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
 
         if (
@@ -1039,13 +1097,28 @@ class ProjectService:
         ):
             return
         pages = self.session.select(LibraryPageRow).where(
-            LibraryPageRow.project_id == str(project_id),
-            LibraryPageRow.file_origin == "cowork",
-            LibraryPageRow.head_version > 0,
+            LibraryPageRow.project_id == str(project_id), LibraryPageRow.head_version > 0,
         )
         for page in self.session.exec(pages).all():
+            if made_by_a_listing(page=page):
+                continue
             page.pending_version = page.head_version
+            page.file_origin = "cowork"
             self.session.add(page)
+
+    def _forget_unlisted_library_files(self, project_id: UUID) -> None:
+        """Delete the project's records of the files in its own Library
+        folder whose listed pages were deleted (`library_unlisted_files`),
+        which only that folder's listing reads. The table keys them by the
+        project's id with no foreign key, so the delete's cascade leaves them,
+        and no listing of the folder runs for the project again."""
+        from cowork.factory.models import LibraryUnlistedFile
+
+        if not self.session.has_table(LibraryUnlistedFile):
+            return
+        unlisted = self.session.select(LibraryUnlistedFile).where(LibraryUnlistedFile.project_id == str(project_id))
+        for row in self.session.exec(unlisted).all():
+            self.session.delete(row)
 
     def _adopt_project_dir(self, base: str, path: Path) -> tuple[str, Path]:
         """Take a folder the user already has, creating nothing.
@@ -1074,7 +1147,7 @@ class ProjectService:
             raise ValueError("Choose a folder outside the Cowork projects directory")
         if self._path_in_use(resolved):
             raise ValueError("Another project already uses this folder")
-        if (owner := overlapping_library_folder_project(self.session, path=resolved)) is not None:
+        if (owner := self.library_folders.owner(path=resolved)) is not None:
             raise ValueError(library_folder_overlap(folder=resolved, project_name=owner))
         # Refused rather than bumped to `<name>-2`. The allocated path can
         # safely bump because `mkdir` arbitrates a concurrent pair; adoption
@@ -1129,6 +1202,15 @@ class ProjectService:
         path: Path | None = None,
         repositories: list[ProjectResource] | None = None,
     ) -> Project:
+        from cowork.services.project_repositories import ProjectRepositoryService
+
+        repository_service = ProjectRepositoryService(self.session, library_folders=self.library_folders)
+        # The Library folder checks read the other stores and the disk, so they run before the name lock and before
+        # the INSERT takes this store's writer lock. The checks under those locks then compare only a Library folder
+        # saved since. A deployment that refuses a chosen folder (`_adopt_project_dir`) reads nothing for one.
+        if path is not None and not tenant_scope_required():
+            self.library_folders.read_other_stores()
+        repository_service.compare_library_folders(repositories or [])
         with self._name_namespace_lock():
             project = self.stage_project_create(name, project_id=project_id, path=path)
             project_dir = Path(project.path)
@@ -1136,9 +1218,8 @@ class ProjectService:
             try:
                 if repositories:
                     from cowork.coding.project_models import repository_connections
-                    from cowork.services.project_repositories import ProjectRepositoryService
 
-                    ProjectRepositoryService(self.session).stage_resources(project, repositories)
+                    repository_service.stage_resources(project, repositories)
                     chosen = repository_connections(repositories, [])
                     if chosen:
                         project.code_connections = [connection.model_dump() for connection in chosen]
@@ -1583,6 +1664,7 @@ class ProjectService:
             if before_commit is not None:
                 before_commit()
             self._republish_library_pages_in_the_store(project_id)
+            self._forget_unlisted_library_files(project_id)
             self.session.delete(project)
             from cowork.factory.models import KindOfWorkRow, MemoryFolderRow
 

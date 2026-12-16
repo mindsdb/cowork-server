@@ -206,6 +206,37 @@ class WorkItemProposeResult(ToolResult):
     state: Literal["pending"] = "pending"
 
 
+class LibraryText(ToolResult):
+    """A Library page's text as an agent reads it. The text of a page an
+    agent reads as reference data (``_reads_as_reference_data``) carries the
+    marker of text Cowork didn't write, ``trust`` and ``instruction``
+    (``UNTRUSTED_REFERENCE``), first, so the agent reads it before the
+    text. Any other text carries neither key."""
+
+    trust: str | None = None
+    instruction: str | None = None
+
+    def answer(self) -> dict:
+        """The text as the agent reads it, with no marker key on a text that isn't reference data."""
+        return self.model_dump(mode="json", exclude_none=True)
+
+
+class WorkItemNote(LibraryText):
+    """A work item's description, as ``work_item_get`` answers it under ``note``."""
+
+    version: int
+    markdown: str
+
+
+class LibraryReadResult(LibraryText):
+    """A Library page, as ``library_read`` answers it."""
+
+    page_id: str
+    version: int
+    title: str
+    markdown: str
+
+
 class LibraryReadInput(ToolInput):
     address: str = Field(min_length=1, description=(
         "A page ID or library: address, optionally with #L42, #doc-heading or a tray send's #snd_ thread address."
@@ -540,15 +571,6 @@ def _work_item_propose(caller: Caller, args: ChangeProposalInput) -> WorkItemPro
     return WorkItemProposeResult(change_ask_id=ask_id)
 
 
-class _NoteRead(NamedTuple):
-    """A work item's note at the version one ``work_item_get`` read keeps for all its parts."""
-
-    version: int
-    markdown: str
-    #: Whether the agent reads this version's text as reference data (``_reads_as_reference_data``).
-    marked: bool
-
-
 class _GetCursor(NamedTuple):
     """Where a later part of a ``work_item_get`` read starts: the note's version its first part read, or 0 for a work
     item with no note, the position in the text the read sends in parts, and the check of the drafts it sends
@@ -585,7 +607,7 @@ def _drafts_check(*, texts: Mapping[str, str]) -> str:
     return sha256(json.dumps(drafts).encode()).hexdigest()[:4]
 
 
-def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> _NoteRead | None:
+def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> WorkItemNote | None:
     """The item's note at its head, or at ``version`` for a later part of a read, so every part of one read holds
     the same version's text even after an append. None for an item with no note."""
     scope = caller.scope
@@ -606,9 +628,9 @@ def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> _NoteR
             ).body_markdown
         except LibraryError:
             raise ToolRefusal("invalid_argument") from None
-    return _NoteRead(
+    return WorkItemNote(
+        **_reference_marker(db_uri=scope.db_uri, page=page, version=version),
         version=version, markdown=markdown,
-        marked=_reads_as_reference_data(db_uri=scope.db_uri, page=page, version=version),
     )
 
 
@@ -674,7 +696,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     sent_back = read_sent_back_draft(db_uri=scope.db_uri, item=item) if scope.flow_agent == "start_work" else None
     # The person's Sign off is their word on the draft it added, so beside a description that reads as reference
     # data the agent reads that draft unmarked.
-    signed = read_signed_draft(db_uri=scope.db_uri, item=item) if note is not None and note.marked else None
+    signed = read_signed_draft(db_uri=scope.db_uri, item=item) if note is not None and note.trust is not None else None
     # The text that can pass one answer's budget comes in parts, in the order the agent joins them.
     texts = {field: tray_text(text=text) for field, text in (
         ("note", None if note is None else note.markdown),
@@ -693,7 +715,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     def carried(field: str, share: str) -> dict:
         if field == "note":
             assert note is not None
-            return {**(UNTRUSTED_REFERENCE if note.marked else {}), "version": version, "markdown": share}
+            return note.model_copy(update={"markdown": share}).answer()
         return {"draft": share}
 
     def following(end: int) -> str | None:
@@ -861,27 +883,39 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
         with StringIO(markdown, newline=None) as source:
             lines = islice(source, first - 1, line_number + 20)
             markdown = "\n".join(f"{n}: {line.removesuffix('\n')}" for n, line in enumerate(lines, first))
-    read = {"page_id": page.page_id, "version": page.version, "title": page.title, "markdown": markdown}
     # The user's source material reaches the agent marked as data, on every kind of address.
-    marked = _reads_as_reference_data(db_uri=scope.db_uri, page=page, version=page.version)
-    return {**UNTRUSTED_REFERENCE, **read} if marked else read
+    return LibraryReadResult(
+        **_reference_marker(db_uri=scope.db_uri, page=page, version=page.version),
+        page_id=page.page_id, version=page.version, title=page.title, markdown=markdown,
+    ).answer()
+
+
+def _reference_marker(*, db_uri: str, page: PageDetail, version: int) -> dict[str, str]:
+    """The marker ``page``'s text carries for an agent (``LibraryText``): ``UNTRUSTED_REFERENCE`` for reference
+    data (``_reads_as_reference_data``), else none."""
+    return UNTRUSTED_REFERENCE if _reads_as_reference_data(db_uri=db_uri, page=page, version=version) else {}
 
 
 def _reads_as_reference_data(*, db_uri: str, page: PageDetail, version: int) -> bool:
-    """Whether an agent reads the text of ``version`` of ``page`` as
-    reference data: the user's
-    source material, and any page whose text a writer of the project's own
-    Library folder may have written, a teammate's commit or a sync among
-    them. That is a page a listing made from a file there, such as a
-    top-level context.md the coordinator reads as ``project:context``, and
-    a page of any kind there whose text holds an edit of its file that
-    Cowork kept (``outside_edit_in_own_folder``), whoever first made the
-    file: a work item's description, a findings page or a resume card as
-    much as a project page. It stays so until the person gives their own
-    word on the page's text in the window, such as a save or a restore,
-    since every version Cowork writes on its own carries the text below it
-    forward: an agent's save, and an Inbox answer written under its item."""
-    return page.kind == "source" or page.file_origin == "folder" or outside_edit_in_own_folder(
+    """Whether an agent reads this version of ``page`` as reference data: always for
+    a ``source`` page, the user's source material, listed from the
+    project's own Library folder or added through Cowork; and for a page of
+    any other kind whose text a writer of the project's own Library folder
+    may have written, a teammate's commit or a sync among them, that the
+    person hasn't given their own word on since
+    (``outside_edit_in_own_folder``). That is a page a listing made from a
+    file there, such as a top-level context.md the coordinator reads as
+    ``project:context``, whose version 1 is that file whatever writer it
+    names, and a page whose file Cowork first made whose text holds an edit
+    of the file that Cowork kept: a work item's description, a findings page
+    or a resume card as much as a project page. Such a page stays so until the
+    person gives their own word on its text in the window, such as a save or
+    a restore, since every version Cowork writes on its own carries the
+    text below it forward: an agent's save, the coordinator's save of
+    Context, State or Log, and an Inbox answer written under its item. Their
+    word ends it for a listed README, Context, State or Log as much as for a
+    page Cowork made."""
+    return page.kind == "source" or outside_edit_in_own_folder(
         db_uri=db_uri, page_id=page.page_id, version=version,
     )
 

@@ -17,7 +17,7 @@ from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.work_item_contracts import (
-    FLOW_AGENT_LABELS, PR_FIX, FlowAgent, WorkItem, WorkKind, short_work_item_id,
+    FLOW_AGENT_LABELS, PR_FIX, FlowAgent, WorkItem, WorkItemMode, WorkKind, short_work_item_id,
 )
 
 FIRST_AGENT_LABELS: dict[FirstAgent, str] = {agent: FLOW_AGENT_LABELS[agent] for agent in get_args(FirstAgent)}
@@ -58,9 +58,10 @@ class FactoryStartPick(BaseModel):
             raise ValueError("The engine permission mode is a Codex engine setting")
         return self
 
-    def go_pick(self, *, flow_agent: FlowAgent, mode: Literal["manual", "auto"]) -> GoPick:
-        """The go this click records for ``flow_agent``, in the work item's ``mode`` as it stands, which a start
-        never changes. Ask in the Inbox starts Claude Code with
+    def go_pick(self, *, flow_agent: FlowAgent, mode: WorkItemMode) -> GoPick:
+        """The go this click records for ``flow_agent``, in the work item's ``mode`` as it stands. Only the Start
+        box's first Start sets the mode, from its Mode pill, and it sets it before the go; any later start leaves
+        it as it is. Ask in the Inbox starts Claude Code with
         ``--permission-mode default`` and a Codex tab with its Codex recommendation, which desktop main
         builds; the go records the Codex engine's mode as the ask showed it."""
         return GoPick(

@@ -31,6 +31,22 @@ from cowork.factory.write_path import read_transaction, writer_lock
 RECEIPT_TIMEOUT_SECONDS = 2 * CONNECT_SECONDS + 5
 
 
+#: What a restart retry's ask adds to its call's own ask id (``retry_ask_id``).
+_RETRY_SUFFIX = "-retry"
+
+
+def retry_ask_id(*, call_id: str) -> str:
+    """The ask a restart retry of the call whose own ask is ``call_id`` opens: startup recovery withdrew the call's
+    own ask, and the retry asks again in its place under a new ``opened_seq``."""
+    return call_id + _RETRY_SUFFIX
+
+
+def retried_ask_id(*, ask_id: str) -> str | None:
+    """The call's own ask that ``ask_id``, a restart retry's ask (``retry_ask_id``), asks again in place of, or None
+    for an ask that is no retry."""
+    return ask_id.removesuffix(_RETRY_SUFFIX) if ask_id.endswith(_RETRY_SUFFIX) else None
+
+
 def call_ask_id(*, prefix: str, scope: SessionScope, session_id: str, client: str, request_id: int | str) -> str:
     """The ask of one held MCP call: ``ask_user``'s question, or a Codex tab's ``permission_request``
     (``cowork.factory.codex_permission_asks``)."""
@@ -203,7 +219,7 @@ class QuestionCalls:
 
     def confirm(self, *, call_id: str, receipt: str) -> None:
         with writer_lock(db_uri=self.db_uri):
-            hold = self._live.get(call_id + "-retry") or self._live.get(call_id)
+            hold = self._live.get(retry_ask_id(call_id=call_id)) or self._live.get(call_id)
             if hold is not None and hold.wait.receipt == receipt and hold.wait.answer.done():
                 self.broker.confirm(ask_id=hold.wait.ask_id)
 
@@ -214,7 +230,7 @@ class QuestionCalls:
 
     def cancel(self, *, call_id: str, disconnected: bool = False) -> None:
         with writer_lock(db_uri=self.db_uri):
-            hold = self._live.get(call_id + "-retry") or self._live.get(call_id)
+            hold = self._live.get(retry_ask_id(call_id=call_id)) or self._live.get(call_id)
             if hold is not None:
                 if disconnected:
                     self.broker.withdraw(ask_id=hold.wait.ask_id, reason="Agent disconnected")
@@ -241,7 +257,7 @@ class QuestionCalls:
                         != [args.card_question()]
                     ):
                         raise QuestionError("question_request_conflict")
-                    live = self._live.get(call_id + "-retry") or self._live.get(call_id)
+                    live = self._live.get(retry_ask_id(call_id=call_id)) or self._live.get(call_id)
                     if live is not None:
                         if not request.retry:
                             raise QuestionError("question_in_progress")
@@ -256,7 +272,7 @@ class QuestionCalls:
                         col(FactoryEventRow.data)["opened_seq"].as_integer() == original.opened_seq,
                         col(FactoryEventRow.data)["reason"].as_string() == COWORK_RESTARTED,
                     ).limit(1)).first()
-                    ask_id = call_id + "-retry"
+                    ask_id = retry_ask_id(call_id=call_id)
                     if restarted is None or db.get(AskRow, ask_id) is not None:
                         raise QuestionError("question_already_closed")
                     expires_at = original.expires_at

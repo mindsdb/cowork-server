@@ -56,7 +56,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem,
-    WorkItemCreate, WorkKind,
+    WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
 )
 from cowork.factory.work_item_repositories import check_coordinator_repositories
 from cowork.factory.work_items import (
@@ -65,6 +65,7 @@ from cowork.factory.work_items import (
     create_work_item_in_transaction,
     first_launch_id_in_transaction,
     get_work_item_in_transaction,
+    patch_work_item_in_transaction,
     start_todo_in_transaction,
 )
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -124,6 +125,9 @@ class FactoryStartRequest(BaseModel):
     note_base_version: Annotated[int, Field(strict=True, ge=1)] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    #: The mode the Start box's Mode pill picked. None keeps the kind's own mode. Only the window sends it: the
+    #: route takes the window proof, so an agent's call can't turn Auto on.
+    mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
     #: True while the project's coordinator takes the prepare line the window types after this Start: the Start then
     #: creates the Draft and opens Plan's card with no go, and the user's Start on that card starts it.
     #: False records the click as the go and starts the agent at once. The window decides it from the coordinator's
@@ -143,7 +147,7 @@ class FactoryStartRequest(BaseModel):
     @classmethod
     def _launchable_opening(cls, value: StartPrefill | None) -> StartPrefill | None:
         # The opening's mode is the one the prefill reported for the work item. The work item's own mode comes
-        # from ``starting_mode`` in the Start's write, never from the opening.
+        # from ``starting_mode`` in the Start's write, or from the request's ``mode``, never from the opening.
         if value is not None:
             pick = value.prefill
             if (pick.harness not in get_args(StartHarness)
@@ -246,7 +250,7 @@ class AgentProposal(BaseModel):
     recommended_ultracode: bool | None = Field(
         default=None, description="Claude Code only: whether to suggest Ultracode. True is refused on Codex and Anton.",
     )
-    recommended_mode: Literal["manual", "auto"] | None = None
+    recommended_mode: WorkItemMode | None = None
     work_kind: WorkKind | None = Field(
         default=None,
         description=(
@@ -512,7 +516,7 @@ def _record_suggestion(*, session: Session, db_uri: str, row: AskRow, proposal: 
 
 def _start_todo(
     *, session: Session, owner: str, request: FactoryStartRequest, draft: WorkItemCreate, pr: PrFixTarget | None,
-    mode: Literal["manual", "auto"],
+    mode: WorkItemMode,
 ) -> WorkItem:
     """Make the request's Draft to-do the work item a new Start would create, keeping the to-do's title, and save
     the Start's text as the note's new version by the user, on the note version the Start box read, when the person
@@ -589,6 +593,12 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                 )
             else:
                 item = _start_todo(session=session, owner=owner, request=request, draft=draft, pr=pr, mode=mode)
+            if request.mode is not None:
+                # The same change as the work item page's switch, so Auto reads the mode as set from it on. The
+                # go below reads the item again and runs in this mode. A pick equal to the mode records nothing.
+                item = patch_work_item_in_transaction(
+                    session=session, owner_user_id=owner, work_item_id=item.id, patch=WorkItemPatch(mode=request.mode),
+                )
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             if not request.waits_for_the_coordinator:
                 _record_click(

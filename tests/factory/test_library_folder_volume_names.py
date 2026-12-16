@@ -23,7 +23,6 @@ stand-in for it elsewhere (``_NormalizationKeepingVolume``).
 import errno
 import os
 import shutil
-import tempfile
 import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
@@ -34,6 +33,7 @@ import pytest
 from sqlmodel import Session
 
 from cowork.coding.project_models import LocalFolderResource
+from cowork.common import paths
 from cowork.common.paths import rejoined_path
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
@@ -42,10 +42,10 @@ from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
 from cowork.factory.library_contracts import path_key
 from cowork.factory.library_folder import (
     RealFolder,
-    folders_overlap,
     list_library_folder,
     overlaps_a_folder,
     real_folder,
+    real_folders_overlap,
     same_folder,
 )
 from cowork.factory.models import FactoryProjectLibraryFolder
@@ -54,10 +54,12 @@ from cowork.factory.write_path import read_transaction
 from cowork.services.project_repositories import ProjectResourceConflictError
 from cowork.services.projects import ProjectService
 from tests.factory.test_library_folder import (  # noqa: F401  (folder_api is a fixture)
+    PERMISSION_BITS,
     POSIX_ONLY,
     _add_project,
     _list_in,
     _pages,
+    _path,
     _save,
     _set_folder,
     folder_api,
@@ -184,8 +186,10 @@ class _NormalizationKeepingVolume:
     or a link (open, stat, lstat, unlink, rename, replace, link, mkdir,
     rmdir, listdir and scandir, which the server's pinned folder helpers and
     the tests' own writes use, ``dir_fd`` included) takes and shows that
-    name in its own spelling. So the server's code runs unchanged over two
-    files the real volume would fold into one, and the volume's case rule
+    name in its own spelling, and so does each rename with a flag that goes
+    to the C library past ``os``, the swap and the exclusive rename
+    (``paths._rename_with_flag``). So the server's code runs unchanged over
+    two files the real volume would fold into one, and the volume's case rule
     stays the real one: ext4's on a volume that tells case apart, NTFS's on
     APFS by default. ``open()`` and ``pathlib``'s reads and writes go past
     it, so the tests write and read through ``os`` (``_write``, ``_read``).
@@ -202,6 +206,12 @@ class _NormalizationKeepingVolume:
             monkeypatch.setattr(os, name, self._two(getattr(os, name)))
         real_scandir = os.scandir
         monkeypatch.setattr(os, "scandir", lambda path=".": _ShownScan(real_scandir(self.disk(path)), scanned=path))
+        real_rename_with_flag = paths._rename_with_flag
+
+        def rename_with_flag(source, name, dest, new_name, *, flag):
+            real_rename_with_flag(source, self._on_disk(name), dest, self._on_disk(new_name), flag=flag)
+
+        monkeypatch.setattr(paths, "_rename_with_flag", rename_with_flag)
 
     @classmethod
     def _on_disk(cls, part: str) -> str:
@@ -279,7 +289,7 @@ def _bodies(*, db_uri: str, project_id: str) -> dict[str, tuple[str, str]]:
 
 
 def _look(*, db_uri: str, project_id: str) -> int:
-    return list_library_folder(db_uri=db_uri, project_id=UUID(project_id), owner_user_id=OWNER)
+    return list_library_folder(db_uri=db_uri, project_id=UUID(project_id), owner_user_id=OWNER).listed
 
 
 def _window_save(client, *, page_id: str, base_version: int, markdown: str):
@@ -466,6 +476,71 @@ def test_a_name_rewritten_from_nfd_to_nfc_stays_one_page_where_the_volume_opens_
     assert _pages(db_uri=db, project_id=project) == {}
 
 
+@pytest.mark.parametrize(("name", "renamed"), [
+    pytest.param("Заметки.md", "заметки.md", id="cyrillic"),
+    pytest.param("Čas.md", "čas.md", id="latin-extended"),
+    pytest.param("Łódź.md", "łódź.md", id="polish"),
+])
+def test_a_case_only_rename_outside_latin_1_stays_one_page_where_the_volume_opens_both_as_one_file(
+    folder_api, factory_home, factory_work_item_project, tmp_path, name, renamed,
+):
+    """The folder's rule folds only ASCII and Latin-1 case (``NameFolding.key``), but APFS by default opens
+    ``Заметки.md`` as ``заметки.md``. After another program renames a listed file in case only, the listing finds
+    the new spelling under a key no page holds, asks the volume whether the page's own spelling opens the same
+    file, and lists no second page for it. The page reads the file. On a volume that tells case apart, a second
+    name linked to the file stands in for that."""
+    db, project = factory_home.db_uri, factory_work_item_project
+    notes = tmp_path / "notes"
+    _write(notes / name, b"# notes\n")
+    assert _save(folder_api, project_id=project, folder=notes).json()["listed"] == 1
+    os.rename(notes / name, notes / renamed)
+    if not os.path.lexists(notes / name):
+        os.link(notes / renamed, notes / name)
+    edited = b"# notes\n\nAn edit after the rename.\n"
+    _write(notes / renamed, edited)
+
+    assert _look(db_uri=db, project_id=project) == 0
+    assert _bodies(db_uri=db, project_id=project) == {name: (edited.decode(), "ok")}
+
+
+def test_a_name_in_another_case_outside_latin_1_lists_as_its_own_page_where_the_volume_tells_case_apart(
+    folder_api, factory_home, factory_work_item_project, case_sensitive,
+):
+    """``Заметки.md`` and ``заметки.md`` are two files on ext4, each with its own inode, so the second lists as a
+    page of its own."""
+    db, project = factory_home.db_uri, factory_work_item_project
+    _write(case_sensitive / "Заметки.md", b"# Upper\n")
+    assert _save(folder_api, project_id=project, folder=case_sensitive).json()["listed"] == 1
+    _write(case_sensitive / "заметки.md", b"# Lower\n")
+
+    assert _look(db_uri=db, project_id=project) == 1
+    assert _bodies(db_uri=db, project_id=project) == {
+        "Заметки.md": ("# Upper\n", "ok"), "заметки.md": ("# Lower\n", "ok"),
+    }
+
+
+@PERMISSION_BITS
+def test_a_pages_spelling_in_a_folder_the_sidecar_may_not_open_matches_no_new_file_and_the_look_lists_it(
+    folder_api, factory_home, factory_work_item_project, case_sensitive,
+):
+    """On ext4, a page at ``Archive/plan.md`` and a new ``archive/plan.md`` share a ``path_key``, so the listing asks
+    the volume whether the two names open one file. When the sidecar may not open ``Archive/``, that lookup has no
+    answer, so the new file lists as any new file does, and the Look still answers."""
+    project = factory_work_item_project
+    _write(case_sensitive / "Archive" / "plan.md", b"# Old plan\n")
+    assert _save(folder_api, project_id=project, folder=case_sensitive).json()["listed"] == 1
+    _write(case_sensitive / "archive" / "plan.md", b"# New plan\n")
+    (case_sensitive / "Archive").chmod(0)
+    try:
+        look = folder_api.post(_path(project_id=project, listing=True))
+    finally:
+        (case_sensitive / "Archive").chmod(0o755)
+
+    assert look.status_code == 200, look.text
+    assert (look.json()["listed"], look.json()["unread_folders"]) == (1, 1)
+    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=project)) == ["Archive/plan.md", "archive/plan.md"]
+
+
 @pytest.mark.parametrize("place", ["tmp_path", *_folding_places()])
 def test_two_spellings_with_several_marks_list_as_one_page_per_file_the_volume_holds(
     folder_api, factory_home, factory_work_item_project, tmp_path, request, place,
@@ -521,10 +596,13 @@ def test_a_save_asks_the_folders_volume_how_it_compares_names_and_leaves_nothing
     )
 
 
+@pytest.mark.parametrize("refusal", [errno.EILSEQ, errno.EINVAL])
 def test_a_volume_that_refuses_a_name_with_an_accent_keeps_its_rule_folding_normalization(
-    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch,
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, refusal,
 ):
-    """Such a volume holds no name in NFD either, so no two names it holds differ only in normalization."""
+    """Such a volume holds no name in NFD either, so no two names it holds differ only in normalization. A volume
+    refuses a byte sequence it can't hold with EILSEQ, and Linux's vfat refuses a character its character set
+    lacks with EINVAL."""
     project = factory_work_item_project
     notes = tmp_path / "notes"
     notes.mkdir()
@@ -532,13 +610,41 @@ def test_a_volume_that_refuses_a_name_with_an_accent_keeps_its_rule_folding_norm
 
     def refusing(pinned, name, *args, **kwargs):
         if not name.isascii():
-            raise OSError(errno.EILSEQ, "Illegal byte sequence")
+            raise OSError(refusal, os.strerror(refusal))
         return real(pinned, name, *args, **kwargs)
 
     monkeypatch.setattr(library_folder, "dir_open", refusing)
     assert _save(folder_api, project_id=project, folder=notes).status_code == 200
     assert os.listdir(notes) == []
     assert _rule(db_uri=factory_home.db_uri, project_id=project) == (not _tells_case_apart(notes), True)
+
+
+@pytest.mark.parametrize("failure", [errno.ENOSPC, errno.EDQUOT, errno.EIO])
+def test_a_save_whose_accented_check_file_fails_for_another_reason_saves_no_rule(
+    folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, failure,
+):
+    """A full volume or a quota makes the folder unwritable. An unrelated I/O error still surfaces.
+    Neither failure tells how the volume compares names. Save leaves no rule or check file."""
+    project = factory_work_item_project
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    real = library_folder.dir_open
+
+    def failing(pinned, name, *args, **kwargs):
+        if not name.isascii():
+            raise OSError(failure, os.strerror(failure))
+        return real(pinned, name, *args, **kwargs)
+
+    monkeypatch.setattr(library_folder, "dir_open", failing)
+    if failure == errno.EIO:
+        with pytest.raises(OSError) as raised:
+            _save(folder_api, project_id=project, folder=notes)
+        assert raised.value.errno == failure
+    else:
+        response = _save(folder_api, project_id=project, folder=notes)
+        assert (response.status_code, response.json()) == (409, {"detail": {"error": "library_folder_unwritable"}})
+    assert os.listdir(notes) == []
+    assert folder_api.get(_path(project_id=project)).json()["folder"] is None
 
 
 # --- A volume that tells case apart --------------------------------------------
@@ -674,7 +780,7 @@ def test_a_project_refuses_only_a_folder_over_a_library_folder_where_the_volume_
     factory_home, factory_work_item_project, case_sensitive, picked, refused,
 ):
     """A project made from a folder, a folder a project lists, and a worktrees folder each compare their folder with
-    each project's Library folder as the volume opens them (``overlapping_library_folder_project`` and
+    each project's Library folder as the volume opens them (``LibraryFolderOwners`` and
     ``overlaps_a_folder``)."""
     desk = _desk(case_sensitive, factory_home.db_uri)
     folder = desk.place / picked
@@ -721,19 +827,21 @@ def test_folders_compare_as_the_volume_opens_them_where_it_tells_case_apart(case
     notes, upper = real_folder(folder=case_sensitive / "notes"), real_folder(folder=case_sensitive / "Notes")
     assert notes.key == upper.key
     assert not same_folder(left=notes, right=upper)
-    assert not folders_overlap(left=notes, right=real_folder(folder=case_sensitive / "Notes" / "x"))
-    assert folders_overlap(left=notes, right=real_folder(folder=case_sensitive / "notes" / "y"))
+    assert not real_folders_overlap(left=notes, right=real_folder(folder=case_sensitive / "Notes" / "x"))
+    assert real_folders_overlap(left=notes, right=real_folder(folder=case_sensitive / "notes" / "y"))
     gone = real_folder(folder=case_sensitive / "gone")
-    assert folders_overlap(left=gone, right=real_folder(folder=case_sensitive / "GONE" / "x"))
+    assert real_folders_overlap(left=gone, right=real_folder(folder=case_sensitive / "GONE" / "x"))
     assert not overlaps_a_folder(folder=case_sensitive / "Notes", folders=[case_sensitive / "notes"])
 
 
-@pytest.mark.skipif(_tells_case_apart(Path(tempfile.gettempdir())), reason="needs a volume that folds case")
 def test_another_spelling_of_a_folder_is_that_folder_where_the_volume_folds_case(
     folder_api, factory_home, factory_work_item_project, tmp_path,
 ):
     """APFS by default opens ``shelf/TEAM`` as ``shelf/team``, so the Save refuses it, and the folders inside it and
-    the folders that hold it in any case, as another project's Library folder."""
+    the folders that hold it in any case, as another project's Library folder. The test asks the volume it builds
+    its folders on, so a ``--basetemp`` on a volume that tells case apart skips it."""
+    if _tells_case_apart(tmp_path):
+        pytest.skip("needs a volume that folds case")
     shelf = tmp_path / "shelf"
     (shelf / "team" / "sub").mkdir(parents=True)
     team = _add_project(db_uri=factory_home.db_uri, name="team", path=tmp_path / "team project")
@@ -744,7 +852,7 @@ def test_another_spelling_of_a_folder_is_that_folder_where_the_volume_folds_case
         assert (response.status_code, response.json()) == (
             409, {"detail": {"error": "library_folder_in_use", "project_name": "team"}},
         ), picked
-    assert folders_overlap(left=real_folder(folder=shelf / "TEAM"), right=real_folder(folder=shelf / "team" / "sub"))
+    assert real_folders_overlap(left=real_folder(folder=shelf / "TEAM"), right=real_folder(folder=shelf / "team" / "sub"))
 
 
 # --- Another path to one folder ------------------------------------------------
@@ -790,12 +898,12 @@ def test_another_path_to_a_folder_is_that_folder_and_holds_what_it_holds_whateve
         (real_folder(folder=notes), _unresolved(long)),
         (real_folder(folder=notes / "inside"), _unresolved(long)),
     ]:
-        assert folders_overlap(left=left, right=right), (left.path, right.path)
-        assert folders_overlap(left=right, right=left), (right.path, left.path)
+        assert real_folders_overlap(left=left, right=right), (left.path, right.path)
+        assert real_folders_overlap(left=right, right=left), (right.path, left.path)
     for other in (_unresolved(short), _unresolved(long)):
         assert not same_folder(left=other, right=beside)
-        assert not folders_overlap(left=other, right=beside)
-        assert not folders_overlap(left=beside, right=other)
+        assert not real_folders_overlap(left=other, right=beside)
+        assert not real_folders_overlap(left=beside, right=other)
 
 
 @pytest.mark.parametrize(("picked", "detail"), [

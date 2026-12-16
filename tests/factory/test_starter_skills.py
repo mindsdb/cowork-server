@@ -199,6 +199,9 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
              "linear project or repositories", "rules page")
     in_order(pages, "base_version_stale", "read it again", "apply your change to what it holds now",
              "save with its new version")
+    # The person's own file that isn't in the folder refuses the save, so the coordinator tells them and stops.
+    in_order(pages, "context, state or log save returns page_file_unreadable", "isn't in the project's library folder",
+             "tell the user", "restore file", "don't retry that save in the same turn")
 
 
 
@@ -647,8 +650,13 @@ def test_sign_off_suggests_the_next_agents_picks(name):
 def test_plan_steps_end_with_the_suggested_build_line(name):
     body = prose(name)
     assert "exitplanmode" in body
-    in_order(body, "plan for approval" if name == "kickoff-ticket" else "with exitplanmode", PLAN_LINE, "low, medium, high, xhigh or max",
-             "the user can change them before approving")
+    if name == "kickoff-ticket":
+        in_order(body, "plan for approval", PLAN_LINE, "low, medium, high, xhigh or max",
+                 "the user can change them before approving")
+    else:
+        # Debug and Review end the plan with the line before they present it with ExitPlanMode.
+        in_order(body, PLAN_LINE, "low, medium, high, xhigh or max", "the user can change them before approving",
+                 "plan with exitplanmode and wait for the answer")
 
 
 def test_a_skill_with_no_next_agent_after_its_sign_off_suggests_no_picks():

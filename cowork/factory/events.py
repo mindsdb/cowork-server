@@ -43,7 +43,9 @@ from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
 from cowork.factory.tray_contracts import TrayReason, TraySendState
-from cowork.factory.work_item_contracts import FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkKind
+from cowork.factory.work_item_contracts import (
+    FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkItemMode, WorkKind,
+)
 
 #: The kinds whose event may have no session: a work item's own changes, and
 #: asks no session raised, and an attempted approval with no session credential.
@@ -116,7 +118,7 @@ class HarnessPick(EventData):
     #: Claude Code only.
     ultracode: bool = False
     #: The work item's mode at the start.
-    mode: Literal["manual", "auto"]
+    mode: WorkItemMode
     effort: Effort | None = None
 
 
@@ -143,7 +145,7 @@ class SessionLaunchingData(EventData):
     model: str | None = None
     effort: Effort | None = None
     ultracode: bool = False
-    mode: Literal["manual", "auto"]
+    mode: WorkItemMode
     #: The start's picks. A launch without them, or without ``started_by``,
     #: writes no session record and logs one warning.
     launch: LaunchPick | None = None
@@ -716,8 +718,9 @@ class WorkItemChanges(RootModel[dict[str, WorkItemFieldChange]]):
 class LibraryWatcherStoppedData(EventData):
     project_id: str
     entries: int = Field(ge=0)
-    #: The stopped folder's path in the project's Library folder, such as
-    #: ``findings``, or ``reports/2026`` in a project's own folder.
+    #: The one stopped folder's path in the project's Library folder, such as
+    #: ``findings``, ``reports/2026`` in a project's own folder, or ``.`` for
+    #: the Library folder itself.
     largest_folder: str = Field(min_length=1)
 
 

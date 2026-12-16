@@ -17,24 +17,26 @@ PAGES = "/api/v1/factory/library/pages"
 WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF}
 
 
-def test_read_page_reports_its_own_projects_watcher_status(factory_home, write_report, library_api, monkeypatch):
+def test_read_page_reports_the_watcher_status_of_its_own_folder(factory_home, write_report, library_api, monkeypatch):
+    """A page's detail asks the watcher for the stop of the folder that holds
+    that page, by its project and its page id."""
     local = write_report(project="alpha")
     linked = write_report(project="beta")
     hidden = write_report(owner="other-owner", project="beta")
     stopped = library_routes.WatcherStopStatus(entries=10001, largest_folder="findings")
     lookups = []
 
-    def status(*, db_uri, owner, project_id):
+    def status(*, db_uri, owner, project_id, page_id):
         assert db_uri == factory_home.db_uri
         assert owner == "owner"
-        lookups.append(project_id)
-        return stopped if project_id == "beta" else None
+        lookups.append((project_id, page_id))
+        return stopped if page_id == linked.page_id else None
 
     monkeypatch.setattr(library_routes, "watcher_status", status)
     assert library_api.get(f"{PAGES}/{local.page_id}").json()["watcher_stopped"] is None
     assert library_api.get(f"{PAGES}/{linked.page_id}").json()["watcher_stopped"] == stopped.model_dump()
     assert library_api.get(f"{PAGES}/{hidden.page_id}").status_code == 404
-    assert lookups == ["alpha", "beta"]
+    assert lookups == [("alpha", local.page_id), ("beta", linked.page_id)]
 
 
 @pytest.mark.usefixtures("handoff_held")

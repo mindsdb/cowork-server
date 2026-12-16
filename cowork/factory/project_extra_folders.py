@@ -9,12 +9,23 @@ A folder that fails there is ``extra_folder_unavailable``.
 
 Every comparison follows links and matches by file identity
 (``codex_config.within``), so another spelling of a folder on a
-case-insensitive disk is the same folder.
+case-insensitive disk is the same folder. The comparison with another
+Project's Library folder follows the Library folder's own rule instead
+(``library_folder.overlaps_a_folder``), as that folder's Save compares an
+extra folder.
 
 The Library keeps its pages beside the database, inside Cowork's private
 storage, so the Library folder and the folders inside it are the one place
 there a user may list. The private stores no grant opens, such as the
 database and the keys, stay refused even there.
+
+A Project's own Library folder may be, hold or sit inside one of its extra
+folders: the person grants its agents write access to its own pages. Another
+Project's Library folder may not (``overlaps_library_folder``), in this store
+or another store of this build, since a listing would add each Markdown file
+this Project's agents write there as that Project's page. That Project's
+Library folder's Save refuses this Project's extra folder from its side
+(``library_folder._refuse_overlaps``).
 """
 
 import errno
@@ -26,7 +37,7 @@ from typing import NamedTuple
 from urllib.parse import quote
 from uuid import UUID
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from cowork.coding.context import EngineFailure, FolderUnavailable, NotAFolder, validate_directories
 from cowork.coding.engines.codex_config import (
@@ -48,7 +59,8 @@ from cowork.factory.contract import (
     ExtraFoldersWrite,
 )
 from cowork.factory.library import _library_directory
-from cowork.factory.models import AskRow, FactoryProjectExtraFolders, FactoryWorktree
+from cowork.factory.models import AskRow, FactoryProjectExtraFolders, FactoryProjectLibraryFolder, FactoryWorktree
+from cowork.factory.other_stores import ProjectFolder, other_stores_library_folders
 from cowork.factory.worktree_folder_settings import saved_worktree_roots
 from cowork.factory.worktree_roots import legacy_root
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -111,11 +123,13 @@ class _Checked(NamedTuple):
 
 
 class _Reads(NamedTuple):
-    """What a check reads from the store: the Project's list as Save stored it, and the folders no extra folder may
-    overlap (``overlap_roots``)."""
+    """What a check reads from the store: the Project's list as Save stored it, the folders no extra folder may
+    overlap (``overlap_roots``), and every other Project's own Library folder in the store, as saved
+    (``_other_library_folders``)."""
 
     stored: list[str]
     overlaps: list[Path]
+    library_folders: list[Path]
 
 
 def refusal_headers(*, code: str, folder: str) -> dict[str, str]:
@@ -147,11 +161,32 @@ def _reads(*, session: Session, project_id: str) -> _Reads:
     try:
         key = UUID(project_id)
     except ValueError:
-        return _Reads(stored=[], overlaps=[])
+        return _Reads(stored=[], overlaps=[], library_folders=[])
     row = session.get(FactoryProjectExtraFolders, key)
     if row is None or not row.folders:
-        return _Reads(stored=[], overlaps=[])
-    return _Reads(stored=list(row.folders), overlaps=overlap_roots(session=session))
+        return _Reads(stored=[], overlaps=[], library_folders=[])
+    return _Reads(
+        stored=list(row.folders), overlaps=overlap_roots(session=session),
+        library_folders=_other_library_folders(session=session, project_id=key),
+    )
+
+
+def _other_library_folders(*, session: Session, project_id: UUID) -> list[Path]:
+    """Every Project's own Library folder in this store but ``project_id``'s, as saved."""
+    rows = session.exec(
+        select(FactoryProjectLibraryFolder.folder).where(col(FactoryProjectLibraryFolder.project_id) != project_id)
+    )
+    return [Path(folder) for folder in rows]
+
+
+def _library_folders(*, db_uri: str, reads: _Reads, others: Sequence[ProjectFolder] | None) -> list[Path]:
+    """The Library folders no extra folder of the Project may overlap: ``reads``' other Projects' in this store, and
+    every Project's in the other stores of this build (``other_stores``), read outside this store's transaction.
+    ``others`` are those other stores' folders when the caller has read them already, as the go and the relaunch
+    do; None reads them here."""
+    if others is None:
+        others = other_stores_library_folders(db_uri=db_uri)
+    return [*reads.library_folders, *(each.folder for each in others)]
 
 
 def overlap_folders(*, session: Session) -> list[Path]:
@@ -248,8 +283,13 @@ def _in_the_library(*, path: Path, library: Path) -> bool:
     return within(path=path, roots=(library,)) and not within(path=path, roots=(*protected, *nested))
 
 
-def _checked(*, folder: str, overlaps: Sequence[Path], library: Path) -> _Checked:
-    """Run every check Save runs on one folder, in order. Raises ``ExtraFolderRefused`` with the first refusal."""
+def _checked(*, folder: str, overlaps: Sequence[Path], library_folders: Sequence[Path], library: Path) -> _Checked:
+    """Run every check Save runs on one folder, in order. Raises ``ExtraFolderRefused`` with the first refusal.
+    ``library_folders`` are the other Projects' own Library folders (``_library_folders``), which compare as their
+    Save compares an extra folder (``library_folder.overlaps_a_folder``)."""
+    # The Library folder's module reads this one's config folders, so it loads on first use.
+    from cowork.factory.library_folder import overlaps_a_folder
+
     checked = _resolved(folder=folder)
     if inside_private_storage(path=checked.path) and not _in_the_library(path=checked.path, library=library):
         code = ExtraFolderRefusalCode.inside_private_storage
@@ -259,6 +299,8 @@ def _checked(*, folder: str, overlaps: Sequence[Path], library: Path) -> _Checke
         code = ExtraFolderRefusalCode.user_config_folder
     elif folders_overlap(path=checked.path, folders=overlaps):
         code = ExtraFolderRefusalCode.overlaps_project_folder
+    elif overlaps_a_folder(folder=checked.path, folders=library_folders):
+        code = ExtraFolderRefusalCode.overlaps_library_folder
     elif _UNSUPPORTED_CHARACTERS & set(str(checked.path)):
         code = ExtraFolderRefusalCode.unsupported_characters
     else:
@@ -293,12 +335,16 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
     ``ProjectNotFoundError`` for an unknown Project, having stored nothing."""
     with read_transaction(db_uri=db_uri) as session:
         ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
-        overlaps = overlap_roots(session=session) if write.folders else []
+        reads = _Reads(
+            stored=list(write.folders), overlaps=overlap_roots(session=session),
+            library_folders=_other_library_folders(session=session, project_id=project_id),
+        ) if write.folders else _Reads(stored=[], overlaps=[], library_folders=[])
+    library_folders = _library_folders(db_uri=db_uri, reads=reads, others=None) if write.folders else []
     library = _library_folder(db_uri=db_uri)
     folders: list[str] = []
     seen: set[tuple[int, int]] = set()
     for folder in write.folders:
-        checked = _checked(folder=folder, overlaps=overlaps, library=library)
+        checked = _checked(folder=folder, overlaps=reads.overlaps, library_folders=library_folders, library=library)
         if checked.identity not in seen:
             seen.add(checked.identity)
             folders.append(str(checked.path))
@@ -313,16 +359,20 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
     return ExtraFolders(project_id=str(project_id), folders=folders)
 
 
-def _launch_folders(*, db_uri: str, reads: _Reads, besides: Iterable[str]) -> list[str]:
+def _launch_folders(
+    *, db_uri: str, reads: _Reads, besides: Iterable[str], others: Sequence[ProjectFolder] | None,
+) -> list[str]:
     if not reads.stored:
         return []
-    overlaps = reads.overlaps
+    library_folders = _library_folders(db_uri=db_uri, reads=reads, others=others)
     library = _library_folder(db_uri=db_uri)
     seen = _identities(paths=besides)
     folders = []
     for folder in reads.stored:
         try:
-            checked = _checked(folder=folder, overlaps=overlaps, library=library)
+            checked = _checked(
+                folder=folder, overlaps=reads.overlaps, library_folders=library_folders, library=library,
+            )
         except ExtraFolderRefused:
             raise ExtraFolderUnavailable(folder=folder) from None
         if checked.identity not in seen:
@@ -331,19 +381,23 @@ def _launch_folders(*, db_uri: str, reads: _Reads, besides: Iterable[str]) -> li
     return folders
 
 
-def launch_extra_folders(*, db_uri: str, project_id: str, besides: Iterable[str] = ()) -> list[str]:
+def launch_extra_folders(
+    *, db_uri: str, project_id: str, besides: Iterable[str] = (), others: Sequence[ProjectFolder] | None = None,
+) -> list[str]:
     """The Project's extra folders for a launch: each checked again as Save checks it and resolved again, minus
     any that is one of ``besides`` (the agent's own folders). Raises ``ExtraFolderUnavailable`` naming the first
-    stored folder that fails. Empty for a Project with no list."""
+    stored folder that fails. Empty for a Project with no list. ``others`` are the other stores' Library folders
+    (``other_stores.other_stores_library_folders``) when the caller has read them already, as the relaunch does for
+    its answer; None reads them here, while the Project lists a folder."""
     with read_transaction(db_uri=db_uri) as session:
         reads = _reads(session=session, project_id=project_id)
-    return _launch_folders(db_uri=db_uri, reads=reads, besides=besides)
+    return _launch_folders(db_uri=db_uri, reads=reads, besides=besides, others=others)
 
 
-def go_extra_folders(*, db_uri: str, ask_id: str) -> list[str]:
-    """``launch_extra_folders`` for a go on ``ask_id``'s Project. Empty for an unknown ask, whose go the go
-    check refuses."""
+def go_extra_folders(*, db_uri: str, ask_id: str, others: Sequence[ProjectFolder] | None = None) -> list[str]:
+    """``launch_extra_folders`` for a go on ``ask_id``'s Project, with ``others`` as there. Empty for an unknown ask,
+    whose go the go check refuses."""
     with read_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
-        reads = _reads(session=session, project_id=row.project_id) if row is not None else _Reads([], [])
-    return _launch_folders(db_uri=db_uri, reads=reads, besides=())
+        reads = _reads(session=session, project_id=row.project_id) if row is not None else _Reads([], [], [])
+    return _launch_folders(db_uri=db_uri, reads=reads, besides=(), others=others)

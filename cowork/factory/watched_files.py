@@ -101,7 +101,10 @@ def named_folder(
         from cowork.factory.windows_hunk_file import hold_workspace_directory
 
         folder = base.joinpath(*parts)
-        with hold_workspace_directory(path=folder, create_below=base.joinpath(*parts[:fixed]) if create else None):
+        # ``base`` follows links, as ``pinned_dir`` opens it below, and only ``parts`` must be ordinary folders.
+        with hold_workspace_directory(
+            path=folder, create_below=base.joinpath(*parts[:fixed]) if create else None, base=base,
+        ):
             yield PinnedDir(None, folder)
         return
     with ExitStack() as stack:
@@ -133,7 +136,7 @@ def open_named_file(*, base: Path, parts: tuple[str, ...], host_root: bool = Fal
     if os.name == "nt":
         from cowork.factory.windows_hunk_file import open_workspace_file
 
-        with open_workspace_file(base.joinpath(*parts)) as stream:
+        with open_workspace_file(base.joinpath(*parts), base=base) as stream:
             yield stream.fileno()
         return
     with named_folder(base=base, parts=parts[:-1], host_root=host_root) as folder:

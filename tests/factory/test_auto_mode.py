@@ -1,5 +1,8 @@
 """Auto answers an open ask only from its allow-list, only when the window sends the answer it offers."""
 
+import logging
+import os
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, NamedTuple, get_args
@@ -13,14 +16,17 @@ from sqlmodel import Session, select
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.contracts import PermissionMode
 from cowork.coding.project_models import RepositoryResource
+from cowork.common.encryption import UnopenableSettingError
 from cowork.common.settings import runtime_credential
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.dev_setup import run_dev_setup
-from cowork.factory import ask_routes, branch_worktrees, launch_routes, mcp_tools, snapshot
+from cowork.factory import (
+    ask_routes, branch_worktrees, handoff_answers, launch_routes, mcp_tools, snapshot, suggested_picks,
+)
 from cowork.factory.ask_answers import PlanAnswer, QuestionAnswer
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, AutoAnswer, WorkItemChange
+from cowork.factory.ask_records import Ask, AutoAnswer, ProposedPart, WorkItemChange
 from cowork.factory.auto_mode import (
     GO_MODE_CHANGED, GO_WORK_ITEM_CLOSED, NOT_STARTED_BECAUSE, NOT_STARTED_REASONS, NotStartedReason, auto_answer,
 )
@@ -29,13 +35,14 @@ from cowork.factory.contract import (
     CLAUDE_CODE_INBOX_ANSWERS_VERSION, COWORK_WRITE_TOOLS, FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, HOSTED_TAB_PATH,
     SESSION_END_PATH, LaunchFailedReason,
 )
-from cowork.factory.events import END_AGENT_REASON
+from cowork.factory.events import END_AGENT_REASON, SessionLaunchingData
 from cowork.factory.findings_section import read_needs_your_word
+from cowork.factory.go_records import AutoGoNeedsClick
 from cowork.factory.handoff_answers import FactoryPlanAnswer, HandoffAnswer, HandoffStart
 from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH, StartPrefill
 from cowork.factory.launches import fail_launch
-from cowork.factory.library import append_auto_decision, publish_pending_page
+from cowork.factory.library import append_auto_decision, auto_log_value, publish_pending_page, save_page_version
 from cowork.factory.library_contracts import AUTO_LOG_INTRO
 from cowork.factory.event_stream import events_after
 from cowork.factory.models import (
@@ -44,9 +51,10 @@ from cowork.factory.models import (
 from cowork.factory.permission_contracts import AntonWriteApproval, EnginePermission
 from cowork.factory.records import read_session_record
 from cowork.factory.claude_permission_asks import ClaudePermissions
-from cowork.factory.session_launches import active_launch_in_transaction, launch_scope
+from cowork.factory.session_launches import active_launch_in_transaction, last_launch_state_in_transaction, launch_scope
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.suggested_picks import read_anton_on_mindshub
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItemCreate
 from cowork.factory.work_items import create_work_item_in_transaction, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -226,6 +234,14 @@ def mindshub_signed_in():
     runtime_credential.clear_minds_credential()
 
 
+@pytest.fixture
+def anton_writes_ask(monkeypatch):
+    """Anton's write approval is on and holds every write, so each Anton agent asks before it writes, as Auto
+    needs before it starts one."""
+    monkeypatch.setenv("ANTON_WRITE_APPROVAL", "true")
+    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", "all")
+
+
 def anton_on_own_key(home) -> None:
     """Save the person's own Anthropic key, so the roles of their Anton turns, on the desktop's Anthropic default,
     call Anthropic on that key and not MindsHub."""
@@ -262,6 +278,23 @@ async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, bo
         assert _log(factory_home, item_id) == ["Started Answer on Claude · MindsHub, high effort, as Plan suggested."]
         launched = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
         assert launched.status_code == 200, launched.text
+
+
+async def test_autos_start_that_its_go_refuses_gets_the_gates_reason(api, body, factory_home, monkeypatch):
+    """The gate passes Auto's Start, and then the go's own record refuses it, as for an agent that could now write
+    without asking. Auto's answer gets ``auto_declined``, the reason the gate names, and records nothing."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+
+        def refuse(**_kwargs):
+            raise AutoGoNeedsClick("the agent could write without asking")
+
+        monkeypatch.setattr(handoff_answers, "record_go_in_transaction", refuse)
+        declined = await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            assert (db.get(AskRow, ask_id).state, _log(factory_home, item_id)) == ("open", [])
 
 
 async def test_auto_explains_the_kind_row_when_both_agents_use_their_own_sign_in(api, body, factory_home):
@@ -337,10 +370,15 @@ NEXT_ASK_CASES: list[tuple[str, Any, bool]] = [
     ("the next agent runs on the user's own Claude sign-in", _proposal(launch_mode="own_login"), False),
     ("the next agent runs in a Codex tab", _proposal(harness="codex_tab", launch_mode=None, model=None, effort="high"), False),
     ("the next agent runs on Codex · MindsHub", _proposal(harness="codex_engine", launch_mode=None, model=None, effort=None), True),
-    ("the next agent runs on Anton", _proposal(harness="anton", launch_mode=None, model=None, effort=None), True),
+    ("the next agent runs on Anton, whose write approval holds every write",
+     _proposal(harness="anton", launch_mode=None, model=None, effort=None), True),
     ("the person's own picks for the agent run on their Claude sign-in", _own(launch_mode="own_login"), False),
     ("the person's own picks for the agent run in a Codex tab", _own(harness="codex_tab", launch_mode=None), False),
     ("the start failed and its ask opened again", _row(launch_failure_reason="spawn_failed"), False),
+    ("the person changed the work item's repositories while the ask waited",
+     _row(launch_failure_reason="repositories_changed"), True),
+    ("the person changed the work item's kind of work while the ask waited",
+     _row(launch_failure_reason="work_kind_changed"), True),
     ("a coordinator proposed the agent", _proposal(proposed_by_session_id="coordinator-1"), False),
     ("the agent ended without a hand-off", _handoff(kind="ended"), False),
     ("a send back opened a run again", _handoff(redo_of="start_work-1"), False),
@@ -353,7 +391,7 @@ NEXT_ASK_CASES: list[tuple[str, Any, bool]] = [
 
 @pytest.mark.parametrize(("case", "change", "starts"), NEXT_ASK_CASES, ids=[case for case, _, _ in NEXT_ASK_CASES])
 async def test_auto_starts_only_the_next_agent_asks_its_rules_cover(
-    mindshub_signed_in, api, body, factory_home, case, change, starts,
+    anton_writes_ask, mindshub_signed_in, api, body, factory_home, case, change, starts,
 ):
     async with api as client:
         _, ask_id = await _auto_next_ask(client, body, factory_home)
@@ -563,6 +601,21 @@ async def test_a_go_whose_ask_opened_again_elsewhere_says_so_and_publishes_the_l
         assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == expected
 
 
+async def test_a_waiting_ask_that_the_persons_repositories_change_opens_again_stays_autos(
+    api, body, factory_home, add_work_item_project_resources,
+):
+    """Auto has not sent its Start yet, and the person picks the work item's repositories again on its page, which
+    opens the ask again. No start failed and the person ended nothing, so Auto still offers the start."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        assert card.auto == AutoAnswer(decision="start")
+        await _repositories_changed(client, factory_home, item_id, ask_id, card, add_work_item_project_resources)
+        again = _card(factory_home, ask_id)
+        assert (again.opened_seq > card.opened_seq, again.launch_failure_reason) == (True, "repositories_changed")
+        assert again.auto == AutoAnswer(decision="start")
+
+
 def test_each_reason_a_start_did_not_happen_has_the_logs_words():
     """The log's words cover exactly the reasons a recorded go's ask opens again or closes with no start, and none
     of them is a launch's failure, whose words are the same for every failure."""
@@ -593,6 +646,7 @@ async def test_on_the_users_own_sign_in_auto_answers_nothing(api, body, factory_
         item_id, ask_id = await _auto_next_ask(client, body, factory_home, pick=PICK)
         card = _card(factory_home, ask_id)
         assert card.auto is None
+        assert "auto_start_hold" not in card.model_dump()
         opened = _opened_on(card)
         declined = await _answer(client, card, "start", by_auto=True, pick=opened)
         assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
@@ -651,6 +705,81 @@ async def test_a_log_line_is_one_entry_under_the_logs_own_line_whatever_it_holds
     with read_transaction(db_uri=factory_home.db_uri) as db:
         summaries = db.exec(select(PageVersionRow.summary).where(PageVersionRow.page_id == page_id).order_by(PageVersionRow.version)).all()
     assert summaries == [one_line, "second"]
+
+
+@pytest.fixture
+def new_york_time():
+    """The server's local time is New York's, five hours behind UTC in December."""
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = "America/New_York"
+    time.tzset()
+    yield
+    if before is None:
+        os.environ.pop("TZ")
+    else:
+        os.environ["TZ"] = before
+    time.tzset()
+
+
+def _logged(home, item, *, title: str, line: str, at: datetime) -> str:
+    """Add ``line`` to the work item's Auto decision log, named ``title``, and publish the page. Answers its id."""
+    with write_transaction(db_uri=home.db_uri) as db:
+        page_id = append_auto_decision(session=db, owner_user_id=OWNER, project_id=item.project_id,
+                                       work_item_id=item.id, title=title, line=line, summary=line, at=at)
+    publish_pending_page(db_uri=home.db_uri, page_id=page_id)
+    return page_id
+
+
+@pytest.mark.parametrize("heading_edited", [False, True],
+                         ids=["the heading the log wrote", "a heading the person edited"])
+async def test_the_decision_log_dates_its_lines_in_local_time_and_follows_the_work_items_title(
+    new_york_time, api, body, factory_home, heading_edited,
+):
+    """The log stamps each line in the local time the project's Log dates its entries in. A line after the work
+    item was renamed renames the page, and the heading the log wrote. A heading the person edited stays as they
+    wrote it."""
+    async with api as client:
+        item_id, _ = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
+    item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id)
+    page_id = _logged(factory_home, item, title="Auto decision log: Fix the login", line="first",
+                      at=datetime(2026, 12, 15, 3, 30, tzinfo=UTC))
+    heading = "# Auto decision log: Fix the login flow"
+    if heading_edited:
+        heading = "# Decisions on the login fix"
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            base = db.get(LibraryPageRow, page_id).head_version
+        edited = _log_page(factory_home, item_id).replace("# Auto decision log: Fix the login", heading, 1)
+        save_page_version(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, base_version=base,
+                          markdown=edited, summary="Rename the heading", save_id=str(uuid4()))
+    _logged(factory_home, item, title="Auto decision log: Fix the login flow", line="second",
+            at=datetime(2026, 12, 15, 4, 0, tzinfo=UTC))
+    text = _log_page(factory_home, item_id)
+    assert text.splitlines()[0] == heading
+    assert [line for line in text.splitlines() if line.startswith("**")] == [
+        "**2026-12-14 23:00** · second", "**2026-12-14 22:30** · first",
+    ]
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        assert db.get(LibraryPageRow, page_id).title == "Auto decision log: Fix the login flow"
+
+
+#: Each value an agent or the person wrote, and how a line on the log's page shows it: as a code span, inside which
+#: no Markdown, link or address reads as one.
+LOGGED_VALUES: list[tuple[str, str, str]] = [
+    ("a URL", "see https://example.com/fix", "`see https://example.com/fix`"),
+    ("an email address", "ask ops@example.com", "`ask ops@example.com`"),
+    ("emphasis and a link", "**now** [here](https://example.com)", "`**now** [here](https://example.com)`"),
+    ("a backtick inside", "run `ls` first", "``run `ls` first``"),
+    ("backticks at its ends", "`ls`", "`` `ls` ``"),
+    ("nothing", "", ""),
+]
+
+
+@pytest.mark.parametrize(("text", "shown"), [case[1:] for case in LOGGED_VALUES],
+                         ids=[case[0] for case in LOGGED_VALUES])
+def test_a_logged_value_is_a_code_span_that_the_page_shows_as_written(text, shown):
+    assert auto_log_value(text=text, markdown=True) == shown
+    # The version's summary is text already.
+    assert auto_log_value(text=text, markdown=False) == text
 
 
 def _hosted_claude_settings(home, project_id: str, contents: str) -> None:
@@ -806,7 +935,7 @@ ANTON_STARTS: list[tuple[str, dict[str, Any], dict[str, Any], bool]] = [
 
 @pytest.mark.parametrize(("case", "pick_change", "fields", "takes"), ANTON_STARTS, ids=[case for case, *_ in ANTON_STARTS])
 async def test_autos_anton_start_after_a_hand_off_on_claude_mindshub(
-    anton_go, mindshub_signed_in, api, body, factory_home, case, pick_change, fields, takes,
+    anton_go, anton_writes_ask, mindshub_signed_in, api, body, factory_home, case, pick_change, fields, takes,
 ):
     """Start work, on Claude · MindsHub, suggests high effort and hands off to Answer, whose ask opens on the
     person's own Anton picks. Auto's start on the picks and the line the ask opened on passes the route, writes its
@@ -858,7 +987,7 @@ async def test_an_anton_next_agent_after_an_agent_on_the_users_own_claude_sign_i
 @pytest.mark.parametrize("start_work_on", ["claude_mindshub", "anton"],
                          ids=["Start work on Claude · MindsHub", "Start work on Anton"])
 async def test_a_general_work_item_in_auto_starts_answer_on_its_shipped_anton_row(
-    anton_go, mindshub_signed_in, api, body, factory_home, starts, start_work_on,
+    anton_go, anton_writes_ask, mindshub_signed_in, api, body, factory_home, starts, start_work_on,
 ):
     """The General kind's shipped row starts its agents on Anton. A General work item in Auto whose Start work ran
     on a MindsHub path, and whose draft the person signed off, gets Auto's start of Answer on that row, and Answer
@@ -884,7 +1013,7 @@ async def test_a_general_work_item_in_auto_starts_answer_on_its_shipped_anton_ro
         assert card.auto == AutoAnswer(decision="start")
         started = await _answer(client, card, "start", by_auto=True, pick=opened)
         assert started.status_code == 200, started.text
-        assert _log(factory_home, item_id) == ["Started Answer on Anton, claude-sonnet-5-5, medium effort."]
+        assert _log(factory_home, item_id) == ["Started Answer on Anton, `claude-sonnet-5-5`, medium effort."]
         answer = await _launch_on_anton(client, item_id=item_id, ask_id=card.ask_id, flow_agent="answer")
     assert anton_go[-1] == answer
     record = read_session_record(db_uri=factory_home.db_uri, session_id=answer)
@@ -893,13 +1022,13 @@ async def test_a_general_work_item_in_auto_starts_answer_on_its_shipped_anton_ro
 
 class WriteApprovalCase(NamedTuple):
     """Anton's write approval as the server's environment sets it, how the next-agent card shows it (None for
-    settings anton can't read), and whether Auto starts an Anton writer under it."""
+    settings anton can't read), and whether Auto starts an Anton agent under it."""
 
     case: str
     approval: str
     unchecked: str
     shown: AntonWriteApproval | None
-    starts_writer: bool
+    starts: bool
 
 
 #: Only write approval on with ``all`` holds every write for a card, those in code the write check can't read
@@ -938,9 +1067,9 @@ async def test_auto_starts_an_anton_writer_only_while_antons_write_approval_hold
         card = _card(factory_home, ask_id)
         assert (card.proposal.flow_agent, card.proposal.harness) == ("build", "anton")
         assert card.anton_write_approval == case.shown
-        assert (card.auto == AutoAnswer(decision="start")) is case.starts_writer
+        assert (card.auto == AutoAnswer(decision="start")) is case.starts
         answered = await _branch_start(client, card, pick=_opened_on(card), by_auto=True)
-        if case.starts_writer:
+        if case.starts:
             assert answered.status_code == 200, answered.text
             with read_transaction(db_uri=factory_home.db_uri) as db:
                 assert (db.get(AskRow, ask_id).go_by, db.get(AskRow, ask_id).answered_in) == ("auto", "auto")
@@ -953,21 +1082,104 @@ async def test_auto_starts_an_anton_writer_only_while_antons_write_approval_hold
 
 
 @pytest.mark.parametrize("case", WRITE_APPROVALS, ids=[case.case for case in WRITE_APPROVALS])
-async def test_auto_starts_answer_on_anton_whatever_antons_write_approval(
+async def test_auto_starts_answer_on_anton_only_while_antons_write_approval_holds_every_write(
     mindshub_signed_in, api, body, factory_home, monkeypatch, case,
 ):
-    """Answer writes no code, so Auto starts it on Anton whatever Anton's write approval holds, or when it can't be
-    read."""
+    """Answer writes no code, but an Anton cell can still change connected data or a file, so Auto starts Answer on
+    Anton only while Anton's write approval holds every write, as it starts Build. Otherwise, and while it can't be
+    read, the route refuses Auto's start and writes no line, and the person's click starts it."""
     _set_write_approval(monkeypatch, case)
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_ANTON)
         card = _card(factory_home, ask_id)
         assert (card.proposal.flow_agent, card.proposal.harness) == ("answer", "anton")
         assert card.anton_write_approval == case.shown
-        assert card.auto == AutoAnswer(decision="start")
+        assert (card.auto == AutoAnswer(decision="start")) is case.starts
         answered = await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))
-        assert answered.status_code == 200, answered.text
-        assert _log(factory_home, item_id) == [STARTED_ANSWER_ON_ANTON]
+        if case.starts:
+            assert answered.status_code == 200, answered.text
+            assert _log(factory_home, item_id) == [STARTED_ANSWER_ON_ANTON]
+            return
+        assert (answered.status_code, answered.json()) == (409, {"reason": "auto_declined"})
+        assert _log(factory_home, item_id) == []
+        assert (await _answer(client, card, "start", pick=_opened_on(card))).status_code == 200
+
+
+async def test_autos_approval_of_an_anton_builds_plan_names_its_effort_and_no_ultracode(
+    anton_go, mindshub_signed_in, api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    """Auto starts Build on the person's Anton on MindsHub, while Anton's write approval holds every write, and
+    Build splits its plan. Auto approves the plan, and its log line names the high effort Build launched at and no
+    Ultracode, which only Claude Code takes, though Build's launch records Ultracode off."""
+    _repository(tmp_path, add_work_item_project_resources)
+    _set_write_approval(monkeypatch, WRITE_APPROVALS[0])
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_ANTON, kind="feature")
+        card = _card(factory_home, ask_id)
+        assert (card.proposal.flow_agent, card.auto) == ("build", AutoAnswer(decision="start"))
+        started = await _branch_start(client, card, pick=_opened_on(card), by_auto=True)
+        assert started.status_code == 200, started.text
+        build = str(uuid4())
+        assert (await prepare(client, card, build)).status_code == 200
+        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP,
+                                     json=test_anton_launch._go({"proposal_ask_id": ask_id}, build))
+        assert launched.status_code == 200, launched.text
+        part =ProposedPart(label="Retry", behavior="The sync job retries once.", low_hours=1, high_hours=2,
+                            repository_ids=[])
+        plan = _card(factory_home, _agent_done(factory_home, build, agent_step="plan", summary="Patch the retry.",
+                                               parts=[part]).ask_id)
+        assert (plan.kind, plan.harness, plan.auto) == (
+            "plan_review", "anton", AutoAnswer(decision="approve_review_edits"),
+        )
+        approved = await _send_auto(client, plan)
+        assert approved.status_code == 200, approved.text
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        assert SessionLaunchingData.model_validate(
+            last_launch_state_in_transaction(session=db, session_id=build)[0].data,
+        ).ultracode is False
+    assert _log(factory_home, item_id) == ["Approved Build's plan, for a build at high effort.", STARTED_BUILD_ON_ANTON]
+
+
+async def test_one_snapshot_reads_where_the_persons_anton_runs_once(
+    anton_writes_ask, mindshub_signed_in, api, body, factory_home, monkeypatch,
+):
+    """Answer's ask opens on the person's own Anton picks, so Auto weighs where their Anton runs for the picks the
+    ask opened on and for their own. One snapshot reads it once."""
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_ANTON)
+    reads: list[bool | None] = []
+
+    def counted(*, session: Session) -> bool | None:
+        reads.append(read_anton_on_mindshub(session=session))
+        return reads[-1]
+
+    monkeypatch.setattr(snapshot, "read_anton_on_mindshub", counted)
+    assert _card(factory_home, ask_id).auto == AutoAnswer(decision="start")
+    assert reads == [True]
+
+
+async def test_where_the_persons_anton_runs_unread_leaves_its_start_to_the_person(
+    anton_writes_ask, mindshub_signed_in, api, body, factory_home, monkeypatch, caplog,
+):
+    """The person's settings can't be read, such as for a stored secret the server's key doesn't open. The
+    snapshot still serves the Inbox, Auto offers no start on Anton, and the route refuses one marked ``by_auto``.
+    The person's own click starts it."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_ANTON)
+
+        def unreadable(*, session: Session) -> bool:
+            raise UnopenableSettingError(key="anthropic_api_key")
+
+        monkeypatch.setattr(suggested_picks, "anton_on_mindshub", unreadable)
+        with caplog.at_level(logging.WARNING, logger="cowork.factory.suggested_picks"):
+            card = _card(factory_home, ask_id)
+        assert (card.auto, card.auto_start_hold, card.auto_start_hold_personal_row) == (None, None, False)
+        assert [record.levelno for record in caplog.records if record.name == "cowork.factory.suggested_picks"] == [
+            logging.WARNING,
+        ]
+        declined = await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        assert _log(factory_home, item_id) == []
 
 
 #: Where Anton runs in the hand-off Auto would start: the next agent, or the agent that hands off.
@@ -978,7 +1190,7 @@ ANTON_AGENTS = ["Anton runs the next agent", "Anton runs the agent that hands of
                                                            "the person's Anton on their own provider key"])
 @pytest.mark.parametrize("anton_agent", ANTON_AGENTS)
 async def test_auto_starts_at_an_anton_hand_off_only_while_the_persons_anton_runs_on_mindshub(
-    anton_go, mindshub_signed_in, api, body, factory_home, starts, anton_agent, on_own_key,
+    anton_go, anton_writes_ask, mindshub_signed_in, api, body, factory_home, starts, anton_agent, on_own_key,
 ):
     """Anton runs on MindsHub only while each role of the person's Anton turns calls MindsHub. With their own
     Anthropic key in Settings, Anton's turns call Anthropic on it, so Auto offers no start and the route refuses one
@@ -1021,7 +1233,9 @@ async def test_auto_starts_at_an_anton_hand_off_only_while_the_persons_anton_run
         assert (await _answer(client, card, "start", pick=opened)).status_code == 200
 
 
-async def test_open_anton_hand_off_explains_the_current_keyless_provider(mindshub_signed_in, api, body, factory_home):
+async def test_open_anton_hand_off_explains_the_current_keyless_provider(
+    anton_writes_ask, mindshub_signed_in, api, body, factory_home,
+):
     async with api as client:
         _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_ANTON)
         first = _card(factory_home, ask_id)
@@ -1073,9 +1287,12 @@ class GoChange(NamedTuple):
     suggested_harness: str | None = None
 
 
-#: A start whose write approval changed or whose harness no longer runs on MindsHub.
+#: The go check refuses Build or Answer when Anton's write approval stops holding every write. It also refuses
+#: a go on a personal sign-in or key, whether the kind row or a suggestion picked the harness.
 CHANGED_BEFORE_LAUNCH: list[GoChange] = [
     GoChange("Anton's write approval turned off before Build launched", "feature", OWN_ANTON, "build",
+             _write_approval_off, "anton", "go_auto_skips_asks", "permission_changed"),
+    GoChange("Anton's write approval turned off before Answer launched", "general", OWN_ANTON, "answer",
              _write_approval_off, "anton", "go_auto_skips_asks", "permission_changed"),
     GoChange("Anton came to let unchecked writes run before Build launched", "feature", OWN_ANTON, "build",
              _unchecked_writes_run, "anton", "go_auto_skips_asks", "permission_changed"),
@@ -1098,9 +1315,9 @@ async def test_autos_go_opens_again_when_its_harness_or_write_approval_changes_b
     anton_go, mindshub_signed_in, api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
     go_change,
 ):
-    """The go check reads again whether Auto's go runs on MindsHub and whether its Anton writer asks before each
-    write. A go Auto recorded that no longer stands is refused, its ask opens again for the person's own Start with
-    the reason, and Auto's log says the agent did not start, and why."""
+    """The go check reads again whether Auto's go runs on MindsHub and whether an Anton agent's write approval asks
+    before each write. A go Auto recorded that no longer stands is refused, its ask opens again for the person's own
+    Start with the reason, and Auto's log says the agent did not start, and why."""
     monkeypatch.setenv("ANTON_WRITE_APPROVAL", "true")
     monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", "all")
     if go_change.flow_agent == "build":
@@ -1131,6 +1348,16 @@ async def test_autos_go_opens_again_when_its_harness_or_write_approval_changes_b
         if go_change.reason == "own_login_changed":
             refused = await _answer(client, again, "start", by_auto=True, pick=_opened_on(again))
             assert (refused.status_code, refused.json()) == (409, {"reason": "auto_declined"})
+            if go_change.harness == "anton":
+                # Restoring the payer clears the explanation. The reopened Start still needs the person's click.
+                with Session(db_session.get_engine(factory_home.db_uri)) as db:
+                    assert SettingService(db, LOCAL_SCOPE).delete_setting("anthropic_api_key")
+                    assert read_anton_on_mindshub(session=db) is True
+                restored = _card(factory_home, ask_id)
+                assert (restored.auto, restored.auto_start_hold) == (None, None)
+                refused = await _answer(client, restored, "start", by_auto=True, pick=_opened_on(restored))
+                assert (refused.status_code, refused.json()) == (409, {"reason": "auto_declined"})
+                assert (await _answer(client, restored, "start", pick=_opened_on(restored))).status_code == 200
     assert anton_go == []
     agent = FLOW_AGENT_LABELS[go_change.flow_agent]
     assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (
@@ -1149,7 +1376,7 @@ ANTON_REFUSALS: list[tuple[str, str]] = [
 
 @pytest.mark.parametrize(("reason", "because"), ANTON_REFUSALS, ids=[reason for reason, _ in ANTON_REFUSALS])
 async def test_autos_anton_go_that_anton_refused_says_why_in_the_log(
-    mindshub_signed_in, api, body, factory_home, reason, because,
+    anton_writes_ask, mindshub_signed_in, api, body, factory_home, reason, because,
 ):
     """The go check and the worktree prepare refuse an Anton go Auto recorded and open its ask again
     (``reopen_refused_anton_go``). Auto's log says why the agent did not start, in the refusal's own words, and its
@@ -1342,8 +1569,9 @@ async def test_auto_runs_the_tickets_chain_from_start_work_to_reviews_sign_off(
         assert (record.flow_agent, record.launch.took) == (flow_agent, "auto_mode")
     assert read_session_record(db_uri=factory_home.db_uri, session_id=start_work).launch.took != "auto_mode"
     assert _log(factory_home, item.id) == [
-        "Signed off Review's work.", "Approved Review's plan as written.", "Started Review on Claude · MindsHub.",
-        "Signed off Build's work.", "Approved Build's plan as written.",
+        "Signed off Review's work.", "Approved Review's plan, for a build with Ultracode off.",
+        "Started Review on Claude · MindsHub.", "Signed off Build's work.",
+        "Approved Build's plan, for a build at high effort.",
         "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
     ]
 

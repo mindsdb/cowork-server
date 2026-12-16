@@ -14,7 +14,7 @@ permission ask. So the memory folder may not reach Cowork's private storage,
 a folder or repository a Project registers, Factory's worktrees, another
 agent's or tool's config folder, Claude Code's own config folder anywhere
 but strictly inside its ``projects`` folder, or any Project's own Library
-folder in any store on this desktop (``other_stores``), whose Markdown files
+folder in any store of this build (``other_stores``), whose Markdown files
 every start lists as source pages (``memory_folder_refusal``). Every
 comparison follows links and matches by file identity
 (``codex_config.within``), and the Library folder's by the Library folder's
@@ -41,7 +41,7 @@ from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, STANDARD_MAX_BYTES
 from cowork.factory.library_folder import overlaps_a_folder
 from cowork.factory.memory_slot_files import SlotNotRegular, SlotTooLarge
 from cowork.factory.models import FactoryProjectLibraryFolder, MemoryFolderRow, MemorySlotVersion, PageBlobRow
-from cowork.factory.other_stores import other_stores_library_folders
+from cowork.factory.other_stores import ProjectFolder, other_stores_library_folders
 from cowork.factory.project_extra_folders import (
     CLAUDE_CONFIG_NAME,
     CLAUDE_CONFIG_VARIABLE,
@@ -270,7 +270,7 @@ def memory_folder_refusal(
 ) -> MemoryFolderRefusal | None:
     """Why Cowork refuses ``folder``, a path ``normalized_memory_folder`` answered, as Claude Code's memory folder;
     None when it doesn't. ``overlaps`` are the folders ``project_extra_folders.overlap_folders`` read, and
-    ``library_folders`` every Project's own Library folder as saved, in any store on this desktop
+    ``library_folders`` every Project's own Library folder as saved, in any store of this build
     (``desktop_library_folders``).
 
     ``memory_folder_private``: the folder is inside Cowork's private storage or holds it.
@@ -304,13 +304,16 @@ def memory_folder_refusal(
 
 class _StoredFolders(NamedTuple):
     """The owner's memory folders as stored, and the folders no memory folder may overlap before their links resolve
-    (``project_extra_folders.overlap_folders``, and every store's Library folders), which only a stored folder's check
-    needs."""
+    (``project_extra_folders.overlap_folders``), which only a stored folder's check needs."""
 
     default: str | None
     project: str | None
     overlaps: list[Path]
-    library_folders: list[Path]
+
+    @property
+    def folder(self) -> str | None:
+        """The folder a launch in the project takes when it passes every rule: the project's own, else the default."""
+        return self.project or self.default
 
 
 class _Effective(NamedTuple):
@@ -325,55 +328,65 @@ def _folder(*, session: Session, owner: str, project_key: str) -> str | None:
     return row.path if row else None
 
 
-def desktop_library_folders(*, db_uri: str) -> list[Path]:
-    """Every Project's own Library folder saved in any store on this desktop, as its Save kept it: this store's, then
+def desktop_library_folders(*, db_uri: str, others: Sequence[ProjectFolder] | None = None) -> list[Path]:
+    """Every Project's own Library folder saved in any store of this build, as its Save kept it: this store's, then
     the other stores' (``other_stores.other_stores_library_folders``), which it reads outside this store's read
-    transaction. The memory folder's ``PUT`` and every launch's check compare a memory folder with these, and the go
-    and the relaunch answer them to desktop main (``GoCheckAnswer.library_folders``)."""
+    transaction. ``others`` are the other stores' folders when the caller has read them already, as the go and the
+    relaunch do, so that one read also serves their extra folders' check. A store that can't be read is left out with
+    a warning (``other_stores``). The memory folder's ``PUT`` and every launch's check compare a memory folder with
+    these, and the go and the relaunch answer them to desktop main (``GoCheckAnswer.library_folders``)."""
     with read_transaction(db_uri=db_uri) as session:
         folders = [Path(folder) for folder in session.exec(select(FactoryProjectLibraryFolder.folder))]
-    return folders + other_stores_library_folders(db_uri=db_uri)
+    if others is None:
+        others = other_stores_library_folders(db_uri=db_uri)
+    return folders + [each.folder for each in others]
 
 
 def _stored_folders(*, db_uri: str, owner: str, project_id: UUID | str | None) -> _StoredFolders:
     with read_transaction(db_uri=db_uri) as session:
         default = _folder(session=session, owner=owner, project_key="")
         project = _folder(session=session, owner=owner, project_key=str(project_id)) if project_id else None
-        stored = project or default
-        overlaps = overlap_folders(session=session) if stored else []
-    library_folders = desktop_library_folders(db_uri=db_uri) if stored else []
-    return _StoredFolders(default=default, project=project, overlaps=overlaps, library_folders=library_folders)
+        overlaps = overlap_folders(session=session) if project or default else []
+    return _StoredFolders(default=default, project=project, overlaps=overlaps)
 
 
-def _effective(*, stored: _StoredFolders) -> _Effective:
+def _effective(*, stored: _StoredFolders, library_folders: Sequence[Path]) -> _Effective:
     """The project's own folder, else the default, once it passes every rule a ``PUT`` runs. A stored folder can
     fail one later, as when a Project registers a repository inside it, a Library folder's Save in another window
     lands between a ``PUT``'s check and its write, or the folder turns into a file."""
-    folder = stored.project or stored.default
+    folder = stored.folder
     if folder is None:
         return _Effective(folder=None, refusal=None)
     try:
         normalized_memory_folder(path=folder)
     except MemoryFolderRefused as refused:
         return _Effective(folder=None, refusal=refused.code)
-    refusal = memory_folder_refusal(folder=folder, overlaps=stored.overlaps, library_folders=stored.library_folders)
+    refusal = memory_folder_refusal(folder=folder, overlaps=stored.overlaps, library_folders=library_folders)
     return _Effective(folder=None if refusal is not None else folder, refusal=refusal)
 
 
 def memory_folders(*, db_uri: str, owner: str, project_id: UUID | str | None) -> MemoryFolders:
     """The owner's memory folders, as Settings shows them. ``effective`` is the folder a launch in the project takes
-    (``effective_memory_folder``). Reads in a read transaction and checks outside it."""
+    (``effective_memory_folder``). Reads in a read transaction and checks outside it, and reads every store's Library
+    folders only while a folder is stored."""
     stored = _stored_folders(db_uri=db_uri, owner=owner, project_id=project_id)
-    return MemoryFolders(default=stored.default, project=stored.project, effective=_effective(stored=stored).folder)
+    library_folders = desktop_library_folders(db_uri=db_uri) if stored.folder is not None else []
+    effective = _effective(stored=stored, library_folders=library_folders)
+    return MemoryFolders(default=stored.default, project=stored.project, effective=effective.folder)
 
 
-def effective_memory_folder(*, db_uri: str, owner: str, project_id: str) -> str | None:
+def effective_memory_folder(
+    *, db_uri: str, owner: str, project_id: str, library_folders: Sequence[Path],
+) -> str | None:
     """The memory folder a launch in ``project_id`` takes: ``memory_folders``' ``effective``, the project's own,
     else the owner's default. None when that folder now fails ``normalized_memory_folder`` or
     ``memory_folder_refusal``, as it does once a Project registers a repository inside it, so Claude Code keeps its
-    own memory folder, and a warning names the refusal. The check reads the disk, so a launch runs this before it
-    takes the writer lock."""
-    effective = _effective(stored=_stored_folders(db_uri=db_uri, owner=owner, project_id=project_id))
+    own memory folder, and a warning names the refusal. ``library_folders`` are ``desktop_library_folders``, which
+    the go and the relaunch read once and also answer to desktop main, so the check and the answer use one list. The
+    check reads the disk, so a launch runs this before it takes the writer lock."""
+    effective = _effective(
+        stored=_stored_folders(db_uri=db_uri, owner=owner, project_id=project_id), library_folders=library_folders,
+    )
     if effective.refusal is not None:
         logger.warning("Ignoring a Claude Code memory folder Cowork now refuses", extra={"reason": effective.refusal})
     return effective.folder
