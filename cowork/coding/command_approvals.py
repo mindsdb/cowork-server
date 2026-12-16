@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 
 _LITERAL_COMMAND = re.compile(r"[A-Za-z0-9_./:=@%+,\- '\"]+")
@@ -21,6 +22,39 @@ APPROVAL_DETAIL_CHARS = 8_192
 #: Request fields that ask for more than running the command: extra
 #: permissions, network access, a network policy change or a nested approval.
 _BEYOND_THE_COMMAND = ("additionalPermissions", "networkApprovalContext", "proposedNetworkPolicyAmendments", "approvalId")
+
+
+#: Why allowing every command that starts with a rule allows more than its words suggest. A card that offers the rule
+#: shows the warning and asks a second click for it.
+CommandWarning = Literal[
+    # A program that runs whatever code it is given, such as ``python3 *``.
+    "any_code",
+    # Scripts the agent can edit before it runs them, such as ``npm run *``.
+    "editable_scripts",
+]
+#: Programs that run whatever code or program they are handed.
+_ANY_CODE = re.compile(
+    r"(?:sh|bash|dash|ash|zsh|fish|ksh|csh|tcsh|python(?:w|[0-9.]+)?|pypy[0-9.]*|node(?:js)?|deno|bun|bunx|ruby|"
+    r"perl|php|lua[0-9.]*|pwsh|powershell|cmd|osascript|env|exec|sudo|doas|command|xargs|nohup|time|timeout|nice|"
+    r"npx|pnpx|uvx|pipx|uv|poetry|pipenv|eval|source)(?:\.exe)?",
+    re.IGNORECASE,
+)
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+#: Programs that run scripts named in a file the agent can edit, such as package.json's scripts or a Makefile.
+_EDITABLE_SCRIPTS = re.compile(
+    r"(?:npm|pnpm|yarn|make|gmake|just|rake|gradle|gradlew|mvn|mvnw|cargo|go|tox|nox|task)(?:\.exe)?", re.IGNORECASE,
+)
+
+
+def command_warning(prefix: str) -> CommandWarning | None:
+    """The warning for allowing every command that starts with ``prefix``: one whose program runs code it is
+    handed, or scripts the agent can edit. Assignments before the program, as in ``NODE_ENV=test npm test``, don't
+    change the program."""
+    words = [word for word in prefix.split() if not _ASSIGNMENT.match(word)]
+    program = posixpath.basename(words[0]) if words else ""
+    if _ANY_CODE.fullmatch(program):
+        return "any_code"
+    return "editable_scripts" if _EDITABLE_SCRIPTS.fullmatch(program) else None
 
 
 class ShellArgv(NamedTuple):

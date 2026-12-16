@@ -1,17 +1,19 @@
-"""Describe a Claude Code permission request and translate a confirmed window answer."""
+"""Describe a permission request as the card shows it. An Allow on the card lets only this run."""
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import shlex
 from urllib.parse import urlsplit
 
-from cowork.coding.command_approvals import literal_command_prefix
-from cowork.coding.redaction import REDACTED, sanitize
-from cowork.factory.ask_answers import _INTERPRETER, PermissionAnswer, actionable_grant
-from cowork.factory.ask_records import Grant
-from cowork.factory.claude_hook_decisions import DIALOG_TOOLS, AddRules, AllowedRule, HookAnswer, PermissionDecision
+from pydantic import JsonValue
+
+from cowork.coding.redaction import REDACTED, redact_text, sanitize
+from cowork.factory.ask_answers import GRANT_MAX_CHARS, withheld_grant
+from cowork.factory.ask_records import Grant, GrantArgument
+from cowork.factory.claude_hook_decisions import DIALOG_TOOLS
 from cowork.factory.hook_inputs import PermissionRequest
 
 
@@ -62,33 +64,24 @@ def _curl_displayable(argument: str) -> bool:
     return True
 
 
-def displayable_command(value: object) -> str | None:
-    command = _text(value)
-    if command is None:
-        return None
-    # The text redactor handles labelled assignments. A separate shell argument
-    # has no label of its own, so omit the entire grant before making a rule.
-    try:
-        shlex.split(command)
-    except ValueError:
-        return None
-    return displayable_tool_command(command)
-
-
 def displayable_tool_command(value: object) -> str | None:
-    """A command a tool ran, as tool history may keep it, or None when it may carry a credential.
-
-    Unlike a grant, it needs no separate arguments. Text ``shlex`` can't
-    split, such as a heredoc with an apostrophe in a comment, gets the same
-    checks with its whole text as one argument. That text, and each argument
-    that holds white space, such as the script of ``bash -c``, is a script a
-    shell reads again, so each is checked again without its quotes and
-    backslashes. A quoted ``"curl"``, an escaped ``c\\url`` or a split
-    ``my"sql"`` then still reaches its check.
-    """
+    """A command a tool ran, as tool history may keep it, or None when it is too long or may carry a credential."""
     command = _text(value)
-    if command is None:
-        return None
+    return None if command is None or may_carry_credential(command) else command
+
+
+def may_carry_credential(command: str) -> bool:
+    """Whether a command names a credential option, a URL with a user name, or a client that takes a password.
+
+    Text ``shlex`` can't split, such as a heredoc with an apostrophe in a
+    comment, gets the same checks with its whole text as one argument. That
+    text, and each argument that holds white space, such as the script of
+    ``bash -c``, is a script a shell reads again, so each is checked again
+    without its quotes and backslashes. A quoted ``"curl"``, an escaped
+    ``c\\url`` or a split ``my"sql"`` then still reaches its check.
+    """
+    if redact_text(command) != command or REDACTED in command:
+        return True
     try:
         arguments = shlex.split(command)
         scripts = [argument for argument in arguments if any(character.isspace() for character in argument)]
@@ -97,9 +90,9 @@ def displayable_tool_command(value: object) -> str | None:
     arguments = [*arguments, *(re.sub(r"[\"'\\]", "", script) for script in scripts)]
     # An argument may itself be a shell command, for example the body of sh -c.
     if any(_CREDENTIAL_OPTION.search(arg) for arg in arguments):
-        return None
+        return True
     if any(_URL_USERINFO.search(arg) for arg in arguments):
-        return None
+        return True
     if any(_PASSWORD_CLIENT.search(arg) for arg in arguments):
         # Preserve the common health check when it has no extra arguments.
         redis_ping = (
@@ -108,26 +101,13 @@ def displayable_tool_command(value: object) -> str | None:
             and arguments[1].upper() == "PING"
         )
         if not redis_ping:
-            return None
+            return True
     curl_invocations = [arg for arg in arguments if _CURL_COMMAND.search(arg)]
     # A shell can interpret a nested curl invocation a second time. Its
     # credential options are not separate arguments at this boundary.
     if any(re.search(r"[\s;&|()]", arg) for arg in curl_invocations):
-        return None
-    if curl_invocations and not all(_curl_displayable(arg) for arg in arguments):
-        return None
-    return command
-
-
-def _exact_rule(command: str) -> str | None:
-    # Claude's rule content is a separate language from shell quoting. Only
-    # offer the whole command when every token is literal in both languages.
-    if not re.fullmatch(r"[A-Za-z0-9._/+@%:,=\-]+(?: [A-Za-z0-9._/+@%:,=\-]+)*", command):
-        return None
-    words = command.split(" ")
-    if _INTERPRETER.fullmatch(posixpath.basename(words[0])) or literal_command_prefix(command, words) is None:
-        return None
-    return f"Bash({command})"
+        return True
+    return bool(curl_invocations) and not all(_curl_displayable(arg) for arg in arguments)
 
 
 def _host(value: object) -> str | None:
@@ -146,20 +126,68 @@ def _host(value: object) -> str | None:
     return parsed.netloc
 
 
+def command_grant(*, command: object, arguments: list[GrantArgument] | None = None) -> Grant | None:
+    """The grant of a shell command: its whole text, or why the card can't show it. None for an input with no command."""
+    if not isinstance(command, str) or not command.strip():
+        return None
+    grant = Grant(type="command", command=command, arguments=arguments or [])
+    if len(command) > GRANT_MAX_CHARS or "[truncated]" in command:
+        return withheld_grant(grant=grant, why="too_long")
+    if _unprintable(command):
+        return withheld_grant(grant=grant, why="unprintable")
+    return withheld_grant(grant=grant, why="credential") if may_carry_credential(command) else grant
+
+
+#: The lines of a Codex patch that name a file it adds, changes, deletes or moves a file to.
+_PATCH_FILE = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
+
+
+def patch_grant(patch: object) -> Grant | None:
+    """The grant of a Codex ``apply_patch``: every file it touches and the whole patch, or why the card can't show
+    it. None for an input that isn't a patch."""
+    if not isinstance(patch, str) or not patch.startswith("*** Begin Patch"):
+        return None
+    paths = list(dict.fromkeys(match.strip() for match in _PATCH_FILE.findall(patch)))
+    if not paths:
+        return None
+    grant = Grant(type="file_write", paths=paths, patch=patch)
+    if len(patch) > GRANT_MAX_CHARS:
+        return withheld_grant(grant=grant, why="too_long")
+    if _unprintable(patch):
+        return withheld_grant(grant=grant, why="unprintable")
+    return withheld_grant(grant=grant, why="credential") if redact_text(patch) != patch else grant
+
+
+def _unprintable(text: str) -> bool:
+    """Whether the text holds a character the card can't show, such as an escape that could redraw a line."""
+    return any(not character.isprintable() and character not in "\n\t" for character in text)
+
+
+def _tool_grant(*, tool: str, fields: dict[str, JsonValue]) -> Grant:
+    """A tool call with every argument by its name, since any field can carry a destination or an operation."""
+    values = {name: value if isinstance(value, str) else json.dumps(value, ensure_ascii=False) for name, value in fields.items()}
+    grant = Grant(type="mcp_tool" if tool.startswith("mcp__") else "other", tool_name=tool,
+                  arguments=[GrantArgument(name=name, value=value) for name, value in values.items()])
+    if any(_unprintable(text) for pair in values.items() for text in pair):
+        return withheld_grant(grant=grant, why="unprintable")
+    if may_carry_credential(values.get("command", "")) or any(_URL_USERINFO.search(value) for value in values.values()):
+        return withheld_grant(grant=grant, why="credential")
+    return grant
+
+
 def permission_grant(payload: PermissionRequest) -> Grant | None:
-    """Return the concrete scope the card can display, or leave the ask to the terminal."""
+    """What an Allow lets run, as the card shows it, or None for a request the card can't describe."""
     tool, fields = payload.tool_name, payload.tool_input
     if tool == "Bash":
-        command = displayable_command(fields.get("command"))
-        if not command or fields.get("dangerouslyDisableSandbox"):
-            return None
-        return Grant(type="command", command=command, remember=_exact_rule(command))
+        unsandboxed = bool(fields.get("dangerouslyDisableSandbox"))
+        return command_grant(command=fields.get("command"), arguments=[
+            GrantArgument(name="dangerouslyDisableSandbox", value="true")] if unsandboxed else None)
     if tool in {"Write", "Edit", "MultiEdit", "NotebookEdit"}:
         path = _text(fields.get("notebook_path" if tool == "NotebookEdit" else "file_path"))
         return Grant(type="file_write", paths=[path]) if path else None
     if tool == "WebFetch":
-        host = _host(fields.get("url"))
-        return Grant(type="network", hosts=[host]) if host else None
+        host, url = _host(fields.get("url")), _text(fields.get("url"))
+        return Grant(type="network", hosts=[host], arguments=[GrantArgument(name="url", value=url)]) if host and url else None
     if tool in {"Read", "Grep", "Glob"}:
         path = _text(fields.get("file_path") if tool == "Read" else fields.get("path", payload.cwd))
         if not path or not (posixpath.isabs(path) or posixpath.isabs(payload.cwd or "")):
@@ -170,37 +198,4 @@ def permission_grant(payload: PermissionRequest) -> Grant | None:
         return Grant(type="other", tool_name=tool, paths=[path])
     if tool in DIALOG_TOOLS or not _text(tool):
         return None
-    # An unfamiliar schema can carry a destination or operation in any
-    # field. Only recognize inputs whose complete scope fits the Grant.
-    if fields.keys() - {"command", "file_path", "path", "url"}:
-        return None
-    readers = {"url": _host, "command": displayable_command}
-    detail = {key: readers.get(key, _text)(value) for key, value in fields.items()}
-    if not detail or any(value is None for value in detail.values()):
-        return None
-    return Grant(
-        type="mcp_tool" if tool.startswith("mcp__") else "other",
-        tool_name=tool,
-        command=detail.get("command"),
-        paths=[item for key in ("file_path", "path") if (item := detail.get(key))],
-        hosts=[host] if (host := detail.get("url")) else [],
-    )
-
-
-def hook_decision(grant: Grant, answer: PermissionAnswer) -> HookAnswer | None:
-    """Only a decision the displayed grant supports, or None, which leaves the dialog to the terminal."""
-    if not actionable_grant(grant):
-        return None
-    rules = None
-    if answer.decision == "allow_rule":
-        if (
-            grant.type != "command" or not grant.command or not grant.remember
-            or grant.remember != answer.rule or grant.remember != _exact_rule(grant.command)
-        ):
-            return None
-        rules = [AddRules(rules=[AllowedRule(tool_name="Bash", rule_content=grant.remember[5:-1])])]
-    elif answer.rule is not None:
-        return None
-    if answer.decision == "deny":
-        return HookAnswer.of(PermissionDecision(behavior="deny"))
-    return HookAnswer.of(PermissionDecision(behavior="allow", updated_permissions=rules))
+    return _tool_grant(tool=tool, fields=fields)

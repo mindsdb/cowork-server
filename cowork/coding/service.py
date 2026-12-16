@@ -923,7 +923,7 @@ class CodingService(
             phase="pending",
             data=ApprovalRecordData(
                 approval_id=pending.id, kind=pending.kind, cwd=pending.cwd, risk=pending.risk, scope=pending.scope,
-                allow_session=pending.allow_session, command_only=pending.command_only,
+                allow_session=pending.allow_session, session_rule=pending.session_rule, command_only=pending.command_only,
             ).record(),
         )
         # A turn finishes and releases its slot under the same lock. The

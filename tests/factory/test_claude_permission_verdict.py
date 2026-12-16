@@ -2,6 +2,7 @@
 
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -156,6 +157,7 @@ def test_twin_asks_find_their_own_call_by_its_window(transcript, decision, lines
 
 def test_agents_and_unsent_rows_are_unknown(transcript):
     found = transcript(*ALLOWED)
+    # A subagent's call is in its own file, which only its hook names (test_a_subagents_ask_is_read_from_its_own_file).
     assert _verdict(*_row(agent=True), found, twins=False) == "unknown"
     assert _verdict(*_row(sent=None), found, twins=False) == "unknown"
     assert _verdict(*_row(decision=None), found, twins=False) == "unknown"
@@ -179,3 +181,70 @@ def test_a_missing_transcript_is_unknown_and_an_unreadable_one_waits(transcript,
 
     monkeypatch.setattr(claude_transcript.os, "read", failing)
     assert _verdict(*_row(), transcript(*ALLOWED), twins=False) == "pending"
+
+
+def _subagent_row(decision="allow_once", *, agent_id="a1", sent=SENT):
+    row, mark = _row(decision, reported=None, agent=True, sent=sent)
+    mark = mark.model_copy(update={"agent_id": id_digest(agent_id)})
+    row.hook_match = mark.model_dump(mode="json")
+    return row, mark
+
+
+def _subagent_file(transcript, *lines, agent_id="a1"):
+    """The conversation's transcript, and beside it the subagent's own file, whose lines are all side chains."""
+    found = transcript()
+    folder = Path(found.path).with_suffix("") / "subagents"
+    folder.mkdir(parents=True)
+    side = [{**line, "isSidechain": True} for line in lines]
+    (folder / f"agent-{agent_id}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in side))
+    return found.path
+
+
+@pytest.mark.parametrize(("decision", "lines", "verdict"), [
+    ("allow_once", ALLOWED, "applied"),
+    ("deny", DENIED, "applied"),
+    ("allow_once", (_use(), _result(source="user_temporary")), "terminal"),
+    ("allow_once", (_use(), _hook()), "pending"),
+    ("allow_once", (_use(), _result()), "unknown"),
+])
+def test_a_subagents_ask_is_read_from_its_own_file(transcript, decision, lines, verdict):
+    path = _subagent_file(transcript, *lines)
+    assert _verdict(*_subagent_row(decision), _Transcript(path, agent="a1"), twins=False) == verdict
+
+
+def test_a_subagents_ask_reads_no_other_agents_file_and_no_main_thread(transcript):
+    path = _subagent_file(transcript, *ALLOWED)
+    # Another subagent's own file, which allowed the same command, isn't this agent's.
+    other = Path(path).with_suffix("") / "subagents" / "agent-a2.jsonl"
+    other.write_text("".join(json.dumps({**line, "isSidechain": True}) + "\n" for line in ALLOWED))
+    assert _verdict(*_subagent_row(agent_id="a2"), _Transcript(path, agent="a2"), twins=False) == "applied"
+    # Only the hook of the agent that asked names its file.
+    assert _verdict(*_subagent_row(), _Transcript(path), twins=False) == "unknown"
+    assert _verdict(*_subagent_row(), _Transcript(path, agent="a2"), twins=False) == "unknown"
+    # A main-thread line in the subagent's file isn't its call, and a mark with no agent's digest reads nothing.
+    main_thread = Path(path).with_suffix("") / "subagents" / "agent-a3.jsonl"
+    main_thread.write_text("".join(json.dumps(line) + "\n" for line in ALLOWED))
+    assert _verdict(*_subagent_row(agent_id="a3"), _Transcript(path, agent="a3"), twins=False) == "pending"
+    row, mark = _row(reported=None, agent=True)
+    assert _verdict(row, mark, _Transcript(path, agent="a1"), twins=False) == "unknown"
+    # An id that isn't a plain name names no file.
+    assert _verdict(*_subagent_row(agent_id="../x"), _Transcript(path, agent="../x"), twins=False) == "unknown"
+
+
+#: Claude Code 2.1.348's own file for a subagent whose web fetch a PermissionRequest hook allowed, trimmed to the
+#: fetch's three lines.
+RECORDED_SUBAGENT = Path(__file__).with_name("fixtures") / "claude_2_1_348_subagent_web_fetch" / "projects" / "-work"
+
+
+def test_a_recorded_subagents_hook_allow_is_applied():
+    conversation, agent = "ff714759-137d-4ca5-84f3-c0f66ad4312c", "ac8aa21a5a7d68c95"
+    fetch = {"url": "https://example.com/",
+             "prompt": "What is the exact text of the page's <title> element (the HTML title)? Reply with only the title text."}
+    mark = HookMatch(launch=1, conversation=id_digest(conversation), prompt=id_digest("3b360a7c-dcce-4250-8aee-c3e16622a865"),
+                     input=tool_key("WebFetch", fetch), origin="PermissionRequest", tool="WebFetch", agent=True,
+                     agent_id=id_digest(agent))
+    sent = datetime(2026, 12, 16, 15, 9, 37, 700000, tzinfo=UTC)
+    row = SimpleNamespace(hook_match=mark.model_dump(mode="json"), kind="permission", decision="allow_once", sent_at=sent,
+                          opened_at=datetime(2026, 12, 16, 15, 9, 37, 690000, tzinfo=UTC))
+    path = str(RECORDED_SUBAGENT / f"{conversation}.jsonl")
+    assert _verdict(row, mark, _Transcript(path, agent=agent), twins=False) == "applied"

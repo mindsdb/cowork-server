@@ -19,7 +19,8 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 
 @pytest.mark.parametrize(("kind", "fields"), [
-    ("permission", {"grant": {"type": "command", "command": "git status", "remember": "git status"}}),
+    ("permission", {"grant": {"type": "command", "command": "git status", "choices": [
+        {"decision": "allow_rule", "keeps": ["git status *"], "warning": None}, {"decision": "allow_auto"}]}}),
     ("question", {"questions": [{"text": "Which files?", "options": [{"label": "main.py", "description": "The entry point"}], "multi_select": True}],
                   "files": ["main.py"], "question_id": "broker-2"}),
     ("plan_review", {"plan": "Fix the parser.", "parts": [{

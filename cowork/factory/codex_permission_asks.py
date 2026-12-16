@@ -28,7 +28,7 @@ from cowork.factory.ask_broker import AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, HookMatch
 from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
 from cowork.factory.claude_permission_asks import id_digest, parse_release
-from cowork.factory.claude_permission_grants import permission_grant
+from cowork.factory.claude_permission_grants import patch_grant, permission_grant
 from cowork.factory.codex_hook_adapter import tab_launch
 from cowork.factory.codex_hook_inputs import permission_match_key
 from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, CODEX_TAB_INBOX_ANSWERS_VERSION, CodexConversationIdText
@@ -40,7 +40,8 @@ from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHook
 from cowork.factory.models import AskRow
 from cowork.factory.write_path import read_transaction, writer_lock
 
-#: What Codex shows in the tab under a tool call the Inbox denied.
+#: What Codex shows in the tab, and tells the agent, under a tool call the Inbox denied with no note. A note takes
+#: its place. Codex cuts a message at about 900 tokens, so a note near ``PLAN_NOTE_MAX_CHARS`` can lose its end.
 DENIED_MESSAGE = "Denied in Cowork"
 
 #: A Codex release as the desktop records it: the release Codex printed, with any prerelease suffix.
@@ -121,7 +122,7 @@ def permission_ask_id(*, scope: SessionScope, session_id: str, client: str, requ
 def codex_decision(*, answer: PermissionAnswer) -> str:
     """The ``permission_request`` result text for the Inbox's answer: the hook output Codex 0.173.0 reads."""
     if answer.decision == "deny":
-        decision = PermissionDecision(behavior="deny", message=DENIED_MESSAGE)
+        decision = PermissionDecision(behavior="deny", message=answer.note or DENIED_MESSAGE)
     else:
         decision = PermissionDecision(behavior="allow")
     return HookAnswer.of(decision).model_dump_json(by_alias=True, exclude_none=True)
@@ -154,8 +155,8 @@ class CodexPermissionHold(AskHold):
         self._on_release = on_release
 
     def check(self, *, answer: WindowAnswer) -> None:
-        # Codex keeps no rule from a hook's allow.
-        if not isinstance(answer, PermissionAnswer) or answer.decision == "allow_rule":
+        # Codex keeps nothing from a hook's allow, so its card offers only Allow once and Deny.
+        if not isinstance(answer, PermissionAnswer) or answer.decision not in ("allow_once", "deny"):
             raise invalid_answer()
 
     def deliver(self, *, answer: WindowAnswer) -> None:
@@ -204,9 +205,10 @@ class CodexPermissions:
         if name == DRAFT_PR_HOOK_TOOL:
             return None
         grant = None
-        # A card can't show an ``apply_patch``'s diff, which Codex's own prompt does, nor the host a network-access
-        # Allow lets through, which Codex's own prompt names.
-        if name != "apply_patch" and not network:
+        # A card can't show the host a network-access Allow lets through, which Codex's own prompt names.
+        if name == "apply_patch":
+            grant = patch_grant(arguments.tool_input.get("command"))
+        elif not network:
             grant = permission_grant(PermissionRequest(
                 session_id=arguments.session_id, hook_event_name="PermissionRequest", tool_name=name,
                 tool_input=arguments.tool_input,

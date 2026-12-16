@@ -79,6 +79,8 @@ class PermissionRequest(ToolHook):
     #: Absent for AskUserQuestion, ExitPlanMode and an ask plan mode forced, and empty for an MCP tool whose
     #: server marks it ``requiresUserInteraction`` (Claude Code 2.1.337).
     permission_suggestions: list[dict[str, JsonValue]] | None = None
+    #: The agent's model, such as ``claude-opus-5-5``. Claude Code 2.1.348 offers auto mode only to some models.
+    model: str | None = None
 
 
 class PostToolUse(ToolHook):

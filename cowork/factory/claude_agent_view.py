@@ -63,6 +63,7 @@ from cowork.factory.models import (
     FactorySessionRow,
 )
 from cowork.factory.notifier import notifier_for
+from cowork.factory.permission_choices import ALLOWS
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import WAITING_ASK_KINDS, SessionProjection
 from cowork.factory.tray_phantoms import end_phantom_turn
@@ -78,7 +79,6 @@ ALLOW_SETTLE = timedelta(seconds=5)
 SEEN_TTL = timedelta(minutes=10)
 #: The ``waiting_for`` of Claude Code's own permission dialog.
 PERMISSION_PROMPT = "permission prompt"
-_ALLOWS = ("allow_once", "allow_rule")
 
 
 @dataclass(frozen=True)
@@ -362,7 +362,7 @@ class _Step:
         row = waits[-1]
         mark = HookMatch.model_validate(row.hook_match) if row.hook_match is not None else None
         if (mark is not None and mark.launch == self.launch.seq and row.source == "hook" and row.kind == "permission"
-                and row.sent_at is not None and row.decision in _ALLOWS and self.polled_at - row.sent_at >= ALLOW_SETTLE
+                and row.sent_at is not None and row.decision in ALLOWS and self.polled_at - row.sent_at >= ALLOW_SETTLE
                 and (self.hook is None or self.hook.last_received_at <= row.sent_at)):
             row.hook_match = mark.model_copy(update={"terminal_reason": "still_asks"}).model_dump(mode="json")
             return_to_tab_in_transaction(session=self.db, row=row, at=self.polled_at)

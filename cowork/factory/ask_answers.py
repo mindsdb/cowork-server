@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
-import shlex
-from pathlib import PurePosixPath
 from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, model_validator
 
-from cowork.coding.command_approvals import literal_command_prefix
 from cowork.coding.redaction import REDACTED, redact_text, sanitize
-from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, PlanRestart, ask_from_row
+from cowork.factory.ask_records import Ask, AskKind, AskQuestion, Grant, PlanRestart, Withheld, ask_from_row
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, START_DRAFT_MAX_CHARS, AskNoteText
 from cowork.factory.models import AskRow
+from cowork.factory.permission_choices import PermissionDecisionName
 
 
 class AskError(Exception):
@@ -28,8 +27,19 @@ class _Body(BaseModel):
 
 
 class PermissionAnswer(_Body):
-    decision: Literal["allow_once", "allow_rule", "deny"]
-    rule: str | None = None
+    """A person's answer to a permission ask. ``decision`` is Allow once, Deny or one of the ask's own choices.
+
+    ``note`` is what the agent should do instead. It reaches the agent with the deny, and the ask stores only its
+    length."""
+
+    decision: PermissionDecisionName
+    note: AskNoteText | None = None
+
+    @model_validator(mode="after")
+    def _only_a_deny_explains(self) -> PermissionAnswer:
+        if self.note is not None and self.decision != "deny":
+            raise ValueError("only a deny tells the agent what to do instead")
+        return self
 
 
 class AnswerItem(_Body):
@@ -104,47 +114,13 @@ def invalid_answer() -> AskError:
     return AskError(status_code=422, body={"detail": "Invalid answer for this ask"})
 
 
-_INTERPRETER = re.compile(
-    r"(?:sh|bash|dash|ash|zsh|fish|ksh|csh|tcsh|python(?:w|[0-9.]+)?|pypy[0-9.]*|"
-    r"node(?:js)?|deno|bun|ruby|perl|php|lua[0-9.]*|pwsh|powershell|cmd|env|exec|sudo|command)"
-    r"(?:\.exe)?", re.IGNORECASE,
-)
-
-
-def remember_rule(*, ask: Ask) -> str | None:
-    """Only a rule supplied with the grant can be offered to the window.
-
-    A Codex engine's own approval offers none: its "always allow" keeps the
-    prefix the engine proposes, which the window cannot show before the click.
-    """
-    grant = ask.grant
-    if ask.harness in ("codex_tab", "codex_engine") or grant is None or grant.type != "command" or not grant.command or not grant.remember:
-        return None
-    prefix = grant.remember.strip()
-    if prefix.startswith("Bash(") and prefix.endswith(")"):
-        prefix = prefix[5:-1]
-    wildcard = prefix.endswith((":*", " *"))
-    prefix = prefix.removesuffix(":*").removesuffix(" *")
-    try:
-        words = shlex.split(prefix)
-    except ValueError:
-        return None
-    if literal_command_prefix(prefix, words) is None or not re.fullmatch(r"[a-zA-Z0-9./_+-]+", words[0]):
-        return None
-    if _INTERPRETER.fullmatch(PurePosixPath(words[0]).name):
-        return None
-    actual = literal_command_prefix(grant.command, words)
-    if actual is None or (not wildcard and tuple(words) != actual):
-        return None
-    return grant.remember
-
-
 def _usable_details(values: list[str]) -> bool:
     return bool(values) and all(value.strip() and REDACTED not in value and "[truncated]" not in value for value in values)
 
 
 def actionable_grant(grant: Grant | None) -> bool:
-    if grant is None:
+    """Whether the card shows everything an Allow lets run."""
+    if grant is None or grant.withheld is not None:
         return False
     if grant.type == "file_write":
         return _usable_details(grant.paths)
@@ -152,9 +128,55 @@ def actionable_grant(grant: Grant | None) -> bool:
         return _usable_details(grant.hosts)
     if grant.type == "command":
         return _usable_details([grant.command or ""])
-    return _usable_details([grant.tool_name or ""]) and _usable_details(
-        ([grant.command] if grant.command else []) + grant.paths + grant.hosts
-    )
+    # A tool's grant names at least one argument or path, so one that left them out never reads as the whole call.
+    return _usable_details([grant.tool_name or ""]) and (bool(grant.arguments) or _usable_details(grant.paths))
+
+
+#: The most text one grant puts on a card, in code points: a command, a patch and every argument together. The same
+#: bound as an agent's own plan, which a person also reads whole before the go.
+GRANT_MAX_CHARS = ASK_PLAN_MAX_CHARS
+_PROGRAM = re.compile(r"[\w.+-]{1,64}")
+
+
+def _program(command: str | None) -> str | None:
+    """The name of the program a command starts with, or None when its first words don't name one plainly."""
+    for word in (command or "").split():
+        if re.match(r"\w+=", word):
+            # An assignment before the program, which can hold a credential.
+            continue
+        name = posixpath.basename(word)
+        return name if _PROGRAM.fullmatch(name) else None
+    return None
+
+
+def withheld_grant(*, grant: Grant, why: Withheld) -> Grant:
+    """The grant without the request's own text: what kind of request it is, the program or tool, and why it is hidden."""
+    return Grant(type=grant.type, tool_name=grant.tool_name, withheld=why, program=_program(grant.command))
+
+
+def _holds_credential(grant: Grant) -> bool:
+    # A sensitive name makes any value a credential, as ``sanitize`` reads the key of a payload.
+    if any(sanitize({item.name: "value"}) != {item.name: "value"} for item in grant.arguments):
+        return True
+    texts = [grant.tool_name, grant.command, grant.patch, *grant.paths, *grant.hosts,
+             *(item.value for item in grant.arguments)]
+    return any(text is not None and redact_text(text) != text for text in texts)
+
+
+def _shown_grant(grant: Grant) -> Grant:
+    """The grant as the card keeps it.
+
+    A request that may hold a credential, or is longer than a card keeps, loses its text, so only the agent's own
+    prompt answers it. A choice whose own text may hold one is left out, and Allow once and Deny stay."""
+    if grant.withheld is None:
+        texts = [grant.command, grant.patch, *grant.paths, *grant.hosts, *(item.value for item in grant.arguments)]
+        if _holds_credential(grant):
+            grant = withheld_grant(grant=grant, why="credential")
+        elif sum(len(text) for text in texts if text is not None) > GRANT_MAX_CHARS:
+            grant = withheld_grant(grant=grant, why="too_long")
+    choices = [choice for choice in grant.choices
+               if all(redact_text(text) == text for text in choice.keeps)]
+    return grant.model_copy(update={"choices": choices if actionable_grant(grant) else []})
 
 
 _DISPLAY_FIELDS = {
@@ -225,6 +247,9 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     whole = ({"plan"} if own_plan else set()) | ({"summary"} if start_draft else set())
     if ask.linear_write is not None:
         whole.add("linear_write")
+    if grant is not None:
+        # A command or a patch is likewise read whole before the go, within the grant's own bound.
+        whole.add("grant")
     original = ask.model_dump(mode="json", include=_DISPLAY_FIELDS - whole)
     display = sanitize(original)
     if start_draft:
@@ -241,6 +266,8 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
                 return [redacted(part) for part in value]
             return value
         display["linear_write"] = redacted(card)
+    if grant is not None:
+        display["grant"] = _shown_grant(grant).model_dump(mode="json")
     identity = ask.model_dump(exclude=_DISPLAY_FIELDS)
     try:
         safe = Ask.model_validate({**identity, **display})
@@ -249,12 +276,8 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
         return Ask.model_validate({**identity, "summary": display.get("summary", ""), "answerable_in": ["tab"]})
     if own_plan and ask.plan is not None:
         safe.plan = redact_text(ask.plan)[:ASK_PLAN_MAX_CHARS]
-    if safe.grant is not None and remember_rule(ask=safe) is None:
-        safe.grant.remember = None
     if safe.secret or (
-        safe.kind == "permission" and (
-            not actionable_grant(safe.grant) or original["grant"] != display.get("grant")
-        )
+        safe.kind == "permission" and not actionable_grant(safe.grant)
     ) or (safe.kind == "question" and original["questions"] != display.get("questions")) or (
         # A draft PR ask's card shows in full what its Allow once may publish: the push, and the title and the body
         # with its tail for a PR the allow opens. A PR already open on the branch keeps its own title and body.
@@ -269,7 +292,7 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     ):
         safe.answerable_in = ["tab"]
         if safe.grant is not None:
-            safe.grant.remember = None
+            safe.grant.choices = []
     if safe.kind == "question" and "inbox" in safe.answerable_in:
         if not safe.questions and safe.summary.strip() and safe.summary == ask.summary:
             safe.questions = [AskQuestion(text=safe.summary)]
@@ -285,12 +308,11 @@ def validate_answer(*, row: AskRow, body: object) -> ValidAnswer:
             if not actionable_grant(ask.grant):
                 raise invalid_answer()
             permission = PermissionAnswer.model_validate(body)
-            if permission.decision == "allow_rule":
-                if not permission.rule or permission.rule != remember_rule(ask=ask):
-                    raise invalid_answer()
-            elif permission.rule is not None:
+            offered = {choice.decision for choice in ask.grant.choices} if ask.grant is not None else set()
+            if permission.decision not in {"allow_once", "deny", *offered}:
                 raise invalid_answer()
-            return ValidAnswer(permission, permission.decision, None, None)
+            return ValidAnswer(permission, permission.decision,
+                               len(permission.note) if permission.note is not None else None, None)
         if ask.kind == "reaches_people":
             # Only a draft PR ask opens this kind so far, and it takes Allow once or Deny.
             go = ReachesPeopleAnswer.model_validate(body)

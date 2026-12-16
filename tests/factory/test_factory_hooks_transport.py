@@ -225,6 +225,12 @@ def _tool_hook(kind, **fields):
             "tool_input": {"command": "make test"}, **fields}
 
 
+#: The rule Claude Code 2.1.348's PermissionRequest suggests for ``make test``. Its prompt keeps ``make test *``
+#: (claude_bash_rules), which the card offers too.
+MAKE_TEST_RULE = [{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "make test"}], "behavior": "allow",
+                   "destination": "localSettings"}]
+
+
 WINDOW = {**BEARER, app_secret.WINDOW_PROOF_HEADER: "c" * 64}
 
 
@@ -344,17 +350,16 @@ async def test_permission_hook_through_window_and_native_dialog(
     async with sidecar() as server, asyncio.timeout(10):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
-            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", permission_suggestions=MAKE_TEST_RULE, **located)))
             ask, = await _open_asks(server, 1)
             assert ask["answerable_in"] == ["inbox", "tab"]
             assert ask["grant"]["command"] == "make test"
+            assert [choice["keeps"] for choice in ask["grant"]["choices"]] == [["make test *"]]
             answer_url = f"/api/v1/factory/asks/{ask['ask_id']}/answer"
             sent = datetime.now(UTC)
             if first != "tab":
-                body = {"decision": first}
-                if first == "allow_rule":
-                    body["rule"] = ask["grant"]["remember"]
-                answer = await server.api.post(answer_url, headers=WINDOW, json=body)
+                answer = await server.api.post(answer_url, headers=WINDOW, json={"decision": first})
                 assert answer.status_code == 200 and answer.json()["sent_at"]
                 sent = datetime.fromisoformat(answer.json()["sent_at"])
                 response = (await request).json()["hookSpecificOutput"]
@@ -362,7 +367,7 @@ async def test_permission_hook_through_window_and_native_dialog(
                 assert response["decision"]["behavior"] == ("deny" if first == "deny" else "allow")
                 if first == "allow_rule":
                     rule, = response["decision"]["updatedPermissions"]
-                    assert (rule["destination"], rule["rules"]) == ("session", [{"toolName": "Bash", "ruleContent": "make test"}])
+                    assert (rule["destination"], rule["rules"]) == ("session", [{"toolName": "Bash", "ruleContent": "make test *"}])
             if report == "PreCompact":
                 completion = {**STOP, **located, "hook_event_name": report, "trigger": "auto"}
             elif report == "SessionEnd":
@@ -474,10 +479,11 @@ async def test_a_later_run_allowed_by_the_saved_rule_cannot_take_over_the_answer
     async with sidecar() as server, asyncio.timeout(15):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
-            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", permission_suggestions=MAKE_TEST_RULE, **located)))
             ask, = await _open_asks(server, 1)
             response = await server.api.post(f"/api/v1/factory/asks/{ask['ask_id']}/answer", headers=WINDOW,
-                                             json={"decision": "allow_rule", "rule": ask["grant"]["remember"]})
+                                             json={"decision": "allow_rule"})
             assert response.status_code == 200
             sent = datetime.fromisoformat(response.json()["sent_at"])
             await request
@@ -727,6 +733,29 @@ async def test_an_esc_on_a_sent_denials_dialog_marks_it_interrupted(sidecar, fac
     assert factory_home.rows(sql="SELECT state, json_extract(hook_match, '$.interrupted') FROM asks") == [
         ("answered_in_tab", 1),
     ]
+
+
+@pytest.mark.parametrize(("source", "settled"), [("system", ("answered", "deny")), ("user", ("answered_in_tab", None))])
+async def test_a_sent_plain_deny_stops_the_agent_and_its_own_interrupt_settles_the_card(
+    sidecar, factory_home, transcript_path, source, settled,
+):
+    """A Deny with no note stops the agent, as the terminal's No does. Claude Code 2.1.348 then writes the same lines
+    as for its own No, with no hook decision, and pins the Interrupt on ``system`` where the tab's Esc pins ``user``."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
+            ask, = await _open_asks(server, 1)
+            sent = await _answer(server, ask, "deny")
+            answered = await request
+        assert answered.json()["hookSpecificOutput"]["decision"] == {"behavior": "deny", "interrupt": True}
+        _write_transcript(transcript_path, _transcript_lines(decision="deny", source=None, at=sent, denial="user-rejected"))
+        interrupt = {**STOP, **located, "hook_event_name": "Interrupt", "reason": "permission_denied", "source": source,
+                     "prompt_id": "prompt", **({"via": "terminal"} if source == "user" else {})}
+        assert (await server.hooks.post(HOOKS_PATH, json=interrupt)).json() == {}
+        assert await _open_asks(server, 0) == []
+    assert factory_home.rows(sql="SELECT state, decision FROM asks") == [settled]
 
 
 async def test_a_delivered_answer_ends_the_agents_wait_before_its_card_settles(sidecar, factory_home, transcript_path):

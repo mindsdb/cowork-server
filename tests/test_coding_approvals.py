@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from cowork.coding.approvals import ApprovalBroker
+from cowork.coding.command_approvals import command_warning
 from cowork.coding.contracts import ApprovalDecision
 
 
@@ -73,6 +75,42 @@ def test_session_approval_is_only_offered_for_narrow_policy_amendment() -> None:
     broker.resolve("session-1", pending.id, ApprovalDecision.approve_session)
     thread.join(timeout=1)
     assert result == [{"decision": "accept"}]
+
+
+@pytest.mark.parametrize(
+    ("amendment", "rule", "warning"),
+    [
+        (["python", "-m", "pytest"], "python -m pytest", "any_code"),
+        (["pnpm", "test"], "pnpm test", "editable_scripts"),
+        (["git", "status"], "git status", None),
+    ],
+)
+def test_always_allow_shows_the_rule_it_keeps_and_warns_of_an_interpreter(amendment, rule, warning) -> None:
+    pending = ApprovalBroker.describe(
+        "item/commandExecution/requestApproval",
+        {"command": shlex.join(["/bin/zsh", "-lc", shlex.join(amendment)]), "cwd": "/repo", "proposedExecpolicyAmendment": amendment},
+    )
+    assert (pending.allow_session, pending.session_rule, pending.model_dump(mode="json")["session_warning"]) == (
+        True, rule, warning,
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefix", "warning"),
+    [
+        ("python3 -m pytest", "any_code"),
+        ("/usr/bin/python3.12 -c", "any_code"),
+        ("bash -lc", "any_code"),
+        ("NODE_ENV=test node", "any_code"),
+        ("NODE_ENV=test npm test", "editable_scripts"),
+        ("make", "editable_scripts"),
+        ("git status", None),
+        ("pythonic-tool run", None),
+        ("", None),
+    ],
+)
+def test_a_rules_warning_names_its_program_past_any_assignments(prefix, warning) -> None:
+    assert command_warning(prefix) == warning
 
 
 def test_cancel_and_wrong_session_fail_closed() -> None:

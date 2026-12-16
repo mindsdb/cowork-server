@@ -35,8 +35,11 @@ from cowork.factory.claude_hook_decisions import (
     DIALOG_TOOLS, QUESTION_TOOL, GoMode, HookAnswer, ask_questions, plan_decision, plan_text, question_decision,
     question_display, question_fits,
 )
-from cowork.factory.claude_permission_grants import hook_decision, permission_grant
-from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
+from cowork.factory.claude_permission_choices import OfferedChoice, hook_decision, offered_choices
+from cowork.factory.claude_permission_grants import permission_grant
+from cowork.factory.claude_transcript import (
+    TranscriptCalls, TranscriptUnreadable, read_transcript_calls, subagent_transcript, transcript_conversation,
+)
 from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
@@ -201,17 +204,18 @@ class HookWait(AskHold):
 
 
 class PermissionWait(HookWait):
-    """A tool's permission dialog, answered within the displayed grant."""
+    """A tool's permission dialog, answered with Allow once, Deny or a choice its card offered."""
 
-    def __init__(self, broker: AskBroker, ask_id: str, grant: Grant,
+    def __init__(self, broker: AskBroker, ask_id: str, offered: list[OfferedChoice], *, from_subagent: bool,
                  observer: ClaudePermissions, key: tuple[int, str]):
         super().__init__(broker, ask_id, observer, key)
-        self.grant = grant
+        self.offered = offered
+        self.from_subagent = from_subagent
 
     def _decide(self, answer: WindowAnswer) -> HookAnswer | None:
         if not isinstance(answer, PermissionAnswer):
             raise HoldLost
-        return hook_decision(self.grant, answer)
+        return hook_decision(answer=answer, offered=self.offered, from_subagent=self.from_subagent)
 
 
 class DraftPrWait(HookWait):
@@ -448,32 +452,50 @@ def _sent_behavior(row: AskRow) -> Literal["allow", "deny"] | None:
 
 
 class _Transcript:
-    """The hook's transcript, read at most once per hook and only when a sent ask needs it."""
+    """The hook's transcript, and the file of the subagent that sent the hook, each read at most once per hook and
+    only when a sent ask needs it."""
 
-    def __init__(self, path: str | None):
+    def __init__(self, path: str | None, *, agent: str | None = None):
         self.path = path
-        self._read = False
-        self._calls: TranscriptCalls | None = None
-        self._error: TranscriptUnreadable | None = None
+        #: The subagent that sent the hook, whose own file holds its calls.
+        self.agent = agent
+        self._read: dict[str, TranscriptCalls | None | TranscriptUnreadable] = {}
 
-    def calls(self, conversation: str | None) -> TranscriptCalls | None:
-        """The conversation's calls, or None when the hook names no transcript of it.
+    def calls(self, conversation: str | None, *, agent: str | None = None) -> TranscriptCalls | None:
+        """The conversation's calls, or a subagent's by its digest, or None when the hook names no transcript of
+        them: a subagent's file is found only from its own hook's ``agent_id``.
 
         Raises ``TranscriptUnreadable`` when the file exists but can't be read now."""
         named = transcript_conversation(self.path)
         if self.path is None or named is None or id_digest(named) != conversation:
             return None
-        if not self._read:
-            self._read = True
+        path = self.path
+        if agent is not None:
+            if self.agent is None or id_digest(self.agent) != agent:
+                return None
+            path = subagent_transcript(self.path, self.agent)
+            if path is None:
+                return None
+        if path not in self._read:
             try:
-                self._calls = read_transcript_calls(self.path)
+                self._read[path] = read_transcript_calls(path, subagent=agent is not None)
             except TranscriptUnreadable as error:
                 # The error's text names the file, whose folder holds the user's working directory.
                 logger.warning("Claude Code's transcript could not be read now: %s", error.reason)
-                self._error = error
-        if self._error is not None:
-            raise self._error
-        return self._calls
+                self._read[path] = error
+        read = self._read[path]
+        if isinstance(read, TranscriptUnreadable):
+            raise read
+        return read
+
+
+def _stopped_by_sent_deny(row: AskRow, mark: HookMatch, payload: ClaudeHook) -> bool:
+    """Whether ``payload`` is the Interrupt that the window's own Deny caused. A Deny with no note stops the agent
+    (``claude_permission_choices.hook_decision``), and Claude Code then writes the same transcript lines as for its
+    own No, with no ``hook_permission_decision``. Only the Interrupt tells them apart: Claude Code 2.1.348 pins a
+    hook's deny on ``system``, and a key in the tab on ``user``."""
+    return (isinstance(payload, Interrupt) and payload.reason == "permission_denied" and payload.source == "system"
+            and row.kind == "permission" and row.decision == "deny" and row.answer_chars is None and not mark.agent)
 
 
 def _no_transcript(transcript: _Transcript, mark: HookMatch) -> bool:
@@ -496,10 +518,10 @@ def _verdict(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bo
     "terminal": the person answered Claude Code's own dialog. "pending": the tool's result
     isn't written yet. "unknown": nothing will tell, so the card must not claim either."""
     behavior = _sent_behavior(row)
-    if mark.agent or mark.input is None or behavior is None or row.sent_at is None:
+    if mark.input is None or behavior is None or row.sent_at is None or (mark.agent and mark.agent_id is None):
         return "unknown"
     try:
-        calls = transcript.calls(mark.conversation)
+        calls = transcript.calls(mark.conversation, agent=mark.agent_id if mark.agent else None)
     except TranscriptUnreadable:
         return "pending"
     if calls is None:
@@ -513,8 +535,10 @@ def _verdict(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bo
         # before the dialog opened, and a later run was made after it. The ask's own call always qualifies,
         # so a second one leaves the ask unknown.
         opened = _to_ms(row.opened_at)
+        # A subagent's file holds only its own calls.
         ids = [tool_id for tool_id, result in calls.results.items()
-               if id_digest(result.prompt_id) == mark.prompt and (use := calls.uses.get(tool_id)) is not None
+               if (calls.subagent or id_digest(result.prompt_id) == mark.prompt)
+               and (use := calls.uses.get(tool_id)) is not None
                and tool_key(use.name, use.input) == mark.input and use.at <= row.opened_at and result.at >= opened]
     if not ids:
         return "pending"
@@ -543,7 +567,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
     hook input, so a report alone can't say whose answer ran (cowork.factory.claude_transcript)."""
     payload = hook.payload
     marks = {row.ask_id: HookMatch.model_validate(row.hook_match) for row in rows}
-    transcript = _Transcript(payload.transcript_path)
+    transcript = _Transcript(payload.transcript_path, agent=payload.agent_id)
     # A hook received before the reservation cannot confirm the window's answer.
     sent = {row.ask_id: row.sent_at is not None and row.sent_at <= hook.received_at for row in rows}
     matched = None
@@ -608,9 +632,12 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
             turn_ended = ends_turn and _ends_with_turn(row, payload)
             if turn_ended and isinstance(payload, Interrupt):
                 _interrupted(row)
-            verdict = _verdict(row, mark, transcript, twins=twins)
-            if verdict == "pending" and not (turn_ended or later_prompt):
-                continue
+            if turn_ended and _stopped_by_sent_deny(row, mark, payload):
+                verdict = "applied"
+            else:
+                verdict = _verdict(row, mark, transcript, twins=twins)
+                if verdict == "pending" and not (turn_ended or later_prompt):
+                    continue
         elif ends_turn and _ends_with_turn(row, payload):
             # The turn ended, so the dialogs of its own agent are gone. An
             # Interrupt whose reason is permission_denied is the user's Esc on
@@ -766,6 +793,7 @@ def _observe_hook(
     actionable = False
     tool = None
     questions: list[AskQuestion] = []
+    offered: list[OfferedChoice] = []
     plan = None
     terminal_reason: TerminalReason | None = None
     origin = payload.hook_event_name
@@ -815,6 +843,9 @@ def _observe_hook(
             actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))
         else:
             grant = permission_grant(payload)
+            offered = offered_choices(payload)
+            if grant is not None:
+                grant.choices = [item.choice for item in offered]
             if tool is not None and (_still_asks(db=db, session_id=session_id, tool=tool)
                                      or _requires_user_interaction(payload)):
                 # An Inbox allow for this tool left the prompt showing (cowork.factory.claude_agent_view), or
@@ -881,7 +912,8 @@ def _observe_hook(
         if kind == "reaches_people":
             hold = DraftPrWait(broker, ask.ask_id, observer, key)
         elif grant is not None:
-            hold = PermissionWait(broker, ask.ask_id, grant, observer, key)
+            hold = PermissionWait(broker, ask.ask_id, offered, from_subagent=payload.agent_id is not None,
+                                  observer=observer, key=key)
         elif kind == "question":
             hold = QuestionWait(broker, ask.ask_id, payload.tool_input, observer, key)
         elif kind == "plan_review":

@@ -10,6 +10,7 @@ from cowork.factory import session_wrap_up
 from cowork.factory.contract import COWORK_MCP_SERVER, StopHow
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.models import FactoryEventRow
+from cowork.factory.permission_choices import ALLOWS
 
 if TYPE_CHECKING:
     from cowork.factory.session_state import SessionProjection
@@ -327,7 +328,7 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
         reduced = reduced.model_copy(update={"stop_attempt": attempt})
     # An Anton approval card names its option as the decision, so its answer says whether it approved.
     allowed = (event.kind in {"ask.sent", "ask.answered"}
-               and (event.data.get("decision") in {"allow", "allow_once", "allow_rule"} or event.data.get("approved") is True)
+               and (event.data.get("decision") in {"allow", *ALLOWS} or event.data.get("approved") is True)
                and current.blocking_asks.keys() != reduced.blocking_asks.keys())
     if attempt.phase in _DELIVERED or attempt.phase == "authorized":
         if allowed:

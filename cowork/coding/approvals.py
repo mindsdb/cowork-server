@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 import threading
 import uuid
 from collections.abc import Callable
@@ -186,7 +187,7 @@ class ApprovalBroker:
         risk = "This action requires access beyond the task's normal workspace policy."
         detail = "Codex requested elevated access."
         cwd = ApprovalBroker._string(params.get("cwd") or params.get("workingDirectory"))
-        allow_session = False
+        session_rule = None
         command_only = False
 
         if method == MCP_ELICITATION_METHOD:
@@ -208,7 +209,10 @@ class ApprovalBroker:
             command = params.get("command") or params.get("commands") or params.get("reason")
             detail = ApprovalBroker._string(command) or "Codex requested permission to run a command."
             risk = "The command may modify files, start processes, or access resources outside the task sandbox."
-            allow_session = command_rule(method, params) is not None
+            rule = command_rule(method, params)
+            # Always allow shows the words it keeps, so a rule the card would show redacted isn't offered.
+            shown_rule = shlex.join(rule.prefix) if rule else None
+            session_rule = shown_rule if shown_rule and redact_text(shown_rule) == shown_rule else None
             command_only = runs_only_the_command(method, params)
         elif "fileChange" in method:
             kind = "file_change"
@@ -234,7 +238,8 @@ class ApprovalBroker:
             cwd=shown_cwd,
             risk=risk,
             scope="This task only",
-            allow_session=allow_session,
+            allow_session=session_rule is not None,
+            session_rule=session_rule,
             command_only=command_only,
         )
 
