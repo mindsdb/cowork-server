@@ -10,11 +10,11 @@ import pytest
 from sqlmodel import select
 
 from cowork.factory import ask_broker as broker_module, linear_writes
-from cowork.factory.ask_answers import claude_dialog, hook_question_texts
+from cowork.factory.ask_answers import GRANT_MAX_CHARS, claude_dialog, hook_question_texts
 from cowork.factory.ask_broker import (
     AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker, settle_in_transaction,
 )
-from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, Handoff
+from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, GrantArgument, Handoff
 from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import (
@@ -712,6 +712,25 @@ def test_permission_redacts_original_storage_and_releases_without_a_decision(bro
     with pytest.raises(AskError, match="hold_lost"):
         broker.answer(ask_id="ask", body={"decision": "allow_once"})
     assert hold.releases == 1 and hold.deliveries == []
+
+
+GET_ISSUE = PermissionChoice(decision="allow_rule", keeps=["mcp__linear__get_issue"])
+
+
+@pytest.mark.parametrize(("grant", "shown"), [
+    # A name like ``api_key`` makes its value a credential, whatever the value reads like.
+    (Grant(type="mcp_tool", tool_name="mcp__linear__get_issue", arguments=[GrantArgument(name="api_key", value="EX-1")],
+           choices=[GET_ISSUE]),
+     Grant(type="mcp_tool", tool_name="mcp__linear__get_issue", withheld="credential")),
+    (Grant(type="command", command="echo " + "a" * GRANT_MAX_CHARS, choices=[PermissionChoice(decision="allow_auto")]),
+     Grant(type="command", withheld="too_long", program="echo")),
+    # A tool call that names none of its arguments isn't shown whole, so the card offers no lasting choice for it.
+    (Grant(type="mcp_tool", tool_name="mcp__linear__get_issue", choices=[GET_ISSUE]),
+     Grant(type="mcp_tool", tool_name="mcp__linear__get_issue")),
+])
+def test_a_request_the_card_cant_show_whole_offers_no_lasting_choice_and_only_its_tab_answers(broker, grant, shown):
+    opened = broker.open(ask=_ask(grant=grant), hold=Hold(), source="hook", tool_name=grant.tool_name or "Bash", **SCOPE)
+    assert (opened.grant, opened.answerable_in) == (shown, ["tab"])
 
 
 def test_a_choice_whose_words_may_hold_a_credential_is_dropped_but_allow_once_reaches_waiter(broker):

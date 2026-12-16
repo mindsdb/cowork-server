@@ -901,7 +901,8 @@ async def test_a_tab_card_closes_when_its_own_thread_starts_its_next_request(sid
     and a subagent's request leave it open. A network-access ask can come from a process in the background while its
     thread samples, so no sampling request closes its card."""
     arguments = recorded_calls("mcp_tools")[0]["params"]["arguments"]
-    mcp_tool = {**arguments, "session_id": CODEX_CONVERSATION}
+    # An argument whose name may hold a credential hides the call, so its card is the tab's alone.
+    mcp_tool = {**arguments, "session_id": CODEX_CONVERSATION, "tool_input": {**arguments["tool_input"], "api_key": "EX-KEY"}}
     network = {"session_id": CODEX_CONVERSATION, "tool_name": "Bash", "tool_input": {
         "command": "npm run dev", "description": "network-access https://registry.npmjs.org:443",
     }}

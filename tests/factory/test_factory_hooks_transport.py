@@ -758,6 +758,39 @@ async def test_a_sent_plain_deny_stops_the_agent_and_its_own_interrupt_settles_t
     assert factory_home.rows(sql="SELECT state, decision FROM asks") == [settled]
 
 
+@pytest.mark.parametrize(("answer", "fields"), [
+    ({"decision": "deny", "note": "Run the unit tests only."}, {}),
+    ({"decision": "deny"}, {"agent_id": "a1"}),
+])
+async def test_a_stop_pinned_on_system_is_not_the_stop_of_a_deny_that_lets_the_agent_go_on(
+    sidecar, factory_home, transcript_path, answer, fields,
+):
+    """A Deny with a note, and a subagent's Deny, let the agent go on, so neither stops it. A stop that Claude Code
+    pins on ``system`` after one is not that Deny's own, so it doesn't confirm the card's answer."""
+    located = {"transcript_path": str(transcript_path)}
+    async with sidecar() as server, asyncio.timeout(15):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located, **fields)))
+            ask, = await _open_asks(server, 1)
+            response = await server.api.post(f"/api/v1/factory/asks/{ask['ask_id']}/answer", headers=WINDOW, json=answer)
+            assert response.status_code == 200, response.text
+            sent = datetime.fromisoformat(response.json()["sent_at"])
+            answered = await request
+        assert "interrupt" not in answered.json()["hookSpecificOutput"]["decision"]
+        written = transcript_path
+        if fields:
+            # A subagent's calls are in its own file (claude_transcript.subagent_transcript).
+            written = transcript_path.with_suffix("") / "subagents" / f"agent-{fields['agent_id']}.jsonl"
+            written.parent.mkdir(parents=True)
+        _write_transcript(written, _transcript_lines(decision="deny", source=None, at=sent, denial="user-rejected",
+                                                     sidechain=bool(fields)))
+        interrupt = {**STOP, **located, **fields, "hook_event_name": "Interrupt", "reason": "permission_denied",
+                     "source": "system", "prompt_id": "prompt"}
+        assert (await server.hooks.post(HOOKS_PATH, json=interrupt)).json() == {}
+    assert factory_home.rows(sql="SELECT state, decision FROM asks") == [("answered_in_tab", None)]
+
+
 async def test_a_delivered_answer_ends_the_agents_wait_before_its_card_settles(sidecar, factory_home, transcript_path):
     """The agent works again once Claude Code has the answer, while its card waits for the transcript (Agents §2.2)."""
     located = {"transcript_path": str(transcript_path)}

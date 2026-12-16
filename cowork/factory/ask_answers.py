@@ -184,7 +184,7 @@ def _shown_grant(grant: Grant) -> Grant:
             grant = withheld_grant(grant=grant, why="too_long")
     choices = [choice for choice in grant.choices
                if all(redact_text(text) == text for text in choice.keeps)]
-    return grant.model_copy(update={"choices": choices if actionable_grant(grant) else []})
+    return grant.model_copy(update={"choices": choices})
 
 
 _DISPLAY_FIELDS = {

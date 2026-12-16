@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from cowork.coding.control_models import RunStatus, RuntimeEvent, TaskRun
 from cowork.coding.remote_execution import RemoteExecutionCoordinator
 
@@ -100,6 +102,19 @@ def _approval_event(method: str, params: dict[str, object]) -> RuntimeEvent:
         run_id="run-1", computer_id="remote-computer", lease_id="lease-1", epoch=1, seq=4, kind="approval",
         payload={"approvalId": "approval-run-1-a", "method": method, "params": params},
     )
+
+
+@pytest.mark.parametrize(("params", "offered"), [
+    ({"allowSession": True, "sessionRule": "npm test"}, (True, "npm test")),
+    ({"allowSession": True, "sessionRule": "psql postgres://u:pw@h/db"}, (False, None)),
+    ({"allowSession": True}, (False, None)),
+    ({"allowSession": False, "sessionRule": "npm test"}, (False, None)),
+])
+def test_a_remote_command_offers_always_allow_only_with_the_rule_it_keeps_shown_whole(params, offered) -> None:
+    command, _ = RemoteExecutionCoordinator._coding_event(_failed_run(), _approval_event(
+        "item/commandExecution/requestApproval", {"kind": "command", "command": "npm test", **params},
+    ))
+    assert (command.allow_session, command.session_rule) == offered
 
 
 def test_a_remote_tool_or_sandbox_ask_names_what_an_approval_allows() -> None:

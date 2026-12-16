@@ -95,6 +95,15 @@ def test_always_allow_shows_the_rule_it_keeps_and_warns_of_an_interpreter(amendm
     )
 
 
+@pytest.mark.parametrize("amendment", [["psql", "postgres://u:pw@h/db"], ["curl", "-H", "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123"]])
+def test_always_allow_is_not_offered_for_a_rule_the_card_would_show_redacted(amendment) -> None:
+    pending = ApprovalBroker.describe(
+        "item/commandExecution/requestApproval",
+        {"command": shlex.join(["/bin/zsh", "-lc", shlex.join(amendment)]), "cwd": "/repo", "proposedExecpolicyAmendment": amendment},
+    )
+    assert (pending.allow_session, pending.session_rule) == (False, None)
+
+
 @pytest.mark.parametrize(
     ("prefix", "warning"),
     [
