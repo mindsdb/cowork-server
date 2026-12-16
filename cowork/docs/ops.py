@@ -50,6 +50,7 @@ from .model import (
     Tab,
     block_index,
     block_text_for_search,
+    chart_columns,
     chart_source_table,
     check_table_limits,
     clean_text,
@@ -60,6 +61,7 @@ from .model import (
     new_id,
     new_tab,
     normalize_block,
+    normalize_chart,
     normalize_column,
     require_image_src,
     sync_column_values,
@@ -67,6 +69,7 @@ from .model import (
     to_iso_date,
     to_number,
 )
+from .render import chart_rows, inline_plain
 from .theme import ThemeError, validate_theme
 
 MAX_OPS = 200
@@ -107,6 +110,7 @@ class _Ctx:
         self.if_rev = if_rev
         self.touched: dict[str, set[str]] = {}  # tab id -> block ids written
         self.removed: dict[str, set[str]] = {}
+        self.charted: set[str] = set()  # charts whose source or numbers an op wrote
 
     def tab(self, op: dict[str, Any]) -> dict[str, Any]:
         return find_tab(self.doc, op.get("tab") or self.default_tab)
@@ -129,6 +133,12 @@ class _Ctx:
         b["v"] = self.rev
         b["by"] = self.by
         self.touched.setdefault(tab["id"], set()).add(b["id"])
+
+    def wrote(self, tab: dict[str, Any], b: dict[str, Any]) -> None:
+        """Mark a block an op wrote whole."""
+        self.mark(tab, b)
+        if b["type"] == "chart":
+            self.charted.add(b["id"])
 
 
 def _blocks_from(op: dict[str, Any], ctx: _Ctx, field_hint: str) -> list[dict[str, Any]]:
@@ -225,7 +235,7 @@ def _op_insert(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
     resolve_chart_sources(tab, blocks, at)
     tab["blocks"][at:at] = blocks
     for b in blocks:
-        ctx.mark(tab, b)
+        ctx.wrote(tab, b)
     _check_size(tab)
     return {"tab": tab["id"], "ids": [b["id"] for b in blocks]}
 
@@ -265,7 +275,7 @@ def _op_replace(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
     tab["blocks"][first:first] = blocks
     for b in blocks:
         ctx.removed.get(tab["id"], set()).discard(b["id"])
-        ctx.mark(tab, b)
+        ctx.wrote(tab, b)
     _check_size(tab)
     return {"tab": tab["id"], "ids": [b["id"] for b in blocks], "replaced": [b["id"] for b in old]}
 
@@ -379,6 +389,8 @@ def _op_update(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
     nb["id"] = b["id"]
     tab["blocks"][i] = nb
     ctx.mark(tab, nb)
+    if nb["type"] == "chart" and changes.keys() & {"source", "x", "series"}:
+        ctx.charted.add(nb["id"])
     if nb["type"] == "table" and b["type"] == "table" and "columns" in changes:
         # A column renamed in place (same id) stays plotted, as update_column keeps it.
         renamed = {c["id"]: c["name"] for c in nb["columns"]}
@@ -502,6 +514,9 @@ def link_inline_charts(tab: Tab, chart_ids: set[str] | None = None) -> list[Bloc
     def same(a: float | None, b: Any) -> bool:
         return a is not None and isinstance(b, (int, float)) and abs(a - b) <= 1e-9 * max(1.0, abs(b))
 
+    def key(label: Any) -> str:
+        return inline_plain(str(label)).strip().lower()
+
     linked = []
     blocks = tab["blocks"]
     for i, b in enumerate(blocks):
@@ -526,9 +541,9 @@ def link_inline_charts(tab: Tab, chart_ids: set[str] | None = None) -> list[Bloc
                 ys.append(col)
             if len(ys) != len(series):
                 continue
-            want = [str(x).strip().lower() for x in labels]
+            want = [key(x) for x in labels]
             others = [c for c in t["columns"] if c not in ys]
-            x_col = next((c for c in others if [r["cells"].get(c["id"], "").strip().lower() for r in t["rows"]] == want),
+            x_col = next((c for c in others if all(key(r["cells"].get(c["id"], "")) == w for r, w in zip(t["rows"], want))),
                          others[0] if others else None)
             if x_col is None:
                 continue
@@ -559,18 +574,69 @@ def _rename_in_charts(tab: dict[str, Any], table_id: str, before: str, after: st
             ctx.mark(tab, b)
 
 
-def _repair_chart_sources(ctx: _Ctx) -> None:
-    """After a call, re-link any chart whose table id no longer exists (see chart_source_table)."""
+def _takes_namesake(was: Block, now: Block, src: dict[str, Any]) -> bool:
+    """Whether a column the chart drew is gone from the table and ``src``'s name for it now finds another.
+
+    Columns are found by name and two can share one (the editor names each new
+    one "Column"). A column with a new id counts as the same one written again.
+    """
+    def ids(table: Block) -> set[str]:
+        x, ys = chart_columns(table, src)
+        return {c["id"] for c in [x, *ys] if c is not None}
+
+    drew = ids(was)
+    return not drew <= {c["id"] for c in now["columns"]} and bool((ids(now) - drew) & {c["id"] for c in was["columns"]})
+
+
+def _repair_chart_sources(ctx: _Ctx, before: Doc) -> list[str]:
+    """After a call, no chart has lost the data it drew in ``before``.
+
+    A chart whose table id no longer exists is linked to a table with its
+    columns (chart_source_table). Left without its table, its label column or
+    all its value columns, it keeps the numbers it last drew as its own; the
+    ids of those charts are returned.
+
+    The person's delete never links a chart to another table that was already
+    there with other numbers: the chart would silently show those instead. The
+    agent's does, since it may write a table's new version before it deletes
+    the old one.
+    """
+    unlinked = []
+    was_tabs = {t["id"]: t for t in before["tabs"]}
     for tab in ctx.doc["tabs"]:
-        ids = {b["id"] for b in tab["blocks"] if b["type"] == "table"}
+        tables = {b["id"]: b for b in tab["blocks"] if b["type"] == "table"}
+        was_tab = was_tabs.get(tab["id"])
+        was = {b["id"]: b for b in was_tab["blocks"]} if was_tab else {}
         for b in tab["blocks"]:
             src = b.get("source") if b["type"] == "chart" else None
-            if not src or src.get("table") in ids:
+            if not src:
                 continue
-            found = chart_source_table(tab, b)
+            table = tables.get(src["table"])
+            old = was.get(b["id"])
+            # A source an op wrote is the caller's own choice, whatever it draws.
+            kept = old and (old.get("source") == src or b["id"] not in ctx.charted)
+            if table is not None and all(chart_columns(table, src)):
+                was_table = was.get(table["id"]) if kept else None
+                if was_table is None or not _takes_namesake(was_table, table, src):
+                    continue
+            drew_from = chart_source_table(was_tab, old) if kept else None
+            if drew_from is not None and not all(chart_columns(drew_from, old["source"])):
+                drew_from = None
+            found = chart_source_table(tab, b) if table is None else None
             if found is not None:
-                src["table"] = found["id"]
+                others_numbers = (ctx.literal and drew_from is not None and found["id"] in was
+                                  and found["id"] != drew_from["id"] and chart_rows(tab, b) != chart_rows(was_tab, old))
+                if not others_numbers:
+                    src["table"] = found["id"]
+                    ctx.mark(tab, b)
+                    continue
+            if drew_from is not None:
+                labels, series = chart_rows(was_tab, old)
+                del b["source"]
+                b.update(normalize_chart({**b, "x": labels, "series": series}))
                 ctx.mark(tab, b)
+                unlinked.append(b["id"])
+    return unlinked
 
 
 # ---------------------------------------------------------------- table ops
@@ -774,7 +840,7 @@ def _op_add_tab(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
     at = _index_from_one(op, len(ctx.doc["tabs"]))
     ctx.doc["tabs"].insert(at, tab)
     for b in tab["blocks"]:
-        ctx.mark(tab, b)
+        ctx.wrote(tab, b)
     ctx.touched.setdefault(tab["id"], set())
     return {"tab": tab["id"], "ids": [b["id"] for b in tab["blocks"]]}
 
@@ -878,7 +944,8 @@ def apply_ops(
     """Apply ``ops`` to a copy of ``doc``; return (new doc, result).
 
     The result is ``{"rev", "results": [per-op dict], "touched": {tab id: [ids]},
-    "removed": {tab id: [ids]}}``. Raises DocError (with ``op`` = the failing
+    "removed": {tab id: [ids]}, "unlinked": [ids of charts that lost their table and
+    kept its numbers]}``. Raises DocError (with ``op`` = the failing
     index) and leaves ``doc`` untouched when any op is refused.
     """
     if not isinstance(ops, list) or not ops:
@@ -905,11 +972,12 @@ def apply_ops(
             raise DocError("bad_op", f"op {n} ({op['op']}, counting from 0): a field has the wrong type "
                            f"or shape ({exc}).", op=n) from exc
         results.append({"op": n, **res})
-    _repair_chart_sources(ctx)
+    unlinked = _repair_chart_sources(ctx, doc)
     if not ctx.literal:
-        for tab_id, ids in ctx.touched.items():
-            tab_ = find_tab(work, tab_id)
-            for chart in link_inline_charts(tab_, ids):
+        # Only numbers an op wrote: a chart that kept its last ones (here or in
+        # an earlier call) has no table, and one with like numbers isn't its.
+        for tab_ in work["tabs"]:
+            for chart in link_inline_charts(tab_, ctx.charted.difference(unlinked)):
                 ctx.mark(tab_, chart)
     work["rev"] = rev
     return work, {
@@ -917,6 +985,7 @@ def apply_ops(
         "results": results,
         "touched": {k: sorted(v) for k, v in ctx.touched.items()},
         "removed": {k: sorted(v) for k, v in ctx.removed.items()},
+        "unlinked": unlinked,
     }
 
 
