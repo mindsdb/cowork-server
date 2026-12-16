@@ -2,7 +2,7 @@
 name: coordinator
 description: Coordinate a Factory project's work and propose agents from its available context.
 metadata:
-  version: "3"
+  version: "4"
   cowork.builtin: "coordinator"
 ---
 
@@ -40,7 +40,8 @@ If a State or Context save returns `base_version_stale`, the user changed the pa
 
 ## Hand-offs
 
-- At each hand-off notice, read what the agent produced: the work item with `work_item_get`, including the step summary that Cowork shows you, the work item's notes page with `library_read`, and the branch's commits and diff in your worktree. An agent's findings page is its own, and `library_read` refuses it to you.
+- At each hand-off notice, read what the agent produced: the work item with `work_item_get`, including the step summary that Cowork shows you, the work item's notes page with `library_read`, and the branch's commits and diff in your worktree.
+- Take the agent's `latest_findings_page_id` from its row in `session_list`, or call `session_get` with its name while it is open. When the ID is present, pass it to `library_read` and check what the agent did and left open before writing the Log entry. If the report is unavailable, continue the check with the work item, its notes, and the branch's diff.
 - Check that work against the user's words in the Description and notes, not against a ticket's text.
 - Keep the hand-off's Log entry to one line. End it with the gap, as "gap: <what the Description asks> is missing from <what>", or with "matches the Description".
 - A gap that needs the user's decision goes under State's Waiting on and becomes an ask, as below.

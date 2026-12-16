@@ -140,7 +140,7 @@ The cells set up their starting states the same way at both commits:
 - Cowork's restart is the ask broker's startup recovery (``AskBroker.recover``), which withdraws the open question,
   and the agent's retry is the same ``ask_user`` call again with ``retry``.
 
-The module imports only what the base it measures against has: the merge base, c712f915c, whose code already holds
+The module imports only what the base it measures against has: the merge base, 8e0f45467, whose code already holds
 Auto. test_auto_both_ways.py runs it at the head against the fixture ``fixture_name`` gives that commit, which the
 same module captured in a worktree of the commit with this module copied in. Run there as a test file with
 AUTO_BOTH_WAYS_CAPTURE naming the folder the fixture goes in and AUTO_BOTH_WAYS_COMMIT the full commit,

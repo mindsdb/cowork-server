@@ -1,8 +1,8 @@
 """Settings picks and the resolved opening returned to the Factory Start box."""
 
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, StrictBool, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import ModelId
@@ -67,6 +67,12 @@ class KindOfWorkPick(HarnessPick):
     work_kind: WorkKind
 
 
+class ResolvedKindPick(HarnessPick):
+    """The winning kind pick, with the Settings target to save privately on a hand-off."""
+
+    personal_row_behind_override: bool = Field(exclude=True)
+
+
 class StartPrefill(BaseModel):
     """The opening shown to the user before any edits in the Start box."""
 
@@ -74,6 +80,13 @@ class StartPrefill(BaseModel):
 
     prefill: HarnessPick
     prefill_source: PrefillSource
+
+    def for_handoff_storage(self) -> dict[str, Any]:
+        opening = self.model_dump(mode="json")
+        if isinstance(self.prefill, ResolvedKindPick):
+            # Public openings serialize just HarnessPick. Its readers also ignore this private key in storage.
+            opening["prefill"]["personal_row_behind_override"] = self.prefill.personal_row_behind_override
+        return opening
 
     @field_validator("prefill")
     @classmethod

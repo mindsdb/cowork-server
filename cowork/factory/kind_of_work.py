@@ -18,7 +18,9 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import MODEL_ID_PATTERN, ClaudeStartEffort, CodexEffort, StartHarness, start_launch_mode
 from cowork.factory.events import HarnessPick
-from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, StartPrefill
+from cowork.factory.kind_pick_contract import (
+    CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, ResolvedKindPick, StartPrefill,
+)
 from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
 from cowork.factory.work_item_contracts import WorkItemMode, WorkKind
 from cowork.factory.work_settings import work_settings_in_transaction
@@ -177,10 +179,36 @@ class EngineStartEfforts:
         return effort in offered
 
 
+def _usable_pick(pick: HarnessPick, engine_efforts: EngineStartEfforts) -> bool:
+    if pick.model is not None and re.fullmatch(MODEL_ID_PATTERN, pick.model) is None:
+        return False
+    if pick.harness == "claude_code":
+        return pick.launch_mode in ("own_login", "mindshub") and (pick.effort is None or pick.effort in get_args(ClaudeStartEffort))
+    if pick.harness == "codex_engine" and not engine_efforts.offers(pick.model, pick.effort):
+        return False
+    if pick.harness == "codex_tab" and pick.effort is not None and pick.effort not in get_args(CodexEffort):
+        return False
+    return pick.launch_mode is None and not pick.ultracode
+
+
+def personal_kind_behind_override(*, session: Session, owner: str, project_id: str, work_kind: WorkKind) -> bool:
+    """Whether Settings would show an unusable project override over the effective personal row.
+
+    Resolve against the rows Settings can open now. This also works for asks saved before the link existed.
+    """
+    rows = list_kind_of_work(session=session, owner=owner, project_id=project_id, work_kind=work_kind)
+    if len(rows) != 2:
+        return False
+    personal, override = rows  # list_kind_of_work orders each kind's personal row first.
+    efforts = EngineStartEfforts(session)
+    return not _usable_pick(override, efforts) and _usable_pick(personal, efforts)
+
+
 def resolve_start_prefill(
     *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind | None, mode: WorkItemMode,
     harness: Harness | None = None, supported_harnesses: Sequence[Harness] = get_args(StartHarness),
     user_default: HarnessPick | None = None, fallback_harness: Harness | None = None,
+    record_handoff_scope: bool = False,
 ) -> StartPrefill:
     """Choose the first launchable pick. A harness selection narrows every source to that harness. With no kind of
     work, the kind-of-work table is skipped, since its read with no kind returns every kind's rows.
@@ -194,22 +222,18 @@ def resolve_start_prefill(
     def available(pick: HarnessPick) -> bool:
         if pick.harness not in supported_harnesses or (harness is not None and harness != pick.harness):
             return False
-        if pick.model is not None and re.fullmatch(MODEL_ID_PATTERN, pick.model) is None:
-            return False
-        if pick.harness == "claude_code":
-            return pick.launch_mode in ("own_login", "mindshub") and (pick.effort is None or pick.effort in get_args(ClaudeStartEffort))
-        if pick.harness == "codex_engine" and not engine_efforts.offers(pick.model, pick.effort):
-            return False
-        if pick.harness == "codex_tab" and pick.effort is not None and pick.effort not in get_args(CodexEffort):
-            return False
-        return pick.launch_mode is None and not pick.ultracode
+        return _usable_pick(pick, engine_efforts)
 
     rows = [] if work_kind is None else list_kind_of_work(
         session=session, owner=owner, project_id=project_id, work_kind=work_kind,
     )
     for row in reversed(rows):
         if available(row):
-            pick = HarnessPick.model_validate({**row.model_dump(), "mode": mode})
+            fields = {**row.model_dump(), "mode": mode}
+            if record_handoff_scope:
+                pick = ResolvedKindPick(**fields, personal_row_behind_override=row.project_id is None and len(rows) == 2)
+            else:
+                pick = HarnessPick.model_validate(fields)
             return StartPrefill(prefill=pick, prefill_source="kind_of_work_table")
 
     default = user_default if user_default is not None and available(user_default) else None

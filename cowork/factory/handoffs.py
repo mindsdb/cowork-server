@@ -469,7 +469,7 @@ def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
             fallback_harness = original.prefill.harness
     return resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
                                  work_kind=item.work_kind, mode=item.mode, user_default=default,
-                                 fallback_harness=fallback_harness)
+                                 fallback_harness=fallback_harness, record_handoff_scope=True)
 
 
 def _handoff_note(proposal: Proposal) -> str | None:
@@ -504,7 +504,7 @@ def reopen_handoffs_for_kind(*, session: Session, item: WorkItem) -> None:
         if next_agent is None:
             continue
         opening = _handoff_opening(session=session, item=item)
-        row.start_opening = opening.model_dump(mode="json")
+        row.start_opening = opening.for_handoff_storage()
         reopen_launch_ask(session=session, row=row, reason="work_kind_changed", proposal=_proposal(
             item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=row.update_page_id,
         ))
@@ -557,7 +557,7 @@ def _open(
     if opening is not None:
         row = session.get(AskRow, opened.ask_id)
         assert row is not None
-        row.start_opening = opening.model_dump(mode="json")
+        row.start_opening = opening.for_handoff_storage()
         row.update_page_id = update_page_id
     return opened
 

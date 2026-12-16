@@ -101,23 +101,18 @@ def suggested_in_plan(*, plan: str | None) -> PlanRestart | None:
 
 
 class SuggestPicksRead(Protocol):
-    """A read of the person's "Suggest each agent's picks" in the caller's transaction, as ``read_suggest_picks``
+    """A read of the person's "Suggest each agent's picks" in the caller's transaction, as ``suggests_picks``
     answers it, or None when the setting can't be read."""
 
     def __call__(self, *, session: Session) -> bool | None: ...
 
 
-def suggests_picks(*, session: Session) -> bool:
-    """The person's "Suggest each agent's picks", read in the caller's transaction. A read that fails raises."""
-    return work_settings_in_transaction(session=session).suggest_picks
-
-
-def read_suggest_picks(*, session: Session) -> bool | None:
-    """``suggests_picks``, or None when the app's settings can't be read. The plan's card then shows no suggestion,
+def suggests_picks(*, session: Session) -> bool | None:
+    """The person's setting, or None when it can't be read. The plan's card then shows no suggestion,
     and Auto answers none of the open plans, since the setting decides whether a suggestion restarts the agent.
     It logs the failure."""
     try:
-        return suggests_picks(session=session)
+        return work_settings_in_transaction(session=session).suggest_picks
     except (ValidationError, SQLAlchemyError) as error:
         logger.warning(
             "The person's Factory work settings can't be read, so the open plans show no suggestion and Auto "

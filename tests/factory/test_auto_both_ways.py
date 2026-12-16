@@ -1,5 +1,5 @@
 """Auto, both ways: each cell of both_ways_auto.py runs at the head and is held to the outcome it had at the base,
-the merge base c712f915c, whose code already holds Auto. ``FIXTURE`` holds the base's outcomes, which
+the merge base 8e0f45467, whose code already holds Auto. ``FIXTURE`` holds the base's outcomes, which
 both_ways_auto.py captured in a worktree of that commit.
 
 The bar, per cell:
@@ -109,7 +109,7 @@ def _no_thread_dump_mid_group():
     faulthandler.cancel_dump_traceback_later()
     yield
 
-BASE_COMMIT = "c712f915c53fce258317e98c615153328824d7ca"
+BASE_COMMIT = "8e0f4546741c586360b25a39966f0cd67d808bb2"
 FIXTURE = Path(__file__).parent / "fixtures" / fixture_name(BASE_COMMIT)
 TABLE_VAR = "AUTO_BOTH_WAYS_TABLE"
 #: The folders whose files make the table: the cowork package the cells measure, and the tests that run them, hold
