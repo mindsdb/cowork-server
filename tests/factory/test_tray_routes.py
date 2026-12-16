@@ -1326,6 +1326,93 @@ def test_a_restored_codex_tab_releases_a_queued_send_by_its_screen(
     assert (answer["delivered"], answer["writer_state"]) == (delivered, writer_state)
 
 
+def _recorded_codex_writer(*, db_uri: str) -> int:
+    """Launch a Codex tab writer with its start's picks, so it has a session record, with its tab and an idle row
+    at full watch; the launch's seq."""
+    from cowork.factory.event_stream import append_event
+    from cowork.factory.events import HarnessPick, SessionLaunching, SessionLaunchingData
+    from cowork.factory.records import launch_pick
+
+    seq = append_event(db_uri=db_uri, event=SessionLaunching(
+        user_id=OWNER, project_id="alpha", work_item_id="wi_12", session_id=WRITER, harness="codex_tab",
+        source="launcher", data=SessionLaunchingData(
+            name=WRITER_NAME, mode="manual", flow_agent="build", started_by="user",
+            launch=launch_pick(launched=HarnessPick(harness="codex_tab", mode="manual")),
+        ),
+    )).row.seq
+    spawn(db_uri=db_uri, expected_seq=seq)
+    set_state(db_uri=db_uri, state="idle")
+    return seq
+
+
+def test_a_message_typed_into_a_running_codex_turn_is_read_in_that_turn(factory_home, library_api, page):
+    """Codex runs a message entered while a turn runs in that turn, and fires UserPromptSubmit for it under the
+    running turn's id. The relay marks each invocation, so that prompt stores as a hook of its own while a retry
+    of it doesn't, and it reads the send it holds. It keeps the running turn's index: the row's turn, the turn's
+    clock and the conversation's turn count stay as the first prompt left them, and the turn's Stop answers the
+    send."""
+    from cowork.factory.models import FactoryClaudeHookState, MeasurementClock
+    from cowork.factory.records import read_conversations
+    from cowork.factory.tray_message import prompt_digest
+    from cowork.factory.tray_turns import LaunchTurns, typing_reads
+
+    uri = factory_home.db_uri
+    seq = _recorded_codex_writer(db_uri=uri)
+    capability = _codex_capability(db_uri=uri, seq=seq)
+    start = datetime.now(UTC)
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-turn",
+                       prompt="Fix the drift.", started_at=start.isoformat())
+    running = _writer_row(factory_home=factory_home)
+    assert (running.state, running.turn_index) == ("working", 1)
+    sent = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)],
+                screen_turn="working").json()
+    assert (sent["delivered"], sent["writer_state"]) == ("to_type", "working")
+    library_api.post(_delivery(send_id=sent["send_id"]), headers=MAIN, json=written()).raise_for_status()
+    assert _stored(factory_home=factory_home, send_id=sent["send_id"]).state == "next_step"
+    message = "".join(part["text"] for part in sent["parts"])
+    steer = {"hook_event_name": "UserPromptSubmit", "turn_id": "codex-turn", "prompt": message,
+             "started_at": (start + timedelta(seconds=5)).isoformat()}
+    assert _codex_hook(capability=capability, **steer)
+    # A retry of the same invocation carries the same mark.
+    assert not _codex_hook(capability=capability, **steer)
+
+    read = _stored(factory_home=factory_home, send_id=sent["send_id"])
+    assert (read.state, read.reading_turn_index, read.reading_prompt_id) == ("read", 1, "codex-turn")
+    steered = _writer_row(factory_home=factory_home)
+    assert (steered.state, steered.turn_index, steered.state_since) == ("working", 1, running.state_since)
+    with read_transaction(db_uri=uri) as session:
+        starts = session.exec(select(FactoryEventRow.data).where(
+            FactoryEventRow.session_id == WRITER, FactoryEventRow.kind == "turn.started",
+        ).order_by(FactoryEventRow.seq)).all()
+        launch_row = session.get(FactoryEventRow, seq)
+        turns = LaunchTurns(session=session, launch=launch_row)
+        placed = (turns.is_open(turn_index=1), turns.place(turn_index=1).queued, turns.is_open(turn_index=2))
+        reads = typing_reads(session=session, launch=launch_row)
+        clocks = session.exec(select(MeasurementClock.turn_index).where(MeasurementClock.session_id == WRITER)).all()
+        hook_turn = session.get(FactoryClaudeHookState, WRITER).turn_index
+    assert [data["turn_index"] for data in starts] == [1, 1]
+    assert placed == (True, False, False)
+    # Desktop main confirms the typed send by its digest among the tab's latest prompts.
+    assert [(prompt.digest, prompt.queued) for prompt in reads.recent_prompts] == [
+        (prompt_digest(text=message), False), (prompt_digest(text="Fix the drift."), False),
+    ]
+    assert (clocks, hook_turn) == ([1], 1)
+    assert [conversation.turns for conversation in read_conversations(db_uri=uri, session_id=WRITER)] == [1]
+
+    assert _codex_hook(capability=capability, hook_event_name="Stop", turn_id="codex-turn",
+                       last_assistant_message="The poll runs hourly now.",
+                       started_at=(start + timedelta(seconds=9)).isoformat())
+    answered = _stored(factory_home=factory_home, send_id=sent["send_id"])
+    assert (answered.state, answered.reply) == ("answered", "The poll runs hourly now.")
+    ended = _writer_row(factory_home=factory_home)
+    assert (ended.state, ended.turn_index) == ("idle", 1)
+    # The next prompt opens the next turn.
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-next",
+                       prompt="Add a test.", started_at=(start + timedelta(seconds=12)).isoformat())
+    assert _writer_row(factory_home=factory_home).turn_index == 2
+    assert [conversation.turns for conversation in read_conversations(db_uri=uri, session_id=WRITER)] == [2]
+
+
 def test_a_writers_row_in_another_project_is_not_its_state(*, factory_home, library_api, page, writer):
     from cowork.factory.write_path import write_transaction
 

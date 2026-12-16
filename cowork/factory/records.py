@@ -546,9 +546,10 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
             current = _current_conversation(
                 session=session, record=record, at=at, harness_session_id=event.harness_session_id,
             )
-            current.turns += 1
-            current.record_version += 1
-            session.add(current)
+            if not _joins_started_turn(session=session, row=row):
+                current.turns += 1
+                current.record_version += 1
+                session.add(current)
         case "turn.ended":
             record.last_activity_at = max(record.last_activity_at, at)
             # A turn interrupted at or after the session's end stopped as part
@@ -792,6 +793,19 @@ def latest_conversation_reseeded_in_transaction(*, session: Session, session_id:
         latest is not None and latest.turns == 0 and latest.previous_index is None
         and latest.opened_by == _KEPT_CONVERSATION_OPENER
     )
+
+
+def _joins_started_turn(*, session: Session, row: FactoryEventRow) -> bool:
+    """Whether the stored ``turn.started`` ``row`` is a further prompt of a turn the session already started: an
+    earlier start carries its turn index and its native prompt id, as for a Codex tab's message entered while a turn
+    runs, which joins that turn (``codex_hook_adapter``)."""
+    if row.prompt_id is None:
+        return False
+    return session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == row.session_id, FactoryEventRow.kind == "turn.started",
+        FactoryEventRow.prompt_id == row.prompt_id, FactoryEventRow.seq < row.seq,
+        col(FactoryEventRow.data)["turn_index"].as_integer() == row.data.get("turn_index"),
+    ).limit(1)).first() is not None
 
 
 def _current_conversation(

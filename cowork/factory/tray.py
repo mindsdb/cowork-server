@@ -756,7 +756,10 @@ def launch_writer_answer(
     """The answer of the state of the writer whose newest launch is
     ``launch``, open when ``active`` (``_writer_answer``). ``screen`` counts
     only when it read that writer's own tab. When it reads idle, the answer
-    first ends a drained turn no hook confirmed (``tray_phantoms``)."""
+    first ends a drained turn no hook confirmed (``tray_phantoms``). A Codex
+    tab has none: each of its prompts opens a turn under an id of its own or
+    joins the running turn under that turn's index (``codex_hook_adapter``),
+    which ``LaunchTurns`` places as no new turn."""
     turn = screen.turn if screen is not None and screen.session_id == launch.session_id else None
     if turn == "idle":
         end_phantom_turn(session=session, launch=launch)
