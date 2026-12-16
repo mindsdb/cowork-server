@@ -316,6 +316,22 @@ class WorkItemChange(BaseModel):
 DraftPrAgent = Literal["build", "debug", "review"]
 
 
+#: What a draft PR's push or PR lacks on GitHub, which the user fixes: the Project's GitHub connection for the
+#: repository, a working sign-in, the token's Contents, Workflows or Pull requests write permission, or the
+#: organization's approval. ``cowork.factory.draft_pr_access`` words each one for the agent. Mirrored as
+#: DRAFT_PR_MISSING in cowork's src/shared/factory-contract.ts, which words each one for the window.
+DraftPrMissing = Literal["connection", "sign_in", "contents", "workflow", "pull_requests", "organization"]
+
+
+class DraftPrFailure(BaseModel):
+    """Why the user's Allow once opened no PR. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: What the user can fix on GitHub or in Project settings; None for any other failure.
+    missing: DraftPrMissing | None = None
+    #: The refusal's own words, with any credential removed, which the window shows when ``missing`` is None.
+    reason: str
+
+
 class DraftPr(BaseModel):
     """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
     whose title is ``title`` and whose body is ``body`` followed by ``published_body_tail``. When the branch already
@@ -334,6 +350,8 @@ class DraftPr(BaseModel):
     #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
     #: hook, which opens its ask before the call, never holds any. Left off when empty.
     published_body_tail: str = Field(default="", exclude_if=lambda value: not value)
+    #: Set on the answered ask when its Allow once opened no PR. Left off until then.
+    failure: DraftPrFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class AskOpening(BaseModel):

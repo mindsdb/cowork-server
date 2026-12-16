@@ -1,5 +1,5 @@
-"""A Git remote over HTTPS on 127.0.0.1 that refuses every request with a 401, or redirects it, and records the
-path of each request that reached it.
+"""A Git remote over HTTPS on 127.0.0.1 that refuses every request, with a 401 unless a test gives another refusal,
+or redirects it, and records the path of each request that reached it.
 
 Its certificate is self-signed, so Git reaches it only with ``GIT_SSL_NO_VERIFY`` set. Every TLS library Git uses
 honors that, while Git for Windows' Secure Channel ignores a certificate file. ``plant_credential_helper`` writes a
@@ -37,11 +37,20 @@ class GitHttpsRemote:
     seen: list[str]
 
 
+@dataclass(frozen=True)
+class Refusal:
+    """A refusal's status, and the plain text that Git prints after ``remote:``."""
+
+    status: int
+    text: str = ""
+
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, *, seen: list[str], redirect: bool) -> None:
+    def __init__(self, *, seen: list[str], redirect: bool, refusal: Refusal) -> None:
         self.seen = seen
+        self.refusal = refusal
         self.redirect = redirect
         super().__init__(("127.0.0.1", 0), _Handler)
 
@@ -56,14 +65,20 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _answer(self) -> None:
         self.server.seen.append(self.path)
+        body = b""
         if self.server.redirect and not self.path.startswith("/moved/"):
             self.send_response(302)
             self.send_header("Location", f"/moved{self.path}")
         else:
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
-        self.send_header("Content-Length", "0")
+            self.send_response(self.server.refusal.status)
+            if self.server.refusal.status == 401:
+                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
+            body = self.server.refusal.text.encode()
+            if body:
+                self.send_header("Content-Type", "text/plain; charset=UTF-8")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
 
     do_GET = do_POST = _answer
 
@@ -99,11 +114,13 @@ def _certificate(folder: Path) -> ssl.SSLContext:
 
 
 @contextmanager
-def git_https_remote(*, folder: Path, redirect: bool = False) -> Iterator[GitHttpsRemote]:
+def git_https_remote(
+    *, folder: Path, redirect: bool = False, refusal: Refusal = Refusal(status=401),
+) -> Iterator[GitHttpsRemote]:
     """Serve the remote until the block ends. With ``redirect``, each request outside ``/moved/`` gets a 302 to the
-    same path under ``/moved/``, and each request there gets the 401."""
+    same path under ``/moved/``, and each request there gets ``refusal``."""
     seen: list[str] = []
-    server = _Server(seen=seen, redirect=redirect)
+    server = _Server(seen=seen, redirect=redirect, refusal=refusal)
     server.socket = _certificate(folder).wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
