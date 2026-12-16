@@ -158,6 +158,11 @@ class LinearProvider:
             raise LinearRefusal("linear_failed: Linear did not confirm the write")
         return answer
 
+    def reserved(self, id: str) -> SourceLink | None:
+        """The issue that a create at the reserved UUID ``id`` left in this team, or None."""
+        issue = self._find(id)
+        return issue.source() if issue is not None else None
+
     def create(self, *, id: str, title: str, description: str, priority: int, parent: str | None) -> SourceLink:
         """Reuse a reserved issue UUID if the response or local receipt was lost after creation."""
         parent_id = self._linked_issue(parent).id if parent else None

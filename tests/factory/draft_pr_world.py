@@ -54,6 +54,7 @@ from cowork.factory.work_item_contracts import ConfirmedWorktree, RepositorySele
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
+from cowork.models.project_repository import ProjectRepository as ProjectRepositoryRow
 
 if TYPE_CHECKING:
     from cowork.factory.draft_prs import DraftPrResult
@@ -157,6 +158,8 @@ class GitHub:
         self.unreadable: set[str] = set()
         #: GitHub's reason for refusing a new PR, by repository.
         self.refused: dict[str, str] = {}
+        #: The status and message GitHub refuses a new PR's credential with, by repository.
+        self.denied: dict[str, tuple[int, str]] = {}
         #: The time GitHub gives the PRs it opens, when its clock runs behind the sidecar's; None for now.
         self.opens_at: datetime | None = None
         #: Runs once when the next PR create call arrives, as another caller's work that lands first.
@@ -207,6 +210,9 @@ class GitHub:
             return httpx.Response(200, json=[
                 self.payload(pr) for pr in self.pulls if pr.repo == repo and (state == "all" or not pr.closed)
             ])
+        if repo in self.denied:
+            status, message = self.denied[repo]
+            return httpx.Response(status, json={"message": message, "status": str(status)})
         posted = Posted(repo=repo, **json.loads(request.content))
         self.posted.append(posted)
         if self.before_post is not None:
@@ -321,6 +327,18 @@ async def world(factory_home, factory_work_item_project, add_work_item_project_r
     async with httpx.AsyncClient(transport=transport, base_url="http://cowork") as client:
         yield World(db_uri=factory_home.db_uri, project_id=factory_work_item_project, item_id=item.id,
                     github=github, checkouts=checkouts, client=client)
+
+
+def set_connections(world: World, *names: str, alpha: str | None = None) -> None:
+    """Give the Project these GitHub connections, and bind its repository ``alpha`` to ``alpha``, or to none."""
+    with Session(db_session.get_engine(world.db_uri)) as session:
+        project = session.get(Project, UUID(world.project_id))
+        project.code_connections = [{"provider": "github", "name": name} for name in names]
+        row = session.exec(select(ProjectRepositoryRow).where(
+            ProjectRepositoryRow.project_id == project.id, ProjectRepositoryRow.resource_id == "alpha",
+        )).one()
+        row.resource = {**row.resource, "connector_name": alpha}
+        session.commit()
 
 
 def launch(world: World, session_id: str, *, flow_agent="build", harness="codex_engine", hold=True) -> SessionScope:

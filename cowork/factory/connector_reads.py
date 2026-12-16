@@ -27,6 +27,11 @@ class FactoryConnectorRefusal(Exception):
     """Only safe, agent-facing text may leave the reader in this exception."""
 
 
+class GitHubConnectionMissing(FactoryConnectorRefusal):
+    """The Project holds the repository but settles on no GitHub account for it. The user picks one in Project
+    settings."""
+
+
 LINEAR_CONNECTION_MISSING = (
     "linear_connection_missing: This project has no Linear connection. "
     "Tell the user to connect Linear in Connect Apps and Data if needed, "
@@ -134,10 +139,12 @@ class ProjectGitHubScope:
         elif len(self.names) == 1:
             return next(iter(self.names))
         elif len(self.names) > 1:
-            raise FactoryConnectorRefusal(
+            raise GitHubConnectionMissing(
                 f"connection_ambiguous: {target.repo} has no GitHub connection. Pick one in Project settings"
             )
-        raise FactoryConnectorRefusal("out_of_scope")
+        raise GitHubConnectionMissing(
+            f"connection_missing: {target.repo} has no GitHub connection. Pick one in Project settings"
+        )
 
     def binding(self, *, repo: str, origin: str | None = None) -> tuple[ProjectRepository, str]:
         targets = [

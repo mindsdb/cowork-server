@@ -373,19 +373,50 @@ def _approved(*, db: Session, scope: SessionScope, session_id: str, ask_id: str,
     return target, row, card
 
 
+def _needs_new_issue_id(*, db_uri: str, target: _Target, key: str) -> bool:
+    """Whether the issue UUID reserved for ``key`` was for another connection or team than the Project's current one,
+    with no issue there that this connection can read. Linear may refuse a UUID it saw elsewhere, so the create then
+    needs a new one. An issue left in the earlier team refuses the create, so the work item never gets two.
+
+    A Project holds one Linear connection, so a replaced one can no longer be asked."""
+    from cowork.factory.linear_provider import LinearProvider
+
+    with read_transaction(db_uri=db_uri) as db:
+        receipt = db.get(LinearWriteReceipt, (target.item.id, key))
+        earlier = db.get(AskRow, receipt.ask_id) if receipt is not None and not receipt.source else None
+        if earlier is None or not earlier.linear_binding:
+            return False
+        connection, team = earlier.linear_binding["connection"], earlier.linear_binding["team"]
+        provider_id = receipt.provider_id
+    if (connection, team) == (target.connection, target.team):
+        return False
+    with LinearProvider(project=target.project, connection=target.connection, team=team,
+                        sources=target.item.sources) as provider:
+        left = provider.reserved(provider_id)
+    if left is None:
+        return True
+    if team == target.team:
+        return False  # The create takes over its own issue.
+    raise LinearRefusal(f"go_changed: an earlier approval already created {left.ref} in team {team}. Archive it in Linear "
+                        "to create another, or select that team in the Project again to link it.")
+
+
 def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call_id: str,
               args: LinearCreateInput | LinearUpdateInput) -> dict:
     from cowork.factory.linear_provider import LinearProvider
     from cowork.factory.work_items import add_linear_source_in_transaction
 
     assert scope.work_item_id is not None
+    if isinstance(args, LinearUpdateInput):
+        key = f"update:{ask_id}"
+    else:
+        key = f"part:{args.part_label}" if args.parent is not None else "ticket"
     with work_item_lock(scope.work_item_id):
+        with read_transaction(db_uri=scope.db_uri) as db:
+            target, _, _ = _approved(db=db, scope=scope, session_id=session_id, ask_id=ask_id, args=args, call_id=call_id)
+        new_id = _needs_new_issue_id(db_uri=scope.db_uri, target=target, key=key)
         with write_transaction(db_uri=scope.db_uri) as db:
             target, row, card = _approved(db=db, scope=scope, session_id=session_id, ask_id=ask_id, args=args, call_id=call_id)
-            if isinstance(args, LinearUpdateInput):
-                key = f"update:{ask_id}"
-            else:
-                key = f"part:{args.part_label}" if args.parent is not None else "ticket"
             receipt = db.get(LinearWriteReceipt, (target.item.id, key))
             if receipt and receipt.source:
                 # Only a replay of this request may retrieve its result. A new create is a second ticket.
@@ -394,12 +425,11 @@ def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call_id: str
                 source = SourceLink.model_validate(receipt.source)
                 return {"id": source.ref, "url": source.url}
             if receipt is not None and receipt.ask_id != ask_id:
-                # A new approval may correct a rejected title. Keep the reserved UUID within its original team
-                # and account. The provider checks any issue already at that UUID against all approved fields.
-                old = db.get(AskRow, receipt.ask_id)
-                if (old is None or any(old.linear_binding.get(k) != row.linear_binding.get(k) for k in ("connection", "team"))):
-                    raise LinearRefusal("go_changed")
+                # A new approval may correct a rejected title. The provider checks any issue already at the reserved
+                # UUID against all approved fields.
                 receipt.ask_id = ask_id
+                if new_id:
+                    receipt.provider_id = str(uuid4())
             if receipt is None:
                 receipt = LinearWriteReceipt(work_item_id=target.item.id, target=key, ask_id=ask_id, provider_id=str(uuid4()))
             db.add(receipt)

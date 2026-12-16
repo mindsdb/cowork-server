@@ -67,7 +67,10 @@ def test_github_reads_through_the_resolved_project_account(reader_for, connectio
 @pytest.mark.parametrize("tool", ["github_issue_get", "github_pr_status"])
 @pytest.mark.parametrize("requested,settings,accounts,refusal", [
     ("acme/other", repository(), ("work", "personal"), "out_of_scope"),
-    ("acme/alpha", repository(account="stale"), ("work",), "out_of_scope"),
+    ("acme/alpha", repository(account="stale"), ("work",),
+     "connection_missing: acme/alpha has no GitHub connection. Pick one in Project settings"),
+    ("acme/alpha", repository(account=None), (),
+     "connection_missing: acme/alpha has no GitHub connection. Pick one in Project settings"),
     ("acme/alpha", repository(account=None), ("work", "personal"),
      "connection_ambiguous: acme/alpha has no GitHub connection. Pick one in Project settings"),
     ("acme/alpha", repository(remote="https://enterprise.example.org"), ("work",), "out_of_scope"),
@@ -647,7 +650,7 @@ def test_worker_lists_every_page_from_each_projects_named_account(reader_for):
 
 @pytest.mark.parametrize("settings,error", [
     ([repository(account=None)], "connection_ambiguous"),
-    ([repository(account="detached")], "out_of_scope"),
+    ([repository(account="detached")], "connection_missing"),
     ([repository(name="acme/unrelated")], "out_of_scope"),
     ([repository(), repository(account="personal", remote="https://example.org").model_copy(update={"id": "second", "name": "Second"})], "connection_ambiguous"),
 ])
