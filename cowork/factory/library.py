@@ -393,11 +393,13 @@ def _with_log_entry(*, body: str, entry: str, day: date) -> str:
     and a blank line, so the entries read newest first. It goes right under
     the first line that is exactly ``LOG_HEADING``, with one blank line
     between them. A person's own log.md may have no such line, so with none
-    it goes under the page's title line, as a listing reads it
-    (``title_line``), and with no title, right after a leading YAML front
-    matter block, so the block stays front matter for every reader; with
-    neither, at the very top. A byte order mark an editor put first stays
-    first."""
+    it goes under the page's title line (``title_line``) when that line
+    opens the page, with nothing but blank lines and a leading YAML front
+    matter block above it. Otherwise it goes right after that front matter
+    block, so the block stays front matter for every reader, and with none,
+    at the very top. So a later ``# `` heading, such as an ``# Archive``
+    section of older entries, never takes the newest one. A byte order mark
+    an editor put first stays first."""
     from cowork.factory.library_folder import front_matter_end, title_line
 
     block = f"**{day.isoformat()}** · {entry}\n\n"
@@ -405,9 +407,13 @@ def _with_log_entry(*, body: str, entry: str, day: date) -> str:
     body = body.removeprefix(bom)
     lines = body.split("\n")
     plain = [line.removesuffix("\r") for line in lines]
-    anchor = plain.index(LOG_HEADING) if LOG_HEADING in plain else title_line(lines=plain)
-    if anchor is None:
-        end = front_matter_end(lines=plain)
+    end = front_matter_end(lines=plain)
+    title = title_line(lines=plain)
+    if LOG_HEADING in plain:
+        anchor = plain.index(LOG_HEADING)
+    elif title is not None and not any(line.strip() for line in plain[end:title]):
+        anchor = title
+    else:
         anchor = end - 1 if end else None
     if anchor is None:
         return bom + block + body

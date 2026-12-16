@@ -359,8 +359,19 @@ async def test_a_log_entry_goes_under_the_persons_title_and_after_their_front_ma
     pytest.param("Intro\n\n# Notes\n\n# Log\n\n- old\n", "Intro\n\n# Notes\n\n# Log\n\nENTRY\n\n- old\n",
                  id="an exact Log heading below another title"),
     pytest.param("# log\n\n- old\n", "# log\n\nENTRY\n\n- old\n", id="a lowercase title"),
+    pytest.param("\n\n# Project log\n- old\n", "\n\n# Project log\n\nENTRY\n\n- old\n", id="blank lines above the title"),
+    pytest.param("---\na: 1\n---\n\n\n# Project log\n", "---\na: 1\n---\n\n\n# Project log\n\nENTRY\n\n",
+                 id="blank lines between the front matter and the title"),
     pytest.param("```\n# not a title\n```\n\n# Project log\n- old\n",
-                 "```\n# not a title\n```\n\n# Project log\n\nENTRY\n\n- old\n", id="a heading in a code fence"),
+                 "ENTRY\n\n```\n# not a title\n```\n\n# Project log\n- old\n", id="a code fence above the title"),
+    pytest.param("Team log, newest first.\n\n- 2026-12-10 shipped\n- 2026-12-01 started\n\n# Archive\n\n- 2026-11 old\n",
+                 "ENTRY\n\nTeam log, newest first.\n\n- 2026-12-10 shipped\n- 2026-12-01 started\n\n# Archive\n\n"
+                 "- 2026-11 old\n", id="a late heading"),
+    pytest.param("---\ntags: [log]\n---\nNewest first.\n\n# Archive\n- old\n",
+                 "---\ntags: [log]\n---\n\nENTRY\n\nNewest first.\n\n# Archive\n- old\n",
+                 id="a late heading after front matter"),
+    pytest.param("Project log\n===========\n\n- old\n", "ENTRY\n\nProject log\n===========\n\n- old\n",
+                 id="a setext title"),
     pytest.param("---\r\ntitle: Log\r\n---\r\n\r\n# Project log\r\n\r\n- old\r\n",
                  "---\r\ntitle: Log\r\n---\r\n\r\n# Project log\r\n\nENTRY\n\n- old\r\n", id="CRLF front matter"),
     pytest.param("---\na: 1\n---", "---\na: 1\n---\n\nENTRY\n\n", id="front matter alone"),
@@ -369,9 +380,10 @@ async def test_a_log_entry_goes_under_the_persons_title_and_after_their_front_ma
     pytest.param("\ufeff---\na: 1\n---\n- old\n", "\ufeff---\na: 1\n---\n\nENTRY\n\n- old\n", id="a byte order mark"),
 ])
 def test_where_a_log_entry_lands_in_a_persons_log(body, logged):
-    """A Log entry goes right under the first exact ``# Log`` line; else under the page's title line, as a listing
-    reads it, outside front matter and code fences; else right after a leading front matter block; else at the top.
-    A byte order mark stays first."""
+    """A Log entry goes right under the first exact ``# Log`` line; else under the page's title line when it opens
+    the page, with nothing but blank lines and a leading front matter block above it; else right after a leading
+    front matter block; else at the top. So a later ``# `` heading, such as a person's ``# Archive`` section, never
+    takes the newest entry. A byte order mark stays first."""
     day = datetime(2026, 12, 15, tzinfo=UTC).date()
     entry = "**2026-12-15** · Closed it."
 
