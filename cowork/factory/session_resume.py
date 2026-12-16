@@ -34,7 +34,7 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_state import AgentHarness, SessionProjection, SessionState
 from cowork.factory.tray_contracts import TrayPrompt
 from cowork.factory.tray_message import prompt_digest
-from cowork.factory.tray_reopen import mark_reopens_transcript_missing_in_transaction, reopen_pending
+from cowork.factory.tray_reopen import closed_writer_followup, mark_reopens_transcript_missing_in_transaction, reopen_pending
 from cowork.factory.tray_turns import stored_prompt_digest, typing_reads
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -401,7 +401,9 @@ def mark_missing_transcript_in_transaction(*, session: Session, owner: str, sess
     row = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=session_id).projection)
     latest = last_launch_state_in_transaction(session=session, session_id=session_id)
     tab = session.get(FactoryHostedTab, session_id)
-    reopening = (row.state == "done" and latest is not None and not latest[1]
+    closed_followup = (row.state == "stopped" and row.harness == "claude_code" and latest is not None
+                       and closed_writer_followup(session=session, launch=latest[0], projection=row))
+    reopening = (latest is not None and (row.state == "done" and not latest[1] or closed_followup)
                  and reopen_pending(session=session, owner=owner, session_id=session_id))
     checked = row.harness == "claude_code" or (row.harness == "codex_tab" and reopening)
     if (latest is None or tab is None or not checked
@@ -424,6 +426,9 @@ def mark_missing_transcript_in_transaction(*, session: Session, owner: str, sess
                 session=session, session_id=session_id, conversation=evidence.harness_session_id,
             )):
         raise ResumeError("resume_changed")
+    if closed_followup and reopening:
+        # The still-stopped writer keeps its process or quit receipt. Only its pending sends change.
+        return []
     end = SessionEnded(user_id=owner, project_id=row.project_id, session_id=session_id, work_item_id=row.work_item_id,
                        harness=row.harness, harness_session_id=evidence.harness_session_id, source="launcher", at=at,
                        source_event_id=f"transcript_missing:{evidence.launch_seq}", data=ReasonData(reason="transcript_missing"))

@@ -245,7 +245,7 @@ def test_the_tray_literals_and_bodies():
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
         "removed_by_user", "restarted", "switched_accounts",
         "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
-        "turn_error", "writer_ended", "reopen_unconfirmed",
+        "turn_error", "writer_ended", "reopen_unconfirmed", "checkout_unavailable",
     )
     assert get_args(tray_contracts.TrayAttentionReason) == (
         "typed_not_sent", "queued_too_long", "tab_gone", "writer_stopped", "writer_interrupted", "writer_failed",
@@ -267,7 +267,7 @@ def test_the_tray_literals_and_bodies():
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
         "send_not_retryable", "work_item_not_found", "reopen_unavailable", "go_used", "branch_not_held",
-        "skill_unavailable", "team_sources_unreadable",
+        "skill_unavailable", "team_sources_unreadable", "checkout_unavailable",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -281,7 +281,7 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayReopenGo) == ("open", "recorded", "used")
     assert get_args(tray_contracts.TrayReopenOff) == (
         "work_item_closed", "task_deleted", "chat_deleted", "coordinator_replaced", "conversation_unknown",
-        "transcript_missing", "branch_folder_removed", "branch_held",
+        "transcript_missing", "branch_folder_removed", "branch_held", "checkout_unavailable",
     )
     assert list(tray_contracts.TrayReopen.model_fields) == ["ask_id", "opened_seq", "go", "off", "held_by"]
     assert list(tray_contracts.TrayReopenGoAnswer.model_fields) == ["decision", "opened_seq"]
@@ -317,7 +317,9 @@ def test_the_tray_literals_and_bodies():
     ]
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["coordinator", "notes", "returned", "writer"]
-    assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id", "state"]
+    assert sorted(tray_contracts.TrayWriter.model_fields) == [
+        "agent_name", "closed_item_reopen", "harness", "session_id", "state",
+    ]
     assert sorted(tray_contracts.TrayReturned.model_fields) == ["agent_name", "note_count", "reason", "returned_at", "send_id"]
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
@@ -1111,6 +1113,7 @@ def test_the_relaunch_routes_and_values():
         "extra_folder_unavailable", "mindshub_cost_records_pending",
         "skill_unavailable", "skill_missing", "skill_cycle", "skill_files_unsupported", "skill_paging_required",
         "team_sources_unreadable", "reopen_unavailable", "go_used", "stale_passage", "page_check_failed",
+        "checkout_unavailable",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",

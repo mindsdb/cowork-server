@@ -408,7 +408,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         return previous
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
-    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "trust_step")
+    fields = ("name", "flow_agent", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step")
     launch_fields = {key: event.data[key] for key in fields if key in event.data}
     if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
         launch_fields["name"] = event.session_id
@@ -426,10 +426,10 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     fresh = launch.relaunch == "start_again" or launch.trust_step
     # A trust step's exit leaves the row Stopped, though no agent ran in its
     # process, so the relaunch after it brings the agent back as a restore does.
-    # A Resume is the user's own go on a Stopped agent, so the agent leaves
-    # Stopped: it comes back at its prompt, and a later quit restores it.
+    # Resume and an approved Library follow-up bring the stopped agent back at its prompt.
+    tray_reopen = launch.relaunch == "reopen" and launch.reopen_send_id is not None
     stopped = (previous is not None and previous.state == "stopped" and not previous.trust_step and not fresh
-               and launch.relaunch != "resume")
+               and launch.relaunch != "resume" and not tray_reopen)
     # A relaunch on the recorded conversation sends no start line, so its
     # first session.started leaves the agent at its prompt, as an
     # interrupted agent's restore does.

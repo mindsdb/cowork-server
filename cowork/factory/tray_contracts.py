@@ -158,6 +158,8 @@ TrayReason = Literal[
     "writer_ended",
     # The reopened hosted writer has not reported a prompt with the notes.
     "reopen_unconfirmed",
+    # An explicit Reopen check found the writer's saved checkout unavailable.
+    "checkout_unavailable",
 ]
 
 #: Why a send is ``needs_attention``. ``tab_gone`` here is a send whose
@@ -275,6 +277,7 @@ TrayRefusal = Literal[
     # A composer reopen could not pin its skills. The go stays unused.
     "skill_unavailable",
     "team_sources_unreadable",
+    "checkout_unavailable",
 ]
 
 #: The harnesses a page's writer can run, as its launch names them
@@ -320,7 +323,7 @@ TrayReopenGo = Literal["open", "recorded", "used"]
 #: Why a Proposed send's Reopen is off, in the order ``tray_reopen.reopen_of``
 #: tests them: the first that applies names it.
 TrayReopenOff = Literal[
-    # The send's work item is Done, Dropped or Combined, at any go state.
+    # The writer's work item was dropped or combined, or its Done item forbids this writer's reopen.
     "work_item_closed",
     # The ended Codex · MindsHub writer's Code task was deleted, at any go state.
     "task_deleted",
@@ -338,6 +341,7 @@ TrayReopenOff = Literal[
     "branch_folder_removed",
     # Another agent holds the branch the ended writer released (``TrayReopen.held_by``).
     "branch_held",
+    "checkout_unavailable",
 ]
 
 
@@ -413,6 +417,8 @@ class TrayWriter(BaseModel):
     agent_name: str
     harness: TrayWriterHarness
     state: SessionState | None = None
+    #: The original writer of a Done work item routes through the Library Reopen proposal.
+    closed_item_reopen: bool = False
 
 
 class TrayReturned(BaseModel):

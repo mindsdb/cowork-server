@@ -1394,7 +1394,7 @@ def test_the_notes_list_names_the_writer_and_the_pages_latest_return(*, factory_
     assert (listed()["writer"], listed()["returned"]) == (None, None)
     ready_writer(db_uri=factory_home.db_uri, state="needs_you")
     assert listed()["writer"] == {"session_id": WRITER, "agent_name": WRITER_NAME, "harness": "claude_code",
-                                  "state": "needs_you"}
+                                  "state": "needs_you", "closed_item_reopen": False}
 
     note = add_note(client=library_api, page_id=page)
     held = send(client=library_api, page_id=page, notes=[note]).json()
@@ -1464,7 +1464,8 @@ def test_the_notes_list_names_the_send_that_came_back_last_not_the_one_made_last
 def test_the_notes_list_names_the_writers_harness(*, factory_home, library_api, page, harness):
     launch(db_uri=factory_home.db_uri, harness=harness)
     writer = library_api.get(FACTORY_TRAY_NOTES_PATH, params={"page_id": page}).json()["writer"]
-    assert writer == {"session_id": WRITER, "agent_name": WRITER_NAME, "harness": harness, "state": "starting"}
+    assert writer == {"session_id": WRITER, "agent_name": WRITER_NAME, "harness": harness, "state": "starting",
+                      "closed_item_reopen": False}
 
 
 def test_a_writer_in_another_project_is_no_writer_in_the_notes_list(*, factory_home, library_api, page):
