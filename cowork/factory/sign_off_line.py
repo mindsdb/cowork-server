@@ -1,14 +1,16 @@
 """Carry a person's Sign off to an agent whose own work goes on after its sign-off.
 
 Review goes on to Ask for reviews and PR review to Post after Your sign-off, and so do Build and Debug to their draft
-PR requests when ``pr_create_draft`` is offered to them. Their Sign off opens no next agent
-(``cowork.factory.handoffs.sign_off_successor``), so the answer marks the hand-off's ``continue_line``
-(``cowork.factory.handoff_answers``) on a harness Cowork has a sender for (LINE_HARNESSES), and Cowork sends the agent
-``SIGN_OFF_LINE`` as the person's own input: the person's click carried to the agent, never a turn Cowork starts on its
-own. A hosted tab gets the line through desktop main's send queue, box ``sign_off_delivery``
-(``cowork.factory.send_records``), which holds it while the tab shows a dialog. A Codex engine agent gets it as a Code
-turn, queued behind a running one, which the answer route starts after its response
-(``cowork.factory.ask_routes.answer_ask``).
+PR requests when ``pr_create_draft`` is offered to them (``cowork.factory.handoffs.sign_off_successor``). Plan goes on
+to create its Linear ticket when its draft's Sign off leaves one due (``Handoff.linear_ticket_due``). Such a Sign off
+opens no next agent, so the answer marks the hand-off's ``continue_line`` (``cowork.factory.handoff_answers``) on a
+harness Cowork has a sender for (LINE_HARNESSES), and Cowork sends the agent ``SIGN_OFF_LINE`` as the person's own
+input: the person's click carried to the agent, never a turn Cowork starts on its own. A hosted tab gets the line
+through desktop main's send queue, box ``sign_off_delivery`` (``cowork.factory.send_records``), which holds it while
+the tab shows a dialog. A Codex engine agent gets it as a Code turn, queued behind a running one, which the answer
+route starts after its response (``cowork.factory.ask_routes.answer_ask``). An Anton agent's Sign off asks for no such
+line, since this module has no sender for it. ``cowork.factory.anton_ticket_line`` sends an Anton Plan whose ticket is
+due a line of its own.
 
 Each send claims the ask's ``go_used_at`` first, as a compare-and-set, so one Sign off sends one line. A Codex engine
 send that fails clears its claim, so the line stays due: the answer route tries again after each of
@@ -67,7 +69,8 @@ from cowork.factory.write_path import read_transaction, write_transaction
 logger = logging.getLogger(__name__)
 
 #: The harnesses Cowork has a sender of the line for: desktop main types it into a hosted tab, and the sidecar gives
-#: it to a Codex engine agent. An Anton agent has none, so its Sign off asks for no line.
+#: it to a Codex engine agent. An Anton agent has none, so its Sign off asks for no line. The one line an Anton agent
+#: does get, a Plan's for its due Linear ticket, goes by its own sender (``cowork.factory.anton_ticket_line``).
 LINE_HARNESSES: frozenset[Harness] = frozenset({*HOSTED_HARNESSES, "codex_engine"})
 
 

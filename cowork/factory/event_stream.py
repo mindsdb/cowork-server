@@ -272,6 +272,10 @@ def _project_records(session: Session, event: FactoryEvent, row: FactoryEventRow
         from cowork.factory.tray_joins import read_drained_sends
 
         read_drained_sends(session=session, end=event, row=row, opened_change_card=opened_change_card)
+    if row.session_id is not None and event.kind in {"turn.started", "turn.ended", "stopped", "interrupted", "failed"}:
+        from cowork.factory.linear_writes import drop_unused_hook_asks_in_transaction
+
+        drop_unused_hook_asks_in_transaction(db=session, end=row)
     if isinstance(event, ToolUsed) and event.source == "hook":
         from cowork.factory.tray_joins import answer_sends_at_edit_step
 

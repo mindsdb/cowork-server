@@ -25,7 +25,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 from sqlmodel import Session, col, func, or_, select
 
 from cowork.coding.git_transport import is_valid_branch_name
-from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
+from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness, opened_ahead
 from cowork.factory.events import (
     END_AGENT_REASON,
     ConversationOpener,
@@ -980,16 +980,16 @@ def _waits_on_an_ask(*, session: Session, session_id: str, at: datetime) -> bool
     """Whether the session waited on an ask at ``at``. An ask it waits on
     moves it from Working to Needs you. An Enter then answers the
     ask's menu, and the answer counts on its own. An ask the agent doesn't
-    wait on, such as a rule proposal or a question on its Library page, leaves it Working,
-    and so does an ask whose answer the window delivered."""
-    query = select(AskRow.ask_id).where(
+    wait on, such as a rule proposal, the sub-issues' card or a question on its Library page,
+    leaves it Working, and so does an ask whose answer the window delivered."""
+    query = select(AskRow.kind, AskRow.source).where(
         AskRow.session_id == session_id,
         col(AskRow.kind).not_in(NONBLOCKING_ASK_KINDS), col(AskRow.page_id).is_(None),
         AskRow.opened_at <= at,
         or_(AskRow.state == "open", col(AskRow.answered_at) > at),
         or_(col(AskRow.sent_at).is_(None), col(AskRow.sent_at) > at),
     )
-    return session.exec(query.limit(1)).first() is not None
+    return any(not opened_ahead(kind=kind, source=source) for kind, source in session.exec(query).all())
 
 
 def _already_stopped(*, session: Session, session_id: str, turn_index: int) -> bool:

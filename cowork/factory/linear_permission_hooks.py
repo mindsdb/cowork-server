@@ -1,26 +1,42 @@
 """A tab's permission hook waits for the same durable decision as the Linear tool.
 
 Each part can arrive through a separate hook. Waiting on the row lets all of
-them read the grouped approval without replacing another caller's hold.
+them read the grouped approval without replacing another caller's hold. A hook
+that ends first leaves its card open, with the person's edits in it, for the
+tool call that the tab's own prompt may still let through. The turn's end
+closes a card that no call took over (``event_stream``).
 """
 
 import asyncio
+from collections import Counter
 from dataclasses import dataclass, field
 from threading import Event
 from time import monotonic
 
 from pydantic import JsonValue
+from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
 from cowork.factory.contract import COWORK_MCP_SERVER, LINEAR_WRITE_TOOLS
+from cowork.factory.linear_contracts import LINEAR_DECISIONS, LinearRefusal
 from cowork.factory.models import AskRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 
 LINEAR_HOOK_TOOLS = {f"mcp__{COWORK_MCP_SERVER}__{tool}": tool for tool in LINEAR_WRITE_TOOLS}
-_ALLOWED = {"ticket": "create_ticket", "sub_issues": "create_sub_issues", "update": "update_issue"}
+#: How many hooks of each session wait for a Linear card now, from before the card opens. Only the event loop writes it.
+_waiting: Counter[tuple[str, str]] = Counter()
+
+
+def shows_linear_prompt(*, db: Session, db_uri: str, session_id: str) -> bool:
+    """Whether the dialog on the session's screen is a Linear write's, which its Linear card already shows or is about
+    to show, so no other card opens for it."""
+    return _waiting[db_uri, session_id] > 0 or db.exec(select(AskRow.ask_id).where(
+        AskRow.session_id == session_id, AskRow.state == "open", AskRow.source == "mcp",
+        col(AskRow.linear_write).is_not(None),
+    ).limit(1)).first() is not None
 
 
 def _deny(reason: str) -> HookAnswer:
@@ -34,12 +50,13 @@ class LinearHookWait:
     tool_name: str
     arguments: dict[str, JsonValue]
     request_id: str
-    timeout_seconds: float
+    #: How long the harness lets this hook hold, or None when it waits as long as the person takes.
+    timeout_seconds: float | None = None
     _cancelled: Event = field(default_factory=Event, init=False)
     _ask_id: str | None = field(default=None, init=False)
 
     def _open(self) -> None:
-        from cowork.factory.linear_writes import LinearRefusal, prepare_hook, preview_hook
+        from cowork.factory.linear_writes import prepare_hook, preview_write
         from cowork.factory.mcp_tools import ToolRefusal, _require_vault_scope, caller_for
 
         try:
@@ -47,9 +64,9 @@ class LinearHookWait:
         except ToolRefusal as error:
             raise LinearRefusal(str(error)) from None
 
-        # The provider read for an update runs before taking SQLite's writer.
-        preview = preview_hook(session_id=self.session_id, scope=self.scope, tool_name=self.tool_name,
-                               arguments=self.arguments)
+        # What the card reads from Linear comes before SQLite's writer.
+        preview = preview_write(session_id=self.session_id, scope=self.scope, tool_name=self.tool_name,
+                                arguments=self.arguments)
         with writer_lock(db_uri=self.scope.db_uri):
             if self._cancelled.is_set():
                 return
@@ -66,16 +83,24 @@ class LinearHookWait:
                 return _deny("no_answer")
             if row.state != "answered":
                 return None
-            expected = _ALLOWED.get((row.linear_write or {}).get("kind"))
-            if row.answered_in == "inbox" and expected is not None and row.decision == expected:
+            if (row.answered_in == "inbox" and row.linear_write
+                    and row.decision == LINEAR_DECISIONS[row.linear_write["kind"]]):
                 # Only the native call is admitted. The tool consumes the stored window-approved payload.
                 return HookAnswer.of(PermissionDecision(behavior="allow"))
             return _deny("ask_denied")
 
     async def wait(self) -> HookAnswer | None:
-        from cowork.factory.linear_writes import LinearRefusal
+        key = self.scope.db_uri, self.session_id
+        _waiting[key] += 1
+        try:
+            return await self._wait()
+        finally:
+            _waiting[key] -= 1
+            if not _waiting[key]:
+                del _waiting[key]
 
-        deadline = monotonic() + self.timeout_seconds
+    async def _wait(self) -> HookAnswer | None:
+        deadline = None if self.timeout_seconds is None else monotonic() + self.timeout_seconds
         try:
             await asyncio.to_thread(self._open)
         except LinearRefusal as error:
@@ -88,21 +113,16 @@ class LinearHookWait:
                 wake.clear()
                 if (answer := await asyncio.to_thread(self._decision, ask_id)) is not None:
                     return answer
-                remaining = deadline - monotonic()
-                if remaining <= 0 or not await wake.wait(timeout=remaining):
+                remaining = None if deadline is None else deadline - monotonic()
+                if (remaining is not None and remaining <= 0) or not await wake.wait(timeout=remaining):
                     break
-        await self.disconnect()
-        # The tab may now show its prompt. An allow there still has to go through the tool's own ask.
+        # The tab may now show its prompt. An allow there still goes through the tool's own ask, which is this card.
         return None
 
     def cancel(self) -> None:
-        from cowork.factory.linear_writes import abandon_hook
-
-        self._cancelled.set()
+        """Stop waiting. A card that is open stays, since the call may still come."""
         with writer_lock(db_uri=self.scope.db_uri):
-            if self._ask_id is not None:
-                abandon_hook(db_uri=self.scope.db_uri, ask_id=self._ask_id, session_id=self.session_id)
-                self._ask_id = None
+            self._cancelled.set()
         notifier_for(db_uri=self.scope.db_uri).publish()
 
     async def disconnect(self) -> None:

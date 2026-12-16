@@ -1502,6 +1502,36 @@ def test_tool_definitions_give_a_work_item_id_as_a_canonical_uuid():
     ] == []
 
 
+#: The codes the Linear tools answer a call with when they write nothing, or only part of an update.
+LINEAR_REFUSALS = (
+    "not_allowed", "invalid_argument", "out_of_scope", "connection_ambiguous", "go_changed", "ask_denied", "no_answer",
+    "linear_failed",
+)
+
+
+@pytest.mark.parametrize("name", ["linear_issue_create", "linear_issue_update"])
+def test_each_linear_tools_description_says_what_every_refusal_means_once(name):
+    """An agent that reads a bare code can't tell whether to call again, ask the person or stop, so the description of
+    the tool that answers it says so."""
+    description = mcp_tools.TOOLS[name].description
+    assert {code: len(re.findall(rf"\b{code}\b", description)) for code in LINEAR_REFUSALS} == dict.fromkeys(
+        LINEAR_REFUSALS, 1)
+    # After Not now only the person brings the card back, and an unanswered card waits for them to return.
+    assert "Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it." in description
+    assert "Returns no_answer when nobody answers in time or the call is cut. Nothing was written:" in description
+    assert "call again when the person returns." in description
+
+
+def test_a_linear_tools_description_says_how_to_name_what_it_changes():
+    create, update = (mcp_tools.TOOLS[name].description for name in ("linear_issue_create", "linear_issue_update"))
+    assert "send parent, the work item's own ticket such as ENG-12, and part_label together" in create
+    assert "once the approved split has written its parts" in create
+    for words in ("by its identifier, such as ENG-12", "a status by the exact name the team's workflow gives it",
+                  "whose old text occurs exactly once in the issue's description",
+                  "blocks means that the updated issue blocks the other one"):
+        assert words in update, words
+
+
 async def test_session_list_names_every_agent_in_the_project_and_nothing_private(caller):
     scope, token, client = caller
     peer_scope = replace(scope, flow_agent="review", work_item_id="private-work", harness="claude_code",

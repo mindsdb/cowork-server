@@ -44,7 +44,7 @@ from cowork.factory.connector_reads import (
 )
 from cowork.factory.contract import COWORK_MCP_SERVER, DRAFT_PR_TOOL, EngineWithdrawal
 from cowork.factory.draft_pr_access import github_message, missing_reason, own_git_line, pr_missing, push_missing
-from cowork.factory.launch_frame import launch_part_label
+from cowork.factory.launch_frame import builds_a_part
 from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import AskRow
 from cowork.factory.notifier import notifier_for
@@ -356,11 +356,10 @@ def _place(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
     """The checks that read only Cowork's own records: the caller, the arguments, the repository's binding and the
     calling session's worktree. The call runs them before its ask opens and again after the allow."""
     with read_transaction(db_uri=scope.db_uri) as db:
-        part_label = launch_part_label(session=db, session_id=session_id)
+        part_agent = builds_a_part(session=db, session_id=session_id, item=item)
         leases = branch_leases(session=db, session_id=session_id)
-    if part_label is not None or any(part.session_id == session_id for part in item.parts):
-        # A part's work reaches the PR through Build's merge of the parts. The go that launched a part names it
-        # before the work item's parts list the part's session.
+    if part_agent:
+        # A part's work reaches the PR through Build's merge of the parts.
         raise DraftPrRefusal("wrong_agent")
     repository = next((row for row in item.repositories if row.repo.casefold() == args.repo.casefold()), None)
     if repository is None:

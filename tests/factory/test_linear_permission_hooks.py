@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+from contextlib import suppress
+from datetime import UTC, datetime
+from threading import Event
 
 import pytest
 from sqlmodel import select
@@ -11,6 +14,8 @@ from cowork.factory import codex_permission_asks, linear_writes, mcp_tools
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, CODEX_TAB_INBOX_ANSWERS_VERSION
 from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH, MCP_HOOKS_PATH, MCP_PATH, MCP_TOKEN_HEADER
+from cowork.factory.event_stream import append_event
+from cowork.factory.events import TurnEnded, TurnEndedData
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryWorkItemRow
 from cowork.factory.write_path import write_transaction
 from tests.factory import test_factory_mcp as mcp
@@ -130,8 +135,82 @@ async def test_update_admits_only_the_previewed_change_and_consumes_one_click(
     assert [ask.ask_id for ask in asks(scope) if ask.linear_write] == [row.ask_id]
 
 
-async def test_codex_hook_timeout_withdraws_the_unanswered_single_ask_before_terminal_fallback(
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+async def test_the_card_outlives_its_hook_and_the_call_takes_it_over(
+    caller, factory_work_item_project, provider, monkeypatch, harness,
+):
+    """Codex ends a hook after its own limit, and Claude Code when the person answers the Terminal's prompt."""
+    client, scope, sid = await _launch(caller, factory_work_item_project, harness)
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    monkeypatch.setattr(codex_permission_asks, "CODEX_PERMISSION_HOLD_SECONDS", 0.1)
+    args = dict(scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
+    hook = asyncio.create_task(_native(client, **args))
+    first = await wait_for_ask(scope, hook)
+    # No deadline shows before the call brings its own.
+    assert (first.expires_at, first.expiry_effect) == (None, None)
+    if harness == "codex_tab":
+        assert await hook == {}
+    else:
+        hook.cancel()
+        with suppress(asyncio.CancelledError):
+            await hook
+    assert [ask.state for ask in asks(scope) if ask.linear_write] == ["open"] and not provider.created
+    pending = asyncio.create_task(_tool(client, **args))
+    async with asyncio.timeout(8):
+        while (current := await wait_for_ask(scope, pending)).expires_at is None:
+            await asyncio.sleep(0.01)
+    assert (current.ask_id, current.expiry_effect) == (first.ask_id, "no_answer")
+    ask_answer(scope, current.ask_id, decision="allow_once", title="My edit", description="Edited body")
+    result = await asyncio.wait_for(pending, 8)
+    assert not result["isError"], result
+    assert [created["title"] for created in provider.created] == ["My edit"]
+    assert [ask.ask_id for ask in asks(scope) if ask.linear_write] == [first.ask_id]
+
+
+async def test_claudes_reminder_opens_no_second_card_for_a_linear_prompt(
     caller, factory_work_item_project, provider, monkeypatch,
+):
+    client, scope, sid = await _launch(caller, factory_work_item_project, "claude_code")
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    preview, reading, read = linear_writes.preview_write, asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def slow_preview(**kwargs):
+        loop.call_soon_threadsafe(reading.set)
+        assert read.wait(8)
+        return preview(**kwargs)
+
+    monkeypatch.setattr(linear_writes, "preview_write", slow_preview)
+
+    async def remind():
+        token = capability_tokens.mint(purpose="hooks", session_id=sid, scope=scope)
+        (await client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: token}, json={
+            **{key: RECORDED[key] for key in ("session_id", "cwd", "prompt_id") if key in RECORDED},
+            "hook_event_name": "Notification", "notification_type": "permission_prompt",
+            "message": "Claude needs your permission",
+        })).raise_for_status()
+
+    before = {ask.ask_id for ask in asks(scope)}
+    hook = asyncio.create_task(_native(client, scope=scope, sid=sid, name="linear_issue_create",
+                                       arguments=CREATE.model_dump(mode="json")))
+    async with asyncio.timeout(8):
+        await reading.wait()
+    # Linear is still answering the preview, so no card is open yet, and the reminder is already here.
+    await remind()
+    read.set()
+    row = await wait_for_ask(scope, hook)
+    await remind()
+    hook.cancel()
+    with suppress(asyncio.CancelledError):
+        await hook
+    # The hook is gone, and its card still is the prompt.
+    await remind()
+    assert [ask.ask_id for ask in asks(scope) if ask.ask_id not in before] == [row.ask_id]
+
+
+@pytest.mark.parametrize("answered", [False, True])
+async def test_the_turns_end_closes_a_hook_card_no_call_took_over(
+    caller, factory_work_item_project, provider, monkeypatch, answered,
 ):
     client, scope, sid = await _launch(caller, factory_work_item_project, "codex_tab")
     monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
@@ -139,8 +218,16 @@ async def test_codex_hook_timeout_withdraws_the_unanswered_single_ask_before_ter
     args = dict(scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
     assert await _native(client, **args) == {}
     first, = [ask for ask in asks(scope) if ask.linear_write]
-    assert first.state == "withdrawn" and not provider.created
-    pending = asyncio.create_task(_tool(client, **args))
+    if answered:
+        ask_answer(scope, first.ask_id, decision="allow_once", title="Approved late", description="For a call that never came")
+    # The person said No in the Terminal, so the turn ends without the tool call.
+    append_event(db_uri=scope.db_uri, event=TurnEnded(
+        user_id=scope.user_id, project_id=scope.project_id, session_id=sid, work_item_id=scope.work_item_id,
+        harness="codex_tab", source="hook", at=datetime.now(UTC), data=TurnEndedData(turn_index=0, reason="unknown"),
+    ))
+    assert [ask.state for ask in asks(scope) if ask.linear_write] == ["answered" if answered else "withdrawn"]
+    # A later call can't spend the earlier answer: it opens its own card.
+    pending = asyncio.create_task(_tool(client, **args, request_id=8))
     current = await wait_for_ask(scope, pending)
     assert current.ask_id != first.ask_id
     ask_answer(scope, current.ask_id, decision="deny")

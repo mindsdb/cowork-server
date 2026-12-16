@@ -17,6 +17,7 @@ from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, computed_field, model_validator,
 )
 
+from cowork.factory.ask_records import opened_ahead
 from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState, StopHow
 from cowork.factory.events import (
     CHAT_DELETED_REASON,
@@ -84,7 +85,8 @@ INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"}
 #: waiting mid-turn on an ask or a usage limit.
 _TURN_STATES = frozenset({"working", "stopping", "needs_you", "limit_reached"})
 _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted": "task_deleted", "task_deleted": "task_deleted"}
-#: The ask kinds that hold their agent until answered, so the Agents row shows it needs you.
+#: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
+#: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``).
 WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "reaches_people"})
 #: A harness's permission mode name, such as ``acceptEdits`` or ``read_only``.
 #: Anything else, a redacted or cut value included, leaves the row's mode as it was.
@@ -526,6 +528,8 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
     outstanding = row.blocking_asks.copy()
     if event.kind == "ask.opened":
         if data.get("kind") not in WAITING_ASK_KINDS or data.get("page_id") or data.get("proposal"):
+            return row
+        if opened_ahead(kind=data.get("kind"), source=event.source):
             return row
         # Library questions are sidecar-owned. Their page metadata can have
         # fallen outside the stored preview after a particularly large card.

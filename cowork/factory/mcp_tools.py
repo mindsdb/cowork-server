@@ -415,7 +415,7 @@ class ToolRefusal(Exception):
     """A shared tool refusal code safe to return to the agent."""
 
 
-def _invalid_argument_text(*, error: ValidationError) -> str:
+def invalid_argument_text(*, error: ValidationError) -> str:
     """``invalid_argument``, with the hint an input model's own check wrote when that check alone refused. Those
     messages are Cowork's text, never the caller's input."""
     checks = [detail["ctx"]["error"] for detail in error.errors() if detail["type"] == "value_error"]
@@ -1048,7 +1048,7 @@ class Tool[Args: BaseModel]:
             return resolved, self.input_model.model_validate(arguments)
         except ValidationError as error:
             if self.explains_invalid_arguments:
-                raise ToolRefusal(_invalid_argument_text(error=error)) from None
+                raise ToolRefusal(invalid_argument_text(error=error)) from None
             raise ToolRefusal("invalid_argument") from None
 
     def _run(self, *, caller: Callable[[], Caller], arguments: dict) -> dict:
@@ -1223,7 +1223,8 @@ STEP_DONE = Tool(
         "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
         "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "
-        "item's description and opens the next prompt. On a work item with no kind of work, the Plan agent also "
+        "item's description and opens the next prompt, or sends the Plan agent on to Create the ticket when a Linear "
+        "ticket is due. On a work item with no kind of work, the Plan agent also "
         "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
         "changes nothing. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
@@ -1441,19 +1442,52 @@ async def _linear_write(caller: Caller, args: LinearCreateInput | LinearUpdateIn
     return await write_issue(session_id=caller.session_id, scope=caller.scope, request=caller.request, args=args)
 
 
+#: The refusals that both Linear tools return for the same reason, with the same next step.
+_LINEAR_REFUSALS = (
+    " Returns invalid_argument when an argument doesn't fit, with the reason after the code when there is one: correct"
+    " it and call again. Text that Cowork would hide as a credential is refused this way, because the card must show"
+    " the whole change. Returns out_of_scope when the issue isn't in the Project's Linear team or the Project has no"
+    " team, and connection_ambiguous when the Project selects more than one Linear connection: tell the person, since"
+    " both need a change in Project settings."
+)
+#: Each call changes an outside system, so neither tool declares destructiveHint or openWorldHint false.
 LINEAR_WRITES = (
     Tool(name=LINEAR_CREATE_TOOL, description=(
-        "Create the work item's Linear ticket as Plan at Create the ticket after sign-off, or a split part's"
-        " sub-issue as Build after plan approval. The person sees the complete draft and may edit it before"
-        " creating it. A split's parts share one approval listing each part. Returns id and url."
+        "Create the work item's Linear ticket as Plan, at Create the ticket after the person signs off the draft: send"
+        " a title, the full signed draft as description, and null parent and part_label. As Build, create a split"
+        " part's sub-issue once the approved split has written its parts: send parent, the work item's own ticket such"
+        " as ENG-12, and part_label together. A split's parts share one card, and each sub-issue gets the text it"
+        " shows. The person sees the complete text in Cowork and may edit a ticket's title and description there."
+        " Nothing reaches Linear before they approve it. Returns id and url."
+        " Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. The work item"
+        " then waits for its ticket, and the next agent can't start without it. Returns no_answer when nobody answers"
+        " in time or the call is cut. Nothing was written: say in the chat that the ticket still waits, end your turn,"
+        " and call again when the person returns. Returns go_changed when the Project's team or connection or the work"
+        " item changed after the card opened. Nothing was written: read the work item again, then call again, or report"
+        " the message when one follows the code. Returns linear_failed with the reason when Linear refuses the write:"
+        " report it, and call again when the person asks. Returns not_allowed when the work item isn't at a step that"
+        " takes the write: read it again for its step. When the ticket or sub-issue already exists, its identifier"
+        " follows the code: use that issue."
+        f"{_LINEAR_REFUSALS}"
     ), input_model=LinearCreateInput, allowed_agents=frozenset({"start_work", "build"}), annotations={}, handler=_linear_write,
-         requires_work_item=True, scope_refusal="not_allowed"),
+         requires_work_item=True, scope_refusal="not_allowed", explains_invalid_arguments=True),
     Tool(name=LINEAR_UPDATE_TOOL, description=(
-        "Show an update to this work item's Linear ticket or a recorded part's sub-issue. Specify a team"
-        " status name, an exact description patch, or same-team relations. The person approves the full change"
-        " in Cowork before it is applied. Returns id and url."
+        "Show an update to this work item's Linear ticket or a part's recorded sub-issue, named in issue by its"
+        " identifier, such as ENG-12. Send a status by the exact name the team's workflow gives it, a description_patch"
+        " whose old text occurs exactly once in the issue's description, or relations to issues in the same team, where"
+        " blocks means that the updated issue blocks the other one. The person sees each change in full in Cowork, and"
+        " nothing changes in Linear before they approve it. Returns id and url."
+        " Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. Returns no_answer"
+        " when nobody answers in time or the call is cut. Nothing was written: say in the chat that the update still"
+        " waits, and call again when the person returns. Returns go_changed when the Project's team or connection, the"
+        " work item or the issue changed after the card opened. Nothing was written: read the issue again with"
+        " linear_issue_get, then call again. Returns linear_failed with the reason when Linear refuses a write. The"
+        " reason names each change that was already applied: report it, and call again for what is left when the person"
+        " asks. Returns not_allowed when the issue isn't this work item's ticket or a part's recorded sub-issue, or the"
+        " work item isn't in progress: report it, and don't send the update again."
+        f"{_LINEAR_REFUSALS}"
     ), input_model=LinearUpdateInput, allowed_agents=_EVERY_AGENT, annotations={}, handler=_linear_write,
-         requires_work_item=True, scope_refusal="not_allowed"),
+         requires_work_item=True, scope_refusal="not_allowed", explains_invalid_arguments=True),
 )
 
 
@@ -1472,8 +1506,8 @@ async def _pr_create_draft(caller: Caller, args: DraftPrInput) -> dict:
 
 #: How long the draft PR ask waits at most: the harness's tool timeout, less the push allowance.
 _DRAFT_PR_WAIT_MINUTES = (ASK_USER_TIMEOUT_SECONDS - PUSH_ALLOWANCE_SECONDS) / 60
-#: The one tool that changes an outside system, so it declares neither destructiveHint nor openWorldHint false.
-#: It carries no requiresUserInteraction mark either: Claude Code would then ignore the hook's allow, and the
+#: It changes an outside system, as the two Linear tools do, so it declares neither destructiveHint nor openWorldHint
+#: false. It carries no requiresUserInteraction mark either: Claude Code would then ignore the hook's allow, and the
 #: Inbox couldn't answer its ask.
 PR_CREATE_DRAFT = Tool(
     name=DRAFT_PR_TOOL,
@@ -1497,7 +1531,7 @@ PR_CREATE_DRAFT = Tool(
     needs_factory_context=True,
     # The call holds its MCP request while its ask waits, and an Anton agent's call carries none. Left off Anton, a
     # writer there gets no draft PR due, so its Sign off offers the next agent (handoffs.sign_off_successor), since
-    # Cowork sends an Anton agent no Sign off line.
+    # Cowork sends an Anton writer no Sign off line.
     allowed_harnesses=frozenset({"claude_code", "codex_tab", "codex_engine"}),
 )
 MEMORY_PROPOSE = Tool(

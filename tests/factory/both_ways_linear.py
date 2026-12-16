@@ -1,14 +1,19 @@
 """Replay Linear writes and existing reads against the MCP route on both sides of the change.
 
-Run pytest on this module with LINEAR_CAPTURE_DIR set to an empty folder to record each scenario.
 Only the provider is simulated. Every card, decision, native hook, MCP reply, and receipt comes from
 the loaded checkout. The module and its pre-existing test helpers also run against the merge base.
+
+To record a base again, copy this module into tests/factory of a checkout of that commit, and run there:
+
+    LINEAR_CAPTURE_DIR=<empty folder> python -m pytest tests/factory/both_ways_linear.py
+    python -m tests.factory.both_ways_linear <that folder> <commit> > linear_writes_both_ways_<first 9 of commit>.json
 """
 
 import asyncio
 import importlib.util
 import json
 import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
@@ -67,7 +72,7 @@ async def scenario(*, case, caller, project, monkeypatch):
     module = importlib.util.find_spec("cowork.factory.linear_provider")
     if module is not None:
         from cowork.factory import linear_provider
-        from cowork.factory.linear_contracts import LinearChange
+        from cowork.factory.linear_contracts import LinearTextChange
 
         class Provider:
             def __init__(self, **_):
@@ -80,13 +85,20 @@ async def scenario(*, case, caller, project, monkeypatch):
                 pass
 
             def create(self, *, id, parent, title, description, priority):
-                writes.append(f"create {title}")
+                writes.append({"title": title, "description": description, "priority": priority, "parent": parent})
                 return SourceLink(provider="linear", ref="ENG-25", url="https://linear.app/test/issue/ENG-25")
 
-            def preview(self, args):
-                return [LinearChange(label="status", before="Backlog", after=args.status)]
+            def team_name(self):
+                return "Engineering"
 
-            def update(self, args, changes):
+            def reserved(self, id):
+                return None
+
+            def preview(self, args):
+                change = LinearTextChange(label="status", before="Backlog", after=args.status)
+                return linear_provider.UpdatePreview([change], None)
+
+            def update(self, args, changes, description_digest):
                 writes.append(f"status {changes[0].after}")
                 return SourceLink(provider="linear", ref=args.issue, url=f"https://linear.app/test/issue/{args.issue}")
 
@@ -94,7 +106,11 @@ async def scenario(*, case, caller, project, monkeypatch):
 
     monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: original.user_id)
     if case in {"update_timeout", "terminal_only"}:
-        monkeypatch.setattr(QuestionRequest, "deadline", lambda self, *, now, scope: now + timedelta(seconds=0.35))
+        allowance = 0
+        if module is not None:
+            from cowork.factory.linear_writes import WRITE_ALLOWANCE_SECONDS as allowance
+        monkeypatch.setattr(QuestionRequest, "deadline",
+                            lambda self, *, now, scope: now + timedelta(seconds=allowance + 0.35))
 
     update = case in {"update_allow", "update_deny", "update_timeout", "foreign_update"}
     parts = case in {"split_group", "combined_part"}
@@ -206,3 +222,9 @@ async def test_capture(case, caller, factory_work_item_project, monkeypatch):
     result = await scenario(case=case, caller=caller, project=factory_work_item_project, monkeypatch=monkeypatch)
     folder = os.environ["LINEAR_CAPTURE_DIR"]
     (Path(folder) / f"{case}.json").write_text(json.dumps(result, sort_keys=True) + "\n")
+
+
+if __name__ == "__main__":
+    folder, commit = sys.argv[1:]
+    cases = {case: json.loads((Path(folder) / f"{case}.json").read_text()) for case in CASES}
+    print(json.dumps({"commit": commit, "cases": cases}, indent=2, sort_keys=True))

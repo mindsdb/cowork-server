@@ -16,6 +16,7 @@ from cowork.coding.project_models import (
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.connector_reads import project_github_repository
 from cowork.factory.models import FactoryProjectLinearTeam
+from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project_repository import ProjectRepository
 from cowork.schemas.project_repositories import ProjectResourcePatch
@@ -163,6 +164,9 @@ def _store_bindings(
 def update_connections(
     *, db_uri: str, project_id: UUID, patch: ProjectConnectionsPatch
 ) -> ProjectConnections:
+    """Save the Project's connector settings. A change of its connections or its Linear team also has every open window
+    read the Factory's state again, since the state says whether a work item can still take a Linear ticket
+    (``handoffs.takes_linear_ticket``), and no event carries that."""
     changes = patch.model_fields_set
     available = (
         {(item.engine, item.name) for item in ConnectionsService(LOCAL_SCOPE).list()}
@@ -227,4 +231,7 @@ def update_connections(
             project.modified_at = utc_now()
             session.add(project)
         session.flush()
-        return _settings(project=repositories.code_project_for(project), team=team)
+        saved = _settings(project=repositories.code_project_for(project), team=team)
+    if changes & {"connections", "linear_team"}:
+        notifier_for(db_uri=db_uri).publish_state_change()
+    return saved

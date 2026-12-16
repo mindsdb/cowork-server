@@ -445,6 +445,12 @@ START_DRAFT_SIGN_OFF_REFUSALS: frozenset[str] = frozenset({
     "not_found",
 })
 
+#: Why the answer route refuses a Linear card, as the body's ``reason``. ``linear_changed``, with 409: the Project's
+#: team or connection, or the work item's priority, changed since the card opened. ``linear_text_refused``, with 422:
+#: the title or the description is blank, past its limit, or holds text Cowork hides as a credential. The card stays
+#: open after both. Mirrored in cowork's src/shared/factory-contract.ts.
+LINEAR_ANSWER_REFUSALS = ("linear_changed", "linear_text_refused")
+
 #: The most notes one send carries. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 TRAY_SEND_MAX_NOTES = 200
