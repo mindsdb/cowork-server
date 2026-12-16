@@ -268,7 +268,10 @@ def run_shard(inputs: Path, output: Path, index: int) -> int:
     output = _output(output)
     environment = dict(os.environ, COVERAGE_FILE=str(output / "coverage.data"))
     command = [sys.executable, "-m", "pytest", "-q", "-o", "faulthandler_timeout=120",
-               "-n", "4", "--cov=cowork", "--cov-report=",
+               # worksteal: an idle worker takes pending cases from a busy one. The
+               # default load mode hands each worker a run of consecutive cases up
+               # front, so one module's slow cases can pile onto a single worker.
+               "-n", "4", "--dist", "worksteal", "--cov=cowork", "--cov-report=",
                *[f"--ignore={name}" for name in ignored], "-p", "scripts.pytest_inventory",
                f"--test-cohort=broad-shard-{index}", f"--test-inventory={output / 'inventory.json'}",
                f"--junitxml={output / 'junit.xml'}", "tests/"]
