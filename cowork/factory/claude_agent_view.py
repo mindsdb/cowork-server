@@ -27,9 +27,10 @@ launch when that comes later.
   Terminal.
 - A permission prompt that still shows 5 seconds after the window's allow of
   the newest wait, with no hook since but Claude Code's reminder of that
-  prompt, sends that ask back to the Terminal, once. Claude Code waits for
-  every PermissionRequest hook before it applies an answer, so another hook of
-  the user's can hold the prompt after the allow. The ask keeps the answer and
+  prompt, sends that ask back to the Terminal, once. Claude Code 2.1.348 waits
+  for every PermissionRequest hook before it applies an answer, so another hook
+  of the user's can hold the prompt after the allow. Claude Code 2.1.350
+  applies the first answer at once. The ask keeps the answer and
   its hold, and a row that then works or waits for something else reads the
   prompt as gone: the ask is sent again, and Claude Code's record says whose
   answer ran. An idle row, as after an Esc or a No in the Terminal, leaves the

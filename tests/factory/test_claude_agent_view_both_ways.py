@@ -163,8 +163,8 @@ async def ignored_allow(tab: Tab) -> None:
 
 
 async def another_hook_holds_the_allow(tab: Tab) -> None:
-    # Another PermissionRequest hook of the user's holds the prompt for about 65 s, and Claude Code applies the allow
-    # once it lets go. The command then runs.
+    # Another PermissionRequest hook of the user's holds the prompt for about 65 s, and Claude Code 2.1.348 applies the
+    # allow once it lets go. The command then runs.
     tab.hook(1, "SessionStart", source="startup")
     tab.prompt(2, "p1")
     tab.ask(3)

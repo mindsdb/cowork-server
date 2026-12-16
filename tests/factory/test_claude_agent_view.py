@@ -781,8 +781,8 @@ def _write_bash_call(path: Path, *, decided: datetime | None = None, settled: da
 
 class HeldAllow:
     """A Bash prompt at 3 that the Inbox allowed. Another PermissionRequest hook, such as a plugin's in the user's own
-    settings, can hold the prompt on screen for about 65 s, since Claude Code waits for every hook before it applies
-    an answer."""
+    settings, can hold the prompt on screen for about 65 s, since Claude Code 2.1.348 waits for every hook before it
+    applies an answer."""
 
     def __init__(self, home, tmp_path: Path) -> None:
         self.home = home
