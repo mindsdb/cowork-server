@@ -116,10 +116,14 @@ def test_a_mac_read_only_task_gets_no_writable_folder(tmp_path: Path, monkeypatc
     {"aab", "bbb", "abc"},  # Combining aa and bb into [ab][ab] also matches ab, which takes c.
     {"ab", "abaa", "acba", "baba", "bbaa", "-ab", ".a-b"},  # A complete name is also a prefix.
 ])
-def test_sibling_denials_preserve_the_exact_granted_names(tmp_path: Path, grants: set[str]) -> None:
+@pytest.mark.parametrize("extra_names", [set(), {f"cache-{i:02}" for i in range(24)}])
+def test_sibling_denials_preserve_the_exact_granted_names(tmp_path: Path, grants: set[str], extra_names: set[str]) -> None:
+    grants = grants | extra_names
     rules = deny_other_children(tmp_path, grants)
     assert set(rules.values()) == {"none"}
     patterns = [Path(path).relative_to(tmp_path).as_posix() for path in rules]
+    for name in grants:
+        assert not any(fnmatchcase(name, pattern) for pattern in patterns)
     for length in range(1, 6):
         for letters in product("abc.-", repeat=length):
             name = "".join(letters)

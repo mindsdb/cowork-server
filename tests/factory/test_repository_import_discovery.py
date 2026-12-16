@@ -101,7 +101,7 @@ def test_scan_neither_follows_includes_nor_returns_credentials(tmp_path, seed, c
     (checkout / ".git" / "config").write_text(config)
     (checkout / ".git" / "outside").write_text('[remote "origin"]\n url = https://example.org/org/private\n')
     row = scan(parent)["app"]
-    assert row.status == ("no_remote" if config.startswith("[include]") else "unavailable")
+    assert row.status == ("uninspected_config" if config.startswith("[include]") else "unavailable")
     assert row.resource is None and row.remote is None
 
 
@@ -185,3 +185,51 @@ def test_unencodable_child_does_not_hide_its_neighbors(tmp_path, seed, monkeypat
 
     monkeypatch.setattr(discovery, "dir_scandir", with_undecodable_name)
     assert list(scan(parent)) == ["ordinary"]
+
+
+def test_display_label_and_derived_remote_identity_limits_are_checked_before_add(tmp_path, seed):
+    parent = tmp_path / "checkouts"
+    parent.mkdir()
+    long_name = "a" * 121
+    clone(parent, long_name, seed)
+    long_identity = clone(parent, "nested", seed)
+    git(long_identity, "remote", "set-url", "origin", "https://example.org/" + "group/" * 85 + "repo.git")
+    rows = scan(parent)
+    assert rows[long_name].status == "available"
+    assert rows[long_name].resource.name == long_name[:120]
+    assert rows[long_name].resource.local_path == str((parent / long_name).resolve())
+    assert rows["nested"].status == "invalid_identity"
+    assert rows["nested"].resource is None
+
+
+def test_separate_git_dir_needs_a_reciprocal_worktree(tmp_path, seed):
+    parent = tmp_path / "checkouts"
+    parent.mkdir()
+    checkout = parent / "app"
+    separate = tmp_path / "modules" / "team" / "metadata"
+    separate.parent.mkdir(parents=True)
+    git(parent, "clone", "--separate-git-dir", str(separate), str(seed), "app")
+    git(checkout, "remote", "set-url", "origin", "https://example.org/org/app.git")
+    assert scan(parent)["app"].status == "unsupported_layout"
+    git(checkout, "config", "core.worktree", str(checkout.resolve()))
+    assert scan(parent)["app"].status == "available"
+    assert scan(parent, separate)["app"].status == "unavailable"
+
+
+def test_checkout_with_worktree_config_is_not_reported_as_having_no_remote(tmp_path, seed):
+    parent = tmp_path / "checkouts"
+    parent.mkdir()
+    checkout = clone(parent, "app", seed)
+    git(checkout, "remote", "remove", "origin")
+    git(checkout, "config", "extensions.worktreeConfig", "true")
+    git(checkout, "config", "--worktree", "remote.origin.url", "https://example.org/org/private")
+    row = scan(parent)["app"]
+    assert row.status == "uninspected_config"
+    assert row.remote is None
+
+
+def test_submodule_git_directory_is_refused_when_its_parent_is_not_the_superproject_root(tmp_path, seed):
+    parent = clone(tmp_path, "superproject", seed)
+    git(parent, "-c", "protocol.file.allow=always", "submodule", "add", str(seed), "vendor/sub")
+    git(parent / "vendor" / "sub", "remote", "set-url", "origin", "https://example.org/team/sub.git")
+    assert scan(parent / "vendor")["sub"].status == "unsupported_layout"

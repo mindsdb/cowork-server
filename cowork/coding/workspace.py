@@ -744,6 +744,7 @@ class WorkspaceManager:
         *,
         include_local_changes: bool = False,
         preferred_commit: str | None = None,
+        base_remote: str | None = None,
     ) -> PreparedWorkspace:
         """Create an isolated worktree for a task."""
         with self._mutation_lock:
@@ -764,7 +765,7 @@ class WorkspaceManager:
             else:
                 preferred_commit = None
             if base_branch and not preferred_commit:
-                revision = self.branch_revision(repo, base_branch)
+                revision = self.branch_revision(repo, base_branch, remote=base_remote)
                 if revision is None:
                     raise WorkspaceError(f"Base branch is unavailable: {base_branch}")
             warning = inspection.warning
@@ -1067,13 +1068,14 @@ class WorkspaceManager:
             self.git.run(root, "switch", "-c", name)
             return self.git_state(str(root), str(root))
 
-    def branch_revision(self, repository_root: str | Path, name: str) -> str | None:
+    def branch_revision(self, repository_root: str | Path, name: str, *, remote: str | None = None) -> str | None:
         """Resolve a validated branch name without allowing ref option injection."""
         root = Path(repository_root)
         valid = self.git.run(root, "check-ref-format", "--branch", name, check=False)
         if valid.returncode != 0 or valid.stdout.strip() != name:
             return None
-        for prefix in ("refs/heads/", "refs/remotes/", "refs/remotes/origin/"):
+        prefixes = (f"refs/remotes/{remote}/",) if remote is not None else ("refs/heads/", "refs/remotes/", "refs/remotes/origin/")
+        for prefix in prefixes:
             resolved = self.git.run(root, "rev-parse", "--verify", f"{prefix}{name}^{{commit}}", check=False)
             if resolved.returncode == 0:
                 return resolved.stdout.strip()

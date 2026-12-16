@@ -59,6 +59,7 @@ from cowork.services.projects import (
 )
 
 _RESOURCE: TypeAdapter[ProjectResource] = TypeAdapter(ProjectResource)
+_BRANCH_SOURCE_FIELDS = ("default_branch", "source_url", "local_path")
 
 LOCAL_RESOURCE_REFUSAL = (
     "Local folders, local checkouts and commands are not available on this deployment"
@@ -176,6 +177,8 @@ def apply_patch(current: ProjectResource, patch: ProjectResourcePatch) -> Projec
                 merged.pop(derived, None)
     if isinstance(current, RepositoryResource):
         changes.update(current.clone_preference_after(changes))
+        if any(key in changes and changes[key] != merged.get(key) for key in _BRANCH_SOURCE_FIELDS):
+            changes["default_branch_remote"] = None
     merged.update(changes)
     return _RESOURCE.validate_python(merged)
 
@@ -339,8 +342,15 @@ class ProjectRepositoryService:
         locations = set()
         for item in resources:
             refuse_local_data_on_shared_deployments(item)
+            old = existing.get(item.id)
+            if not importing and isinstance(item, RepositoryResource) and old and old.kind == "repository":
+                # Preserve import metadata when an older client replaces the list.
+                # Editing the source or base branch opts back into manual branch resolution.
+                same_source = all(old.resource.get(key) == getattr(item, key) for key in _BRANCH_SOURCE_FIELDS)
+                item = item.model_copy(update={
+                    "default_branch_remote": old.resource.get("default_branch_remote") if same_source else None,
+                })
             if isinstance(item, RepositoryResource) and item.resume_connector_for_clone:
-                old = existing.get(item.id)
                 previous = old.resource if old and old.kind == "repository" else {}
                 preferred = previous.get("source_url") == item.source_url and (
                     previous.get("use_connector_for_clone") or previous.get("resume_connector_for_clone")

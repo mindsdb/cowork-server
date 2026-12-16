@@ -335,8 +335,9 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
     ``ProjectNotFoundError`` for an unknown Project, having stored nothing."""
     with read_transaction(db_uri=db_uri) as session:
         ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
+        overlap_paths = set(overlap_folders(session=session)) if write.folders else set()
         reads = _Reads(
-            stored=list(write.folders), overlaps=overlap_roots(session=session),
+            stored=list(write.folders), overlaps=[path.resolve() for path in overlap_paths],
             library_folders=_other_library_folders(session=session, project_id=project_id),
         ) if write.folders else _Reads(stored=[], overlaps=[], library_folders=[])
     library_folders = _library_folders(db_uri=db_uri, reads=reads, others=None) if write.folders else []
@@ -350,6 +351,18 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
             folders.append(str(checked.path))
     with write_transaction(db_uri=db_uri) as session:
         ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
+        # An import may have registered a checkout since the read above. Serialize this side of the overlap rule too.
+        if folders:
+            added_paths = set(overlap_folders(session=session)).difference(overlap_paths)
+            if added_paths:
+                try:
+                    added_roots = [path.resolve() for path in added_paths]
+                except (OSError, RuntimeError):
+                    # A concurrent import introduced a Project folder we cannot compare. Keep the last saved list.
+                    raise ExtraFolderRefused(code=ExtraFolderRefusalCode.overlaps_project_folder, folder=folders[0]) from None
+                for folder in folders:
+                    if folders_overlap(path=Path(folder), folders=added_roots):
+                        raise ExtraFolderRefused(code=ExtraFolderRefusalCode.overlaps_project_folder, folder=folder)
         row = session.get(FactoryProjectExtraFolders, project_id) or FactoryProjectExtraFolders(
             project_id=project_id, folders=[], updated_at=datetime.now(UTC),
         )

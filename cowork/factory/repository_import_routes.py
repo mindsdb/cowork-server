@@ -11,6 +11,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.launch_routes import factory_route
 from cowork.factory.project_extra_folders import ExtraFolderRefused, refusal_headers
 from cowork.factory.repository_import import RepositoryImportRefused, add_repositories, preview_repositories
+from cowork.factory.repository_import_grant import require_picked_folder
 from cowork.factory.repository_import_contract import (
     REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH, REPOSITORY_IMPORT_REFUSAL_STATUS,
     RepositoryImportFolder, RepositoryImportPreview, RepositoryImportSelection,
@@ -38,6 +39,7 @@ def _import_errors():
 @router.post(factory_route(REPOSITORY_IMPORT_PREVIEW_PATH))
 def preview(*, project_id: UUID, body: RepositoryImportFolder, request: Request) -> RepositoryImportPreview:
     start_owner(request=request)
+    require_picked_folder(request=request, project_id=project_id, folder=body.folder)
     with _import_errors():
         return preview_repositories(db_uri=get_app_settings().database.uri, project_id=project_id, folder=body.folder)
 
@@ -45,5 +47,6 @@ def preview(*, project_id: UUID, body: RepositoryImportFolder, request: Request)
 @router.post(factory_route(REPOSITORY_IMPORT_ADD_PATH))
 def add(*, project_id: UUID, body: RepositoryImportSelection, request: Request) -> CodeProject:
     start_owner(request=request)
+    require_picked_folder(request=request, project_id=project_id, folder=body.folder)
     with _import_errors():
         return add_repositories(db_uri=get_app_settings().database.uri, project_id=project_id, body=body)

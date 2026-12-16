@@ -202,6 +202,7 @@ class GitFailed(Exception):
 class _Checkout(NamedTuple):
     repository: WorkItemRepository
     path: Path
+    base_remote: str | None = None
 
 
 class _Checked(NamedTuple):
@@ -246,6 +247,10 @@ class _Git:
     def remote(self) -> str | None:
         """The base branch's configured remote, else ``origin``, else the only remote."""
         remotes = [name for name in self.lines("remote") if not name.startswith("-")]
+        if self.checkout.base_remote:
+            if self.checkout.base_remote not in remotes:
+                raise WorkspaceError(f"Checkout no longer has the imported remote {self.checkout.base_remote}")
+            return self.checkout.base_remote
         answer = self.run("config", "--get", f"branch.{self.checkout.repository.base_branch}.remote")
         configured = answer.output.strip() if answer.status == 0 else ""
         if configured in remotes:
@@ -533,7 +538,8 @@ def _checkouts(*, db_uri: str, item: WorkItem, repositories: list[WorkItemReposi
                 resource_id=repository.resource_id, repo=repository.repo, state="missing", git=problem,
             ), None))
         else:
-            checkout = _Checkout(repository=repository, path=Path(resource.local_path or "").expanduser())
+            checkout = _Checkout(repository=repository, path=Path(resource.local_path or "").expanduser(),
+                                 base_remote=resource.remote_for_branch(repository.base_branch))
             found.append(_Checked(_unchecked(repository), checkout))
     return found
 

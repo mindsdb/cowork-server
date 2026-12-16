@@ -127,7 +127,11 @@ def _other_child_patterns(names: set[str]) -> Iterable[str]:
     for prefix, next_chars in prefixes.items():
         excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
         tail = f"[!{excluded}]**" if next_chars else "?**"
-        by_length.setdefault(len(prefix), {}).setdefault(tail, []).append(prefix)
+        if len(names) <= 24:
+            # Keep the recorded rules for the previously supported project sizes.
+            yield prefix + tail
+        else:
+            by_length.setdefault(len(prefix), {}).setdefault(tail, []).append(prefix)
     for groups in by_length.values():
         for tail, group in groups.items():
             if len(group) == 1:
