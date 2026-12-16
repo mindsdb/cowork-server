@@ -95,7 +95,6 @@ from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     count_send_now,
     hex_id_key,
-    interrupted_after_hook,
     launch_writer_answer,
     queue_outcome,
     queued_tray_sends,
@@ -407,12 +406,7 @@ def write_send_record(
                 record.text = write.text
             record.launch_seq = launch.seq
             answer = launch_writer_answer(session=session, launch=launch, active=active, screen=write.screen)
-            outcome = queue_outcome(
-                answer=answer, send_now=write.send_now, box=write.box,
-                interrupted_after_hook=write.box == "kept_ask" and interrupted_after_hook(
-                    session=session, launch=launch, active=active,
-                ),
-            )
+            outcome = queue_outcome(answer=answer, send_now=write.send_now)
             record.state = "queued"
             if outcome.delivered == "to_type":
                 record.writer_state = outcome.writer_state

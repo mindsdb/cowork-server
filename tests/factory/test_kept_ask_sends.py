@@ -20,7 +20,6 @@ from cowork.factory.send_record_contracts import (
 )
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.tray import queue_outcome
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.kept_cards import kept_card
 from tests.factory.test_send_records import (  # noqa: F401 - store and writer are fixtures
@@ -308,42 +307,22 @@ def test_an_asked_again_card_counts_as_an_answer_and_a_dismissed_one_does_not(*,
     assert [record.kind for record in read_interventions(db_uri=store.db_uri, session_id=WRITER)] == ["answer"]
 
 
-# The Interrupted exception.
+# A restored agent.
 
 
-def test_queue_outcome_kept_box_passes_interrupted_after_hook():
-    typed = queue_outcome(answer="stopped", send_now=False, box="kept_ask", interrupted_after_hook=True)
-    assert (typed.delivered, typed.writer_state) == ("to_type", "idle")
-    for held in (
-        queue_outcome(answer="stopped", send_now=False, box="dock", interrupted_after_hook=True),
-        queue_outcome(answer="stopped", send_now=False, box="kept_ask", interrupted_after_hook=False),
-        queue_outcome(answer="stopped", send_now=False),
-    ):
-        assert (held.delivered, held.reason) == ("queued", "stopped")
-    # A dialog still holds it.
-    assert queue_outcome(answer="needs_you", send_now=False, box="kept_ask", interrupted_after_hook=True).delivered == (
-        "queued")
-
-
-@pytest.mark.parametrize(("harness", "signal", "delivered"), [
-    ("claude_code", {"seen_hook": True}, "to_type"),
-    ("claude_code", {}, "queued"),
-    # Codex reports its start through telemetry, not a hook.
-    ("codex_tab", {"telemetry_started": True}, "to_type"),
-    ("codex_tab", {}, "queued"),
-    # A dialog of the restored agent still holds the line.
-    ("claude_code", {"seen_hook": True, "blocking_asks": {1: {"ask_id": "ask-1", "from_agent_list": False}}},
-     "queued"),
+@pytest.mark.parametrize(("state", "delivered"), [
+    # A restored agent whose quit cut a step reads Idle once its first hook came, and offers Continue.
+    ("idle", "to_type"),
+    # Before that hook the relaunch can't take input, and a kept line waits as any line does.
+    ("starting", "queued"),
+    ("interrupted", "queued"),
 ])
-def test_a_kept_line_types_into_an_interrupted_agent_once_its_first_signal_came(
-    *, store, library_api, harness, signal, delivered,
-):
-    ready_writer(db_uri=store.db_uri, state="interrupted", harness=harness)
-    set_projection(store=store, **signal)
+def test_a_kept_line_types_into_a_restored_agent_as_any_line_does(*, store, library_api, state, delivered):
+    ready_writer(db_uri=store.db_uri, state=state)
+    set_projection(store=store, interrupted_step_at=datetime.now(UTC) - timedelta(minutes=1))
     plan = plan_card(store=store)
     assert _put(client=library_api, body=kept_write(ask_id=plan)).json()["delivered"] == delivered
-    # No other box types into an Interrupted agent.
-    assert _put(client=library_api, body=_queued(box="dock"), record_id=OTHER_RECORD).json()["delivered"] == "queued"
+    assert _put(client=library_api, body=_queued(box="dock"), record_id=OTHER_RECORD).json()["delivered"] == delivered
 
 
 # The lines.
