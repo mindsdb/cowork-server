@@ -1,5 +1,6 @@
-"""A Claude Code writer's own plan ask: the effort and Ultracode it shows, an approval that holds the agent so its
-process starts again on other picks, and the start again that carries out that approval."""
+"""A Claude Code writer's own plan ask: the effort and Ultracode it shows, an approval with other rows whose
+call's PostToolUse stops the agent so its process starts again on them, and the start again that carries out that
+approval."""
 
 import logging
 from dataclasses import dataclass, replace
@@ -14,6 +15,7 @@ from pydantic import JsonValue
 from sqlalchemy import event, text
 from sqlmodel import select
 
+from cowork import capability_tokens as caps
 from cowork.capability_tokens import CapabilityRecord
 from cowork.db import session as db_session
 from cowork.factory import auto_mode, snapshot
@@ -21,10 +23,12 @@ from cowork.factory import events as ev
 from cowork.factory.ask_answers import PlanAnswer
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, tab_only_in_transaction
 from cowork.factory.ask_records import AutoAnswer, HookMatch, OpenAsk, PlanPicks, PlanRestart
-from cowork.factory.claude_hook_decisions import HOLD_PLAN, KEEP_PLANNING, GoMode, plan_decision
-from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait
+from cowork.factory.claude_hook_decisions import KEEP_PLANNING, GoMode, plan_decision
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply, SettledHook
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH, PLAN_GO_LINE, LaunchMode
+from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH
 from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.hooks import create_hook_app
 from cowork.factory.library import LibraryError
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.plan_picks import (
@@ -65,6 +69,9 @@ APPROVE = {"decision": "plan_accepted"}
 KEEP = {"decision": "send_back", "note": "Split the parser change out."}
 #: How long after the window's answer Claude Code writes the plan's result.
 SETTLES_IN = timedelta(milliseconds=1)
+#: What the PostToolUse of a held approval's call answers for Build: Claude Code stops, and the window starts the
+#: agent again on ``RESTART``.
+RESTARTING_BUILD = {"continue": False, "stopReason": "Restarting Build on effort high with Ultracode on."}
 
 
 # The parser.
@@ -123,7 +130,9 @@ DECIDED: list[tuple[str, dict[str, Any], GoMode, dict[str, Any]]] = [
     ("Auto's approval never sets acceptEdits", {**APPROVE, "by_auto": True}, "acceptEdits",
      {"behavior": "allow", "updatedInput": PLAN,
       "updatedPermissions": [{"type": "setMode", "mode": "default", "destination": "session"}]}),
-    ("an approval with restart holds the agent", HELD, "acceptEdits", {"behavior": "deny", "message": HOLD_PLAN}),
+    ("an approval with rows gets the same allow", HELD, "acceptEdits",
+     {"behavior": "allow", "updatedInput": PLAN,
+      "updatedPermissions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}),
     ("Keep planning with a note", KEEP, "acceptEdits", {"behavior": "deny", "message": KEEP["note"]}),
     ("Keep planning with no note", {"decision": "send_back"}, "default", {"behavior": "deny", "message": KEEP_PLANNING}),
 ]
@@ -148,13 +157,13 @@ class Writer:
     transcript: Path
     calls: list[PlanCall]
 
-    def hook(self, received_at: datetime, kind: str, **fields: JsonValue) -> HookWait | None:
+    def hook(self, received_at: datetime, kind: str, **fields: JsonValue) -> HookReply | None:
         return self.hooks.send(received_at=received_at, fields={
             "session_id": CONVERSATION, "hook_event_name": kind, "cwd": "/work/wt",
             "transcript_path": str(self.transcript), **fields,
         })
 
-    def plan(self, received_at: datetime, text: str = SUGGESTING, **fields: JsonValue) -> HookWait | None:
+    def plan(self, received_at: datetime, text: str = SUGGESTING, **fields: JsonValue) -> HookReply | None:
         """The agent's ExitPlanMode, whose call the transcript records just before the hook."""
         self.calls.append(PlanCall(tool_use_id=f"toolu_plan_{len(self.calls)}", plan=text,
                                    called=received_at - timedelta(milliseconds=100)))
@@ -166,6 +175,16 @@ class Writer:
         """Claude Code applies the hook's answer to the newest plan a moment after it was sent."""
         self.calls[-1] = self.calls[-1].model_copy(update={"settled": sent + SETTLES_IN, "settled_by": by})
         _write_transcript(self.transcript, self.calls)
+
+    def reported(self, *, sent: datetime, tool_use_id: str | None = None) -> HookReply | None:
+        """Claude Code runs the newest plan's call on the window's approval and reports it with PostToolUse. It
+        writes the call's result only after the hook answered, and answers the hook's reply."""
+        call = self.calls[-1]
+        reply = self.hook(sent + SETTLES_IN, "PostToolUse", prompt_id="p1", tool_name="ExitPlanMode",
+                          tool_use_id=tool_use_id or call.tool_use_id, tool_input={"plan": call.plan},
+                          tool_response={"plan": call.plan}, permission_mode="acceptEdits")
+        self.settled(sent=sent, by="hook_allow")
+        return reply
 
     def next_plan_at(self) -> datetime:
         """When the agent's next plan opens: after the newest one settled, and never ahead of the real clock by
@@ -265,11 +284,24 @@ async def answer(client: httpx.AsyncClient, ask_id: str, body: dict[str, Any]) -
     return await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START_HEADERS, json=body)
 
 
-def go_held(writer: Writer) -> bool:
-    """Whether the snapshot's row of the agent says a go is held for its start again."""
+def row_restart(writer: Writer) -> PlanRestart | None:
+    """The restart the snapshot's row of the agent asks the window for."""
     row, = [row for row in read_factory_state(db_uri=writer.store.db_uri).sessions
             if row.session_id == writer.agent.session_id]
-    return row.plan_go_held
+    return row.plan_restart
+
+
+def go_held(writer: Writer) -> bool:
+    """Whether the snapshot's row of the agent says a go is held for its start again."""
+    return row_restart(writer) is not None
+
+
+def stop_of(reply: HookReply | None) -> dict[str, JsonValue] | None:
+    """The JSON the hook route prints for a hook's reply, or None for its empty answer."""
+    if reply is None:
+        return None
+    assert isinstance(reply, SettledHook)
+    return reply.answer.body()
 
 
 def window_picks(writer: Writer) -> list[dict]:
@@ -334,7 +366,17 @@ async def test_only_a_plan_the_inbox_answers_shows_the_rows(store, tmp_path, too
         assert ask.plan_picks is None
 
 
-async def test_an_approval_with_other_rows_holds_the_agent_and_saves_them_once_the_agent_has_it(store, tmp_path):
+#: The plain allow an approval gets in a writer that started in acceptEdits, with or without rows.
+APPROVED = {
+    "behavior": "allow", "updatedInput": {"plan": SUGGESTING},
+    "updatedPermissions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}],
+}
+
+
+async def test_an_approval_with_other_rows_is_allowed_and_its_report_stops_the_agent_and_saves_them(store, tmp_path):
+    """The hook allows the plan as for any approval, so Claude Code prints no deny. The call's PostToolUse answers
+    the stop that names the restart, closes the ask as answered on the window's send and saves the rows, and the
+    snapshot's row asks the window for that restart."""
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path)
         wait = writer.plan(at(3))
@@ -344,19 +386,111 @@ async def test_an_approval_with_other_rows_holds_the_agent_and_saves_them_once_t
         held = await answer(client, ask_id, HELD)
         assert held.status_code == 200, held.text
         assert held.json()["restart"] is True
-        assert hook_answer(wait) == {"behavior": "deny", "message": HOLD_PLAN}
+        assert hook_answer(wait) == APPROVED
         row = newest_ask(writer)
         mark = HookMatch.model_validate(row.hook_match)
         assert (row.state, row.decision, row.sent_at is not None, mark.held, mark.held_restart) == (
             "open", "plan_accepted", True, True, PlanRestart.model_validate(RESTART),
         )
         # The agent does not have the approval yet, so its picks are the ones its process runs at.
-        assert (picks(writer), window_picks(writer)) == (running, [])
-        writer.settled(sent=row.sent_at, by="hook_deny")
-        writer.hook(row.sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
-        assert newest_ask(writer).state == "answered"
+        assert (picks(writer), window_picks(writer), row_restart(writer)) == (running, [], None)
+        assert stop_of(writer.reported(sent=row.sent_at)) == RESTARTING_BUILD
+        closed = newest_ask(writer)
+        assert (closed.state, closed.answered_in, closed.decision, closed.answered_at) == (
+            "answered", "inbox", "plan_accepted", row.sent_at,
+        )
         assert picks(writer) == ("high", True, "high", True)
         assert [(data["to_effort"], data["ultracode"]) for data in window_picks(writer)] == [("high", True)]
+        assert row_restart(writer) == PlanRestart.model_validate(RESTART)
+
+
+async def test_only_the_held_approvals_own_report_gets_the_stop_and_only_once(store, tmp_path):
+    """Another tool's report, a report of another ExitPlanMode call and a replay of the plan's own report all get
+    the hook's empty answer. The plan's own report gets the stop once, and a replay of it after that gets nothing."""
+    async with _client() as client:
+        writer = await launched_writer(client, store, tmp_path)
+        writer.plan(at(3))
+        assert (await answer(client, newest_ask(writer).ask_id, HELD)).status_code == 200
+        sent_at = newest_ask(writer).sent_at
+        other = writer.hook(sent_at + SETTLES_IN, "PostToolUse", prompt_id="p1", tool_name="Read",
+                            tool_use_id="toolu_read", tool_input={"file_path": "/work/wt/a.py"}, tool_response="x")
+        assert stop_of(other) is None
+        assert newest_ask(writer).state == "open"
+        own = writer.reported(sent=sent_at)
+        assert stop_of(own) == RESTARTING_BUILD
+        again = writer.reported(sent=sent_at)
+        assert stop_of(again) is None
+        later = writer.reported(sent=sent_at, tool_use_id="toolu_plan_later")
+        assert stop_of(later) is None
+        assert newest_ask(writer).state == "answered"
+
+
+async def test_the_hook_route_prints_the_stop_for_the_held_approvals_report(store, tmp_path):
+    """The relay prints what the route answers, so the route's body for the call's PostToolUse is the stop Claude
+    Code reads, and its body for a replay of that report is the empty answer."""
+    async with _client() as client:
+        writer = await launched_writer(client, store, tmp_path)
+        writer.plan(at(3))
+        assert (await answer(client, newest_ask(writer).ask_id, HELD)).status_code == 200
+        call = writer.calls[-1]
+        token = caps.mint(purpose="hooks", session_id=writer.agent.session_id, scope=writer.hooks.capability.scope)
+        report = {
+            "session_id": CONVERSATION, "hook_event_name": "PostToolUse", "cwd": "/work/wt",
+            "transcript_path": str(writer.transcript), "prompt_id": "p1", "tool_name": "ExitPlanMode",
+            "tool_use_id": call.tool_use_id, "tool_input": {"plan": call.plan}, "tool_response": {"plan": call.plan},
+            "permission_mode": "acceptEdits",
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_hook_app(db_uri=store.db_uri)), base_url="http://cowork",
+        ) as hooks:
+            stopped = await hooks.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: token}, json=report)
+            replayed = await hooks.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: token}, json=report)
+        assert (stopped.status_code, stopped.json()) == (200, RESTARTING_BUILD)
+        assert (replayed.status_code, replayed.json()) == (200, {})
+        assert newest_ask(writer).state == "answered"
+
+
+async def test_a_plain_approvals_report_gets_the_empty_answer(store, tmp_path):
+    async with _client() as client:
+        writer = await launched_writer(client, store, tmp_path)
+        wait = writer.plan(at(3))
+        assert (await answer(client, newest_ask(writer).ask_id, APPROVE)).status_code == 200
+        assert hook_answer(wait) == APPROVED
+        assert stop_of(writer.reported(sent=newest_ask(writer).sent_at)) is None
+        assert (window_picks(writer), row_restart(writer)) == ([], None)
+
+
+@pytest.mark.parametrize("ultracode", [False, True])
+async def test_rows_equal_to_what_the_process_runs_at_are_a_plain_approval(store, tmp_path, ultracode):
+    """The card sends rows only when they differ, and the server reads rows that match the running effort and
+    Ultracode as no restart: the hook gets the plain allow, nothing is held, the receipt names no restart, and the
+    call's report gets the empty answer."""
+    async with _client() as client:
+        writer = await launched_writer(client, store, tmp_path, ultracode=ultracode)
+        wait = writer.plan(at(3))
+        same = await answer(client, newest_ask(writer).ask_id, {
+            "decision": "plan_accepted", "restart": {"effort": RUNNING_EFFORT, "ultracode": ultracode},
+        })
+        assert same.status_code == 200, same.text
+        assert "restart" not in same.json()
+        assert hook_answer(wait) == APPROVED
+        mark = HookMatch.model_validate(newest_ask(writer).hook_match)
+        assert (mark.held, mark.held_restart) == (False, None)
+        assert stop_of(writer.reported(sent=newest_ask(writer).sent_at)) is None
+        assert (window_picks(writer), row_restart(writer)) == ([], None)
+
+
+async def test_rows_that_change_only_ultracode_restart_the_agent(store, tmp_path):
+    async with _client() as client:
+        writer = await launched_writer(client, store, tmp_path)
+        writer.plan(at(3))
+        held = await answer(client, newest_ask(writer).ask_id, {
+            "decision": "plan_accepted", "restart": {"effort": RUNNING_EFFORT, "ultracode": True},
+        })
+        assert held.json()["restart"] is True
+        assert stop_of(writer.reported(sent=newest_ask(writer).sent_at)) == {
+            "continue": False, "stopReason": f"Restarting Build on effort {RUNNING_EFFORT} with Ultracode on.",
+        }
 
 
 #: Each writer, and the line its held go types: the step its plan goes on to.
@@ -368,13 +502,13 @@ WRITER_GO_LINES: list[tuple[FlowAgent, str]] = [
 
 
 @pytest.mark.parametrize(("flow_agent", "line"), WRITER_GO_LINES, ids=[agent for agent, _ in WRITER_GO_LINES])
-async def test_debugs_plan_and_reviews_fix_plan_carry_the_rows_and_hold_a_restart_as_builds_plan_does(
+async def test_debugs_plan_and_reviews_fix_plan_carry_the_rows_and_restart_as_builds_plan_does(
     store, tmp_path, flow_agent, line,
 ):
     """Debug's plan and Review's Fix plan are each writer's own Claude Code plan, as Build's is: the card shows the
-    effort and Ultracode the process runs at beside the plan's suggestion, and an approval with other rows holds the
-    agent and saves the rows once the agent has the approval. The start again's go names the writer's own next
-    step."""
+    effort and Ultracode the process runs at beside the plan's suggestion, and an approval with other rows stops the
+    agent at its report, which names the writer, and saves the rows once the agent has the approval. The start
+    again's go names the writer's own next step."""
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path, flow_agent=flow_agent)
         wait = writer.plan(at(3))
@@ -385,10 +519,10 @@ async def test_debugs_plan_and_reviews_fix_plan_carry_the_rows_and_hold_a_restar
         held = await answer(client, ask_id, HELD)
         assert held.status_code == 200, held.text
         assert held.json()["restart"] is True
-        assert hook_answer(wait) == {"behavior": "deny", "message": HOLD_PLAN}
-        row = newest_ask(writer)
-        writer.settled(sent=row.sent_at, by="hook_deny")
-        writer.hook(row.sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
+        assert hook_answer(wait) == APPROVED
+        assert stop_of(writer.reported(sent=newest_ask(writer).sent_at)) == {
+            "continue": False, "stopReason": f"Restarting {FLOW_AGENT_LABELS[flow_agent]} on effort high with Ultracode on.",
+        }
         assert (newest_ask(writer).state, newest_ask(writer).decision) == ("answered", "plan_accepted")
         assert picks(writer) == ("high", True, "high", True)
         await exited(client=client, agent=writer.agent, quitting=True)
@@ -485,18 +619,19 @@ async def test_rows_the_agent_cant_take_refuse_the_approval_and_leave_the_plan_o
         assert hook_answer(wait)["behavior"] == "allow"
 
 
-@pytest.mark.parametrize(("body", "decision"), [(HELD, "plan_accepted"), (KEEP, "send_back")],
+@pytest.mark.parametrize(("body", "by", "decision"), [(HELD, "hook_allow", "plan_accepted"),
+                                                     (KEEP, "hook_deny", "send_back")],
                          ids=["held approval", "Keep planning"])
-async def test_the_transcripts_deny_confirms_a_held_approval_as_the_approval(store, tmp_path, body, decision):
-    """Both answers reach Claude Code as a deny. The ask closes on the decision the window sent: a held approval
-    reads as approved, not as a deny Claude Code didn't apply."""
+async def test_the_transcript_confirms_a_held_approval_as_the_approval(store, tmp_path, body, by, decision):
+    """A held approval reaches Claude Code as an allow and Keep planning as a deny. With no report of the call, the
+    transcript's record of the sent answer closes the ask on the decision the window sent."""
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path)
         writer.plan(at(3))
         sent = await answer(client, newest_ask(writer).ask_id, body)
         assert sent.status_code == 200, sent.text
         sent_at = newest_ask(writer).sent_at
-        writer.settled(sent=sent_at, by="hook_deny")
+        writer.settled(sent=sent_at, by=by)
         writer.hook(sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
         row = newest_ask(writer)
         assert (row.state, row.answered_in, row.decision, row.answered_at) == ("answered", "inbox", decision, sent_at)
@@ -504,12 +639,16 @@ async def test_the_transcripts_deny_confirms_a_held_approval_as_the_approval(sto
 
 async def _plan_answered(client: httpx.AsyncClient, writer: Writer, *, opened: datetime, body: dict[str, Any],
                          by: str) -> datetime:
-    """One plan, answered from the Inbox, which Claude Code applies. Answers when it was sent."""
+    """One plan, answered from the Inbox, which Claude Code applies. ``restart`` is a held approval's: the call's
+    report gets the stop and closes the ask. Answers when it was sent."""
     writer.plan(opened, text=f"{BODY}\n3. Plan of {opened.isoformat()}.\n\n{SUGGESTION}")
     sent = await answer(client, newest_ask(writer).ask_id, body)
     assert sent.status_code == 200, sent.text
     sent_at = newest_ask(writer).sent_at
-    writer.settled(sent=sent_at, by=by)
+    if by == "restart":
+        assert stop_of(writer.reported(sent=sent_at)) == RESTARTING_BUILD
+    else:
+        writer.settled(sent=sent_at, by=by)
     return sent_at
 
 
@@ -517,11 +656,13 @@ async def test_the_start_again_after_a_held_approval_goes_on_to_code_once(store,
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path)
         assert not go_held(writer)
-        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD_WITH_NOTE, by="hook_deny")
-        # The agent's turn has not stopped, so the approval is not the agent's yet and no start carries it.
+        writer.plan(at(3))
+        assert (await answer(client, newest_ask(writer).ask_id, HELD_WITH_NOTE)).status_code == 200
+        sent_at = newest_ask(writer).sent_at
+        # The call has not run, so the approval is not the agent's yet and no start carries it.
         assert (newest_ask(writer).state, go_held(writer)) == ("open", False)
         assert HookMatch.model_validate(newest_ask(writer).hook_match).held_note == NOTE
-        writer.hook(sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
+        assert stop_of(writer.reported(sent=sent_at)) == RESTARTING_BUILD
         assert (newest_ask(writer).state, go_held(writer)) == ("answered", True)
         await exited(client=client, agent=writer.agent, quitting=True)
         assert go_held(writer)
@@ -573,7 +714,7 @@ async def test_an_agent_whose_launch_closed_holds_no_process_and_its_resume_stil
     says no go is held, and the window asks for no restart. The person's Resume still carries the go."""
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path)
-        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD_WITH_NOTE, by="hook_deny")
+        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD_WITH_NOTE, by="restart")
         writer.hook(sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
         assert go_held(writer)
         await exited(client=client, agent=writer.agent, quitting=False)
@@ -596,7 +737,7 @@ async def test_a_start_again_that_never_typed_the_go_leaves_it_for_the_next_star
     go, with its mode, line and note, and the start after the one that typed it carries none."""
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path)
-        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD_WITH_NOTE, by="hook_deny")
+        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD_WITH_NOTE, by="restart")
         writer.hook(sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
         go = {"permission_mode": "acceptEdits", "line": PLAN_GO_LINE, "note": NOTE}
 
@@ -641,7 +782,7 @@ async def test_only_a_start_on_the_plans_conversation_carries_its_go(store, tmp_
     resumes the conversation the agent's process moved to after the approval carries no go."""
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path)
-        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD, by="hook_deny")
+        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD, by="restart")
         writer.hook(sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
         resumes = CONVERSATION
         if cleared:
@@ -661,13 +802,13 @@ async def test_only_a_start_on_the_plans_conversation_carries_its_go(store, tmp_
 #: whether Auto sent the answers, and the go the start again carries. Auto answers only an agent on MindsHub, on a
 #: work item in Auto, and approves as shown, so its approval holds no go (``auto_mode``).
 HISTORIES: list[tuple[str, list[tuple[dict[str, Any], str]], bool, dict[str, str | None] | None]] = [
-    ("a held approval", [(HELD, "hook_deny")], False,
+    ("a held approval", [(HELD, "restart")], False,
      {"permission_mode": "acceptEdits", "line": PLAN_GO_LINE, "note": None}),
     ("Auto's approval", [({**APPROVE, "by_auto": True}, "hook_allow")], True, None),
-    ("Keep planning, then a held approval", [(KEEP, "hook_deny"), (HELD_WITH_NOTE, "hook_deny")], False,
+    ("Keep planning, then a held approval", [(KEEP, "hook_deny"), (HELD_WITH_NOTE, "restart")], False,
      {"permission_mode": "acceptEdits", "line": PLAN_GO_LINE, "note": NOTE}),
     ("an approval as the process runs", [(APPROVE, "hook_allow")], False, None),
-    ("a held approval, then Keep planning", [(HELD, "hook_deny"), (KEEP, "hook_deny")], False, None),
+    ("a held approval, then Keep planning", [(HELD, "restart"), (KEEP, "hook_deny")], False, None),
 ]
 
 
@@ -703,7 +844,7 @@ async def test_a_clicks_held_go_goes_into_a_start_on_the_persons_own_sign_in(sto
     async with _client() as client:
         await _set_mode(client, store.work_item_id, "auto")
         writer = await launched_writer(client, store, tmp_path, launch_mode="mindshub")
-        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD, by="hook_deny")
+        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD, by="restart")
         writer.hook(sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
         assert (newest_ask(writer).answered_in, go_held(writer)) == ("inbox", True)
         await exited(client=client, agent=writer.agent, quitting=True)
@@ -718,11 +859,11 @@ async def test_a_clicks_held_go_goes_into_a_start_on_the_persons_own_sign_in(sto
 
 
 async def test_a_plan_the_agent_opens_after_its_held_approval_takes_the_go_away(store, tmp_path):
-    """The agent ignored the hold and called ExitPlanMode again: the start again carries no go, since the newest
-    plan, still open, was never approved."""
+    """The agent called ExitPlanMode again before the window ended its process, as on the person's prompt in its
+    Terminal: the start again carries no go, since the newest plan, still open, was never approved."""
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path)
-        await _plan_answered(client, writer, opened=at(3), body=HELD, by="hook_deny")
+        await _plan_answered(client, writer, opened=at(3), body=HELD, by="restart")
         writer.plan(writer.next_plan_at(), text=BODY)
         held, newer = ask_rows(writer)
         assert (held.state, held.decision, newer.state) == ("answered", "plan_accepted", "open")
@@ -840,7 +981,7 @@ async def test_auto_leaves_a_plan_to_the_person_while_a_held_approval_waits_for_
     Auto approves the agent's plans again."""
     async with _client() as client:
         writer = await _auto_writer(client, store, tmp_path)
-        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD, by="hook_deny")
+        sent_at = await _plan_answered(client, writer, opened=at(3), body=HELD, by="restart")
         writer.hook(sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
         held = newest_ask(writer)
         assert (held.state, held.answered_in, go_held(writer)) == ("answered", "inbox", True)
@@ -1120,12 +1261,12 @@ async def test_a_held_approval_the_terminal_answered_first_holds_no_go(store, tm
 
 
 async def test_one_query_reads_the_held_go_of_every_row(store, tmp_path):
-    """Two agents in one snapshot: the one whose held approval its turn's end confirmed says so, and the one
+    """Two agents in one snapshot: the one whose held approval its plan's report confirmed says so, and the one
     whose plan was approved for the process as it runs does not. One statement reads both."""
     async with _client() as client:
         held = await launched_writer(client, store, tmp_path / "held")
         going = await launched_writer(client, store, tmp_path / "going")
-        for writer, body, by in ((held, HELD, "hook_deny"), (going, APPROVE, "hook_allow")):
+        for writer, body, by in ((held, HELD, "restart"), (going, APPROVE, "hook_allow")):
             sent_at = await _plan_answered(client, writer, opened=at(3), body=body, by=by)
             writer.hook(sent_at + timedelta(seconds=2), "Stop", prompt_id="p1", last_assistant_message="Waiting")
             assert (newest_ask(writer).state, newest_ask(writer).decision) == ("answered", "plan_accepted")

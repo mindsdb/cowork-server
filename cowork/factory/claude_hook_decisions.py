@@ -12,19 +12,12 @@ from typing import Final, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 
 from cowork.factory.ask_answers import PlanAnswer, QuestionAnswer
-from cowork.factory.ask_records import AskOption, AskQuestion
+from cowork.factory.ask_records import AskOption, AskQuestion, PlanRestart
 from cowork.factory.contract import GoMode
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent
 
 #: What Keep planning tells the agent when the person added no input.
 KEEP_PLANNING = "Keep planning: the user did not approve this plan."
-
-#: What the hook answers a plan whose approval changed its Effort or Ultracode row. The agent stays in plan mode
-#: and idle, so ending its process loses no work (``cowork.factory.plan_picks``).
-HOLD_PLAN = (
-    "The user approved this plan and picked another effort or Ultracode setting for the build. Cowork is "
-    "restarting this agent with those picks now. Stop here and wait: do not call ExitPlanMode again and do "
-    "not start the work. Your next message says when to go on."
-)
 
 #: The tool a Claude Code agent asks its questions with, and the summary its question's ask stores. cowork's
 #: src/shared/factory-contract.ts mirrors it as ``CLAUDE_QUESTION_TOOL``.
@@ -88,6 +81,27 @@ class HookAnswer(_Output):
 
     def body(self) -> dict[str, JsonValue]:
         return self.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
+class StopAnswer(_Output):
+    """The JSON a PostToolUse hook prints to stop Claude Code once the tool ran. Claude Code 2.1.337 to 2.1.349 shows
+    "PostToolUse:<tool> hook stopped Claude" with ``stopReason`` under it, ends the turn and does no more work."""
+
+    continue_: Literal[False] = Field(default=False, alias="continue")
+    stop_reason: str = Field(alias="stopReason")
+
+    def body(self) -> dict[str, JsonValue]:
+        return self.model_dump(mode="json", by_alias=True)
+
+
+def restart_stop(*, flow_agent: FlowAgent, restart: PlanRestart) -> StopAnswer:
+    """The stop that answers the PostToolUse of a plan whose approval changed its Effort or Ultracode row: the
+    agent has the approval and goes idle, and the window starts its process again with ``restart``
+    (``cowork.factory.plan_picks``)."""
+    return StopAnswer(stopReason=(
+        f"Restarting {FLOW_AGENT_LABELS[flow_agent]} on effort {restart.effort} with Ultracode "
+        f"{'on' if restart.ultracode else 'off'}."
+    ))
 
 
 class _ToolInput(BaseModel):
@@ -201,11 +215,9 @@ def question_decision(*, tool_input: dict[str, JsonValue], answer: QuestionAnswe
 
 def plan_decision(*, tool_input: dict[str, JsonValue], answer: PlanAnswer, go_mode: GoMode) -> HookAnswer:
     """Approve plan: an allow that ends plan mode in ``go_mode``, or in ``default`` for Auto's approval, which
-    never sets ``acceptEdits``. An approval that changed the Effort or Ultracode row is a deny that holds the
-    agent in plan mode until the window starts its process again with them (``HOLD_PLAN``). Keep planning: a
-    deny with the person's input."""
-    if answer.decision == "plan_accepted" and answer.restart is not None:
-        return HookAnswer.of(PermissionDecision(behavior="deny", message=HOLD_PLAN))
+    never sets ``acceptEdits``. An approval that changed the Effort or Ultracode row gets the same allow, and the
+    call's PostToolUse then stops the agent (``restart_stop``) so the window can start its process again with
+    them. Keep planning: a deny with the person's input."""
     if answer.decision == "plan_accepted":
         return HookAnswer.of(PermissionDecision(
             behavior="allow", updated_input=dict(tool_input),

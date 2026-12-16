@@ -289,7 +289,7 @@ def _plan(*, session: Session, row: AskRow, handoff: Handoff | None) -> AutoAnsw
         if launch is None or row.hook_match is None or HookMatch.model_validate(row.hook_match).agent:
             return None
         # A plan opened since this launch holds the agent for a start again that has not happened: a start
-        # again records a newer launch. The agent was told to wait, so a plan it opens meanwhile is the
+        # again records a newer launch. The agent was stopped to wait, so a plan it opens meanwhile is the
         # user's, or an approval here would send it on to its build step in the process the restart was to replace.
         if any(plan.opened_seq > launch.seq for plan in _held_plans(session=session, row=row)):
             return None

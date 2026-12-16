@@ -32,7 +32,7 @@ from cowork.factory.agent_costs import local_midnight, read_session_costs, read_
 from cowork.factory.ask_answers import hook_plan
 from cowork.factory.auto_mode import auto_offer
 from cowork.factory.codex_health import missing_telemetry
-from cowork.factory.plan_picks import held_approvals_in_transaction, holds_launch, plan_picks, suggests_picks
+from cowork.factory.plan_picks import held_approvals_in_transaction, launch_restart, plan_picks, suggests_picks
 from cowork.factory.ask_broker import (
     COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
     queues_inbox_answers,
@@ -702,8 +702,8 @@ def _read_snapshot(
             sessions=[
                 SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
                                    latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
-                                   plan_go_held=holds_launch(session=session, held=held_gos.get(row.session_id),
-                                                             launch_seq=row.launch_seq))
+                                   plan_restart=launch_restart(session=session, held=held_gos.get(row.session_id),
+                                                               launch_seq=row.launch_seq))
                 for row in rows
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id),

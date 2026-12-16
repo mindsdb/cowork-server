@@ -15,13 +15,16 @@ served and nothing else stores it. A plan with no such last line suggests nothin
 open on what the agent's process runs at.
 
 Approve plan may send the rows back (``PlanRestart``). Rows that differ from what the process runs at can't
-reach it while it runs: Claude Code takes its effort and Ultracode when it starts. So the approval holds the
-agent in plan mode (``claude_hook_decisions.HOLD_PLAN``) and keeps the rows on the ask. Once the agent has the
-approval, the ask finishes as answered and the same write saves the rows as the agent's picks for its next start
-(``cowork.factory.session_picks``). The window then ends the process and starts it again on the same
+reach it while it runs: Claude Code takes its effort and Ultracode when it starts. So the approval marks the ask
+held and keeps the rows on it (``hold_plan_go_in_transaction``), and the hook allows the plan as for any approval.
+The call's PostToolUse then answers a stop (``claude_hook_decisions.restart_stop``): Claude Code shows the restart
+under "PostToolUse:ExitPlanMode hook stopped Claude" and does no work. That report also finishes the ask as
+answered (``claude_permission_asks``), and the same write saves the rows as the agent's picks for its next start
+(``cowork.factory.session_picks``). The window then ends the idle process and starts it again on the same
 conversation with them, and types the go's line, which names the writer's own build step
 (``engine_plan_go.build_line``). An approval that never reaches the agent is discarded with its rows, and the
-agent's picks stay as they were.
+agent's picks stay as they were. Rows equal to what the process runs at restart nothing, so the approval is a
+plain one.
 
 The held approval's go belongs to the plan ask and not to a launch (``held_approvals_in_transaction``). Every
 start of the agent on the plan's conversation carries it (``held_plan_go``) until a prompt starts a turn in a
@@ -55,6 +58,7 @@ from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_picks import EffortRequired, PicksLocked, picks_take_a_save, save_picks_in_transaction
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.work_settings import work_settings_in_transaction
+from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -150,14 +154,18 @@ def hold_plan_go_in_transaction(*, session: Session, row: AskRow, restart: PlanR
     """Mark ``row``, the agent's own open plan ask, as held, in the write that reserves the approval. The mark
     keeps ``restart``, the rows the approval asked for, and the approval's ``note``, which the start again
     carries. The agent's picks stay as they are until the ask finishes as answered
-    (``save_held_picks_in_transaction``), so an approval that never reaches the agent changes none. Raises
-    ``AskError`` 409 ``plan_restart_unavailable``, having written nothing, when the agent is no writer
-    (``plan_writer_launch``) or its picks take no save now."""
+    (``save_held_picks_in_transaction``), so an approval that never reaches the agent changes none. Rows equal to
+    the effort and Ultracode the process runs at (``plan_picks``) restart nothing: the ask stays unmarked, so its
+    PostToolUse gets no stop and the approval goes on as a plain one. The hook's allow is the same either way
+    (``claude_hook_decisions.plan_decision``). Raises ``AskError`` 409 ``plan_restart_unavailable``, having
+    written nothing, when the agent is no writer (``plan_writer_launch``) or its picks take no save now."""
     assert row.session_id is not None and row.hook_match is not None
-    if plan_writer_launch(session=session, row=row) is None or not picks_take_a_save(
-        db=session, owner=row.user_id, session_id=row.session_id,
-    ):
+    # ``plan_picks`` answers None for an agent that is no writer and for picks that take no save now.
+    running = plan_picks(session=session, row=row, suggest=False)
+    if running is None:
         raise AskError(status_code=409, body={"reason": PLAN_RESTART_UNAVAILABLE})
+    if (running.running_effort, running.running_ultracode) == (restart.effort, restart.ultracode):
+        return
     # A new value, since SQLAlchemy does not see a change made inside a JSON column's value.
     row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(
         update={"held": True, "held_note": note, "held_restart": restart},
@@ -187,8 +195,17 @@ def save_held_picks_in_transaction(*, session: Session, row: AskRow) -> None:
 
 
 def plan_go_held(*, row: AskRow) -> bool:
-    """Whether the hook answered ``row``'s approval with the deny that holds its agent in plan mode."""
+    """Whether ``row``'s approval changed its Effort or Ultracode row, so its call's PostToolUse stops the agent
+    and the window starts its process again (``hold_plan_go_in_transaction``)."""
     return row.kind == "plan_review" and row.hook_match is not None and HookMatch.model_validate(row.hook_match).held
+
+
+def approval_restarts(*, db_uri: str, ask_id: str) -> bool:
+    """Whether the approval the answer route just sent to ``ask_id`` restarts its agent (``plan_go_held``): rows
+    equal to what the process runs at restart nothing (``hold_plan_go_in_transaction``)."""
+    with read_transaction(db_uri=db_uri) as session:
+        row = session.get(AskRow, ask_id)
+    return row is not None and plan_go_held(row=row)
 
 
 def held_approvals_in_transaction(*, session: Session, session_ids: Collection[str]) -> dict[str, AskRow]:
@@ -202,8 +219,8 @@ def held_approvals_in_transaction(*, session: Session, session_ids: Collection[s
     while that ask is still open, when the hold was discarded or the terminal's answer won, and once the agent
     opened another plan.
 
-    The relaunch's go (``held_plan_go``) and the snapshot's ``plan_go_held`` (``holds_launch``) both read
-    this, so a row says true only when a relaunch of the agent has a go to answer."""
+    The relaunch's go (``held_plan_go``) and the snapshot's ``plan_restart`` (``launch_restart``) both read
+    this, so a row names a restart only when a relaunch of the agent has a go to answer."""
     if not session_ids:
         return {}
     ranked = select(AskRow.ask_id, func.row_number().over(
@@ -229,17 +246,20 @@ def held_approvals_in_transaction(*, session: Session, session_ids: Collection[s
     }
 
 
-def holds_launch(*, session: Session, held: AskRow | None, launch_seq: int | None) -> bool:
-    """Whether ``held``, an agent's held approval, holds the process of the launch ``launch_seq`` names, read in
-    the caller's transaction: the agent opened that plan since the launch, so its process is the one the
-    approval told to wait, and the window ends it and starts the agent again. A held approval that a later
-    launch has yet to carry out holds no process, so the window ends none for it, and the agent's next start
-    carries it. Neither does one of an agent whose launch closed, as after End agent or its process's own exit:
-    no process is left to end, and the agent's next start carries the go. A quit leaves the launch open."""
+def launch_restart(*, session: Session, held: AskRow | None, launch_seq: int | None) -> PlanRestart | None:
+    """The rows of ``held``, an agent's held approval, when it holds the process of the launch ``launch_seq``
+    names, read in the caller's transaction, or None: the agent opened that plan since the launch, so its process
+    is the one the approval's PostToolUse stopped, and the window ends it and starts the agent again with them. A
+    held approval that a later launch has yet to carry out holds no process, so the window ends none for it, and
+    the agent's next start carries it. Neither does one of an agent whose launch closed, as after End agent or its
+    process's own exit: no process is left to end, and the agent's next start carries the go. A quit leaves the
+    launch open."""
     if held is None or held.session_id is None or launch_seq is None or held.opened_seq <= launch_seq:
-        return False
+        return None
     newest = last_launch_state_in_transaction(session=session, session_id=held.session_id)
-    return newest is not None and newest[0].seq == launch_seq and newest[1]
+    if newest is None or newest[0].seq != launch_seq or not newest[1]:
+        return None
+    return HookMatch.model_validate(held.hook_match).held_restart
 
 
 def held_plan_go(

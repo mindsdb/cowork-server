@@ -33,6 +33,7 @@ from cowork.factory.handoff_answers import (
 from cowork.factory.launch_routes import factory_route
 from cowork.factory.memory_change_asks import MemoryChangeAnswer, MemoryChangeDiff, read_diff
 from cowork.factory.notifier import notifier_for
+from cowork.factory.plan_picks import approval_restarts
 from cowork.factory.rule_decisions import RuleAnswer, RuleChoice, RuleSource, source, undo
 from cowork.factory.schemas import AnswerHistory, AnswerHistoryQuery
 from cowork.factory.sign_off_line import continues, send_engine_sign_off_line_now
@@ -56,8 +57,8 @@ class AnswerReceipt(BaseModel):
     #: Left out when false, so every other answer's receipt reads as before.
     continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
     #: True when the answer approved a Claude Code agent's plan with an Effort or Ultracode row its process
-    #: doesn't run at. The agent is held in plan mode, and once this ask closes as answered the window ends the
-    #: agent's process and starts it again (``cowork.factory.plan_picks``). Left out when false.
+    #: doesn't run at. The plan's PostToolUse stops the agent, and once this ask closes as answered the window ends
+    #: the agent's process and starts it again (``cowork.factory.plan_picks``). Left out when false.
     restart: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
@@ -225,9 +226,11 @@ async def answer_ask(
             broker = get_ask_broker(db_uri=db_uri)
             ask = await asyncio.to_thread(broker.answer, ask_id=target, body=body, owner_for_mcp=partial(start_owner, request=request))
             continue_line = False
-            # The broker took the body of a plan's answer as a ``PlanAnswer`` (``ask_answers.validate_answer``), so
-            # its ``restart`` is the rows it held the agent for.
-            restart = ask.kind == "plan_review" and PlanAnswer.model_validate(body).restart is not None
+            # The broker took the body of a plan's answer as a ``PlanAnswer`` (``ask_answers.validate_answer``). Rows
+            # equal to what the process runs at restart nothing, so the ask's held mark says whether they do.
+            restart = ask.kind == "plan_review" and PlanAnswer.model_validate(body).restart is not None and (
+                await asyncio.to_thread(approval_restarts, db_uri=db_uri, ask_id=ask.ask_id)
+            )
     except AskError as error:
         return JSONResponse(error.body, status_code=error.status_code)
     return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=continue_line,

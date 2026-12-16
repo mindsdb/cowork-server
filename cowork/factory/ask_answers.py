@@ -77,9 +77,10 @@ class PlanAnswer(_Body):
     (``HookMatch.held_note``), for the start again to carry.
 
     ``restart`` is the Effort and Ultracode the build runs at, which the window sends with a click's approval only
-    when one of them differs from what the agent's process runs at. An approval that carries it holds the agent in
-    plan mode, and the window starts its process again with them once the agent has the approval. Auto approves a
-    plan as shown and never restarts the agent, so a body marked ``by_auto`` carries no ``restart``."""
+    when one of them differs from what the agent's process runs at. An approval that carries it holds the agent:
+    the plan's PostToolUse stops it, and the window starts its process again with them once the agent has the
+    approval. Rows equal to what the process runs at restart nothing. Auto approves a plan as shown and never
+    restarts the agent, so a body marked ``by_auto`` carries no ``restart``."""
 
     decision: Literal["plan_accepted", "send_back"]
     note: AskNoteText | None = None

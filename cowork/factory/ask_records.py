@@ -505,8 +505,8 @@ class HookMatch(BaseModel):
     permission_notice: bool = False
     #: A detailed report replaced the card's first, generic label.
     enriched: bool = False
-    #: The plan's approval changed its Effort or Ultracode row, so the hook answered a deny that holds the agent
-    #: in plan mode until the window starts its process again (``cowork.factory.plan_picks``).
+    #: The plan's approval changed its Effort or Ultracode row, so the call's PostToolUse stops the agent and the
+    #: window starts its process again (``cowork.factory.plan_picks``).
     held: bool = False
     #: While ``held``: the note the user wrote on that approval, which the start again carries to the agent
     #: (``contract.HeldPlanGo.note``). A discarded hold clears it with ``held``.

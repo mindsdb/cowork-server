@@ -1274,9 +1274,9 @@ async def _subagent_plan_hook(bench: Bench, cell: AutoCell) -> Opened:
 
 
 async def _second_plan_hook(bench: Bench, cell: AutoCell) -> Opened:
-    """Build's second plan, suggesting another effort again, once a click approved its first and the hook held that
-    approval for a restart that no start again has carried out. The click sends no restart, so the cell writes the
-    hold the hook records."""
+    """Build's second plan, suggesting another effort again, once a click approved its first with other rows, for a
+    restart that no start again has carried out. The click sends no restart, so the cell writes the hold the
+    approval records."""
     planted, turn = await _hosted_build(bench, cell)
     turn.prompt("p1", "plan")
     turn.send({"prompt_id": "p1", **_exit_plan_mode(SUGGESTING_PLAN)})
@@ -1285,8 +1285,8 @@ async def _second_plan_hook(bench: Bench, cell: AutoCell) -> Opened:
         _answer_path(first), headers=START, json={"decision": "plan_accepted"})).status_code == 200
     if not answered:
         return Opened(None, planted.item_id)
-    # The hook answers a held approval with the deny that holds Build in plan mode, and the ask closes as
-    # answered. The click sent no restart, so the cell writes what the hook records.
+    # The plan's PostToolUse stops Build for a held approval, and the ask closes as answered. The click sent no
+    # restart, so the cell writes what the approval records.
     _edit_row(bench, first, state="answered", decision="plan_accepted", hook_match={
         **(_row(bench, first).hook_match or {}), "held": True, "held_restart": {"effort": "max", "ultracode": False},
     })

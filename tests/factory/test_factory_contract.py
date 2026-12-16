@@ -177,16 +177,28 @@ def test_every_snapshot_agent_row_says_whether_its_launch_owes_the_start_line():
     assert FactoryState.model_fields["sessions"].annotation == list[SnapshotSessionRow]
 
 
-def test_every_snapshot_agent_row_says_whether_a_held_plan_approval_waits_for_its_start_again():
-    """cowork's window reads ``plan_go_held`` to start a Claude Code writer again once the agent has a held
-    approval of its plan, and the relaunch then answers ``held_plan_go`` with the line and the approval's note
-    to type. A renamed or dropped field would read as false on every row and leave the agent waiting in plan
-    mode."""
-    from cowork.factory.schemas import SnapshotSessionRow
+def test_every_snapshot_agent_row_names_the_restart_a_held_plan_approval_waits_for():
+    """cowork's window reads ``plan_restart`` to start a Claude Code writer again, with that effort and Ultracode,
+    once the agent has a held approval of its plan, and the relaunch then answers ``held_plan_go`` with the line and
+    the approval's note to type. A renamed or dropped field would read as None on every row and leave the agent
+    stopped after its plan's PostToolUse."""
+    from cowork.factory.ask_records import PlanRestart
+    from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotSessionRow, factory_api_markers
 
-    field = SnapshotSessionRow.model_fields["plan_go_held"]
-    assert (field.annotation, field.default) == (bool, False)
+    assert "plan_go_held" not in SnapshotSessionRow.model_fields
+    field = SnapshotSessionRow.model_fields["plan_restart"]
+    assert (field.annotation, field.default) == (PlanRestart | None, None)
     assert field.alias is None and field.serialization_alias is None
+    assert list(PlanRestart.model_fields) == ["effort", "ultracode"]
+    assert PlanRestart.model_fields["effort"].annotation == contract.ClaudeStartEffort
+    assert PlanRestart.model_fields["ultracode"].annotation is bool
+    assert "plan-approval-as-shown" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "plan-approval-as-shown.md").read_text(encoding="utf-8") == (
+        "A writer's plan card opens on the effort and Ultracode its agent runs at, with the plan's suggestion as a "
+        "hint, and Auto approves a plan as shown. An approval with a changed row gets the hook's allow, the call's "
+        "PostToolUse answers continue false with a stopReason that names the restart, and a session row says "
+        "plan_restart, the effort and Ultracode of that restart, in place of plan_go_held.\n"
+    )
     assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
     assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
     note = contract.HeldPlanGo.model_fields["note"]
