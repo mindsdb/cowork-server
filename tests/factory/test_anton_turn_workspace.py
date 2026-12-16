@@ -90,7 +90,7 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_and_ports(
             skill = store.load("anton-git-pr")
             assert (skill is not None) == has_git_skill
             if skill:
-                assert "pr_create_draft" in skill.declarative_md
+                assert "Cowork opens no draft PR for an Anton agent" in skill.declarative_md
         assert factory.workspace_env_overlay == {"APP_PORT": "6142", "PROJECT_ONLY": "yes"}
         assert ordinary.workspace_env_overlay == {"APP_PORT": "4100", "PROJECT_ONLY": "yes"}
         for config, sentence in ((factory, f"working directory is {folders[0]}: "),
