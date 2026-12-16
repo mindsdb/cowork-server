@@ -2,6 +2,7 @@
 
 import json
 import re
+import string
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -84,12 +85,20 @@ def project_github_repository(*, row: RepositoryResource) -> ProjectRepository |
     return ProjectRepository(repo=name, origin=f"https://{host.lower()}", connection_name=row.connector_name)
 
 
+_LINEAR_TEAM_KEY_CHARS = frozenset(string.ascii_uppercase + string.digits + "_")
+
+
 def linear_issue_team(identifier: str) -> str | None:
-    match = re.fullmatch(r"([A-Z][A-Z0-9_]*)-([1-9][0-9]{0,15})", identifier)
+    """The team key of a Linear issue identifier such as ``ENG-42``, or None.
+
+    Plain string checks rather than a regular expression, so a long identifier costs linear time."""
+    team, _, number = identifier.partition("-")
+    if not team or team[0] not in string.ascii_uppercase or not _LINEAR_TEAM_KEY_CHARS.issuperset(team):
+        return None
+    if not 1 <= len(number) <= 16 or number[0] == "0" or not (number.isascii() and number.isdigit()):
+        return None
     # Linear compares issue numbers as GraphQL Float. Preserve the exact integer.
-    if match and int(match[2]) <= 2**53 - 1:
-        return match[1]
-    return None
+    return team if int(number) <= 2**53 - 1 else None
 
 
 def linear_team_refusal(team: str) -> str:

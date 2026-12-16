@@ -10,7 +10,7 @@ from sqlmodel import select
 
 from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject, ProjectConnection, RepositoryResource
-from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
+from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal, linear_issue_team
 from cowork.factory.models import FactoryPullRequestRow, FactorySessionRecordRow, FactoryWorkItemRepositoryRow, FactoryWorkItemRow
 from cowork.factory.records import read_session_record
 from cowork.factory.work_item_contracts import PullRequestRef, SourceLink
@@ -130,6 +130,16 @@ def test_pr_status_reads_summary_and_threads_at_the_selected_origin(reader_for, 
     assert (result["state"], result["head"], result["base"], result["ci"]) == ("draft", "feature", "main", "failing")
     assert result["reviews"] == [{"author": "reviewer", "state": "approved"}]
     assert result["author"] == "opener" and result["unresolved_threads"] == []
+
+
+@pytest.mark.parametrize("identifier,team", [
+    ("ENG-4", "ENG"), ("A1_B-9007199254740991", "A1_B"), ("ENG-9007199254740992", None),
+    ("ENG-04", None), ("ENG-0", None), ("ENG-", None), ("-4", None), ("eng-4", None), ("1NG-4", None),
+    ("ENG-4-5", None), ("ENG-4a", None), ("ENG-\u0664", None), ("ENG-12345678901234567", None),
+    ("ENG 4", None), ("", None), ("E" * 100_000, None), ("E" * 100_000 + "-4", "E" * 100_000),
+])
+def test_linear_issue_team_reads_only_a_team_key_and_issue_number(identifier, team):
+    assert linear_issue_team(identifier) == team
 
 
 @pytest.mark.parametrize("team,id,actual_team,actual_id,allow", [
