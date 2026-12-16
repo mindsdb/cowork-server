@@ -8,7 +8,15 @@ from pydantic import AwareDatetime, BaseModel
 from sqlalchemy import delete, insert
 from sqlmodel import Session, col, select
 
-from cowork.factory.library import LibraryError, change_read_state, move_to_trash, publish_pending_page, take_out_of_trash
+from cowork.factory.library import (
+    LibraryError,
+    LibraryRoots,
+    change_read_state,
+    library_roots,
+    move_to_trash,
+    publish_pending_page,
+    take_out_of_trash,
+)
 from cowork.factory.library_action_contracts import LibraryActionRequest, LibraryActionResult
 from cowork.factory.library_contracts import reminder_timestamp
 from cowork.factory.library_watcher import refresh_watch_targets
@@ -118,13 +126,13 @@ def apply_action(*, db_uri: str, owner: str, request: LibraryActionRequest) -> L
 
 
 def _undo(
-    *, session: Session, db_uri: str, page: LibraryPageRow, change: _PageChange, receipt: LibraryActionReceipt,
-    now: datetime,
+    *, session: Session, db_uri: str, roots: LibraryRoots, page: LibraryPageRow, change: _PageChange,
+    receipt: LibraryActionReceipt, now: datetime,
 ) -> bool:
     if receipt.action == "trash":
         if page.trashed_at != receipt.created_at:
             return False
-        take_out_of_trash(session=session, db_uri=db_uri, page=page)
+        take_out_of_trash(session=session, db_uri=db_uri, roots=roots, page=page)
         return True
     if page.trashed_at is not None:
         return False
@@ -170,11 +178,13 @@ def undo_action(*, db_uri: str, owner: str, project: str, action_id: UUID) -> Li
             return LibraryActionResult(action_id=action_id, changed_page_ids=receipt.undone_page_ids)
         changes = [_PageChange.model_validate(stored) for stored in receipt.changes]
         pages = _selected_pages(session=session, owner=owner, project=project, ids=[change.page_id for change in changes])
+        # The Library folders, read once for every page an Undo of an Archive lists again.
+        roots = library_roots(session=session, db_uri=db_uri)
         restored = []
         for change in changes:
             page = pages.get(change.page_id)
             if page is not None and _undo(
-                session=session, db_uri=db_uri, page=page, change=change, receipt=receipt, now=now,
+                session=session, db_uri=db_uri, roots=roots, page=page, change=change, receipt=receipt, now=now,
             ):
                 restored.append(page.page_id)
                 if receipt.action == "trash" and page.pending_version is not None:

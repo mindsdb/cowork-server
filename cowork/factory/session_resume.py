@@ -100,6 +100,8 @@ class ResumeConfirm(BaseModel):
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
     replacement_ask_id: str | None = Field(default=None, min_length=1, max_length=255)
     coordinator_prompt: str | None = Field(default=None, min_length=1)
+    # Only the review dialog shows the cards in this exact preview revision.
+    reviewed: bool = False
     edits: list[ResumeEdit] = Field(default_factory=list, max_length=2)
     missing_transcript: bool = False
 
@@ -456,8 +458,11 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
         for target in (before.agent, before.coordinator):
             # A Resume that tells the agent to continue from the card the window showed is the person's word on the
             # card's text. One that sends "continue" leaves the card as it is, since the agent's conversation went
-            # on past it, and so does a card the person edited above.
-            if target is None or target.note is None or target.note.page_id in edited or target.input == "continue":
+            # on past it, and so does a card the person edited above. A coordinator's restart with the person's own
+            # prompt sends that prompt rather than the card's line, and the panel never draws the card's text, so
+            # it leaves the card as it is too.
+            if (target is None or target.note is None or target.note.page_id in edited or target.input == "continue"
+                    or not request.reviewed or request.coordinator_prompt is not None):
                 continue
             page = library.owned_page(session=session, owner_user_id=owner, page_id=target.note.page_id)
             if library.confirm_shown_text_in_transaction(

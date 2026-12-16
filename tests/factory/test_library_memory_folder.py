@@ -45,7 +45,13 @@ from cowork.factory import standards
 from cowork.factory.contract import PROCESS_QUARANTINE_BUCKET_ENV
 from cowork.factory.library_folder import list_library_folders_at_start
 from cowork.factory.models import FactoryHostedTab, MemoryFolderRow
-from cowork.factory.standards import MemoryFolderRefused, effective_memory_folder, memory_folders, set_memory_folder
+from cowork.factory.standards import (
+    MemoryFolderRefused,
+    desktop_library_folders,
+    effective_memory_folder,
+    memory_folders,
+    set_memory_folder,
+)
 from cowork.factory.standards_contract import FACTORY_MEMORY_FOLDER_PATH, MemoryFolders
 from cowork.factory.write_path import write_transaction
 from cowork.models.project import Project
@@ -101,6 +107,12 @@ def _remember(api: TestClient, folder: Path, *, project_id: str | None = None):
 def _memory(api: TestClient, *, project_id: str | None = None) -> dict:
     params = {} if project_id is None else {"project_id": project_id}
     return api.get(FACTORY_MEMORY_FOLDER_PATH, params=params).json()
+
+
+def _launch_memory_folder(*, db_uri: str, project_id: str) -> str | None:
+    """The memory folder a launch in ``project_id`` takes, checked with the Library folders a go reads once."""
+    library_folders = desktop_library_folders(db_uri=db_uri)
+    return effective_memory_folder(db_uri=db_uri, owner=OWNER, project_id=project_id, library_folders=library_folders)
 
 
 def _library_folder(api: TestClient, *, project_id: str) -> str | None:
@@ -496,7 +508,7 @@ def test_a_memory_folder_stored_over_a_library_folder_is_ignored_at_launch(
         session.add(MemoryFolderRow(owner_user_id=OWNER, project_key="", path=str(memory)))
 
     with caplog.at_level(logging.WARNING, logger=standards.__name__):
-        assert effective_memory_folder(db_uri=factory_home.db_uri, owner=OWNER, project_id=project) is None
+        assert _launch_memory_folder(db_uri=factory_home.db_uri, project_id=project) is None
 
     reasons = [record.reason for record in caplog.records
                if record.name == standards.__name__ and record.levelno == logging.WARNING]
@@ -504,13 +516,13 @@ def test_a_memory_folder_stored_over_a_library_folder_is_ignored_at_launch(
     assert _memory(folder_api, project_id=project) == {"default": str(memory), "project": None, "effective": None}
 
 
-# --- Every store on this desktop ---------------------------------------------
+# --- Every store of this build -----------------------------------------------
 
 #: The logger of ``cowork.factory.other_stores``, which reads the other stores' folders.
 OTHER_STORES_LOGGER = "cowork.factory.other_stores"
 #: The quarantine bucket the desktop process that spawned this sidecar makes, which that process can serve again.
 LIVE_BUCKET = "_unresolved-0a1b2c3d"
-#: Where another store this desktop serves sits, from the Cowork home.
+#: Where another of this build's stores sits, from the Cowork home.
 OTHER_STORES = [
     pytest.param("orgs/work", id="another-organizations-store"),
     pytest.param("accounts/second", id="another-accounts-root"),
@@ -549,7 +561,7 @@ def test_a_save_refuses_a_folder_over_a_memory_folder_another_store_on_this_desk
     memory = notes / "claude-memory"
     there = other_store(factory_home.home / store)
     set_memory_folder(db_uri=there, owner=OWNER, project_id=None, path=str(memory))
-    assert effective_memory_folder(db_uri=there, owner=OWNER, project_id=str(uuid4())) == str(memory)
+    assert _launch_memory_folder(db_uri=there, project_id=str(uuid4())) == str(memory)
 
     refused = _save(folder_api, project_id=project, folder=notes)
 
@@ -683,7 +695,7 @@ def test_a_memory_folder_another_store_kept_over_a_library_folder_here_is_ignore
         session.add(MemoryFolderRow(owner_user_id=OWNER, project_key="", path=str(notes / "claude-memory")))
 
     with caplog.at_level(logging.WARNING, logger=standards.__name__):
-        assert effective_memory_folder(db_uri=there, owner=OWNER, project_id=str(uuid4())) is None
+        assert _launch_memory_folder(db_uri=there, project_id=str(uuid4())) is None
 
     reasons = [record.reason for record in caplog.records
                if record.name == standards.__name__ and record.levelno == logging.WARNING]

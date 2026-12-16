@@ -27,7 +27,6 @@ from cowork.common.paths import (
     dir_atomic_write,
     dir_lstat,
     dir_rmdir,
-    dir_scandir,
     dir_unlink,
     dir_unlink_staged_links,
     dir_utime,
@@ -59,6 +58,7 @@ from cowork.factory.library_contracts import (
     PageVersion,
     PageVersionDetail,
     PageWriteResult,
+    created_page_id,
     description_markdown,
     initial_path,
     one_line_summary,
@@ -331,10 +331,14 @@ def delete_work_item_note_in_transaction(
     *, session: Session, page: LibraryPageRow, marked: "SetAsideMarker | None",
 ) -> None:
     """Delete a work item's note for good with its work item, in the caller's write: its file, its versions, its row
-    and each of its blobs that no other version names. In a project's own Library folder the file goes only while
-    it holds a stored version, checked on the very file under ``marked``, the hidden name
-    ``mark_the_note_move`` recorded in a write before; a file it keeps raises ``PageFileKept`` (``delete_page``). A
-    file the delete can't remove refuses with ``page_file_unwritable``, and the caller's write keeps every row."""
+    and each of its blobs that no other version names (``delete_page``). In a project's own Library folder, the file
+    of a note Cowork made there (``file_origin`` ``cowork``) goes only while it holds a version Cowork wrote, checked on
+    the very file under ``marked``, the hidden name ``settle_and_mark_in_transaction`` recorded in a write before; a file it
+    keeps, or can't reach as the folder is away, raises ``PageFileKept``. A note whose file is the person's
+    (``file_origin`` ``folder``), one whose file the folder's Save found at its path, keeps its file byte for byte,
+    also while the folder is away, and the same write records its path in ``library_unlisted_files``, so no listing
+    lists it. A file the delete can't remove refuses with ``page_file_unwritable``, and the caller's write keeps
+    every row."""
     from cowork.factory.library_purge import delete_page
 
     try:
@@ -397,7 +401,11 @@ def _with_log_entry(*, body: str, entry: str, stamp: str, under: str) -> str:
     """``body`` with ``entry`` added as a log's newest entry, ``**stamp** · entry``
     and a blank line, so the entries read newest first. It goes right under
     the first line that is exactly ``under``, a line the sidecar writes, with
-    one blank line between them. A person's own log.md may have no such line,
+    one blank line between them, outside a leading YAML front matter block and
+    fenced code blocks (``heading_line``), as ``title_line`` reads a title, so
+    a ``# Log`` comment in a person's shell snippet never takes it. A page
+    saved with CRLF line ends gets the entry and its blank lines with CRLF
+    too. A person's own log.md may have no such line,
     and a person may take it out of a page, so with none it goes under the
     page's title line (``title_line``) when that line opens the page, with
     nothing but blank lines and a leading YAML front matter block above it.
@@ -406,17 +414,20 @@ def _with_log_entry(*, body: str, entry: str, stamp: str, under: str) -> str:
     ``# `` heading, such as an ``# Archive`` section of older entries, never
     takes the newest one. A byte order mark an editor put first stays first.
     ``entry`` is one line, so nothing in it is a line of the page on its own."""
-    from cowork.factory.library_folder import front_matter_end, title_line
+    from cowork.factory.library_folder import front_matter_end, heading_line, title_line
 
-    block = f"**{stamp}** · {entry}\n\n"
+    # A page saved with CRLF line ends gets CRLF lines too.
+    newline = "\r\n" if "\r\n" in body else "\n"
+    block = f"**{stamp}** · {entry}{newline}{newline}"
     bom = "\ufeff" if body.startswith("\ufeff") else ""
     body = body.removeprefix(bom)
     lines = body.split("\n")
     plain = [line.removesuffix("\r") for line in lines]
     end = front_matter_end(lines=plain)
     title = title_line(lines=plain)
-    if under in plain:
-        anchor = plain.index(under)
+    heading = heading_line(lines=plain, heading=under)
+    if heading is not None:
+        anchor = heading
     elif title is not None and not any(line.strip() for line in plain[end:title]):
         anchor = title
     else:
@@ -427,7 +438,11 @@ def _with_log_entry(*, body: str, entry: str, stamp: str, under: str) -> str:
     # The blank line under the heading stays one blank line.
     if len(rest) > 1 and rest[0].removesuffix("\r") == "":
         rest = rest[1:]
-    return bom + "\n".join(lines[:anchor + 1]) + "\n\n" + block + "\n".join(rest)
+    above = "\n".join(lines[:anchor + 1])
+    if newline == "\r\n":
+        # The split at "\n" leaves the anchor line's "\r", which the first newline below gives back.
+        above = above.removesuffix("\r")
+    return bom + above + newline + newline + block + "\n".join(rest)
 
 
 #: The largest integer SQLite stores, so no stored version number is larger.
@@ -712,13 +727,32 @@ def _location(*, session: Session, page: LibraryPageRow) -> PageLocation:
     return page_location(roots=library_roots(session=session, db_uri=str(session.get_bind().url)), page=page)
 
 
-def _placed_pages(
-    *, roots: LibraryRoots, pages: Iterable[LibraryPageRow], event: str,
-) -> list[tuple[LibraryPageRow, PageLocation]]:
+def warn_unplaced(*, event: str, count: int, join: str | None = None) -> None:
+    """One warning for the ``count`` pages whose stored path no Library
+    folder holds, such as the pages of a deleted project that had its own
+    Library folder. ``event`` names the walk or join that left them out, and a
+    tray send join also names itself in ``join``. The JSON log keeps
+    ``event``, ``count`` and ``join`` (``EVENT_FIELDS`` in
+    ``cowork.common.structured_logging``)."""
+    extra: dict[str, str | int] = {"event": event, "count": count}
+    if join is not None:
+        extra["join"] = join
+    logger.warning("Left out Library pages whose stored path no Library folder holds", extra=extra)
+
+
+class PlacedPages(NamedTuple):
+    """Each page with where its file lives, and the number of pages left out
+    because no Library folder holds their stored path."""
+
+    placed: list[tuple[LibraryPageRow, PageLocation]]
+    unplaced: int
+
+
+def _place_pages(*, roots: LibraryRoots, pages: Iterable[LibraryPageRow]) -> PlacedPages:
     """Each page with where its file lives. A page whose stored path its
     folder can't hold, such as one of a deleted project that had its own
-    Library folder, is left out with one warning for all of them, so it never
-    stops a walk over the other pages."""
+    Library folder, is left out and counted, so it never stops a walk over
+    the other pages."""
     placed = []
     unplaced = 0
     for page in pages:
@@ -726,12 +760,18 @@ def _placed_pages(
             placed.append((page, page_location(roots=roots, page=page)))
         except PageLocationError:
             unplaced += 1
-    if unplaced:
-        logger.warning(
-            "Left out Library pages whose stored path no Library folder holds",
-            extra={"event": event, "unplaced_pages": unplaced},
-        )
-    return placed
+    return PlacedPages(placed=placed, unplaced=unplaced)
+
+
+def _placed_pages(
+    *, roots: LibraryRoots, pages: Iterable[LibraryPageRow], event: str,
+) -> list[tuple[LibraryPageRow, PageLocation]]:
+    """Each page with where its file lives (``_place_pages``), with one
+    warning for all the pages left out (``warn_unplaced``)."""
+    placement = _place_pages(roots=roots, pages=pages)
+    if placement.unplaced:
+        warn_unplaced(event=event, count=placement.unplaced)
+    return placement.placed
 
 
 class WatchedFolder(NamedTuple):
@@ -761,6 +801,9 @@ class WatchTargets(NamedTuple):
     pages: dict[Path, WatchedPage]
     #: The Library folders the pages were placed by.
     roots: LibraryRoots
+    #: The listed pages left out because no Library folder holds their
+    #: stored path, which the watcher warns of (``warn_unplaced``).
+    unplaced: int
 
 
 def page_watch_targets(*, db_uri: str) -> WatchTargets:
@@ -768,7 +811,8 @@ def page_watch_targets(*, db_uri: str) -> WatchTargets:
     with read_transaction(db_uri=db_uri) as session:
         roots = library_roots(session=session, db_uri=db_uri)
         pages = session.exec(select(LibraryPageRow).where(listed())).all()
-        return WatchTargets(roots=roots, pages={
+        placement = _place_pages(roots=roots, pages=pages)
+        return WatchTargets(roots=roots, unplaced=placement.unplaced, pages={
             location.path(): WatchedPage(
                 page_id=page.page_id, project_id=page.project_id,
                 # A stored path is relative to its project's Library folder.
@@ -777,7 +821,7 @@ def page_watch_targets(*, db_uri: str) -> WatchTargets:
                     relative=PurePosixPath(page.path).parent.as_posix(),
                 ),
             )
-            for page, location in _placed_pages(roots=roots, pages=pages, event="factory_library_watch_unplaced")
+            for page, location in placement.placed
         })
 
 
@@ -825,29 +869,40 @@ def _published_mode(*, folder: PinnedDir, location: PageLocation) -> int | None:
 
 def _publish_file(
     *, location: PageLocation, body: bytes, create_only: bool = False,
-    before_replace: Callable[[], None] | None = None, modified_ns: int | None = None,
-) -> None:
+    may_replace: Callable[[PinnedDir, str], bool] | None = None, modified_ns: int | None = None,
+) -> tuple[int, int, int, int, int] | None:
     """Write ``body`` to the page's file through a temporary copy's rename.
     With ``create_only``, a name that is there by the rename raises
-    ``FileExistsError`` and stays as it is. ``before_replace`` runs right
-    before the rename (``dir_atomic_write``). With ``modified_ns``, the file
-    then takes that access and modification time through the same pinned
-    folder, following no link. A volume that refuses the time keeps the
-    file with the time of its write, and logs a warning."""
+    ``FileExistsError`` and stays as it is. ``may_replace`` checks the file
+    right before the rename, and again after it where the volume swaps the
+    two names in one step (``dir_atomic_write``). In a project's own Library
+    folder, the file keeps the permission bits (``_published_mode``), the
+    extended attributes and, on macOS, the access control list of the file
+    it replaces, such as a Finder tag, while a second hard link to that file
+    keeps its old bytes. With ``modified_ns``, the file then takes that
+    access and modification time through the same pinned folder, following
+    no link. A volume that refuses the time keeps the file with the time of
+    its write, and logs a warning. Returns the ``file_identity`` of the file
+    the name then holds, or None when the name can't be looked at then, as
+    once the person removes the file right after the write: the write
+    landed, so the publish still counts."""
     with _page_folder(folder=location.folder, create=True) as folder:
         dir_atomic_write(
             folder, location.name, content=body, mode=_published_mode(folder=folder, location=location),
-            create_only=create_only, before_replace=before_replace,
+            create_only=create_only, may_replace=may_replace, keep_attributes=location.folder.picked,
         )
-        if modified_ns is None:
-            return
+        if modified_ns is not None:
+            try:
+                dir_utime(folder, location.name, ns=(modified_ns, modified_ns))
+            except OSError as error:
+                logger.warning(
+                    "Could not give a Library page's file its modification time",
+                    extra={"event": "factory_library_file_time_unkept", "error_class": type(error).__name__},
+                )
         try:
-            dir_utime(folder, location.name, ns=(modified_ns, modified_ns))
-        except OSError as error:
-            logger.warning(
-                "Could not give a Library page's file its modification time",
-                extra={"event": "factory_library_file_time_unkept", "error_class": type(error).__name__},
-            )
+            return file_identity(dir_lstat(folder, location.name))
+        except OSError:
+            return None
 
 
 _ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
@@ -958,22 +1013,53 @@ def _written_by_cowork(*, session: Session, page: LibraryPageRow, body: bytes, a
     return session.exec(stored.limit(1)).first() is not None
 
 
-def _still_written_by_cowork(
-    *, session: Session, location: PageLocation, page: LibraryPageRow, any_version: bool = False,
-) -> Callable[[], None]:
-    """A ``before_replace`` for a publish over a file the check found
-    holding a body Cowork wrote: read the file again right before the rename,
-    and raise ``FileExistsError`` unless it still holds one
-    (``_written_by_cowork``), so an editor's save that lands after the check
-    stays where it is."""
-    def check() -> None:
-        read = _read_page_file(location=location)
-        if not isinstance(read, bytes) or not _written_by_cowork(
-            session=session, page=page, body=read, any_version=any_version,
-        ):
-            raise FileExistsError(errno.EEXIST, "The Library page's file changed before its publish")
+def _holds_the_head(*, session: Session, location: PageLocation, page: LibraryPageRow) -> bool:
+    """Whether the page's file holds its head, byte for byte. A file that
+    can't be read raises ``OSError``."""
+    read = _read_page_file(location=location)
+    return isinstance(read, bytes) and hashlib.sha256(read).hexdigest() == _head_sha256(session=session, page=page)
 
-    return check
+
+def _holds_bytes_that(*, folder: PinnedDir, name: str, check: Callable[[bytes], bool]) -> bool:
+    """Whether ``name`` in the pinned folder is a regular file, read whole
+    and unchanged through the folder following no link (``_whole_file``),
+    whose bytes pass ``check``. A name no entry has, a link, a folder and a
+    file over the size limit pass nothing. Any other error raises."""
+    from cowork.factory.library_purge import _whole_file
+
+    try:
+        body = _whole_file(folder=folder, name=name)
+    except FileNotFoundError:
+        return False
+    return body is not None and check(body)
+
+
+def _still_written_by_cowork(
+    *, session: Session, page: LibraryPageRow, any_version: bool = False,
+) -> Callable[[PinnedDir, str], bool]:
+    """A ``may_replace`` for a publish over a file the check found holding a
+    body Cowork wrote: whether the file still holds one
+    (``_written_by_cowork``), read through the folder the publish writes
+    in. ``dir_atomic_write`` runs it right before the rename and, where the
+    volume swaps two names in one step, again on the swapped-out file, which
+    it swaps back unless it still holds one. So an editor's save that lands
+    after the check under the writer lock stays at the page's path, and the
+    publish raises ``FileExistsError``. A save that takes the path between
+    the swap and the swap back stays beside it under a kept name. Two saves
+    are still replaced: on any volume, an in-place write through a
+    descriptor the editor opened before Cowork's last read of the file and
+    wrote after it, and on a volume that can't swap, such as exFAT, a
+    network volume or any Windows volume, one that lands between this read
+    and the rename. A crash between the swap and the read after it leaves
+    the file the swap took out under the copy's hidden name, so a save that
+    landed after the first read gets a kept name on startup or Delete
+    (``_settle_staged_copy``)."""
+    def still(folder: PinnedDir, name: str) -> bool:
+        return _holds_bytes_that(folder=folder, name=name, check=lambda body: _written_by_cowork(
+            session=session, page=page, body=body, any_version=any_version,
+        ))
+
+    return still
 
 
 OutsideCheck = Literal["unchanged", "kept", "missing", "link", "too_large", "not_text", "pending"]
@@ -1003,10 +1089,29 @@ def _log_not_text(*, page_id: str) -> None:
     )
 
 
+def _log_outside_edit(*, page_id: str, version: int) -> None:
+    logger.info(
+        "Kept an outside edit of a Library page as a version",
+        extra={"event": "factory_library_outside_edit", "page_id": page_id, "version": version},
+    )
+
+
 def _capture_outside_edit(*, session: Session, location: PageLocation, page: LibraryPageRow, at: datetime,
                           snapshot: NamedFileSnapshot | None = None) -> OutsideCheck:
     """Keep the page's file as an ``external`` version when it holds a body
-    Cowork didn't write there. The project's one working session, when one
+    Cowork didn't write there (``_keep_outside_edit``), and log the kept
+    version."""
+    outside = _keep_outside_edit(session=session, location=location, page=page, at=at, snapshot=snapshot)
+    if outside == "kept":
+        _log_outside_edit(page_id=page.page_id, version=page.head_version)
+    return outside
+
+
+def _keep_outside_edit(*, session: Session, location: PageLocation, page: LibraryPageRow, at: datetime,
+                       snapshot: NamedFileSnapshot | None = None) -> OutsideCheck:
+    """Keep the page's file as an ``external`` version when it holds a body
+    Cowork didn't write there, and log nothing, for a caller whose write may
+    still roll the version back. The project's one working session, when one
     works, is the suspected writer the version names. The edit kept at
     ``at`` answers a read send on the page only when the send's reading turn
     ran then and holds its recipient's own Edit, Write or MultiEdit step on
@@ -1035,10 +1140,6 @@ def _capture_outside_edit(*, session: Session, location: PageLocation, page: Lib
     # would.
     answer_sends_with_outside_edit(
         session=session, page=page, file=location.path(), version=page.head_version, edited_at=at,
-    )
-    logger.info(
-        "Kept an outside edit of a Library page as a version",
-        extra={"event": "factory_library_outside_edit", "page_id": page.page_id, "version": page.head_version},
     )
     return "kept"
 
@@ -1086,21 +1187,34 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
 
     The file is read under the same lock first, and the rename replaces only a
     missing file or one that holds a stored version's body. A missing file is
-    written only where no name is by the rename (``create_only``), and a file
-    that held a stored version is read again right before the rename
-    (``_still_written_by_cowork``). A file that lands or changes after the
-    check so stays as it is: the publish raises ``FileExistsError``, the
-    marker stays, and the next check keeps the file as an ``external``
-    version. An edit there is kept as an ``external`` version on top of the
-    pending head, and the file keeps it. A file over the size limit, one that
-    isn't valid UTF-8, or one that can't be read (which raises ``OSError``),
-    holds what Cowork can't keep, so it stays with the marker, and the page's
-    next save refuses. Restore file replaces it on the user's word. An archived
-    page keeps its marker and its file untouched until
+    written only where no name is by the rename (``create_only``), so a file
+    that lands meanwhile stays. A file that held a stored version is read
+    again right before the rename, and, where the volume swaps two names in
+    one step, once more after the swap, on the very file the swap took out
+    (``_still_written_by_cowork``). A save an editor makes before that second
+    read stays: the publish raises ``FileExistsError``, the marker stays, and
+    the next check keeps the file as an ``external`` version. A save that
+    takes the path between the swap and the swap back stays beside the file
+    under a kept name (``dir_atomic_write``). Two saves are still replaced,
+    and no version holds them: on any volume, an in-place write through a
+    descriptor the editor opened before Cowork's last read of the file and
+    wrote after it, and on a volume that can't swap, such as exFAT, a network
+    volume or any Windows volume, one that lands between the read and the
+    rename. A crash between the swap and the read after it leaves the file
+    the swap took out under the copy's hidden name, where a save that landed
+    after the first read gets a kept name at the next startup. An edit made before the check is kept as an ``external`` version
+    on top of the pending head, and the file keeps it. A file over the size
+    limit, one that isn't valid UTF-8, or one that can't be read (which raises
+    ``OSError``), holds what Cowork can't keep, so it stays with the marker,
+    and the page's next save refuses. Restore file replaces it on the user's
+    word. An archived page keeps its marker and its file untouched until
     ``restore_trashed_page`` publishes it. The page's Library folder is read
     under the same lock. A file published into a project's own Library
     folder gets the pasted images its head links copied there too
-    (``_copy_linked_images``).
+    (``_copy_linked_images``). The person's file (``file_origin``
+    ``folder``) that already holds the head, byte for byte, is never
+    replaced: the marker clears and the file keeps its inode, its bits and
+    its time.
     """
     page = session.get(LibraryPageRow, page_id)
     if page is None or page.pending_version is None or page.trashed_at is not None:
@@ -1108,18 +1222,20 @@ def _publish_pending_page(*, session: Session, db_uri: str, page_id: str, at: da
     from cowork.factory.library_watcher import refresh_watch_targets
 
     location = _location(session=session, page=page)
-    outside = _capture_outside_edit(session=session, location=location, page=page, at=at)
+    # A stale marker needs the linked images, but no rename over the person's file.
+    current = page.file_origin == "folder" and _holds_the_head(location=location, page=page, session=session)
+    outside = "unchanged" if current else _capture_outside_edit(session=session, location=location, page=page, at=at)
     if outside in ("missing", "unchanged"):
-        _publish_file(
-            location=location, body=_head_body(session=session, page=page), create_only=outside == "missing",
-            before_replace=(
-                None if outside == "missing" else _still_written_by_cowork(session=session, location=location, page=page)
-            ),
-        )
+        head = _head_body(session=session, page=page)
+        if not current:
+            _publish_file(
+                location=location, body=head, create_only=outside == "missing",
+                may_replace=None if outside == "missing" else _still_written_by_cowork(session=session, page=page),
+            )
         page.pending_version = None
         own = location.folder.picked_folder()
         if own is not None:
-            _copy_linked_images(session=session, page=page, store=store_library_folder(db_uri=db_uri), own=own)
+            _copy_linked_images(page=page, body=head, store=store_library_folder(db_uri=db_uri), own=own)
     elif outside == "too_large":
         logger.warning(
             "A Library page file is over the size limit, so its pending write waits",
@@ -1243,16 +1359,73 @@ class _PageHead(NamedTuple):
     sha256: str
 
 
+def _changed_files(*, folder: LibraryFolder, heads: Sequence[_PageHead]) -> list[_PageHead]:
+    """Of ``heads``, each a page whose file is in ``folder``, those whose
+    file holds other bytes than its head, read whole with no lock through
+    the folder opened once, following no link (``_whole_file``), so a start
+    opens each folder on the way to many files once rather than once per
+    file. A file that changed while it was read, as one an editor or a sync
+    is writing, counts as changed too, so the check under the writer reads
+    it again, as it reads any changed file. A folder or a file that isn't
+    there, a link, a file over the size limit and anything but a regular
+    file holds no edit to keep. A file or a folder that can't be read is
+    logged for each of its pages and left out."""
+    changed = []
+    try:
+        with _page_folder(folder=folder, create=False) as pinned:
+            for head in heads:
+                try:
+                    differs = _differs_from_head(folder=pinned, head=head)
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    _log_start_check_failure(page_id=head.page_id, error=error)
+                    continue
+                if differs:
+                    changed.append(head)
+    except OSError as error:
+        if error.errno not in (*_ABSENT_ERRNOS, errno.ELOOP):
+            for head in heads:
+                _log_start_check_failure(page_id=head.page_id, error=error)
+    return changed
+
+
+def _differs_from_head(*, folder: PinnedDir, head: _PageHead) -> bool:
+    """Whether the page's file in the pinned folder holds other bytes than
+    its head, read whole and unchanged following no link (``_whole_file``),
+    or is a regular file within the size limit that changed while it was
+    read. A link, a folder and a file over the limit answer False. A name no
+    entry has raises FileNotFoundError, and any other error raises too."""
+    from cowork.factory.library_purge import _whole_file
+
+    body = _whole_file(folder=folder, name=head.location.name)
+    if body is not None:
+        return hashlib.sha256(body).hexdigest() != head.sha256
+    # A link, a folder, a file over the size limit, or a regular file that changed while it was read: only that
+    # last one is a regular file within the limit now.
+    info = dir_lstat(folder, head.location.name)
+    return stat.S_ISREG(info.st_mode) and info.st_size <= LIBRARY_MAX_BODY_BYTES
+
+
+def _log_start_check_failure(*, page_id: str, error: OSError) -> None:
+    logger.warning(
+        "Could not check a Library page file at start",
+        extra={"event": "factory_library_start_check", "page_id": page_id, "error_class": type(error).__name__},
+    )
+
+
 def capture_outside_edits(*, db_uri: str) -> None:
     """At start, after ``recover_pending_pages``: keep each page file that
     changed while the sidecar was down as an ``external`` version.
 
     Each file is hashed against its head with no lock first, as
-    ``check_page_file`` does, and the writer is taken only for a file that
-    differs. A file that can't be read is logged and skipped. When another
-    process holds the writer, the check logs once with the count of pages it
-    left unchecked and stops, so a busy store never holds up the start. Each
-    page skipped or left is checked again at its next open, read or save.
+    ``check_page_file`` does, through its folder, which is opened once for
+    all the files in it (``_changed_files``), and the writer is taken only
+    for a file that differs or changed while it was read. A file that can't
+    be read is logged and skipped. When another process holds the writer,
+    the check logs once with the count of pages it left unchecked and stops,
+    so a busy store never holds up the start. Each page skipped or left is
+    checked again at its next open, read or save.
     """
     with startup_sessions(db_uri=db_uri) as (reader, writer):
         with reader.begin():
@@ -1267,35 +1440,36 @@ def capture_outside_edits(*, db_uri: str) -> None:
                 .order_by(LibraryPageRow.page_id)
             ).all()
             head_sha256 = {page.page_id: sha256 for page, sha256 in rows}
-            heads = [
-                _PageHead(page_id=page.page_id, location=location, sha256=head_sha256[page.page_id])
-                for page, location in _placed_pages(
-                    roots=roots, pages=(page for page, _ in rows), event="factory_library_start_check_unplaced",
+            folders: dict[LibraryFolder, list[_PageHead]] = {}
+            for page, location in _placed_pages(
+                roots=roots, pages=(page for page, _ in rows), event="factory_library_start_check_unplaced",
+            ):
+                folders.setdefault(location.folder, []).append(
+                    _PageHead(page_id=page.page_id, location=location, sha256=head_sha256[page.page_id]),
                 )
-            ]
-        for index, head in enumerate(heads):
-            try:
-                read = _read_page_file(location=head.location)
-                if isinstance(read, bytes) and hashlib.sha256(read).hexdigest() != head.sha256:
+        unchecked = sum(len(heads) for heads in folders.values())
+        for folder, heads in folders.items():
+            changed = _changed_files(folder=folder, heads=heads)
+            unchecked -= len(heads) - len(changed)
+            for head in changed:
+                try:
                     with writer.begin():
                         page = writer.get(LibraryPageRow, head.page_id)
                         if page is not None and page.trashed_at is None:
                             _capture_outside_edit(
                                 session=writer, location=head.location, page=page, at=datetime.now(UTC),
                             )
-            except OSError as error:
-                logger.warning(
-                    "Could not check a Library page file at start",
-                    extra={"event": "factory_library_start_check", "page_id": head.page_id, "error_class": type(error).__name__},
-                )
-            except OperationalError as error:
-                if not _sqlite_busy(error=error):
-                    raise
-                logger.warning(
-                    "Stopped the Library start check because another process holds the writer",
-                    extra={"event": "factory_library_start_check_busy", "unchecked_pages": len(heads) - index},
-                )
-                return
+                except OSError as error:
+                    _log_start_check_failure(page_id=head.page_id, error=error)
+                except OperationalError as error:
+                    if not _sqlite_busy(error=error):
+                        raise
+                    logger.warning(
+                        "Stopped the Library start check because another process holds the writer",
+                        extra={"event": "factory_library_start_check_busy", "unchecked_pages": unchecked},
+                    )
+                    return
+                unchecked -= 1
 
 
 def check_page_file(*, db_uri: str, page_id: str, notify: bool = True) -> OutsideCheck:
@@ -1559,6 +1733,24 @@ def _launch_name(
 _COORDINATOR_KINDS = frozenset(PROJECT_NOTE_KINDS) - {"readme"}
 
 
+def _keep_persons_file_before_coordinator_save(*, session: Session, page: LibraryPageRow, at: datetime) -> None:
+    """Before the coordinator's save of the project's page, keep an edit of
+    its file as ``_keep_outside_edit_before_save`` does. While the person's
+    own file (``file_origin`` ``folder``) isn't in the folder, as after
+    their ``git rm log.md`` or while the folder's drive is away, the save
+    refuses with ``page_file_unreadable`` and writes nothing, as a save
+    refuses a page whose file no Library folder places: the coordinator
+    never writes the file back, and keeps no pending write for it either.
+    After the person removes the file, the page lists it as missing, and
+    only the person's Restore file, or their save in the window, writes it
+    again. Once a drive that was away is back, the file is there again, and
+    the coordinator's next save writes it."""
+    snapshot = _keep_outside_edit_before_save(session=session, page=page, at=at)
+    # A link and a file Cowork can't keep refused above, so a body that isn't bytes is no file at the path.
+    if page.file_origin == "folder" and not isinstance(snapshot.body, bytes):
+        raise LibraryError("page_file_unreadable")
+
+
 def _write_project_page(
     *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, harness: Harness,
     work_item_id: str | None, kind: str, markdown: str, page_id: str | None, base_version: int | None,
@@ -1575,8 +1767,22 @@ def _write_project_page(
     (``list_folder_file_in_transaction``): the save writes the file as any
     save of a page does, keeping an edit made there since as its own version
     first (``_keep_outside_edit_before_save``) and publishing over the file
-    only while a read right before the rename finds the bytes Cowork kept
-    (``publish_pending_page``), so the person's words are never lost. A
+    only while a read right before the rename, and after it on a volume that
+    swaps two names in one step, finds the bytes Cowork kept
+    (``publish_pending_page``). An edit that lands after the first check
+    stays in the file, and the next check keeps it as a version; one that
+    takes the path between the swap and the swap back stays beside the file
+    under a kept name. Two edits are still replaced: on any volume, an
+    in-place write through a descriptor the editor opened before Cowork's
+    last read of the file and wrote after it, and on a volume that can't
+    swap, such as exFAT, a network volume or any Windows volume, one that
+    lands between the last read and the rename. A crash between the swap and
+    the read after it leaves the file the swap took out under the copy's
+    hidden name, where an edit that landed after the first check gets a kept
+    name at the next startup. A tracked file can show as modified in git. While their file
+    isn't in the folder, as after their ``git rm log.md`` or while the
+    folder's drive is away, the save refuses with ``page_file_unreadable``
+    and writes nothing (``_keep_persons_file_before_coordinator_save``). A
     project with no page of that kind, as for a
     coordinator that started before Cowork made them, gets its missing pages
     in this write first, and the save lands on the new page's version 1, so
@@ -1626,7 +1832,7 @@ def _write_project_page(
         if page_id is not None and page_id != page.page_id:
             raise LibraryError("not_your_page")
         if entry is not None:
-            _keep_outside_edit_before_save(session=session, page=page, at=at)
+            _keep_persons_file_before_coordinator_save(session=session, page=page, at=at)
             base = page.head_version
             body = _encoded(markdown=_with_log_entry(
                 body=_markdown(body=_head_body(session=session, page=page)), entry=entry,
@@ -1643,7 +1849,7 @@ def _write_project_page(
             base = page.head_version if base_version is None else base_version
             if not 1 <= base <= page.head_version:
                 raise LibraryError("invalid_argument")
-            _keep_outside_edit_before_save(session=session, page=page, at=at)
+            _keep_persons_file_before_coordinator_save(session=session, page=page, at=at)
             if base < page.head_version:
                 raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
         saved = _save_version(
@@ -1925,6 +2131,19 @@ def _list_items(
     return results
 
 
+def _own_folder_is_away(*, roots: LibraryRoots, project_id: str) -> bool:
+    """Whether the project's own Library folder isn't there, as on a drive
+    the person unplugged (``_own_folder_away``). A project with no folder of
+    its own, and one whose folder row names no folder Cowork can place,
+    answer False, so its publish logs what is wrong."""
+    from cowork.factory.library_purge import _own_folder_away
+
+    try:
+        return _own_folder_away(folder=roots.project_folder(project_id=project_id))
+    except PageLocationError:
+        return False
+
+
 def list_pages(
     *, db_uri: str, owner_user_id: str, project_id: str | None = None, work_item_id: str | None = None,
     writer_session_id: str | None = None, q: str = "", kinds: Sequence[str] = (), unread_only: bool = False,
@@ -1932,7 +2151,12 @@ def list_pages(
 ) -> list[PageListItem]:
     """The owner's pages, newest first. Archived pages come back only with
     ``include_trashed``. Each listed page with no pending write says whether
-    its file is missing, so the Library can name it above the list."""
+    its file is missing, so the Library can name it above the list. Once the
+    list is read, each listed page's pending write is published, except in a
+    project whose own Library folder isn't there, as on a drive the person
+    unplugged (``_own_folder_away``): each of those publishes would take the
+    writer only to fail, at every list, so they wait for the folder, and the
+    first list, open or start after it is back publishes them."""
     with read_transaction(db_uri=db_uri) as session:
         query = _page_query(
             owner_user_id=owner_user_id, project_id=project_id, include_trashed=include_trashed,
@@ -1960,9 +2184,13 @@ def list_pages(
                 func.instr(func.casefold(cast(PageBlobRow.body, String)), needle) > 0,
             ))
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
-        # An archived page keeps its pending write until a Restore.
-        pending = [page.page_id for page, _, _ in rows if page.pending_version is not None and page.trashed_at is None]
         roots = library_roots(session=session, db_uri=db_uri)
+        # An archived page keeps its pending write until a Restore.
+        waiting = [page for page, _, _ in rows if page.pending_version is not None and page.trashed_at is None]
+        away = {project for project in {page.project_id for page in waiting} if _own_folder_is_away(
+            roots=roots, project_id=project,
+        )}
+        pending = [page.page_id for page in waiting if page.project_id not in away]
         # A pending write puts a missing file back right after this list.
         file_states = _file_states(roots=roots, pages=[page for page, _, _ in rows if page.trashed_at is None])
         from cowork.factory.library_purge import delete_keeps_files
@@ -2115,13 +2343,29 @@ def _outside_edit_in_own_folder_in_transaction(*, session: Session, page: Librar
     The store's Library folder sits in Cowork's own data folder, which no
     teammate's commit or sync writes, so an outside edit of a page there,
     such as the person's own clarification of a work item's description in
-    their editor, reads as it did."""
-    roots = library_roots(session=session, db_uri=str(session.get_bind().url))
-    if _own_library_folder(roots=roots, project_id=page.project_id) is None:
+    their editor, reads as it did, and still does after the project's
+    Library folder Save. So an outside edit counts only when Cowork kept it
+    after the Save (``FactoryProjectLibraryFolder.saved_at``), as the Save
+    keeps a last edit of a file in the store at that very time
+    (``_keep_store_file_edit``). On a page a listing made from the folder's
+    own file (``made_by_a_listing``), its version 1 is that file, which
+    counts as an outside edit whatever date the file gave it and whichever
+    writer it names (``list_folder_file_in_transaction``)."""
+    try:
+        folder = session.get(FactoryProjectLibraryFolder, UUID(page.project_id))
+    except ValueError:
+        # Only a Project's id, a UUID, names a folder row.
         return False
+    if folder is None:
+        return False
+    outside_edit = and_(
+        col(PageVersionRow.actor)["kind"].as_string() == "external", col(PageVersionRow.created_at) > folder.saved_at,
+    )
+    if made_by_a_listing(page=page):
+        outside_edit = or_(outside_edit, PageVersionRow.version == 1)
     newest = session.exec(select(PageVersionRow.version, PageVersionRow.save_id).where(
         PageVersionRow.page_id == page.page_id, PageVersionRow.version <= version,
-        or_(col(PageVersionRow.save_id).is_not(None), col(PageVersionRow.actor)["kind"].as_string() == "external"),
+        or_(col(PageVersionRow.save_id).is_not(None), outside_edit),
     ).order_by(col(PageVersionRow.version).desc()).limit(1)).first()
     # An outside edit Cowork kept never has a save_id.
     return newest is not None and newest.save_id is None
@@ -2582,16 +2826,21 @@ def move_to_trash(*, session: Session, page: LibraryPageRow, at: datetime) -> bo
     return True
 
 
-def take_out_of_trash(*, session: Session, db_uri: str, page: LibraryPageRow) -> None:
+def take_out_of_trash(*, session: Session, db_uri: str, roots: LibraryRoots, page: LibraryPageRow) -> None:
     """List the page again and open asks for its head's open questions, in
-    the caller's write, for a Restore and for an Archive's Undo alike. First,
+    the caller's write, for a Restore and for an Archive's Undo alike.
+    ``roots`` are the Library folders the caller read once in the same write
+    (``library_roots``), so an Undo of many pages reads the folder rows once,
+    and the page's head is read once, for its asks and its images. First,
     the file an earlier delete of the page left under the hidden name the
-    page's marker records gets a visible name back
+    page's marker records gets a visible name back, looked for only at the
+    path the marker records, never by a walk of the Library folder
     (``return_set_aside_files_in_transaction``), so the page reads its file
     again while the file sits where the page's file lives. One that can't,
-    as when the marker's Library folder isn't there, is logged, the marker
-    stays, the page still leaves Archived, and the sidecar's next start
-    tries again. Last, in a project with its own Library folder, the pasted
+    as when the marker's Library folder isn't there or the file isn't at
+    that path, is logged, the marker stays, the page still leaves Archived,
+    and the sidecar's next start, which walks for it, tries again. Last, in
+    a project with its own Library folder, the pasted
     images the page's head links that the folder lacks are copied there
     (``_copy_linked_images``), unless a pending write waits, whose publish
     copies them once the caller publishes it."""
@@ -2601,15 +2850,14 @@ def take_out_of_trash(*, session: Session, db_uri: str, page: LibraryPageRow) ->
         message="Could not give back a file a delete left aside", event="factory_library_restore_set_aside",
         page_id=page.page_id,
     ):
-        return_set_aside_files_in_transaction(session=session, db_uri=db_uri, page=page)
+        return_set_aside_files_in_transaction(session=session, page=page, walk=False)
     page.trashed_at = None
     session.add(page)
-    sync_page_asks_in_transaction(
-        session=session, page=page, markdown=_markdown(body=_head_body(session=session, page=page)), crossing_base=None,
-    )
-    own = _own_library_folder(roots=library_roots(session=session, db_uri=db_uri), project_id=page.project_id)
+    head = _head_body(session=session, page=page)
+    sync_page_asks_in_transaction(session=session, page=page, markdown=_markdown(body=head), crossing_base=None)
+    own = _own_library_folder(roots=roots, project_id=page.project_id)
     if own is not None and page.pending_version is None:
-        _copy_linked_images(session=session, page=page, store=store_library_folder(db_uri=db_uri), own=own)
+        _copy_linked_images(page=page, body=head, store=roots.store, own=own)
 
 
 def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
@@ -2637,7 +2885,8 @@ def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> No
     in the same write (``take_out_of_trash``)."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
-        take_out_of_trash(session=session, db_uri=db_uri, page=page)
+        roots = library_roots(session=session, db_uri=db_uri)
+        take_out_of_trash(session=session, db_uri=db_uri, roots=roots, page=page)
         pending = page.pending_version is not None
     from cowork.factory.library_watcher import refresh_watch_targets
 
@@ -2648,32 +2897,36 @@ def restore_trashed_page(*, db_uri: str, owner_user_id: str, page_id: str) -> No
         publish_pending_page(db_uri=db_uri, page_id=page_id)
 
 
-def _owned_archived_page(*, session: Session, owner_user_id: str, page_id: str) -> None:
-    """Refuse unless ``page_id`` is the owner's archived page: a listed page
-    with ``not_archived``, and any other id with ``not_found``."""
+def _owned_archived_page(*, session: Session, owner_user_id: str, page_id: str) -> LibraryPageRow:
+    """The owner's archived page ``page_id``. Refuses a page that isn't
+    archived with ``not_archived``, and any other id with ``not_found``."""
     try:
-        owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
+        return owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id, in_trash=True)
     except LibraryError:
-        # Not archived: a listed page refuses, and owned_page raises not_found for any other id.
+        # Not archived: such a page refuses, and owned_page raises not_found for any other id.
         owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         raise LibraryError("not_archived") from None
 
 
 def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str, keep_file: bool) -> None:
-    """Delete an archived page for good, in two writes. The first records
-    where the delete moves the page's file to check it, for a page Cowork
-    made in a project's own Library folder (``mark_the_move``), so a file
-    the delete sets aside always has a committed row that records it. The
-    second settles that file and removes the page's file where Cowork may,
-    its versions, its row and each of its blobs that no other version names
-    (``delete_archived_page``): a file the listing found, or one Cowork made
-    that the person changed since, stays byte for byte. A listed page
-    refuses with ``not_archived`` in either write, as after a Restore
-    between them, and a page the owner doesn't have with ``not_found``. A
-    file the delete can't remove or settle, such as one behind a link,
-    refuses with ``page_file_unwritable`` and leaves the page archived with
-    its rows, and with any marker, which the sidecar's next start, a
-    Restore or the next delete settles.
+    """Delete an archived page for good, in two writes. The first gives back
+    a file an earlier delete of the page left under the hidden name its
+    marker records, looked for only at the path the marker records, as a
+    Restore does, and then records where this delete moves the page's file
+    to check it, for a page Cowork made in a project's own Library folder
+    (``settle_and_mark_in_transaction``), so a file the delete sets aside
+    always has a committed row that records it. The second removes the
+    page's file where Cowork may, its versions, its row and each of its
+    blobs that no other version names (``delete_archived_page``): a file the
+    listing found, or one Cowork made that the person changed since, stays
+    byte for byte. A page that isn't archived refuses with ``not_archived``
+    in either write, as after a Restore between them, and a page the owner
+    doesn't have with ``not_found``. A file the delete can't remove or give
+    back, such as one behind a link, or one an earlier delete left aside
+    that isn't where its marker records it, refuses with
+    ``page_file_unwritable`` and leaves the page archived with its rows,
+    and with that marker, which the sidecar's next start settles, walking
+    the Library folder for the file.
 
     ``keep_file`` is what the window's Delete dialog said about the page's
     file (``PageListItem.delete_keeps_file``), so the delete does what it
@@ -2681,13 +2934,15 @@ def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str, keep_file:
     the delete moves nothing. Without it, a file the delete keeps anyway,
     as one the person changed after the list was read, refuses with
     ``page_file_kept``: the second write rolls back, so the page stays
-    archived with every version and its file stays as it is, and a third
-    write clears the marker the first one wrote, whose move was undone."""
+    archived with every version and its file stays as it is. After the
+    second write fails for any reason, a third write clears the marker the
+    first one wrote while no file sits under its hidden name, since its move
+    never happened or was undone (``clear_own_marker``)."""
     from cowork.factory.library_purge import (
         PageFileKept,
-        clear_own_marker_in_transaction,
+        clear_own_marker,
         delete_archived_page,
-        mark_the_move,
+        settle_and_mark_in_transaction,
     )
     from cowork.factory.library_watcher import refresh_watch_targets
 
@@ -2696,19 +2951,19 @@ def delete_archived(*, db_uri: str, owner_user_id: str, page_id: str, keep_file:
     marked = None
     try:
         with write_transaction(db_uri=db_uri) as session:
-            _owned_archived_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
-            if not keep_file:
-                marked = mark_the_move(session=session, page_id=page_id)
+            page = _owned_archived_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+            marked = settle_and_mark_in_transaction(session=session, page=page, keep_file=keep_file)
         with write_transaction(db_uri=db_uri) as session:
             _owned_archived_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
             delete_archived_page(session=session, page_id=page_id, keep_file=keep_file, marked=marked)
-    except PageFileKept:
+    except Exception as error:
         if marked is not None:
-            with write_transaction(db_uri=db_uri) as session:
-                clear_own_marker_in_transaction(session=session, page_id=page_id, marked=marked)
-        raise LibraryError("page_file_kept") from None
-    except (OSError, PageLocationError) as error:
-        raise LibraryError("page_file_unwritable") from error
+            clear_own_marker(db_uri=db_uri, page_id=page_id, marked=marked)
+        if isinstance(error, PageFileKept):
+            raise LibraryError("page_file_kept") from None
+        if isinstance(error, (OSError, PageLocationError)):
+            raise LibraryError("page_file_unwritable") from error
+        raise
     refresh_watch_targets(db_uri=db_uri)
     notifier_for(db_uri=db_uri).publish_state_change()
 
@@ -2724,9 +2979,10 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
     stays, and the call refuses with ``page_file_unwritable``. A file that
     holds the head version is left as it is, unless a pending write waits:
     then a file that holds any stored version gets the head, once a read
-    right before the rename finds it still holding one
-    (``_still_written_by_cowork``); otherwise it stays, and the call refuses
-    with ``page_file_unwritable``. A file over the
+    right before the rename, and after it on a volume that swaps two names
+    in one step, finds it still holding one (``_still_written_by_cowork``);
+    otherwise it stays, and the call refuses with ``page_file_unwritable``.
+    A file over the
     size limit, one that isn't valid UTF-8 and one that can't be read hold
     what Cowork can't keep as a version, so only ``confirmed``, the user's
     answer to the window's ask, replaces them. Without it the call refuses
@@ -2759,13 +3015,11 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
             # The window asked about another state of the file, or about none.
             raise LibraryError("file_state_changed")
         elif outside != "unchanged" or page.pending_version is not None:
+            head = _head_body(session=session, page=page)
             try:
                 _publish_file(
-                    location=location, body=_head_body(session=session, page=page), create_only=outside == "missing",
-                    before_replace=(
-                        _still_written_by_cowork(session=session, location=location, page=page)
-                        if outside == "unchanged" else None
-                    ),
+                    location=location, body=head, create_only=outside == "missing",
+                    may_replace=_still_written_by_cowork(session=session, page=page) if outside == "unchanged" else None,
                 )
             except OSError as error:
                 raise LibraryError("page_file_unwritable") from error
@@ -2773,7 +3027,7 @@ def restore_page_file(*, db_uri: str, owner_user_id: str, page_id: str, confirme
             session.add(page)
             own = location.folder.picked_folder()
             if own is not None:
-                _copy_linked_images(session=session, page=page, store=store_library_folder(db_uri=db_uri), own=own)
+                _copy_linked_images(page=page, body=head, store=store_library_folder(db_uri=db_uri), own=own)
     notifier_for(db_uri=db_uri).publish_state_change()
     if kept:
         raise LibraryError("file_changed")
@@ -2864,6 +3118,18 @@ def record_unlisted_file_in_transaction(*, session: Session, page: LibraryPageRo
     session.merge(LibraryUnlistedFile(project_id=page.project_id, path_key=page.path_key, path=page.path, unlisted_at=at))
 
 
+def made_by_a_listing(*, page: LibraryPageRow) -> bool:
+    """Whether a listing made ``page`` from a file it found in the project's
+    own Library folder (``list_folder_file_in_transaction``), which gives
+    the page that file's own path. Every page Cowork makes has the path
+    ``initial_path`` gives it, which names its own page id
+    (``created_page_id``), and no page's path ever changes, so a page Cowork
+    made whose file a Save found at its path, which then has
+    ``file_origin`` ``folder`` (``copy_pages_into_folder_in_transaction``),
+    never counts, whichever writer its version 1 names."""
+    return page.file_origin == "folder" and created_page_id(path=page.path) != page.page_id
+
+
 _CopyTarget = Literal["absent", "copied", "earlier", "taken"]
 
 
@@ -2935,26 +3201,61 @@ class _CopyWrite(NamedTuple):
     head: bytes
     #: The earlier stored version the file held before the copy replaced it, or None for a file the copy made.
     replaced: bytes | None
+    #: The file the name held once the copy's publish ended, its rename, sync and time done (``file_identity``),
+    #: or None when the name couldn't be looked at then, which no file at the name matches.
+    identity: tuple[int, int, int, int, int] | None
 
 
 def _put_back(*, write: _CopyWrite) -> None:
-    """Undo one file a copy wrote, while it still holds the head the copy
-    wrote, read again right before the unlink or the rename: remove a file
-    the copy made, and put back the earlier version a file held before the
-    copy replaced it, through the same temporary-file rename a publish
-    writes with. A file the person changed since stays as it is, and so does
-    one that can't be written; each logs a warning."""
-    def still_the_copys() -> None:
-        if _read_page_file(location=write.location) != write.head:
-            raise FileExistsError(errno.EEXIST, "The file changed after the copy wrote it")
+    """Undo one file a copy wrote, through the folder that holds it, opened
+    following no link, and log a warning for each file it leaves.
 
+    A file the copy made is checked and then unlinked by its name. The check
+    passes only while the name holds the very file the copy's publish left
+    there (``file_identity``), as a pasted image's put-back checks
+    (``_remove_copied_image``), and that file, read whole through the same
+    folder, holds the head the copy wrote (``_holds_bytes_that``). Both
+    count. The identity is taken once the publish's rename, sync and time
+    are done, so an editor's rename that lands before then is taken for the
+    copy's file, and its other bytes keep it. A file put there since with
+    the head's very bytes has another identity, and a name the publish
+    couldn't look at matches no file. One case still loses an edit: an
+    editor's rename that lands after the check's last read and before the
+    unlink is removed.
+
+    A file the copy replaced gets back the earlier version it held, through
+    the same temporary-file rename a publish writes with
+    (``dir_atomic_write``). The replace goes only while the file holds the
+    head the copy wrote, read right before the rename and, on a volume that
+    swaps two names in one step, again on the very file the swap took out,
+    which goes back unless it holds the head. The replace still loses the
+    edits ``dir_atomic_write`` names: an in-place write through a descriptor
+    the editor opened before the last read and wrote after it, and, on a
+    volume that can't swap, such as exFAT, a network volume or any Windows
+    volume, a save that lands between the read and the rename. A crash
+    between the swap and the read after it leaves the file the swap took
+    out under the copy's hidden name.
+
+    Any other file the person changed stays as it is, and so does a file
+    that can't be written."""
     try:
         if write.replaced is None:
             with _page_folder(folder=write.location.folder, create=False) as folder:
-                still_the_copys()
-                dir_unlink(folder, write.location.name)
+                name = write.location.name
+                same_file = file_identity(dir_lstat(folder, name)) == write.identity
+                holds_head = same_file and _holds_bytes_that(
+                    folder=folder, name=name, check=lambda body: body == write.head,
+                )
+                if not holds_head:
+                    raise FileExistsError(errno.EEXIST, "The file changed after the copy wrote it")
+                dir_unlink(folder, name)
         else:
-            _publish_file(location=write.location, body=write.replaced, before_replace=still_the_copys)
+            _publish_file(
+                location=write.location, body=write.replaced,
+                may_replace=lambda folder, name: _holds_bytes_that(
+                    folder=folder, name=name, check=lambda body: body == write.head,
+                ),
+            )
     except FileNotFoundError:
         pass
     except OSError as error:
@@ -3090,7 +3391,12 @@ def _copy_pasted_image(
         if _holds_the_image(target=target, pinned=pinned, name=name, image=image):
             return None
         raise LibraryError("library_folder_image_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}") from None
-    return file_identity(dir_lstat(pinned, name))
+    # A sync may have replaced the image between publication and lstat. Never record
+    # the replacement as our copy, or rollback could unlink the person's file.
+    identity = file_identity(dir_lstat(pinned, name))
+    if _image_file(folder=target, name=name) != image:
+        raise LibraryError("library_folder_image_exists", path=f"{PASTED_IMAGES_DIRNAME}/{name}")
+    return identity
 
 
 #: A pasted image's name (``IMAGE_ID``) wherever a page's text has it, as its link does.
@@ -3123,6 +3429,16 @@ def _linked_images(*, body: bytes, page_path: str) -> set[str]:
     return linked
 
 
+def linked_pasted_images(*, session: Session, pages: Sequence[LibraryPageRow]) -> set[str]:
+    """The name of each pasted image that the head of one of ``pages`` links
+    from its own path (``_linked_images``), which a Save's copy puts in
+    ``images/`` of the project's new Library folder."""
+    return set().union(*(
+        _linked_images(body=_head_body(session=session, page=page), page_path=_stored_path(page=page))
+        for page in pages
+    ))
+
+
 def _copy_pasted_images(
     *, source: LibraryFolder, target: LibraryFolder, names: Sequence[str], images: list[_ImageCopy],
     folders: list[LibraryFolder],
@@ -3153,7 +3469,11 @@ def _copy_pasted_images(
     (``CANNOT_WRITE_IMAGES_FOLDER``). An image the store's ``images/``
     doesn't hold, there or as a regular file, is left out, since a paste
     stores none through a link, and one there the sidecar may not read
-    refuses with ``LibraryError("library_folder_images_unreadable")``."""
+    refuses with ``LibraryError("library_folder_images_unreadable")``. When
+    the store holds none of ``names`` (``_stored_images``), nothing is
+    copied and no ``images/`` is made."""
+    stored = _stored_images(source=source, names=names)
+    names = [name for name in names if name in stored]
     if not names:
         return
     try:
@@ -3173,30 +3493,86 @@ def _copy_pasted_images(
         raise
 
 
-def _copy_linked_images(*, session: Session, page: LibraryPageRow, store: Path, own: Path) -> None:
+def _regular_file_sizes(*, folder: LibraryFolder, names: Iterable[str], one_name: bool = False) -> dict[str, int]:
+    """The size of each of ``names`` that ``folder`` holds as a regular file,
+    by name, from one ``lstat`` each through the folder opened once following
+    no link, with ``one_name`` only a file with no other name. A folder or a
+    name that isn't there holds none. Any other error raises."""
+    sizes: dict[str, int] = {}
+    try:
+        with _page_folder(folder=folder, create=False) as pinned:
+            for name in names:
+                try:
+                    info = dir_lstat(pinned, name)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and (info.st_nlink == 1 or not one_name):
+                    sizes[name] = info.st_size
+    except FileNotFoundError:
+        pass
+    return sizes
+
+
+def _stored_images(*, source: LibraryFolder, names: Iterable[str]) -> dict[str, int]:
+    """The size of each of ``names`` that ``source``, the project's
+    ``images/`` in the store's Library folder, holds as a regular file of at
+    most ``LIBRARY_MAX_FILE_BYTES``, by name: the only images a copy copies
+    (``_copy_pasted_image``), found with no byte read
+    (``_regular_file_sizes``). A folder or a name that isn't there, a link,
+    and a file where the folder goes hold none, since a paste stores none
+    there. A folder the sidecar may not read refuses with
+    ``LibraryError("library_folder_images_unreadable")``, as a copy of an
+    image there does, and any other error raises."""
+    try:
+        sizes = _regular_file_sizes(folder=source, names=names)
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            return {}
+        if error.errno in (errno.EACCES, errno.EPERM):
+            raise LibraryError("library_folder_images_unreadable") from error
+        raise
+    return {name: size for name, size in sizes.items() if size <= LIBRARY_MAX_FILE_BYTES}
+
+
+def _copy_linked_images(*, page: LibraryPageRow, body: bytes, store: Path, own: Path) -> None:
     """Once Cowork writes the page's file into ``own``, its project's own
     Library folder, or lists it there again from Archived, copy each pasted
-    image the page's head links (``_linked_images``) that the project's
-    ``images/`` in ``store``, the store's Library folder, holds, and that
-    the folder's ``images/`` lacks, as the Save copies them
-    (``_copy_pasted_images``). The Save copies only the images the pages'
-    heads link, so a draft saved after the Save, a version's Restore, or an
-    agent's or the coordinator's save that links an image only the store
-    holds gets it here, and its link shows it. So does a page that leaves
-    Archived, by Restore or by its Archive's Undo (``take_out_of_trash``),
-    and a page whose file Restore file writes back
-    (``restore_page_file``), for an image the folder lost since. A refusal, such as another file at the image's name, is
-    logged as ``factory_library_image_copy_refused`` and changes nothing
-    else: the page's version and its file stand, and the link shows the
-    image's alt text until the folder's entry is fixed and the page is
+    image ``body``, the page's head the caller read, links
+    (``_linked_images``) that the project's ``images/`` in ``store``, the
+    store's Library folder, holds, and that the folder's ``images/`` lacks,
+    as the Save copies them (``_copy_pasted_images``). The Save copies only
+    the images the pages' heads link, so a draft saved after the Save, a
+    version's Restore, or an agent's or the coordinator's save that links an
+    image only the store holds gets it here, and its link shows it. So does
+    a page that leaves Archived, by Restore or by its Archive's Undo
+    (``take_out_of_trash``), and a page whose file Restore file writes back
+    (``restore_page_file``), for an image the folder lost since.
+
+    Each publish runs it under the writer lock, so it first looks with no
+    byte read: an image the store doesn't hold is left out
+    (``_stored_images``), and so is one the folder's ``images/`` already
+    holds as a regular file of the image's size with no other name, as the
+    copy leaves it (``_regular_file_sizes``). A look at the folder's
+    ``images/`` that fails leaves it to the copy, which names what is wrong
+    with it. A refusal, such as another file of another size at the image's
+    name, is logged as ``factory_library_image_copy_refused`` and changes
+    nothing else: the page's version and its file stand, and the link shows
+    the image's alt text until the folder's entry is fixed and the page is
     written again."""
-    names = sorted(_linked_images(body=_head_body(session=session, page=page), page_path=_stored_path(page=page)))
+    names = sorted(_linked_images(body=body, page_path=_stored_path(page=page)))
     if not names:
         return
+    source = _store_folder(store=store, project_id=page.project_id).below(PASTED_IMAGES_DIRNAME)
+    target = _own_folder(folder=own).below(PASTED_IMAGES_DIRNAME)
     try:
+        stored = _stored_images(source=source, names=names)
+        try:
+            held = _regular_file_sizes(folder=target, names=stored, one_name=True)
+        except OSError:
+            held = {}
         _copy_pasted_images(
-            source=_store_folder(store=store, project_id=page.project_id).below(PASTED_IMAGES_DIRNAME),
-            target=_own_folder(folder=own).below(PASTED_IMAGES_DIRNAME), names=names, images=[], folders=[],
+            source=source, target=target, names=[name for name in stored if held.get(name) != stored[name]],
+            images=[], folders=[],
         )
     except (LibraryError, OSError) as error:
         logger.warning(
@@ -3207,6 +3583,13 @@ def _copy_linked_images(*, session: Session, page: LibraryPageRow, store: Path, 
                 "error_class": type(error).__name__,
             },
         )
+
+
+class _KeptEdit(NamedTuple):
+    """An edit in a page's file in the store that a copy kept as a version."""
+
+    page_id: str
+    version: int
 
 
 class FolderCopy(NamedTuple):
@@ -3220,6 +3603,16 @@ class FolderCopy(NamedTuple):
     folders: tuple[LibraryFolder, ...] = ()
     #: Each pasted image it made in ``images/``.
     images: tuple[_ImageCopy, ...] = ()
+    #: Each edit in a page's file in the store it kept as a version, which its caller's write still holds.
+    edits: tuple[_KeptEdit, ...] = ()
+
+    def log_kept_edits(self) -> None:
+        """Log each edit the copy kept as a version, once the caller's write
+        that holds those versions commits. A write that rolls back drops
+        them, and the page's next check keeps the same edit again under the
+        same version number, so the copy logs none of them itself."""
+        for edit in self.edits:
+            _log_outside_edit(page_id=edit.page_id, version=edit.version)
 
     def put_back(self) -> None:
         """Leave the folder as the copy found it, for a Save whose write
@@ -3235,30 +3628,39 @@ class FolderCopy(NamedTuple):
             _remove_made_folder(folder=folder)
 
 
-def _keep_store_file_edit(
-    *, session: Session, store: Path, page: LibraryPageRow, at: datetime,
-) -> NamedFileSnapshot | None:
+class _StoreFile(NamedTuple):
+    """A page's file in the store's Library folder, as a copy read it."""
+
+    #: What the file held and its modification time.
+    snapshot: NamedFileSnapshot
+    #: Whether the copy kept what the file held as a new version of the page.
+    kept: bool
+
+
+def _keep_store_file_edit(*, session: Session, store: Path, page: LibraryPageRow, at: datetime) -> _StoreFile | None:
     """Before a copy moves a page out of the store's Library folder, keep
     what an editor wrote to its file there as an ``external`` version
-    (``_capture_outside_edit``), since nothing reads that file after the
-    move. A file that holds what Cowork can't keep (a link, a file over the
-    size limit or not valid UTF-8, or one that can't be read) refuses with
+    (``_keep_outside_edit``), since nothing reads that file after the
+    move. The copy's caller logs the kept version once its write commits
+    (``FolderCopy.log_kept_edits``). A file that holds what Cowork can't
+    keep (a link, a file over the size limit or not valid UTF-8, or one
+    that can't be read) refuses with
     ``LibraryError("library_folder_page_file_unkept", path=...)``, naming
-    the page's path. Returns what the file held and its modification time,
-    or None for a page whose stored path the store's folder can't hold,
-    which has no file there to keep."""
+    the page's path. Returns what the file held, or None for a page whose
+    stored path the store's folder can't hold, which has no file there to
+    keep."""
     try:
         location = _store_page_location(store=store, page=page)
     except PageLocationError:
         return None
     try:
         snapshot = _page_snapshot(location=location)
-        outside = _capture_outside_edit(session=session, location=location, page=page, at=at, snapshot=snapshot)
+        outside = _keep_outside_edit(session=session, location=location, page=page, at=at, snapshot=snapshot)
     except OSError as error:
         raise LibraryError("library_folder_page_file_unkept", path=page.path) from error
     if outside in ("link", "too_large", "not_text"):
         raise LibraryError("library_folder_page_file_unkept", path=page.path)
-    return snapshot
+    return _StoreFile(snapshot=snapshot, kept=outside == "kept")
 
 
 def _copy_modified_ns(
@@ -3295,15 +3697,21 @@ def copy_pages_into_folder_in_transaction(
     until the copy.
 
     Every page of the project counts: each kind, ``note`` and ``resume``
-    among them, and the archived pages. First each page's file in the
-    store keeps an edit no check has kept yet as a version
+    among them, and the archived pages. First each page's file in the store
+    keeps an edit no check has kept yet as a version
     (``_keep_store_file_edit``), so the copy writes it. Each target is then
-    checked before anything is written (``_page_copy``). A regular file
-    that already holds the page's head counts as copied. One that holds an
+    checked before anything is written (``_page_copy``). A regular file that
+    already holds the page's head counts as copied. One that holds an
     earlier stored version of the same page is an earlier copy of the page,
     cut short by a crash, a quit or a failed commit, or left from before a
     rollback, and the head replaces it. Its bytes are in the page's
-    versions, so the replace loses nothing. Each file the copy writes takes
+    versions, so the replace loses nothing. Either way a file was at the
+    page's path before this Save, and nothing on disk tells Cowork's earlier
+    copy from the person's own, such as a copy of the store's files they
+    committed to git, so the page takes ``file_origin`` ``folder``: its file
+    is the person's, whether the copy rewrote it or not, and Delete for good
+    keeps it (``library_purge.delete_keeps_files``). Only a page whose file
+    this Save makes where no file was stays ``cowork``. Each file the copy writes takes
     the modification time ``_copy_modified_ns`` gives it, so a resume
     preview still answers on an outside edit of a card after the Save as it
     did before. Anything else there refuses with
@@ -3314,34 +3722,42 @@ def copy_pages_into_folder_in_transaction(
     too: nothing on disk tells it from a person's file. Each head is then
     written through ``_publish_file``, only where no name is
     (``create_only``) for an absent file, and over an earlier copy only
-    while a read right before the rename finds it still holding a stored
-    version (``_still_written_by_cowork``). Only folders below ``folder``
-    are made. A name that appears or a file that changes meanwhile refuses
-    the same way. A refused copy leaves the folder as it found it: each file
-    it made is removed, and each earlier copy it replaced gets back the
-    earlier version it held, which a rollback keeps, each only while it
-    still holds the head the copy wrote (``_put_back``), and each folder it
-    made on the way goes while it is empty (``_remove_made_folder``). So a
-    head the transaction kept from a store file's edit, which a rollback
-    drops, never stays in the folder. Each page's pending marker clears,
-    since its file in the new folder holds its head. Pages keep their paths
-    and versions, and their files in the store's Library folder stay where
-    they are. Last, each image a paste stored for the project in the store's
-    Library folder that the head of one of its pages links
-    (``_linked_images``), an archived page's included, since its file goes
-    into ``folder`` too, is copied to ``images/`` in ``folder``, where its
-    pages' links read it (``_copy_pasted_images``), and a refused copy
-    removes those images too. Every other image stays private in the store,
-    such as one the person removed from its page before the Save or a
-    deleted page's, until a write of a page's file into the folder links it
-    again (``_copy_linked_images``).
+    while a read right before the rename, and after it on a volume that
+    swaps two names in one step, finds it still holding a stored version
+    (``_still_written_by_cowork``). Only folders below ``folder`` are made.
+    A name that appears or a file that changes meanwhile refuses the same
+    way. A refused copy leaves the folder as it found it: each file it made
+    is removed once a check finds its name holding the very file the copy
+    wrote, with the head the copy wrote, and each earlier copy it replaced
+    gets back the earlier version it held, which a rollback keeps, once a
+    read finds it holding the head the copy wrote (``_put_back``, which
+    names the edits that a put-back still loses), and each folder it made on
+    the way goes while it is empty (``_remove_made_folder``). So a head the
+    transaction kept from a store file's edit, which a rollback drops, never
+    stays in the folder. Each page's pending marker clears, since its file in
+    the new folder holds its head. Pages keep their paths and versions, and
+    their files in the store's Library folder stay where they are. Last, each
+    image a paste stored for the project in the store's Library folder that
+    the head of one of its pages links (``_linked_images``), an archived
+    page's included, since its file goes into ``folder`` too, is copied to
+    ``images/`` in ``folder``, where its pages' links read it
+    (``_copy_pasted_images``), and a refused copy removes those images too.
+    Every other image stays private in the store, such as one the person
+    removed from its page before the Save or a deleted page's, until a write
+    of a page's file into the folder links it again
+    (``_copy_linked_images``). The caller logs each edit the copy kept
+    from a store file once its write commits (``FolderCopy.log_kept_edits``).
     """
     pages = session.exec(
         select(LibraryPageRow).where(LibraryPageRow.project_id == project_id).order_by(LibraryPageRow.path)
     ).all()
     store_files: dict[str, NamedFileSnapshot | None] = {}
+    edits: list[_KeptEdit] = []
     for page in pages:
-        store_files[page.page_id] = _keep_store_file_edit(session=session, store=store, page=page, at=at)
+        store_file = _keep_store_file_edit(session=session, store=store, page=page, at=at)
+        store_files[page.page_id] = None if store_file is None else store_file.snapshot
+        if store_file is not None and store_file.kept:
+            edits.append(_KeptEdit(page_id=page.page_id, version=page.head_version))
     copies = []
     for page in pages:
         copy = _page_copy(
@@ -3363,21 +3779,18 @@ def copy_pages_into_folder_in_transaction(
             folders.extend(made for made in copy.missing if made not in folders)
             absent = copy.target == "absent"
             head = _head_body(session=session, page=copy.page)
-            _publish_file(
+            written = _publish_file(
                 location=copy.location, body=head, create_only=absent,
-                before_replace=None if absent else _still_written_by_cowork(
-                    session=session, location=copy.location, page=copy.page, any_version=True,
+                may_replace=None if absent else _still_written_by_cowork(
+                    session=session, page=copy.page, any_version=True,
                 ),
                 modified_ns=_copy_modified_ns(
                     session=session, page=copy.page, head=head, store_file=store_files[copy.page.page_id],
                 ),
             )
-            writes.append(_CopyWrite(location=copy.location, head=head, replaced=copy.earlier))
+            writes.append(_CopyWrite(location=copy.location, head=head, replaced=copy.earlier, identity=written))
         current = None
-        linked = set().union(*(
-            _linked_images(body=_head_body(session=session, page=page), page_path=_stored_path(page=page))
-            for page in pages
-        ))
+        linked = linked_pasted_images(session=session, pages=pages)
         _copy_pasted_images(
             source=_store_folder(store=store, project_id=project_id).below(PASTED_IMAGES_DIRNAME),
             target=_own_folder(folder=folder).below(PASTED_IMAGES_DIRNAME), names=sorted(linked), images=images,
@@ -3393,5 +3806,10 @@ def copy_pages_into_folder_in_transaction(
     for copy in copies:
         # Its file in the new folder holds its head.
         copy.page.pending_version = None
+        if copy.target != "absent":
+            # A file was at its path before this Save, so it may be one the person keeps, such as one committed to git.
+            copy.page.file_origin = "folder"
         session.add(copy.page)
-    return FolderCopy(count=len(writes), writes=tuple(writes), folders=tuple(folders), images=tuple(images))
+    return FolderCopy(
+        count=len(writes), writes=tuple(writes), folders=tuple(folders), images=tuple(images), edits=tuple(edits),
+    )

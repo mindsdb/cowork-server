@@ -24,17 +24,22 @@ from cowork.coding.project_models import LocalFolderResource, RepositoryResource
 from cowork.db.session import get_engine
 from cowork.factory import engine_launch, library, project_extra_folders, worktree_folder_settings
 from cowork.factory.contract import (
-    FACTORY_COORDINATOR_PATH, FACTORY_PROJECT_EXTRA_FOLDERS_PATH, FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH,
+    FACTORY_COORDINATOR_PATH, FACTORY_PROJECT_EXTRA_FOLDERS_PATH, FACTORY_SIGNED_IN_HEADER,
     GO_CHECK_PATH, ExtraFoldersWrite,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.launch_memory import extra_folders_instruction
-from cowork.factory.models import FactoryHostedTab, FactoryProjectExtraFolders, FactoryWorktree
+from cowork.factory.models import (
+    FactoryHostedTab,
+    FactoryProjectExtraFolders,
+    FactoryWorktree,
+)
 from cowork.factory.project_extra_folders import launch_extra_folders, save_extra_folders
 from cowork.factory.worktree_roots import FACTORY_FOLDER
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from tests.factory import test_engine_launch, test_start_box
+from tests.factory.conftest import _set_folder
 from tests.factory.engine_plan_steps import approve_plan, open_plan, wait_for_build
 from tests.factory.test_coordinator import _start as coordinator_start
 from tests.factory.test_handoff_answers import _branch_start, _gate, _only_card, _spawn, _start_item
@@ -44,6 +49,8 @@ from tests.factory.test_hosted_tab_relaunch import exited, launched, relaunch
 from tests.factory.test_launch_go import (  # noqa: F401
     BEARER, DESKTOP, OWNER, WINDOW, _client, assert_nothing_used, check, launches_of, recorded_go, store, stored_ask,
 )
+from tests.factory.test_library_folder import _add_project
+from tests.factory.test_library_memory_folder import other_store  # noqa: F401  (a fixture)
 from tests.factory.test_start_box import PICK, START
 from tests.support.coding.service_fakes import wait_for_status
 
@@ -473,6 +480,52 @@ async def test_a_go_whose_folder_is_unavailable_is_refused_before_any_write(stor
         assert (await check(client, session_id=str(uuid4()))).status_code == 200
 
 
+def _library_folder_of(*, db_uri: str, project_id: str, folder: Path) -> Path:
+    """Save ``folder`` as ``project_id``'s own Library folder, as its Save keeps it."""
+    _set_folder(db_uri=db_uri, project_id=project_id, folder=folder, owner=OWNER)
+    return folder
+
+
+async def test_the_projects_own_library_folder_is_an_extra_folder_save_and_the_go_take(store, user):
+    """The person grants the Project's agents write access to its own pages: Save stores the Library folder, a
+    folder inside it and a folder that holds it, and the go answers each, checked again."""
+    notes = _folder(user / "Documents" / "notes")
+    _library_folder_of(db_uri=store.db_uri, project_id=store.project_id, folder=notes)
+    reports, documents = _folder(notes / "reports"), user / "Documents"
+    assert _save(store.db_uri, store.project_id, notes, reports, documents) == [str(notes), str(reports), str(documents)]
+    recorded_go(store)
+    async with _client() as client:
+        answer = await check(client, session_id=str(uuid4()))
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["extra_folders"] == [str(notes), str(reports), str(documents)]
+
+
+def _another_projects_library_folder(*, store, other_store, where: str, folder: Path) -> None:
+    """Save ``folder`` as the own Library folder of another Project, in this store or in another organization's store
+    of this build (``other_store``)."""
+    db_uri = store.db_uri if where == "this-store" else other_store(store.home / "orgs" / "work")
+    beta = _add_project(db_uri=db_uri, name="beta", path=folder.parent / "beta")
+    _library_folder_of(db_uri=db_uri, project_id=beta, folder=folder)
+
+
+@pytest.mark.parametrize("where", ["this-store", "another-store"])
+async def test_a_go_whose_folder_now_overlaps_another_projects_library_folder_is_refused_before_any_write(
+    store, user, other_store, where,
+):
+    """Another Project saved a Library folder inside the listed folder after its Save, so each Markdown file this
+    Project's agents write there would list as that Project's page."""
+    shared = _folder(user / "shared")
+    _save(store.db_uri, store.project_id, shared)
+    notes = _folder(shared / "notes")
+    _another_projects_library_folder(store=store, other_store=other_store, where=where, folder=notes)
+    recorded_go(store)
+    async with _client() as client:
+        refused = await check(client, session_id=str(uuid4()))
+    assert (refused.status_code, refused.json()["detail"]) == (409, "extra_folder_unavailable")
+    assert refused.headers[ERROR_FOLDER] == quote(str(shared), safe="")
+    assert_nothing_used(store)
+
+
 async def test_a_relaunch_answers_the_list_as_it_stands_now(store, user, monkeypatch):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
     shared, notes = _folder(user / "shared"), _folder(user / "notes")
@@ -500,6 +553,27 @@ async def test_a_relaunch_leaves_out_the_tabs_own_folders(store, user, monkeypat
         answer = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
     assert answer.status_code == 200, answer.text
     assert answer.json()["extra_folders"] == [str(shared)]
+
+
+@pytest.mark.parametrize("where", ["this-store", "another-store"])
+async def test_a_relaunch_whose_folder_now_overlaps_another_projects_library_folder_is_refused_before_any_write(
+    store, user, other_store, monkeypatch, where,
+):
+    """A Library folder another Project saved inside the listed folder since the go counts at the relaunch, which
+    checks the list again with the Library folders it answers."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    shared = _folder(user / "shared")
+    _save(store.db_uri, store.project_id, shared)
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        await exited(client=client, agent=agent, quitting=True)
+        _another_projects_library_folder(
+            store=store, other_store=other_store, where=where, folder=_folder(shared / "notes"),
+        )
+        refused = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+    assert (refused.status_code, refused.json()["detail"]) == (409, "extra_folder_unavailable")
+    assert refused.headers[ERROR_FOLDER] == quote(str(shared), safe="")
+    assert len(launches_of(store)) == 1
 
 
 async def test_a_relaunch_whose_folder_is_unavailable_is_refused_before_any_write(store, user, monkeypatch):

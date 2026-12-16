@@ -933,7 +933,10 @@ def _edit_tool_version(
         return None
     file = _library_file(session=session, page=page)
     if file is None:
-        _warn_unplaced(join="edit_tool_answer", pages=1)
+        # The library imports this module, so its import waits for the call.
+        from cowork.factory.library import warn_unplaced
+
+        warn_unplaced(event="factory_tray_join_unplaced", join="edit_tool_answer", count=1)
         return None
     steps = _file_steps(session=session, file=file, matching=(
         FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
@@ -1531,16 +1534,6 @@ def _library_file(*, session: Session, page: LibraryPageRow) -> Path | None:
         return None
 
 
-def _warn_unplaced(*, join: str, pages: int) -> None:
-    """One warning for the ``pages`` whose file ``join`` left out
-    (``_library_file``), with their number in ``count``. The JSON log keeps
-    ``join`` and ``count`` (``EVENT_FIELDS`` in ``cowork.common.structured_logging``)."""
-    logger.warning(
-        "A tray send join left out pages whose stored path no Library folder holds",
-        extra={"event": "factory_tray_join_unplaced", "join": join, "count": pages},
-    )
-
-
 def answer_sends_with_outside_edit(
     *, session: Session, page: LibraryPageRow, file: Path, version: int, edited_at: datetime,
 ) -> None:
@@ -1629,7 +1622,7 @@ def answer_sends_at_edit_step(*, session: Session, step: ToolUsed, row: FactoryE
         if launch is None:
             return
         # The library imports this module, so its import waits for the call.
-        from cowork.factory.library import page_file_sha256
+        from cowork.factory.library import page_file_sha256, warn_unplaced
 
         turns = LaunchTurns(session=session, launch=launch)
         placed = Place(at=row.at, seq=row.seq)
@@ -1654,4 +1647,4 @@ def answer_sends_at_edit_step(*, session: Session, step: ToolUsed, row: FactoryE
             if kept is not None and kept.sha256 == page_file_sha256(session=session, page=page):
                 _answer_with_version(session=session, send=send, version=kept.version)
         if unplaced:
-            _warn_unplaced(join="edit_step", pages=len(unplaced))
+            warn_unplaced(event="factory_tray_join_unplaced", join="edit_step", count=len(unplaced))

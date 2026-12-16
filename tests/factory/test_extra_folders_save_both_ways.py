@@ -6,7 +6,6 @@ Every test starts from the same disk (``disk``), which holds everything Save ref
 free is checked beside all of it."""
 
 import os
-import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable
@@ -16,9 +15,8 @@ from urllib.parse import quote
 from uuid import UUID
 
 import pytest
-from sqlmodel import Session
+from sqlmodel import Session, select
 
-from cowork.coding.contracts import PermissionMode
 from cowork.coding.engines.codex_config import persistent_home
 from cowork.coding.project_models import LocalFolderResource, RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
@@ -28,7 +26,7 @@ from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, ExtraFolderRefusalCo
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable, launch_extra_folders
 from cowork.factory.worktree_roots import legacy_root
 from cowork.models.project import Project
-from tests.factory.conftest import FactoryHome
+from tests.factory.conftest import FactoryHome, _git, _set_folder
 from tests.factory.test_project_extra_folders import (  # noqa: F401
     ERROR_CODE, ERROR_FOLDER, _another_project_folder, _file, _folder, _home_link, _missing_link_loop, _path, _stored,
     needs_links, user,
@@ -93,7 +91,7 @@ def _at_home(*names: str) -> Callable[[Disk], Path]:
 
 def _repository(*, path: Path) -> Path:
     """A folder that holds its own git repository, as ``git init`` makes it."""
-    subprocess.run(["git", "init", "-q", str(_folder(path))], check=True)
+    _git(_folder(path), "init", "-q")
     return path
 
 
@@ -442,6 +440,8 @@ LINUX_APP_DATA = [
     refuse("profile_in_moved_xdg_config", Code.inside_private_storage, _profile_in_moved_xdg_config),
     # Linux keeps no app profile in ~/Library/Application Support, so a folder of that name is the user's own.
     accept("application_support", _in_home("Library", "Application Support")),
+    # ~/Library still holds ~/Library/Keychains, which Save refuses on every platform.
+    refuse("library_of_the_home", Code.user_config_folder, _in_home("Library")),
 ]
 
 
@@ -461,14 +461,29 @@ def _this_projects_own_folder(disk: Disk) -> str:
 def _in_a_worktree_of_another_repository(disk: Disk) -> str:
     """``prompts`` in a Git worktree the user added for a repository no Project names."""
     repository = _repository(path=disk.home / "Projects" / "tools")
-    git = [
-        "git", "-C", str(repository), "-c", "user.name=Someone", "-c", "user.email=someone@example.com",
-        "-c", "commit.gpgsign=false",
-    ]
-    subprocess.run([*git, "commit", "-q", "--allow-empty", "--no-verify", "-m", "start"], check=True)
+    _git(repository, "commit", "-q", "--allow-empty", "-m", "start")
     worktree = disk.home / "Projects" / "tools-review"
-    subprocess.run([*git, "worktree", "add", "-q", str(worktree)], check=True)
+    _git(repository, "worktree", "add", "-q", str(worktree))
     return str(_folder(worktree / "prompts"))
+
+
+def _library_folder_for(disk: Disk, *, project_name: str, folder: Path) -> Path:
+    """Save ``folder`` as the named Project's own Library folder, as its Save keeps it."""
+    with Session(get_engine(disk.factory_home.db_uri)) as session:
+        project = session.exec(select(Project).where(Project.name == project_name)).one()
+    _set_folder(db_uri=disk.factory_home.db_uri, project_id=str(project.id), folder=_folder(folder))
+    return folder
+
+
+def _betas_library_folder(disk: Disk) -> Path:
+    """The second Project keeps its Library in ~/Dropbox/Team notes."""
+    return _library_folder_for(disk, project_name="beta", folder=disk.home / "Dropbox" / "Team notes")
+
+
+def _this_projects_library_folder(disk: Disk) -> Path:
+    with Session(get_engine(disk.factory_home.db_uri)) as session:
+        name = session.get(Project, UUID(disk.project_id)).name
+    return _library_folder_for(disk, project_name=name, folder=disk.home / "Documents" / "Notes")
 
 
 PROJECTS = [
@@ -506,6 +521,23 @@ PROJECTS = [
     refuse("holds_the_listed_plain_folder", Code.overlaps_project_folder, _in_home("Sites")),
     accept("beside_another_projects_folder", _in_home("beta-notes")),
     refuse("another_projects_own_folder", Code.overlaps_project_folder, _in_home("beta")),
+    # Each Markdown file this Project's agents wrote in another Project's Library folder would list as its page.
+    refuse("another_projects_library_folder", Code.overlaps_library_folder, lambda disk: str(_betas_library_folder(disk))),
+    refuse(
+        "inside_another_projects_library_folder", Code.overlaps_library_folder,
+        lambda disk: str(_folder(_betas_library_folder(disk) / "standups")),
+    ),
+    refuse(
+        "holds_another_projects_library_folder", Code.overlaps_library_folder,
+        lambda disk: str(_betas_library_folder(disk).parent),
+    ),
+    accept(
+        "beside_another_projects_library_folder",
+        lambda disk: str(_folder(_betas_library_folder(disk).parent / "My notes")),
+    ),
+    # The Project's own Library folder: listing it grants its agents write access to its own pages.
+    accept("this_projects_library_folder", lambda disk: str(_this_projects_library_folder(disk))),
+    accept("holds_this_projects_library_folder", lambda disk: str(_this_projects_library_folder(disk).parent)),
     # Cowork makes a Project's own folder and the worktrees folder inside its data folder, and that check runs first.
     refuse("this_projects_own_folder", Code.inside_private_storage, _this_projects_own_folder),
     refuse("worktrees_folder", Code.inside_private_storage, lambda disk: str(_folder(legacy_root()))),
@@ -522,9 +554,10 @@ PROJECTS = [
 
 @pytest.mark.parametrize("row", PROJECTS)
 async def test_save_refuses_project_folders_and_keeps_their_neighbors_free(api, disk, row):
-    """Save refuses a Project's repository checkout, a plain folder it lists, another Project's own folder and the
-    worktrees folder, by any spelling, with a folder inside one and a folder that holds one. A sibling, a folder whose
-    name only starts like one, and a repository no Project names, or a worktree of one, stay free."""
+    """Save refuses a Project's repository checkout, a plain folder it lists, another Project's own folder and Library
+    folder, and the worktrees folder, by any spelling, with a folder inside one and a folder that holds one. A
+    sibling, a folder whose name only starts like one, a repository no Project names, or a worktree of one, and the
+    Project's own Library folder stay free."""
     await _check(api=api, disk=disk, row=row)
 
 

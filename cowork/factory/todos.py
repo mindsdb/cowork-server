@@ -27,10 +27,10 @@ from cowork.factory.events import (
     WorkItemCommentAdded, WorkItemCommentAddedData, WorkItemDeleted, WorkItemDeletedData,
 )
 from cowork.factory.library import (
-    LibraryError, delete_work_item_note_in_transaction, owned_page, page_file_holds_what_cowork_wrote,
-    publish_pending_page,
+    LibraryError, PageLocationError, delete_work_item_note_in_transaction, owned_page,
+    page_file_holds_what_cowork_wrote, publish_pending_page,
 )
-from cowork.factory.library_purge import PageFileKept, clear_own_marker_in_transaction, mark_the_note_move
+from cowork.factory.library_purge import PageFileKept, clear_own_marker, settle_and_mark_in_transaction
 from cowork.factory.models import (
     AgentsViewRow,
     AskRow,
@@ -241,14 +241,19 @@ def delete_todo(*, db_uri: str, owner: str, work_item_id: str) -> None:
     filter that names it. Then append ``work_item.deleted``; the to-do's earlier events stay.
 
     In a project with its own Library folder, the note's file is in the folder the person picked, so a first write
-    records where the delete moves it to check it (``mark_the_note_move``), and the delete's write removes it only
-    while it still holds the capture's version, checked on the very file (``delete_page``): an edit made there after
-    the check stays, with the to-do, and a third write clears the marker. A crash leaves the marker for the
-    sidecar's next start, which gives the file back.
+    gives back a file an earlier delete of the note left aside, at the path its marker records, and records where
+    this delete moves the file to check it (``settle_and_mark_in_transaction``). The delete's write removes the file
+    only while it still holds the capture's version, checked on the very file (``delete_page``): an edit made there
+    after the check stays, with the to-do. After the delete's write fails, a third write clears the marker while
+    no file sits under its hidden name (``clear_own_marker``). A crash leaves the marker for the sidecar's next
+    start, which gives the file back.
 
-    Raises ``WorkItemNotFound``, ``NotRemovable``, also for a note file the delete keeps that way or can't reach as
-    the folder is away, or ``LibraryError`` with ``page_file_unwritable`` when the note's file can't be removed,
-    which keeps everything."""
+    A note whose file the Save found keeps its file, even while the folder is away. The delete records its path
+    so a later listing leaves it out.
+
+    Raises ``WorkItemNotFound``, ``NotRemovable``, also for the file of a note Cowork made that the delete keeps that
+    way or can't reach as the folder is away, or ``LibraryError`` with ``page_file_unwritable`` when the note's file
+    can't be removed, which keeps everything."""
     marked = None
     try:
         with write_transaction(db_uri=db_uri) as session:
@@ -257,7 +262,10 @@ def delete_todo(*, db_uri: str, owner: str, work_item_id: str) -> None:
             if note is None:
                 raise NotRemovable
             note_id = note.page_id
-            marked = mark_the_note_move(session=session, page=note)
+            try:
+                marked = settle_and_mark_in_transaction(session=session, page=note, keep_file=False)
+            except (OSError, PageLocationError) as error:
+                raise LibraryError("page_file_unwritable") from error
         with write_transaction(db_uri=db_uri) as session:
             row = _owned_row(session=session, owner_user_id=owner, work_item_id=work_item_id)
             note = _removable(session=session, row=row)
@@ -278,12 +286,11 @@ def delete_todo(*, db_uri: str, owner: str, work_item_id: str) -> None:
                 user_id=owner, project_id=project_id, work_item_id=work_item_id,
                 data=WorkItemDeletedData(work_item_id=work_item_id),
             ))
-    except (NotRemovable, PageFileKept) as error:
+    except Exception as error:
         if marked is not None:
-            # The delete's write rolled back before any move, or put the file it moved back under a visible name.
-            # A file error leaves the marker for the sidecar's next start, which gives a moved file back.
-            with write_transaction(db_uri=db_uri) as session:
-                clear_own_marker_in_transaction(session=session, page_id=note_id, marked=marked)
+            # The delete's write rolled back. Its marker clears while no file sits under its hidden name: the move
+            # never happened, or put the file back under a visible name. A moved file still there keeps it.
+            clear_own_marker(db_uri=db_uri, page_id=note_id, marked=marked)
         if isinstance(error, PageFileKept):
             raise NotRemovable from None
         raise

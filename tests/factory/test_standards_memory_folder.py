@@ -264,7 +264,10 @@ def test_a_stored_folder_that_a_project_later_registers_code_in_is_ignored_at_la
     folder = _folder(user / "code")
 
     def launch_folder() -> str | None:
-        return effective_memory_folder(db_uri=standards_home, owner=OWNER, project_id=factory_work_item_project)
+        return effective_memory_folder(
+            db_uri=standards_home, owner=OWNER, project_id=factory_work_item_project,
+            library_folders=standards.desktop_library_folders(db_uri=standards_home),
+        )
 
     set_memory_folder(db_uri=standards_home, owner=OWNER, project_id=None, path=str(folder))
     assert launch_folder() == str(folder)

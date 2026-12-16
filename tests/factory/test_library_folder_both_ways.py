@@ -10,9 +10,11 @@ the missed ones together, and the bar is zero of each.
 
 Each row records what the code did as the ``outcome`` property, which
 ``--junitxml`` keeps, so a table of the rows reads its outcomes from a run.
-A build without the library-folder routes answers 404 to them, so only the
-delete rows compare with one: its Delete removes a page's file, and this code
-keeps the file of a page listed from the person's folder byte for byte.
+A build without the library-folder routes answers 404 to them. Its
+worktrees-folder and memory-folder pick routes and its store delete answer,
+though: there the worktrees-folder and memory-folder rows that refuse a
+Library folder are refusals this code adds, and ``delete-a-cowork-page-in-the-store``
+removes the file as it does here.
 
 A row named "scaled" monkeypatches its limit small. It keeps the same
 boundary, limit + 1 beside exactly the limit, at a size a unit test builds.
@@ -47,11 +49,13 @@ from cowork.factory.contract import (
     LIBRARY_FOLDER_FILE_LIMIT,
     LIBRARY_MAX_BODY_BYTES,
     LIBRARY_WATCH_ENTRY_LIMIT,
+    ExtraFoldersWrite,
     LibraryFolderRefusal,
     WorktreesFolderRefusal,
 )
 from cowork.factory.library_contracts import path_key
-from cowork.factory.library_folder import LibraryFolderRefused
+from cowork.factory.library_folder import LIBRARY_FOLDER_REFUSED
+from cowork.factory.project_extra_folders import save_extra_folders
 from cowork.factory.standards_contract import FACTORY_MEMORY_FOLDER_PATH, MemoryFolderRefusal
 from cowork.managed import ManagedFolder
 from cowork.models.project import Project
@@ -71,10 +75,12 @@ from tests.factory.test_library_folder import (
     _path,
     _real,
     _save,
+    _set_folder,
     _store_file,
     _the_persons_home,
     folder_api,  # noqa: F401  (a fixture)
 )
+from tests.factory.test_library_memory_folder import other_store  # noqa: F401  (a fixture)
 from tests.factory.test_library_project_folder import _put, _row, _save as _save_page
 from tests.factory.test_library_watcher import _configured
 
@@ -126,6 +132,8 @@ class Scene:
     user: Path
     monkeypatch: pytest.MonkeyPatch
     request: pytest.FixtureRequest
+    #: Makes another store of this build in a folder and answers its URI, as ``other_store`` does.
+    other_store: Callable[[Path], str]
 
     @property
     def projects(self) -> Path:
@@ -220,7 +228,9 @@ def _normalization_insensitive(scene: Scene) -> None:
 
 
 @pytest.fixture
-def scene(folder_api, factory_home, factory_work_item_project, tmp_path, monkeypatch, request) -> Scene:  # noqa: F811
+def scene(  # noqa: F811
+    folder_api, factory_home, factory_work_item_project, other_store, tmp_path, monkeypatch, request,
+) -> Scene:
     db_uri = factory_home.db_uri
     projects = tmp_path / "Projects"
     app = _repository(projects / "app", remote="team/app", files={
@@ -236,7 +246,7 @@ def scene(folder_api, factory_home, factory_work_item_project, tmp_path, monkeyp
     assert _save(folder_api, project_id=team, folder=team_notes).status_code == 200
     return Scene(
         api=folder_api, store=factory_home, project_id=factory_work_item_project, user=tmp_path,
-        monkeypatch=monkeypatch, request=request,
+        monkeypatch=monkeypatch, request=request, other_store=other_store,
     )
 
 
@@ -255,13 +265,13 @@ def _listed_keys(scene: Scene, *, project_id: str) -> frozenset[str]:
 
 def _answered(scene: Scene, *, response: Response, project_id: str, before: str | None, pick: Pick) -> Seen:
     if response.status_code == 409:
-        refused = LibraryFolderRefused.model_validate(response.json()["detail"])
+        detail = response.json()["detail"]
+        refused = LIBRARY_FOLDER_REFUSED.validate_python(detail)
         # Every refusal leaves the setting as it was.
         assert _setting(scene, project_id=project_id) == before
-        want = LibraryFolderRefused(
-            error=refused.error, project_name=pick.project_name, limit=pick.limit, path=pick.path,
-        )
-        return Seen(refused.error, got=refused, want=want)
+        extras = {"project_name": pick.project_name, "limit": pick.limit, "path": pick.path}
+        want = {"error": refused.error, **{name: value for name, value in extras.items() if value is not None}}
+        return Seen(refused.error, got=detail, want=want)
     assert response.status_code == 200, response.text
     answer = response.json()
     if answer["over_limit"] is not None:
@@ -535,6 +545,64 @@ def _the_notes_repository_work_names_with_its_remote(scene: Scene) -> Pick:
     return Pick(folder=scene.notes, listed=tuple(NOTES))
 
 
+def _shared_prompts(scene: Scene, *, project_id: str) -> Path:
+    """~/Documents/Shared prompts, which ``project_id`` lists as an extra folder its agents read and write."""
+    shared = scene.user / "Documents" / "Shared prompts"
+    _put(folder=shared, path="review.md", body=b"# Review prompt\n")
+    save_extra_folders(
+        db_uri=scene.store.db_uri, project_id=UUID(project_id), write=ExtraFoldersWrite(folders=[str(shared)]),
+    )
+    return shared
+
+
+def _a_folder_another_project_lists_as_an_extra_folder(scene: Scene) -> Pick:
+    with Session(db_session.get_engine(scene.store.db_uri)) as session:
+        work = ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project_by_name("work")
+    return Pick(folder=_shared_prompts(scene, project_id=str(work.id)), project_name="work")
+
+
+def _a_folder_this_project_lists_as_an_extra_folder(scene: Scene) -> Pick:
+    """The person's own grant of write access to this project's agents, so its Library may hold the same files."""
+    return Pick(folder=_shared_prompts(scene, project_id=scene.project_id), listed=("review.md",))
+
+
+def _clients_store(scene: Scene) -> str:
+    """Another organization's store on this Mac, whose project ``clients`` keeps its folder in ~/Clients."""
+    db_uri = scene.other_store(scene.store.home / "orgs" / "agency")
+    _add_project(db_uri=db_uri, name="clients", path=scene.user / "Clients")
+    return db_uri
+
+
+def _a_folder_another_stores_project_lists(scene: Scene) -> Pick:
+    db_uri = _clients_store(scene)
+    briefs = scene.user / "Documents" / "Client briefs"
+    _put(folder=briefs, path="acme.md", body=b"# Acme\n")
+    with Session(db_session.get_engine(db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        ProjectRepositoryService(scoped).add_resource(
+            ProjectService(scoped).get_project_by_name("clients"),
+            LocalFolderResource(id="briefs", name="Client briefs", path=str(briefs), computer_id="this-mac"),
+        )
+    return Pick(folder=briefs, project_name="clients")
+
+
+def _another_stores_library_folder(scene: Scene) -> Pick:
+    db_uri = _clients_store(scene)
+    shared = scene.user / DROPBOX / "Agency notes"
+    _put(folder=shared, path="rates.md", body=b"# Rates\n")
+    with Session(db_session.get_engine(db_uri)) as session:
+        clients = ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project_by_name("clients")
+    _set_folder(db_uri=db_uri, project_id=str(clients.id), folder=shared)
+    return Pick(folder=shared, project_name="clients")
+
+
+def _a_sibling_of_another_stores_library_folder(scene: Scene) -> Pick:
+    _another_stores_library_folder(scene)
+    sibling = scene.user / DROPBOX / "Agency notes archive"
+    _put(folder=sibling, path="2025.md", body=b"# 2025\n")
+    return Pick(folder=sibling, listed=("2025.md",))
+
+
 def _docs_of_a_repository_with_a_remote(scene: Scene) -> Pick:
     handbook = _repository(scene.projects / "handbook", remote="team/handbook", files={
         "docs/index.md": b"# Handbook\n", "docs/how we work.md": b"# How we work\n", "src/build.py": b"",
@@ -740,7 +808,8 @@ def _the_same_folder_saved_twice(scene: Scene) -> Seen:
     if response.status_code != 200:
         return _answered(scene, response=response, project_id=scene.project_id, before=setting["folder"], pick=pick)
     got = (response.json(), _listed_keys(scene, project_id=scene.project_id))
-    return Seen("allow", got=got, want=({**setting, "listed": 0}, frozenset(path_key(path=path) for path in NOTES)))
+    answer = {**setting, "listed": 0, "unlisted_files": 0, "unread_folders": 0}
+    return Seen("allow", got=got, want=(answer, frozenset(path_key(path=path) for path in NOTES)))
 
 
 def _that_folder_for_a_second_project(scene: Scene) -> Pick:
@@ -1051,17 +1120,25 @@ def _grown_to_exactly_the_file_limit(scene: Scene) -> Pick:
 
 def _walked(place: Callable[[Scene, Path], str]) -> Callable[[Scene], Seen]:
     """Save a folder of field notes that holds ``control.md`` and the entry
-    ``place`` puts there, and answer whether the entry became a page."""
+    ``place`` puts there, and answer whether the entry became a page: a new
+    one the listing made, or the project's page from before the Save, whose
+    file at its path the Save found and which takes ``file_origin``
+    ``folder`` with it."""
     def run(scene: Scene) -> Seen:
         folder = scene.projects / "field notes"
         _put(folder=folder, path="control.md", body=b"# Control\n")
         path = place(scene, folder)
+        earlier = {page.page_id for page in _pages(db_uri=scene.store.db_uri, project_id=scene.project_id).values()}
         response = _save(scene.api, project_id=scene.project_id, folder=folder)
         assert response.status_code == 200, response.text
-        pages = _pages(db_uri=scene.store.db_uri, project_id=scene.project_id)
-        origins = {path_key(path=page_path): page.file_origin for page_path, page in pages.items()}
-        outcome = {"folder": "list", "cowork": "own", None: "skip"}[origins.get(path_key(path=path))]
-        return Seen(outcome, got=origins.get("control.md"), want="folder")
+        pages = {
+            path_key(path=page_path): page
+            for page_path, page in _pages(db_uri=scene.store.db_uri, project_id=scene.project_id).items()
+        }
+        page = pages.get(path_key(path=path))
+        outcome = "skip" if page is None else "own" if page.page_id in earlier else "list"
+        control = pages.get("control.md")
+        return Seen(outcome, got=control.file_origin if control is not None else None, want="folder")
     return run
 
 
@@ -1290,6 +1367,15 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("a-sibling-of-a-folder-another-project-lists", "allow", _save_row(_a_sibling_of_a_folder_work_lists)), ()),
     (Row("the-notes-repository-another-project-names-with-its-remote", "allow",
          _save_row(_the_notes_repository_work_names_with_its_remote)), ()),
+    # A folder another project lists as an extra folder, where its agents write unasked, beside the same folder
+    # listed by this project, which is the person's own grant.
+    (Row("a-folder-another-project-lists-as-an-extra-folder", "library_folder_project_folder",
+         _save_row(_a_folder_another_project_lists_as_an_extra_folder)), ()),
+    (Row("a-folder-this-project-lists-as-an-extra-folder", "allow",
+         _save_row(_a_folder_this_project_lists_as_an_extra_folder)), ()),
+    # A folder a project in another organization's store on this Mac lists.
+    (Row("a-folder-another-stores-project-lists", "library_folder_project_folder",
+         _save_row(_a_folder_another_stores_project_lists)), ()),
     # 10,001 Markdown files beside exactly 10,000.
     (Row("one-file-past-the-limit", "library_folder_too_large", _save_row(_one_file_past_the_limit)), ()),
     (Row("exactly-the-file-limit", "allow", _save_row(_exactly_the_file_limit)), ()),
@@ -1365,6 +1451,10 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
          _save_row(lambda scene: Pick(folder=scene.user / DROPBOX, project_name="team"))), ()),
     (Row("a-sibling-of-another-projects-library-folder", "allow",
          _save_row(_a_sibling_of_another_projects_library_folder)), ()),
+    # Another organization's store on this Mac keeps its project's Library in Dropbox too.
+    (Row("another-stores-library-folder", "library_folder_in_use", _save_row(_another_stores_library_folder)), ()),
+    (Row("a-sibling-of-another-stores-library-folder", "allow",
+         _save_row(_a_sibling_of_another_stores_library_folder)), ()),
     # A worktrees folder whose worktrees would sit in another project's Library folder beside one whose
     # worktrees sit next to it.
     (Row("worktrees-in-another-projects-library-folder", "worktrees_folder_library",

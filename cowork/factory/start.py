@@ -43,6 +43,7 @@ from cowork.factory.contract import (
 from cowork.factory.epoch import settle_stream_epoch
 from cowork.factory.foreign_keys import ForeignKeyCheckFailed, RepairAction, check_foreign_keys, repair_orphans
 from cowork.factory.library import capture_outside_edits, recover_pending_pages
+from cowork.factory.library_folder import remove_leftover_files_at_start
 from cowork.factory.library_intake import recover_source_attachments
 from cowork.factory.library_reminders import expire_reminders_at_start
 from cowork.factory.lineage import (
@@ -434,6 +435,7 @@ def after_public_migrations(*, db_uri: str) -> None:
     recover_unassigned_runs(db_uri=db_uri)
     recover_source_attachments(db_uri=db_uri)
     recover_pending_pages(db_uri=db_uri)
+    remove_leftover_files_at_start(db_uri=db_uri)
     recover_pending_rule_slots(db_uri=db_uri)
     if get_app_settings().tenancy_mode == "local":
         recover_code_ports(db_uri=db_uri, root=desktop_coding_root())

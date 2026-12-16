@@ -99,6 +99,7 @@ from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
 from cowork.factory.notifier import notifier_for
+from cowork.factory.other_stores import other_stores_library_folders
 from cowork.factory.otlp_store import skill_switches
 from cowork.factory.claude_permission_asks import go_mode, id_digest
 from cowork.factory.plan_picks import held_plan_go
@@ -472,7 +473,7 @@ def _relaunch_in_transaction(
     rollback: ExitStack, reopen_send_id: str | None = None,
 ) -> _Relaunched:
     """The relaunch's write. ``auto_memory_directory`` is the Claude Code memory folder ``relaunch`` read and
-    checked before the write, and ``library_folders`` every saved Library folder on this desktop, which it read
+    checked before the write, and ``library_folders`` every saved Library folder of this build's stores, which it read
     then too. ``reopen_send_id`` names the Proposed tray send whose recorded go this reopen uses
     (``tray_reopen.claim_reopen_go``)."""
     launch, active = _owned_newest_launch(
@@ -714,9 +715,11 @@ def _relaunch(
     or ``LaunchSequenceError`` and writes nothing.
 
     The shim, the memory, Claude Code's memory folder, the Project's extra
-    folders and every saved Library folder on this desktop are prepared
-    before the writer lock, as the go check prepares them, since the
-    folders' checks read the disk. The memory, the memory folder and the
+    folders and every saved Library folder of this build's stores are
+    prepared before the writer lock, as the go check prepares them, since the
+    folders' checks read the disk. One read of the other stores' Library
+    folders serves the memory folder's check, the extra folders' check and the
+    answer. The memory, the memory folder and the
     extra folders come from the launch's project, since End agent can clear
     the go's ``launch_session_id``. The extra folders are the list as it
     stands now, minus the tab's own folders, and one that fails its check
@@ -746,18 +749,26 @@ def _relaunch(
         # ``launch_routes.repair_mcp_shim`` answers it.
         raise RelaunchRefused(status_code=503, detail="mcp_shim_unavailable") from None
     memory_md = FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
+    # One read of the other stores' Library folders serves the memory folder's check, the extra folders' check and the
+    # answer, as at the go.
+    others = other_stores_library_folders(db_uri=db_uri)
+    library_folders = desktop_library_folders(db_uri=db_uri, others=others)
     # Only Claude Code has a memory folder setting, as at the go.
     auto_memory_directory = (
-        effective_memory_folder(db_uri=db_uri, owner=launch.user_id, project_id=launch.project_id)
+        effective_memory_folder(
+            db_uri=db_uri, owner=launch.user_id, project_id=launch.project_id, library_folders=library_folders,
+        )
         if launch.harness == "claude_code" else None
     )
-    extra_folders = launch_extra_folders(db_uri=db_uri, project_id=launch.project_id, besides=own_folders)
-    library_folders = [str(folder) for folder in desktop_library_folders(db_uri=db_uri)]
+    extra_folders = launch_extra_folders(
+        db_uri=db_uri, project_id=launch.project_id, besides=own_folders, others=others,
+    )
     with writer_lock(db_uri=db_uri), ExitStack() as rollback:
         with write_transaction(db_uri=db_uri) as db:
             relaunched = _relaunch_in_transaction(
                 session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
-                memory_md=memory_md, extra_folders=extra_folders, library_folders=library_folders,
+                memory_md=memory_md, extra_folders=extra_folders,
+                library_folders=[str(folder) for folder in library_folders],
                 auto_memory_directory=auto_memory_directory, rollback=rollback, reopen_send_id=reopen_send_id,
             )
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:

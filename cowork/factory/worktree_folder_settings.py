@@ -114,10 +114,12 @@ def _check_library_folders(session: Session, picked: Path) -> None:
 def all_worktree_roots(session: Session) -> list[Path]:
     """Every folder Factory keeps worktrees in for this store: the original root under the
     account home, the ``_cowork-factory`` folder of each chosen default and Project folder
-    (``saved_worktree_roots``), and each root an existing worktree recorded, which an earlier
-    setting may have chosen."""
+    (``saved_worktree_roots``), and the root each worktree not yet removed recorded, which an
+    earlier setting may have chosen, as ``project_extra_folders.overlap_folders`` reads them."""
     recorded = session.exec(
-        select(FactoryWorktree.root_path).where(col(FactoryWorktree.root_path).is_not(None)).distinct()
+        select(FactoryWorktree.root_path)
+        .where(col(FactoryWorktree.removed_at).is_(None), col(FactoryWorktree.root_path).is_not(None))
+        .distinct()
     ).all()
     return [legacy_root(), *saved_worktree_roots(session), *(Path(root) for root in recorded if root is not None)]
 

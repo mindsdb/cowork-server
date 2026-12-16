@@ -14,7 +14,7 @@ import pytest
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.structured_logging import make_formatter
-from cowork.factory import library, tray_joins
+from cowork.factory import library
 from cowork.factory.library_contracts import path_key
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.tray_joins import _names_file
@@ -380,11 +380,12 @@ def _orphan(*, factory_home, page_id: str) -> None:
 
 def _unplaced_warnings(*, caplog) -> list[tuple[str | None, int | None]]:
     """Each warning a tray join logged for the pages whose file it left out,
-    as its JSON log line keeps it: its join and the count. The line keeps only
-    the fields EVENT_FIELDS names, so a field left out of them reads None."""
+    through the Library's one warning (``library.warn_unplaced``), as its JSON
+    log line keeps it: its join and the count. The line keeps only the fields
+    EVENT_FIELDS names, so a field left out of them reads None."""
     lines = [
         json.loads(make_formatter().format(record)) for record in caplog.records
-        if record.name == tray_joins.__name__ and record.levelno == logging.WARNING
+        if record.name == library.__name__ and record.levelno == logging.WARNING
         and getattr(record, "event", None) == "factory_tray_join_unplaced"
     ]
     return [(line.get("join"), line.get("count")) for line in lines]
@@ -411,7 +412,7 @@ def test_an_edit_step_answers_its_pages_send_past_a_send_on_a_page_no_library_fo
     path = _page_file(factory_home=factory_home, page_id=page_id)
     _edit_the_file(factory_home=factory_home, page_id=page_id)
 
-    with caplog.at_level(logging.WARNING, logger=tray_joins.__name__):
+    with caplog.at_level(logging.WARNING, logger=library.__name__):
         _edit_step(capability=capability, path=path)
 
     answered = [_send(factory_home=factory_home, send_id=answer["send_id"]) for answer in (first, second)]
@@ -439,7 +440,7 @@ def test_a_turns_end_reads_a_send_on_a_page_no_library_folder_holds_and_answers_
     assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "next_step"
     ended = datetime.now(UTC) + timedelta(seconds=5)
 
-    with caplog.at_level(logging.WARNING, logger=tray_joins.__name__):
+    with caplog.at_level(logging.WARNING, logger=library.__name__):
         hook(capability=capability, kind="Stop", last_assistant_message="Rewrote it.", prompt_id="p-1",
              received_at=ended)
 
