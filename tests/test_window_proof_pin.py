@@ -158,6 +158,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/pages/{page_id}/versions/{version}/restore", ("POST",)): (
         "save a Library page version as the person, so the agent rolls a page back and its history says the person did"
     ),
+    ("/api/v1/factory/library/pages/{page_id}/threads", ("GET",)): "read private comments before the user shares them",
+    ("/api/v1/factory/library/pages/{page_id}/threads", ("POST",)): "leave a local comment in the user's name",
+    ("/api/v1/factory/library/pages/{page_id}/threads/{thread_id}", ("PATCH",)): (
+        "move, resolve or reopen the person's conversation and settle its outstanding sends"
+    ),
     ("/api/v1/factory/library/tray/notes", ("POST",)): "add a note to a Library tray in the person's words",
     ("/api/v1/factory/library/tray/notes/{note_id}", ("DELETE",)): "remove a note the person left in a Library tray",
     ("/api/v1/factory/library/tray/preview", ("POST",)): "preview an owner's selected notes for a recipient",

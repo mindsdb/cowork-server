@@ -20,7 +20,7 @@ from cowork.factory import branch_worktrees, launch_routes, launches, tray
 from cowork.factory import events as ev
 from cowork.factory import relaunch as relaunch_module
 from cowork.factory.contract import (
-    ERROR_CODE_HEADER, FACTORY_TRAY_COORDINATOR_PATH, FACTORY_TRAY_REOPEN_PATH, FACTORY_TRAY_RESOLVE_PATH,
+    ERROR_CODE_HEADER, FACTORY_LIBRARY_THREAD_PATH, FACTORY_TRAY_COORDINATOR_PATH, FACTORY_TRAY_REOPEN_PATH, FACTORY_TRAY_RESOLVE_PATH,
     FACTORY_TRAY_SENDS_PATH, FACTORY_TRAY_TAKE_BACK_PATH, FACTORY_WORK_ITEMS_PATH,
     HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, HOSTED_TAB_RELAUNCH_PATH, HOSTED_TAB_REOPEN_PATH, HOSTED_TABS_RESTORABLE_PATH,
     LAUNCH_SEQ_HEADER, SESSION_END_PATH,
@@ -553,8 +553,9 @@ async def test_a_reopen_refused_after_its_take_back_gives_the_branch_back(
         await _review_after_the_end(client, factory_home)
 
 
-@pytest.mark.parametrize("path", [FACTORY_TRAY_RESOLVE_PATH, FACTORY_TRAY_TAKE_BACK_PATH, FACTORY_TRAY_COORDINATOR_PATH],
-                         ids=["resolve", "back-to-tray", "coordinator"])
+@pytest.mark.parametrize("path", [
+    FACTORY_TRAY_RESOLVE_PATH, FACTORY_TRAY_TAKE_BACK_PATH, FACTORY_TRAY_COORDINATOR_PATH, FACTORY_LIBRARY_THREAD_PATH,
+], ids=["resolve", "back-to-tray", "coordinator", "resolve-thread"])
 async def test_a_send_that_leaves_proposed_with_its_go_gives_back_the_branch_a_failed_give_back_left(
     api, body, factory_home, repository, monkeypatch, caplog, path,
 ):
@@ -563,7 +564,8 @@ async def test_a_send_that_leaves_proposed_with_its_go_gives_back_the_branch_a_f
     async with api as client:
         item, build, _ = await _build(client, body, factory_home)
         await _end_build(client, factory_home, build)
-        answer = await _proposed_send(client, factory_home, item=item, build=build)
+        page_id = _build_page(factory_home, item=item, build=build)
+        answer = await _send_from(client, page_id)
         assert (await _post_go(client, factory_home, ask_id=answer["reopen"]["ask_id"])).status_code == 200
         _skill_unavailable(monkeypatch)
         release = branch_worktrees.release_in_transaction
@@ -586,6 +588,9 @@ async def test_a_send_that_leaves_proposed_with_its_go_gives_back_the_branch_a_f
             _coordinator(factory_home, project_id)
             moved = await client.post(path.replace("{send_id}", answer["send_id"]),
                                       json={"attempt_id": "ra_" + uuid4().hex}, headers=TRAY)
+        elif path == FACTORY_LIBRARY_THREAD_PATH:
+            moved = await client.patch(path.format(page_id=page_id, thread_id=answer["send_id"]), headers=TRAY,
+                                       json={"action": "resolve", "revision": 1, "version": 1})
         else:
             moved = await client.post(path.replace("{send_id}", answer["send_id"]), headers=TRAY)
         assert moved.status_code == 200, moved.text
