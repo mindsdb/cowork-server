@@ -11,8 +11,9 @@ and page limits, the work item page's Start path and its refusal codes, the
 tray's routes and limits, the records routes with their refusals' statuses,
 their cleanup failure's detail and their marker, the store layout's folder
 names, the quarantine bucket's prefix, the variable that names the process's
-own bucket, and a change card's outcomes, refusals and ``card_changed`` are
-mirrored, under the same names, in cowork's ``src/shared/factory-contract.ts``.
+own bucket, the codes that refuse Start work's Sign off, and a change card's
+outcomes, refusals and ``card_changed`` are mirrored, under the same names, in
+cowork's ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
 Change both sides together. Desktop main shows the last stderr line that starts
 with ``SERVER_REFUSAL_PREFIX`` after a failed start (``serverStartRefusal`` in
@@ -407,6 +408,28 @@ AskNoteText = Annotated[str, StringConstraints(max_length=PLAN_NOTE_MAX_CHARS), 
 #: Terminal. Cowork's own plan asks keep the 8,192 their step_done summary
 #: states.
 ASK_PLAN_MAX_CHARS = 32_768
+
+#: The most characters of Start work's draft a hand-off ask shows, and so
+#: the longest draft Start work submits: the person reads the draft whole
+#: before signing off, and their Sign off adds it to the work item's
+#: description as they read it. ``step_done`` refuses a longer draft, or
+#: one redaction changes, with ``draft_not_shown_in_full``.
+START_DRAFT_MAX_CHARS = 65_536
+
+#: The ``LibraryError`` codes that refuse Start work's Sign off when the work
+#: item's description can't take the signed draft
+#: (``handoff_answers._add_signed_draft``). The answer route sends the code
+#: as the reason of a 409, ``{"reason": code}``. The codes say that the
+#: description's file isn't text, became a link, is past the Library's size
+#: limit or can't be read, that the draft would take the description past that
+#: limit (``invalid_argument``), or that the work item has no description page
+#: (``not_found``). The set holds every code that
+#: ``library.append_to_work_item_note`` and the functions it calls raise.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+START_DRAFT_SIGN_OFF_REFUSALS: frozenset[str] = frozenset({
+    "page_file_not_text", "page_file_link", "page_file_too_large", "page_file_unreadable", "invalid_argument",
+    "not_found",
+})
 
 #: The most notes one send carries. Mirrored in cowork's
 #: src/shared/factory-contract.ts.

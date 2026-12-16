@@ -69,6 +69,7 @@ from cowork.factory.findings_section import read_needs_your_word, with_answer
 from cowork.factory.library_listing import listed
 from cowork.factory.library_update import granted_page, granted_read
 from cowork.factory.mail import write_notice_in_transaction
+from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
@@ -1383,20 +1384,50 @@ def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at
     return snapshot
 
 
-def save_start_draft(*, session: Session, page_id: str, owner: str, project_id: str,
-                     work_item_id: str, session_id: str, draft: str) -> None:
-    """Append the submitted draft to the current description in the sign-off's transaction."""
-    page = session.get(LibraryPageRow, page_id)
+class NoteAppended(NamedTuple):
+    #: The work item's note, which the caller publishes once its write commits.
+    page_id: str
+    #: The version the append made.
+    version: int
+
+
+def append_to_work_item_note(
+    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, page_id: str | None, markdown: str,
+    session_id: str, harness: Harness, source: EventSource,
+) -> NoteAppended:
+    """Append ``markdown`` to the work item's note, its description, as one version in the caller's write, and
+    answer the note's page and that version.
+
+    ``page_id`` is the work item's ``notes_page_id``. Any other page, a page of another owner, project or work
+    item, or no page, refuses with ``not_found``. An edit made to the note's file outside Cowork is kept first as
+    its own version, as before any save. The new body is the head's text, a line end when the head lacks one, one
+    blank line and ``markdown``, with no heading and no attribution; an empty head takes ``markdown`` alone. A
+    body past ``LIBRARY_MAX_BODY_BYTES`` refuses with ``invalid_argument``. Every refusal is a ``LibraryError``
+    raised before the save, so a caller that lets it end its write changes nothing.
+
+    The version's actor is the session ``session_id``, and the same write appends that session's
+    ``report.written`` with ``report_kind`` ``note`` and ``source``. The note waits behind its pending marker until
+    the caller publishes it once the write commits (``publish_pending_page``)."""
+    page = session.get(LibraryPageRow, page_id) if page_id is not None else None
     if page is None or (page.owner_user_id, page.project_id, page.work_item_id, page.kind) != (
-        owner, project_id, work_item_id, "note",
+        owner_user_id, project_id, work_item_id, "note",
     ):
         raise LibraryError("not_found")
-    now = datetime.now(UTC)
-    _keep_outside_edit_before_save(session=session, page=page, at=now)
-    description = _markdown(body=_head_body(session=session, page=page))
-    body = _body_bytes(markdown=description + "\n\n## Plan draft\n\n" + draft)
-    _save_version(session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
-                  base_version=page.head_version, at=now, summary="Plan draft")
+    at = datetime.now(UTC)
+    _keep_outside_edit_before_save(session=session, page=page, at=at)
+    head = _markdown(body=_head_body(session=session, page=page))
+    if head:
+        markdown = head + ("" if head.endswith("\n") else "\n") + "\n" + markdown
+    saved = _save_version(
+        session=session, page=page, body=_body_bytes(markdown=markdown),
+        actor=PageActor(kind="session", id=session_id), base_version=page.head_version, at=at,
+    )
+    append_in_transaction(session=session, event=ReportWritten(
+        user_id=owner_user_id, project_id=project_id, session_id=session_id, harness=harness,
+        work_item_id=work_item_id, source=source,
+        data=ReportWrittenData(page_id=page.page_id, report_kind=page.kind, version=saved.version),
+    ))
+    return NoteAppended(page_id=page.page_id, version=saved.version)
 
 
 def _auto_log_page(*, session: Session, owner_user_id: str, work_item_id: str) -> LibraryPageRow | None:
