@@ -21,7 +21,7 @@ from cowork.factory import events as ev
 from cowork.factory import relaunch as relaunch_module
 from cowork.factory.contract import (
     ERROR_CODE_HEADER, FACTORY_TRAY_COORDINATOR_PATH, FACTORY_TRAY_REOPEN_PATH, FACTORY_TRAY_RESOLVE_PATH,
-    FACTORY_TRAY_SENDS_PATH, FACTORY_TRAY_TAKE_BACK_PATH, FACTORY_WORK_ITEMS_PATH, GO_CHECK_BUDGET_SECONDS,
+    FACTORY_TRAY_SENDS_PATH, FACTORY_TRAY_TAKE_BACK_PATH, FACTORY_WORK_ITEMS_PATH,
     HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, HOSTED_TAB_RELAUNCH_PATH, HOSTED_TAB_REOPEN_PATH, HOSTED_TABS_RESTORABLE_PATH,
     LAUNCH_SEQ_HEADER, SESSION_END_PATH,
 )
@@ -507,7 +507,7 @@ def _slow_take_back(monkeypatch) -> None:
 
     def slow(**arguments):
         took = take_back(**arguments)
-        clock.now += GO_CHECK_BUDGET_SECONDS + 1
+        clock.now += relaunch_module.GO_CHECK_BUDGET_SECONDS + 1
         return took
 
     monkeypatch.setattr(relaunch_module, "time", clock)
