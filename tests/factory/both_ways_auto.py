@@ -48,16 +48,15 @@ The openers, and what each cell runs through:
   question takes a ``suggested`` option, the cell writes one onto the hook's, Anton's and the page's rows and Auto's
   send picks it, so what refuses them is their source or their page.
 - Permissions. ``bash_permission``, ``git_push_permission`` and ``linear_tool_permission``: a PermissionRequest for
-  ``make test``, for ``git push``, and for a Linear MCP tool whose input the card can show (a URL), each a
-  ``permission`` ask in the hook store. A Linear tool whose input the card can't show, such as a new issue's title,
-  answers only in the tab. ``draft_pr_hook``: the draft PR tool's PermissionRequest, which opens the
-  ``reaches_people`` ask.
+  ``make test``, for ``git push``, and for a Linear MCP tool, each a ``permission`` ask in the hook store. The card
+  states each of an MCP tool's arguments, so the Inbox answers it. ``draft_pr_hook``: the draft PR tool's
+  PermissionRequest, which opens the ``reaches_people`` ask.
 - Asks that reach other people, each through its tool's own Claude Code ask (``PERMISSION_REQUESTS``):
   ``linear_ticket_create`` (Start work creates the ticket), ``linear_sub_issues`` (Build creates its parts'
   sub-issues), ``review_push_fixes`` (Review's ``git push``), ``ask_for_reviews`` (Review asks for reviewers),
   ``pr_review_post_comments`` (PR review posts its comments) and ``drafted_message`` (an agent sends the message it
   drafted). A credential reveal is ``ask_user_secret``, and the tab-only asks are ``mcp_elicitation``,
-  ``subagent_plan_hook`` and each tool whose input the card can't show.
+  ``subagent_plan_hook`` and each tool call the card can't show whole.
 - The rest of ``AskKind``. ``session_close``: ``session_end.request_close``, the ``session_close`` tool's opener.
   ``coordinator_replace`` and ``coordinator_restart``: ``coordinator_lifecycle._open_card``. ``rule_proposal``,
   ``work_item_change`` and ``memory_change``: ``test_session_end.open_ask``, which opens each through the broker with
@@ -414,12 +413,12 @@ SPECS: dict[Opener, OpenerSpec] = {
     # Each ask that reaches other people beyond the draft PR goes through its tool's own Claude Code ask. A
     # permission's body takes no mark where the Inbox answers it; a tool whose input the card can't show answers
     # only in the tab.
-    "linear_ticket_create": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined="as_click"),
-    "linear_sub_issues": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined="as_click"),
+    "linear_ticket_create": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
+    "linear_sub_issues": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
     "review_push_fixes": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
-    "ask_for_reviews": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined="as_click"),
-    "pr_review_post_comments": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined="as_click"),
-    "drafted_message": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined="as_click"),
+    "ask_for_reviews": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
+    "pr_review_post_comments": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
+    "drafted_message": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
     # A session close's answer body takes no mark.
     "session_close": OpenerSpec(kind="session_close", askers=("claude_mindshub",), declined=(422, "Invalid answer for this ask")),
     # The coordinator lifecycle route's body (``LifecycleAction``) takes no mark.

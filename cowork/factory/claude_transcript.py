@@ -13,6 +13,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -30,6 +31,8 @@ TAIL_BYTES = 16 * 1024 * 1024
 # Claude has just appended the notification when it submits its prompt.
 _MAIL_TAIL_BYTES = 256 * 1024
 _ABSENT = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}
+#: A subagent's id, which names its file.
+_AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 class TranscriptUnreadable(Exception):
@@ -174,8 +177,11 @@ class HookDecision:
 
 @dataclass
 class TranscriptCalls:
-    """The main thread's tool calls in the transcript's tail, keyed by Claude Code's tool_use id."""
+    """The main thread's tool calls in the transcript's tail, or a subagent's in its own file, keyed by Claude Code's
+    tool_use id."""
 
+    #: Whether the calls are a subagent's, whose lines are all side chains.
+    subagent: bool = False
     uses: dict[str, ToolUse] = field(default_factory=dict)
     results: dict[str, ToolResult] = field(default_factory=dict)
     hook_decisions: dict[str, HookDecision] = field(default_factory=dict)
@@ -242,8 +248,18 @@ def mail_prompt_origin(
     return "unknown"
 
 
-def read_transcript_calls(path: str) -> TranscriptCalls | None:
-    """Parse the transcript's tail. None means there is no transcript to read.
+def subagent_transcript(path: str, agent_id: str) -> str | None:
+    """The file of one subagent's own calls beside the conversation's transcript at ``path``, which Claude Code keeps
+    in ``<config>/projects/<folder>/<session id>/subagents/agent-<agent id>.jsonl``, or None for an id that isn't a
+    plain name."""
+    if transcript_conversation(path) is None or not _AGENT_ID.fullmatch(agent_id):
+        return None
+    return str(PurePath(path).with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl")
+
+
+def read_transcript_calls(path: str, *, subagent: bool = False) -> TranscriptCalls | None:
+    """Parse the transcript's tail. None means there is no transcript to read. A subagent's own file
+    (``subagent_transcript``) holds only its calls, each marked as a side chain.
 
     Raises ``TranscriptUnreadable`` for any other failure to open or read it."""
     try:
@@ -264,11 +280,11 @@ def read_transcript_calls(path: str) -> TranscriptCalls | None:
     finally:
         os.close(fd)
     # A tail that starts inside a line leaves a fragment no model accepts, and _parse skips it.
-    return _parse(data.split(b"\n"))
+    return _parse(data.split(b"\n"), subagent=subagent)
 
 
-def _parse(lines: list[bytes]) -> TranscriptCalls:
-    calls = TranscriptCalls()
+def _parse(lines: list[bytes], *, subagent: bool = False) -> TranscriptCalls:
+    calls = TranscriptCalls(subagent=subagent)
     for line in lines:
         # Most lines hold no tool call, so a substring test skips them before validating. A line can
         # quote another kind's marker in its text, so each kind is tried on its own. A line that
@@ -301,14 +317,14 @@ def _validate(model: type[_Model], line: bytes) -> _Model | None:
 
 def _add_decision(calls: TranscriptCalls, line: bytes) -> None:
     attachment = _validate(_AttachmentLine, line)
-    if attachment is not None and not attachment.isSidechain:
+    if attachment is not None and attachment.isSidechain == calls.subagent:
         decided = attachment.attachment
         calls.hook_decisions[decided.toolUseID] = HookDecision(decision=decided.decision, at=attachment.timestamp)
 
 
 def _add_results(calls: TranscriptCalls, line: bytes) -> None:
     result = _validate(_ResultLine, line)
-    if result is None or result.isSidechain or isinstance(result.message.content, str):
+    if result is None or result.isSidechain != calls.subagent or isinstance(result.message.content, str):
         return
     for part in result.message.content:
         if isinstance(part, _ToolResult) and part.tool_use_id:
@@ -320,7 +336,7 @@ def _add_results(calls: TranscriptCalls, line: bytes) -> None:
 
 def _add_uses(calls: TranscriptCalls, line: bytes) -> None:
     assistant = _validate(_AssistantLine, line)
-    if assistant is None or assistant.isSidechain or isinstance(assistant.message.content, str):
+    if assistant is None or assistant.isSidechain != calls.subagent or isinstance(assistant.message.content, str):
         return
     for part in assistant.message.content:
         if isinstance(part, _ToolUse):

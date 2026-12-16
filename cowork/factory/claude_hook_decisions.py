@@ -33,7 +33,8 @@ class _Output(BaseModel):
 
 class AllowedRule(_Output):
     tool_name: str = Field(alias="toolName")
-    rule_content: str = Field(alias="ruleContent")
+    #: None for a whole tool, which is how Claude Code allows an MCP tool.
+    rule_content: str | None = Field(default=None, alias="ruleContent")
 
 
 class AddRules(_Output):
@@ -43,24 +44,39 @@ class AddRules(_Output):
     rules: list[AllowedRule] = Field(min_length=1)
 
 
+class AddDirectories(_Output):
+    type: Literal["addDirectories"] = "addDirectories"
+    directories: list[str] = Field(min_length=1)
+    destination: Literal["session"] = "session"
+
+
 class SetMode(_Output):
     type: Literal["setMode"] = "setMode"
-    mode: GoMode
+    mode: GoMode | Literal["auto"]
     destination: Literal["session"] = "session"
+
+
+#: What an allow changes in the agent. Every change ends with the agent's session: Claude Code writes the other
+#: destinations to a settings file, which a card never does.
+PermissionUpdate = AddRules | AddDirectories | SetMode
 
 
 class PermissionDecision(_Output):
     behavior: Literal["allow", "deny"]
     updated_input: dict[str, JsonValue] | None = Field(default=None, alias="updatedInput")
-    updated_permissions: list[AddRules | SetMode] | None = Field(default=None, alias="updatedPermissions")
+    updated_permissions: list[PermissionUpdate] | None = Field(default=None, alias="updatedPermissions")
     message: str | None = None
+    #: On a deny, stops the agent's turn, as No does in Claude Code's own prompt. Claude Code then drops a message.
+    interrupt: Literal[True] | None = None
 
     @model_validator(mode="after")
     def _fits_the_behavior(self) -> Self:
         if self.behavior == "deny" and (self.updated_input is not None or self.updated_permissions is not None):
             raise ValueError("a deny changes neither the input nor the permissions")
-        if self.behavior == "allow" and self.message is not None:
-            raise ValueError("only a deny tells the agent a message")
+        if self.behavior == "allow" and (self.message is not None or self.interrupt is not None):
+            raise ValueError("only a deny tells the agent a message or stops it")
+        if self.message is not None and self.interrupt is not None:
+            raise ValueError("Claude Code drops the message of a deny that stops the agent")
         return self
 
 

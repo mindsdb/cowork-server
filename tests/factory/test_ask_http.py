@@ -13,7 +13,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_answers import LinearTicketAnswer, PlanAnswer
 from cowork.factory.ask_broker import AskHold, get_ask_broker
 from cowork.factory.ask_records import Ask, AskQuestion, DraftPr, Grant
-from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, PLAN_NOTE_MAX_CHARS
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
@@ -235,7 +235,11 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     first_start = TypeAdapter(FactoryProposalAnswer).validate_python(content["examples"]["first_start"]["value"])
     assert first_start.memory_level == "normal"
     assert body["required"] and permission["required"] == ["decision"]
-    assert permission["properties"]["decision"]["enum"] == ["allow_once", "allow_rule", "deny"]
+    assert permission["properties"]["decision"]["enum"] == [
+        "allow_once", "deny", "allow_rule", "allow_session", "allow_reads", "allow_folder", "allow_edits",
+        "allow_edits_folder", "allow_auto",
+    ]
+    assert permission["properties"]["note"]["anyOf"][0]["maxLength"] == PLAN_NOTE_MAX_CHARS
     assert proposal["required"] == ["decision", "opened_seq", "pick"]
     assert handoff["required"] == ["decision", "opened_seq"]
     assert handoff["properties"]["decision"]["enum"] == ["start", "not_now", "sign_off", "send_back", "rerun"]

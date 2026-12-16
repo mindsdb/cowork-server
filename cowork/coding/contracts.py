@@ -4,10 +4,11 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator, model_validator
 
 from cowork.coding.redaction import redact_text, sanitize
 from cowork.factory.input_contracts import EngineSubmission, SubmittedInput
+from cowork.coding.command_approvals import CommandWarning, command_warning
 from cowork.coding.questions import PendingQuestion
 from cowork.coding.repository_setup_models import TaskRepositorySetup
 
@@ -283,9 +284,19 @@ class PendingApproval(BaseModel):
     risk: str
     scope: str
     allow_session: bool = False
+    #: What Always allow keeps allowing for the rest of the task: commands that start with these words, run in
+    #: ``cwd``, as ``command_rule`` remembers them. Set whenever ``allow_session`` is: a card shows what it keeps.
+    session_rule: str | None = None
     #: Approving runs ``detail`` as written and nothing else (``runs_only_the_command``).
     command_only: bool = False
     created_at: datetime = Field(default_factory=utc_now)
+
+    @computed_field
+    @property
+    def session_warning(self) -> CommandWarning | None:
+        """Why Always allow keeps more than its words say, as the Factory's card warns of the same rule: its program
+        runs any code it is handed, or scripts the agent can edit. A card asks a second click for it."""
+        return command_warning(self.session_rule) if self.session_rule else None
 
 
 #: The titles of Code's records that open and close an engine approval or
@@ -314,6 +325,7 @@ class ApprovalRecordData(BaseModel):
     risk: str | None = None
     scope: str | None = None
     allow_session: bool | None = Field(default=None, alias="allowSession")
+    session_rule: str | None = Field(default=None, alias="sessionRule")
     command_only: bool | None = Field(default=None, alias="commandOnly")
     decision: str | None = None
     status: str | None = None

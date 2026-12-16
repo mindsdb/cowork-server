@@ -128,7 +128,8 @@ def test_ask_parent_backfills_lossy_ids_in_order_and_scrubs_historical_displays(
         assert first.ask_id == first_id and not first.queue_blocked
         assert second.ask_id == second_id and second.queue_blocked
         assert [prompt.text for prompt in question.questions] == ["Which suite?"]
-        assert restored_tool.grant.tool_name == "Bash" and "inbox" in restored_tool.answerable_in
+        # An older tool grant names none of its arguments, so its card can't show the whole call and its tab answers it.
+        assert restored_tool.grant.tool_name == "Bash" and restored_tool.answerable_in == ["tab"]
         assert empty.answerable_in == blank.answerable_in == ["tab"]
         [(summary, raw_grant, state_name, waited_seconds)] = factory_home.rows(
             sql="SELECT summary, \"grant\", state, waited_seconds FROM asks WHERE ask_id = ?", parameters=(redacted_id,),

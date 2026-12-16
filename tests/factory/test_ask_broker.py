@@ -1,5 +1,6 @@
 """Exercise one store's Ask records, live holds, and ordered lifecycle events together."""
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -9,11 +10,12 @@ import pytest
 from sqlmodel import select
 
 from cowork.factory import ask_broker as broker_module, linear_writes
-from cowork.factory.ask_answers import claude_dialog, hook_question_texts
+from cowork.factory.ask_answers import GRANT_MAX_CHARS, claude_dialog, hook_question_texts
 from cowork.factory.ask_broker import (
     AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker, settle_in_transaction,
 )
-from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, Handoff
+from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, GrantArgument, Handoff
+from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import (
     END_AGENT_REASON, Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded, SessionLaunching,
@@ -396,32 +398,35 @@ def test_uncertain_delivery_never_replays_on_retry(broker):
     assert broker.confirm(ask_id="ask").state == "answered"
 
 
-@pytest.mark.parametrize(("command", "rule"), [
-    ("bash", "bash"), ("/bin/sh -c echo", "Bash(/bin/sh -c:*)"),
-    ("python3.12 check.py", "Bash(python3.12:*)"), ("node check.js", "node *"),
-])
-def test_an_interpreter_rule_is_never_offered_or_accepted(broker, command, rule):
-    grant = Grant(type="command", command=command, remember=rule)
-    _open(broker=broker, ask=_ask(grant=grant), hold=Hold())
-    assert _stored(broker=broker).grant.remember is None
-    with pytest.raises(AskError) as invalid:
-        broker.answer(ask_id="ask", body={"decision": "allow_rule", "rule": rule})
-    assert invalid.value.status_code == 422 and _stored(broker=broker).sent_at is None
+NPM_RULE = PermissionChoice(decision="allow_rule", keeps=["npm run *"], warning="editable_scripts")
 
 
-@pytest.mark.parametrize(("granted", "command"), [
-    ("Bash(make test:*)", "make test api"),
-    ("Bash(npm run test:api:*)", "npm run test:api"),
-    ('Bash(make "client tests":*)', 'make "client tests"'),
+@pytest.mark.parametrize("body", [
+    {"decision": "allow_auto"}, {"decision": "allow_folder"}, {"decision": "allow_rule", "rule": "npm run *"},
+    {"decision": "allow_once", "note": "Run the unit tests only."}, {"decision": "remember"},
 ])
-def test_exact_remember_rule_is_delivered_only_after_the_matching_confirmation(broker, granted, command):
+def test_only_allow_once_deny_or_a_choice_the_card_offers_is_accepted(broker, body):
     hold = Hold()
-    _open(broker=broker, ask=_ask(grant=Grant(type="command", command=command, remember=granted)), hold=hold)
+    grant = Grant(type="command", command="npm run build", choices=[NPM_RULE])
+    _open(broker=broker, ask=_ask(grant=grant), hold=hold)
+    assert _stored(broker=broker).grant.choices == [NPM_RULE]
     with pytest.raises(AskError) as invalid:
-        broker.answer(ask_id="ask", body={"decision": "allow_rule", "rule": "Bash(make:*)"})
-    assert invalid.value.status_code == 422 and not hold.deliveries
-    broker.answer(ask_id="ask", body={"decision": "allow_rule", "rule": granted})
-    assert hold.deliveries[0].rule == granted
+        broker.answer(ask_id="ask", body=body)
+    assert invalid.value.status_code == 422 and not hold.deliveries and _stored(broker=broker).sent_at is None
+    broker.answer(ask_id="ask", body={"decision": "allow_rule"})
+    assert [answer.decision for answer in hold.deliveries] == ["allow_rule"]
+
+
+def test_a_denys_note_reaches_the_hold_and_the_ask_keeps_only_its_length(broker):
+    hold = Hold()
+    note = "Run the unit tests only."
+    _open(broker=broker, hold=hold)
+    broker.answer(ask_id="ask", body={"decision": "deny", "note": note})
+    assert [(answer.decision, answer.note) for answer in hold.deliveries] == [("deny", note)]
+    stored = broker.confirm(ask_id="ask")
+    assert (stored.state, stored.decision) == ("answered", "deny")
+    assert note not in _stored(broker=broker).model_dump_json()
+    assert note not in json.dumps([event.data for event in _events(broker=broker)], default=str)
 
 
 def test_replayed_and_late_adapter_holds_are_released_without_a_decision(broker):
@@ -695,11 +700,13 @@ def test_incomplete_permission_uses_native_prompt(broker, grant):
 def test_permission_redacts_original_storage_and_releases_without_a_decision(broker):
     hold = Hold()
     raw = "token=illustrative-value"
-    ask = _ask(summary=f"Run a task with {raw}?", grant=Grant(type="command", command=f"make test {raw}"))
+    ask = _ask(summary=f"Run a task with {raw}?", grant=Grant(type="command", command=f"make test {raw}",
+                                                              choices=[PermissionChoice(decision="allow_auto")]))
     _open(broker=broker, ask=ask, hold=hold)
     for stored in (_stored(broker=broker), read_factory_state(db_uri=broker.db_uri).open_asks[0]):
-        assert stored.answerable_in == ["tab"] and stored.grant.remember is None
-        assert "[redacted]" in stored.summary and "[redacted]" in stored.grant.command
+        assert stored.answerable_in == ["tab"]
+        assert stored.grant == Grant(type="command", withheld="credential", program="make")
+        assert "[redacted]" in stored.summary
         assert "illustrative-value" not in stored.model_dump_json()
     assert "illustrative-value" not in repr(_events(broker=broker)[0].data)
     with pytest.raises(AskError, match="hold_lost"):
@@ -707,14 +714,34 @@ def test_permission_redacts_original_storage_and_releases_without_a_decision(bro
     assert hold.releases == 1 and hold.deliveries == []
 
 
-def test_unrelated_remember_rule_is_dropped_but_allow_once_reaches_waiter(broker):
+GET_ISSUE = PermissionChoice(decision="allow_rule", keeps=["mcp__linear__get_issue"])
+
+
+@pytest.mark.parametrize(("grant", "shown"), [
+    # A name like ``api_key`` makes its value a credential, whatever the value reads like.
+    (Grant(type="mcp_tool", tool_name="mcp__linear__get_issue", arguments=[GrantArgument(name="api_key", value="EX-1")],
+           choices=[GET_ISSUE]),
+     Grant(type="mcp_tool", tool_name="mcp__linear__get_issue", withheld="credential")),
+    (Grant(type="command", command="echo " + "a" * GRANT_MAX_CHARS, choices=[PermissionChoice(decision="allow_auto")]),
+     Grant(type="command", withheld="too_long", program="echo")),
+    # A tool call that names none of its arguments isn't shown whole, so the card offers no lasting choice for it.
+    (Grant(type="mcp_tool", tool_name="mcp__linear__get_issue", choices=[GET_ISSUE]),
+     Grant(type="mcp_tool", tool_name="mcp__linear__get_issue")),
+])
+def test_a_request_the_card_cant_show_whole_offers_no_lasting_choice_and_only_its_tab_answers(broker, grant, shown):
+    opened = broker.open(ask=_ask(grant=grant), hold=Hold(), source="hook", tool_name=grant.tool_name or "Bash", **SCOPE)
+    assert (opened.grant, opened.answerable_in) == (shown, ["tab"])
+
+
+def test_a_choice_whose_words_may_hold_a_credential_is_dropped_but_allow_once_reaches_waiter(broker):
     hold = Hold()
-    opened = _open(broker=broker, ask=_ask(
-        grant=Grant(type="command", command="make test", remember="Bash(git status:*)"),
-    ), hold=hold)
-    assert opened.grant.remember is None and "inbox" in opened.answerable_in
+    opened = _open(broker=broker, ask=_ask(grant=Grant(type="command", command="make test", choices=[
+        PermissionChoice(decision="allow_rule", keeps=["make test token=illustrative-value"]),
+        PermissionChoice(decision="allow_auto"),
+    ])), hold=hold)
+    assert opened.grant.choices == [PermissionChoice(decision="allow_auto")] and "inbox" in opened.answerable_in
     with pytest.raises(AskError) as invalid:
-        broker.answer(ask_id="ask", body={"decision": "allow_rule", "rule": "Bash(git status:*)"})
+        broker.answer(ask_id="ask", body={"decision": "allow_rule"})
     assert invalid.value.status_code == 422
     broker.answer(ask_id="ask", body={"decision": "allow_once"})
     assert [answer.decision for answer in hold.deliveries] == ["allow_once"]

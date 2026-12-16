@@ -75,6 +75,8 @@ class EngineAskData(BaseModel):
     cwd: str | None = None
     #: Approving runs the card's command and nothing else (``runs_only_the_command``).
     command_only: bool = Field(default=False, alias="commandOnly")
+    #: What Allow for this task keeps allowing: commands that start with these words (``PendingApproval``).
+    session_rule: str | None = Field(default=None, alias="sessionRule")
 
     @property
     def approval_decision(self) -> ApprovalDecision | None:

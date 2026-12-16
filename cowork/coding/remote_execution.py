@@ -576,6 +576,9 @@ class RemoteExecutionCoordinator:
                 # widens the sandbox, so the card says which, as a local card does.
                 pending = ApprovalBroker.describe(method, data).model_copy(update={"id": approval_id})
             else:
+                # Always allow is offered only with the words it keeps, shown whole.
+                rule = data.get("sessionRule")
+                session_rule = rule if isinstance(rule, str) and rule.strip() and redact_text(rule) == rule else None
                 pending = PendingApproval(
                     id=approval_id,
                     method=method,
@@ -587,7 +590,8 @@ class RemoteExecutionCoordinator:
                     cwd=redact_text(str(data.get("cwd")))[:32_768] if data.get("cwd") else None,
                     risk=str(data.get("risk") or "review"),
                     scope=str(data.get("scope") or "once"),
-                    allow_session=bool(data.get("allowSession")),
+                    allow_session=bool(data.get("allowSession")) and session_rule is not None,
+                    session_rule=session_rule if data.get("allowSession") else None,
                 )
             return pending, CodingEvent(
                 type=EventType.approval,
@@ -601,6 +605,7 @@ class RemoteExecutionCoordinator:
                     "risk": pending.risk,
                     "scope": pending.scope,
                     "allowSession": pending.allow_session,
+                    "sessionRule": pending.session_rule,
                 },
             )
         if event.kind == "event":
