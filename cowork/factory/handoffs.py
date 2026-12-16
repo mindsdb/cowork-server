@@ -37,6 +37,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
+from cowork.factory.project_connections import connector_read_scope_in_session
 from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
@@ -278,13 +279,44 @@ def latest_sign_off(*, session: Session, item: WorkItem, subject_session_id: str
     ).limit(1)).first()
 
 
+def takes_linear_ticket(*, session: Session, item: WorkItem) -> bool:
+    """Whether a signed draft of ``item`` can still become a Linear ticket: its kind of work has Start work's
+    ``create_ticket`` step, it has no Linear issue yet, and its Project names one Linear connection with a team.
+
+    Sign off asks this before it marks the ticket due, and every later read asks it again, since the person may
+    change the kind, the connection or the team after their Sign off. A Project that is gone, or whose connections
+    can't be read, takes no ticket, so the work item still hands off without one."""
+    if ("start_work" not in flow_agents(item.work_kind)
+            or not step_allowed(work_kind=item.work_kind, flow_agent="start_work", step="create_ticket")
+            or any(source.provider == "linear" for source in item.sources)):
+        return False
+    try:
+        _, team = connector_read_scope_in_session(session=session, project_id=item.project_id)
+    except ValueError:
+        # ProjectNotFoundError and pydantic's ValidationError are ValueErrors too.
+        return False
+    return team is not None
+
+
+def linear_ticket_pending(*, session: Session, item: WorkItem, signed: AskRow | None) -> bool:
+    """Whether the hand-off waits for the ticket of the ``signed`` draft: its Sign off left the ticket due
+    (``Handoff.linear_ticket_due``), and the ticket can still be created."""
+    return bool(signed and signed.handoff and signed.handoff.get("linear_ticket_due")
+                and takes_linear_ticket(session=session, item=item))
+
+
 def hand_off_due_after_sign_off(*, session: Session, item: WorkItem, subject_session_id: str) -> bool:
     """Whether the subject's newest sign-off was answered Sign off while its own work goes on after it
     (``Handoff.continue_line``), as a writer's draft PR does (``sign_off_successor``), and no next-agent or final
-    ask has opened on the subject since. The agent hands off itself once that work is done."""
+    ask has opened on the subject since. The agent hands off itself once that work is done. Start work goes on only
+    for its Linear ticket, so nothing is due once that ticket can't be created (``takes_linear_ticket``)."""
     signed = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
-    if (signed is None or signed.state != "answered" or signed.decision != "sign_off"
-            or not Handoff.model_validate(signed.handoff).continue_line):
+    if signed is None or signed.state != "answered" or signed.decision != "sign_off":
+        return False
+    handoff = Handoff.model_validate(signed.handoff)
+    if not handoff.continue_line or (
+        handoff.linear_ticket_due and not linear_ticket_pending(session=session, item=item, signed=signed)
+    ):
         return False
     handed_off = session.exec(_subject_asks(item=item, subject_session_id=subject_session_id).where(
         AskRow.opened_seq > signed.opened_seq, col(AskRow.handoff)["kind"].as_string().in_(("next", "final")),
@@ -292,17 +324,46 @@ def hand_off_due_after_sign_off(*, session: Session, item: WorkItem, subject_ses
     return handed_off is None
 
 
+def _draft_signed_off(*, sign_off: AskRow) -> bool:
+    return bool(sign_off.state == "answered" and sign_off.decision == "sign_off"
+                and sign_off.summary and sign_off.answered_in == "inbox")
+
+
+def carried_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+    """The sign-off of an earlier Start work session whose draft the subject, the Start work session that runs now,
+    goes on with: the person signed it off and it left a Linear ticket due. The person approved those words already,
+    so a Start work that runs again creates the ticket from them, with no second Sign off.
+
+    Only the work item's newest sign-off counts, so a draft the person sent back, or one that still waits for their
+    answer, is never passed over for an earlier one. A draft whose session already offered the agent after it has
+    done its part, so a Start work that runs after that writes a draft of its own."""
+    if item.flow_step != "start_work" or current_flow_session(session=session, item=item) != subject_session_id:
+        return None
+    asks = select(AskRow).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        col(AskRow.handoff).is_not(None),
+    ).order_by(col(AskRow.opened_seq).desc()).limit(1)
+    signed = session.exec(asks.where(AskRow.kind == "sign_off")).first()
+    if signed is None or signed.session_id == subject_session_id or not _draft_signed_off(sign_off=signed):
+        return None
+    handoff = Handoff.model_validate(signed.handoff)
+    if handoff.flow_agent != "start_work" or not handoff.linear_ticket_due:
+        return None
+    offered = session.exec(asks.where(
+        AskRow.session_id != subject_session_id, AskRow.opened_seq > signed.opened_seq,
+        col(AskRow.handoff)["kind"].as_string().in_(("next", "final")),
+        col(AskRow.handoff)["redo_of"].as_string().is_(None),
+    )).first()
+    return signed if offered is None else None
+
+
 def approved_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
+    """The sign-off whose draft the person approved for the subject: the subject's own newest sign-off, or the one a
+    Start work that runs again goes on with when it opened none of its own (``carried_start_draft``)."""
     sign_off = latest_sign_off(session=session, item=item, subject_session_id=subject_session_id)
-    if (sign_off and sign_off.state == "answered" and sign_off.decision == "sign_off"
-            and sign_off.summary and sign_off.answered_in == "inbox"):
-        return sign_off
-    return None
-
-
-def linear_ticket_pending(*, item: WorkItem, signed: AskRow | None) -> bool:
-    return bool(signed and signed.handoff and signed.handoff.get("linear_ticket_due")
-                and not any(source.provider == "linear" for source in item.sources))
+    if sign_off is None:
+        return carried_start_draft(session=session, item=item, subject_session_id=subject_session_id)
+    return sign_off if _draft_signed_off(sign_off=sign_off) else None
 
 
 def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
@@ -313,7 +374,7 @@ def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id
         raise HandoffError("sign_off_required", hint=(
             'Open the draft with step_done(agent_step="sign_off", summary=...) and wait for the person to sign off.'
         ))
-    if linear_ticket_pending(item=item, signed=signed):
+    if linear_ticket_pending(session=session, item=item, signed=signed):
         raise HandoffError("linear_ticket_due", hint="Create the signed ticket through its own approval before handing off.")
     return signed
 
@@ -332,11 +393,13 @@ def _report_written(*, session: Session, item: WorkItem, subject_session_id: str
     """Whether the subject wrote its report: a page on the work item, or a version of the page it was started to
     update. Start work's report is its ticket draft, which no page holds until the person signs it off, so a Start
     work subject wrote its report once it submitted a draft: ``draft``, the one its sign-off submits now, or the draft
-    an earlier sign-off of its holds, whether the person signed it off, sent it back or never answered it."""
+    an earlier sign-off of its holds, whether the person signed it off, sent it back or never answered it. A Start
+    work that goes on with the draft of the session before it has that one (``carried_start_draft``)."""
     if item.flow_step == "start_work" and (draft or session.exec(select(AskRow.ask_id).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
         AskRow.session_id == subject_session_id, AskRow.kind == "sign_off", AskRow.summary != "",
-    ).limit(1)).first() is not None):
+    ).limit(1)).first() is not None
+            or carried_start_draft(session=session, item=item, subject_session_id=subject_session_id) is not None):
         return True
     if session.exec(select(LibraryPageRow.page_id).where(
         LibraryPageRow.owner_user_id == item.owner_user_id, LibraryPageRow.project_id == item.project_id,
@@ -947,9 +1010,11 @@ def _submit(
             raise HandoffError("gate_open", hint="The person is still deciding on the earlier draft shown for sign-off.")
         return {"gate_ask_id": existing.ask_id}, None
     if kind == "next":
-        approved = latest_sign_off(session=session, item=item, subject_session_id=session_id)
+        approved = (latest_sign_off(session=session, item=item, subject_session_id=session_id)
+                    or carried_start_draft(session=session, item=item, subject_session_id=session_id))
         if approved and approved.state == "answered" and approved.decision == "sign_off":
-            # A delayed completion after Not now returns the proposal the user's sign-off already opened.
+            # A delayed completion after Not now returns the proposal that the user's sign-off, or the ticket
+            # created from it, already opened.
             successor = session.exec(_subject_asks(item=item, subject_session_id=session_id).where(
                 AskRow.opened_seq > approved.opened_seq, col(AskRow.handoff)["kind"].as_string() == "next",
             ).limit(1)).first()
@@ -1073,11 +1138,16 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
 
 
 def read_gate_decisions(*, db_uri: str, item: WorkItem, session_id: str) -> dict:
+    """The answer to the session's newest sign-off and to its newest plan, as ``work_item_get`` reads them to an
+    agent. A Start work that runs again and goes on with the draft signed before it reads that sign-off, so it creates
+    the ticket instead of writing a second draft (``carried_start_draft``)."""
     with read_transaction(db_uri=db_uri) as db:
         asks = _subject_asks(item=item, subject_session_id=session_id)
         result = {}
         for kind in ("sign_off", "plan_review"):
             row = db.exec(asks.where(AskRow.kind == kind).limit(1)).first()
+            if row is None and kind == "sign_off":
+                row = carried_start_draft(session=db, item=item, subject_session_id=session_id)
             if row is not None:
                 result[kind] = {"gate_ask_id": row.ask_id, "opened_seq": row.opened_seq,
                                 "state": row.state, "decision": row.decision}
@@ -1154,6 +1224,21 @@ def read_signed_draft(*, db_uri: str, item: WorkItem) -> SignedDraft | None:
         return signed_draft_in_transaction(session=db, item=item)
 
 
+def open_ended_card(*, session: Session, item: WorkItem, subject_session_id: str) -> Ask:
+    """Open the card of a subject that ended without a hand-off. It offers the subject's run again, and the agent
+    after it where the work item is ready for that one: after Start work, only once its draft is signed off and waits
+    for no Linear ticket."""
+    assert item.flow_step is not None
+    next_agent = (following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
+                  if item.work_kind and item.flow_step in flow_agents(item.work_kind) else None)
+    if item.flow_step == "start_work":
+        signed = approved_start_draft(session=session, item=item, subject_session_id=subject_session_id)
+        if signed is None or linear_ticket_pending(session=session, item=item, signed=signed):
+            next_agent = None
+    return _open(session=session, item=item, subject_session_id=subject_session_id, kind="ended", next_agent=next_agent,
+                 summary=f"{FLOW_AGENT_LABELS[item.flow_step]} ended without a hand-off.")
+
+
 def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) -> None:
     if (not event.work_item_id or not event.session_id or event.data.reason in {"clear", "resume", "fork", "branch"}
             or event.source == "launcher" and event.data.reason in get_args(LaunchFailedReason)):
@@ -1195,11 +1280,4 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
                 return
         if gate.state == "open":
             finish_in_transaction(session=session, row=gate, state="withdrawn", reason="Agent ended", source="sidecar")
-    next_agent = (following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
-                  if item.work_kind and item.flow_step in flow_agents(item.work_kind) else None)
-    if item.flow_step == "start_work":
-        signed = approved_start_draft(session=session, item=item, subject_session_id=event.session_id)
-        if signed is None or linear_ticket_pending(item=item, signed=signed):
-            next_agent = None
-    _open(session=session, item=item, subject_session_id=event.session_id, kind="ended", next_agent=next_agent,
-          summary=f"{FLOW_AGENT_LABELS[item.flow_step]} ended without a hand-off.")
+    open_ended_card(session=session, item=item, subject_session_id=event.session_id)

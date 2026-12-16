@@ -291,6 +291,8 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
         'You are the coordinator for the Cowork project "auth". Answer the user\'s questions about this project\'s '
         "agents and work items. Read them with session_list, work_item_list and work_item_get."
     )
+    assert ("Read linked Linear tickets with linear_issue_get. When it returns linear_connection_missing, "
+            "tell the user its setup steps and wait for the project's Linear connection before retrying.") in line
     for words in ("propose it with session_propose", "propose it with work_item_propose",
                   "Start and change nothing yourself.", "library_read as project:state, project:log and project:context",
                   "never write the README."):

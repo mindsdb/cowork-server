@@ -133,6 +133,9 @@ class SnapshotWorkItem(WorkItem):
     #: The project coordinator's newest suggestion for the work item or to-do (``coordinator_suggestions``), or
     #: None, as always while "Suggest each agent's picks" is off.
     suggestion: CoordinatorSuggestion | None = None
+    #: Whether the Linear ticket that a signed Plan waits for can still be created (``handoffs.takes_linear_ticket``).
+    #: It says so only while the item is in progress at Plan, where that wait happens, and is False on every other item.
+    takes_linear_ticket: bool
 
 
 class LatestPage(BaseModel):

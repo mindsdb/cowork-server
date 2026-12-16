@@ -16,7 +16,7 @@ from cowork.factory.anton_asks import MORE_TIME_SECONDS, more_time_target, recor
 from cowork.factory.anton_ticket_line import send_anton_ticket_lines
 from cowork.agent_warmup import request_agent_warmup
 from cowork.factory.ask_answers import (
-    AnswerItem, AskError, PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer,
+    AnswerItem, AskError, LinearTicketAnswer, PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer,
 )
 from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, hook_plan_ask, refuse_chat_answers
 from cowork.factory.tray_reopen import record_reopen_go, writer_reopen_ask
@@ -132,6 +132,7 @@ def _answer_schema() -> dict:
              "required": ["retry"], "additionalProperties": False}
     return {"anyOf": [
         PermissionAnswer.model_json_schema(), question, ReachesPeopleAnswer.model_json_schema(),
+        LinearTicketAnswer.model_json_schema(),
         PlanAnswer.model_json_schema(), HandoffAnswer.model_json_schema(),
         FactoryPlanAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
         rules, retry, MemoryChangeAnswer.model_json_schema(), changes,
@@ -162,6 +163,10 @@ def _answer_schema() -> dict:
             "factory_plan": {"value": {"decision": "approve_review_edits", "opened_seq": 3}},
             "permission": {"value": {"decision": "allow_once"}},
             "draft_pr": {"summary": "Allow a draft PR ask's push once", "value": {"decision": "allow_once"}},
+            "linear_ticket": {
+                "summary": "Create a Linear ticket with the text its card shows, edits included",
+                "value": {"decision": "allow_once", "title": "Keep a file's BOM", "description": "Uploads drop it."},
+            },
             "question": {"value": {"answers": [{"index": 0, "values": ["Continue"]}]}},
             "plan_accepted": {
                 "summary": "Approve a Claude Code agent's own plan",

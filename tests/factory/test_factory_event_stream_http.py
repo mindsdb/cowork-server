@@ -20,6 +20,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from uuid import UUID
 
 import httpx
 import pytest
@@ -31,11 +32,12 @@ from cowork.factory.contract import RESTORE_MARKER_SUFFIX, SESSION_EVENTS_PATH
 from cowork.factory.event_stream import append_event, stream_position
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryWorkItemRow
+from cowork.factory.models import FactoryProjectLinearTeam, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WorkItemCreate, WorkItemPatch
 from cowork.factory.work_items import create_work_item, join_work_item, patch_work_item
 from cowork.factory.notifier import notifier_for
 from cowork.factory.start import after_public_migrations
+from cowork.models.project import Project
 from cowork.server import create_app
 
 TOKEN = "factory-stream-test-token"
@@ -214,6 +216,45 @@ async def test_the_snapshot_answers_the_owners_work_items_at_its_seq(stream_serv
 
     # The user's answer to an ask is the user's last action on the item.
     assert answer["work_items"][0]["changed_seq"] == answered == answer["as_of_seq"]
+
+
+async def test_the_snapshot_says_which_plan_can_still_create_its_linear_ticket(
+    stream_server, factory_work_item_project, monkeypatch,
+):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner-1")
+    db_uri, project_id = stream_server.db_uri, UUID(factory_work_item_project)
+
+    def create(title: str, state: str, flow_step: str) -> str:
+        item = create_work_item(db_uri=db_uri, owner_user_id="owner-1", project_id=factory_work_item_project,
+                                item=WorkItemCreate(title=title, work_kind="feature"))
+        with write_path.write_transaction(db_uri=db_uri) as session:
+            row = session.get(FactoryWorkItemRow, item.id)
+            row.state, row.flow_step = state, flow_step
+        return item.id
+
+    def select_team() -> None:
+        with write_path.write_transaction(db_uri=db_uri) as session:
+            session.get(Project, project_id).code_connections = [{"provider": "linear", "name": "tracker"}]
+            session.add(FactoryProjectLinearTeam(project_id=project_id, connection_name="tracker", team_key="ENG"))
+
+    def remove_team() -> None:
+        with write_path.write_transaction(db_uri=db_uri) as session:
+            session.delete(session.get(FactoryProjectLinearTeam, project_id))
+
+    async def served() -> dict[str, bool]:
+        async with stream_server.client() as client:
+            state = (await client.get("/api/v1/factory/state")).json()
+        return {item["id"]: item["takes_linear_ticket"] for item in state["work_items"]}
+
+    at_plan = await asyncio.to_thread(create, "At Plan", "in_progress", "start_work")
+    # Only an item in progress at Plan waits for its ticket.
+    others = [await asyncio.to_thread(create, "Not started", "draft", "start_work"),
+              await asyncio.to_thread(create, "At Build", "in_progress", "build")]
+    assert await served() == dict.fromkeys([at_plan, *others], False)
+    await asyncio.to_thread(select_team)
+    assert await served() == {at_plan: True, **dict.fromkeys(others, False)}
+    await asyncio.to_thread(remove_team)
+    assert await served() == dict.fromkeys([at_plan, *others], False)
 
 
 async def test_the_snapshot_holds_no_work_items_without_a_signed_in_owner(stream_server, factory_work_item_project, monkeypatch):

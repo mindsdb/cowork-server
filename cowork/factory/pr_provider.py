@@ -10,7 +10,9 @@ import httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from cowork.coding.github_pull_requests import GitHubPullRequests
-from cowork.coding.integrations import DeveloperIntegrationService, DeveloperRequestRefused, ProjectSourceOutOfScope
+from cowork.coding.integrations import (
+    DeveloperAccessRefused, DeveloperIntegrationService, DeveloperRequestRefused, ProjectSourceOutOfScope,
+)
 from cowork.coding.project_models import CodeProject
 from cowork.coding.workspace import WorkspaceError
 from cowork.factory.connector_reads import FactoryConnectorRefusal, ProjectGitHubScope, ProjectRepository
@@ -117,6 +119,15 @@ class PullRequestRefused(Exception):
     """GitHub read the create-a-pull-request call and refused it; the text is GitHub's own reason."""
 
 
+class PullRequestAccessRefused(FactoryConnectorRefusal):
+    """GitHub refused the connection itself. It reads as ``provider_unavailable``, and ``refused`` holds GitHub's
+    answer for a caller that names what the connection lacks."""
+
+    def __init__(self, *, refused: DeveloperAccessRefused) -> None:
+        super().__init__("provider_unavailable")
+        self.refused = refused
+
+
 _Get = Callable[..., httpx.Response]
 _Date = TypeAdapter(AwareDatetime)
 _UNAVAILABLE = (WorkspaceError, httpx.HTTPError, OSError, ValueError, TypeError, KeyError, AttributeError)
@@ -219,6 +230,8 @@ class FactoryPRProvider:
                 result.append(pull.snapshot(target=target))
         except ProjectSourceOutOfScope:
             raise FactoryConnectorRefusal("out_of_scope") from None
+        except DeveloperAccessRefused as refused:
+            raise PullRequestAccessRefused(refused=refused) from None
         except _UNAVAILABLE:
             raise FactoryConnectorRefusal("provider_unavailable") from None
         return result

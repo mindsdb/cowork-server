@@ -3,10 +3,10 @@
 from datetime import UTC, datetime
 from typing import Literal, Self, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
-from cowork.factory.linear_contracts import LinearCard
+from cowork.factory.linear_contracts import LinearCard, LinearWriteKind
 from cowork.factory.contract import (
     ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness, WorkItemChangeOutcome,
     WorkItemChangeRefusal,
@@ -63,6 +63,15 @@ AskKind = Literal[
 #: notes, which only that send's Sent row shows (``cowork.factory.tray_reopen``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
                                     "coordinator_replace", "coordinator_restart", "writer_reopen"})
+
+
+def opened_ahead(*, kind: str | None, source: str | None) -> bool:
+    """Whether Cowork itself opened this ask of other people before its agent waits on it: the sub-issues' card,
+    which opens when the user approves Build's split. Build keeps working while it waits, and only its call for one
+    of the parts holds it later. A card that a tool call or a hook opened holds its agent, as its kind says."""
+    return kind == "reaches_people" and source == "sidecar"
+
+
 MemorySlot = Literal["profile", "rules", "lessons"]
 #: A repository item is a fact an agent learned about one of its work item's
 #: repositories; it lives in that repository's ``lessons`` slot.
@@ -110,6 +119,26 @@ class ProposedPart(BaseModel):
     high_hours: float = Field(ge=0)
     repository_ids: list[str]
     effort: str | None = None
+
+
+class StartOwnPicks(BaseModel):
+    """Which of a Start's picks the user made in the Start box. The picks themselves also hold the defaults the box
+    filled in, so their values can't say. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The harness, with Claude Code's sign-in.
+    harness: StrictBool
+    #: The model, which comes from its harness's menu, so it goes with ``harness``.
+    model: StrictBool
+    #: The effort, with Ultracode.
+    effort: StrictBool
+
+    @model_validator(mode="after")
+    def _a_model_names_its_harness(self) -> Self:
+        if self.model and not self.harness:
+            raise ValueError("a picked model goes with its harness")
+        return self
 
 
 class Proposal(BaseModel):
@@ -165,6 +194,11 @@ class Proposal(BaseModel):
     #: title. Its ``recommended_*`` fields then hold those picks in full, and ``harness``, ``model``, ``effort``
     #: and ``ultracode`` equal them. None for every other proposal. Mirrored in cowork's parseAskProposal.
     suggested_by: FlowAgent | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Which of this proposal's picks the user made in the Start box, on Plan's card while the coordinator prepares
+    #: the work item. The card keeps those over the kind's row and the coordinator's suggestion, and so does a
+    #: change of kind (``first_start.reopen_for_kind``). None where the user made none, and on every other proposal.
+    #: Mirrored in cowork's parseAskProposal.
+    own_picks: StartOwnPicks | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _effort_fits_the_harness(self) -> Self:
@@ -316,6 +350,22 @@ class WorkItemChange(BaseModel):
 DraftPrAgent = Literal["build", "debug", "review"]
 
 
+#: What a draft PR's push or PR lacks on GitHub, which the user fixes: the Project's GitHub connection for the
+#: repository, a working sign-in, the token's Contents, Workflows or Pull requests write permission, or the
+#: organization's approval. ``cowork.factory.draft_pr_access`` words each one for the agent. Mirrored as
+#: DRAFT_PR_MISSING in cowork's src/shared/factory-contract.ts, which words each one for the window.
+DraftPrMissing = Literal["connection", "sign_in", "contents", "workflow", "pull_requests", "organization"]
+
+
+class DraftPrFailure(BaseModel):
+    """Why the user's Allow once opened no PR. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: What the user can fix on GitHub or in Project settings; None for any other failure.
+    missing: DraftPrMissing | None = None
+    #: The refusal's own words, with any credential removed, which the window shows when ``missing`` is None.
+    reason: str
+
+
 class DraftPr(BaseModel):
     """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
     whose title is ``title`` and whose body is ``body`` followed by ``published_body_tail``. When the branch already
@@ -334,6 +384,8 @@ class DraftPr(BaseModel):
     #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
     #: hook, which opens its ask before the call, never holds any. Left off when empty.
     published_body_tail: str = Field(default="", exclude_if=lambda value: not value)
+    #: Set on the answered ask when its Allow once opened no PR. Left off until then.
+    failure: DraftPrFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class AskOpening(BaseModel):
@@ -359,8 +411,9 @@ class AskOpening(BaseModel):
     handoff: Handoff | None = Field(default=None, exclude_if=lambda value: value is None)
     changes: list[WorkItemChange] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
-    #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
+    #: The ticket, sub-issues or update a Linear ask shows, on a ``reaches_people`` ask; None on every other ask.
     linear_write: LinearCard | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
     draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
     answerable_in: list[Literal["inbox", "tab"]]
     opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -608,3 +661,8 @@ def proposal_of(*, row: AskRow) -> Proposal | None:
 def draft_pr_of(*, row: AskRow) -> DraftPr | None:
     """The stored push and PR of a draft PR ask, read as its model; None for an ask that carries none."""
     return None if row.draft_pr is None else DraftPr.model_validate(row.draft_pr)
+
+
+def linear_kind_of(*, row: AskRow) -> LinearWriteKind | None:
+    """What a Linear ask writes: the ticket, the sub-issues or an update; None for every other ask."""
+    return None if row.linear_write is None else row.linear_write["kind"]

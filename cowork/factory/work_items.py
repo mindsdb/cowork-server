@@ -533,6 +533,10 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
                         reopen_launch_ask(session=session, row=gate, reason="repositories_changed", proposal=proposal)
         for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories"}).items():
             setattr(row, field, value)
+        if "priority" in patch.model_fields_set:
+            from cowork.factory.linear_writes import refresh_ticket_priority_in_transaction
+
+            refresh_ticket_priority_in_transaction(db=session, work_item_id=row.id, priority=row.priority)
         if kind_changed and not draft:
             from cowork.factory.handoffs import reopen_handoffs_for_kind
 

@@ -318,10 +318,10 @@ async def test_a_wait_returns_as_soon_as_mail_arrives(mailroom):
         "id": sent["id"], "from": "start-12", "subject": "second",
         "trust": "peer_session_message", "instruction": INSTRUCTION,
     }]}
-    # The wait marks nothing read: it returns at once while the mail stays unread.
-    started = loop.time()
-    assert await mailroom.call("start-13", "mail_wait", timeout_seconds=50) == (False, woke)
-    assert loop.time() - started < 1
+    # The wait marks nothing read: it returns at once while the mail stays unread. A blocked wait would run to
+    # its 50 s cap, so 10 s tells the two apart and leaves a slow CI runner room.
+    second = mailroom.call("start-13", "mail_wait", timeout_seconds=50)
+    assert await asyncio.wait_for(second, timeout=10) == (False, woke)
     _, read = await mailroom.call("start-13", "mail_read")
     assert [message["id"] for message in read["messages"]] == [sent["id"]]
 

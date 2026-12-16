@@ -336,16 +336,38 @@ def test_start_work_keeps_credential_shaped_text_out_of_the_draft_and_reads_the_
              "draft_not_shown_in_full", "its hint names the first line to change", "3. sign-off.")
 
 
-def test_start_work_never_appends_its_draft_and_the_signed_draft_stands_as_the_ticket():
+def test_start_work_never_appends_its_draft_and_the_description_keeps_the_signed_one():
     """Cowork adds Plan's draft to the description when the person signs off, so a draft Plan appended itself would
     stand there twice after Sign off and stay after a Send back."""
     body = prose("start-work")
     in_order(body, "2. ticket draft.", "never append the draft to the description with work_item_note_append",
              "cowork adds it when the person signs off", "append only what the person asks for in the chat",
              "3. sign-off.")
-    in_order(body, "4. create the ticket.", "when ticket creation is unavailable, the signed-off draft that cowork "
-             "added to the description stands as the ticket")
+    in_order(body, "4. create the ticket.", "when the project has no linear team, cowork offers the next agent at the "
+             "sign off, and the description keeps the signed draft")
     assert "keep the draft in the work item's description" not in body
+    # The next agent waits for a ticket that is due, so the skill never lets the draft stand in for it.
+    assert "stands as the ticket" not in body
+
+
+def test_start_work_says_what_to_do_after_each_answer_that_creates_no_ticket():
+    """A Plan that can't tell a timeout from a refusal ends its turn with the next agent blocked and says nothing. So
+    the step names each code the create call answers when no ticket exists, with what to do next."""
+    body = prose("start-work")
+    step = body[body.index("4. create the ticket."):]
+    in_order(step, "cowork offers no next agent before it exists",
+             "not now, the call returns ask_denied", "ask again only when the person asks for the ticket",
+             "on no_answer, nothing was written", "say in the chat that the ticket still waits, end your turn, and call "
+             "again when the person returns",
+             "on go_changed, nothing was written either", "read the work item again, then call again",
+             "on linear_failed, report linear's message, and call again when the person asks")
+
+
+def test_a_plan_that_runs_again_creates_the_ticket_from_the_draft_the_person_already_signed():
+    body = prose("start-work")
+    in_order(body[body.index("4. create the ticket."):], "when you run again, work_item_get already shows your sign_off "
+             "answered with decision sign_off, and the work item has no linear issue", "write no new draft", "report create_ticket",
+             "linear_issue_create with that signed draft from work_item_get")
 
 
 def test_start_work_puts_its_hand_off_remarks_on_the_resume_card_not_in_the_draft():

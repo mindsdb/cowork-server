@@ -1552,9 +1552,26 @@ def test_every_tool_that_can_write_outside_cowork_is_a_write_tool():
     assert outside_writers <= set(contract.COWORK_WRITE_TOOLS)
 
 
+def test_the_linear_write_values_the_window_reads():
+    """The names the window mirrors for a Linear ask outside its card: the New lines, the close check's field and the
+    work item's."""
+    from cowork.factory.inbox_new import NewLineCode
+    from cowork.factory.linear_contracts import LinearWriteKind
+    from cowork.factory.session_end import CloseCheckAsk
+
+    assert get_args(LinearWriteKind) == ("ticket", "sub_issues", "update")
+    assert [code for code in get_args(NewLineCode) if code.startswith("ask.linear_")] == [
+        f"ask.linear_{kind}" for kind in get_args(LinearWriteKind)
+    ]
+    assert CloseCheckAsk.model_fields["linear_kind"].annotation == LinearWriteKind | None
+    takes_ticket = schemas.SnapshotWorkItem.model_fields["takes_linear_ticket"]
+    assert takes_ticket.annotation is bool and takes_ticket.is_required()
+
+
 def test_the_coordinator_prepares_new_work_values():
     """The names the window mirrors for the coordinator's preparation of new work: Start's field and its refusal,
-    the model menu's route and body, the suggestion's shape and the API marker."""
+    the model menu's route and body, the suggestion's shape, the user's own picks and the API markers."""
+    from cowork.factory.ask_records import Proposal, StartOwnPicks
     from cowork.factory.coordinator_suggestions import CoordinatorSuggestion
     from cowork.factory.model_menu import MODEL_MENU_MAX_MODELS, FactoryModelMenu, ModelMenuEntry
     from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
@@ -1566,8 +1583,11 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(ModelMenuEntry.model_fields) == ["id", "efforts"]
     assert MODEL_MENU_MAX_MODELS == 200
     assert contract.NO_COORDINATOR == "no_coordinator"
-    assert list(FactoryStartRequest.model_fields)[-1] == "coordinator_prepares"
+    assert list(FactoryStartRequest.model_fields)[-2:] == ["coordinator_prepares", "own_picks"]
     assert FactoryStartRequest.model_fields["coordinator_prepares"].default is False
+    assert FactoryStartRequest.model_fields["own_picks"].default is None
+    assert list(StartOwnPicks.model_fields) == ["harness", "model", "effort"]
+    assert Proposal.model_fields["own_picks"].default is None
     assert list(CoordinatorSuggestion.model_fields) == [
         "work_kind", "model", "depth", "reason", "coordinator_name", "stored_at",
     ]
@@ -1580,3 +1600,4 @@ def test_the_coordinator_prepares_new_work_values():
         "to-dos carry suggestion, Start takes coordinator_prepares, and the send queue takes the coordinator_prepare "
         "and coordinator_suggest lines.\n"
     )
+    assert "start-own-picks" in factory_api_markers()

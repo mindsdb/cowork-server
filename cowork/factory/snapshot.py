@@ -39,7 +39,7 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.ask_records import (
     NONBLOCKING_ASK_KINDS, NOT_IN_INBOX, AutoAnswer, Handoff, OpenAsk, PlanPicks, Proposal, WorkItemChange,
-    proposal_of, terminal_reason,
+    opened_ahead, proposal_of, terminal_reason,
 )
 from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
@@ -47,6 +47,7 @@ from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
+from cowork.factory.handoffs import takes_linear_ticket
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
@@ -506,9 +507,10 @@ def _open_asks(
     queued: set[tuple[str, str, str | None]] = set()
     result: list[OpenAsk] = []
     for row, name, proposal, handoff in rows:
-        # A Library page's question waits on the user alone, and the Inbox answers a Codex tab's hook card in any
-        # order, so no ask of its writer holds either back.
-        blocking = row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None and not answers_in_any_order(row=row)
+        # A Library page's question waits on the user alone, the Inbox answers a Codex tab's hook card in any order,
+        # and Build works on beside its sub-issues' card, so no ask of the same agent holds any of them back.
+        blocking = (row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None and not answers_in_any_order(row=row)
+                    and not opened_ahead(kind=row.kind, source=row.source))
         agent = (row.user_id, row.project_id, row.session_id)
         queue_blocked = blocking and agent in queued
         permission, agent_folder = None, None
@@ -631,7 +633,12 @@ def _work_items(*, session: Session, owner_user_id: str | None) -> list[Snapshot
     items = read_owner_work_items(session=session, owner_user_id=owner_user_id)
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
     return [
-        SnapshotWorkItem(**item.model_dump(), changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id))
+        SnapshotWorkItem(
+            **item.model_dump(), changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
+            # Only an item in progress at Plan waits for its ticket, so no other item's Project is read.
+            takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
+                                 and takes_linear_ticket(session=session, item=item)),
+        )
         for item in items
     ]
 

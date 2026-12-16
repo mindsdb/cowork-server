@@ -10,7 +10,7 @@ from sqlmodel import select
 
 from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject, ProjectConnection, RepositoryResource
-from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
+from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal, linear_issue_team
 from cowork.factory.models import FactoryPullRequestRow, FactorySessionRecordRow, FactoryWorkItemRepositoryRow, FactoryWorkItemRow
 from cowork.factory.records import read_session_record
 from cowork.factory.work_item_contracts import PullRequestRef, SourceLink
@@ -67,7 +67,10 @@ def test_github_reads_through_the_resolved_project_account(reader_for, connectio
 @pytest.mark.parametrize("tool", ["github_issue_get", "github_pr_status"])
 @pytest.mark.parametrize("requested,settings,accounts,refusal", [
     ("acme/other", repository(), ("work", "personal"), "out_of_scope"),
-    ("acme/alpha", repository(account="stale"), ("work",), "out_of_scope"),
+    ("acme/alpha", repository(account="stale"), ("work",),
+     "connection_missing: acme/alpha has no GitHub connection. Pick one in Project settings"),
+    ("acme/alpha", repository(account=None), (),
+     "connection_missing: acme/alpha has no GitHub connection. Pick one in Project settings"),
     ("acme/alpha", repository(account=None), ("work", "personal"),
      "connection_ambiguous: acme/alpha has no GitHub connection. Pick one in Project settings"),
     ("acme/alpha", repository(remote="https://enterprise.example.org"), ("work",), "out_of_scope"),
@@ -129,6 +132,16 @@ def test_pr_status_reads_summary_and_threads_at_the_selected_origin(reader_for, 
     assert result["author"] == "opener" and result["unresolved_threads"] == []
 
 
+@pytest.mark.parametrize("identifier,team", [
+    ("ENG-4", "ENG"), ("A1_B-9007199254740991", "A1_B"), ("ENG-9007199254740992", None),
+    ("ENG-04", None), ("ENG-0", None), ("ENG-", None), ("-4", None), ("eng-4", None), ("1NG-4", None),
+    ("ENG-4-5", None), ("ENG-4a", None), ("ENG-\u0664", None), ("ENG-12345678901234567", None),
+    ("ENG 4", None), ("", None), ("E" * 100_000, None), ("E" * 100_000 + "-4", "E" * 100_000),
+])
+def test_linear_issue_team_reads_only_a_team_key_and_issue_number(identifier, team):
+    assert linear_issue_team(identifier) == team
+
+
 @pytest.mark.parametrize("team,id,actual_team,actual_id,allow", [
     ("ENG", "ENG-4", "ENG", "ENG-4", True),
     ("ENG", "eng-4", "ENG", "ENG-4", True),
@@ -136,7 +149,6 @@ def test_pr_status_reads_summary_and_threads_at_the_selected_origin(reader_for, 
     ("ENG", "ENG-9007199254740992", None, None, False),
     ("ENG", "ENG-4", "SUP", "SUP-4", False),
     ("ENG", "ENG-4", "ENG", "ENG-9", False),
-    ("ENG", "SUP-4", None, None, False),
     (None, "ENG-4", None, None, False),
 ])
 def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_for, team, id, actual_team, actual_id, allow):
@@ -158,6 +170,24 @@ def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_f
     else:
         with pytest.raises(FactoryConnectorRefusal, match="^out_of_scope$"):
             reader.call(name="linear_issue_get", arguments={"id": id})
+
+
+@pytest.mark.parametrize("accounts,team,identifier,refusal", [
+    ((), None, "ENG-4",
+     "linear_connection_missing: This project has no Linear connection. "
+     "Tell the user to connect Linear in Connect Apps and Data if needed, "
+     "then select the account in the project's connections and set the Linear team key. "
+     "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."),
+    (("tracker", "other"), None, "ENG-4", "out_of_scope"),
+    (("tracker", "other"), "ENG", "ENG-4", "out_of_scope"),
+    (("tracker",), "OPS", "ENG-4", "out_of_scope: This project's Linear team is OPS."),
+    (("tracker",), "OPS", "NOT A TEAM-4", "out_of_scope"),
+])
+def test_linear_setup_and_team_refusals_precede_provider_access(reader_for, accounts, team, identifier, refusal):
+    reader = reader_for(handler=no_request, linear=accounts, team=team)
+    with pytest.raises(FactoryConnectorRefusal) as error:
+        reader.call(name="linear_issue_get", arguments={"id": identifier})
+    assert str(error.value) == refusal
 
 
 def test_search_limits_scope_at_both_providers_and_promotes_only_authorized_links(reader_for):
@@ -630,7 +660,7 @@ def test_worker_lists_every_page_from_each_projects_named_account(reader_for):
 
 @pytest.mark.parametrize("settings,error", [
     ([repository(account=None)], "connection_ambiguous"),
-    ([repository(account="detached")], "out_of_scope"),
+    ([repository(account="detached")], "connection_missing"),
     ([repository(name="acme/unrelated")], "out_of_scope"),
     ([repository(), repository(account="personal", remote="https://example.org").model_copy(update={"id": "second", "name": "Second"})], "connection_ambiguous"),
 ])

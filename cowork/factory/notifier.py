@@ -34,9 +34,9 @@ class StreamWake:
     def clear(self) -> None:
         self._event.clear()
 
-    async def wait(self, *, timeout: float) -> bool:
+    async def wait(self, *, timeout: float | None) -> bool:
         """Wait for a commit. True when one woke it, False when ``timeout``
-        seconds passed first."""
+        seconds passed first. None waits as long as it takes."""
         try:
             async with asyncio.timeout(timeout):
                 await self._event.wait()

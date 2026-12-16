@@ -30,11 +30,12 @@ from cowork.factory.ask_answers import hook_question_texts
 from cowork.factory.ask_broker import (
     get_ask_broker, open_session_asks, reopen_launch_ask, settle_in_transaction, withdraw_for_session_event, withdrawable,
 )
-from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of
+from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of, linear_kind_of
 from cowork.factory.contract import HOSTED_HARNESSES, session_key
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
 from cowork.factory.library import publish_auto_log
+from cowork.factory.linear_contracts import LinearWriteKind
 from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records_delete import remove_pending_engine_files
@@ -75,6 +76,8 @@ class CloseCheckAsk(BaseModel):
     #: A draft PR ask's push and PR, for the confirm to word its question in the window's language; left off every
     #: other ask.
     draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: What a Linear ask writes, for the same reason; left off every other ask.
+    linear_kind: LinearWriteKind | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A Claude Code agent's own question's texts, for the confirm to name it as its card does; left off every other
     #: ask (``hook_question_texts``).
     question_texts: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -137,7 +140,7 @@ def read_close_check(*, session: Session, session_id: str) -> CloseCheck:
         session_id=row.session_id, name=row.name,
         open_asks=[
             CloseCheckAsk(ask_id=ask.ask_id, kind=ask.kind, summary=ask.summary, draft_pr=draft_pr_of(row=ask),
-                          question_texts=hook_question_texts(row=ask))
+                          linear_kind=linear_kind_of(row=ask), question_texts=hook_question_texts(row=ask))
             for ask in _withdrawn_by_end(_open_asks(db=session, stored=stored, row=row))
         ],
         # A records delete leaves idle a row whose agent may still run its turn.

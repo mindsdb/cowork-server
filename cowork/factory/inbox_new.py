@@ -49,6 +49,7 @@ NewLineCode = Literal[
     "ask.permission.command", "ask.permission.file_write", "ask.permission.network", "ask.permission.tool",
     "ask.question", "ask.plan_review", "ask.next_agent", "ask.next_agent_final", "ask.next_agent_ended",
     "ask.sign_off", "ask.reaches_people", "ask.draft_pr",
+    "ask.linear_ticket", "ask.linear_sub_issues", "ask.linear_update",
     "trust_pending", "waiting", "report.findings", "report.plan", "report.answer",
     "pr.opened", "pr.merged", "pr.closed", "ci.failing", "ci.passing_again", "part.done", "part.failed",
     "failed", "interrupted", "resume_needed", "mail.stopped", "mail.loop_stopped", "mail.permission_class",
@@ -66,8 +67,8 @@ class NewLineParams(BaseModel):
     agent: FlowAgent | None = None
     #: The agent a Next agent ask starts, or the other agent of a cut message chain.
     other_agent: FlowAgent | None = None
-    #: A permission's command, path, host or tool, a Reaches other people ask's action, or the branch a draft PR ask
-    #: pushes.
+    #: A permission's command, path, host or tool, a Reaches other people ask's action, the branch a draft PR ask
+    #: pushes, or the Linear issue that a Linear ask changes or adds sub-issues to.
     target: str | None = None
     #: The repository, as ``owner/name``, that a draft PR ask opens its PR on.
     repo: str | None = None
@@ -127,6 +128,19 @@ def _holds_hand_off(*, session: Session, session_id: str | None) -> bool:
     ).first() is not None
 
 
+def _linear_line(*, agent: FlowAgent | None, write: dict | str) -> NewLine:
+    """The line of a Linear ask, from the card its event stored, whose long text may be cut. A card the event's bounds
+    cut whole is plain text, and its line then says only that the ask reaches other people."""
+    match write:
+        case {"kind": "ticket"}:
+            return NewLine(code="ask.linear_ticket", params=NewLineParams(agent=agent))
+        case {"kind": "sub_issues"}:
+            return NewLine(code="ask.linear_sub_issues", params=NewLineParams(agent=agent, target=write.get("parent")))
+        case {"kind": "update"}:
+            return NewLine(code="ask.linear_update", params=NewLineParams(agent=agent, target=write.get("issue")))
+    return NewLine(code="ask.reaches_people", params=NewLineParams(agent=agent))
+
+
 def _ask_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
     data = row.data
     kind = data.get("kind")
@@ -165,6 +179,9 @@ def _ask_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
         # repository, which the window words in its own language.
         if draft := data.get("draft_pr"):
             return NewLine(code="ask.draft_pr", params=NewLineParams(agent=agent, target=draft["head"], repo=draft["repo"]))
+        # A Linear ask's summary is the sidecar's English too, so its line says which write it is and names the issue.
+        if (write := data.get("linear_write")) is not None:
+            return _linear_line(agent=agent, write=write)
         # A draft PR call whose input the card can't show keeps the tool's name as its summary, which names no action.
         tool = (data.get("grant") or {}).get("tool_name")
         target = None if tool == DRAFT_PR_HOOK_TOOL else data.get("summary")
