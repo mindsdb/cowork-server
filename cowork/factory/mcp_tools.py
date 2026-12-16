@@ -42,11 +42,18 @@ from cowork.factory.library import (
     get_agent_page,
     get_page,
     get_project_page,
+    outside_edit_in_own_folder,
     publish_pending_page,
     write_page,
     write_resume_card,
 )
-from cowork.factory.library_contracts import ANALYSIS_KINDS, PAGE_KINDS, PROJECT_PAGE_ADDRESS_PREFIX, PageSummary
+from cowork.factory.library_contracts import (
+    ANALYSIS_KINDS,
+    PAGE_KINDS,
+    PROJECT_PAGE_ADDRESS_PREFIX,
+    PageDetail,
+    PageSummary,
+)
 from cowork.factory.mail import (
     MAX_WAIT_SECONDS,
     UNREAD_LIMIT,
@@ -476,6 +483,8 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
             project_id=caller.scope.project_id, page_id=item.notes_page_id,
         )
         note = {"version": page.version, "markdown": page.body_markdown}
+        if _reads_as_reference_data(db_uri=caller.scope.db_uri, page=page):
+            note = {**UNTRUSTED_REFERENCE, **note}
     decisions = read_gate_decisions(db_uri=caller.scope.db_uri, item=item, session_id=caller.session_id)
     # A draft the person sent back, or never answered before its agent ended, is in no page, so the Start work agent
     # that runs after it reads it here.
@@ -584,7 +593,25 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
             markdown = "\n".join(f"{n}: {line.removesuffix('\n')}" for n, line in enumerate(lines, first))
     read = {"page_id": page.page_id, "version": page.version, "title": page.title, "markdown": markdown}
     # The user's source material reaches the agent marked as data, on every kind of address.
-    return {**UNTRUSTED_REFERENCE, **read} if page.kind == "source" else read
+    return {**UNTRUSTED_REFERENCE, **read} if _reads_as_reference_data(db_uri=scope.db_uri, page=page) else read
+
+
+def _reads_as_reference_data(*, db_uri: str, page: PageDetail) -> bool:
+    """Whether an agent reads ``page``'s text as reference data: the user's
+    source material, and any page whose text a writer of the project's own
+    Library folder may have written, a teammate's commit or a sync among
+    them. That is a page a listing made from a file there, such as a
+    top-level context.md the coordinator reads as ``project:context``, and
+    a page of any kind there whose text holds an edit of its file that
+    Cowork kept (``outside_edit_in_own_folder``), whoever first made the
+    file: a work item's description, a findings page or a resume card as
+    much as a project page. It stays so until the person gives their own
+    word on the page's text in the window, such as a save or a restore,
+    since every version Cowork writes on its own carries the text below it
+    forward: an agent's save, and an Inbox answer written under its item."""
+    return page.kind == "source" or page.file_origin == "folder" or outside_edit_in_own_folder(
+        db_uri=db_uri, page_id=page.page_id, version=page.version,
+    )
 
 
 def _tray_read(*, caller: Caller, args: TrayReadInput) -> dict:

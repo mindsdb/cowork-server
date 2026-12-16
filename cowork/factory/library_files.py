@@ -1,22 +1,23 @@
 """Serve the image files a Library page's Markdown names, and store the images the user pastes into a page.
 
 A page names an image by a path relative to its project's Library folder,
-``<library dir>/<project id>/``, the same coordinates as the page row's own
-``path``. The read selects only the page row, never the page's file, so it
+the same coordinates as the page row's own ``path``: the project's own
+Library folder when it has one, else ``<library dir>/<project id>/``
+(``cowork.factory.library.LibraryRoots.project_folder``). The read selects
+only the page row and the project's folder row, never the page's file, so it
 starts no outside-change check and writes nothing. The file is read through
 the pinned no-follow walk the artifact drafts use, and it is served only as
 the image type its own bytes say it is.
 
 A pasted image is stored in the project's Library folder under ``images/``,
-by the same folder lookup the read uses, so a page links it by a path
-relative to its own folder. The sidecar names the file: a uuid4 hex plus the
+by the same folder lookup the read uses (``LibraryRoots.project_folder``), so
+a page links it by a path relative to its own folder, at any depth. The sidecar names the file: a uuid4 hex plus the
 extension of the type its bytes show, as a comment image is named.
 """
 
 import contextlib
 import errno
 import os
-import posixpath
 import re
 import uuid
 from typing import Literal
@@ -26,12 +27,15 @@ from pydantic import BaseModel
 from cowork.common.paths import O_NOFOLLOW, PinnedDir, dir_fsync, dir_open, dir_unlink
 from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
 from cowork.factory.library import (
+    CANNOT_WRITE_IMAGES_FOLDER,
+    _NEW_FOLDER_FILE_MODE,
+    PASTED_IMAGES_DIRNAME,
     LibraryError,
-    _library_directory,
-    _page_file,
-    _project_folder,
+    _page_folder,
     _refuse_without_room,
+    library_roots,
     owned_page,
+    pasted_image_link,
 )
 from cowork.factory.write_path import read_transaction
 from cowork.schemas.artifact_export import OmittedReason
@@ -42,15 +46,6 @@ from cowork.services.artifact_files import (
 )
 from cowork.services.comment_images import _EXTENSIONS as IMAGE_EXTENSIONS
 from cowork.services.comment_images import IMAGE_RESPONSE_HEADERS, sniff_image_type
-
-#: The folder of a project's Library folder that holds the images the user pastes.
-PASTED_IMAGES_DIRNAME = "images"
-
-#: The errors a paste's walk or write fails with when the sidecar may not
-#: change a folder on the way to ``images/``: a mode that refuses the write
-#: (EACCES), a lock flag such as Finder's Locked (EPERM), and a read-only
-#: volume (EROFS).
-_CANNOT_WRITE_FOLDER = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 
 #: The headers a page image answers with. A page's image can change in place
 #: under the same path, so no copy is kept.
@@ -219,13 +214,11 @@ def read_page_image(
         page = owned_page(
             session=session, owner_user_id=owner_user_id, page_id=page_id
         )
-        project_id = _page_file(page=page).project_id
+        project_folder = library_roots(session=session, db_uri=db_uri).project_folder(
+            project_id=page.project_id
+        )
     try:
-        with _project_folder(
-            directory=_library_directory(db_uri=db_uri),
-            project_id=project_id,
-            create=False,
-        ) as folder:
+        with _page_folder(folder=project_folder, create=False) as folder:
             data = read_artifact_file_entry(
                 folder=folder,
                 parts=parts,
@@ -266,16 +259,16 @@ class PastedImage(BaseModel):
     media_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
 
 
-def _write_new_image(*, folder: PinnedDir, name: str, data: bytes) -> None:
+def _write_new_image(*, folder: PinnedDir, name: str, data: bytes, mode: int) -> None:
     """Write *data* to a new file at *name* in *folder*, refusing one that exists.
 
     The name is a fresh uuid4 that no page links until the paste answers, so
     the file may show at its name while it is written, and the write needs no
     hard link or exclusive rename, which exFAT and FAT32 lack. ``O_EXCL |
     O_NOFOLLOW`` refuses any existing entry, a link included, and a failed
-    write removes the file.
+    write removes the file. The new file takes the permission bits *mode*.
     """
-    fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    fd = dir_open(folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, mode)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -291,7 +284,9 @@ def _write_new_image(*, folder: PinnedDir, name: str, data: bytes) -> None:
 
 
 def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: bytes) -> PastedImage:
-    """Store *data* under ``images/`` in the project Library folder of the owner's listed page.
+    """Store *data* under ``images/`` in the project Library folder of the owner's listed page: the
+    project's own Library folder when it has one, else its folder in the store's
+    (``LibraryRoots.project_folder``), as the page file route reads it.
 
     The file's name comes from the sidecar alone, never from the request, so
     every write lands in ``images/`` and no name overwrites another. Raises
@@ -305,7 +300,15 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
     FIFO or socket in place of one raises
     ``LibraryError("images_folder_not_a_folder")``. A folder the sidecar may
     not write, or a read-only volume, raises
-    ``LibraryError("images_folder_read_only")``. Each refusal writes nothing.
+    ``LibraryError("images_folder_read_only")``. A project's own Library
+    folder that isn't there, as on a drive that is away, raises
+    ``LibraryError("images_folder_missing")``, since Cowork never makes that
+    folder; ``images/`` inside it is made when it is missing. Each refusal
+    writes nothing. In the store's Library folder the image is private, as
+    the store's page files are; in a project's own Library folder it takes
+    the bits a new file there gets, as the page files Cowork writes there do
+    (``_NEW_FOLDER_FILE_MODE``), so whoever reads a page there reads its
+    images too.
     The image is not a page version: the page's next save keeps the link the
     window inserts.
     """
@@ -316,21 +319,20 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
         raise LibraryError("unsupported_image")
     with read_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
-        project_id = _page_file(page=page).project_id
+        project_folder = library_roots(session=session, db_uri=db_uri).project_folder(project_id=page.project_id)
         page_path = page.path
     name = f"{uuid.uuid4().hex}.{IMAGE_EXTENSIONS[media_type]}"
     path = f"{PASTED_IMAGES_DIRNAME}/{name}"
-    # Both paths are rooted, so ``relpath`` never reads the working folder.
-    link = posixpath.relpath(f"/{path}", start=f"/{posixpath.dirname(page_path)}")
-    directory = _library_directory(db_uri=db_uri).expanduser().absolute()
+    link = pasted_image_link(page_path=page_path, name=name)
+    images = project_folder.below(PASTED_IMAGES_DIRNAME)
     # The room check reads the deepest folder that already exists on the way
     # to ``images/``, before the walk creates any, so a disk without room
     # leaves no empty folder behind. It descends as the walk does: it follows
     # links above the Library folder and stops at a link or a Windows
     # junction from the Library folder down, which the walk then refuses as
     # ``images_folder_link``, so it never reads the disk a link leads to.
-    nearest = directory.parent
-    for part in (directory.name, project_id, PASTED_IMAGES_DIRNAME):
+    nearest = images.base
+    for part in images.names:
         step = nearest / part
         if os.path.islink(step) or os.path.isjunction(step) or not os.path.isdir(step):
             break
@@ -339,10 +341,10 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
         nearest = nearest.parent
     try:
         _refuse_without_room(folder=nearest, needed=len(data))
-        with _project_folder(
-            directory=directory, project_id=project_id, create=True, names=(PASTED_IMAGES_DIRNAME,)
-        ) as folder:
-            _write_new_image(folder=folder, name=name, data=data)
+        with _page_folder(folder=images, create=True) as folder:
+            _write_new_image(
+                folder=folder, name=name, data=data, mode=_NEW_FOLDER_FILE_MODE if images.picked else 0o600,
+            )
     except OSError as error:
         if error.errno == errno.ENOSPC:
             raise LibraryError("disk_full") from error
@@ -353,8 +355,11 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
         # A file, FIFO or socket stands where the walk needs a folder.
         if error.errno == errno.ENOTDIR:
             raise LibraryError("images_folder_not_a_folder") from None
+        # Only a folder Cowork never makes can be missing: the project's own Library folder.
+        if error.errno == errno.ENOENT and images.picked:
+            raise LibraryError("images_folder_missing") from None
         # The sidecar may not create a folder or a file on the way.
-        if error.errno in _CANNOT_WRITE_FOLDER:
+        if error.errno in CANNOT_WRITE_IMAGES_FOLDER:
             raise LibraryError("images_folder_read_only") from None
         raise
     return PastedImage(path=path, link=link, size=len(data), media_type=media_type)

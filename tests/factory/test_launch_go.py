@@ -287,6 +287,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "permission_mode": None, "ask_first": False, "start_line": START_LINE, "memory_md": answer["memory_md"],
             "auto_memory_directory": None,
             "extra_folders": [],
+            "library_folders": [],
             "plugin_skills": answer["plugin_skills"],
             "sideload_locked": False,
         }

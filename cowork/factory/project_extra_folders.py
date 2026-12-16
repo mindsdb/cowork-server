@@ -70,7 +70,7 @@ _USER_CONFIG_VARIABLES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", 
 
 #: Claude Code's config folder under the home folder, and the variable that moves it. Claude Code's memory folder has
 #: its own rule for this folder (``standards._in_claude_config``), since Claude Code keeps each repository's own auto
-#: memory inside it.
+#: memory inside it, and a project's own Library folder may not overlap it (``library_folder._refuse_overlaps``).
 CLAUDE_CONFIG_NAME = ".claude"
 CLAUDE_CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
 
@@ -196,6 +196,13 @@ def other_user_config_folders() -> list[Path]:
         names=[name for name in _USER_CONFIG_NAMES if name != CLAUDE_CONFIG_NAME],
         variables=[name for name in _USER_CONFIG_VARIABLES if name != CLAUDE_CONFIG_VARIABLE],
     )
+
+
+def claude_config_folders() -> list[Path]:
+    """Claude Code's config folder, present or not: ``~/.claude``, and the folder ``CLAUDE_CONFIG_DIR`` names when the
+    sidecar's own environment sets it. Both count. A folder that only a tab's login shell names is desktop main's to
+    check, since desktop main knows the tab's own environment."""
+    return _config_folders(names=[CLAUDE_CONFIG_NAME], variables=[CLAUDE_CONFIG_VARIABLE])
 
 
 def folders_overlap(*, path: Path, folders: Sequence[Path]) -> bool:

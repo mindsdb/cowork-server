@@ -59,7 +59,9 @@ class NotRegularFile(PermissionError):
     """The registered leaf exists, but cannot supply ordinary file bytes."""
 
 
-def _check_parts(*, parts: tuple[str, ...], host_root: bool) -> None:
+def _check_parts(*, parts: tuple[str, ...], host_root: bool) -> tuple[str, ...]:
+    """``parts``, once each is checked to be one name. Raises ``ValueError`` for any other."""
+    named = []
     for index, name in enumerate(parts):
         if host_root and index == 0 and os.name != "nt":
             # A user-picked POSIX project or tier may contain a literal backslash.
@@ -70,6 +72,11 @@ def _check_parts(*, parts: tuple[str, ...], host_root: bool) -> None:
             ":" in name or name.endswith((".", " ")) or PureWindowsPath(name).is_reserved()
         )):
             raise ValueError("Invalid Factory file name")
+        # The check above already holds the part to one name with no separator, so ``basename``
+        # changes nothing. It is here because Snyk counts a returned path leaf as a sanitizer
+        # and does not count a check that refuses.
+        named.append(os.path.basename(name))
+    return tuple(named)
 
 
 def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextManager[PinnedDir]:
@@ -83,19 +90,24 @@ def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextM
 
 
 @contextmanager
-def named_folder(*, base: Path, parts: tuple[str, ...], create: bool = False, host_root: bool = False) -> Iterator[PinnedDir]:
-    _check_parts(parts=parts, host_root=host_root)
+def named_folder(
+    *, base: Path, parts: tuple[str, ...], create: bool = False, host_root: bool = False, fixed: int = 0,
+) -> Iterator[PinnedDir]:
+    """Open ``base`` following links, then each of ``parts`` below it, following
+    none. With ``create``, a missing part is made, except the first ``fixed``
+    parts, which must already exist."""
+    parts = _check_parts(parts=parts, host_root=host_root)
     if os.name == "nt":
         from cowork.factory.windows_hunk_file import hold_workspace_directory
 
         folder = base.joinpath(*parts)
-        with hold_workspace_directory(path=folder, create_below=base if create else None):
+        with hold_workspace_directory(path=folder, create_below=base.joinpath(*parts[:fixed]) if create else None):
             yield PinnedDir(None, folder)
         return
     with ExitStack() as stack:
         current = stack.enter_context(pinned_dir(base))
-        for name in parts:
-            if create:
+        for index, name in enumerate(parts):
+            if create and index >= fixed:
                 try:
                     dir_mkdir(current, name)
                 except FileExistsError:
@@ -117,7 +129,7 @@ def open_named_file(*, base: Path, parts: tuple[str, ...], host_root: bool = Fal
     """Pin a registered regular file without following links, through the last component."""
     if not parts:
         raise ValueError("A Factory file needs a registered name")
-    _check_parts(parts=parts, host_root=host_root)
+    parts = _check_parts(parts=parts, host_root=host_root)
     if os.name == "nt":
         from cowork.factory.windows_hunk_file import open_workspace_file
 

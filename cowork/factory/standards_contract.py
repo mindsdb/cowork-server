@@ -30,9 +30,14 @@ STANDARDS_FOLDER_UNUSABLE = "standards_folder_unusable"
 #: ``memory_folder_overlaps_code``: the folder is, holds or sits inside a registered Project's folder or repository,
 #: Factory's worktrees, or another agent's or tool's config folder, such as ``~/.codex``, ``$CODEX_HOME`` or
 #: ``~/.agents``; or it is or holds Claude Code's own config folder or that folder's ``projects`` folder, or sits
-#: inside the config folder anywhere but strictly inside ``projects``. Mirrored in cowork's
-#: src/shared/factory-contract.ts as ``MEMORY_FOLDER_REFUSALS``.
-MemoryFolderRefusal = Literal["invalid_argument", "memory_folder_private", "memory_folder_overlaps_code"]
+#: inside the config folder anywhere but strictly inside ``projects``. ``memory_folder_overlaps_library``: the folder
+#: is, holds or sits inside any Project's own Library folder in any store on this desktop, which every start lists, so
+#: each Markdown file Claude Code wrote there unasked would become a source page every agent in the project reads. The
+#: Library folder's Save refuses the same overlap from its side (``library_folder_memory_folder`` in
+#: cowork/factory/contract.py). Mirrored in cowork's src/shared/factory-contract.ts as ``MEMORY_FOLDER_REFUSALS``.
+MemoryFolderRefusal = Literal[
+    "invalid_argument", "memory_folder_private", "memory_folder_overlaps_code", "memory_folder_overlaps_library",
+]
 
 
 class Standard(BaseModel):

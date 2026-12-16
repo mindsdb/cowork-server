@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 import tomllib
@@ -46,7 +47,7 @@ def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMod
     desktop_home = tmp_path / "desktop" if config.get("worker_storage_root") else home
     monkeypatch.setenv("COWORK_HOME", str(desktop_home))
     get_app_settings.cache_clear()
-    monkeypatch.setattr(codex_config, "private_roots", lambda: [desktop_home])
+    monkeypatch.setattr(codex_config, "private_roots", lambda *, platform=None: [desktop_home])
     workspace = home / "coding" / "workspaces" / _TASK / "selected"
     workspace.mkdir(parents=True)
     repo = home / "coding" / "repositories" / "561c7842cbff4d24f20cbb44"
@@ -366,7 +367,7 @@ def test_factory_repository_is_read_only_and_other_prepared_folders_stay_private
 
     home = _home(tmp_path)
     monkeypatch.setenv("COWORK_HOME", str(home))
-    monkeypatch.setattr(codex_config, "private_roots", lambda: [home])
+    monkeypatch.setattr(codex_config, "private_roots", lambda *, platform=None: [home])
     root = home / "factory" / "worktrees" / "workspaces"
     source = tmp_path / "source"
     subprocess.run(["git", "init", "-q", str(source)], check=True)
@@ -431,9 +432,65 @@ def test_a_case_variant_of_a_private_root_is_inside_private_storage(tmp_path, mo
     variant = tmp_path / ".COWORK-FACTORY" / "projects"
     if not variant.exists():
         pytest.skip("this disk is case-sensitive")
-    monkeypatch.setattr(codex_config, "private_roots", lambda: [root])
+    monkeypatch.setattr(codex_config, "private_roots", lambda *, platform=None: [root])
     assert codex_config.inside_private_storage(path=variant)
     assert codex_config.inside_private_storage(path=root / "projects")
     assert not codex_config.inside_private_storage(path=tmp_path / "outside")
     assert not codex_config.inside_private_storage(path=tmp_path)
 
+
+def test_the_shared_home_desktop_main_names_is_private_storage(tmp_path, monkeypatch):
+    """Desktop main runs a second account's sidecar on ``accounts/<id>`` in its shared home and names the
+    shared home in COWORK_SHARED_HOME. Every build's home is private by its name. A home a developer put
+    elsewhere is private through the variable alone, never through the shape of COWORK_HOME."""
+    from cowork.coding.private_state import private_roots
+
+    shared = tmp_path / "qa-home"
+    (shared / "accounts" / "second").mkdir(parents=True)
+    (shared / ".master_key").write_text("KEY")
+    monkeypatch.setenv("COWORK_HOME", str(shared / "accounts" / "second"))
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    assert shared.resolve() not in private_roots()
+    assert not codex_config.inside_private_storage(path=shared / ".master_key")
+
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+    assert shared.resolve() in private_roots()
+    assert codex_config.inside_private_storage(path=shared / ".master_key")
+    assert codex_config.inside_private_storage(path=shared / "factory" / "worktrees")
+    assert not codex_config.inside_private_storage(path=tmp_path / "notes")
+
+
+
+@pytest.mark.parametrize("host", ["darwin", "linux"])
+def test_a_profile_built_for_macos_denies_macos_s_data_on_any_host(tmp_path, monkeypatch, host):
+    """A profile ``prepare_launch`` builds for macOS denies the Electron profiles in macOS's app-data folder and the
+    pkg's system provision folder whatever platform the sidecar runs on, so a Linux run builds the profile a Mac
+    does. A check of a folder on this machine reads this machine's list: on Linux, Electron keeps the profiles in
+    ~/.config. ``host`` stands in for the machine through the one platform ``private_roots`` reads."""
+    from types import SimpleNamespace
+
+    from cowork.coding import private_state
+    from cowork.common.paths import SYSTEM_PROVISION
+
+    user = (tmp_path / "user").resolve()
+    user.mkdir()
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    monkeypatch.setenv("COWORK_HOME", str(_home(tmp_path)))
+    get_app_settings.cache_clear()
+    monkeypatch.setattr(private_state, "sys", SimpleNamespace(platform=host))
+    workspace = (tmp_path / "project").resolve()
+    workspace.mkdir()
+    config = EngineSessionConfig(model="fable", permission_mode=PermissionMode.workspace)
+
+    launch = codex_config.prepare_launch(config, workspace, "http://127.0.0.1:1", platform="darwin")
+
+    filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+    support = user / "Library" / "Application Support"
+    for denied in (support / "anton", support / "MindsHub Cowork (Preview)", SYSTEM_PROVISION):
+        assert filesystem[str(Path(os.path.realpath(denied)))] == "none"
+    assert str(user / ".config" / "anton") not in filesystem
+    on_this_machine = user / ".config" / "anton"
+    assert codex_config.inside_private_storage(path=on_this_machine) is (host == "linux")
+    assert codex_config.inside_private_storage(path=support / "anton") is (host == "darwin")

@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 
 from cowork.factory.library import save_body_blob
+from cowork.factory.library_contracts import path_key
 from cowork.factory.models import LibraryPageRow, PageVersionRow
 from cowork.factory.write_path import write_transaction
 
@@ -18,7 +19,7 @@ def store_findings_page(*, db_uri: str, page_id: str, owner: str, project: str, 
     with write_transaction(db_uri=db_uri) as session:
         session.add(LibraryPageRow(
             page_id=page_id, owner_user_id=owner, project_id=project, kind="findings", title="Findings",
-            path=f"findings/{page_id}.md", writer_session_id=writer, writer_flow_agent=None, work_item_id=None,
+            path=f"findings/{page_id}.md", path_key=path_key(path=f"findings/{page_id}.md"), writer_session_id=writer, writer_flow_agent=None, work_item_id=None,
             head_version=1, pending_version=None, created_at=at, updated_at=at,
         ))
         session.flush()
