@@ -332,6 +332,8 @@ class AskRow(FactoryModel, table=True):
             "ux_asks_launch_session", "launch_session_id", unique=True,
             sqlite_where=sa.text("launch_session_id IS NOT NULL"),
         ),
+        #: One kept card per original ask (``cowork.factory.kept_asks``).
+        sa.Index("ux_asks_kept_from", "kept_from", unique=True, sqlite_where=sa.text("kept_from IS NOT NULL")),
         sa.CheckConstraint(
             "answer_text IS NULL OR (kind = 'question' AND page_id IS NOT NULL "
             "AND item_key IS NOT NULL AND NOT secret)", name="ck_asks_library_answer",
@@ -364,6 +366,10 @@ class AskRow(FactoryModel, table=True):
     # Private binding and approved text; the event contains only the proposed public card.
     linear_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: A ``kept_ask`` card's ``ask_records.KeptAsk``; NULL on every other ask.
+    kept: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: The id of the ask a ``kept_ask`` card copies, the same value as ``kept["kept_from"]``; NULL on every other ask.
+    kept_from: str | None = None
     proposal: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
     handoff: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     changes: list[dict[str, Any]] = Field(sa_type=sa.JSON)
@@ -484,6 +490,9 @@ class FactoryHostedExit(FactoryModel, table=True):
     quitting: bool
     exit_code: int | None = None
     at: datetime = Field(sa_type=UTCDateTime)
+    #: When desktop main hung a quitting process up (``contract.HostedTabExit.hung_up_at``), as received; None
+    #: without one.
+    hung_up_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
 
 
 class FactoryHostedTab(FactoryModel, table=True):
@@ -1772,6 +1781,9 @@ class FactorySendRecordRow(FactoryModel, table=True):
 
     #: Desktop main's id, ``SEND_RECORD_ID_PATTERN``.
     record_id: str = Field(primary_key=True)
+    #: The kept card a ``kept_ask`` record's line answers, and the sign-off a ``sign_off_delivery`` record's line
+    #: follows; NULL on every other box.
+    ask_id: str | None = None
     #: Rule-held messages this manual mail command claimed. NULL predates exact claims or belongs to another box.
     mail_ids: list[str] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     owner_user_id: str

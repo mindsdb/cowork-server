@@ -69,7 +69,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.mail_wake import acknowledge_delivery, refresh_mail
 from cowork.factory.measurement_contracts import EventSource
-from cowork.factory.models import FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
+from cowork.factory.models import AskRow, FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
 from cowork.factory.notifier import notifier_for
 from cowork.factory.send_record_contracts import (
     COORDINATOR_LINE_BOXES,
@@ -87,11 +87,15 @@ from cowork.factory.session_launches import (
     active_agent_launch_in_transaction, agent_names, last_launch_state_in_transaction,
 )
 from cowork.factory.session_state import held_mail_ids
+from cowork.factory.kept_asks import (
+    KeptAnswerInvalid, card_holds_record, claim_kept_line, clear_kept_sent, settle_kept_record_in_transaction,
+)
 from cowork.factory.sign_off_line import claim_typed_line
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     count_send_now,
     hex_id_key,
+    interrupted_after_hook,
     launch_writer_answer,
     queue_outcome,
     queued_tray_sends,
@@ -123,8 +127,12 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The harnesses whose hosted tab a text send types into.
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
-#: The boxes whose text is a fixed line that desktop main supplies, which no box takes back once it closed unsent.
-_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery", *COORDINATOR_LINE_BOXES)
+#: The boxes whose text is a fixed line, which desktop main supplies or, for a kept card's line, the sidecar builds,
+#: and which no box takes back once it closed unsent.
+_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery", *COORDINATOR_LINE_BOXES, "kept_ask")
+#: The fixed lines whose record closes at its typing and drops its text: a mail delivery's, and a kept card's, which
+#: holds the user's answer.
+_CLOSED_AT_TYPING_BOXES = ("mail_delivery", "kept_ask")
 #: The item each coordinator line names: the Start box's new work item, or Capture's new to-do.
 _LINE_ITEM_TYPES: dict[str, ItemType] = {"coordinator_prepare": "work_item", "coordinator_suggest": "todo"}
 
@@ -301,9 +309,17 @@ def write_send_record(
     box than the record's is ``invalid_argument``. Each ``queued`` write of a
     coordinator line checks its coordinator and its item again
     (``_check_coordinator_line``). A write that moves a
-    record it doesn't create stores a change event for each move."""
+    record it doesn't create stores a change event for each move.
+
+    A ``kept_ask`` record's create claims its kept card and takes the card's line as its text
+    (``kept_asks.claim_kept_line``), and every later ``queued`` write checks that the card is still open and Sent
+    for it: a card a Dismiss, a Drop, End agent or a done exit closed closes the record ``removed`` and refuses the
+    write with ``send_record_closed``. Each move of the record settles its card
+    (``kept_asks.settle_kept_record_in_transaction``)."""
     redirect_at: datetime | None = None
     changes: list[SendRecordChanged] = []
+    kept_changed = False
+    card_closed = False
     with write_transaction(db_uri=db_uri) as session:
         record = session.get(FactorySendRecordRow, record_id)
         if record is not None and record.owner_user_id != owner_user_id:
@@ -330,16 +346,31 @@ def write_send_record(
                 if not claim_typed_line(session=session, owner=owner_user_id, project_id=launch.project_id,
                                         ask_id=write.ask_id, session_id=write.session_id):
                     raise SendRecordError(code="send_record_closed")
+            kept_text = None
+            if write.box == "kept_ask":
+                assert write.ask_id is not None and write.kept is not None
+                try:
+                    kept_text = claim_kept_line(
+                        session=session, owner=owner_user_id, project_id=launch.project_id, ask_id=write.ask_id,
+                        session_id=write.session_id, line=write.kept, at=now,
+                    )
+                except KeptAnswerInvalid:
+                    raise SendRecordError(code="invalid_argument") from None
+                if kept_text is None:
+                    raise SendRecordError(code="send_record_closed")
+                kept_changed = True
             names = agent_names(
                 session=session, user_id=owner_user_id, project_id=launch.project_id, session_ids=[write.session_id],
             )
             record = FactorySendRecordRow(
                 record_id=record_id, owner_user_id=owner_user_id, project_id=launch.project_id, mail_ids=mail_ids,
                 session_id=write.session_id, agent_name=names.get(write.session_id, write.session_id),
-                harness=harness, box=write.box, state="queued", launch_seq=launch.seq,
-                created_at=now, updated_at=now,
+                harness=harness, box=write.box, state="queued", launch_seq=launch.seq, ask_id=write.ask_id,
+                text=kept_text, created_at=now, updated_at=now,
             )
-        elif (record.session_id, record.box) != (write.session_id, write.box):
+        elif (record.session_id, record.box) != (write.session_id, write.box) or (
+            record.box == "kept_ask" and write.state == "queued" and write.ask_id != record.ask_id
+        ):
             raise SendRecordError(code="invalid_argument")
         elif record.state != "queued":
             if write.state == "queued" and record.state in SEND_RECORD_RETRY_STATES and write.retry:
@@ -361,15 +392,27 @@ def write_send_record(
             # A repeat answers the record as it stands. Older clients may have
             # recovered a typed mail delivery without advancing the mailbox.
             _acknowledge_written_mail(session=session, record=record)
+        elif (write.state == "queued" and record.box == "kept_ask"
+              and not card_holds_record(session=session, record=record)):
+            # The card closed after the click, so its line never types. The close commits before the refusal.
+            _close(record=record, state="removed", reason=None)
+            card_closed = True
         elif write.state == "queued":
-            assert write.text is not None
             if write.box in COORDINATOR_LINE_BOXES:
                 # The create, a release check and a Retry each set the text, so each checks the line's item again.
                 _check_coordinator_line(session=session, owner=owner_user_id, launch=launch, write=write)
-            record.text = write.text
+            if record.box != "kept_ask":
+                # A kept card's line is the sidecar's, which the create stored.
+                assert write.text is not None
+                record.text = write.text
             record.launch_seq = launch.seq
             answer = launch_writer_answer(session=session, launch=launch, active=active, screen=write.screen)
-            outcome = queue_outcome(answer=answer, send_now=write.send_now)
+            outcome = queue_outcome(
+                answer=answer, send_now=write.send_now, box=write.box,
+                interrupted_after_hook=write.box == "kept_ask" and interrupted_after_hook(
+                    session=session, launch=launch, active=active,
+                ),
+            )
             record.state = "queued"
             if outcome.delivered == "to_type":
                 record.writer_state = outcome.writer_state
@@ -387,7 +430,7 @@ def write_send_record(
         elif write.state == "written":
             assert write.entered_at is not None
             record.launch_seq = launch.seq
-            if record.box == "mail_delivery":
+            if record.box in _CLOSED_AT_TYPING_BOXES:
                 _keep_digest(record=record)
                 record.written_at = min(write.entered_at.astimezone(UTC), now)
                 _close(record=record, state="written", reason=None)
@@ -401,6 +444,8 @@ def write_send_record(
                 redirect_at = record.written_at
         else:
             _close(record=record, state=write.state, reason=write.reason)
+        if not repeat and settle_kept_record_in_transaction(session=session, record=record):
+            kept_changed = True
         # A fixed line is shown nowhere after its typing, so its moves write no event.
         if before is not None and record.state != before and record.box not in _FIXED_LINE_BOXES:
             changes.append(record_changed(record=record, source="window"))
@@ -413,9 +458,11 @@ def write_send_record(
         for change in changes:
             append_in_transaction(session=session, event=change)
         answered = _answer(record=record, delivered=delivered, reads=reads)
+    if card_closed:
+        raise SendRecordError(code="send_record_closed")
     if changes:
         notifier_for(db_uri=db_uri).publish()
-    if write.state == "written" and write.box == "mail_delivery":
+    if (write.state == "written" and write.box == "mail_delivery") or kept_changed:
         notifier_for(db_uri=db_uri).publish_state_change()
     if redirect_at is not None:
         count_send_now(db_uri=db_uri, session_id=write.session_id, at=redirect_at)
@@ -497,6 +544,13 @@ def close_send_records_at_records_delete(*, session: Session, session_id: str) -
     the number of records it closed."""
     now = datetime.now(UTC)
     record = FactorySendRecordRow
+    kept_cards = session.exec(select(AskRow).where(col(AskRow.ask_id).in_(select(record.ask_id).where(
+        col(record.session_id) == session_id, col(record.state) == "queued", record.box == "kept_ask",
+    )), AskRow.kind == "kept_ask", AskRow.state == "open")).all()
+    for card in kept_cards:
+        # The line never reached the agent, so its kept card takes a new click.
+        clear_kept_sent(row=card)
+        session.add(card)
     return session.execute(sa.update(record).where(
         col(record.session_id) == session_id, col(record.state) == "queued",
     ).values(
@@ -610,7 +664,7 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
     record = FactorySendRecordRow
     owned = record.owner_user_id == owner_user_id
     changes: list[SendRecordChanged] = []
-    recovered_mail = False
+    closed_at_typing = False
     with write_transaction(db_uri=db_uri) as session:
         now = datetime.now(UTC)
         for typed in session.exec(select(record).where(
@@ -618,13 +672,15 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
         )).all():
             assert typed.typed_at is not None
             typed.updated_at = now
-            if typed.box == "mail_delivery":
-                # A mail delivery's fixed text closes at its typing and advances the mailbox.
+            if typed.box in _CLOSED_AT_TYPING_BOXES:
+                # A mail delivery's fixed text closes at its typing and advances the mailbox. A kept card's line
+                # closes too, which drops the user's answer and answers the card.
                 _keep_digest(record=typed)
                 typed.written_at = typed.typed_at
                 _close(record=typed, state="written", reason=None)
                 _acknowledge_written_mail(session=session, record=typed)
-                recovered_mail = True
+                settle_kept_record_in_transaction(session=session, record=typed)
+                closed_at_typing = True
             else:
                 _type(record=typed, at=typed.typed_at)
                 # A fixed line's prompt marks it, and it never reads.
@@ -650,7 +706,7 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
         )
     if changes:
         notifier_for(db_uri=db_uri).publish()
-    if recovered_mail:
+    if closed_at_typing:
         notifier_for(db_uri=db_uri).publish_state_change()
     return read
 

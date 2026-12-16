@@ -290,6 +290,10 @@ class SessionProjection(SessionRow):
     restoring_limit: LineArguments | None = None
     #: A first hook establishes full coverage; agent-list polling is the fallback.
     seen_hook: bool = False
+    #: A Codex tab's telemetry start of this launch arrived. ``codex resume`` runs no hook until the user's first
+    #: prompt, so for a restored Codex tab it is the launch's first harness signal, as ``seen_hook`` is on Claude
+    #: Code (``tray.interrupted_after_hook``).
+    telemetry_started: bool = False
     #: The start of a confirmed managed hook gap, kept across sidecar restarts until observation resumes.
     managed_hook_gap_since: AwareDatetime | None = None
     #: A delayed poll can refine historical turns but cannot undo a newer coverage decision.
@@ -938,7 +942,7 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         # Codex trusts Cowork's hooks, so the row takes the conversation as a resumed SessionStart would, a restored
         # row reads Idle, and the watch level stays ``none`` until the first hook moves it to ``full``.
         # SessionStart and telemetry share one conversation, in either arrival order.
-        return _session_started(row, event)
+        return _session_started(row.model_copy(update={"telemetry_started": True}), event)
     if codex_tab and source == "hook" and kind in {"model_request.observed", "tool.requested", "session.ended"}:
         row = _activity(row.model_copy(update={"watch_level": "full", "watch_cause": None, "seen_hook": True}), event)
         if kind == "model_request.observed":

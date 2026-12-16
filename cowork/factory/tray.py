@@ -90,6 +90,7 @@ from cowork.factory.session_launches import (
     ended_by_user_in_transaction,
     last_launch_state_in_transaction,
 )
+from cowork.factory.send_record_contracts import SendBox
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_contracts import (
     TRAY_OPEN_STATES,
@@ -346,7 +347,8 @@ class QueueOutcome(BaseModel):
     reason: SidecarHold | None = None
 
 
-def queue_outcome(*, answer: WriterAnswer, send_now: bool) -> QueueOutcome:
+def queue_outcome(*, answer: WriterAnswer, send_now: bool, box: SendBox | None = None,
+                  interrupted_after_hook: bool = False) -> QueueOutcome:
     """What the writer's ``answer`` does to a send, the user's Send now when
     ``send_now``: a tray send's (``send_notes``, ``release_send``) and a
     text send's from Chat or the coordinator's panel
@@ -355,7 +357,14 @@ def queue_outcome(*, answer: WriterAnswer, send_now: bool) -> QueueOutcome:
     now, as a working writer's. Cowork never types into a dialog
     (``needs_you``) or into a writer that waits for Resume (``stopped``), so
     those hold it, Send now or not, as ``no_input_state`` does without it.
-    ``tab_gone`` returns it."""
+    ``tab_gone`` returns it.
+
+    One exception: a kept card's line (``box`` ``kept_ask``) types into a
+    restored agent that reads Interrupted once that launch's first harness
+    signal came (``interrupted_after_hook``), since the user's click on the
+    card is the go. Only ``send_records.write_send_record`` passes ``box``."""
+    if box == "kept_ask" and answer == "stopped" and interrupted_after_hook:
+        return QueueOutcome(delivered="to_type", writer_state="idle")
     if answer == "idle":
         return QueueOutcome(delivered="to_type", writer_state="idle")
     if answer == "working" or (send_now and answer == "no_input_state"):
@@ -733,6 +742,25 @@ def _writer_answer(
     return writer_answer(
         projection=projection, terminal_running=tab.pid is not None and tab.closed_at is None, screen=screen,
     )
+
+
+def interrupted_after_hook(*, session: Session, launch: FactoryEventRow, active: bool) -> bool:
+    """Whether the writer whose newest launch is ``launch`` is a restored agent that reads Interrupted and that a
+    kept card's line may type into (``queue_outcome``): the launch is open, its tab runs this launch's process, the
+    launch's first harness signal came (a hook, or a Codex tab's telemetry start), and no dialog waits."""
+    if not active:
+        return False
+    tab = session.get(FactoryHostedTab, launch.session_id)
+    row = session.get(FactorySessionRow, launch.session_id)
+    owner = (launch.user_id, launch.project_id)
+    if (tab is None or tab.launch_seq != launch.seq or (tab.user_id, tab.project_id) != owner
+            or tab.pid is None or tab.closed_at is not None):
+        return False
+    if row is None or (row.user_id, row.project_id) != owner:
+        return False
+    projection = SessionProjection.model_validate(row.projection)
+    first_signal = projection.seen_hook or (launch.harness == "codex_tab" and projection.telemetry_started)
+    return projection.state == "interrupted" and first_signal and not projection.blocking_asks
 
 
 def launch_writer_answer(

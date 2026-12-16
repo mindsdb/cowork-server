@@ -1,15 +1,15 @@
 """The durable ask record shared by Factory's adapters, broker and views."""
 
 from datetime import UTC, datetime
-from typing import Literal, Self, get_args
+from typing import Annotated, Literal, Self, get_args
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
 from cowork.factory.linear_contracts import LinearCard, LinearWriteKind
 from cowork.factory.contract import (
-    ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness, WorkItemChangeOutcome,
-    WorkItemChangeRefusal,
+    ASK_ID_MAX_CHARS, ClaudeStartEffort, CodexEffort, EngineWithdrawal, KeptAction, KeptCut, ModelId, SendRecordReason,
+    StartHarness, WorkItemChangeOutcome, WorkItemChangeRefusal,
 )
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
@@ -54,15 +54,17 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
-    "coordinator_replace", "coordinator_restart", "writer_reopen",
+    "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
 #: or cancels in the Inbox (``cowork.factory.session_end``). A
 #: ``writer_reopen`` is the tray's go to reopen an ended writer with a send's
 #: notes, which only that send's Sent row shows (``cowork.factory.tray_reopen``).
+#: A ``kept_ask`` copies an ask that a restart, a quit or the ten-minute limit
+#: cut off, and its agent no longer waits on it (``cowork.factory.kept_asks``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
-                                    "coordinator_replace", "coordinator_restart", "writer_reopen"})
+                                    "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask"})
 
 
 def opened_ahead(*, kind: str | None, source: str | None) -> bool:
@@ -388,6 +390,80 @@ class DraftPr(BaseModel):
     failure: DraftPrFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class KeptPlan(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    shows: Literal["plan"] = "plan"
+    #: The plan as the original stored it, already redacted and bounded by its opening (``prepare_opening``).
+    plan: str
+    #: True when the original's stored plan reached the bound its opening cut at: ``ASK_PLAN_MAX_CHARS`` for a
+    #: Claude Code writer's own plan, ``MAX_SANITIZED_STRING_CHARS`` for any other. The opening's shared budget can
+    #: cut a plan shorter than that, so a False reads "may be whole", and nothing gates on it.
+    plan_truncated: bool
+
+
+class KeptQuestions(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    shows: Literal["questions"] = "questions"
+    #: The original's questions, in the shape every question card already reads.
+    questions: list[AskQuestion] = Field(min_length=1)
+
+
+class KeptDraftPrHead(BaseModel):
+    """What a cut-off draft PR request named. No body, no tail and no commit: nothing here can be allowed."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    repo: str
+    head: str
+    base: str
+    title: str
+
+
+class KeptDraftPr(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    shows: Literal["draft_pr"] = "draft_pr"
+    draft_pr: KeptDraftPrHead
+
+
+class KeptLinear(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    shows: Literal["linear_write"] = "linear_write"
+    linear_kind: LinearWriteKind
+    #: The original card's own summary line.
+    summary: str
+
+
+KeptShown = Annotated[KeptPlan | KeptQuestions | KeptDraftPr | KeptLinear, Field(discriminator="shows")]
+
+
+class KeptAsk(BaseModel):
+    """What a ``kept_ask`` card copies of the ask a cut closed, and what it offers (``cowork.factory.kept_asks``).
+    Mirrored in cowork's src/renderer/cowork/factory/asks/types.ts (KeptAsk)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The original ask's id; the same value as ``AskRow.kept_from``.
+    kept_from: str = Field(min_length=1, max_length=ASK_ID_MAX_CHARS)
+    original_kind: Literal["plan_review", "question", "reaches_people"]
+    #: When the original opened, which the card and the typed line name.
+    original_opened_at: AwareDatetime
+    cut: KeptCut
+    shown: KeptShown
+    #: Always holds ``dismiss``, and ``answer`` only on a question card the user's answer can't have reached.
+    actions: list[KeptAction] = Field(min_length=1)
+    #: With ``answer`` only: the most code points the typed text of all answers together may hold.
+    answer_max_chars: int | None = Field(default=None, ge=1)
+    #: The user sent the original an Inbox answer that its agent never confirmed. Such a card offers no ``answer``.
+    answer_may_have_reached: bool = False
+    #: Snapshot only, never in ``ask.opened``: the hold reason of the card's queued ``kept_ask`` send record while
+    #: ``sent_at`` is set and the record is ``queued``. None otherwise.
+    send_hold: SendRecordReason | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class AskOpening(BaseModel):
     """Fields known at open. The event never carries the user's eventual answer."""
 
@@ -415,6 +491,9 @@ class AskOpening(BaseModel):
     linear_write: LinearCard | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
     draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A ``kept_ask`` card's copy and offer; None on every other ask. ``AskOpenedData`` carries it, so the card's
+    #: ``ask.opened`` names ``kept.kept_from``.
+    kept: KeptAsk | None = Field(default=None, exclude_if=lambda value: value is None)
     answerable_in: list[Literal["inbox", "tab"]]
     opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: AwareDatetime | None = None
@@ -432,6 +511,12 @@ class AskOpening(BaseModel):
         if any(value is not None for value in (self.page_id, self.line, self.item_key)):
             if self.kind != "question" or not self.page_id or not self.item_key:
                 raise ValueError("a Library question identifies its page and item key")
+        return self
+
+    @model_validator(mode="after")
+    def _kept_only_on_a_kept_card(self) -> Self:
+        if (self.kind == "kept_ask") != (self.kept is not None):
+            raise ValueError("a kept_ask card carries kept, and no other ask does")
         return self
 
 
@@ -641,6 +726,8 @@ def ask_row(*, ask: Ask, user_id: str, project_id: str, source: str) -> AskRow:
         **ask.model_dump(mode="json", exclude=dates | {"terminal_reason"}),
         **ask.model_dump(include=dates),
         user_id=user_id, project_id=project_id, source=source,
+        # The column carries the unique index and the snapshot's check for a kept original.
+        kept_from=ask.kept.kept_from if ask.kept is not None else None,
     )
 
 

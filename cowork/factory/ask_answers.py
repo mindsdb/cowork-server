@@ -93,6 +93,13 @@ class PlanAnswer(_Body):
         return self
 
 
+class KeptDismiss(_Body):
+    """Dismiss on a kept card (``kept_ask``): the only answer the answer route takes for one. Its Ask again and
+    Answer go through a ``kept_ask`` send record (``cowork.factory.kept_asks``)."""
+
+    decision: Literal["dismiss"]
+
+
 WindowAnswer = PermissionAnswer | QuestionAnswer | ReachesPeopleAnswer | PlanAnswer
 
 

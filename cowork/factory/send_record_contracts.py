@@ -12,20 +12,23 @@ that carried the written text as typed
 the same names, and a test on each side pins them.
 """
 
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cowork.factory.contract import ASK_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, TRAY_TYPED_MAX_CHARS
+from cowork.factory.ask_answers import AnswerItem
+from cowork.factory.contract import ASK_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, TRAY_TYPED_MAX_CHARS, SendRecordReason
 from cowork.factory.tray_contracts import TrayPrompt, TrayScreenRead, TraySendRow
 from cowork.factory.work_item_contracts import canonical_work_item_id, short_work_item_id
 
 #: The box a text send came from: Chat or the coordinator's panel, a Deliver now or Continue click on held mail, a
-#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``), or the Start box's Start and
+#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``), the Start box's Start and
 #: Capture's Add or Start work, which ask the project's coordinator to prepare a new work item or to suggest picks for
-#: a new to-do (``cowork.factory.coordinator_suggestions``).
+#: a new to-do (``cowork.factory.coordinator_suggestions``), or a kept card's Ask again or Answer, whose line the
+#: sidecar builds (``cowork.factory.kept_asks``).
 SendBox = Literal[
     "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
+    "kept_ask",
 ]
 #: The boxes whose fixed line names a work item or a to-do by its short id (``coordinator_line``).
 COORDINATOR_LINE_BOXES = ("coordinator_prepare", "coordinator_suggest")
@@ -34,6 +37,27 @@ FACTORY_MAIL_DELIVERY_TEXT = "Read your new messages with mail_read."
 #: The fixed line a Sign off sends an agent whose own work goes on after its sign-off. Mirrored in cowork's
 #: src/shared/factory-send-queue.ts.
 SIGN_OFF_LINE = "Sign off is recorded. Read sign_off with work_item_get and go on."
+#: The lines a kept card's Ask again and Answer type into its agent (``cowork.factory.kept_asks.kept_line``). The
+#: sidecar builds them, and desktop main types the record's text, so cowork mirrors none of them. ``{time}`` is when
+#: the original opened, in the machine's local zone, and ``{tool}`` is the Linear tool the request called.
+KEPT_LINE_PREFIX = "Cowork: "
+KEPT_PLAN_ASK_AGAIN_LINE = (
+    "Cowork: the approval of your plan was cut off, and the user asked to see it again."
+    " Show your current plan for approval again."
+)
+KEPT_QUESTION_ASK_AGAIN_LINE = (
+    "Cowork: your question from {time} was cut off before the user answered, and the user asked to see it again."
+    " Ask it again."
+)
+KEPT_QUESTION_ANSWER_LINE = "Cowork: your question from {time} was cut off. The user's answer: {answer}"
+KEPT_DRAFT_PR_ASK_AGAIN_LINE = (
+    "Cowork: your draft PR request from {time} was cut off before the user allowed it. If its branch and commit"
+    " are still the ones to publish, call pr_create_draft again so the user can allow it."
+)
+KEPT_LINEAR_ASK_AGAIN_LINE = (
+    "Cowork: your Linear request from {time} was cut off before the user allowed it. If it is still the one to"
+    " send, call {tool} again so the user can allow it."
+)
 #: The fixed line the Start box's Start types into the project's coordinator, box ``coordinator_prepare``, with the
 #: work item's short id (``work_item_contracts.short_work_item_id``). Mirrored in cowork's
 #: src/shared/factory-send-queue.ts.
@@ -87,19 +111,6 @@ SEND_RECORD_TEXT_STATES: frozenset[SendRecordState] = frozenset(
     {"queued", "written", "read", "needs_attention", "finished_unanswered"},
 )
 
-#: Why a record holds or closed: the sidecar's answer of the writer's state
-#: on a queued record (``needs_you``, ``no_input_state``, ``stopped``), the
-#: other holds as ``TrayHoldReason`` names them, and on a removed record,
-#: why desktop main took it out of its queue: the user's Remove, a restart,
-#: a sign-out or account switch, or ``not_delivered``, when Cowork's typing
-#: stopped after its first key.
-SendRecordReason = Literal[
-    "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
-    "removed_by_user", "restarted", "switched_accounts", "not_delivered",
-    "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
-    "turn_error", "writer_ended",
-]
-
 #: Why a record is ``needs_attention``, as ``TrayAttentionReason`` names
 #: them for a tray send; a record whose terminal is gone closes ``tab_gone``.
 SendRecordAttentionReason = Literal[
@@ -136,6 +147,27 @@ SEND_RECORD_TEXT_MAX_CHARS = TRAY_TYPED_MAX_CHARS
 SEND_RECORD_ID_PATTERN = r"^rec_[0-9a-f]{32}$"
 
 
+class KeptAskAgain(BaseModel):
+    """A kept card's Ask again."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    decision: Literal["ask_again"]
+
+
+class KeptAnswerLine(BaseModel):
+    """A kept question's answer: one item per answered question, as ``ask_answers.QuestionAnswer`` takes them."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    decision: Literal["answer"]
+    answers: list[AnswerItem] = Field(min_length=1)
+
+
+#: The click a ``kept_ask`` record carries. Mirrored in cowork's src/shared/factory-contract.ts (KeptLine).
+KeptLine = Annotated[KeptAskAgain | KeptAnswerLine, Field(discriminator="decision")]
+
+
 class SendRecordWrite(BaseModel):
     """Desktop main's write of a text send. Each field below comes with the
     states it names and with no other, so a write that mixes two states up
@@ -153,13 +185,17 @@ class SendRecordWrite(BaseModel):
     #: It must stay the record's box after the first write.
     box: SendBox
     mail_batch_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    #: The answered sign-off whose line a ``sign_off_delivery`` record types: required with a queued write of that
-    #: box, and refused otherwise.
+    #: The answered sign-off whose line a ``sign_off_delivery`` record types, or the kept card whose line a
+    #: ``kept_ask`` record types: required with a queued write of those boxes, and refused otherwise.
     ask_id: str | None = Field(default=None, min_length=1, max_length=ASK_ID_MAX_CHARS)
+    #: The kept card's click whose line a ``kept_ask`` record types: required with a queued write of that box, and
+    #: refused otherwise. The sidecar reads it only on the write that creates the record.
+    kept: KeptLine | None = None
     #: The work item or to-do whose short id a ``COORDINATOR_LINE_BOXES`` record's fixed line names, as a canonical
     #: UUID: required with a queued write of those boxes, and refused otherwise.
     work_item_id: str | None = None
-    #: The text to type, required with ``queued`` and refused otherwise.
+    #: The text to type, required with ``queued`` and refused otherwise. A ``kept_ask`` write carries none, since the
+    #: sidecar builds that line.
     text: str | None = Field(default=None, min_length=1, max_length=SEND_RECORD_TEXT_MAX_CHARS)
     #: Why desktop main took the record out of its queue: required with
     #: ``removed``, and refused otherwise.
@@ -191,12 +227,14 @@ class SendRecordWrite(BaseModel):
     def _fields_match_the_state(self) -> Self:
         if self.mail_batch_id is not None and (self.state, self.box) != ("queued", "mail_delivery"):
             raise ValueError("a mail batch identifies a queued mail delivery")
-        if (self.state == "queued") != (self.text is not None):
-            raise ValueError("text comes with a queued write, and only with it")
+        if (self.state == "queued" and self.box != "kept_ask") != (self.text is not None):
+            raise ValueError("text comes with a queued write of a box other than kept_ask, and only with it")
         if self.box == "mail_delivery" and self.state == "queued" and self.text != FACTORY_MAIL_DELIVERY_TEXT:
             raise ValueError("manual mail delivery requires its fixed text")
-        if (self.ask_id is not None) != ((self.state, self.box) == ("queued", "sign_off_delivery")):
-            raise ValueError("a sign-off's ask comes with a queued sign-off delivery, and only with it")
+        if (self.ask_id is not None) != (self.state == "queued" and self.box in ("sign_off_delivery", "kept_ask")):
+            raise ValueError("an ask comes with a queued sign-off delivery or kept line, and only with it")
+        if (self.kept is not None) != ((self.state, self.box) == ("queued", "kept_ask")):
+            raise ValueError("a kept card's click comes with a queued kept line, and only with it")
         if self.box == "sign_off_delivery" and self.state == "queued" and self.text != SIGN_OFF_LINE:
             raise ValueError("a sign-off delivery requires its fixed line")
         coordinator_line_write = self.state == "queued" and self.box in COORDINATOR_LINE_BOXES

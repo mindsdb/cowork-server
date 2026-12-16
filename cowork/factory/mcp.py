@@ -127,7 +127,8 @@ async def receive_mcp(request: Request) -> Response:
             original = parse_question_request(request, message.params.get("requestId"))
             if original is not None:
                 call_id = original.ask_id(scope=capability.scope, session_id=capability.session_id)
-                await asyncio.to_thread(draft_pr_calls(db_uri=capability.scope.db_uri).cancel, call_id=call_id)
+                await asyncio.to_thread(draft_pr_calls(db_uri=capability.scope.db_uri).cancel, call_id=call_id,
+                                        disconnected=message.method == QUESTION_DISCONNECTED)
         if message.method in {"notifications/cancelled", QUESTION_DISCONNECTED} and any(
             tool.allows(capability.scope) for name in LINEAR_WRITE_TOOLS if (tool := TOOLS.get(name)) is not None
         ):
@@ -136,7 +137,8 @@ async def receive_mcp(request: Request) -> Response:
             original = parse_question_request(request, message.params.get("requestId"))
             if original is not None:
                 call_id = original.ask_id(scope=capability.scope, session_id=capability.session_id)
-                await asyncio.to_thread(cancel, db_uri=capability.scope.db_uri, call_id=call_id)
+                await asyncio.to_thread(cancel, db_uri=capability.scope.db_uri, call_id=call_id,
+                                        disconnected=message.method == QUESTION_DISCONNECTED)
         return Response(status_code=202)
 
     headers = {}

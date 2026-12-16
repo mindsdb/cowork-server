@@ -37,6 +37,7 @@ async def test_the_list_names_each_agent_as_its_row_shows_it(store):
             "cwd": "/work/wt", "worktree": "wt-1",
             "project_id": store.project_id, "launch_mode": "own_login", "conversation_empty": False,
             "interrupted_step": False, "inspect_only": False, "claude_config_dir": None,
+            "kept_on_quit": {"plans": 0, "questions": 0, "requests": 0},
         }]
 
 

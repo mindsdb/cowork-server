@@ -43,6 +43,7 @@ from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, Wor
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
+from tests.factory.kept_cards import kept_card
 from tests.factory.test_coordinator_lifecycle import card, coordinator
 from tests.factory.test_hosted_tab_relaunch import stop_now
 from tests.factory.test_launch_go import store as coordinator_store  # noqa: F401
@@ -258,7 +259,7 @@ class FakeCoding:
 #: The ask kinds an agent opens that hold it.
 HOLD_KINDS = ["permission", "question", "plan_review", "sign_off", "reaches_people"]
 COORDINATOR_CARDS = ["coordinator_replace", "coordinator_restart"]
-HOLDS = [*HOLD_KINDS, "engine_hold", "hold_after_failure", "agent_question"]
+HOLDS = [*HOLD_KINDS, "engine_hold", "hold_after_failure", "agent_question", "kept_card"]
 FREE = ["no_ask", "rule_card", "library_question", "answered", "expired", "expired_agent_question", "other_agent",
         "other_agents_close_request",
         "next_agent", "sessionless_next_agent", "work_item_change", "memory_change", "own_close_request",
@@ -273,6 +274,14 @@ def plant(store: Store, case: str, session_id: str, launch_seq: int) -> str | No
         return open_ask(store, session_id, case)
     if case == "engine_hold":
         return open_ask(store, session_id, "permission", harness="codex_engine")
+    if case == "kept_card":
+        # A kept card waits for the user while its agent runs, and End agent closes it.
+        opened = get_ask_broker(db_uri=store.db_uri).open(
+            ask=kept_card(original_id="cut-plan", session_id=session_id, work_item_id=store.work_item_id),
+            user_id=OWNER, project_id=store.project_id, source="sidecar",
+        )
+        assert opened is not None
+        return opened.ask_id
     if case == "agent_question":
         # The agent's ``ask_user`` call waits on the question until the user answers.
         return open_ask(store, session_id, "question", expiry_effect="no_answer",
@@ -393,7 +402,7 @@ async def test_ending_the_coordinator_retires_its_card_without_a_blocking_ask(co
 
 def test_the_both_ways_table_covers_every_ask_kind():
     planted = {*HOLD_KINDS, *COORDINATOR_CARDS, "rule_proposal", "question", "next_agent", "work_item_change",
-               "memory_change", "session_close", "writer_reopen"}
+               "memory_change", "session_close", "writer_reopen", "kept_ask"}
     assert planted == set(get_args(AskKind))
     assert len(HOLDS) + len(FREE) >= 12
 

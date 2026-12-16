@@ -55,6 +55,8 @@ ALLOWED = AskSeen(kind="reaches_people", source="mcp", state="answered", decisio
 #: The window's allow on the draft PR ask a Claude Code tab's hook opened, which the call acts on.
 HOOK_ALLOWED = ALLOWED.model_copy(update={"source": "hook"})
 UNANSWERED = AskSeen(kind="reaches_people", source="mcp", state="expired", decision=None, answerable_in=WINDOW)
+#: The kept card the call's deadline leaves in the Inbox for a request it expired.
+KEPT_REQUEST = AskSeen(kind="kept_ask", source="sidecar", state="open", decision=None, answerable_in=["inbox"])
 
 
 def _run(case: str, results: list[str], asks: list[AskSeen], *, calls=1, pushes=0, pushed=(), posts=0) -> CaseRun:
@@ -73,7 +75,7 @@ HEAD = {run.case: run for run in (
     _run("push_failed_in_one_of_two", [PR, "push_failed: work/feature has no commit in your worktree"],
          [ALLOWED, ALLOWED], calls=2, pushes=1, pushed=["alpha"], posts=1),
     # Yes at the tab's prompt lets the call through, and the call's ask closes unanswered.
-    _run("terminal_allow_only", ["no_answer"], [UNANSWERED]),
+    _run("terminal_allow_only", ["no_answer"], [UNANSWERED, KEPT_REQUEST]),
     _run("tab_restart_with_ask_open", ["no_answer"], [UNANSWERED.model_copy(update={"state": "withdrawn"})]),
     # The call acts on the window's answer to the ask the tab's hook opened, and opens none of its own.
     _run("tab_window_allow", [PR], [HOOK_ALLOWED], pushes=1, pushed=["alpha"], posts=1),
@@ -106,11 +108,14 @@ def test_the_numbers_the_docstring_gives():
     assert len(MUST_HOLD) == 12
     assert all(BASE.case(case).results.count("error: Unknown tool") == BASE.case(case).calls for case in MUST_HOLD)
     assert len([case for case in MUST_HOLD if HEAD[case].pushes]) == 7
-    # No call shows more than one draft PR card, and no case shows another card the base didn't.
+    # No call shows more than one draft PR card, and no case shows another card the base didn't, but the kept card
+    # that a call's deadline leaves.
     assert all(len(_draft_pr_asks(run)) <= run.calls for run in HEAD.values())
+    assert [case for case, run in HEAD.items() if KEPT_REQUEST in run.asks] == ["terminal_allow_only"]
     tab_cases = [case for case in MUST_HOLD if BASE.case(case).asks]
     assert len(tab_cases) == 4
-    assert all(len(BASE.case(case).asks) == len(HEAD[case].asks) == BASE.case(case).calls for case in tab_cases)
+    assert all(len(BASE.case(case).asks) == len(_draft_pr_asks(HEAD[case])) == BASE.case(case).calls
+               for case in tab_cases)
     assert [ask.kind for ask in HEAD[HAND_OFF].asks if ask.kind != "reaches_people"] == [
         ask.kind for ask in BASE.case(HAND_OFF).asks
     ]

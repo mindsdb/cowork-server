@@ -171,7 +171,8 @@ async def test_a_deny_and_an_unanswered_ask_free_no_push_and_record_no_failure(w
     assert await task == Refused("ask_denied")
     short_deadline(monkeypatch)
     assert await call(world, token(scope, "build-1")) == Refused("no_answer")
-    assert all("failure" not in row.draft_pr for row in asks(world)) and world.github.pushes == []
+    requests = [row for row in asks(world) if row.kind == "reaches_people"]
+    assert all("failure" not in row.draft_pr for row in requests) and world.github.pushes == []
 
 
 async def test_an_opened_pr_records_no_failure(world):
