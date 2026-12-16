@@ -882,7 +882,7 @@ def test_session_relaunch_reuses_a_conversation_or_opens_one_and_ignores_old_lif
 def test_a_relaunch_on_the_recorded_conversation_keeps_an_interrupted_step_only_after_restore(intent, before):
     """A relaunch passes ``--resume`` and no start line, so its first
     session.started leaves the terminal at its prompt. A restored turn cut
-    short by a crash still requires the user to continue it."""
+    short by a crash reads Idle and offers Continue until the user's next turn."""
     agent = Agent()
     agent.working(harness_id="h1")
     agent.apply("turn.started", harness_id="h1", turn_index=1, opened_by="user")
@@ -900,8 +900,9 @@ def test_a_relaunch_on_the_recorded_conversation_keeps_an_interrupted_step_only_
                         relaunch=intent)
     assert (start.name, start.state, start.restoring) == ("Build b", "starting", True)
     row = agent.working(harness_id="h1")
-    expected = ("interrupted", "interrupted_step") if intent == "restore" and before == "crashed_mid_turn" else ("idle", "idle")
-    assert (row.state, row.line_code) == expected
+    cut = intent == "restore" and before == "crashed_mid_turn"
+    expected = ("idle", "interrupted_step", "resume") if cut else ("idle", "idle", None)
+    assert (row.state, row.line_code, row.action_code, row.awaits_continue) == (*expected, cut)
     assert (row.restoring, row.conversation_count) == (False, 1)
     continued = agent.apply("turn.started", harness_id="h1", turn_index=2, opened_by="user")
     assert (continued.state, continued.interrupted_step_at) == ("working", None)
@@ -1435,3 +1436,33 @@ def test_engine_native_turn_id_belongs_to_the_current_index():
     assert agent.apply("turn.started", turn_index=1, opened_by="user").engine_turn_id == "native-1"
     assert agent.apply("turn.started", turn_index=2, opened_by="user").engine_turn_id is None
     assert agent.apply("turn.started", turn_index=1, opened_by="user", engine_turn_id="native-1").engine_turn_id is None
+
+
+@pytest.mark.parametrize("flow_agent", ["coordinator", "build"])
+@pytest.mark.parametrize("open_at_quit", ["turn", "question"])
+def test_a_restored_cut_step_reads_idle_after_each_restore_until_the_users_turn(flow_agent, open_at_quit):
+    """Each quit that cuts a step, the first restore's included, brings the agent back Idle with Continue offered,
+    and only the user's own turn ends that offer."""
+    agent = Agent()
+    agent.apply("session.launching", "launcher", name="Agent", flow_agent=flow_agent, mode="manual")
+    agent.working(harness_id="h1")
+    agent.apply("turn.started", harness_id="h1", turn_index=1, opened_by="user")
+    if open_at_quit == "question":
+        assert ask(agent, "question", harness_id="h1").state == "needs_you"
+    for restore in range(2):
+        quit_row = agent.apply("interrupted", "launcher", harness_id="h1")
+        assert (quit_row.state, quit_row.interrupted_on_restore) == ("interrupted", True)
+        relaunch = agent.apply("session.launching", "launcher", name="Agent", flow_agent=flow_agent, mode="manual",
+                               relaunch="restore")
+        assert (relaunch.state, relaunch.interrupted_step_at is not None) == ("starting", True)
+        row = agent.working(harness_id="h1")
+        assert (row.state, row.line_code, row.action_code, row.blocking_asks) == ("idle", "interrupted_step", "resume", {})
+        assert row.awaits_continue, restore
+    if flow_agent == "build":
+        # Any turn at the prompt moves the conversation past the cut step, so the offer ends with it.
+        continued = agent.apply("turn.started", harness_id="h1", turn_index=2, opened_by="task_notification")
+    else:
+        continued = agent.apply("turn.started", harness_id="h1", turn_index=2, opened_by="user")
+    assert (continued.state, continued.interrupted_step_at) == ("working", None)
+    row = agent.apply("turn.ended", harness_id="h1", turn_index=2, reason="stop")
+    assert (row.state, row.line_code, row.action_code, row.awaits_continue) == ("idle", "idle", None, False)
