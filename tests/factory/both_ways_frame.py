@@ -20,11 +20,28 @@ def _json_text(text: str) -> str:
     return json.dumps(text)[1:-1]
 
 
-def with_head_sign_off_stop(fixture: str) -> str:
-    """``fixture``, a base's JSON, with each sign-off stop in the words the head's frame writes."""
-    base, head = _json_text(BASE_SIGN_OFF_STOP_TEXT), _json_text(SIGN_OFF_STOP_TEXT)
-    assert base in fixture, "the base no longer holds the sign-off stop this substitution replaces"
-    return fixture.replace(base, head)
+def with_head_sign_off_and_ticket(fixture: str) -> str:
+    """Read stored launch frames with the current sign-off stop and Plan's separate ticket approval."""
+    pairs = (
+        (BASE_SIGN_OFF_STOP_TEXT, SIGN_OFF_STOP_TEXT),
+        (
+            "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits.",
+            "On the sign-off continuation, read the signed draft and call linear_issue_create with its title "
+            "and full description, parent and part_label null. Only the window's separate Create the ticket "
+            "decision publishes it. Reuse an existing Linear source.",
+        ),
+        (
+            "On Sign off, Cowork offers Start Build. The summary carries the draft and what remains.",
+            "When Create the ticket is due, Cowork returns you to the signed draft. Call linear_issue_create "
+            "and wait for the ticket before Cowork offers the next agent. Otherwise the hand-off is immediate. "
+            "The next agent is Build. The summary carries the draft and what remains.",
+        ),
+    )
+    for before, after in pairs:
+        base = _json_text(before)
+        assert base in fixture, f"the base no longer holds the words this substitution replaces: {before}"
+        fixture = fixture.replace(base, _json_text(after))
+    return fixture
 
 
 #: The two places a frame names the work item note's append, each as the base's frame wrote it while the sidecar
