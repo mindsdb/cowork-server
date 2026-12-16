@@ -2,8 +2,7 @@
 
 import json
 import os
-from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,13 +11,12 @@ from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
-from cowork.factory.models import FactoryProjectLibraryFolder
 from cowork.factory.worktree_folder_settings import effective_root
 from cowork.factory.worktree_roots import legacy_root
 from cowork.factory.worktrees import WorktreeRefused
-from cowork.factory.write_path import write_transaction
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
+from tests.factory.conftest import _set_folder
 
 DEFAULT = "/api/v1/factory/worktrees-folder"
 WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF}
@@ -180,10 +178,7 @@ def test_a_projects_library_folder_cannot_cover_worktrees(
     chosen, picked = tmp_path / "chosen", tmp_path / "picked"
     (chosen / "notes").mkdir(parents=True)
     picked.mkdir()
-    with write_transaction(db_uri=factory_home.db_uri) as session:
-        session.add(FactoryProjectLibraryFolder(
-            project_id=UUID(project), owner_user_id="one", folder=str(chosen / "notes"), saved_at=datetime.now(UTC),
-        ))
+    _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=chosen / "notes", owner="one")
 
     def move_library_folder(folder):
         with factory_home.connect() as conn:

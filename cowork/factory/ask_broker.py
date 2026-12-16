@@ -225,7 +225,7 @@ def _discard_unconfirmed_answer(*, session: Session, row: AskRow) -> None:
     row.answered_in = None
     row.answer_chars = None
     row.answer_text = None
-    if (row.hook_match or {}).get("held"):
+    if row.hook_match is not None and HookMatch.model_validate(row.hook_match).held:
         # The approval that held the agent in plan mode is gone, with the note it carried and the rows it asked
         # for, which were never saved as the agent's picks. A later answer reads as itself again. A new value,
         # since SQLAlchemy does not see a change made inside a JSON column's value.

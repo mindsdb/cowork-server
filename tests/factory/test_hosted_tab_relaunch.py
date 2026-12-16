@@ -32,7 +32,6 @@ from cowork.factory.contract import (
     ERROR_SKILL_HEADER,
     ERROR_SKILL_LAYER_HEADER,
     FACTORY_WORK_ITEMS_PATH,
-    GO_CHECK_BUDGET_SECONDS,
     HOSTED_TAB_EXIT_PATH,
     HOSTED_TAB_PATH,
     HOSTED_TAB_RELAUNCH_PATH,
@@ -691,14 +690,14 @@ async def test_a_relaunch_past_its_budget_answers_503_and_writes_nothing(store, 
         (recovery,) = [ask for ask in asks_of(store=store, session_id=agent.session_id) if ask.state == "open"]
         before = [event.seq for event in events_after(db_uri=store.db_uri, after=0)]
 
-        monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
-        late = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
+        with monkeypatch.context() as patch:
+            patch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
+            late = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
         assert (late.status_code, late.json()) == (503, {"detail": "relaunch_late"})
         assert [event.seq for event in events_after(db_uri=store.db_uri, after=0)] == before
         assert [ask.state for ask in asks_of(store=store, session_id=agent.session_id)
                 if ask.ask_id == recovery.ask_id] == ["open"]
 
-        monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", GO_CHECK_BUDGET_SECONDS)
         resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
         assert resumed.status_code == 200, resumed.text
     assert len(launches_of(store)) == 2
@@ -929,13 +928,13 @@ async def test_a_relaunch_that_rolls_back_removes_only_a_snapshot_it_resolved(st
             _legacy_launch_without_receipt(store, agent)
             shutil.rmtree(snapshot)
         await exited(client=client, agent=agent, quitting=True)
-        monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
-        late = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+        with monkeypatch.context() as patch:
+            patch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
+            late = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
         assert (late.status_code, late.json()) == (503, {"detail": "relaunch_late"})
         assert snapshot.exists() is snapshot_kept
         document = folder / "SKILL.md"
         document.write_text(document.read_text(encoding="utf-8").replace("My way", "My newer way"), encoding="utf-8")
-        monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", GO_CHECK_BUDGET_SECONDS)
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
     assert response.status_code == 200, response.text
     markdown = response.json()["plugin_skills"][0]["markdown"]

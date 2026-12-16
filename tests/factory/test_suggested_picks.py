@@ -17,18 +17,21 @@ from cowork.factory.handoffs import HandoffError
 from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH
 from cowork.factory.models import AskRow
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.start_box import AgentProposal, propose_agent
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
-from cowork.factory.work_items import get_work_item
+from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_start_box
 from tests.factory.test_auto_mode import (
-    MINDSHUB, OWN_CODEX_ENGINE, OWN_MINDSHUB, _opened_on, _own_picks, _repository, _sign_off_ask, anton_on_own_key,
+    MINDSHUB, OWN_CODEX_ENGINE, OWN_MINDSHUB, _card, _opened_on, _own_picks, _repository, _sign_off_ask,
+    anton_on_own_key,
 )
 from tests.factory.test_auto_mode import mindshub_signed_in  # noqa: F401 - the MindsHub sign-in fixture.
 from tests.factory.test_factory_mcp import caller, library_call  # noqa: F401 - the agent's MCP fixture.
 from tests.factory.test_handoff_answers import _answer, _branch_start, _next_gates, _start_item
 from tests.factory.test_handoffs import asks, running
-from tests.factory.test_launch_go import check
+from tests.factory.test_launch_go import OWNER, check
 from tests.factory.test_start_box import PICK, START
 
 api = test_start_box.api
@@ -282,20 +285,30 @@ async def test_a_suggestion_on_a_progress_report_is_refused_and_opens_nothing(ca
     assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).agent_step is None
 
 
-@pytest.mark.parametrize("suggestion", [
-    {"recommended_effort": "ultra"},
-    {"recommended_harness": "claude_code", "recommended_effort": "ultra"},
-    {"recommended_ultracode": True, "recommended_harness": "codex_tab"},
-    {"recommended_ultracode": True, "recommended_harness": "codex_engine"},
+#: The refusal the agent reads for each suggestion no start takes, with the hint that says what to send instead,
+#: whether or not the suggestion names its harness.
+NO_ULTRA_EFFORT = (
+    "invalid_argument: claude_code offers no ultra effort. Suggest one of its own efforts, or name the harness."
+)
+NO_ULTRACODE = (
+    "invalid_argument: Only Claude Code takes Ultracode. Leave recommended_ultracode out, or suggest claude_code."
+)
+
+
+@pytest.mark.parametrize(("suggestion", "refusal"), [
+    ({"recommended_effort": "ultra"}, NO_ULTRA_EFFORT),
+    ({"recommended_harness": "claude_code", "recommended_effort": "ultra"}, NO_ULTRA_EFFORT),
+    ({"recommended_ultracode": True, "recommended_harness": "codex_tab"}, NO_ULTRACODE),
+    ({"recommended_ultracode": True, "recommended_harness": "codex_engine"}, NO_ULTRACODE),
 ], ids=["an effort the prefill's harness lacks", "an effort the named harness lacks", "Ultracode on a Codex tab",
         "Ultracode on Codex · MindsHub"])
 async def test_a_hand_offs_suggestion_no_start_takes_is_refused_and_opens_nothing(
-    caller, factory_work_item_project, suggestion,
+    caller, factory_work_item_project, suggestion, refusal,
 ):
     item, scope, token, client = await _build_ready_to_hand_off(caller, factory_work_item_project)
     before = [row.ask_id for row in asks(scope)]
     refused = await library_call(client, token, "step_done", summary="Ready", next="review", **suggestion)
-    assert refused.startswith("invalid_argument")
+    assert refused == refusal
     assert [row.ask_id for row in asks(scope)] == before
 
 
@@ -337,6 +350,43 @@ async def test_the_launch_records_the_recommendation_and_what_the_user_took(
     else:
         assert (recorded.get("recommended"), recorded.get("recommended_ultracode")) == (None, None)
     assert {name: recorded["launched"][name] for name in pick} == pick
+
+
+@pytest.mark.parametrize("suggest", [True, False], ids=["the setting on", "the setting off"])
+async def test_a_coordinators_suggestion_is_never_the_launchs_recommendation(
+    api, body, factory_home, work_settings_store, suggest,
+):
+    """A coordinator's ``session_propose`` stores its suggestion with the proposal, with no ``suggested_by``, and
+    its card opens on Claude Code's own defaults. A Start on the very picks it suggested is the person's own pick,
+    so the launch records no recommendation, whatever the setting says."""
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=body["project_id"],
+                            item=WorkItemCreate(title="Fix the login test", work_kind="tests"))
+    ask_id = propose_agent(
+        db_uri=factory_home.db_uri, owner=OWNER, project_id=body["project_id"], proposed_by_session_id="coord",
+        proposed_by_name="coord-alpha", proposal=AgentProposal(
+            flow_agent="start_work", work_item_id=item.id, start_line="Work on the login test.",
+            recommended_model=OPUS, recommended_effort="high",
+        ),
+    )
+    async with api as client:
+        if not suggest:
+            await put_work_settings(client, suggest_picks=False)
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            stored = db.get(AskRow, ask_id).proposal
+        assert (stored["recommended_model"], stored["recommended_effort"], stored.get("suggested_by")) == (
+            OPUS, "high", None,
+        )
+        card = _card(factory_home, ask_id)
+        assert (PICK["model"], PICK["effort"]) == (OPUS, "high")
+        started = await _answer(client, card, "start", pick=PICK, memory_level=None)
+        assert started.status_code == 200, started.text
+        session_id = str(uuid4())
+        launched = await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)
+        assert launched.status_code == 200, launched.text
+    recorded = _launch_pick(factory_home, session_id)
+    assert (recorded.get("recommended"), recorded.get("recommended_ultracode"), recorded["took"]) == (
+        None, None, "own_pick",
+    )
 
 
 #: The ticket's own case: Start work suggests Claude Code with Opus at high effort for Build.

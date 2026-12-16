@@ -503,20 +503,22 @@ def test_upgrades_preserve_published_data(factory_home, tip, insert, read, expec
 
 
 def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_pages_cowork_made(factory_home):
-    """An upgrade from the preceding head, the resume preview's, keys each page's path as APFS
-    compares names and marks its file as Cowork's. The rollback drops the folder tables
+    """An upgrade from the preceding head, the resume preview's, keys each page's path as its
+    volume's rule does, which keeps the lowercase ASCII path every earlier page has as it
+    is, and marks its file as Cowork's. The rollback drops the folder tables
     and both columns. It keeps each page Cowork made, and deletes each page
     listed from a project's own folder, which the preceding build can't place,
     with its versions, the blobs only they name, and its tray notes and sends.
-    The next upgrade keys the kept page again."""
+    A blob a memory slot's version names stays. The next upgrade keys the kept
+    page again."""
     from alembic import command
     from sqlalchemy import inspect
 
     from cowork.factory.connection_rules import migration_engine
-    from cowork.factory.library_contracts import path_key
+    from cowork.factory.library_contracts import NameFolding
 
-    # An NFD name in mixed case, as a git checkout on macOS can spell it.
-    path = "findings/2026-12-04-Re\u0301sume\u0301-pg_" + "a" * 32 + ".md"
+    # The path ``initial_path`` makes, the only kind of path a page has before the revision.
+    path = "findings/2026-12-04-resume-pg_" + "a" * 32 + ".md"
     added = {"factory_project_library_folders", "library_unlisted_files"}
     engine = migration_engine(db_uri=factory_home.db_uri)
 
@@ -534,25 +536,31 @@ def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_p
                 "1, 0, '2026-12-04', '2026-12-04')", (path,),
             )
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
-        keyed = [("pg_kept", path, path_key(path=path), "cowork")]
+        keyed = [("pg_kept", path, NameFolding().key(path=path), "cowork")]
         assert factory_home.rows(sql="SELECT page_id, path, path_key, file_origin FROM library_pages") == keyed
-        assert path_key(path=path) == "findings/2026-12-04-r\u00e9sum\u00e9-pg_" + "a" * 32 + ".md"
+        assert NameFolding().key(path=path) == path
 
         listed = "reports/Q4 review/Notes.md"
-        shared, own = "s" * 64, "l" * 64
+        shared, own, slot = "s" * 64, "l" * 64, "m" * 64
         with engine.begin() as connection:
             run = connection.exec_driver_sql
-            run("INSERT INTO page_blobs (sha256, body) VALUES (?, 'shared'), (?, 'listed only')", (shared, own))
+            run("INSERT INTO page_blobs (sha256, body) VALUES (?, 'shared'), (?, 'listed only'), "
+                "(?, 'listed and a memory slot')", (shared, own, slot))
             run(
                 "INSERT INTO library_pages (page_id, owner_user_id, project_id, kind, title, path, path_key, "
                 "file_origin, head_version, open_asks, created_at, updated_at) VALUES ('pg_listed', 'owner', "
-                "'project', 'source', 'Notes', ?, ?, 'folder', 2, 0, '2026-12-04', '2026-12-04')",
-                (listed, path_key(path=listed)),
+                "'project', 'source', 'Notes', ?, ?, 'folder', 3, 0, '2026-12-04', '2026-12-04')",
+                (listed, NameFolding().key(path=listed)),
             )
             run(
                 "INSERT INTO page_versions (page_id, version, sha256, actor, created_at) VALUES "
                 "('pg_kept', 1, ?, '{}', '2026-12-04'), ('pg_listed', 1, ?, '{}', '2026-12-04'), "
-                "('pg_listed', 2, ?, '{}', '2026-12-04')", (shared, shared, own),
+                "('pg_listed', 2, ?, '{}', '2026-12-04'), ('pg_listed', 3, ?, '{}', '2026-12-04')",
+                (shared, shared, own, slot),
+            )
+            run(
+                "INSERT INTO factory_memory_slot_versions (project_key, slot, version, sha256, actor, created_at) "
+                "VALUES ('project', 'rules', 1, ?, '{}', '2026-12-04')", (slot,),
             )
             run(
                 "INSERT INTO library_tray_notes (note_id, owner_user_id, project_id, page_id, request_id, anchor, "
@@ -590,7 +598,7 @@ def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_p
 
             assert rows("SELECT page_id, path FROM library_pages") == [("pg_kept", path)]
             assert rows("SELECT page_id, version FROM page_versions") == [("pg_kept", 1)]
-            assert rows("SELECT sha256 FROM page_blobs") == [(shared,)]
+            assert rows("SELECT sha256 FROM page_blobs ORDER BY sha256") == [(slot,), (shared,)]
             assert rows("SELECT note_id FROM library_tray_notes") == [("tn_kept",)]
             assert rows("SELECT send_id FROM library_tray_sends") == []
             assert rows("SELECT send_id FROM library_tray_send_notes") == []
@@ -642,6 +650,89 @@ def test_the_library_folder_rollback_marks_each_page_cowork_made_in_an_own_folde
             assert [tuple(row) for row in run("SELECT page_id, pending_version FROM library_pages ORDER BY page_id")] == [
                 ("pg_moved", 3), ("pg_store", None),
             ]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("first_writer", ["external", "user"])
+def test_the_library_folder_rollback_keeps_a_page_whose_file_the_save_found_as_a_page_of_the_store(
+    factory_home, factory_work_item_project, tmp_path, first_writer,
+):
+    """A page Cowork made before the Save whose file the Save found at its path in the folder, the person's file
+    (``file_origin`` ``folder``), is still a page Cowork made. The rollback keeps it with its versions, waiting for
+    its publish at its head in the store's Library folder, as it keeps every page Cowork made, while a page a
+    listing made goes, whichever writer its version 1 names, since its path is the person's file's own. Both files
+    stay in the person's folder as they were."""
+    from alembic import command
+
+    from cowork.factory.connection_rules import migration_engine
+    from tests.factory.conftest import _set_folder
+    from tests.factory.test_library_project_folder import (
+        _copy, _list_file, _name_the_person_as_first_writer, _put, _row, _store_page,
+    )
+
+    db_uri = factory_home.db_uri
+    lineage.run_factory_migrations(db_uri=db_uri)
+    found = _store_page(db_uri=db_uri, project_id=factory_work_item_project, body=b"# Finding\n")
+    path = _row(db_uri=db_uri, page_id=found).path
+    folder = tmp_path / "notes"
+    found_file = _put(folder=folder, path=path, body=b"# Finding\n")
+    _set_folder(db_uri=db_uri, project_id=factory_work_item_project, folder=folder)
+    assert _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder) == 0
+    listed_file = _put(folder=folder, path="plans/plan.md", body=b"# Plan\n")
+    listed = _list_file(db_uri=db_uri, project_id=factory_work_item_project, path="plans/plan.md", body=b"# Plan\n")
+    if first_writer == "user":
+        _name_the_person_as_first_writer(db_uri=db_uri, page_id=listed)
+    assert sorted(factory_home.rows(sql="SELECT path, file_origin FROM library_pages")) == [
+        (path, "folder"), ("plans/plan.md", "folder"),
+    ]
+
+    engine = migration_engine(db_uri=db_uri)
+    try:
+        with engine.begin() as connection:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
+
+            def rows(sql: str) -> list[tuple]:
+                return [tuple(row) for row in connection.exec_driver_sql(sql).all()]
+
+            assert rows("SELECT page_id, path, head_version, pending_version FROM library_pages") == [
+                (found, path, 1, 1),
+            ]
+            assert rows("SELECT page_id, version FROM page_versions") == [(found, 1)]
+    finally:
+        engine.dispose()
+    assert (found_file.read_bytes(), listed_file.read_bytes()) == (b"# Finding\n", b"# Plan\n")
+
+
+def test_the_library_folder_rollback_of_a_store_with_no_own_folder_never_looks_for_its_library_folder(
+    factory_home, monkeypatch,
+):
+    """A store none of whose projects has a Library folder of its own holds no pasted image to copy back, so its
+    rollback never reads the app's settings for the store's Library folder. Every later rollback that passes the
+    Library folder's revision runs that copy, so a later build that changes those settings can't fail it. The live
+    Library module binds the settings at import, so the test patches both bindings, and it fails whichever one the
+    rollback reads."""
+    from alembic import command
+
+    from cowork.common.settings import app_settings
+    from cowork.factory import library as live_library
+    from cowork.factory.connection_rules import migration_engine
+
+    def unread():
+        raise AssertionError("the rollback looked for the store's Library folder")
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.begin() as connection, monkeypatch.context() as patch:
+            patch.setattr(app_settings, "get_app_settings", unread)
+            patch.setattr(live_library, "get_app_settings", unread)
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = connection
+            command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
+            assert lineage.factory_heads(connection=connection) == LIBRARY_FOLDER_ROLLBACK_HEADS
     finally:
         engine.dispose()
 

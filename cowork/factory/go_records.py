@@ -24,7 +24,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.permission_contracts import engine_mode
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.suggested_picks import runs_on_mindshub
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent, WorkItemMode
 from cowork.factory.write_path import write_transaction
 from cowork.harnesses.anton_harness.settings import anton_write_approval
 
@@ -48,8 +48,8 @@ class GoPick(BaseModel):
     model: ModelId | None = None
     effort: Effort | None = None
     ultracode: bool = False
-    #: The work item's mode from this go on.
-    mode: Literal["manual", "auto"]
+    #: The work item's mode when the go was recorded. The go never changes it.
+    mode: WorkItemMode
     #: A permission pick for this agent only; None keeps the user's own Claude Code setting.
     permission_mode: PermissionModeFlag | None = None
     # Both permission fields are left out at their defaults, so a go stored here keeps the keys an earlier
@@ -110,22 +110,23 @@ class GoPermissionChanged(GoNotRecorded, ValueError):
 
 
 class AutoGoNeedsClick(GoNotRecorded, ValueError):
-    """Auto records a go only for an agent on a MindsHub or API-backed harness.
+    """Auto records a go only for an agent that runs on MindsHub and asks before it writes.
 
-    A start on the user's own sign-in (Claude · your sign-in, a Codex tab)
-    waits for the user's click: Cowork never starts an agent on a personal
-    login by itself.
+    A start on the user's own sign-in or key (Claude · your sign-in, a Codex
+    tab, Anton on the user's own provider key) waits for the user's click:
+    Cowork never starts an agent on a personal login by itself
+    (``auto_may_start``). So does a start whose agent could write without
+    asking (``auto_needs_click``).
     """
 
 
 def auto_needs_click(*, project_id: str, pick: GoPick) -> bool:
     """Whether Auto's go on ``pick`` waits on the user's click because its agent could write without asking:
     Claude · MindsHub while the hosted Claude setting or the permission pick skips asks, or the setting can't be
-    read, and an Anton writer while Anton's write approval doesn't hold every write or can't be read
-    (``AntonWriteApproval.holds_every_write``). An Anton agent that writes no code needs no write approval."""
+    read, and any Anton agent while Anton's write approval doesn't hold every write or can't be read
+    (``AntonWriteApproval.holds_every_write``). An Anton agent that writes no code can still run a cell that
+    changes connected data or a file, so it needs write approval too."""
     if pick.harness == "anton":
-        if pick.flow_agent not in WRITERS:
-            return False
         approval = anton_write_approval()
         return approval is None or not approval.holds_every_write
     return (pick.harness == "claude_code" and pick.launch_mode == "mindshub"

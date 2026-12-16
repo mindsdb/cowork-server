@@ -8,11 +8,15 @@ from sqlmodel import delete
 from cowork.factory.auto_mode import _mode_set_at
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
 from cowork.factory.event_stream import events_after
-from cowork.factory.models import KindOfWorkRow
+from cowork.factory.launches import reopen_changed_permission
+from cowork.factory.models import AskRow, KindOfWorkRow
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_start_box
-from tests.factory.test_auto_mode import _opened_on, _set_mode, _sign_off_ask
+from tests.factory.test_auto_mode import (
+    STARTED_ANSWER, _auto_next_ask, _card, _drop, _hosted_claude_settings, _log, _opened_on, _set_mode, _sign_off_ask,
+)
 from tests.factory.test_handoff_answers import _answer, _next_gates
 from tests.factory.test_launch_go import BEARER, OWNER, check
 from tests.factory.test_start_box import START
@@ -148,3 +152,63 @@ async def test_a_start_never_changes_the_work_items_mode(api, body, factory_home
         assert launched.status_code == 200, launched.text
     assert (_mode(factory_home, item_id), _launched_mode(factory_home, second)) == (mode, mode)
     assert _mode_changes(factory_home, item_id) == before
+
+
+async def _switch_to_manual(client, home, project_id: str, item_id: str) -> None:
+    await _set_mode(client, item_id, "manual")
+
+
+async def _hosted_settings_skip_asks(client, home, project_id: str, item_id: str) -> None:
+    _hosted_claude_settings(home, project_id, '{"permissions":{"defaultMode":"dontAsk"}}')
+
+
+#: A change after Auto's go that makes it a go Auto would no longer give: the person takes the work item back to
+#: Manual, or the Project's hosted Claude settings come to skip every ask.
+NO_LONGER_AUTOS = [
+    ("the switch to Manual", _switch_to_manual), ("hosted Claude settings that skip asks", _hosted_settings_skip_asks),
+]
+
+
+def _open_asks_on(home, item_id: str) -> list:
+    return [ask for ask in read_factory_state(db_uri=home.db_uri).open_asks if ask.work_item_id == item_id]
+
+
+@pytest.mark.parametrize("change", [change for _, change in NO_LONGER_AUTOS], ids=[case for case, _ in NO_LONGER_AUTOS])
+async def test_autos_go_on_a_work_item_that_closed_closes_with_its_ask_whatever_changed_first(
+    api, body, factory_home, change,
+):
+    """Auto's go is recorded, a change makes it a go Auto would no longer give, and the person drops the work
+    item. The go check refuses the go because the work item closed, before it reads Auto's go again, so the ask
+    closes, the log says the agent did not start because the work item closed, and no card opens again on the
+    dropped work item."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        assert (await _answer(client, card, "start", pick=_opened_on(card), by_auto=True)).status_code == 200
+        await change(client, factory_home, body["project_id"], item_id)
+        await _drop(client, item_id)
+        checked = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
+        assert (checked.status_code, checked.json()) == (409, {"detail": "go_work_item_closed"})
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        assert (row.state, row.go_by) == ("withdrawn", "auto")
+    assert _open_asks_on(factory_home, item_id) == []
+    assert _log(factory_home, item_id) == ["Answer did not start, because the work item closed.", STARTED_ANSWER]
+
+
+async def test_a_go_that_no_longer_stands_gets_no_card_once_its_work_item_closed(api, body, factory_home):
+    """``reopen_changed_permission`` reads the work item again in its own write. Auto's go on a work item that went
+    back to Manual and then closed keeps its answered ask, as ``fail_launch`` keeps one, since no go on a closed
+    work item can start. No card opens on the dropped work item, and the log takes no line."""
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        assert (await _answer(client, card, "start", pick=_opened_on(card), by_auto=True)).status_code == 200
+        await _set_mode(client, item_id, "manual")
+        await _drop(client, item_id)
+        reopen_changed_permission(db_uri=factory_home.db_uri, ask_id=ask_id, opened_seq=card.opened_seq)
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        assert (row.state, row.go_by) == ("answered", "auto")
+    assert _open_asks_on(factory_home, item_id) == []
+    assert _log(factory_home, item_id) == [STARTED_ANSWER]

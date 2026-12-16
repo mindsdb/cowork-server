@@ -25,7 +25,6 @@ from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
 from cowork.factory.library_folder import list_library_folder
 from cowork.factory.models import (
-    FactoryProjectLibraryFolder,
     FactorySessionRow,
     FactoryWorkItemRow,
     LibraryPageRow,
@@ -38,6 +37,7 @@ from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.conversations import ConversationService
 from tests._launch_handoff import PROOF
+from tests.factory.conftest import _set_folder
 
 WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF, FACTORY_SIGNED_IN_HEADER: "1"}
 
@@ -357,11 +357,8 @@ def test_a_listed_source_is_never_the_persons_own_and_one_added_through_cowork_i
     notes = tmp_path / "notes"
     notes.mkdir()
     (notes / "onboarding.md").write_bytes(b"# Onboarding notes\n")
-    with write_transaction(db_uri=uri) as db:
-        db.add(FactoryProjectLibraryFolder(
-            project_id=UUID(project), owner_user_id="owner", folder=str(notes), saved_at=datetime.now(UTC),
-        ))
-    assert list_library_folder(db_uri=uri, project_id=UUID(project), owner_user_id="owner") == 1
+    _set_folder(db_uri=uri, project_id=project, folder=notes)
+    assert list_library_folder(db_uri=uri, project_id=UUID(project), owner_user_id="owner").listed == 1
     added = create_source_page(db_uri=uri, owner_user_id="owner", page=SourcePageCreate(
         project_id=project, title="Onboarding checklist", source=SourceText(type="text", markdown="Welcome"),
     ))

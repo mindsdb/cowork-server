@@ -136,7 +136,14 @@ class CodeProjectStore:
     def _persist(self, code: CodeProject, *, create_only: bool) -> CodeProject:
         with _desktop_session() as session:
             projects = ProjectService(session)
-            repositories = ProjectRepositoryService(session)
+            repositories = ProjectRepositoryService(session, library_folders=projects.library_folders)
+            # The Library folder checks read the other stores and the disk, so the folders the project will list are
+            # compared before the name lock and before this store's writer lock. The checks under those locks then
+            # compare only a Library folder saved since.
+            # A checkout with a remote can also become the project's own folder
+            # even though the in-place resource comparison skips it.
+            repositories.library_folders.read_other_stores()
+            repositories.compare_library_folders(code.resources)
             with projects._name_namespace_lock():
                 row = self._find(session, code.id)
                 allocated = None
@@ -166,7 +173,7 @@ class CodeProjectStore:
                         raise StateConflict("Code Project already exists")
                     else:
                         repositories.lock_for_change(row)
-                    self._stage(session, row, code)
+                    self._stage(session, row, code, repositories=repositories)
                     session.flush()
                     result = repositories.code_project_for(row)
                     session.commit()
@@ -189,7 +196,9 @@ class CodeProjectStore:
         return None
 
     @staticmethod
-    def _stage(session: ScopedSession, row: Project, code: CodeProject) -> None:
+    def _stage(
+        session: ScopedSession, row: Project, code: CodeProject, *, repositories: ProjectRepositoryService,
+    ) -> None:
         validated = CodeProject.model_validate(code.model_dump(exclude={"folders"}))
         if validated.name != display_label(row):
             if row.name == GENERAL_PROJECT:
@@ -200,7 +209,7 @@ class CodeProjectStore:
             if len(value) > 255 and value != getattr(row, f"code_{field}"):
                 raise ValueError(f"{field} is limited to 255 characters")
         row.modified_at = utc_now()
-        ProjectRepositoryService(session).stage_code_project(row, validated)
+        repositories.stage_code_project(row, validated)
 
     def update(self, project_id: str, operation: Callable[[CodeProject], None]) -> CodeProject:
         return self.update_many({project_id: operation})[0]
@@ -209,6 +218,10 @@ class CodeProjectStore:
         """Apply a batch of changes against the locked live rows in one transaction."""
         with _desktop_session() as session:
             repo = ProjectRepositoryService(session)
+            # A change can list a new folder, which is checked against every saved Library folder under the lock,
+            # since only the locked row tells what the change makes. This store's lock doesn't guard the other
+            # stores, so they are read before it.
+            repo.library_folders.read_other_stores()
             with ProjectService(session)._name_namespace_lock():
                 changed = []
                 for project_id, operation in operations.items():
@@ -216,7 +229,7 @@ class CodeProjectStore:
                     repo.lock_for_change(row)
                     code = repo.code_project_for(row)
                     operation(code)
-                    self._stage(session, row, code)
+                    self._stage(session, row, code, repositories=repo)
                     session.flush()
                     changed.append(repo.code_project_for(row))
                 session.commit()

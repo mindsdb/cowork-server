@@ -58,6 +58,8 @@ def start_owner(*, request: Request) -> str:
     response_model=FactoryStartReceipt, status_code=201,
 )
 def start_from_box(*, request: Request, body: FactoryStartRequest) -> FactoryStartReceipt | JSONResponse:
+    """The Start box's click. The window's proof gates it, so only the person's window picks the mode a new work
+    item starts in: an agent that holds the bearer token alone can't start work in Auto."""
     try:
         return start_work_item(db_uri=get_app_settings().database.uri, owner=start_owner(request=request), request=body)
     except WorkItemProjectNotFound:

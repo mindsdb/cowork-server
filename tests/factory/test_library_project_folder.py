@@ -22,8 +22,9 @@ from cowork.factory.library_contracts import (
     PAGE_KINDS, PageActor, created_page_id, initial_path, path_key,
 )
 from cowork.factory.library_files import PageImage, read_page_image
-from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, PageVersionRow
+from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile, PageVersionRow
 from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory.conftest import _set_folder, _tree
 
 OWNER = "owner"
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="links and permission bits on POSIX")
@@ -39,13 +40,6 @@ class OwnFolder:
 
     project_id: str
     folder: Path
-
-
-def _set_folder(*, db_uri: str, project_id: str, folder: Path) -> None:
-    with write_transaction(db_uri=db_uri) as session:
-        session.add(FactoryProjectLibraryFolder(
-            project_id=UUID(project_id), owner_user_id=OWNER, folder=str(folder), saved_at=datetime.now(UTC),
-        ))
 
 
 @pytest.fixture
@@ -98,6 +92,15 @@ def _list_file(
             session=session, owner_user_id=OWNER, project_id=project_id, path=path, kind=kind, title="Listed",
             body=body, changed_at=changed_at, at=datetime.now(UTC),
         ).page_id
+
+
+def _name_the_person_as_first_writer(*, db_uri: str, page_id: str) -> None:
+    """Name the person, not ``external``, as the writer of a listed page's
+    version 1, so only the page's path tells it from a page Cowork made."""
+    with write_transaction(db_uri=db_uri) as session:
+        first = session.get(PageVersionRow, (page_id, 1))
+        first.actor = PageActor(kind="user", id=OWNER).model_dump()
+        session.add(first)
 
 
 def _put(*, folder: Path, path: str, body: bytes) -> Path:
@@ -184,11 +187,15 @@ def test_a_listed_file_is_never_rewritten_by_a_list_a_start_or_a_check(factory_h
     assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "external", None)]
 
 
-def test_a_listed_page_that_kept_its_pending_marker_would_have_its_file_rewritten(factory_home, own_folder):
-    """The test above rests on the listing clearing the page's marker: with
-    the marker left, the next list renames a new file over the listed one."""
+@pytest.mark.parametrize("read", ["list", "start", "check"])
+def test_a_stale_pending_marker_on_a_listed_page_never_rewrites_the_persons_file(factory_home, own_folder, read):
+    """A listed page whose marker stayed while its file already holds its
+    head, byte for byte, has nothing to publish: a list, a start or a check
+    clears the marker and leaves the person's file as it was, its inode, its
+    bits and its time included."""
     body = b"# Notes\n"
     file = _put(folder=own_folder.folder, path=LISTED, body=body)
+    file.chmod(0o640)
     page_id = _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=body)
     before = _identity(file=file)
     with write_transaction(db_uri=factory_home.db_uri) as session:
@@ -196,10 +203,67 @@ def test_a_listed_page_that_kept_its_pending_marker_would_have_its_file_rewritte
         page.pending_version = page.head_version
         session.add(page)
 
+    if read == "list":
+        library.list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=own_folder.project_id)
+    elif read == "start":
+        library.recover_pending_pages(db_uri=factory_home.db_uri)
+    else:
+        assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page_id) == "unchanged"
+
+    assert _identity(file=file) == before
+    assert _row(db_uri=factory_home.db_uri, page_id=page_id).pending_version is None
+    assert _versions(factory_home=factory_home, page_id=page_id) == [(1, "external", None)]
+
+
+def test_a_listed_pages_pending_save_still_reaches_the_persons_file(factory_home, own_folder):
+    """Only a marker whose head the file already holds is stale: the
+    person's save from the window that a busy writer left pending reaches
+    their file at the next list, over the version the file holds."""
+    file = _put(folder=own_folder.folder, path=LISTED, body=b"# Notes\n")
+    page_id = _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=b"# Notes\n")
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        page = session.get(LibraryPageRow, page_id)
+        library._save_version(
+            session=session, page=page, body=b"# Notes\n\nSaved in the window.\n",
+            actor=PageActor(kind="user", id=OWNER), base_version=1, at=datetime.now(UTC),
+        )
+
     library.list_pages(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=own_folder.project_id)
 
-    assert file.read_bytes() == body
-    assert os.lstat(file).st_ino != before[0]
+    assert file.read_bytes() == b"# Notes\n\nSaved in the window.\n"
+    assert _row(db_uri=factory_home.db_uri, page_id=page_id).pending_version is None
+
+
+@pytest.mark.parametrize("first_writer", ["external", "user"])
+def test_only_a_listed_pages_version_1_reads_as_an_outside_writers_words(
+    factory_home, factory_work_item_project, tmp_path, first_writer,
+):
+    """A listing made the Context page from the folder's context.md, so its
+    version 1 holds whatever anyone who writes the folder wrote, whatever
+    date the file gave it and whichever writer the version names, until the
+    person's save in the window. A finding Cowork made, whose file the Save
+    found at its path, has the person's file too, but its version 1 is
+    Cowork's own, so it reads as before."""
+    db_uri, project_id = factory_home.db_uri, factory_work_item_project
+    found = _store_page(db_uri=db_uri, project_id=project_id, body=b"# Finding\n")
+    folder = tmp_path / "Team notes"
+    _put(folder=folder, path=_row(db_uri=db_uri, page_id=found).path, body=b"# Finding\n")
+    _set_folder(db_uri=db_uri, project_id=project_id, folder=folder)
+    assert _copy(factory_home=factory_home, project_id=project_id, folder=folder) == 0
+    _put(folder=folder, path="context.md", body=b"# Context\n")
+    listed = _list_file(db_uri=db_uri, project_id=project_id, path="context.md", body=b"# Context\n", kind="context")
+    if first_writer == "user":
+        _name_the_person_as_first_writer(db_uri=db_uri, page_id=listed)
+    first = library.outside_edit_in_own_folder(db_uri=db_uri, page_id=listed, version=1)
+    library.save_page_version(
+        db_uri=db_uri, owner_user_id=OWNER, page_id=listed, base_version=1, markdown="# Context\n\nMine.\n",
+        summary=None, save_id=str(uuid4()),
+    )
+
+    assert first
+    assert not library.outside_edit_in_own_folder(db_uri=db_uri, page_id=listed, version=2)
+    assert _row(db_uri=db_uri, page_id=found).file_origin == "folder"
+    assert not library.outside_edit_in_own_folder(db_uri=db_uri, page_id=found, version=1)
 
 
 def test_a_list_names_a_missing_listed_file_and_watches_each_file_at_its_own_path(factory_home, own_folder):
@@ -401,14 +465,6 @@ def _copy(*, factory_home, project_id: str, folder: Path) -> int:
         ).count
 
 
-def _tree(*, folder: Path) -> dict[str, bytes | None]:
-    """Every entry below ``folder``, with each file's bytes and None for a folder or a link."""
-    return {
-        str(path.relative_to(folder)): path.read_bytes() if path.is_file() and not path.is_symlink() else None
-        for path in sorted(folder.rglob("*"))
-    }
-
-
 def test_the_copy_puts_each_earlier_pages_head_in_the_new_folder(
     factory_home, factory_work_item_project, earlier_pages, tmp_path,
 ):
@@ -560,6 +616,68 @@ def test_the_copy_brings_an_earlier_copy_of_a_page_up_to_its_head(
         assert stat.S_IMODE(finding.stat().st_mode) == 0o640
 
 
+@pytest.mark.parametrize("held", ["head", "earlier"])
+def test_a_file_the_save_found_at_a_pages_path_is_the_persons_and_delete_for_good_keeps_it(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path, held,
+):
+    """Before the Save, the person copied Cowork's store files into their notes repository and committed them, so
+    the folder already holds the finding's file: one that holds its head, which the Save leaves as it is, or one that
+    holds an earlier version, which the Save brings up to the head. Either file was there before the Save, so the
+    finding takes ``file_origin`` ``folder``, the person's file, and only the pages whose files the Save made stay
+    ``cowork``. Delete for good then says the finding's file stays, keeps it byte for byte, and no later listing
+    lists it again."""
+    from cowork.factory.library_folder import list_project_library_folder, save_library_folder
+
+    db_uri, project_id = factory_home.db_uri, factory_work_item_project
+    finding = _path_of(earlier_pages=earlier_pages, kind="findings")
+    folder = tmp_path / "notes"
+    committed = _put(folder=folder, path=finding, body=earlier_pages[finding] if held == "head" else b"finding v1")
+    found = _identity(file=committed)
+
+    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
+
+    saved = _identity(file=committed)
+    assert saved[3] == earlier_pages[finding]
+    if held == "head":
+        assert saved == found
+    assert dict(factory_home.rows(sql="SELECT path, file_origin FROM library_pages")) == {
+        path: "folder" if path == finding else "cowork" for path in earlier_pages
+    }
+    ((page_id,),) = factory_home.rows(sql="SELECT page_id FROM library_pages WHERE path = ?", parameters=(finding,))
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    assert _keeps_file(db_uri=db_uri, page_id=page_id)
+    library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=True)
+
+    assert not factory_home.rows(sql="SELECT page_id FROM library_pages WHERE page_id = ?", parameters=(page_id,))
+    assert _identity(file=committed) == saved
+    assert factory_home.rows(sql="SELECT path FROM library_unlisted_files") == [(finding,)]
+    assert list_project_library_folder(db_uri=db_uri, project_id=UUID(project_id), owner_user_id=OWNER).listed == 0
+
+
+def test_a_delete_for_good_that_says_the_found_file_goes_refuses_and_changes_nothing(
+    factory_home, factory_work_item_project, earlier_pages, tmp_path,
+):
+    """A file the Save found is the person's, so a delete that says it goes, as a dialog read before the Save
+    would, refuses with ``page_file_kept`` and leaves the page archived and its file as it was."""
+    finding = _path_of(earlier_pages=earlier_pages, kind="findings")
+    folder = tmp_path / "notes"
+    committed = _put(folder=folder, path=finding, body=earlier_pages[finding])
+    _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=folder)
+    copied = _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=folder)
+    assert copied == len(earlier_pages) - 1
+    ((page_id,),) = factory_home.rows(sql="SELECT page_id FROM library_pages WHERE path = ?", parameters=(finding,))
+    library.trash_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    before = _identity(file=committed)
+
+    with pytest.raises(LibraryError) as refused:
+        library.delete_archived(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=False)
+
+    assert refused.value.code == "page_file_kept"
+    assert _identity(file=committed) == before
+    archived = "SELECT trashed_at IS NOT NULL FROM library_pages WHERE page_id = ?"
+    assert factory_home.rows(sql=archived, parameters=(page_id,)) == [(1,)]
+
+
 def test_an_earlier_copy_the_person_changes_before_its_rename_stays_and_refuses_the_copy(
     factory_home, factory_work_item_project, earlier_pages, tmp_path, monkeypatch,
 ):
@@ -665,6 +783,25 @@ def test_a_listing_refuses_a_project_with_no_folder_of_its_own(factory_home, fac
         with pytest.raises(LibraryError) as refused:
             _list_file(db_uri=factory_home.db_uri, project_id=project_id, path="notes/x.md", body=b"x")
         assert refused.value.code == "invalid_argument"
+
+
+@pytest.mark.parametrize("unmeasured", ["folds_case", "folds_normalization"])
+def test_a_folder_row_with_no_measured_name_rule_never_saves(
+    factory_home, factory_work_item_project, tmp_path, unmeasured,
+):
+    """A writer that never measured the folder's volume leaves its name rule
+    out, and the row refuses rather than claim APFS's rule for a volume
+    that may keep ``Notes.md`` and ``notes.md`` apart."""
+    measured = {"folds_case": False, "folds_normalization": False}
+    del measured[unmeasured]
+
+    with pytest.raises(IntegrityError), write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(FactoryProjectLibraryFolder(
+            project_id=UUID(factory_work_item_project), owner_user_id=OWNER, folder=str(tmp_path),
+            saved_at=datetime.now(UTC), **measured,
+        ))
+
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM factory_project_library_folders") == [(0,)]
 
 
 def test_the_unique_index_refuses_a_second_page_with_one_path_key(factory_home):
@@ -847,7 +984,8 @@ def test_a_page_whose_folder_row_is_gone_never_stops_a_list_a_start_or_the_watch
 ):
     """A deleted project takes its folder row with it, and its listed pages'
     nested paths fit no other folder. Each walk leaves those pages out, and
-    an open shows the page from its last version."""
+    an open shows the page from its last version. The watch's targets count
+    the page left out, and the watcher logs that count (``LibraryWatcher._discover``)."""
     _put(folder=own_folder.folder, path=LISTED, body=b"listed")
     page_id = _list_file(db_uri=factory_home.db_uri, project_id=own_folder.project_id, path=LISTED, body=b"listed")
     with write_transaction(db_uri=factory_home.db_uri) as session:
@@ -862,16 +1000,16 @@ def test_a_page_whose_folder_row_is_gone_never_stops_a_list_a_start_or_the_watch
         library.recover_pending_pages(db_uri=factory_home.db_uri)
         library.capture_outside_edits(db_uri=factory_home.db_uri)
         detail = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id)
-        targets = library.page_watch_targets(db_uri=factory_home.db_uri).pages
+        targets = library.page_watch_targets(db_uri=factory_home.db_uri)
 
     assert [(item.page_id, item.file_missing) for item in listed] == [(page_id, False)]
-    assert targets == {}
+    assert (targets.pages, targets.unplaced) == ({}, 1)
     assert (detail.file_state, detail.body_markdown) == ("unreadable", "listed")
     assert (own_folder.folder / LISTED).read_bytes() == b"listed"
     events = {record.event for record in caplog.records if record.name == library.__name__}
     assert events == {
         "factory_library_list_unplaced", "factory_library_publish_pending", "factory_library_start_check_unplaced",
-        "factory_library_check_failed", "factory_library_watch_unplaced",
+        "factory_library_check_failed",
     }
 
 
@@ -970,15 +1108,72 @@ def _delete_project(*, db_uri: str, project_id: str) -> None:
         assert ProjectService(ScopedSession(session, LOCAL_SCOPE)).delete_project(UUID(project_id))
 
 
+def test_a_delete_of_the_project_forgets_the_files_its_folder_left_unlisted(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """A listed page deleted for good leaves its file in the folder with a
+    record that keeps the listing from listing it again. Only that folder's
+    listing reads the record, so a delete of the project takes it with the
+    folder row, and another project's record stays."""
+    db_uri = factory_home.db_uri
+    folder = tmp_path / "Team notes"
+    _put(folder=folder, path=LISTED, body=b"# Notes\n")
+    _set_folder(db_uri=db_uri, project_id=factory_work_item_project, folder=folder)
+    page_id = _list_file(db_uri=db_uri, project_id=factory_work_item_project, path=LISTED, body=b"# Notes\n")
+    library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    library.delete_archived(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, keep_file=True)
+    with write_transaction(db_uri=db_uri) as session:
+        session.add(LibraryUnlistedFile(
+            project_id="another", path_key=path_key(path="notes.md"), path="notes.md", unlisted_at=datetime.now(UTC),
+        ))
+    assert sorted(factory_home.rows(sql="SELECT project_id FROM library_unlisted_files")) == sorted([
+        ("another",), (factory_work_item_project,),
+    ])
+
+    _delete_project(db_uri=db_uri, project_id=factory_work_item_project)
+
+    assert factory_home.rows(sql="SELECT project_id FROM library_unlisted_files") == [("another",)]
+    assert (folder / LISTED).read_bytes() == b"# Notes\n"
+
+
+@pytest.mark.parametrize("first_writer", ["external", "user"])
+def test_a_delete_of_the_project_leaves_a_page_a_listing_made_as_the_persons(
+    factory_home, factory_work_item_project, tmp_path, first_writer,
+):
+    """A page a listing made from a file in the folder has no place in the
+    store, so a delete of the project neither marks it for a publish there
+    nor makes it Cowork's: it keeps ``file_origin`` ``folder`` and no
+    pending write, and its file stays as it was. Its path, the person's
+    file's own, tells it from a page Cowork made, whichever writer its
+    version 1 names."""
+    db_uri = factory_home.db_uri
+    folder = tmp_path / "Team notes"
+    file = _put(folder=folder, path=LISTED, body=b"# Notes\n")
+    _set_folder(db_uri=db_uri, project_id=factory_work_item_project, folder=folder)
+    page_id = _list_file(db_uri=db_uri, project_id=factory_work_item_project, path=LISTED, body=b"# Notes\n")
+    if first_writer == "user":
+        _name_the_person_as_first_writer(db_uri=db_uri, page_id=page_id)
+    before = _identity(file=file)
+
+    _delete_project(db_uri=db_uri, project_id=factory_work_item_project)
+
+    listed = _row(db_uri=db_uri, page_id=page_id)
+    assert (listed.file_origin, listed.pending_version) == ("folder", None)
+    assert _identity(file=file) == before
+
+
+@pytest.mark.parametrize("found", [False, True], ids=["made", "found"])
 @pytest.mark.parametrize("check", ["open", "list", "start", "save"])
 def test_a_page_cowork_copied_into_the_projects_own_folder_keeps_its_head_after_a_delete_of_the_project(
-    factory_home, factory_work_item_project, tmp_path, check,
+    factory_home, factory_work_item_project, tmp_path, check, found,
 ):
     """A delete of the project takes its folder row, so each page Cowork
     made has its file in the store's Library folder again, where a page
     copied at the folder's Save still has its file from before the Save. The
     next open, list, start or save writes the page's head there, and keeps
-    no version of that older file as an edit made outside Cowork."""
+    no version of that older file as an edit made outside Cowork. So does a
+    page whose file the Save found at its path, the person's file, which
+    takes ``file_origin`` ``cowork`` again with its file in the store."""
     db_uri = factory_home.db_uri
     project = factory_work_item_project
     page_id = _store_page(db_uri=db_uri, project_id=project, body=b"# v1\n")
@@ -986,8 +1181,11 @@ def test_a_page_cowork_copied_into_the_projects_own_folder_keeps_its_head_after_
     in_store = library.store_library_folder(db_uri=db_uri) / project / path
     folder = tmp_path / "Team notes"
     folder.mkdir()
+    if found:
+        _put(folder=folder, path=path, body=b"# v1\n")
     _set_folder(db_uri=db_uri, project_id=project, folder=folder)
-    assert _copy(factory_home=factory_home, project_id=project, folder=folder) == 1
+    assert _copy(factory_home=factory_home, project_id=project, folder=folder) == (0 if found else 1)
+    assert _row(db_uri=db_uri, page_id=page_id).file_origin == ("folder" if found else "cowork")
     library.save_page_version(
         db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, base_version=1, markdown="# v2\n", summary=None,
         save_id=str(uuid4()),
@@ -1015,7 +1213,9 @@ def test_a_page_cowork_copied_into_the_projects_own_folder_keeps_its_head_after_
         [(1, "user"), (2, "user"), (3, "user")] if check == "save" else [(1, "user"), (2, "user")]
     )
     assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).body_markdown == head.decode()
-    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+    assert (_row(db_uri=db_uri, page_id=page_id).pending_version, _row(db_uri=db_uri, page_id=page_id).file_origin) == (
+        None, "cowork",
+    )
     assert (folder / path).read_bytes() == b"# v2\n"
 
 
@@ -1082,24 +1282,35 @@ def test_the_delete_of_a_page_no_folder_holds_removes_its_records_and_leaves_its
     ] == [("WARNING", "factory_library_delete_unplaced"), ("INFO", "factory_library_page_deleted")]
 
 
+@pytest.mark.parametrize("copy", ["unchanged", "edited"])
 def test_a_delete_removes_a_file_where_the_folder_row_it_reads_under_the_writer_places_it(
-    factory_home, factory_work_item_project, tmp_path,
+    factory_home, factory_work_item_project, tmp_path, copy,
 ):
     """A project's folder saved after the page was archived holds a copy of
     every page, the archived ones too. The delete places the page's file by
     the folder row it reads under the writer lock, so it removes that copy, a
-    file Cowork made there."""
-    db_uri = factory_home.db_uri
-    page_id = _store_page(db_uri=db_uri, project_id=factory_work_item_project, kind="source")
+    file Cowork made there, or keeps it once the person edited it. The page's
+    file in the store's Library folder, which the Save left where it was,
+    goes either way with the temporary copies beside it, since that folder
+    is Cowork's own."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="source")
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
-    copied = tmp_path / "notes" / _row(db_uri=db_uri, page_id=page_id).path
+    path = _row(db_uri=db_uri, page_id=page_id).path
+    in_store = library.store_library_folder(db_uri=db_uri) / project / path
+    staged = in_store.with_name(f".{in_store.name}.{uuid4().hex}.tmp")
+    staged.write_bytes(b"# source\n")
+    copied = tmp_path / "notes" / path
     copied.parent.parent.mkdir()
-    _set_folder(db_uri=db_uri, project_id=factory_work_item_project, folder=tmp_path / "notes")
-    assert _copy(factory_home=factory_home, project_id=factory_work_item_project, folder=tmp_path / "notes") == 1
-    assert copied.exists()
+    _set_folder(db_uri=db_uri, project_id=project, folder=tmp_path / "notes")
+    assert _copy(factory_home=factory_home, project_id=project, folder=tmp_path / "notes") == 1
+    assert copied.exists() and in_store.exists()
+    if copy == "edited":
+        copied.write_bytes(b"# source\n\nThe person's own words.\n")
 
     deleted = _delete_archived(db_uri=db_uri)
 
     assert deleted == 1
-    assert not copied.exists()
+    assert copied.exists() == (copy == "edited")
+    assert not in_store.exists() and not staged.exists()
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages") == [(0,)]

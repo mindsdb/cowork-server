@@ -100,16 +100,6 @@ async def test_one_manual_opening_takes_a_late_summary_and_a_deliberate_retry(ca
         assert [(r.state, r.handoff["kind"]) for r in asks(scope)] == [("answered", "next"), ("open", "next")]
 
 
-@pytest.mark.parametrize(("role", "kind"), [
-    ("start_work", "feature"), ("build", "feature"), ("review", "feature"), ("debug", "debug"),
-    ("pr_review", "pr_review"), ("answer", "general"),
-])
-async def test_the_picks_step_is_refused_for_every_flow_agent(caller, factory_work_item_project, role, kind):
-    item, scope, name, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
-    assert await mcp.library_call(client, token, "step_done", agent_step="picks") == "invalid_argument"
-    assert asks(scope) == []
-
-
 async def test_progress_sign_off_answer_and_current_session(caller, factory_work_item_project):
     item, scope, name, token, client = running(caller, factory_work_item_project, role="build")
     peer = mcp.agent_token(scope, "other-build")

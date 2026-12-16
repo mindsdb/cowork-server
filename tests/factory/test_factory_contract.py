@@ -693,7 +693,16 @@ def test_the_library_folder_routes_and_bodies():
 
     from cowork.factory.library_contracts import LibraryPage
     from cowork.factory.library_folder import (
-        LibraryFolderRefused,
+        LIBRARY_FOLDER_REFUSED,
+        LibraryFolderError,
+        LibraryFolderLimitRefusal,
+        LibraryFolderLimitRefused,
+        LibraryFolderPathRefusal,
+        LibraryFolderPathRefused,
+        LibraryFolderPlainRefusal,
+        LibraryFolderPlainRefused,
+        LibraryFolderProjectRefusal,
+        LibraryFolderProjectRefused,
         ProjectLibraryFolder,
         ProjectLibraryFolderListing,
         ProjectLibraryFolderSave,
@@ -702,6 +711,7 @@ def test_the_library_folder_routes_and_bodies():
     from cowork.server import create_app
 
     assert "project-library-folder" in factory_api_markers()
+    assert "library-folder-review" in factory_api_markers()
     served = {
         (route.path, method)
         for route in create_app().routes if isinstance(route, APIRoute)
@@ -718,10 +728,35 @@ def test_the_library_folder_routes_and_bodies():
     assert ProjectLibraryFolder.model_fields["over_limit"].annotation == contract.LibraryFolderLimit | None
     assert ProjectLibraryFolder.model_fields["file_limit"].default == contract.LIBRARY_FOLDER_FILE_LIMIT
     assert ProjectLibraryFolder.model_fields["entry_limit"].default == contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT
-    assert list(ProjectLibraryFolderListing.model_fields) == [*ProjectLibraryFolder.model_fields, "listed"]
+    assert list(ProjectLibraryFolderListing.model_fields) == [
+        *ProjectLibraryFolder.model_fields, "listed", "unlisted_files", "unread_folders",
+    ]
     assert list(ProjectLibraryFolderSave.model_fields) == ["folder"]
-    assert list(LibraryFolderRefused.model_fields) == ["error", "project_name", "limit", "path"]
-    assert LibraryFolderRefused(error="library_folder_link").model_dump() == {"error": "library_folder_link"}
+    # A refusal's detail is one of four shapes, chosen by its code, so each code carries exactly the extra the
+    # desktop reads for it and no code goes without it.
+    shapes = {
+        LibraryFolderProjectRefused: (LibraryFolderProjectRefusal, ["error", "project_name"]),
+        LibraryFolderLimitRefused: (LibraryFolderLimitRefusal, ["error", "limit"]),
+        LibraryFolderPathRefused: (LibraryFolderPathRefusal, ["error", "path"]),
+        LibraryFolderPlainRefused: (LibraryFolderPlainRefusal, ["error"]),
+    }
+    codes = [code for group, _ in shapes.values() for code in get_args(group)]
+    assert sorted(codes) == sorted(get_args(contract.LibraryFolderRefusal))
+    for shape, (group, fields) in shapes.items():
+        assert (list(shape.model_fields), shape.model_fields["error"].annotation) == (fields, group)
+    assert LIBRARY_FOLDER_REFUSED.validate_python({"error": "library_folder_link"}).model_dump() == {
+        "error": "library_folder_link",
+    }
+    assert LibraryFolderError(code="library_folder_in_use", project_name="team").detail.model_dump() == {
+        "error": "library_folder_in_use", "project_name": "team",
+    }
+    for code, extras in [
+        ("library_folder_in_use", {}),
+        ("library_folder_too_large", {"path": "a.md"}),
+        ("library_folder_link", {"project_name": "team"}),
+    ]:
+        with pytest.raises(ValidationError):
+            LibraryFolderError(code=code, **extras)
     assert get_args(LibraryPage.model_fields["file_origin"].annotation) == ("cowork", "folder")
 
 
@@ -847,7 +882,7 @@ def test_the_extra_folders_values():
     assert contract.EXTRA_FOLDER_UNAVAILABLE == "extra_folder_unavailable"
     assert [code.value for code in contract.ExtraFolderRefusalCode] == [
         "folder_not_absolute", "folder_missing", "not_a_folder", "inside_private_storage", "contains_private_storage",
-        "user_config_folder", "overlaps_project_folder", "unsupported_characters",
+        "user_config_folder", "overlaps_project_folder", "overlaps_library_folder", "unsupported_characters",
     ]
     assert contract.ExtraFolderRefusalDetail(code="not_a_folder", folder="/f").model_dump(mode="json") == {
         "code": "not_a_folder", "folder": "/f",
@@ -1097,13 +1132,15 @@ def test_the_relaunch_bodies():
         "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
-    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
-    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go, and the go
+    # line it leaves untyped on the person's own sign-in.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go", "untyped_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
     assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
+    assert contract.ClaudeRelaunchAnswer.model_fields["untyped_plan_go"].annotation == str | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,

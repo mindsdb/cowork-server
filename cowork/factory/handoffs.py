@@ -5,7 +5,7 @@ from hashlib import sha256
 from typing import Literal, NamedTuple, get_args
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -98,15 +98,14 @@ class StepDoneInput(BaseModel):
             value.encode("utf-8")
         return value
 
-    @model_validator(mode="after")
-    def _suggestion_fits_its_harness(self) -> "StepDoneInput":
-        self.suggested
-        return self
-
     @property
     def suggested(self) -> SuggestedPicks | None:
-        """The suggestion the ``recommended_*`` fields hold, or None when the call sends none."""
-        picks = SuggestedPicks(
+        """The suggestion the ``recommended_*`` fields hold, or None when the call sends none. Each field's type
+        is checked already. Whether the picks fit the harness they land on is checked where the suggestion is
+        used (``_suggestion``), which refuses with a hint for the agent whether or not the suggestion names its
+        harness. ``SuggestedPicks``' own check of a named harness would refuse here first, as a validation error
+        that the agent reads with no hint, so it is skipped."""
+        picks = SuggestedPicks.model_construct(
             harness=self.recommended_harness, model=self.recommended_model, effort=self.recommended_effort,
             ultracode=self.recommended_ultracode,
         )
@@ -204,6 +203,27 @@ def _valid_step(*, item: WorkItem, step: str) -> bool:
     if item.flow_step not in flow_agents(item.work_kind):
         return False
     return step_allowed(work_kind=item.work_kind, flow_agent=item.flow_step, step=step)
+
+
+#: Each work-item agent's first step, as its skill numbers it. Review's is ``verify`` where it takes that step
+#: (``step_allowed``).
+FIRST_STEPS: dict[FlowAgent, str] = {
+    "start_work": "draft", "build": "plan", "review": "fix_plan", "debug": "reproduce", "pr_review": "read_ask",
+    "answer": "answer",
+}
+#: A step no agent takes. An agent that reports it reads which step to report instead (``_step_hint``).
+PICKS_STEP = "picks"
+
+
+def _step_hint(*, item: WorkItem, step: str) -> str | None:
+    """Which step an agent that reports the Picks step reports instead: its first step. None for any other step
+    the agent can't take."""
+    if step != PICKS_STEP or item.flow_step not in flow_agents(item.work_kind):
+        return None
+    first = FIRST_STEPS[item.flow_step]
+    if item.flow_step == "review" and step_allowed(work_kind=item.work_kind, flow_agent="review", step="verify"):
+        first = "verify"
+    return f'Cowork has no picks step. Go on to your next step and report it with step_done(agent_step="{first}").'
 
 
 def current_flow_session(*, session: Session, item: WorkItem, same_part_as: str | None = None) -> str | None:
@@ -375,11 +395,13 @@ def _proposal(
         "recommended_harness": pick.harness, "recommended_model": pick.model, "recommended_effort": pick.effort,
         "recommended_ultracode": pick.ultracode, "suggested_by": suggestion.by,
     }
-    return Proposal(
+    # Validated with extra keys forbidden, so a key ``Proposal`` lacks fails here rather than being dropped. Built
+    # with ``dict(...)`` keywords, so a key the pick or the suggestion repeats raises rather than overwriting.
+    return Proposal.model_validate(dict(
         flow_agent=next_agent, work_item_id=item.id, work_kind=kind, start_line=start_line,
         repositories=item.repositories, branch=item.branch, working_folder="", start_line_heads=heads,
         **pick.model_dump(exclude={"mode"}), **recommended,
-    )
+    ), extra="forbid")
 
 
 def kept_suggestion(*, session: Session, suggested: SuggestedPicks | None) -> SuggestedPicks | None:
@@ -785,7 +807,7 @@ def _submit(
     name of the agent's current launch."""
     existing = outstanding_handoff(session=session, item=item, subject_session_id=session_id)
     if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
-        raise HandoffError("invalid_argument")
+        raise HandoffError("invalid_argument", hint=_step_hint(item=item, step=args.agent_step))
     suggested = args.suggested
     if suggested is not None and "next" not in args.model_fields_set and args.agent_step != "sign_off":
         raise HandoffError("invalid_argument", hint=(
@@ -883,11 +905,11 @@ def _submit(
                 report_agent_step(session=session, item=item, agent_step="sign_off")
             update = prepare_opening(ask=ask_from_row(row=existing).model_copy(update={"summary": args.summary}))
             existing.summary = update.summary
-            existing.handoff = {**existing.handoff, "report_written": _report_written(
+            handoff = Handoff.model_validate(existing.handoff).model_copy(update={"report_written": _report_written(
                 session=session, item=item, subject_session_id=session_id,
-            )}
+            )})
             if sign_off_digest:
-                existing.handoff = {**existing.handoff, "report_digest": sign_off_digest}
+                handoff = handoff.model_copy(update={"report_digest": sign_off_digest})
             kept = None
             if kind == "sign_off" and suggested is not None:
                 subject = last_launch_state_in_transaction(session=session, session_id=session_id)
@@ -895,7 +917,8 @@ def _submit(
                 kept = _sign_off_suggestion(session=session, item=item, launch=subject[0], suggested=suggested)
             if kept is not None:
                 # The sign-off the person opened from the window keeps the suggestion its report arrives with.
-                existing.handoff = {**existing.handoff, "suggested": kept.model_dump(mode="json")}
+                handoff = handoff.model_copy(update={"suggested": kept})
+            existing.handoff = handoff.model_dump(mode="json")
             _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
             return {"gate_ask_id": existing.ask_id}, "refresh"
         if kind == "sign_off" and item.flow_step == "start_work" and existing.summary != args.summary:

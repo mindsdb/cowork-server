@@ -180,11 +180,11 @@ ENGINE_SITES = {
     # Codex's thread index, read-only (mode=ro): the threads a deleted task's
     # thread spawned, and whether Codex still holds a thread it was asked to delete.
     ("cowork/coding/engines/codex_threads.py", "_state_rows", "sqlite3.connect"): 1,
-    # Another store's database on this desktop, read-only (mode=ro): the memory
-    # folders or Library folders it keeps, for an overlap check in this store.
-    # The connection only reads that store, and it sets no pragma.
-    ("cowork/factory/other_stores.py", "_values", "create_engine"): 1,
-    ("cowork/factory/other_stores.py", "_values", "sqlite3.connect"): 1,
+    # Another store's database of this build, read-only (mode=ro), once per
+    # check: the folders it keeps that an overlap check in this store compares
+    # with. The connection only reads that store, and it sets no pragma.
+    ("cowork/factory/other_stores.py", "_read", "create_engine"): 1,
+    ("cowork/factory/other_stores.py", "_read", "sqlite3.connect"): 1,
 }
 
 

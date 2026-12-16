@@ -31,7 +31,6 @@ import stat
 import sys
 import time
 import tomllib
-import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -227,7 +226,9 @@ def cowork_data_locations(*, platform: str) -> list[Path]:
     project's own Library folder may not overlap
     (``cowork.common.private_stores.app_data_roots``) each read it. It names
     each folder exactly, so a person may still pick their own
-    ``~/.cowork-notes`` as a working folder or a Library folder.
+    ``~/.cowork-notes`` as a working folder or a Library folder. Those roots
+    also take each ``.cowork*`` folder that holds a store, such as a home a
+    developer named by hand (``cowork_data_by_prefix``).
     """
     user = Path.home()
     app_data = electron_app_data(platform=platform)
@@ -244,7 +245,8 @@ def cowork_data_by_prefix(*, platform: str) -> list[Path]:
     app-data folder. A read denial adds them for a home a developer made by
     hand, such as one ``COWORK_DEV_HOME`` names, since denying a person's
     ``~/.cowork-notes`` to a sandboxed task costs little. A refusal of a folder
-    a person picks leaves them out (``cowork_data_locations``)."""
+    a person picks takes only the ones in the home folder that hold a store
+    (``cowork.common.private_stores.app_data_roots``)."""
     app_data = electron_app_data(platform=platform)
     found = sorted(Path.home().glob(".cowork*"))
     return found + (sorted(app_data.glob("MindsHub Cowork*")) if app_data.is_dir() else [])
@@ -580,6 +582,22 @@ def dir_publish_exclusively(*, root: PinnedDir, stage: str, name: str) -> None:
     dir_rename_exclusively(root, stage, root, name)
 
 
+def dir_one_name_per_file(d: PinnedDir) -> bool:
+    """Whether *d*'s volume gives a file one name only: it answers 1 for the
+    most links a file may have (``PC_LINK_MAX``), as exFAT and FAT32 on
+    macOS do, which refuse an exclusive rename too, so a file published
+    there exclusively goes by a copy (``dir_create_exclusively``). APFS
+    answers 32767. A volume that answers no limit or an error counts as one
+    that links files, and so does Windows, which has no directory
+    descriptor to ask and renames exclusively."""
+    if d.fd is None:
+        return False
+    try:
+        return os.fpathconf(d.fd, "PC_LINK_MAX") == 1
+    except (OSError, ValueError):
+        return False
+
+
 def dir_rename_exclusively(source: PinnedDir, name: str, dest: PinnedDir, new_name: str) -> None:
     """Move a pinned direct child, including a directory, without replacing its destination."""
     if not (is_child_name(name) and is_child_name(new_name)):
@@ -591,18 +609,48 @@ def dir_rename_exclusively(source: PinnedDir, name: str, dest: PinnedDir, new_na
         raise OSError(errno.ENOTSUP, "The volume cannot move a directory exclusively")
     # Desktop users can select a volume without hard links. Use its atomic
     # exclusive rename where supported. A plain POSIX rename would overwrite.
+    # RENAME_EXCL on macOS, RENAME_NOREPLACE on Linux.
+    _rename_with_flag(source, name, dest, new_name, flag=4 if sys.platform == "darwin" else 1)
+
+
+@cache
+def _libc():
+    """The process's C library, loaded once, as ``ctypes.CDLL``."""
     import ctypes
 
-    libc = ctypes.CDLL(None, use_errno=True)
-    symbol, flag = ("renameatx_np", 4) if sys.platform == "darwin" else ("renameat2", 1)
-    rename = getattr(libc, symbol, None)
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def _rename_with_flag(source: PinnedDir, name: str, dest: PinnedDir, new_name: str, *, flag: int) -> None:
+    """Rename *name* in *source* to *new_name* in *dest* through
+    ``renameatx_np`` on macOS or ``renameat2`` on Linux, with *flag*. A C
+    library with neither raises ENOTSUP, and a volume that refuses the flag
+    raises what the call answers, one of ``NO_EXCLUSIVE_PUBLISH_ERRNOS``."""
+    import ctypes
+
+    assert source.fd is not None and dest.fd is not None
+    rename = getattr(_libc(), "renameatx_np" if sys.platform == "darwin" else "renameat2", None)
     if rename is None:
-        raise OSError(errno.ENOTSUP, "The volume cannot publish a file exclusively")
+        raise OSError(errno.ENOTSUP, "The volume cannot rename with a flag")
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
     if rename(source.fd, os.fsencode(name), dest.fd, os.fsencode(new_name), flag) != 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
+
+
+def dir_swap(d: PinnedDir, first: str, second: str) -> None:
+    """Swap the entries at two direct children of *d* in one step, so each
+    name holds what the other held, whatever kind of entry each is: macOS's
+    ``RENAME_SWAP`` and Linux's ``RENAME_EXCHANGE``, both flag 2. Either name
+    missing raises FileNotFoundError. Windows, another platform, and a
+    volume that can't swap, such as exFAT, SMB and NFS, raise one of
+    ``NO_EXCLUSIVE_PUBLISH_ERRNOS``."""
+    if not (is_child_name(first) and is_child_name(second)):
+        raise ValueError("Swap paths must be direct-child names")
+    if sys.platform not in {"darwin", "linux"} or d.fd is None:
+        raise OSError(errno.ENOTSUP, "The volume cannot swap two names")
+    _rename_with_flag(d, first, d, second, flag=2)
 
 
 def dir_scandir(d: PinnedDir) -> "Iterator[os.DirEntry[str]]":
@@ -720,6 +768,57 @@ def is_staged_copy(entry: str, *, of: str) -> bool:
     return entry.startswith(prefix) and _STAGED_COPY_SUFFIX.fullmatch(entry, len(prefix)) is not None
 
 
+#: The rest of the name an earlier build's ``dir_atomic_write`` gave its staged copy, after ``.<name>``.
+_LEGACY_STAGED_COPY_SUFFIX = re.compile(r"\.[0-9a-f]{32}\.tmp")
+
+
+def is_legacy_staged_copy(entry: str, *, of: str) -> bool:
+    """Whether *entry* is the name an earlier build's ``dir_atomic_write``
+    gave its staged copy of the child *of*: ``.<of>.<32 hex digits>.tmp``,
+    a uuid4's hex. A crash between the copy's write and its rename left one
+    beside the child, holding its bytes, before ``is_staged_copy``'s names."""
+    prefix = f".{of}"
+    return entry.startswith(prefix) and _LEGACY_STAGED_COPY_SUFFIX.fullmatch(entry, len(prefix)) is not None
+
+
+def staged_copies(entries: Iterable[str], *, of: Iterable[str]) -> dict[str, str]:
+    """Each of *entries* that is a staged copy of one of the children *of*
+    (``is_staged_copy``), with the child it copies. Each child's name is
+    hashed once, so a folder of many children and many entries costs one
+    pass over each."""
+    prefixes = {_staged_copy_prefix(name): name for name in of}
+    if not prefixes:
+        return {}
+    # Every prefix has the same length: a fixed text around a fixed count of hex digits.
+    size = len(next(iter(prefixes)))
+    return {
+        entry: prefixes[entry[:size]] for entry in entries
+        if entry[:size] in prefixes and _STAGED_COPY_SUFFIX.fullmatch(entry, size) is not None
+    }
+
+
+def _stem_and_suffix(name: str) -> tuple[str, str]:
+    """*name* without its last ``.`` part, and that part with its ``.``."""
+    stem, dot, suffix = name.rpartition(".")
+    return (stem, dot + suffix) if stem else (name, "")
+
+
+def kept_name(name: str) -> str:
+    """A visible name beside *name* for a file kept there because another
+    file took *name*, such as ``plan (kept 3fa9c2).md``: a Library delete's
+    put-back gives one, and so does ``dir_atomic_write``'s swap back
+    (``_keep_beside``). It is 14 characters longer than *name*, so a name
+    near the volume's length limit makes one the volume refuses."""
+    stem, suffix = _stem_and_suffix(name)
+    return f"{stem} (kept {secrets.token_hex(3)}){suffix}"
+
+
+def is_kept_name(entry: str, *, of: str) -> bool:
+    """Whether *entry* is a name ``kept_name`` makes for *of*."""
+    stem, suffix = _stem_and_suffix(of)
+    return re.fullmatch(f"{re.escape(stem)} \\(kept [0-9a-f]{{6}}\\){re.escape(suffix)}", entry) is not None
+
+
 def dir_unlink_staged_links(d: PinnedDir, name: str) -> int:
     """Unlink each staged copy of the child *name* (``is_staged_copy``) that
     is a second name of the very file *name* holds, as a crash between
@@ -744,9 +843,97 @@ def dir_unlink_staged_links(d: PinnedDir, name: str) -> int:
     return dir_lstat(d, name).st_nlink
 
 
+def _copy_attributes(*, d: PinnedDir, name: str, fd: int) -> None:
+    """Give the new file *fd* the extended attributes of the regular file
+    *name* holds in *d*, opened following no link, and on macOS its access
+    control list too (``fcopyfile`` with ``COPYFILE_ACL | COPYFILE_XATTR``),
+    so a Finder tag or comment, or a Linux ``user.`` attribute, stays with
+    the bytes that replace it. Nothing at *name*, a link, anything but a
+    regular file and Windows give nothing, and an attribute the volume
+    refuses is left out: the write goes on either way."""
+    if d.fd is None:
+        return
+    try:
+        source = dir_open(d, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except OSError:
+        # Nothing there, a link, or a file the write's own check refuses.
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(source).st_mode):
+            return
+        if sys.platform == "darwin":
+            import ctypes
+
+            copy = _libc().fcopyfile
+            copy.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            copy.restype = ctypes.c_int
+            # COPYFILE_ACL | COPYFILE_XATTR
+            if copy(source, fd, None, 1 | 4) != 0:
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code))
+        elif hasattr(os, "listxattr"):
+            for attribute in os.listxattr(source):
+                try:
+                    os.setxattr(fd, attribute, os.getxattr(source, attribute))
+                except OSError:
+                    # Such as a ``security.`` attribute only a privileged process sets.
+                    continue
+    except OSError as error:
+        # A volume with no extended attributes, such as FAT, keeps the bytes all the same.
+        logger.debug("Could not keep a replaced file's attributes", extra={
+            "event": "atomic_write_attributes_unkept", "error_class": type(error).__name__,
+        })
+    finally:
+        os.close(source)
+
+
+def _holds_bytes(*, d: PinnedDir, name: str, content: bytes) -> bool:
+    """Whether the child *name* of *d* is a regular file that holds exactly
+    *content*, read following no link. A file that can't be read answers
+    False, so its caller keeps it."""
+    try:
+        fd = dir_open(d, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        return (
+            stat.S_ISREG(info.st_mode) and info.st_size == len(content)
+            and b"".join(read_bounded(fd, info.st_size)) == content
+        )
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _keep_beside(*, d: PinnedDir, staged: str, name: str) -> None:
+    """Give the file at *staged*, the name of a ``dir_atomic_write`` copy
+    that a swap back left someone's file under, a name of its own beside
+    *name* that no clean-up of staged copies (``is_staged_copy``) removes: a
+    visible one (``kept_name``), or, where the volume refuses that one, as
+    for a name near its length limit, a hidden one of fixed length,
+    ``.cowork-kept-<16 hex>``. Each takes the file only while no entry has
+    it (``dir_rename_exclusively``). Where the volume takes neither, the
+    file stays at *staged*. The warning ``atomic_write_kept_beside`` names
+    the file's path then (``kept_file``)."""
+    kept = staged
+    for candidate in (kept_name(name), f".cowork-kept-{secrets.token_hex(8)}"):
+        try:
+            dir_rename_exclusively(d, staged, d, candidate)
+        except OSError:
+            continue
+        kept = candidate
+        break
+    logger.warning(
+        "Kept a file that took a name while Cowork replaced it, under a name of its own beside it",
+        extra={"event": "atomic_write_kept_beside", "kept_file": str(d.path / kept)},
+    )
+
+
 def dir_atomic_write(
     d: PinnedDir, name: str, *, content: bytes, mode: int | None = None, create_only: bool = False,
-    before_replace: Callable[[], None] | None = None,
+    may_replace: Callable[[PinnedDir, str], bool] | None = None, keep_attributes: bool = False,
 ) -> None:
     """Replace the child *name* of *d* with *content* in one durable step.
 
@@ -759,25 +946,51 @@ def dir_atomic_write(
     ``.{name}.{32 hex}.tmp`` gave it, which a Windows path without long
     paths counts toward its 260 characters. The rename acts on the name
     itself, so a link or a second name already there is replaced, never
-    written through. The new file takes *mode* as its permission bits, and
-    is private (0o600) without it.
+    written through, and a second hard link to the replaced file keeps its
+    old bytes. The new file takes *mode* as its permission bits, and is
+    private (0o600) without it. With *keep_attributes*, it also takes the
+    extended attributes of the regular file *name* holds when the copy is
+    written, and on macOS its access control list (``_copy_attributes``).
     When *create_only* is set, an existing name raises FileExistsError; on a
     volume that can't publish the copy exclusively, the bytes are written
-    straight to *name* instead (``dir_create_exclusively``). *before_replace*
-    runs once the copy is synced, right before the rename, and an exception
-    it raises leaves *name* as it is.
+    straight to *name* instead (``dir_create_exclusively``).
+
+    *may_replace* answers whether the entry at a child of *d* is a file the
+    write may replace. Once the copy is synced, it reads *name*, and a False
+    leaves *name* as it is and raises FileExistsError. Without
+    *create_only*, the copy and *name* then swap in one step where the
+    volume can (``dir_swap``: APFS, HFS+, ext4, XFS and Btrfs), and
+    *may_replace* reads the swapped-out entry under the copy's name, so the
+    check and the replace act on the very same file. One it refuses, or an
+    error of its read, swaps back and raises, so a save an editor made at
+    *name* between the two reads, in place or by its own rename, stays at
+    *name*. A file that takes *name* between the swap and the swap back
+    ends up under the copy's name, so it moves to a name of its own beside
+    *name*, such as ``plan (kept 3fa9c2).md``, which no clean-up of staged
+    copies removes, and a warning names it (``_keep_beside``). Two edits
+    still go: an in-place write through a descriptor the editor opened
+    before the write's last read of that file and wrote after it, and, on a
+    volume that can't swap, such as exFAT, SMB, NFS and every Windows
+    volume, which take a plain rename, any save that lands between the read
+    and the rename. A crash between the swap and the read after it leaves
+    the file the swap took out under the copy's name, where a save that
+    landed after the first read stays hidden, so a clean-up of staged copies
+    that may meet someone's file reads each one before it removes it.
     """
     if not is_child_name(name):
         raise ValueError("Write path must be a direct-child name")
     tmp = f"{_staged_copy_prefix(name)}{secrets.token_hex(8)}.tmp"
+    keep_staged = False
     try:
         fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
         try:
+            if keep_attributes:
+                _copy_attributes(d=d, name=name, fd=fd)
             _write_synced(d=d, fd=fd, chunks=(content,), mode=mode)
         finally:
             os.close(fd)
-        if before_replace is not None:
-            before_replace()
+        if may_replace is not None and not may_replace(d, name):
+            raise FileExistsError(errno.EEXIST, "The file changed before its replace", name)
         if create_only:
             try:
                 dir_publish_exclusively(root=d, stage=tmp, name=name)
@@ -785,8 +998,29 @@ def dir_atomic_write(
                 if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS:
                     raise
                 dir_create_exclusively(d, name, chunks=(content,), mode=mode)
-        else:
+        elif may_replace is None:
             dir_replace(d, tmp, name)
+        else:
+            try:
+                dir_swap(d, tmp, name)
+            except OSError as error:
+                if error.errno not in NO_EXCLUSIVE_PUBLISH_ERRNOS:
+                    raise
+                dir_replace(d, tmp, name)
+            else:
+                try:
+                    if not may_replace(d, tmp):
+                        raise FileExistsError(errno.EEXIST, "A file landed on the name before its replace", name)
+                except BaseException:
+                    # Until the swap back shows the copy under its own name, that name holds someone's file.
+                    keep_staged = True
+                    try:
+                        dir_swap(d, tmp, name)
+                        keep_staged = not _holds_bytes(d=d, name=tmp, content=content)
+                    finally:
+                        if keep_staged:
+                            _keep_beside(d=d, staged=tmp, name=name)
+                    raise
         try:
             dir_fsync(d)
         except OSError:
@@ -794,10 +1028,11 @@ def dir_atomic_write(
             # can't sync a folder only loses the rename's durability.
             pass
     finally:
-        try:
-            dir_unlink(d, tmp)
-        except OSError:
-            pass
+        if not keep_staged:
+            try:
+                dir_unlink(d, tmp)
+            except OSError:
+                pass
 
 
 def open_pinned_child(d: PinnedDir, name: str, *, nofollow: bool = True) -> PinnedDir:
