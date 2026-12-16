@@ -813,6 +813,31 @@ async def test_a_relaunch_copies_the_attempt_so_a_later_redo_counts_on(store):
         assert_inline_builtin(skill)
 
 
+@pytest.mark.parametrize("first_run_setup", [False, True])
+async def test_a_relaunch_records_claude_codes_unfinished_first_run_setup_as_desktop_main_found_it(store, first_run_setup):
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).work_kind = "feature"
+    agent = Agent(session_id=str(uuid4()), launch_seq=0, conversation=str(uuid4()))
+    pick = ev.HarnessPick(harness="claude_code", model="claude-opus-5-5", mode="auto", launch_mode="mindshub", effort="high")
+    first = append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
+        user_id=OWNER, project_id=store.project_id, session_id=agent.session_id, work_item_id=store.work_item_id,
+        harness="claude_code", source="launcher", data=ev.SessionLaunchingData(
+            name="build-3f9a1c2e-b", flow_agent="build", mode="auto", model="claude-opus-5-5", effort="high",
+            launch_mode="mindshub", launch=launch_pick(launched=pick), started_by="flow_step",
+        ),
+    )).row
+    async with _client() as client:
+        await spawned(client=client, agent=agent, seq=first.seq)
+        started(store=store, agent=agent, work_item_id=store.work_item_id)
+        await exited(client=client, agent=agent, quitting=True, seq=first.seq)
+        response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=first.seq,
+                                  first_run_setup=first_run_setup)
+        assert response.status_code == 200, response.text
+    second = launches_of(store)[-1]
+    assert second.seq != first.seq
+    assert second.data.get("first_run_setup") is (True if first_run_setup else None)
+
+
 def _legacy_launch_without_receipt(store, agent):
     with write_transaction(db_uri=store.db_uri) as db:
         row = db.get(FactoryEventRow, agent.launch_seq)

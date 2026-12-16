@@ -641,6 +641,8 @@ class TrayReopenRequest(BaseModel):
     harness_version: HarnessVersionText | None
     telemetry: TelemetryChoice
     shell_effort_override: ClaudeStartEffort | None = None
+    #: As ``RelaunchRequest.first_run_setup``.
+    first_run_setup: bool = Field(default=False, strict=True)
     notes: list[TrayRetryNote] = Field(default_factory=list, max_length=TRAY_SEND_MAX_NOTES)
 
 

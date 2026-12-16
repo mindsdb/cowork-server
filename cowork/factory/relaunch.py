@@ -592,6 +592,7 @@ def _relaunch_in_transaction(
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step, reopen_send_id=reopen_send_id,
+            first_run_setup=request.first_run_setup and not codex,
             replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
@@ -760,6 +761,7 @@ def reopen(
             request=RelaunchRequest(
                 intent="reopen", harness_version=request.harness_version, telemetry=request.telemetry,
                 shell_effort_override=request.shell_effort_override, skill_paging=skill_paging,
+                first_run_setup=request.first_run_setup,
             ),
             reopen_send_id=request.send_id, started=started,
         )

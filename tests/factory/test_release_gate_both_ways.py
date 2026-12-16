@@ -88,7 +88,11 @@ BASE = BaseRun.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 #: The launch's time for every event row, a day back, so the agent list's polls fall seconds after it.
 START = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
 PID = 4242
-DIALOG_STATES = frozenset({"waiting_on_trust", "waiting_on_approval", "needs_you"})
+DIALOG_STATES = frozenset({"waiting_on_trust", "waiting_on_setup", "waiting_on_approval", "needs_you"})
+#: The Agents states that came after the base. ``waiting_on_setup``, Claude Code's first-run setup before its
+#: folder-trust prompt, has no base column, so the grid leaves it out and
+#: ``test_a_setup_row_answers_as_the_same_row_on_the_trust_prompt`` covers it.
+HEAD_ONLY_STATES: tuple[SessionState, ...] = ("waiting_on_setup",)
 #: The watch levels at the base's commit. ``telemetry``, a hosted Codex tab's level when only its telemetry reaches
 #: Cowork, came after it, so the grid crosses these and ``test_a_telemetry_row_answers_as_the_same_row_at_none``
 #: covers the new one.
@@ -305,10 +309,13 @@ def test_the_base_ran_the_whole_grid_and_every_event_row():
     assert BASE.commit.startswith(FIXTURE.stem.rsplit("_", 1)[-1])
     # A level this list doesn't name needs its own check, as ``telemetry`` has.
     assert set(get_args(WatchLevel)) - set(BASE_LEVELS) == {"telemetry"}
+    # A state the base never had needs its own check, as ``waiting_on_setup`` has.
+    base_states = tuple(state for state in get_args(SessionState) if state not in HEAD_ONLY_STATES)
+    assert set(get_args(SessionState)) - {row.state for row in BASE.rows} == set(HEAD_ONLY_STATES)
     grid = {
         _grid_id(state=state, level=level, asks=asks, cause=cause, screen=screen, terminal=terminal)
         for state, level, asks, cause, screen, terminal in product(
-            get_args(SessionState), BASE_LEVELS, (0, 1), (None, "sidecar_restarted"), (None, "idle"), (True, False),
+            base_states, BASE_LEVELS, (0, 1), (None, "sidecar_restarted"), (None, "idle"), (True, False),
         )
     }
     ids = [row.id for row in BASE.rows]
@@ -353,6 +360,23 @@ def test_a_telemetry_row_answers_as_the_same_row_at_none():
             head = head_outcome(answer=answers[1], send_now=send_now)
             dialog = row.state in DIALOG_STATES or row.blocking_asks > 0
             assert not (dialog and head.startswith("type")), (row.id, send_now)
+
+
+def test_a_setup_row_answers_as_the_same_row_on_the_trust_prompt():
+    """Claude Code's first-run setup ends in its folder-trust prompt, so each ``waiting_on_setup`` row answers a
+    send as the same ``waiting_on_trust`` row, whose changes the grid's reasons explain, and never types."""
+    rows = [row for row in BASE.rows if row.kind == "grid" and row.state == "waiting_on_trust"]
+    assert rows
+    for row in rows:
+        setup = row.model_copy(update={"state": "waiting_on_setup"})
+        answers = [
+            tray.writer_answer(projection=_grid_projection(each), terminal_running=each.terminal_running,
+                               screen=each.screen)
+            for each in (row, setup)
+        ]
+        assert answers[1] == answers[0], row.id
+        for send_now in (False, True):
+            assert not head_outcome(answer=answers[1], send_now=send_now).startswith("type"), (row.id, send_now)
 
 
 def _hooks(db_uri: str, seq: int, *kinds: str) -> None:

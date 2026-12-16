@@ -256,7 +256,7 @@ def _item_with_agent(*, uri, project, item_state, agent_owner="owner", agent_sta
 @pytest.mark.usefixtures("handoff_held")
 @pytest.mark.parametrize("item_state", ["draft", "in_progress"])
 @pytest.mark.parametrize("joined", [False, True], ids=["launched", "joined"])
-@pytest.mark.parametrize("wait", ["trust_signal", "waiting_on_approval"])
+@pytest.mark.parametrize("wait", ["trust_signal", "waiting_on_approval", "waiting_on_setup"])
 def test_an_agent_waiting_on_the_user_puts_its_work_item_in_needs_you_beside_a_working_agent(
     factory_home, factory_work_item_project, write_report, library_api, wait, joined, item_state,
 ):

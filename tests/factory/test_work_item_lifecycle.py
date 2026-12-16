@@ -578,7 +578,7 @@ def test_new_terminal_pr_checks_a_reopened_item_even_with_an_equal_merge_time(sc
     assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item_id).state == "done"
 
 
-@pytest.mark.parametrize("state", ["starting", "waiting_on_trust", "waiting_on_approval"])
+@pytest.mark.parametrize("state", ["starting", "waiting_on_trust", "waiting_on_setup", "waiting_on_approval"])
 def test_unavailable_stop_is_visible_and_rejected_if_requested(work_item_api, factory_home, state):
     from cowork.factory.models import FactorySessionRow
     from cowork.factory.session_launches import LaunchSequenceError

@@ -11,7 +11,9 @@ The 10 seconds below count from the spawn desktop main reports, or from the
 launch when that comes later.
 
 - No hook and no row 10 seconds after the spawn: Claude Code shows its
-  folder-trust prompt, which keeps the process off the list.
+  folder-trust prompt, which keeps the process off the list, or its first-run
+  setup before that prompt when desktop main said the launch's config folder
+  hadn't finished it.
 - No hook 10 seconds after the spawn, and a row on two polls in a row: the
   hooks never arrived. The list then opens a turn on busy and ends it on idle.
 - A hooked session whose last hook came before this sidecar process started
@@ -270,17 +272,19 @@ class _Step:
             self.changes.stored = True
 
     def _trust_pending(self) -> None:
-        """A process kept off the list with no hook since its launch shows its folder-trust prompt."""
+        """A process kept off the list with no hook since its launch shows its folder-trust prompt, or Claude Code's
+        first-run setup when its launch said that setup was unfinished (``SessionLaunchingData.first_run_setup``)."""
         listed_before = (self.previous is not None and self.previous.listed) or _stored_since_launch(
             db=self.db, launch=self.launch, kind="adapter.degraded",
         )
         if self.hook is not None or listed_before or not self.overdue:
             return
+        setup = self.launch.data.get("first_run_setup") is True
         self._append(event=SessionTrustPending(
             user_id=self.launch.user_id, project_id=self.launch.project_id, session_id=self.session_id,
             work_item_id=self.launch.work_item_id, harness="claude_code", source="agent_view", at=self.polled_at,
             source_event_id=f"session.trust_pending:{self.launch.seq}",
-            data=SessionTrustPendingData(prompt="workspace_trust"),
+            data=SessionTrustPendingData(prompt="first_run_setup" if setup else "workspace_trust"),
         ))
 
     def _listed_turn(self, *, status: AgentViewStatus) -> None:

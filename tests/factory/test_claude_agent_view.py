@@ -79,14 +79,15 @@ def _work_item(flow_agent: FlowAgent) -> str | None:
 
 
 def launch(home, *, session_id: str = SESSION, launched_at: datetime = START, harness_version: str | None = VERSION,
-           flow_agent: FlowAgent = "build", permission_pick: PermissionModeFlag | None = None) -> int:
+           flow_agent: FlowAgent = "build", permission_pick: PermissionModeFlag | None = None,
+           first_run_setup: bool = False) -> int:
     """Launch and spawn the agent, with the ``--permission-mode`` its go passed, as desktop main registers it."""
     pick = events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")
     seq = append_event(db_uri=home.db_uri, event=events.SessionLaunching(
         user_id="owner", project_id="project", session_id=session_id, work_item_id=_work_item(flow_agent),
         harness="claude_code", source="launcher", at=launched_at, data=events.SessionLaunchingData(
             name="Agent list", mode="manual", flow_agent=flow_agent, launch_mode="own_login", harness_version=harness_version,
-            launch=launch_pick(launched=pick), started_by="user",
+            launch=launch_pick(launched=pick), started_by="user", first_run_setup=first_run_setup,
         ),
     )).row.seq
     record_spawned(db_uri=home.db_uri, session_id=session_id, expected_seq=seq, spawned=HostedTabSpawned(
@@ -231,6 +232,23 @@ def test_an_unlisted_session_with_no_hook_shows_its_trust_prompt_once(home):
     assert (row.state, row.watch_level) == ("working", "full")
     poll(home, seq, 22, "idle")
     assert kinds(home) == [("session.trust_pending", "agent_view"), ("session.started", "hook")]
+
+
+@pytest.mark.parametrize(("first_run_setup", "prompt", "state"), [
+    (False, "workspace_trust", "waiting_on_trust"), (True, "first_run_setup", "waiting_on_setup"),
+])
+def test_an_unlisted_session_shows_claude_codes_first_run_setup_when_its_launch_said_so(
+    home, first_run_setup, prompt, state,
+):
+    seq = launch(home, first_run_setup=first_run_setup)
+    poll(home, seq, 12)
+    poll(home, seq, 17)
+    assert stored(home) == [("session.trust_pending", "agent_view", {"prompt": prompt})]
+    row = projection(home)
+    assert (row.state, row.line_code, row.watch_level, row.action_code) == (state, state, "agent_list", "open_terminal")
+    # Past the setup and its trust prompt, the first hook moves the row on.
+    hook(home, seq, 20, "SessionStart", source="startup")
+    assert (projection(home).state, projection(home).watch_level) == ("working", "full")
 
 
 @pytest.mark.parametrize("trust_prompt", [False, True])

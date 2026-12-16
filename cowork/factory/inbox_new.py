@@ -50,7 +50,7 @@ NewLineCode = Literal[
     "ask.question", "ask.plan_review", "ask.next_agent", "ask.next_agent_final", "ask.next_agent_ended",
     "ask.sign_off", "ask.reaches_people", "ask.draft_pr",
     "ask.linear_ticket", "ask.linear_sub_issues", "ask.linear_update",
-    "trust_pending", "waiting", "report.findings", "report.plan", "report.answer",
+    "trust_pending", "setup_pending", "waiting", "report.findings", "report.plan", "report.answer",
     "pr.opened", "pr.merged", "pr.closed", "ci.failing", "ci.passing_again", "part.done", "part.failed",
     "failed", "interrupted", "resume_needed", "mail.stopped", "mail.loop_stopped", "mail.permission_class",
     "notes_answered", "reminder_due",
@@ -222,6 +222,8 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
     match kind:
         case "ask.opened":
             return _ask_line(session=session, row=row)
+        case "session.trust_pending" if data.get("prompt") == "first_run_setup":
+            return NewLine(code="setup_pending", params=NewLineParams(agent=agent))
         case "session.trust_pending":
             return NewLine(code="trust_pending", params=NewLineParams(agent=agent))
         case "waiting.user" if data.get("marked_new") is True:
