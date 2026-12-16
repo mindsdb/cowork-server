@@ -326,6 +326,11 @@ WorktreesFolderRefusal = Literal[
 FACTORY_PROJECT_LIBRARY_FOLDER_PATH = "/api/v1/factory/projects/{project_id}/library-folder"
 FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH + "/listing"
 
+#: A project's Shared context setting: GET reads it and PATCH saves it. The
+#: PATCH needs the window's proof and ``FACTORY_SIGNED_IN_HEADER``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_SHARED_CONTEXT_PATH = "/api/v1/factory/projects/{project_id}/shared-context"
+
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
 

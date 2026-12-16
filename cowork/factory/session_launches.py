@@ -6,7 +6,7 @@ from itertools import batched
 from typing import NamedTuple, cast
 
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, tuple_
+from sqlalchemy import and_, func, or_, true, tuple_
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
@@ -465,6 +465,7 @@ def coordinator_launch_in_transaction(*, session: Session, user_id: str, project
 
 def latest_page_ids_in_transaction(
     *, session: Session, user_id: str, project_id: str, session_ids: Collection[str], kinds: Collection[str],
+    not_written_by: str | None = None,
 ) -> dict[str, str]:
     """The page of one of ``kinds`` each session most recently saved with ``library_write`` in this project, among
     the listed pages, by session ID, in the caller's transaction. A session that saved none has no entry.
@@ -474,7 +475,10 @@ def latest_page_ids_in_transaction(
     newest such event on a listed page of ``kinds`` names the page, in the stream's order, so two saves in one
     instant still rank. A save of the same page by the user, by another session or outside Cowork leaves the
     session's page as it is. An archived page doesn't count, so the session's save before it names the page.
-    A resume card appends no ``report.written`` and never counts. One query reads every session."""
+    A resume card appends no ``report.written`` and never counts. One query reads every session.
+
+    ``not_written_by`` leaves out the pages that session wrote, so a session's save before its update of one of
+    those names its page."""
     saved_page_id = col(FactoryEventRow.data)["page_id"].as_string()
     # The page's owner and project scope the saves. A filter on the event's own user could lead SQLite to
     # ux_factory_events_user_seq, which reads every event of the user.
@@ -494,6 +498,8 @@ def latest_page_ids_in_transaction(
         LibraryPageRow.project_id == project_id,
         col(LibraryPageRow.kind).in_(kinds),
         listed(),
+        # A page the folder gave has no writer, so it counts for every caller.
+        true() if not_written_by is None else col(LibraryPageRow.writer_session_id).is_distinct_from(not_written_by),
     ).subquery()
     return dict(session.exec(select(ranked.c.session_id, ranked.c.page_id).where(ranked.c.newest == 1)).all())
 

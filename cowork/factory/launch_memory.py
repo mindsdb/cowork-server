@@ -20,6 +20,7 @@ from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.repository_memory import RepositoryTier, repository_facts_line, work_item_repository_tiers
 from cowork.factory.session_launches import last_launch_state_in_transaction
+from cowork.factory.shared_context import shared_context_instruction
 from cowork.factory.standards import launch_standards, with_standards
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -97,11 +98,13 @@ def engine_memory_instructions(
     extra_folders: Sequence[str] = (), coding_root: Path | None = None, task: CodingSession | None = None,
 ) -> str:
     """Read the frame, the tiers, the work item's repositories and the standards once when opening an authenticated
-    Factory engine runtime. The frame comes first, then the session's own instructions, the memory with its
-    repository facts line and the standards the session's flow agent takes, the Project's extra folders and the
-    proposal instruction. A session no Factory launch started takes no frame, no repositories and no standards. The
-    session's newest launch is read and validated once, for all three."""
+    Factory engine runtime. The frame comes first, then the line that says the project shares its pages when it does,
+    the session's own instructions, the memory with its repository facts line and the standards the session's flow
+    agent takes, the Project's extra folders and the proposal instruction. A session no Factory launch started takes
+    no frame, no sharing line, no repositories and no standards. The session's newest launch is read and validated
+    once, for all of them."""
     frame = ""
+    shared = ""
     flow_agent: FlowAgent | None = None
     standards: dict[StandardSlot, str] = {}
     tiers: list[RepositoryTier] = []
@@ -112,6 +115,7 @@ def engine_memory_instructions(
             flow_agent = SessionLaunchingData.model_validate(launch.data).flow_agent
             frame = _engine_frame(session=session, launch=launch, flow_agent=flow_agent, task=task,
                                   coding_root=coding_root or desktop_coding_root())
+            shared = shared_context_instruction(session=session, project_id=launch.project_id)
             standards = launch_standards(session=session)
             tiers = work_item_repository_tiers(
                 session=session, owner_user_id=launch.user_id, project_id=launch.project_id,
@@ -122,7 +126,7 @@ def engine_memory_instructions(
     if flow_agent is not None:
         memory = with_standards(memory_md=memory, standards=standards, flow_agent=flow_agent)
     folders = extra_folders_instruction(folders=extra_folders)
-    return with_frame(frame, instructions, memory, folders, MEMORY_PROPOSAL_INSTRUCTION)
+    return with_frame(frame, shared, instructions, memory, folders, MEMORY_PROPOSAL_INSTRUCTION)
 
 
 #: The line breaks JSON leaves as they are, which a model may still read as new lines.

@@ -68,7 +68,9 @@ TOOL_FIELDS = {
     # to suggest, so no field names it.
     "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness",
                   "recommended_model", "recommended_effort", "recommended_ultracode"},
-    "library_read": {"address"},
+    "library_read": {"address", "from_page_id"},
+    "project_context": set(),
+    "session_findings": {"name"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
     "work_item_note_append": {"work_item_id", "markdown"},

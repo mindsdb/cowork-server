@@ -642,7 +642,7 @@ def _relaunch_in_transaction(
             except GoRefused as error:
                 raise RelaunchRefused(status_code=error.status_code, detail=error.detail, headers=error.headers) from error
     answer_memory, memory_without_plugin = hosted_prompt_memory(
-        session=session, memory=memory_md, harness=launch.harness, item=item, flow_agent=started.flow_agent,
+        session=session, project_id=launch.project_id, memory=memory_md, harness=launch.harness, item=item, flow_agent=started.flow_agent,
         role=role, role_available=role_available, locked=locked,
         part_label=launch_part_label(session=session, session_id=session_id) if not codex else None,
     )
