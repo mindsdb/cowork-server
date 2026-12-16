@@ -276,6 +276,23 @@ def test_ending_a_launch_before_reopen_does_not_mint_another_token(store):
         manager.close_all()
 
 
+@pytest.mark.parametrize("change", [{"user_id": "another"}, {"work_item_id": "another"}])
+def test_a_replaced_factory_agent_cannot_reuse_the_original_engine_thread(store, change):
+    engine = LocalEngine()
+    manager = _manager(store=store, engine=engine)
+    task = _task()
+    try:
+        _launch(session_id=task.id, db_uri=store.db_uri)
+        original = manager.open_for_turn(task, CREDS)
+        _launch(session_id=task.id, db_uri=store.db_uri, **change)
+        with pytest.raises(RuntimeError, match="different Factory agent"):
+            manager.open_for_turn(task, CREDS)
+        assert not original.is_closed
+        assert engine.existing_ids == [None]
+    finally:
+        manager.close_all()
+
+
 def test_old_runtime_close_preserves_replacement_engine_credentials(store):
     first_engine, second_engine = LocalEngine(), LocalEngine()
     first = _manager(store=store, engine=first_engine)

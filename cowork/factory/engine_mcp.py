@@ -6,6 +6,7 @@ import stat
 import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field
 
 from sqlalchemy import inspect
 from sqlmodel import col, select
@@ -24,6 +25,13 @@ from cowork.factory.contract import COWORK_MCP_SERVER, MCP_TOKEN_KEY, SESSION_TO
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.session_launches import last_launch_state, launch_scope
 from cowork.factory.write_path import read_transaction, writer_lock
+
+
+@dataclass(frozen=True)
+class FactoryEngineMcpServer(EngineMcpServer):
+    """The launcher event that owns this runtime's authenticated MCP bridge."""
+
+    scope: SessionScope = field(repr=False)
 
 
 def desktop_engine_store() -> str | None:
@@ -91,7 +99,7 @@ def _write_engine_token(*, directory: PinnedDir, session_id: str, scope: Session
 
 
 @contextmanager
-def engine_mcp_server(*, db_uri: str | None, session: CodingSession) -> Iterator[EngineMcpServer | None]:
+def engine_mcp_server(*, db_uri: str | None, session: CodingSession) -> Iterator[FactoryEngineMcpServer | None]:
     with ExitStack() as resources:
         server = None
         if session.factory_owned and (db_uri is None or session.engine_id != "codex"):
@@ -107,7 +115,7 @@ def engine_mcp_server(*, db_uri: str | None, session: CodingSession) -> Iterator
 
 
 @contextmanager
-def _mcp_file(*, scope: SessionScope, session_id: str) -> Iterator[EngineMcpServer]:
+def _mcp_file(*, scope: SessionScope, session_id: str) -> Iterator[FactoryEngineMcpServer]:
     if not is_child_name(session_id):
         raise ValueError("invalid Factory session ID")
     home = cowork_home()
@@ -127,15 +135,16 @@ def _mcp_file(*, scope: SessionScope, session_id: str) -> Iterator[EngineMcpServ
             installed = dir_lstat(directory, SESSION_TOKENS_FILE)
             try:
                 if sys.platform == "win32":
-                    yield EngineMcpServer(
-                        name=COWORK_MCP_SERVER, command=sys.executable,
+                    yield FactoryEngineMcpServer(
+                        name=COWORK_MCP_SERVER, command=sys.executable, scope=scope,
                         args=("-I", "-m", "cowork.factory.windows_mcp", str(directory.path), fingerprint),
                     )
                     return
                 if stat.S_IMODE(installed.st_mode) != 0o600:
                     raise PermissionError("the Factory MCP token requires a private file")
-                yield EngineMcpServer(
-                    name=COWORK_MCP_SERVER, command=str(home / "bin" / "cowork-mcp"), args=(str(directory.path), fingerprint),
+                yield FactoryEngineMcpServer(
+                    name=COWORK_MCP_SERVER, command=str(home / "bin" / "cowork-mcp"),
+                    args=(str(directory.path), fingerprint), scope=scope,
                 )
             finally:
                 with writer_lock(db_uri=scope.db_uri), suppress(FileNotFoundError):
