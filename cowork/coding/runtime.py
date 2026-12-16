@@ -6,6 +6,7 @@ import uuid
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 
@@ -19,7 +20,7 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.terminal import TerminalBuffer
-from cowork.factory.engine_mcp import engine_mcp_server
+from cowork.factory.engine_mcp import engine_mcp_server, engine_scope
 from cowork.factory.launch_memory import engine_memory_instructions
 from cowork.factory.project_extra_folders import launch_extra_folders
 from cowork.factory.worktrees import managed_engine_workspace_paths
@@ -78,6 +79,7 @@ class RuntimeManager:
         self._requests_for_session = requests_for_session
         self._factory_db_uri = factory_db_uri
         self._credentials: dict[str, ExitStack] = {}
+        self._factory_scopes: dict[str, capability_tokens.SessionScope] = {}
         self._lock = threading.RLock()
         self._session_locks: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
         self._runtimes: dict[str, EngineSession] = {}
@@ -94,6 +96,31 @@ class RuntimeManager:
     def open(self, session: CodingSession, credentials: EngineCredentials, *, recheck_zdr: bool = False) -> EngineSession:
         with self.session_lock(session.id):
             return self.open_locked(session, credentials, recheck_zdr=recheck_zdr)
+
+    def check_factory_turn_terminal(self, session_id: str, launch_seq: int) -> None:
+        """A new Factory launch cannot take over a runtime with a live task terminal."""
+        with self._lock:
+            previous = self._factory_scopes.get(session_id)
+            if previous is not None and previous.launch_seq != launch_seq and self.terminal_is_running(session_id):
+                raise RuntimeError("Close the running task terminal before resuming this Factory agent.")
+
+    def open_for_turn(self, session: CodingSession, credentials: EngineCredentials) -> EngineSession:
+        """Bind the next turn to its current Factory launch while keeping the saved Codex thread."""
+        with self.session_lock(session.id):
+            with self._lock:
+                previous = self._factory_scopes.get(session.id)
+                runtime = self._runtimes.get(session.id)
+            if previous is not None and runtime is not None and not runtime.is_closed:
+                scope = engine_scope(db_uri=self._factory_db_uri, session=session)
+                if scope != previous:
+                    if scope is None or scope.launch_seq is None or replace(scope, launch_seq=previous.launch_seq) != previous:
+                        raise RuntimeError("This Codex thread belongs to a different Factory agent.")
+                    self.check_factory_turn_terminal(session.id, scope.launch_seq)
+                    thread_id = runtime.session_id or session.engine_session_id
+                    session = session.model_copy(update={"engine_session_id": thread_id})
+                    self.close_locked(session.id, expected_runtime=runtime)
+                    return self.open_locked(session, credentials, recheck_zdr=True, expected_factory_scope=scope)
+            return self.open_locked(session, credentials, recheck_zdr=True)
 
     @contextmanager
     def fork_thread(
@@ -172,6 +199,7 @@ class RuntimeManager:
     def open_locked(
         self, session: CodingSession, credentials: EngineCredentials, *,
         fork_from_thread_id: str | None = None, recheck_zdr: bool = False,
+        expected_factory_scope: capability_tokens.SessionScope | None = None,
     ) -> EngineSession:
         """Open or reuse a runtime while the caller owns ``session_lock``.
 
@@ -215,6 +243,8 @@ class RuntimeManager:
             mcp = None
             if fork_from_thread_id is None:
                 mcp = lifetime.enter_context(engine_mcp_server(db_uri=self._factory_db_uri, session=session))
+            if expected_factory_scope is not None and (mcp is None or mcp.scope != expected_factory_scope):
+                raise RuntimeError("The Factory launch changed while the Codex thread was resuming.")
             ports = engine_ports(db_uri=self._factory_db_uri, session_id=session.id) if mcp else ()
             environment = {**session.environment, **{name: str(number) for name, number in ports}}
             instructions = session.developer_instructions
@@ -291,6 +321,8 @@ class RuntimeManager:
             if not closing and not opened.is_closed:
                 self._runtimes[session.id] = opened
                 self._credentials[session.id] = lifetime
+                if mcp is not None:
+                    self._factory_scopes[session.id] = mcp.scope
                 if web_search:
                     self._web_search_live.add(session.id)
                 else:
@@ -323,6 +355,7 @@ class RuntimeManager:
             # A replacement manager can open the same task during shutdown.
             # Each runtime's ExitStack owns its exact inference and MCP hashes.
             capability_tokens.revoke_session(session_id=session_id, include_runtime_owned=False)
+            self._factory_scopes.pop(session_id, None)
             return self._credentials.pop(session_id, ExitStack())
 
     @staticmethod

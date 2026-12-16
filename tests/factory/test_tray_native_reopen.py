@@ -7,6 +7,7 @@ does. Without a recorded go, and for a hosted tab's send, the Send reopens nothi
 """
 
 import errno
+import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -552,7 +553,7 @@ def stopped_reader(factory_home, project, harness, flow_agent, *, exited=False):
     db_uri = factory_home.db_uri
     run_factory_migrations(db_uri=db_uri)
     item = create_work_item(db_uri=db_uri, owner_user_id=OWNER, project_id=project,
-                            item=WorkItemCreate(title="Review the clock"))
+                            item=WorkItemCreate(title="Review the clock", work_kind="pr_review" if flow_agent == "pr_review" else "general"))
     with write_transaction(db_uri=db_uri) as db:
         db.get(FactoryWorkItemRow, item.id).state = "in_progress"
     join_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item.id, session_id=WRITER)
@@ -609,6 +610,71 @@ def test_note_after_close_needs_go_and_uses_original_native_conversation(
         assert [turn[0] for turn in code.turns] == [WRITER]
     after = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
     assert (after.state, after.outcome, after.finished_at) == ("done", before.outcome, before.finished_at)
+
+
+def test_reopened_engine_runtime_resumes_the_writer_thread_and_can_use_its_library_tools(
+    factory_home, factory_work_item_project, library_api, handoff_held, code, monkeypatch,
+):
+    from cowork import capability_tokens
+    from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
+    from cowork.factory.hooks import create_hook_app
+    from fastapi.testclient import TestClient
+    from tests.factory.test_factory_engine_mcp import LocalEngine, _manager, _read_bundle, _task
+    from tests.support.coding.service_fakes import CREDS
+
+    db_uri = factory_home.db_uri
+    item_id, page = stopped_reader(factory_home, factory_work_item_project, "codex_engine", "pr_review")
+    engine = LocalEngine()
+    manager = _manager(store=factory_home, engine=engine)
+    task = _task(session_id=WRITER, project_id=factory_work_item_project)
+    with read_transaction(db_uri=db_uri) as db:
+        graph = factory_launches.checked_skill_graph(
+            work_kind="pr_review", flow_agent="pr_review", harness="codex_engine",
+            layers=factory_launches.dependency_layers(session=db, project_id=factory_work_item_project),
+        )
+    skills = hosted_skill_runtime().resolve(WRITER, None, factory_graph=graph)
+    task.skill_roots, task.resolved_skills = skills.roots, skills.items
+    bundle = factory_home.home / "factory" / "sessions" / task.id / "tokens.json"
+
+    with TestClient(create_hook_app(db_uri=db_uri), base_url="http://127.0.0.1", client=("127.0.0.1", 12345)) as mcp:
+        def call(name, **arguments):
+            reply = mcp.post(MCP_PATH, headers={MCP_TOKEN_HEADER: _read_bundle(bundle)["mcp"]}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments},
+            }).json()["result"]
+            assert not reply["isError"], reply["content"][0]["text"]
+            return json.loads(reply["content"][0]["text"])
+
+        try:
+            first = manager.open_for_turn(task, CREDS)
+            assert manager.open_for_turn(task, CREDS) is first
+            original = _read_bundle(bundle)["mcp"]
+            assert call("work_item_get", work_item_id=item_id)["id"] == item_id
+            assert library_api.post(f"/api/v1/factory/work-items/{item_id}/done", headers=WINDOW).status_code == 200
+            send = proposed(client=library_api, page=page, harness="codex_engine")
+            assert give_go(client=library_api, db_uri=db_uri, ask_id=send["reopen"]["ask_id"]).status_code == 200
+            assert composer_send(client=library_api, send_id=send["send_id"]).status_code == 200
+            _, launch = launches(db_uri=db_uri)
+
+            with monkeypatch.context() as live_terminal:
+                live_terminal.setattr(manager, "terminal_is_running", lambda _: True)
+                with pytest.raises(RuntimeError, match="running task terminal"):
+                    manager.open_for_turn(task, CREDS)
+            assert not first.is_closed
+            assert manager.open(task, CREDS) is first  # Inspecting the task does not restart its runtime.
+
+            current = manager.open_for_turn(task, CREDS)
+            assert first.is_closed and current is not first
+            assert engine.existing_ids == [None, first.session_id]
+            assert manager.open_for_turn(task, CREDS) is current
+            assert capability_tokens.lookup(token=original, db_uri=db_uri) is None
+            scoped = capability_tokens.lookup(token=_read_bundle(bundle)["mcp"], db_uri=db_uri)
+            assert scoped.scope.launch_seq == launch.seq
+            assert call("work_item_get", work_item_id=item_id)["state"] == "done"
+            revised = call("library_write", page_id=page, base_version=1, title="Clock", kind="findings",
+                           markdown=FIRST + "\nThe passage was reviewed.")
+            assert (revised["page_id"], revised["version"]) == (page, 2)
+        finally:
+            manager.close_all()
 
 
 @pytest.mark.parametrize("item_state", ["in_progress", "dropped", "combined"])
