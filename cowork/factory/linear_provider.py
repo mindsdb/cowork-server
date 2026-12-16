@@ -138,6 +138,16 @@ class _Relation:
 
 
 @dataclass(frozen=True)
+class ReservedIssue:
+    """The issue a create left at its reserved UUID, as Linear holds it now. A person may have moved it to another
+    team, which keeps its UUID and gives it that team's identifier, or archived it."""
+
+    source: SourceLink
+    team: str
+    archived: bool
+
+
+@dataclass(frozen=True)
 class UpdatePreview:
     """The changes an update would make now, and the digest of the description its patch was read against."""
 
@@ -247,10 +257,16 @@ class LinearProvider:
             return None
 
     @_refuses_unexpected_replies
-    def reserved(self, id: str) -> SourceLink | None:
-        """The issue that a create at the reserved UUID ``id`` left in this team, or None."""
-        issue = self._find(id)
-        return None if issue is None or issue.archived else issue.source()
+    def reserved(self, id: str) -> ReservedIssue | None:
+        """The issue that a create at the reserved UUID ``id`` left, in whatever team it is now, or None. Only the
+        work item that reserved ``id`` creates there, so the issue is its own wherever a person moved it."""
+        nodes = self._query(_ISSUES, filter={"id": {"eq": id}})["issues"]["nodes"]
+        if not nodes:
+            return None
+        issue = _Issue.model_validate(nodes[0])
+        if issue.id != id:
+            raise LinearRefusal("out_of_scope")
+        return ReservedIssue(source=issue.source(), team=issue.team.key, archived=issue.archived)
 
     @_refuses_unexpected_replies
     def create(self, *, id: str, title: str, description: str, priority: int, parent: str | None) -> SourceLink:

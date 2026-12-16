@@ -3,23 +3,31 @@
 import asyncio
 import json
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Event
+from time import sleep
 from uuid import UUID
 
 import pytest
 from sqlmodel import select
 
 from cowork import capability_tokens
-from cowork.factory import codex_permission_asks, linear_writes, mcp_tools
+from cowork.factory import codex_permission_asks, linear_permission_hooks, linear_provider, linear_writes, mcp_tools
+from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_TEAM_MISSING
-from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, CODEX_TAB_INBOX_ANSWERS_VERSION
+from cowork.factory.contract import (
+    CLAUDE_CODE_INBOX_ANSWERS_VERSION, CODEX_TAB_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS,
+)
 from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH, MCP_HOOKS_PATH, MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.event_stream import append_event
-from cowork.factory.events import TurnEnded, TurnEndedData
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryProjectLinearTeam, FactoryWorkItemRow
-from cowork.factory.write_path import write_transaction
+from cowork.factory.events import TurnEnded, TurnEndedData, TurnStarted, TurnStartedData
+from cowork.factory.mcp_bridge import QUESTION_DISCONNECTED
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryProjectLinearTeam, FactorySessionRow, FactoryWorkItemRow,
+)
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from tests.factory import test_factory_mcp as mcp
 from tests.factory.draft_pr_world import RECORDED
@@ -70,6 +78,11 @@ async def _launch(caller, project, harness, *, fallback=False):
     return caller[2], scope, sid
 
 
+def _agent_state(scope, sid):
+    with read_transaction(db_uri=scope.db_uri) as db:
+        return SessionProjection.model_validate(db.get(FactorySessionRow, sid).projection).state
+
+
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
 @pytest.mark.parametrize("allow", [True, False])
 async def test_one_card_answers_the_hook_and_the_call_consumes_its_exact_draft(
@@ -110,12 +123,14 @@ async def test_a_hook_without_linear_setup_denies_with_its_steps_and_opens_no_ca
         project = db.get(Project, UUID(scope.project_id))
         project.code_connections = [{"provider": "linear", "name": name} for name in accounts]
         db.delete(db.get(FactoryProjectLinearTeam, project.id))
+    monkeypatch.setattr(linear_provider, "LinearProvider",
+                        lambda **_: pytest.fail("A hook without Linear setup opened the provider"))
     before = [row.ask_id for row in asks(scope)]
     reply = await _native(client, scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
     decision = reply["hookSpecificOutput"]["decision"]
     assert (decision["behavior"], decision["message"]) == ("deny", refusal)
     assert [row.ask_id for row in asks(scope)] == before
-    assert not provider.created and provider.team is None
+    assert not provider.created
 
 
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
@@ -167,21 +182,25 @@ async def test_the_card_outlives_its_hook_and_the_call_takes_it_over(
     monkeypatch.setattr(codex_permission_asks, "CODEX_PERMISSION_HOLD_SECONDS", 0.1)
     args = dict(scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
     hook = asyncio.create_task(_native(client, **args))
-    first = await wait_for_ask(scope, hook)
-    # No deadline shows before the call brings its own.
-    assert (first.expires_at, first.expiry_effect) == (None, None)
     if harness == "codex_tab":
-        assert await hook == {}
+        # Codex's hold can run out before any look finds the card, so the hook's end is what the test waits for. No call
+        # came yet, so the hook opened the card, and its prompt in the Terminal answers it now.
+        assert await asyncio.wait_for(hook, 8) == {}
+        first, = [ask for ask in asks(scope) if ask.linear_write]
+        assert first.answerable_in == ["tab"]
     else:
+        first = await wait_for_ask(scope, hook)
         hook.cancel()
         with suppress(asyncio.CancelledError):
             await hook
+    # No deadline shows before the call brings its own.
+    assert (first.expires_at, first.expiry_effect) == (None, None)
     assert [ask.state for ask in asks(scope) if ask.linear_write] == ["open"] and not provider.created
     pending = asyncio.create_task(_tool(client, **args))
     async with asyncio.timeout(8):
         while (current := await wait_for_ask(scope, pending)).expires_at is None:
             await asyncio.sleep(0.01)
-    assert (current.ask_id, current.expiry_effect) == (first.ask_id, "no_answer")
+    assert (current.ask_id, current.expiry_effect, current.answerable_in) == (first.ask_id, "no_answer", ["inbox", "tab"])
     ask_answer(scope, current.ask_id, decision="allow_once", title="My edit", description="Edited body")
     result = await asyncio.wait_for(pending, 8)
     assert not result["isError"], result
@@ -236,13 +255,17 @@ async def test_the_turns_end_closes_a_hook_card_no_call_took_over(
 ):
     client, scope, sid = await _launch(caller, factory_work_item_project, "codex_tab")
     monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
-    monkeypatch.setattr(codex_permission_asks, "CODEX_PERMISSION_HOLD_SECONDS", 0.1)
     args = dict(scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
-    assert await _native(client, **args) == {}
-    first, = [ask for ask in asks(scope) if ask.linear_write]
     if answered:
-        ask_answer(scope, first.ask_id, decision="allow_once", title="Approved late", description="For a call that never came")
-    # The person said No in the Terminal, so the turn ends without the tool call.
+        hook = asyncio.create_task(_native(client, **args))
+        first = await wait_for_ask(scope, hook)
+        ask_answer(scope, first.ask_id, decision="allow_once", title="Approved", description="For a call that never came")
+        assert (await asyncio.wait_for(hook, 8))["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    else:
+        monkeypatch.setattr(codex_permission_asks, "CODEX_PERMISSION_HOLD_SECONDS", 0.1)
+        assert await asyncio.wait_for(_native(client, **args), 8) == {}
+        first, = [ask for ask in asks(scope) if ask.linear_write]
+    # The turn ends without the tool call: the person said No in the Terminal, or stopped the agent.
     append_event(db_uri=scope.db_uri, event=TurnEnded(
         user_id=scope.user_id, project_id=scope.project_id, session_id=sid, work_item_id=scope.work_item_id,
         harness="codex_tab", source="hook", at=datetime.now(UTC), data=TurnEndedData(turn_index=0, reason="unknown"),
@@ -286,10 +309,150 @@ async def test_two_codex_part_hooks_share_the_fixture_approved_split(caller, fac
     async with asyncio.timeout(4):
         await asyncio.gather(*(event.wait() for event in prepared.values()))
         assert all(not task.done() for task in pending) and not provider.created
+        assert _agent_state(scope, sid) == "needs_you"
         ask_answer(scope, group.ask_id, decision="allow_once")
         for result in await asyncio.gather(*pending):
             assert result["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
         results = await asyncio.gather(*(_tool(client, **args) for args in calls))
     assert all(not result["isError"] for result in results), results
+    assert _agent_state(scope, sid) == "working"
     assert sorted(part["title"] for part in provider.created) == ["Build a", "Build b"]
     assert [ask.ask_id for ask in asks(scope) if ask.linear_write] == [group.ask_id]
+
+
+async def test_once_codex_shows_its_own_prompt_the_window_waits_for_the_call_it_lets_through(
+    caller, factory_work_item_project, provider, monkeypatch,
+):
+    client, scope, sid = await _launch(caller, factory_work_item_project, "codex_tab")
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    monkeypatch.setattr(codex_permission_asks, "CODEX_PERMISSION_HOLD_SECONDS", 0.1)
+    args = dict(scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
+    assert await asyncio.wait_for(_native(client, **args), 8) == {}
+    card, = [ask for ask in asks(scope) if ask.linear_write]
+    # Codex's own prompt is in its Terminal now, and nothing waits on a click in the window.
+    assert (card.state, card.answerable_in) == ("open", ["tab"])
+    with pytest.raises(AskError) as refused:
+        ask_answer(scope, card.ask_id, decision="allow_once", title="Too early", description="Nothing waits on it")
+    assert (refused.value.status_code, refused.value.body) == (409, {"reason": "hold_lost"})
+    assert _agent_state(scope, sid) == "needs_you"
+    # The Terminal's Allow lets the call through, which takes the card over, with its edits, for the window.
+    pending = asyncio.create_task(_tool(client, **args))
+    async with asyncio.timeout(8):
+        while (current := await wait_for_ask(scope, pending)).expires_at is None:
+            await asyncio.sleep(0.01)
+    assert (current.ask_id, current.answerable_in) == (card.ask_id, ["inbox", "tab"])
+    ask_answer(scope, card.ask_id, decision="allow_once", title="My edit", description="Edited body")
+    result = await asyncio.wait_for(pending, 8)
+    assert not result["isError"], result
+    assert [created["title"] for created in provider.created] == ["My edit"]
+
+
+@pytest.mark.parametrize("method", ["notifications/cancelled", QUESTION_DISCONNECTED])
+async def test_a_codex_hook_call_canceled_or_abandoned_leaves_its_card_to_the_terminal(
+    caller, factory_work_item_project, provider, monkeypatch, method,
+):
+    """Codex cancels the call, or a bridge whose stdin closed abandons it, and the call decides nothing."""
+    client, scope, sid = await _launch(caller, factory_work_item_project, "codex_tab")
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    hook = asyncio.create_task(_native(client, scope=scope, sid=sid, name="linear_issue_create",
+                                       arguments=CREATE.model_dump(mode="json")))
+    card = await wait_for_ask(scope, hook)
+    token = capability_tokens.mint(purpose="mcp", session_id=sid, scope=scope)
+    response = await client.post(MCP_HOOKS_PATH, json={"jsonrpc": "2.0", "method": method, "params": {"requestId": 7}},
+                                 headers={MCP_TOKEN_HEADER: token, "X-Cowork-MCP-Client": "e" * 32})
+    assert response.status_code == 202
+    assert await asyncio.wait_for(hook, 8) == {}
+    current, = [ask for ask in asks(scope) if ask.linear_write]
+    assert (current.ask_id, current.state, current.answerable_in) == (card.ask_id, "open", ["tab"])
+
+
+async def test_an_answer_as_codexs_hold_ends_reaches_the_hook(caller, factory_work_item_project, provider, monkeypatch):
+    client, scope, sid = await _launch(caller, factory_work_item_project, "codex_tab")
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    monkeypatch.setattr(codex_permission_asks, "CODEX_PERMISSION_HOLD_SECONDS", 0.1)
+    decision, clicked = linear_permission_hooks.LinearHookWait._decision, []
+
+    def click_after_the_look(self, ask_id):
+        answer = decision(self, ask_id)
+        if not clicked:
+            # The window's click commits just after the hook's look, and the hold runs out before the hook looks again.
+            ask_answer(scope, ask_id, decision="allow_once", title="Just in time", description="As the hold ended")
+            clicked.append(ask_id)
+            sleep(0.3)
+        return answer
+
+    monkeypatch.setattr(linear_permission_hooks.LinearHookWait, "_decision", click_after_the_look)
+    args = dict(scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
+    assert (await asyncio.wait_for(_native(client, **args), 8))["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    result = await asyncio.wait_for(_tool(client, **args), 8)
+    assert not result["isError"], result
+    assert [created["title"] for created in provider.created] == ["Just in time"]
+
+
+async def test_a_prompt_mid_turn_keeps_a_window_approval_whose_call_is_on_its_way(
+    caller, factory_work_item_project, provider, monkeypatch,
+):
+    client, scope, sid = await _launch(caller, factory_work_item_project, "claude_code")
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    args = dict(scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
+    hook = asyncio.create_task(_native(client, **args))
+    card = await wait_for_ask(scope, hook)
+    ask_answer(scope, card.ask_id, decision="allow_once", title="My edit", description="Shown in the window")
+    assert (await hook)["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(AskRow, card.ask_id).opened_at = datetime.now(UTC) - timedelta(seconds=DIALOG_PROMPT_GRACE_SECONDS + 1)
+    # A prompt typed while the turn runs starts a turn before the allowed call reaches its tool, well after the card
+    # opened.
+    append_event(db_uri=scope.db_uri, event=TurnStarted(
+        user_id=scope.user_id, project_id=scope.project_id, session_id=sid, work_item_id=scope.work_item_id,
+        harness="claude_code", source="hook", at=datetime.now(UTC), data=TurnStartedData(turn_index=1, opened_by="user"),
+    ))
+    pending = asyncio.create_task(_tool(client, **args))
+    async with asyncio.timeout(8):
+        while not pending.done() and not [ask for ask in asks(scope) if ask.linear_write and ask.state == "open"]:
+            await asyncio.sleep(0.01)
+    assert [ask.ask_id for ask in asks(scope) if ask.linear_write] == [card.ask_id]
+    result = await asyncio.wait_for(pending, 8)
+    assert not result["isError"], result
+    assert [created["title"] for created in provider.created] == ["My edit"]
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+async def test_build_needs_you_while_its_part_call_waits_on_the_sub_issues_card(
+    caller, factory_work_item_project, provider, monkeypatch, harness,
+):
+    item, scope, sid, token, client = world(caller, factory_work_item_project, agent="build", harness=harness)
+    _version(scope)
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    await mcp.library_call(client, token, "step_done", agent_step="plan", summary="Build both", parts=PARTS)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        plan = db.exec(select(AskRow).where(AskRow.session_id == sid, AskRow.kind == "plan_review")).one()
+        settle_in_transaction(session=db, row=plan, decision="approve_review_edits", source="window", answered_in="inbox")
+        row = db.get(FactoryWorkItemRow, item.id)
+        row.sources = [provider.issue("ENG-12").model_dump()]
+        row.parts = [{**p, "state": "proposed"} for p in PARTS]
+        group = linear_writes.open_linear_parts(db=db, scope=scope, session_id=sid)
+    # Build keeps working while the card waits ahead of its calls.
+    assert _agent_state(scope, sid) == "working"
+    admit, admitted, loop = linear_writes._admit, asyncio.Event(), asyncio.get_running_loop()
+
+    def observe(**kwargs):
+        ask = admit(**kwargs)
+        loop.call_soon_threadsafe(admitted.set)
+        return ask
+
+    monkeypatch.setattr(linear_writes, "_admit", observe)
+    first, second = ({"parent": "ENG-12", "part_label": p["label"], "title": p["label"], "description": "From plan"}
+                     for p in PARTS)
+    pending = asyncio.create_task(_tool(client, scope=scope, sid=sid, name="linear_issue_create", arguments=first))
+    async with asyncio.timeout(8):
+        await admitted.wait()
+    assert not pending.done()
+    assert _agent_state(scope, sid) == "needs_you"
+    ask_answer(scope, group.ask_id, decision="allow_once")
+    assert not (await asyncio.wait_for(pending, 8))["isError"]
+    assert _agent_state(scope, sid) == "working"
+    # The card is answered, so the next part's call waits on nothing.
+    result = await asyncio.wait_for(_tool(client, scope=scope, sid=sid, name="linear_issue_create", arguments=second,
+                                          request_id=8), 8)
+    assert not result["isError"] and _agent_state(scope, sid) == "working"

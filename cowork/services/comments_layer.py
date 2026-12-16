@@ -150,6 +150,8 @@ _LAYER_CSS = (
     # !important beats host rules regardless of specificity.
     ".act-pop,.act-pop *,.act-marker,.act-marker *,.act-menu,.act-menu *"
     "{box-sizing:border-box!important;}"
+    # A printed page (a deck's Export > PDF) carries none of the layer.
+    "@media print{#act-mk,.act-hl,.act-pop,.act-menu{display:none!important;}}"
     ".act-pop button,.act-pop textarea,.act-menu button{margin:0!important;padding:0;"
     "border:none;background:none;font-family:inherit;"
     "min-width:0!important;min-height:0!important;}"

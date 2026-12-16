@@ -86,7 +86,8 @@ INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"}
 _TURN_STATES = frozenset({"working", "stopping", "needs_you", "limit_reached"})
 _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted": "task_deleted", "task_deleted": "task_deleted"}
 #: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
-#: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``).
+#: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``) until a part's hook or call waits
+#: on it, which its ``ask.returned`` says (``linear_writes._part_ask``).
 WAITING_ASK_KINDS = frozenset({"permission", "question", "plan_review", "sign_off", "reaches_people"})
 #: A harness's permission mode name, such as ``acceptEdits`` or ``read_only``.
 #: Anything else, a redacted or cut value included, leaves the row's mode as it was.
@@ -543,7 +544,8 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         row = row.model_copy(update={"blocking_asks": outstanding, "idle_under_ask": between_turns})
         return _transition(row, "needs_you", "needs_you", event.at)
     if event.kind == "ask.returned":
-        # The tab never applied the sent answer, so it still asks and the agent waits again.
+        # The tab never applied the sent answer, so it still asks and the agent waits again, or a part's call waits on
+        # the sub-issues' card that opened ahead of it.
         opened_seq = data.get("opened_seq")
         if not isinstance(opened_seq, int) or opened_seq in outstanding:
             return row
