@@ -515,6 +515,10 @@ class AutoAnswer(BaseModel):
     option: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+# Mirrored by AutoStartHold in Cowork's factory/asks/types.ts.
+AutoStartHold = Literal["kind_own_login", "kind_anton_outside_mindshub"]
+
+
 class OpenAsk(Ask):
     #: A replacement waiting for the incumbent's handoff has no action for the user yet.
     coordinator_writing: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -558,6 +562,10 @@ class OpenAsk(Ask):
     #: The answer Auto gives this open ask, which the window sends marked ``by_auto``. None for an ask that
     #: waits on the user.
     auto: AutoAnswer | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A kind row selected a personal sign-in, or Anton whose current provider is outside MindsHub.
+    auto_start_hold: AutoStartHold | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: This hand-off used the personal row after skipping a project override.
+    auto_start_hold_personal_row: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 def ask_row(*, ask: Ask, user_id: str, project_id: str, source: str) -> AskRow:
