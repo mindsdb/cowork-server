@@ -37,7 +37,7 @@ from cowork.factory.claude_hook_decisions import (
 from cowork.factory.claude_permission_grants import hook_decision, permission_grant
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
-from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr, hook_refusal
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
 from cowork.factory.hook_inputs import (
     ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
@@ -120,6 +120,8 @@ class PermissionChanges:
     opened: bool = False
     enriched: bool = False
     wait: HookWait | None = None
+    #: The hook's answer when it needs no ask.
+    settled: SettledHook | None = None
 
     def after_commit(self, db_uri: str, *, observed: bool) -> None:
         """Publish only changes that survived the transaction, under the writer lock."""
@@ -194,6 +196,23 @@ class HookWait(AskHold):
 
     async def disconnect(self) -> None:
         await asyncio.to_thread(self.broker.release, ask_id=self.ask_id, hold=self)
+
+
+class SettledHook:
+    """A PermissionRequest that Cowork answers at once, with no ask for the user."""
+
+    def __init__(self, *, answer: HookAnswer) -> None:
+        self.answer = answer
+
+    async def wait(self) -> HookAnswer:
+        return self.answer
+
+    async def disconnect(self) -> None:
+        """Nothing is held, so there is nothing to release."""
+
+
+#: What the hook's HTTP call waits on for the JSON it prints.
+HookReply = HookWait | SettledHook
 
 
 class PermissionWait(HookWait):
@@ -792,6 +811,10 @@ def _observe_hook(
                 summary = ask_summary(draft=draft_pr)
             # Input the card can't show leaves draft_pr None, and prepare_opening keeps that ask in the tab.
             actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))
+            refused = hook_refusal(session_id=session_id, scope=scope, fields=payload.tool_input) if actionable else None
+            if refused is not None:
+                changes.settled = SettledHook(answer=refused)
+                return
         else:
             grant = permission_grant(payload)
             if tool is not None and (_still_asks(db=db, session_id=session_id, tool=tool)

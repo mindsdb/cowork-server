@@ -92,6 +92,9 @@ def test_the_users_own_open_pr_names_its_repository_and_branches(start):
     ("an issue link", {"text": "https://github.com/acme/alpha/issues/4"}, "pr_link_missing"),
     ("no link", {"text": "fix the login"}, "pr_link_missing"),
     ("a PR in another repository", {"text": "https://github.com/acme/other/pull/4"}, "pr_out_of_project"),
+    ("a repository of the Project with no usable GitHub account", {"repos": [RepositoryResource(
+        id="alpha", name="acme/alpha", source_url="https://github.com/acme/alpha.git", connector_name="gone",
+    )]}, "pr_unreadable"),
     ("an account GitHub refuses", {"status": 401}, "pr_unreadable"),
     ("an account GitHub doesn't name", {"user": {"login": ""}}, "pr_unreadable"),
     ("a PR GitHub answers with no author", {"pull": _pull(user=None)}, "pr_unreadable"),

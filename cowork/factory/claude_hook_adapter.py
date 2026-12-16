@@ -11,7 +11,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait, PermissionChanges
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply, PermissionChanges
 from cowork.factory.claude_hook_mapping import HookObservation, hook_envelope, map_observation
 from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
 from cowork.factory.claude_transcript import mail_prompt_origin
@@ -340,7 +340,7 @@ def store_hook(hook: ReceivedHook) -> bool:
 
 def store_hook_with_permissions(
     hook: ReceivedHook, *, permissions: ClaudePermissions | None = None,
-) -> tuple[bool, HookWait | None]:
+) -> tuple[bool, HookReply | None]:
     """Commit the observation, its receipt and its asks together, then wake live waiters."""
     scope = hook.capability.scope
     if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
@@ -372,7 +372,7 @@ def store_hook_with_permissions(
                     db.delete(admission)
             current, stored = _store_in_transaction(db, hook, permissions, changes, wake_line=line if origin == "native" else None)
         changes.after_commit(scope.db_uri, observed=stored)
-    return current, changes.wait
+    return current, changes.wait or changes.settled
 
 
 def _store_in_transaction(

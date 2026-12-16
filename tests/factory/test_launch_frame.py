@@ -83,7 +83,7 @@ ANTON_STEP_DONE_RUNS: list[tuple[FlowAgent, WorkKind | None]] = [
 STOP_LINE = re.compile(r"^- (?P<name>.+?) \((?P<step>[a-z_]+)\): ")
 #: How Build and Debug after Sign off, and Review at Push fixes, push when the sidecar serves them pr_create_draft.
 DRAFT_PR_CALL = ("call `pr_create_draft` once per changed repository and wait for each answer; never push with git or "
-                 "gh.")
+                 "gh unless its refusal says you may.")
 
 
 def work_item(*, kind: WorkKind | None, title: str = TITLE) -> WorkItem:
@@ -682,6 +682,6 @@ def test_a_writer_offered_a_draft_pr_reads_its_sign_off_first_whatever_starts_it
     assert line.startswith(
         "To hand off: On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
         "turn, read sign_off with `work_item_get` first. Only after Sign off, call `pr_create_draft` once per changed "
-        "repository and wait for each answer; never push with git or gh. Then "
+        "repository and wait for each answer; never push with git or gh unless its refusal says you may. Then "
     )
     assert line.startswith(f"To hand off: {AFTER_DRAFT_PR_SIGN_OFF_TEXT}")

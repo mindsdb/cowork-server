@@ -82,6 +82,19 @@ def github_host(*, fields: Mapping[str, Any]) -> str | None:
     return host if parsed.scheme == "https" and host else None
 
 
+class DeveloperConnectionUnusable(WorkspaceError):
+    """The Project's connection has no credential the developer tool would take: it is gone, or needs a reconnect."""
+
+
+class DeveloperAccessRefused(WorkspaceError):
+    """The connected developer tool refused the credential with HTTP 401 or 403. ``response`` holds the body that says
+    why, for a caller that knows the provider's error shape."""
+
+    def __init__(self, message: str, *, response: httpx.Response) -> None:
+        super().__init__(message)
+        self.response = response
+
+
 class DeveloperRequestRefused(WorkspaceError):
     """The connected developer tool read the request and refused it with HTTP 422. ``response`` holds the body that
     says why, for a caller that knows the provider's error shape."""
@@ -502,9 +515,9 @@ class DeveloperIntegrationService:
             raise WorkspaceError(f"Connect {provider_label} in Cowork, then add it to this Code Project")
         fields = self.connections.runtime_fields(provider, connection.name)
         if fields is None:
-            raise WorkspaceError(f"The {provider_label} connection is unavailable")
+            raise DeveloperConnectionUnusable(f"The {provider_label} connection is unavailable")
         if fields.get("status") == "needs_reconnect":
-            raise WorkspaceError(f"Reconnect {provider_label} before using this project source")
+            raise DeveloperConnectionUnusable(f"Reconnect {provider_label} before using this project source")
         return connection, fields
 
     def _read_github(
@@ -813,7 +826,9 @@ class DeveloperIntegrationService:
         except httpx.HTTPError as exc:
             raise WorkspaceError("The connected developer tool is currently unavailable") from exc
         if response.status_code in {401, 403}:
-            raise WorkspaceError("This connection has expired or lacks permission for that resource")
+            raise DeveloperAccessRefused(
+                "This connection has expired or lacks permission for that resource", response=response,
+            )
         if response.status_code in {404, 410}:
             raise DeveloperItemNotFound("The linked developer resource is unavailable or no longer accessible")
         if response.status_code == 422:
@@ -848,7 +863,7 @@ class DeveloperIntegrationService:
             value = fields.get(name)
             if isinstance(value, str) and value:
                 return value
-        raise WorkspaceError("This connection is missing its authentication credential; reconnect it")
+        raise DeveloperConnectionUnusable("This connection is missing its authentication credential; reconnect it")
 
     def _github_credentials(self, fields: dict[str, Any]) -> tuple[str, str, str]:
         base = github_base_url(fields=fields)
