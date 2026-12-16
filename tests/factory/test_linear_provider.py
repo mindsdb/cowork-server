@@ -9,6 +9,7 @@ import pytest
 from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject, ProjectConnection
 from cowork.factory import linear_provider
+from cowork.factory.connector_reads import LINEAR_CONNECTION_UNUSABLE
 from cowork.factory.linear_contracts import LinearRefusal, LinearUpdateInput
 from cowork.factory.work_item_contracts import SourceLink
 
@@ -272,6 +273,15 @@ def test_other_team_and_ambiguous_patch_never_write(provider_for):
     with pytest.raises(LinearRefusal, match="invalid_argument"):
         provider.preview(LinearUpdateInput(issue="ENG-1", description_patch={"old": "One", "new": "Two"}))
     assert remote.posts == []
+
+
+@pytest.mark.parametrize("credentials", [None, {"access_token": "expired", "status": "needs_reconnect"}])
+def test_a_gone_or_expired_account_refuses_the_card_reads_without_a_request(provider_for, credentials):
+    provider, _ = provider_for(credentials, "no request expected")
+    for read in (provider.team_name, lambda: provider.preview(LinearUpdateInput(issue="ENG-1", status="Done"))):
+        with pytest.raises(LinearRefusal) as error:
+            read()
+        assert str(error.value) == LINEAR_CONNECTION_UNUSABLE
 
 
 def test_revoked_credential_reports_the_provider_message(provider_for):

@@ -12,12 +12,14 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.coding.integrations import DeveloperConnectionUnusable, DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject
 from cowork.coding.work_discovery import ProjectSourceOutOfScope, linear_issue_link
 from cowork.coding.workspace import WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory.connector_reads import _PROVIDER_ERRORS, linear_issue_team, linear_team_refusal
+from cowork.factory.connector_reads import (
+    _PROVIDER_ERRORS, LINEAR_CONNECTION_UNUSABLE, linear_issue_team, linear_team_refusal,
+)
 from cowork.factory.linear_contracts import (
     LinearChange, LinearRefusal, LinearRelationChange, LinearTextChange, LinearUpdateInput, RelationEdit, canonical_ref,
 )
@@ -143,6 +145,10 @@ class UpdatePreview:
     description_digest: str | None
 
 
+class LinearConnectionUnusable(LinearRefusal):
+    """The Project's Linear account is gone from Cowork or needs reconnecting."""
+
+
 class LinearProvider:
     def __init__(self, project: CodeProject, connection: str, team: str, sources: list[SourceLink]):
         self.project = project
@@ -164,15 +170,17 @@ class LinearProvider:
             )
         except ProjectSourceOutOfScope:
             raise LinearRefusal("out_of_scope") from None
+        except DeveloperConnectionUnusable:
+            raise LinearConnectionUnusable(LINEAR_CONNECTION_UNUSABLE) from None
         except (WorkspaceError, ValueError) as exc:
             raise LinearRefusal(f"linear_failed: {exc}") from None
 
     def _find(self, ref: str) -> _Issue | None:
         ref = canonical_ref(ref)
-        issue_team = linear_issue_team(ref)
+        issue_team = linear_issue_team(identifier=ref)
         if issue_team is not None:
             if issue_team != self.team:
-                raise LinearRefusal(linear_team_refusal(self.team))
+                raise LinearRefusal(linear_team_refusal(team=self.team))
             match = {"number": {"eq": int(ref.rsplit("-", 1)[1])}}
         else:
             try:
@@ -232,6 +240,9 @@ class LinearProvider:
         """The team's name for the card, or None when Linear doesn't give it, since the key names the team too."""
         try:
             return self._team().name
+        except LinearConnectionUnusable:
+            # The card would open on an account that can't make the write.
+            raise
         except (LinearRefusal, *_PROVIDER_ERRORS):
             return None
 

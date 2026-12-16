@@ -13,7 +13,8 @@ from cowork.factory import handoff_answers, linear_provider, linear_writes
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
 from cowork.factory.ask_records import Ask, Proposal
-from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING
+from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_CONNECTION_UNUSABLE, LINEAR_TEAM_MISSING
 from cowork.factory.contract import LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearTextChange, LinearUpdateInput
@@ -25,6 +26,7 @@ from cowork.factory.work_item_contracts import SourceLink, WorkItemPatch
 from cowork.factory.work_items import get_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
+from cowork.services.connectors.connections import ConnectionsService
 from tests.factory import test_factory_mcp as mcp
 from tests.factory.draft_pr_world import BRIDGE
 from tests.factory.test_handoffs import asks, running
@@ -136,8 +138,8 @@ def call(scope, sid, args, n=1):
 @pytest.mark.parametrize("accounts,team,issue,refusal", [
     ([], None, None, LINEAR_CONNECTION_MISSING),
     ([], None, "ENG-1", LINEAR_CONNECTION_MISSING),
-    (["team"], None, None, "out_of_scope"),
-    (["team"], None, "ENG-1", "out_of_scope"),
+    (["team"], None, None, LINEAR_TEAM_MISSING),
+    (["team"], None, "ENG-1", LINEAR_TEAM_MISSING),
     (["team", "other"], None, None, "connection_ambiguous"),
     (["team", "other"], None, "ENG-1", "connection_ambiguous"),
     (["team"], "ENG", "OPS-1", "out_of_scope: This project's Linear team is ENG."),
@@ -157,6 +159,25 @@ async def test_mcp_linear_write_refusals_precede_approval_and_provider_calls(
         pytest.fail("A refused Linear write contacted the provider")
 
     monkeypatch.setattr(linear_provider.LinearProvider, "_query", unexpected_request)
+    await _refused_before_approval(caller, scope, sid, monkeypatch, issue=issue, refusal=refusal)
+
+
+@pytest.mark.parametrize("fields", [None, {"access_token": "expired", "status": "needs_reconnect"}])
+@pytest.mark.parametrize("issue", [None, "ENG-1"])
+async def test_mcp_linear_write_on_a_gone_or_expired_account_refuses_before_approval(
+    caller, factory_work_item_project, monkeypatch, fields, issue,
+):
+    item, scope, sid = await signed(caller, factory_work_item_project)
+    if issue:
+        with write_transaction(db_uri=scope.db_uri) as db:
+            db.get(FactoryWorkItemRow, item.id).sources = [FakeLinear.issue(issue).model_dump(mode="json")]
+    monkeypatch.setattr(ConnectionsService, "runtime_fields", lambda self, engine, name: fields)
+    monkeypatch.setattr(DeveloperIntegrationService, "_request",
+                        lambda *args, **kwargs: pytest.fail("A refused Linear write contacted the provider"))
+    await _refused_before_approval(caller, scope, sid, monkeypatch, issue=issue, refusal=LINEAR_CONNECTION_UNUSABLE)
+
+
+async def _refused_before_approval(caller, scope, sid, monkeypatch, *, issue, refusal):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, scope.user_id)
     token = capability_tokens.mint(purpose="mcp", session_id=sid, scope=scope)
     client = caller[2]

@@ -21,7 +21,7 @@ from cowork.factory.ask_broker import (
     HOLD_LOST, get_ask_broker, record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction,
 )
 from cowork.factory.ask_records import Ask, Grant, ask_from_row
-from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING
+from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_TEAM_MISSING
 from cowork.factory.contract import (
     ASK_USER_TIMEOUT_SECONDS, DIALOG_PROMPT_GRACE_SECONDS, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL,
 )
@@ -81,7 +81,7 @@ def _connection(*, db: Session, project_id: str) -> tuple[CodeProject, str, str]
     if not names:
         raise LinearRefusal(LINEAR_CONNECTION_MISSING)
     if not team:
-        raise LinearRefusal("out_of_scope")
+        raise LinearRefusal(LINEAR_TEAM_MISSING)
     return project, names.pop(), team
 
 

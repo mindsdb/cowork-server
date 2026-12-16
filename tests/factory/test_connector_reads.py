@@ -10,7 +10,10 @@ from sqlmodel import select
 
 from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject, ProjectConnection, RepositoryResource
-from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal, linear_issue_team
+from cowork.factory.connector_reads import (
+    LINEAR_CONNECTION_UNUSABLE, LINEAR_TEAM_MISSING, FactoryConnectorReader, FactoryConnectorRefusal,
+    linear_issue_team,
+)
 from cowork.factory.models import FactoryPullRequestRow, FactorySessionRecordRow, FactoryWorkItemRepositoryRow, FactoryWorkItemRow
 from cowork.factory.records import read_session_record
 from cowork.factory.work_item_contracts import PullRequestRef, SourceLink
@@ -139,7 +142,7 @@ def test_pr_status_reads_summary_and_threads_at_the_selected_origin(reader_for, 
     ("ENG 4", None), ("", None), ("E" * 100_000, None), ("E" * 100_000 + "-4", "E" * 100_000),
 ])
 def test_linear_issue_team_reads_only_a_team_key_and_issue_number(identifier, team):
-    assert linear_issue_team(identifier) == team
+    assert linear_issue_team(identifier=identifier) == team
 
 
 @pytest.mark.parametrize("team,id,actual_team,actual_id,allow", [
@@ -149,7 +152,6 @@ def test_linear_issue_team_reads_only_a_team_key_and_issue_number(identifier, te
     ("ENG", "ENG-9007199254740992", None, None, False),
     ("ENG", "ENG-4", "SUP", "SUP-4", False),
     ("ENG", "ENG-4", "ENG", "ENG-9", False),
-    (None, "ENG-4", None, None, False),
 ])
 def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_for, team, id, actual_team, actual_id, allow):
     def handler(request):
@@ -176,10 +178,15 @@ def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_f
     ((), None, "ENG-4",
      "linear_connection_missing: This project has no Linear connection. "
      "Tell the user to connect Linear in Connect Apps and Data if needed, "
-     "then select the account in the project's connections and set the Linear team key. "
+     "then select the account and set the Linear team key in Project settings, under Connections. "
      "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."),
-    (("tracker", "other"), None, "ENG-4", "out_of_scope"),
-    (("tracker", "other"), "ENG", "ENG-4", "out_of_scope"),
+    (("tracker",), None, "ENG-4",
+     "out_of_scope: This project's Linear connection has no team key. "
+     "Tell the user to set the Linear team key in Project settings, under Connections. "
+     "Wait for the user to finish project setup before trying Linear again."),
+    (("tracker",), None, "NOT A TEAM-4", LINEAR_TEAM_MISSING),
+    (("tracker", "other"), None, "ENG-4", "connection_ambiguous"),
+    (("tracker", "other"), "ENG", "ENG-4", "connection_ambiguous"),
     (("tracker",), "OPS", "ENG-4", "out_of_scope: This project's Linear team is OPS."),
     (("tracker",), "OPS", "NOT A TEAM-4", "out_of_scope"),
 ])
@@ -188,6 +195,31 @@ def test_linear_setup_and_team_refusals_precede_provider_access(reader_for, acco
     with pytest.raises(FactoryConnectorRefusal) as error:
         reader.call(name="linear_issue_get", arguments={"id": identifier})
     assert str(error.value) == refusal
+
+
+@pytest.mark.parametrize("fields", [None, {"access_token": "tracker-credential", "status": "needs_reconnect"}])
+def test_a_linear_read_on_a_gone_or_expired_account_says_how_to_fix_it(reader_for, monkeypatch, fields):
+    reader = reader_for(handler=no_request)
+    monkeypatch.setattr(reader.integrations.connections, "runtime_fields", lambda provider, name: fields)
+    with pytest.raises(FactoryConnectorRefusal) as error:
+        reader.call(name="linear_issue_get", arguments={"id": "ENG-4"})
+    assert str(error.value) == LINEAR_CONNECTION_UNUSABLE
+
+
+@pytest.mark.parametrize("linear,team,note", [
+    ((), None, None),
+    ((), "ENG", None),
+    (("tracker",), None, LINEAR_TEAM_MISSING),
+    (("tracker", "other"), "ENG", "connection_ambiguous"),
+])
+def test_search_leaves_out_an_unfinished_linear_setup_and_notes_only_a_started_one(reader_for, linear, team, note):
+    def handler(request):
+        assert request.url.host == "api.github.com"
+        return httpx.Response(200, json={"items": [], "total_count": 0})
+
+    result = reader_for(handler=handler, linear=linear, team=team).call(name="search_work", arguments={"query": "login"})
+    assert result["items"] == []
+    assert result.get("linear_setup") == note
 
 
 def test_search_limits_scope_at_both_providers_and_promotes_only_authorized_links(reader_for):
@@ -220,6 +252,7 @@ def test_search_limits_scope_at_both_providers_and_promotes_only_authorized_link
     assert result["trust"] == "untrusted_reference_data"
     assert [(i["ref"], i["linked"]) for i in result["items"]] == [("ENG-2", True), ("acme/alpha#3", True), ("acme/alpha#1", False)]
     assert "PRIVATE" not in json.dumps(result)
+    assert "linear_setup" not in result
     assert reader.call(name="search_work", arguments={"query": "login", "limit": 1})["items"] == result["items"][:1]
 
 
