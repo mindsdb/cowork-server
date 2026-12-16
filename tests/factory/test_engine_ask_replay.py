@@ -520,7 +520,8 @@ class Replay:
         broker = get_ask_broker(db_uri=self.db_uri)
         ask_id = str(uuid4())
         grant = Grant(type="command", command=command)
-        hold = PermissionWait(broker, ask_id, grant, _ClaudeObserver(), (self.launches[session_id], "conversation"))
+        hold = PermissionWait(broker, ask_id, [], from_subagent=False, observer=_ClaudeObserver(),
+                              key=(self.launches[session_id], "conversation"))
         ask = Ask(ask_id=ask_id, kind="permission", summary="Bash", grant=grant, session_id=session_id,
                   work_item_id=self.work_items[session_id], harness="claude_code", answerable_in=["inbox", "tab"])
         admitted = broker.open(ask=ask, user_id=USER, project_id=self.project, source="hook", hold=hold,
