@@ -1,4 +1,5 @@
-"""Two of the person's Factory settings on Settings › Factory › Work, kept in the sidecar's user settings.
+"""The person's Factory settings kept in the sidecar's user settings: two on Settings › Factory › Work, and the
+remembered "Ask in the Inbox for this agent" for Claude Code.
 
 "Suggest each agent's picks" is on until the person turns it off. With it on, a hand-off's next-agent ask opens on
 the picks the agent that hands off suggests, and a plan ask on the effort and Ultracode the plan suggests
@@ -8,6 +9,10 @@ none and a start records none (``cowork.factory.coordinator_suggestions``).
 
 "Mode for new work items" is Manual until the person picks Auto. A work item started with no kind of work starts
 in it (``cowork.factory.kind_of_work.starting_mode``).
+
+"Ask in the Inbox for this agent" is on for Claude Code until the person turns it off on a start card. Each Claude
+Code start card, and the Start box, read it, so a click on one card holds for every later Claude Code agent. Its own
+route stores it alone, so a save of the Work settings never writes back a value a card changed meanwhile.
 
 Each is set only from the window: the Work routes (``cowork.factory.work_settings_routes``) and the settings
 routes that write any user setting (``cowork.api.v1.endpoints.settings``) both take the window's proof, so an
@@ -24,6 +29,7 @@ from cowork.services.settings import unit_setting_service
 
 SUGGEST_PICKS_SETTING = "factory_suggest_picks"
 NEW_WORK_ITEM_MODE_SETTING = "factory_new_work_item_mode"
+CLAUDE_ASK_FIRST_SETTING = "factory_claude_ask_first"
 
 
 class FactoryWorkSettings(BaseModel):
@@ -59,3 +65,25 @@ def write_work_settings(session: ScopedSession, *, settings: FactoryWorkSettings
 def work_settings_in_transaction(*, session: Session) -> FactoryWorkSettings:
     """The person's two settings, read in the caller's Factory transaction."""
     return read_work_settings(ScopedSession(session, LOCAL_SCOPE))
+
+
+class FactoryClaudeAskFirst(BaseModel):
+    """The body and answer of the remembered "Ask in the Inbox for this agent" routes. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    on: bool
+
+
+def read_claude_ask_first(session: ScopedSession) -> FactoryClaudeAskFirst:
+    """On when nothing is stored. Reads this row alone, as ``read_work_settings`` reads its own."""
+    stored = UserSettings.model_validate({
+        CLAUDE_ASK_FIRST_SETTING: unit_setting_service(session).get_setting(CLAUDE_ASK_FIRST_SETTING).value,
+    })
+    return FactoryClaudeAskFirst(on=stored.factory_claude_ask_first)
+
+
+def write_claude_ask_first(session: ScopedSession, *, setting: FactoryClaudeAskFirst) -> FactoryClaudeAskFirst:
+    unit_setting_service(session).save_all({CLAUDE_ASK_FIRST_SETTING: str(setting.on)})
+    return read_claude_ask_first(session)
