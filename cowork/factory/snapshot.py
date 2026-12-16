@@ -52,7 +52,9 @@ from cowork.factory.handoffs import (
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow,
+)
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
@@ -66,7 +68,7 @@ from cowork.factory.session_rows import agents_row_name, read_session_rows
 from cowork.factory.session_state import SessionRow
 from cowork.factory.sign_off_line import lines_on_their_way
 from cowork.factory.suggested_picks import read_anton_on_mindshub
-from cowork.factory.work_item_contracts import PR_FIX, FlowAgent, WorkItem, WorkKind
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, PR_FIX, FlowAgent, WorkItem, WorkKind
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
@@ -645,14 +647,27 @@ def _start_sign_off(*, session: Session, item: WorkItem) -> StartSignOff | None:
     )
 
 
+def handoffs_under_way(*, session: Session, owner_user_id: str) -> set[str]:
+    """The owner's open work items with a hand-off on its way to an agent (``SnapshotWorkItem.handoff_under_way``): a
+    Start whose launch hasn't used its go yet, or a Sign off whose line hasn't started the agent's next turn yet. The
+    side bar and ⌘K search both read it."""
+    items = starts_on_their_way(session=session, owner_user_id=owner_user_id) | lines_on_their_way(
+        db=session, owner=owner_user_id)
+    if not items:
+        return items
+    closed = session.exec(select(FactoryWorkItemRow.id).where(
+        col(FactoryWorkItemRow.id).in_(items), col(FactoryWorkItemRow.state).in_(CLOSED_WORK_ITEM_STATES),
+    )).all()
+    return items - set(closed)
+
+
 def _work_items(*, session: Session, owner_user_id: str | None) -> list[SnapshotWorkItem]:
     if owner_user_id is None:
         return []
     changed = _changed_seqs(session=session, owner_user_id=owner_user_id)
     items = read_owner_work_items(session=session, owner_user_id=owner_user_id)
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
-    under_way = (starts_on_their_way(session=session, owner_user_id=owner_user_id)
-                 | lines_on_their_way(db=session, owner=owner_user_id))
+    under_way = handoffs_under_way(session=session, owner_user_id=owner_user_id)
     return [
         SnapshotWorkItem(
             **item.model_dump(), changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
@@ -660,7 +675,7 @@ def _work_items(*, session: Session, owner_user_id: str | None) -> list[Snapshot
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
             start_sign_off=_start_sign_off(session=session, item=item),
-            handoff_under_way=item.id in under_way and item.state in ("draft", "in_progress"),
+            handoff_under_way=item.id in under_way,
         )
         for item in items
     ]
