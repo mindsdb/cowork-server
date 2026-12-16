@@ -53,13 +53,13 @@ def _app_head() -> str:
 #: A project's own Library folder's revision, on a branch of its own above the resume preview's ``a6e9c78b1510``.
 LIBRARY_FOLDER_REVISION = "bd938e5909bb"
 #: FACTORY.md's rollback of a project's own Library folder alone: the branch that holds its revision
-#: ``bd938e5909bb``, the joins ``7a86acf07a58`` and ``e325783e7cd2`` above it included, down to its parent, the
-#: resume preview's ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings too, and
-#: ``bd938e5909bb@-1`` is an ambiguous walk, since the joins above it have two parents.
+#: ``bd938e5909bb``, the joins ``7a86acf07a58``, ``e325783e7cd2`` and ``977e2f33a454`` above it included, down to
+#: its parent, the resume preview's ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's
+#: siblings too, and ``bd938e5909bb@-1`` is an ambiguous walk, since the joins above it have two parents.
 LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
-#: The heads that rollback leaves, sorted: the base's own, the join ``56c8dfc6713b`` and the tray reopen's
-#: ``7c3f82a8683d``, which the preceding sidecar starts on.
-LIBRARY_FOLDER_ROLLBACK_HEADS = ("56c8dfc6713b", "7c3f82a8683d")
+#: The heads that rollback leaves, sorted: the base's own, the coordinator suggestions join ``33340991466e``, which
+#: the preceding sidecar starts on.
+LIBRARY_FOLDER_ROLLBACK_HEADS = ("33340991466e",)
 
 
 def _factory_heads() -> tuple[str, ...]:
