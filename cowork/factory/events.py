@@ -464,9 +464,10 @@ class AskSentData(EventData):
 
 
 class AskReturnedData(EventData):
-    """A sent answer the agent never applied, such as a Claude Code allow, or a Codex tab answer whose hold the sidecar
-    lost: its Terminal still shows the prompt, so the agent waits again. A part's hook or call that waits on the
-    sub-issues' card, which Cowork opened ahead of it (``linear_writes._part_ask``), says so the same way."""
+    """A sent answer the agent hasn't applied, such as a Claude Code allow that another hook still holds, or a Codex
+    tab answer whose hold the sidecar lost: its Terminal still shows the prompt, so the agent waits again. A part's hook
+    or call that waits on the sub-issues' card, which Cowork opened ahead of it (``linear_writes._part_ask``), says so
+    the same way."""
 
     ask_id: str
     opened_seq: int | None = Field(default=None, gt=0)
