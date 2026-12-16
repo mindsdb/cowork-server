@@ -304,6 +304,18 @@ def _event_schema(logger, method_name, event_dict):
             type(value) is float and isfinite(value)
         ):
             payload[field] = value
+    # This event carries aggregate counts only. Keep these names private to its producer and reject
+    # arbitrary strings, mixed lists and provider payloads, including on a malformed log record.
+    if record.name == "cowork.factory.mindshub_reads" and payload.get("event") == "factory_anton_usage_comparison":
+        for key in ("local_requests", "gateway_requests", "included_requests", "unpriced_requests", "unknown_local"):
+            value = getattr(record, key, None)
+            if type(value) is int and value >= 0:
+                payload[key] = value
+        for key in ("local_tokens", "gateway_paid_tokens"):
+            value = getattr(record, key, None)
+            if (isinstance(value, (list, tuple)) and len(value) == 4
+                    and all(type(count) is int and count >= 0 for count in value)):
+                payload[key] = list(value)
     # Turns already have a server-generated request ID in the response protocol.
     # Keep it separately when an HTTP request also supplies a correlation ID.
     correlation = context.get("request_id")

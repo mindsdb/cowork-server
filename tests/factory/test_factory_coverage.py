@@ -72,13 +72,13 @@ def _turn_row(*, store, session_id: str, index: int, source: str = "hook", compl
 
 
 def _request_row(*, store, session_id: str, request_id: str, turn: int, maker: str = "session",
-                 usd: int | None = 100, reason: str | None = None) -> None:
+                 usd: int | None = 100, reason: str | None = None, payer: str | None = None) -> None:
     with write_transaction(db_uri=store.db_uri) as session:
         session.add(FactoryRequestRecordRow(
             session_id=session_id, conversation_index=1, turn_index=turn, schema_version=1, request_id=request_id,
             attempt_key=0, maker=maker, model="some-model", began_at=START, status="ok",
             tokens=Tokens(output=1).model_dump(), search_calls=0, source="otel", working_seconds=1, usd_list=usd,
-            price_source="unpriced" if usd is None else "mindshub_catalog", unpriced_reason=reason,
+            price_source="unpriced" if usd is None else "mindshub_catalog", unpriced_reason=reason, payer=payer,
         ))
 
 
@@ -326,16 +326,18 @@ def test_the_groups_count_incomplete_turns_apart_and_requests_by_maker_price_and
         _request_row(store=store, session_id="engine", request_id=f"e{index}", turn=index, usd=None, reason="no_row")
     _launch(store=store, project=project, session_id="anton", harness="anton")
     _turn_row(store=store, session_id="anton", index=0, source="anton")
-    _request_row(store=store, session_id="anton", request_id="x", turn=0)
-    _request_row(store=store, session_id="anton", request_id="y", turn=0)
+    _request_row(store=store, session_id="anton", request_id="x", turn=0, payer="mindshub")
+    _request_row(store=store, session_id="anton", request_id="y", turn=0, payer="provider_key",
+                 usd=None, reason="usage_unknown")
+    _request_row(store=store, session_id="anton", request_id="legacy", turn=0)
 
     coverage = _coverage(store)
 
     assert coverage.groups == [
         CoverageGroup(
             agent="anton", launch_path="anton", user_id=OWNER, source="anton", turns=1, turns_with_requests=1,
-            incomplete_turns=0, requests_by_maker={"session": 2}, priced_requests=2,
-            anton_requests_by_payer={"mindshub": 2},
+            incomplete_turns=0, requests_by_maker={"session": 3}, priced_requests=2,
+            unpriced_requests_by_reason={}, anton_requests_by_payer={"mindshub": 1},
         ),
         CoverageGroup(
             agent="claude_code", launch_path="claude_own_login", harness_version="2.1.322", user_id=OWNER,

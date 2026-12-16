@@ -1,8 +1,8 @@
 """join bd938e5909bb and factory-m0
 
-Revision ID: 7777c38fc59a
-Revises: bd938e5909bb, 9bf248d8e84c
-Create Date: 2026-12-15 20:45:00.000000
+Revision ID: 7a86acf07a58
+Revises: bd938e5909bb, 56c8dfc6713b
+Create Date: 2026-12-15 21:00:00.000000
 
 """
 from typing import Sequence, Union
@@ -12,8 +12,8 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision: str = '7777c38fc59a'
-down_revision: Union[str, Sequence[str], None] = ('bd938e5909bb', '9bf248d8e84c')
+revision: str = '7a86acf07a58'
+down_revision: Union[str, Sequence[str], None] = ('bd938e5909bb', '56c8dfc6713b')
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
