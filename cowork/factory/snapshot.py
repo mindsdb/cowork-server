@@ -48,7 +48,7 @@ from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
-    approved_start_draft, current_flow_session, linear_ticket_pending, takes_linear_ticket,
+    approved_start_draft, current_flow_session, linear_ticket_pending, starts_on_their_way, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
@@ -64,6 +64,7 @@ from cowork.factory.schemas import (
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
 from cowork.factory.session_state import SessionRow
+from cowork.factory.sign_off_line import lines_on_their_way
 from cowork.factory.suggested_picks import read_anton_on_mindshub
 from cowork.factory.work_item_contracts import PR_FIX, FlowAgent, WorkItem, WorkKind
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
@@ -650,6 +651,8 @@ def _work_items(*, session: Session, owner_user_id: str | None) -> list[Snapshot
     changed = _changed_seqs(session=session, owner_user_id=owner_user_id)
     items = read_owner_work_items(session=session, owner_user_id=owner_user_id)
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
+    under_way = (starts_on_their_way(session=session, owner_user_id=owner_user_id)
+                 | lines_on_their_way(db=session, owner=owner_user_id))
     return [
         SnapshotWorkItem(
             **item.model_dump(), changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
@@ -657,6 +660,7 @@ def _work_items(*, session: Session, owner_user_id: str | None) -> list[Snapshot
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
             start_sign_off=_start_sign_off(session=session, item=item),
+            handoff_under_way=item.id in under_way and item.state in ("draft", "in_progress"),
         )
         for item in items
     ]
