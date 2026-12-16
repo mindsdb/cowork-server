@@ -21,6 +21,9 @@ What the agent's code reaches under it (measured for ENG-4907):
   build's first launch can't read the home that build then creates;
 - read and write the session's project, and a private folder in Cowork's home
   for its temp files and package caches;
+- on macOS, read and write the folders of other projects the person added
+  to the chat as working folders, except the ``.anton``, ``conversations``
+  and ``skills`` folders inside them (``usable_project_grants``);
 - read the turn's skills and attachments, and this server's own runtime: its
   interpreter's prefix and base, and the uv anton installs with. On a non-prod
   build that runtime sits in the build's home, which an account switch moves
@@ -33,17 +36,21 @@ backends and the browser checks keep working.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from cowork.common.logger import get_logger
 from cowork.common.paths import cowork_home
 from cowork.common.settings.app_settings import get_app_settings
 
 if TYPE_CHECKING:
     from anton.core.backends.seatbelt import SeatbeltSandbox
+
+logger = get_logger(__name__)
 
 #: The folder under Cowork's home that holds the sandboxed code's temp files
 #: and package caches.
@@ -123,8 +130,50 @@ def _runtime_dirs() -> list[Path]:
     return [path for path in dict.fromkeys(Path(os.path.realpath(d)) for d in dirs) if path.is_dir()]
 
 
+def takes_project_grants() -> bool:
+    """Whether this server's sandbox can grant another project's folder.
+
+    Only the macOS sandbox does, and only in an anton whose ``SeatbeltSandbox``
+    takes ``project_grants``.
+    """
+    if sys.platform != "darwin" or not desktop_sandbox_on():
+        return False
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    return "project_grants" in {field.name for field in dataclasses.fields(SeatbeltSandbox)}
+
+
+def usable_project_grants(*, project_dir: Path, grants: Iterable[str]) -> list[str]:
+    """The ``grants`` the macOS sandbox accepts for a session in ``project_dir``, as given.
+
+    Each one it refuses (one that holds a denied root, the project or the
+    private folder) is left out with a log line, so the turn still runs.
+    Empty where ``takes_project_grants`` is False.
+    """
+    grants = list(grants)
+    if not grants or not takes_project_grants():
+        return []
+    from anton.core.backends.seatbelt import SeatbeltSandbox
+
+    home = cowork_home()
+    denied = tuple(_denied_roots(home))
+    kept = []
+    for grant in grants:
+        try:
+            SeatbeltSandbox(
+                project_dir=project_dir, private_dir=home / PRIVATE_DIR_NAME, denied_roots=denied,
+                project_grants=(Path(grant),),
+            )
+        except ValueError as error:
+            logger.warning("Working folder %s is not granted to the sandbox this turn: %s", grant, error)
+            continue
+        kept.append(grant)
+    return kept
+
+
 def build_seatbelt_sandbox(
-    *, project_dir: Path, read_only_dirs: Iterable[Path] = (), attachment_dirs: Iterable[Path] = ()
+    *, project_dir: Path, read_only_dirs: Iterable[Path] = (), attachment_dirs: Iterable[Path] = (),
+    project_grants: Iterable[str] = (),
 ) -> SeatbeltSandbox | None:
     """The sandbox one session's agent code runs under, or None when it is off.
 
@@ -133,8 +182,11 @@ def build_seatbelt_sandbox(
     ``project_dir`` is the session's working folder: the conversation's
     project, or a probe's own folder. ``read_only_dirs`` are the turn's
     skills; ``attachment_dirs`` the folders of its attachments, the only grant
-    anton's tools may take a file in from (``admits_attachment``). Raises ValueError when a grant would hold a denied root,
-    such as a project at the home folder itself.
+    anton's tools may take a file in from (``admits_attachment``).
+    ``project_grants`` are other projects' folders, already passed through
+    ``usable_project_grants``; given to the sandbox only when there are some.
+    Raises ValueError when a grant would hold a denied root, such as a project
+    at the home folder itself.
     """
     if not desktop_sandbox_on():
         return None
@@ -153,12 +205,14 @@ def build_seatbelt_sandbox(
     read_only = [Path(path) for path in read_only_dirs if Path(path).is_dir()]
     read_only += _runtime_dirs()
     attachments = [Path(path) for path in attachment_dirs if Path(path).is_dir()]
+    grants = tuple(Path(path) for path in project_grants)
     return Sandbox(
         project_dir=project_dir,
         private_dir=private,
         denied_roots=tuple(denied),
         read_only_dirs=tuple(read_only),
         attachment_dirs=tuple(attachments),
+        **({"project_grants": grants} if grants else {}),
     )
 
 

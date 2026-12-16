@@ -155,6 +155,24 @@ def resolve_folder(raw_path: str, project_path: str | None, project_paths: Itera
     path. Raises `FolderRefused` with the user-facing reason otherwise. Reads
     the filesystem; writes nothing.
     """
+    return _resolve(raw_path, project_path, project_paths)[0]
+
+
+def is_project_folder(raw_path: str, project_path: str | None, project_paths: Iterable[str] = ()) -> bool:
+    """Whether `raw_path` is accepted as another project's folder, or one inside it.
+
+    The desktop sandbox grants such a folder read and write; any other working
+    folder stays as the platform's sandbox leaves it. Same inputs as
+    `resolve_folder`; False for a refused folder.
+    """
+    try:
+        return _resolve(raw_path, project_path, project_paths)[1]
+    except FolderRefused:
+        return False
+
+
+def _resolve(raw_path: str, project_path: str | None, project_paths: Iterable[str]) -> tuple[Path, bool]:
+    """`resolve_folder`'s folder, and whether it was accepted as another project's folder."""
     reason = _unavailable_reason()
     if reason is not None:
         raise FolderRefused(reason)
@@ -176,14 +194,14 @@ def resolve_folder(raw_path: str, project_path: str | None, project_paths: Itera
             reason = _project_folder_refusal(candidate, project, own, projects)
             if reason is not None:
                 raise FolderRefused(reason)
-            return resolved
+            return resolved, True
     if any(_overlaps(candidate, root) for root in _store_roots()):
         raise FolderRefused(_APP_DATA)
     if project_path:
         project = _comparable_location(project_path)
         if candidate == project or project in candidate.parents:
             raise FolderRefused(_IN_PROJECT)
-    return resolved
+    return resolved, False
 
 
 def folder_refusal(raw_path: str, project_path: str | None, project_paths: Iterable[str] = ()) -> str | None:

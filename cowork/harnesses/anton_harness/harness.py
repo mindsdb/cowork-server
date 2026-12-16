@@ -15,7 +15,12 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
-from cowork.desktop_sandbox import build_seatbelt_sandbox, desktop_sandbox_on
+from cowork.desktop_sandbox import (
+    build_seatbelt_sandbox,
+    desktop_sandbox_on,
+    takes_project_grants,
+    usable_project_grants,
+)
 from cowork.code_sandbox import (
     build_cell_sandbox,
     code_sandbox_on,
@@ -57,7 +62,7 @@ from cowork.harnesses.anton_harness.scratchpad_cell_replay import SCRATCHPAD_REP
 from cowork.harnesses.anton_harness.settings import AntonHarnessSettings
 from cowork.services.connectors.connections import service
 from cowork.services.connectors.notion_pages import describe_project_pages
-from cowork.services.conversation_folders import ConversationFolderService, folder_refusal
+from cowork.services.conversation_folders import ConversationFolderService, folder_refusal, is_project_folder
 from cowork.services.conversations import read_earlier_answers
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.user_progress import desktop_plan, user_progress
@@ -1253,12 +1258,36 @@ def _stored_folder_paths(session: ScopedSession, *, conversation_id: UUID) -> tu
 _FOLDER_CHECK_TIMEOUT_S = 5.0
 
 
-def _usable_folder_paths(paths: list[str], project_path: str | None, project_paths: Iterable[str] = ()) -> list[str]:
-    """The stored folder paths that still pass the working-folder rules. Touches the filesystem."""
-    return [path for path in paths if folder_refusal(path, project_path, project_paths) is None]
+@dataclass(frozen=True)
+class _TurnFolders:
+    """A turn's usable working folders, and those of them that are other projects' folders."""
+
+    paths: list[str]
+    project_folders: list[str]
 
 
-async def _working_folder_paths(conversation, channel_context: ChannelContext | None) -> list[str]:
+_NO_FOLDERS = _TurnFolders(paths=[], project_folders=[])
+
+
+def _usable_folders(paths: list[str], project_path: str | None, project_paths: Iterable[str] = ()) -> _TurnFolders:
+    """The stored folder paths that still pass the working-folder rules. Touches the filesystem.
+
+    Checked every turn: a project folder that has come to hold another
+    project since it was added is left out, with a log line.
+    """
+    project_paths = list(project_paths)
+    usable = []
+    for path in paths:
+        reason = folder_refusal(path, project_path, project_paths)
+        if reason is None:
+            usable.append(path)
+        else:
+            logger.info("Working folder %s is not offered this turn: %s", path, reason)
+    project_folders = [path for path in usable if is_project_folder(path, project_path, project_paths)]
+    return _TurnFolders(paths=usable, project_folders=project_folders)
+
+
+async def _working_folder_paths(conversation, channel_context: ChannelContext | None) -> _TurnFolders:
     """The chat's working folders the agent may use this turn, as absolute paths.
 
     Read in a database unit of its own, since the harness gets the conversation
@@ -1269,11 +1298,11 @@ async def _working_folder_paths(conversation, channel_context: ChannelContext | 
     connection that runs out is the turn's failure, so it propagates.
     """
     if channel_context is not None:
-        return []
+        return _NO_FOLDERS
     try:
         scope = _units_scope()
         if scope.org_mode:
-            return []
+            return _NO_FOLDERS
         paths, project_paths = await run_db(
             partial(_stored_folder_paths, conversation_id=conversation.id), scope=scope,
         )
@@ -1281,7 +1310,7 @@ async def _working_folder_paths(conversation, channel_context: ChannelContext | 
         # Each check stats the folder, which can hang on a network share that stopped
         # answering; a timeout offers no folders, through the handler below.
         return await asyncio.wait_for(
-            asyncio.to_thread(_usable_folder_paths, paths, project_path, project_paths),
+            asyncio.to_thread(_usable_folders, paths, project_path, project_paths),
             timeout=_FOLDER_CHECK_TIMEOUT_S,
         )
     except PoolTimeoutError:
@@ -1292,7 +1321,7 @@ async def _working_folder_paths(conversation, channel_context: ChannelContext | 
             getattr(conversation, "id", "<unknown>"),
             exc_info=True,
         )
-        return []
+        return _NO_FOLDERS
 
 
 def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
@@ -1325,7 +1354,8 @@ _DESKTOP_SANDBOX_REACH = {
 }
 
 # How working folders read under the desktop sandbox: neither platform grants
-# them, so a Mac reads them like any other file and Windows not at all.
+# them, so a Mac reads them like any other file and Windows not at all. Another
+# project's folder is the exception on a Mac (_PROJECT_FOLDERS_ACCESS).
 _WORKING_FOLDERS_ACCESS = {
     None: "\nYou may read and write files in them through the scratchpad, using these absolute paths.",
     "darwin": (
@@ -1339,28 +1369,54 @@ _WORKING_FOLDERS_ACCESS = {
 }
 
 
+#: The folders in another project the Mac sandbox keeps closed (anton's WITHHELD_NAMES).
+_WITHHELD = "`.anton`, `conversations` and `skills`"
+
+# What the Mac sandbox reaches when it can grant other projects' folders.
+_MAC_REACH_WITH_PROJECT_FOLDERS = (
+    "It refuses reading Cowork's own folders, other Cowork projects included unless one is added below as a "
+    "working folder, the login keychain and `~/.anton`, and it refuses writing anywhere outside this project "
+    f"and those added project folders. Inside an added project folder it refuses the {_WITHHELD} folders."
+)
+
+# How another project's folder reads on a Mac: granted, without its withheld folders.
+_PROJECT_FOLDERS_ACCESS = (
+    "\nYou may read and write files in them through the scratchpad, using these absolute paths. "
+    f"Cowork's sandbox keeps their {_WITHHELD} folders closed to your code: those stay private to that project."
+)
+
+
 def _desktop_sandbox_platform() -> str | None:
     """The platform whose desktop sandbox runs this server's agent code, or None with it off."""
     return sys.platform if desktop_sandbox_on() else None
 
 
-def _desktop_sandbox_rule(platform: str | None) -> str:
+def _desktop_sandbox_rule(platform: str | None, *, project_folders: bool = False) -> str:
     """The prompt sentences on what the desktop sandbox refuses and how to explain it, or "".
 
-    ``platform`` is ``_desktop_sandbox_platform()``. The ban on privacy-settings
-    advice covers only what the sandbox refuses, so a real system block can
-    still be named as one.
+    ``platform`` is ``_desktop_sandbox_platform()``; ``project_folders`` says
+    the Mac sandbox can grant another project's folder (``takes_project_grants``).
+    The ban on privacy-settings advice covers only what the sandbox refuses,
+    so a real system block can still be named as one.
     """
     reach = _DESKTOP_SANDBOX_REACH.get(platform or "")
     if reach is None:
         return ""
+    project_folders = project_folders and platform == "darwin"
+    if project_folders:
+        reach = _MAC_REACH_WITH_PROJECT_FOLDERS
+    other_project = (
+        "they can open a chat in that project or add that project's folder to this chat as a working folder"
+        if project_folders
+        else "they can open a chat in that project"
+    )
     return (
         f"Your code runs in Cowork's sandbox on this computer. {reach} "
         "A refusal usually comes with a `Cowork sandbox:` note in the scratchpad result: pass its advice on. "
         "When the sandbox refuses one of those files, with or without a note, tell the user Cowork's sandbox "
         "blocked it and name the file. Never send them to system privacy settings for it. "
-        "For a refused read: if the file belongs to another Cowork project, they can open a chat in that "
-        "project; otherwise they can attach it to this chat. "
+        f"For a refused read: if the file belongs to another Cowork project, {other_project}; "
+        "otherwise they can attach it to this chat. "
         "For a refused write: save the file in this project instead and tell them where. "
         "A failed read is a real system block only when a note says that read comes from the operating system, "
         "or when the sandbox allows reading that file: then say so, and you may name the privacy setting that "
@@ -1368,19 +1424,37 @@ def _desktop_sandbox_rule(platform: str | None) -> str:
     )
 
 
-def _working_folders_context(paths: list[str], *, platform: str | None = None) -> str:
+def _working_folders_context(
+    paths: list[str], *, platform: str | None = None, project_folders: Iterable[str] = (),
+) -> str:
     """Prompt fragment granting the agent the chat's working folders, or "" for none.
 
     ``platform`` is ``_desktop_sandbox_platform()``: under the desktop sandbox
-    the folders are not granted, so the access sentence says what is refused.
+    ordinary folders are not granted, so the access sentence says what is
+    refused. ``project_folders`` are the ``paths`` the Mac sandbox grants as
+    other projects' folders (``usable_project_grants``), listed apart.
     """
     if not paths:
         return ""
-    listed = "\n".join(f"  - {path}" for path in paths)
+    granted = set(project_folders) if platform == "darwin" else set()
+    ordinary = [path for path in paths if path not in granted]
+    projects = [path for path in paths if path in granted]
+    context = ""
+    if ordinary:
+        context += (
+            " The user has also added these working folders to THIS conversation:\n"
+            + "\n".join(f"  - {path}" for path in ordinary)
+            + _WORKING_FOLDERS_ACCESS.get(platform, _WORKING_FOLDERS_ACCESS[None])
+        )
+    if projects:
+        context += (
+            " The user has also added these folders of other Cowork projects to THIS conversation as working "
+            "folders:\n"
+            + "\n".join(f"  - {path}" for path in projects)
+            + _PROJECT_FOLDERS_ACCESS
+        )
     return (
-        " The user has also added these working folders to THIS conversation:\n"
-        + listed
-        + _WORKING_FOLDERS_ACCESS.get(platform, _WORKING_FOLDERS_ACCESS[None])
+        context
         + " Before you change, move or delete any file in a working folder, ask the user for permission first."
         " Keep creating artifacts in the project as usual."
         " Leave any .anton/ directory inside a working folder alone."
@@ -2231,7 +2305,12 @@ class AntonHarness:
         )
         ordered_messages = history.messages
         # Landlock grants agent code no working folder, so a sandboxed turn offers none.
-        folder_paths = [] if sandboxed else await _working_folder_paths(conversation, channel_context)
+        turn_folders = _NO_FOLDERS if sandboxed else await _working_folder_paths(conversation, channel_context)
+        folder_paths = turn_folders.paths
+        # Other projects' folders the Mac sandbox grants this turn; empty elsewhere.
+        project_grants = await asyncio.to_thread(
+            usable_project_grants, project_dir=base, grants=turn_folders.project_folders,
+        )
 
         # App backends are refused under the code sandbox (`sandboxed`), so
         # the agent is never told to build one, unless live apps run them in
@@ -2263,6 +2342,7 @@ class AntonHarness:
             conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
         desktop_platform = _desktop_sandbox_platform()
+        project_folders_open = desktop_platform == "darwin" and takes_project_grants()
         project_context = (
             # Conversational only. The next line hands the agent the real path,
             # so the name here never has to resolve to anything (ENG-1676).
@@ -2274,7 +2354,7 @@ class AntonHarness:
             "You can perform operations on these files via the scratchpad. "
             + _project_file_actions_rule(anton_settings.act_first)
             + _file_access_rules(folder_paths, sandboxed=sandboxed)
-            + _desktop_sandbox_rule(desktop_platform)
+            + _desktop_sandbox_rule(desktop_platform, project_folders=project_folders_open)
             + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
             f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
             # Each turn's scratchpad processes are killed when the turn ends
@@ -2292,7 +2372,7 @@ class AntonHarness:
                 else ""
             )
             + attachment_context
-            + _working_folders_context(folder_paths, platform=desktop_platform)
+            + _working_folders_context(folder_paths, platform=desktop_platform, project_folders=project_grants)
         )
         output_context = (
             # Artifacts live under `<base>/.anton/artifacts/<slug>/`, one
@@ -2612,7 +2692,7 @@ class AntonHarness:
             # is off; never with the Landlock policy.
             seatbelt_sandbox = None if cell_sandbox is not None else await asyncio.to_thread(
                 build_seatbelt_sandbox, project_dir=base, read_only_dirs=read_only_dirs,
-                attachment_dirs=attachment_dirs,
+                attachment_dirs=attachment_dirs, project_grants=project_grants,
             )
             # None with live apps off, for a turn that names nobody with an
             # email, or on a comparison side, and then not passed at all.
