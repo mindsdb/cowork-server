@@ -415,7 +415,7 @@ async def test_a_crash_mid_turn_offers_resume_until_the_user_starts_a_turn(store
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
         await spawned(client=client, agent=agent, seq=response.json()["launch_seq"])
         started(store=store, agent=agent, work_item_id=store.work_item_id)
-    assert state_of(store=store, session_id=agent.session_id) == "interrupted"
+    assert state_of(store=store, session_id=agent.session_id) == "idle"
     append_event(db_uri=store.db_uri, event=ev.TurnStarted(
         **hook_scope(store=store, agent=agent, work_item_id=store.work_item_id),
         data=ev.TurnStartedData(turn_index=3, opened_by="user"),

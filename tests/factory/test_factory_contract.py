@@ -1090,7 +1090,15 @@ def test_the_launch_bodies():
     assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "factory_plugin_enabled", "project_folder"]
     assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid", "hung_up_at"]
     assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
-    assert list(contract.SessionEndRequest.model_fields) == ["ask_ids"]
+    assert list(contract.SessionEndRequest.model_fields) == ["ask_ids", "close"]
+    assert list(contract.SessionCloseEnd.model_fields) == ["work_item_id", "launch_seq"]
+    close = '{"close":{"work_item_id":"wi_1","launch_seq":3}}'
+    assert contract.SessionEndRequest.model_validate_json(close).close == contract.SessionCloseEnd(work_item_id="wi_1", launch_seq=3)
+    for refused in ('{"close":{"work_item_id":"wi_1","launch_seq":3},"ask_ids":[]}', '{"close":{"work_item_id":"","launch_seq":3}}',
+                    '{"close":{"work_item_id":"wi_1","launch_seq":0}}', '{"close":{"work_item_id":"wi_1","launch_seq":"3"}}',
+                    '{"close":{"work_item_id":"wi_1","launch_seq":3,"other":1}}'):
+        with pytest.raises(ValidationError):
+            contract.SessionEndRequest.model_validate_json(refused)
     assert contract.SessionEndRequest.model_validate_json("{}").ask_ids is None
     assert contract.SessionEndRequest.model_validate_json('{"ask_ids":null}').ask_ids is None
     assert contract.SessionEndRequest.model_validate_json('{"ask_ids":[]}').ask_ids == []

@@ -21,6 +21,7 @@ from cowork.factory.models import (
     PageVersionRow,
 )
 from cowork.factory.session_state import SessionState, StateGroup, state_group
+from cowork.factory.snapshot import handoffs_under_way
 from cowork.factory.start_routes import start_owner
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, ItemType, WorkItemState, WorkKind,
@@ -167,7 +168,10 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
     )).order_by(
         exact_id.desc(), item.updated_at.desc(), item.created_at.desc(), item.id.desc(),
     ).limit(_GROUP_LIMIT)
-    return [WorkItemHit.model_validate(row) for row in session.execute(query).mappings()]
+    hits = [WorkItemHit.model_validate(row) for row in session.execute(query).mappings()]
+    # An item between an answer and its next agent's launch or turn runs as the side bar shows it (buildEntries).
+    under_way = handoffs_under_way(session=session, owner_user_id=owner) if hits else set()
+    return [hit.model_copy(update={"running": True}) if hit.id in under_way else hit for hit in hits]
 
 
 def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:

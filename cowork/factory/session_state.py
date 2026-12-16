@@ -21,11 +21,11 @@ from cowork.factory.ask_records import opened_ahead
 from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState, StopHow
 from cowork.factory.events import (
     CHAT_DELETED_REASON,
-    END_AGENT_REASON,
     ENGINE_INTERRUPTION_REASONS,
     PERMISSION_MODE_PATTERN,
     STREAM_SOURCES,
     TRUST_STEP_REASON,
+    USER_END_REASONS,
     HarnessPick,
     MailWakeReason,
     SessionLaunchingData,
@@ -395,6 +395,12 @@ class SessionProjection(SessionRow):
             or (self.state in _TURN_STATES and self.turn_index is not None and not self.idle_under_ask)
         )
 
+    @property
+    def awaits_continue(self) -> bool:
+        """A restored agent whose quit or crash cut a step: Idle at its prompt, offering Continue until the user's
+        next turn. Only the user starts that turn, with Continue or a message, so mail never wakes it."""
+        return self.state == "idle" and self.interrupted_step_at is not None
+
     def in_a_deleted_turn(self, *, launch_seq: int) -> bool:
         """Whether the agent may still run the turn whose start a records delete removed from the open launch
         ``launch_seq``, with no turn started since (``without_deleted_turns``): the row was in that turn at the
@@ -694,7 +700,9 @@ def _session_started(row: SessionProjection, event: FactoryEventRow) -> SessionP
         if limit is not None:
             return _transition(row, "limit_reached", "limit_reached", event.at, args=limit)
         if row.interrupted_step_at is not None:
-            return _transition(row, "interrupted", "interrupted_step", event.at, action="resume")
+            # The relaunch runs at its prompt and takes the user's messages. Its line offers Continue for the cut
+            # step until the user's next turn, and nothing starts a turn there before it (``awaits_continue``).
+            return _transition(row, "idle", "interrupted_step", event.at, action="resume")
         return _transition(row, "idle", "idle", event.at)
     if row.state in _STARTING:
         return _transition(row, "working", "working", event.at)
@@ -865,8 +873,10 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
             and row.harness_session_id != event.harness_session_id):
         return row
     reduced = _reduce_signal(row=row, event=event, claude=claude, harness_source=harness_source, fallback=fallback)
+    # The user's turn ends the offer to continue a cut step. So does any turn of a restored agent at its prompt,
+    # since the conversation then moved past the cut step.
     if (row.interrupted_step_at is not None and kind == "turn.started" and reduced.state == "working"
-            and source == harness_source and data.get("opened_by") in {"user", "resume"}):
+            and source == harness_source and (data.get("opened_by") in {"user", "resume"} or row.awaits_continue)):
         reduced = reduced.model_copy(update={"interrupted_step_at": None})
     if reduced.records_deleted and kind == "turn.started" and data.get("opened_by") in {"user", "resume"}:
         reduced = reduced.model_copy(update={"records_deleted": False})
@@ -1005,9 +1015,10 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         clean_exit_after_turn_failure = row.state == "failed" and row.failed_in_hook and (
             source == "hook" or (source == "launcher" and reason == "process_exit")
         )
-        # The user's End agent is a launcher event (``session_end.end_session``). A hook
-        # that copies its reason ends a Failed or Interrupted row no more than any hook end.
-        users_end = source == "launcher" and reason == END_AGENT_REASON
+        # The user's End agent, and the end a work item's close carries out, are launcher events
+        # (``session_end.end_session``). A hook that copies either reason ends a Failed or
+        # Interrupted row no more than any hook end.
+        users_end = source == "launcher" and reason in USER_END_REASONS
         if row.state in {"failed", "interrupted"} and not users_end and not clean_exit_after_turn_failure:
             return row
         line: LineCode = "ended_by_user" if codex_tab and users_end else "done"

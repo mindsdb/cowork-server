@@ -301,8 +301,9 @@ def _note(*, session: Session, owner: str, row: SessionProjection) -> tuple[Resu
 
 
 def _target(*, session: Session, owner: str, row: SessionProjection, allow_ended: bool) -> ResumeTarget:
-    if row.state == "starting" and row.interrupted_step_at is not None:
-        # The user can review the interrupted work before the first hook makes the new process ready for input.
+    if (row.state == "starting" and row.interrupted_step_at is not None) or row.awaits_continue:
+        # The user can review the interrupted work before the first hook makes the new process ready for input,
+        # and after it, until the user's next turn. Its process runs, so Resume types and relaunches nothing.
         row = row.model_copy(update={"state": "interrupted"})
     if row.state not in {"stopped", "interrupted"} and not (allow_ended and row.state == "done"):
         raise ResumeError("not_resumable")

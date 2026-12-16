@@ -12,7 +12,15 @@ from cowork.factory import events as ev
 from cowork.factory.contract import FACTORY_COORDINATOR_PATH, HOSTED_TAB_VISIBILITY_PATH, SESSION_END_PATH
 from cowork.factory.event_stream import append_event
 from cowork.factory.go_records import record_go
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import Ask, AskQuestion
+from cowork.factory.models import FactoryEventRow, FactorySessionRow
 from cowork.factory.relaunch import restorable_tabs
+from cowork.factory.session_resume import preview_resume
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.tray import launch_writer_answer, queue_outcome
+from cowork.factory.write_path import read_transaction
+from sqlmodel import select
 from cowork.factory.work_item_contracts import WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item
 from tests.factory.test_hosted_tab_relaunch import (  # noqa: F401
@@ -202,3 +210,68 @@ async def test_the_coordinator_is_listed_with_its_project_label_and_relaunched_o
     answer = response.json()
     assert (answer["flow_agent"], answer["name"], answer["work_item_id"]) == ("coordinator", "coord-alpha", None)
     assert [skill["name"] for skill in answer["plugin_skills"]] == ["coordinator"]
+
+
+async def test_a_coordinator_quit_on_an_open_question_comes_back_idle_and_its_held_send_types(store):
+    """The coordinator was asking the user a question when Cowork quit. Its restore runs at its prompt, so after the
+    relaunch's first SessionStart it reads Idle and offers Continue, a held send types into it, and Resume types into
+    the running process instead of relaunching it. A second quit and restore bring it back the same way."""
+    session_id = str(uuid4())
+    async with _client() as client:
+        posted = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json={
+            "request_id": str(uuid4()), "project_id": store.project_id, "pick": START_PICK, "memory_level": None,
+        })
+        assert posted.status_code == 201, posted.text
+        go = await check(client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"])
+        assert go.status_code == 200, go.text
+        agent = Agent(session_id=session_id, launch_seq=go.json()["launch_seq"], conversation=str(uuid4()))
+        await spawned(client=client, agent=agent)
+        started(store=store, agent=agent)
+        worked(store=store, agent=agent, turns=1)
+        append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+            user_id=OWNER, project_id=store.project_id, session_id=session_id, harness="claude_code", source="hook",
+            harness_session_id=agent.conversation, data=ev.TurnStartedData(turn_index=2, opened_by="user"),
+        ))
+        opened = get_ask_broker(db_uri=store.db_uri).open(
+            ask=Ask(ask_id="question-1", kind="question", summary="Which project?", harness="claude_code",
+                    session_id=session_id, questions=[AskQuestion(text="Which project?")], answerable_in=["inbox", "tab"]),
+            user_id=OWNER, project_id=store.project_id, source="hook",
+        )
+        assert opened is not None
+        assert _row(store=store, session_id=session_id).state == "needs_you"
+        seq = agent.launch_seq
+        for restore in range(2):
+            await exited(client=client, agent=agent, seq=seq, quitting=True, pid=PID + restore)
+            (listed,) = await restorable(client=client)
+            # The first quit cut the question's turn. At the second, the agent sat Idle offering Continue, which the
+            # quit keeps, and the list still names the cut step.
+            assert (listed["state"], listed["interrupted_step"]) == (("interrupted", "idle")[restore], True)
+            response = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
+            assert response.status_code == 200, response.text
+            seq = response.json()["launch_seq"]
+            await spawned(client=client, agent=agent, seq=seq, pid=PID + restore + 1)
+            assert _writer(store=store, seq=seq) == "no_input_state", restore
+            started(store=store, agent=agent)
+            row = _row(store=store, session_id=session_id)
+            assert (row.state, row.line_code, row.action_code, row.blocking_asks) == (
+                "idle", "interrupted_step", "resume", {}), restore
+            assert _writer(store=store, seq=seq) == "idle", restore
+            assert queue_outcome(answer="idle", send_now=False).delivered == "to_type"
+        preview = preview_resume(db_uri=store.db_uri, owner=OWNER, session_id=session_id)
+    assert (preview.agent.state, preview.agent.pid, preview.agent.input) == ("interrupted", PID + 2, "continue")
+    with read_transaction(db_uri=store.db_uri) as db:
+        turns = db.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started",
+        )).all()
+    # Nothing started a turn on its own after either restore.
+    assert [turn.data["turn_index"] for turn in turns] == [1, 2]
+
+
+def _row(*, store: Store, session_id: str) -> SessionProjection:
+    with read_transaction(db_uri=store.db_uri) as db:
+        return SessionProjection.model_validate(db.get(FactorySessionRow, session_id).projection)
+
+
+def _writer(*, store: Store, seq: int) -> str:
+    with read_transaction(db_uri=store.db_uri) as db:
+        return launch_writer_answer(session=db, launch=db.get(FactoryEventRow, seq), active=True, screen=None)

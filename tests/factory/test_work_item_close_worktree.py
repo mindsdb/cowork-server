@@ -257,7 +257,8 @@ async def test_closed_writer_stays_held_until_its_acknowledged_stop(
         holder, = stopped["cleanup_holders"]
         assert holder == {"work_item_id": item_id, "session_id": sid, "launch_seq": launch,
                           "harness": "claude_code", "stopped_since": since}
-        assert not stopped["pending"]
+        # The poll goes on for the end the close owes the writer (work_item_close_ends).
+        assert stopped["pending"]
         if finish == "unchanged":
             # Equal URIs can come from different sources. Only the configured store may enter
             # the shared branch registry, even when registration names exactly that same store.

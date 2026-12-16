@@ -15,11 +15,12 @@ from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.session import get_engine
 from cowork.db.units import unit_session
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, AskKind, Grant, ask_row
+from cowork.factory.ask_records import Ask, AskKind, Grant, Proposal, ask_row
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH, FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SessionLaunching, SessionLaunchingData, SessionTrustPending
+from cowork.factory.go_records import GoPick, record_go
 from cowork.factory.library import trash_page, write_page
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
@@ -505,3 +506,28 @@ def test_search_looks_up_item_labels_by_primary_key_and_avoids_per_item_subqueri
         assert any(step.startswith("SEARCH factory_work_items USING ") and "(id=?)" in step
                    for step in plan(query=agent_query)), plan(query=agent_query)
         assert all("CORRELATED" not in step for step in plan(query=item_query))
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_start_on_its_way_runs_its_open_work_item_as_the_side_bar_shows_it(
+    factory_home, factory_work_item_project, write_report, library_api,
+):
+    """Between the person's Start and the launch that uses its go, no agent of the item runs, and the side bar keeps
+    the item In progress (``snapshot.handoffs_under_way``); search says the same."""
+    uri, project = factory_home.db_uri, factory_work_item_project
+    item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project,
+                            item=WorkItemCreate(title="Retry the sync job"))
+    get_ask_broker(db_uri=uri).open(ask=Ask(
+        ask_id="go-build", kind="next_agent", summary="Start Build", answerable_in=["inbox"], work_item_id=item.id,
+        proposal=Proposal(flow_agent="start_work", work_item_id=item.id, start_line="Start work", harness="claude_code",
+                          launch_mode="own_login", working_folder="/tmp/work"),
+    ), user_id="owner", project_id=project, source="sidecar")
+    assert _search(client=library_api, q="Retry the sync job")[0]["running"] is False
+    record_go(db_uri=uri, ask_id="go-build", pick=GoPick(
+        flow_agent="start_work", harness="claude_code", launch_mode="own_login", model="claude-opus-5-5",
+        effort="high", ultracode=False, mode="manual",
+    ), start_line="Start work", go_by="click")
+    assert _search(client=library_api, q="Retry the sync job")[0]["running"] is True
+    with write_transaction(db_uri=uri) as db:
+        _change_item(db=db, item=item, state="dropped")
+    assert _search(client=library_api, q="Retry the sync job")[0]["running"] is False
