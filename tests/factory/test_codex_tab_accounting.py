@@ -11,7 +11,7 @@ import pytest
 from cowork.factory.agent_costs import read_today
 from cowork.factory.coverage import read_factory_coverage
 from cowork.factory.event_stream import append_event
-from cowork.factory.events import TurnEnded, TurnEndedData
+from cowork.factory.events import AdapterDegraded, AdapterDegradedData, TurnEnded, TurnEndedData
 from cowork.factory.measurement_contracts import RequestInput, Tokens
 from cowork.factory.measurement_rollups import get_run_rollup, get_turn_rollup, get_work_item_rollup, record_vendor_turn_cost
 from cowork.factory.measurement_writer import enrich_codex_request, flush_due_requests, record_request
@@ -19,7 +19,9 @@ from cowork.factory.price_catalog import CODEX_PROVIDER_PRICES, SNAPSHOT_DATE, P
 from cowork.factory.price_store import import_prices
 from cowork.factory.prices import PricingRequest, price_request
 from cowork.factory.queries.__main__ import main
-from cowork.factory.records import codex_measurement_conversation, latest_conversation_empty_in_transaction, read_conversations
+from cowork.factory.records import (
+    codex_measurement_conversation, codex_observed_conversation, latest_conversation_empty_in_transaction, read_conversations,
+)
 from cowork.factory.usage_summary import UsageSummary
 from cowork.factory.usage_summary_routes import factory_usage_summary
 from cowork.factory.work_item_contracts import WorkItemCreate
@@ -88,14 +90,43 @@ def test_unknown_turn_preserves_mixed_spend_and_identity_after_relaunch(tab):
         assert latest_conversation_empty_in_transaction(session=db, session_id="tab")
         run = get_run_rollup(session=db, session_id="tab")
         work = get_work_item_rollup(session=db, work_item_id=item.id)
-        today = read_today(session=db, owner_user_id="owner", since=START, agents_without_cost=0)
+        today = read_today(session=db, owner_user_id="owner", since=START, unavailable=[])
         assert (run.turns, run.slices[0].requests, work.slices[0].requests) == (0, 3, 3)
         for total in (run, work, today):
             assert (total.usd_priced, total.unpriced_requests) == (1, 2)
 
 
-@pytest.mark.parametrize(("vendor", "before_close", "passed"), [(2, True, True), (1, False, False), (None, False, None)])
-def test_vendor_check_at_rounding_boundary_and_when_vendor_sends_nothing(tab, vendor, before_close, passed, capsys):
+@pytest.mark.parametrize(("isolated_first", "prompt_second"), [(True, 2), (False, 6)])
+def test_foreground_turn_keeps_its_conversation_with_an_older_isolated_request(tab, isolated_first, prompt_second):
+    store, item = tab
+    if not isolated_first:
+        _reserve(uri=store.db_uri, native="active", seconds=4)
+    with write_transaction(db_uri=store.db_uri) as db:
+        isolated = codex_observed_conversation(session=db, session_id="tab", native="historical",
+                                               at=START + timedelta(seconds=1), create=True)
+    _request(uri=store.db_uri, native="historical", conversation=isolated, index=None, name="old", seconds=1)
+    active = _reserve(uri=store.db_uri, native="active", seconds=4)
+    assert (isolated, active) == ((1, 2) if isolated_first else (2, 1))
+    # Hook receipt time can precede the conversation start that was committed while the hook was in flight.
+    append_event(db_uri=store.db_uri, event=_turn_started(
+        project=item.project_id, session_id="tab", index=0, at=START + timedelta(seconds=prompt_second),
+        harness="codex_tab", harness_id="active",
+    ))
+    _request(uri=store.db_uri, native="active", conversation=active, index=0, name="current", seconds=7)
+    append_event(db_uri=store.db_uri, event=TurnEnded(
+        user_id="owner", project_id=item.project_id, session_id="tab", harness="codex_tab", harness_session_id="active",
+        source="hook", at=START + timedelta(seconds=9), data=TurnEndedData(turn_index=0, reason="stop"),
+    ))
+    flush_due_requests(db_uri=store.db_uri, now=START + timedelta(minutes=1))
+    assert store.rows(sql="SELECT conversation_index FROM factory_turn_records") == [(active,)]
+    assert store.rows(sql="SELECT request_id, conversation_index, turn_index, usd_list FROM factory_request_records "
+                          "ORDER BY began_at") == [("old", isolated, None, 1), ("current", active, 0, 1)]
+
+
+@pytest.mark.parametrize(("vendor", "before_close", "late_gap", "passed"), [
+    (2, True, False, True), (1, False, False, False), (None, False, False, None), (1, False, True, None),
+])
+def test_vendor_check_uses_settled_requests_and_effective_turn_coverage(tab, vendor, before_close, late_gap, passed, capsys):
     store, item = tab
     native = "conversation"
     conversation = _reserve(uri=store.db_uri, native=native, seconds=0)
@@ -116,11 +147,18 @@ def test_vendor_check_at_rounding_boundary_and_when_vendor_sends_nothing(tab, ve
             record_vendor_turn_cost(session=db, session_id="tab", turn_index=0, micro_usd=vendor)
             assert get_turn_rollup(session=db, session_id="tab", turn_index=0).vendor_comparison_passed is None
     flush_due_requests(db_uri=store.db_uri, now=START + timedelta(seconds=45))
+    if late_gap:
+        append_event(db_uri=store.db_uri, event=AdapterDegraded(
+            user_id="owner", project_id=item.project_id, session_id="tab", harness="codex_tab", source="sidecar",
+            at=START + timedelta(seconds=46),
+            data=AdapterDegradedData(reason="restart", gap=(START + timedelta(seconds=2), START + timedelta(seconds=3))),
+        ))
     assert main(["codex-turn-costs", "--db", str(store.database)]) == int(passed is False)
     row, = json.loads(capsys.readouterr().out)
     assert row["usd_priced"] == 4
-    assert row["tolerance_micro_usd"] == (2 if vendor is not None else None)
-    assert row["gap_micro_usd"] == (vendor - 4 if vendor is not None else None)
+    assert row["vendor_turn_usd"] == vendor
+    assert row["tolerance_micro_usd"] == (2 if passed is not None else None)
+    assert row["gap_micro_usd"] == (vendor - 4 if passed is not None else None)
     assert row["passed"] is passed
 
 

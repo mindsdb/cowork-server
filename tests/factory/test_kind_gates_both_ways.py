@@ -21,6 +21,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from cowork.factory.work_item_contracts import PR_FIX, WorkKind
+from tests.factory.both_ways_frame import with_head_names
 from tests.factory.both_ways_kind_gates import (  # noqa: F401 - caller and api are the run's fixtures
     CELLS,
     GATES,
@@ -56,8 +57,8 @@ def _no_thread_dump_mid_gate():
 BASE_COMMIT = "73dd01a8174d0f428babcd51ee730dac275b5c55"
 FIXTURE = Path(__file__).parent / "fixtures" / "kind_gates_73dd01a81.json"
 BASE = KindGatesColumn.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
-#: The base's outcome for each cell, by the cell's id.
-BASE_OUTCOMES = BASE.by_cell()
+#: The base's outcome for each cell, by the cell's id, with its hints and start lines in the head's names.
+BASE_OUTCOMES = KindGatesColumn.model_validate_json(with_head_names(FIXTURE.read_text(encoding="utf-8"))).by_cell()
 
 #: The agents with a sign-off step, and the agents whose hand-off cells also run on Codex · MindsHub.
 SIGNS_OFF = ("start_work", "build", "review", "debug", "pr_review")
@@ -211,7 +212,8 @@ GROUPS: list[ExpectedChange] = [
     # The kind PATCH.
     ExpectedChange(
         reason="New allow: the base refused a Start request with no kind; at the head the draft exists and takes the "
-               "PATCH, also once dropped, which Reopen returns to a Draft, and once dropped and reopened.",
+               "PATCH, a null kind that changes nothing too, also once dropped, which Reopen returns to a Draft, and "
+               "once dropped and reopened.",
         cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
                for cell in _patch(state, [None], lambda kind: ("general", "pr_review", "title", "null"))],
     ),
@@ -366,7 +368,10 @@ async def test_the_head_changes_only_the_expected_cells(
 ):
     async with api as web:
         bench = Bench(caller=caller, project=factory_work_item_project, web=web, db_uri=factory_home.db_uri)
-        found = changes(BASE_OUTCOMES, await run_gate(bench, gate))
+        head = await run_gate(bench, gate)
+    # A cell that crashed ran no gate: its outcome is the bench's error, which would pass as an expected change.
+    assert [cell_id(record.cell) for record in head if any(step.step == "crash" for step in record.outcome.steps)] == []
+    found = changes(BASE_OUTCOMES, head)
     changed = {cell_id(change.cell) for change in found}
     expected = {cell for cell in EXPECTED if cell.startswith(f"{gate}:")}
     assert (sorted(changed - expected), sorted(expected - changed)) == ([], [])

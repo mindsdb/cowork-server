@@ -2,8 +2,9 @@
 and the lines the sidecar writes for it. A change to a mirrored value needs
 the same change there."""
 
+import ast
 from datetime import timedelta
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import get_args
 
 import pytest
@@ -142,6 +143,26 @@ def test_every_snapshot_agent_row_says_whether_its_launch_owes_the_start_line():
     assert FactoryState.model_fields["sessions"].annotation == list[SnapshotSessionRow]
 
 
+def test_every_snapshot_agent_row_says_whether_a_held_plan_approval_waits_for_its_start_again():
+    """cowork's window reads ``plan_go_held`` to start a Claude Code writer again once the agent has a held
+    approval of its plan, and the relaunch then answers ``held_plan_go`` with the line and the approval's note
+    to type. A renamed or dropped field would read as false on every row and leave the agent waiting in plan
+    mode."""
+    from cowork.factory.schemas import SnapshotSessionRow
+
+    field = SnapshotSessionRow.model_fields["plan_go_held"]
+    assert (field.annotation, field.default) == (bool, False)
+    assert field.alias is None and field.serialization_alias is None
+    assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
+    assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
+    note = contract.HeldPlanGo.model_fields["note"]
+    assert (note.annotation, note.default) == (str | None, None)
+    go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)
+    assert go.model_dump() == {"permission_mode": "default", "line": "Your plan is approved. Go on to Code.", "note": None}
+    with pytest.raises(ValidationError):
+        contract.HeldPlanGo(permission_mode="plan", line=contract.PLAN_GO_LINE)
+
+
 def test_the_mirrored_tray_values():
     """The tray's routes and limits, which cowork's
     src/shared/factory-contract.ts holds under the same names."""
@@ -179,8 +200,8 @@ def test_the_tray_literals_and_bodies():
     """The send states, reasons and body fields the window and desktop main
     read under these names."""
     assert get_args(tray_contracts.TraySendState) == (
-        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved", "needs_attention",
-        "finished_unanswered",
+        "proposed", "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved",
+        "needs_attention", "finished_unanswered",
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
@@ -210,7 +231,7 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayRefusal) == (
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
-        "send_not_retryable", "work_item_not_found",
+        "send_not_retryable", "work_item_not_found", "reopen_unavailable", "go_used", "branch_not_held",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -218,15 +239,26 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayDeliveryResult) == (
         "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done", "removed",
     )
-    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held", "started", "already_dispatched")
+    assert get_args(tray_contracts.TrayDelivered) == (
+        "to_type", "queued", "held", "started", "already_dispatched", "proposed",
+    )
+    assert get_args(tray_contracts.TrayReopenGo) == ("open", "recorded", "used")
+    assert get_args(tray_contracts.TrayReopenOff) == ("transcript_missing",)
+    assert list(tray_contracts.TrayReopen.model_fields) == ["ask_id", "opened_seq", "go", "off"]
+    assert list(tray_contracts.TrayReopenGoAnswer.model_fields) == ["decision", "opened_seq"]
+    assert list(tray_contracts.TrayReopenRequest.model_fields) == [
+        "send_id", "harness_version", "telemetry", "shell_effort_override",
+    ]
+    assert list(tray_contracts.TrayReopenAnswer.model_fields) == ["launch", "send"]
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
     assert tray_contracts.TRAY_OPEN_STATES == {
-        "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
+        "proposed", "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention",
+        "finished_unanswered",
     }
     assert tray_contracts.TRAY_RETRY_STATES == {"needs_attention", "finished_unanswered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
         "agent_name", "anton_attempt_id", "asked_since_prompt", "conversation_id", "delivered", "harness", "inline", "parts", "project_id",
-        "reason", "recent_prompts",
+        "reason", "recent_prompts", "reopen",
         "send_id", "session_id", "writer_state",
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
@@ -246,8 +278,8 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "harness", "intent", "note_count", "notes",
-        "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "sent_message",
-        "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
+        "page_id", "passages", "project_id", "read_at", "reason", "reopen", "reply", "resolved_at", "send_id",
+        "sent_message", "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):
@@ -317,6 +349,25 @@ def test_the_tray_literals_and_bodies():
     assert entered.entered_at is not None and entered.entered_at.tzinfo is not None
     with pytest.raises(ValidationError):
         tray_contracts.TrayDelivery.model_validate({"result": "written", "entered_at": "2026-12-06T09:00:04"})
+
+
+def test_every_literal_over_the_harnesses_lists_them_in_one_order():
+    """typing caches ``X | None`` by the set of a Literal's values, so a field typed with one harness Literal can
+    take the order of a same-valued Literal that another module made first. An MCP tool's input schema then lists
+    the harnesses in an order that depends on what the process imported before it. One order everywhere keeps each
+    schema the same in every process."""
+    harnesses = get_args(ask_records.Harness)
+    package = Path(ask_records.__file__).resolve().parents[1]
+    found: dict[str, tuple[str, ...]] = {}
+    for path in sorted(package.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "Literal":
+                elements = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+                values = tuple(element.value for element in elements if isinstance(element, ast.Constant))
+                if set(values) == set(harnesses):
+                    found[f"{path.relative_to(package.parent)}:{node.lineno}"] = values
+    assert len(found) >= 2, found
+    assert {place: values for place, values in found.items() if values != harnesses} == {}
 
 
 def test_the_queue_s_tray_bodies():
@@ -476,6 +527,34 @@ def test_end_agents_window_routes_serve_the_mirrored_paths():
     }
     assert (contract.SESSION_CLOSE_CHECK_PATH, "GET") in served
     assert (contract.SESSION_CLOSE_KEEP_PATH, "POST") in served
+
+
+def test_the_session_continue_route_and_bodies():
+    """The agent page's Continue reads and posts at the contract's path, with the answers, the delivery values and the
+    refusal codes cowork's contract mirrors. A Codex engine agent whose task Code deleted gets Code's own code."""
+    from fastapi.routing import APIRoute
+
+    from cowork.coding.control_errors import EngineRecordsDeleted
+    from cowork.factory.launch_routes import FACTORY_PREFIX
+    from cowork.factory.router import router
+
+    assert contract.SESSION_CONTINUE_PATH == "/api/v1/factory/sessions/{session_id}/continue"
+    assert (contract.CONTINUE_NOT_DUE, contract.CONTINUE_ON_ITS_WAY, contract.CONTINUE_UNAVAILABLE) == (
+        "continue_not_due", "continue_on_its_way", "continue_unavailable",
+    )
+    assert EngineRecordsDeleted.code == "records_deleted"
+    assert get_args(contract.ContinueDelivery) == ("window", "sent")
+    assert list(contract.SessionContinue.model_fields) == ["due", "ask_id"]
+    assert list(contract.SessionContinueSent.model_fields) == ["delivery", "ask_id"]
+    routes = {
+        method: route for route in router.routes if isinstance(route, APIRoute)
+        and FACTORY_PREFIX + route.path == contract.SESSION_CONTINUE_PATH for method in route.methods
+    }
+    assert sorted(routes) == ["GET", "POST"]
+    assert routes["GET"].response_model is contract.SessionContinue
+    assert routes["POST"].response_model is contract.SessionContinueSent
+    assert sorted(routes["GET"].responses) == [401, 404]
+    assert sorted(routes["POST"].responses) == [401, 403, 404, 409, 503]
 
 
 def test_the_next_agent_route_and_bodies():
@@ -851,13 +930,15 @@ def test_the_relaunch_routes_and_values():
 
     assert contract.HOSTED_TABS_RESTORABLE_PATH == "/api/v1/factory/hosted-tabs/restorable"
     assert contract.HOSTED_TAB_RELAUNCH_PATH == "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
+    assert contract.HOSTED_TAB_REOPEN_PATH == "/api/v1/factory/hosted-tabs/{session_id}/reopen"
+    assert contract.FACTORY_TRAY_REOPEN_PATH == "/api/v1/factory/library/tray/sends/{send_id}/reopen"
     assert contract.NEWEST_LAUNCH_SEQ_HEADER == "X-Cowork-Newest-Launch-Seq"
     assert get_args(contract.RelaunchIntent) == ("restore", "resume", "reopen", "start_again")
     assert get_args(contract.RelaunchRefusal) == (
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
         "extra_folder_unavailable", "mindshub_cost_records_pending",
-        "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable",
+        "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable", "reopen_unavailable", "go_used",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -883,10 +964,13 @@ def test_the_relaunch_bodies():
         "plugin_skills_next", "tab_open", "ports", "sideload_locked", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
-        extra = ["launch_mode", "project_id", "claude_config_dir"] if model is contract.ClaudeRelaunchAnswer else []
+        extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
+    assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
@@ -1031,7 +1115,7 @@ def test_the_coordinator_values():
     ]
     assert PrepareRequest.model_fields["work_item_id"].is_required()
     assert list(HandoffStart.model_fields) == [
-        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal",
+        "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal", "by_auto",
     ]
     assert list(CoordinatorProposalLink.model_fields) == ["ask_id", "opened_seq"]
 
@@ -1065,7 +1149,9 @@ def test_the_start_pick_and_engine_permission():
     assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
     with pytest.raises(ValidationError):
         AgentFolder(path=None, base_ref="main")
-    assert list(OpenAsk.model_fields)[-3:] == ["permission", "agent_folder", "claude_mindshub_skips_asks"]
+    assert list(OpenAsk.model_fields)[-6:] == [
+        "permission", "agent_folder", "claude_mindshub_skips_asks", "anton_write_approval", "plan_picks", "auto",
+    ]
     legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
     own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")
     assert legacy.model_dump() == own.model_dump()

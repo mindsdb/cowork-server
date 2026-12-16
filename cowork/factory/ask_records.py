@@ -12,7 +12,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
-from cowork.factory.permission_contracts import AgentFolder, EnginePermission
+from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission
 from cowork.factory.work_item_contracts import FlowAgent, WorkItemRepository, WorkKind
 from cowork.harnesses.memory.registry import StandardSlot
 
@@ -53,13 +53,15 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
-    "coordinator_replace", "coordinator_restart",
+    "coordinator_replace", "coordinator_restart", "writer_reopen",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
-#: or cancels in the Inbox (``cowork.factory.session_end``).
+#: or cancels in the Inbox (``cowork.factory.session_end``). A
+#: ``writer_reopen`` is the tray's go to reopen an ended writer with a send's
+#: notes, which only that send's Sent row shows (``cowork.factory.tray_reopen``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
-                                    "coordinator_replace", "coordinator_restart"})
+                                    "coordinator_replace", "coordinator_restart", "writer_reopen"})
 MemorySlot = Literal["profile", "rules", "lessons"]
 #: A repository item is a fact an agent learned about one of its work item's
 #: repositories; it lives in that repository's ``lessons`` slot.
@@ -92,6 +94,9 @@ class AskQuestion(BaseModel):
     #: Whether a typed answer is allowed beside the options. A question with
     #: options and ``is_other`` false takes one of its options only.
     is_other: bool = True
+    #: The option the agent would pick, by its label, which ``ask_user`` alone carries. The card marks it, and
+    #: Auto answers with it (``cowork.factory.auto_mode``).
+    suggested: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ProposedPart(BaseModel):
@@ -146,6 +151,10 @@ class Proposal(BaseModel):
     #: proposal whose line no pick changes, such as a coordinator's. Mirrored
     #: in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
     start_line_heads: dict[StartHarness, str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The agent whose hand-off suggested the picks this proposal opens on, which the card names beside its
+    #: title. Its ``recommended_*`` fields then hold those picks in full, and ``harness``, ``model``, ``effort``
+    #: and ``ultracode`` equal them. None for every other proposal. Mirrored in cowork's parseAskProposal.
+    suggested_by: FlowAgent | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _effort_fits_the_harness(self) -> Self:
@@ -155,12 +164,41 @@ class Proposal(BaseModel):
         return self
 
 
+class SuggestedPicks(BaseModel):
+    """The picks an agent suggests for the next agent, as ``step_done``'s ``recommended_*`` fields hold them
+    (``cowork.factory.suggested_picks``). A field left out keeps the pick the card opens on."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    harness: StartHarness | None = None
+    model: ModelId | None = None
+    effort: ClaudeStartEffort | CodexEffort | None = None
+    ultracode: bool | None = None
+
+    @model_validator(mode="after")
+    def _fits_a_named_harness(self) -> Self:
+        if self.harness is not None:
+            if not harness_offers(harness=self.harness, effort=self.effort):
+                raise ValueError("the suggested harness offers no such effort")
+            if self.ultracode and self.harness != "claude_code":
+                raise ValueError("only Claude Code takes Ultracode")
+        return self
+
+    @property
+    def empty(self) -> bool:
+        return all(value is None for value in (self.harness, self.model, self.effort, self.ultracode))
+
+
 class Handoff(BaseModel):
     kind: Literal["next", "sign_off", "ended", "final", "plan"]
     flow_agent: FlowAgent
     report_written: bool
     redo_of: str | None = None
     report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The picks the agent suggested for the next agent with this sign-off, kept until the person's Sign off opens
+    #: that agent's ask on them (``cowork.factory.handoffs``). None with no suggestion, and while "Suggest each
+    #: agent's picks" is off.
+    suggested: SuggestedPicks | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Set on a sign-off the person signed off when the sign-off opened no next agent, so the agent's own work goes on
     #: after it, on a harness Cowork has a sender for: Cowork sends the agent ``SIGN_OFF_LINE`` as the person's input
     #: (``cowork.factory.sign_off_line``).
@@ -348,6 +386,16 @@ class AskOpenedData(AskOpening):
 TerminalReason = Literal["still_asks"]
 
 
+class PlanRestart(BaseModel):
+    """The effort and Ultracode an approved plan's build runs at, where they differ from what the agent's
+    process runs at (``cowork.factory.plan_picks``)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    effort: ClaudeStartEffort
+    ultracode: bool
+
+
 class HookMatch(BaseModel):
     """The private mark that binds a hook-owned ask to its Claude Code dialog,
     stored as JSON in ``AskRow.hook_match``. Digests stand in for Claude Code's
@@ -371,6 +419,16 @@ class HookMatch(BaseModel):
     permission_notice: bool = False
     #: A detailed report replaced the card's first, generic label.
     enriched: bool = False
+    #: The plan's approval changed its Effort or Ultracode row, so the hook answered a deny that holds the agent
+    #: in plan mode until the window starts its process again (``cowork.factory.plan_picks``).
+    held: bool = False
+    #: While ``held``: the note the user wrote on that approval, which the start again carries to the agent
+    #: (``contract.HeldPlanGo.note``). A discarded hold clears it with ``held``.
+    held_note: str | None = None
+    #: While ``held``: the rows that approval asked for. They become the agent's picks in the write that
+    #: finishes the ask as answered, so a hold that is discarded first changes no pick. A discarded hold
+    #: clears them with ``held``.
+    held_restart: PlanRestart | None = None
     reported_tool_id: str | None = None
     #: A subagent's or an in-process teammate's hook reported the dialog,
     #: not the writer's own turn.
@@ -404,6 +462,8 @@ class Ask(AskOpening):
     state: Literal["open", "answered", "answered_in_tab", "withdrawn", "expired"] = "open"
     sent_at: AwareDatetime | None = None
     answered_at: AwareDatetime | None = None
+    #: Where the answer came from. ``auto`` is Auto's answer (``cowork.factory.auto_mode``), which an open ask
+    #: already carries while its sent answer waits on the agent's harness. None on every other open ask.
     answered_in: Literal["inbox", "tab", "auto"] | None = None
     decision: str | None = None
     memory_level: Literal["normal", "warning", "critical"] | None = None
@@ -422,6 +482,36 @@ class Ask(AskOpening):
         ):
             raise ValueError("only a Library open item keeps its answer text")
         return self
+
+
+class PlanPicks(BaseModel):
+    """What a Claude Code writer's own plan ask shows in its Effort and Ultracode rows
+    (``cowork.factory.plan_picks``). Mirrored in cowork's src/renderer/cowork/factory/asks/types.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The level the agent's process runs at; None when its launch passed none and no turn has reported one.
+    running_effort: ClaudeStartEffort | None
+    running_ultracode: bool
+    #: The plan's own suggestion. Both are None when its last line names none, and while "Suggest each
+    #: agent's picks" is off.
+    suggested_effort: ClaudeStartEffort | None = None
+    suggested_ultracode: bool | None = None
+
+
+class AutoAnswer(BaseModel):
+    """The answer Auto gives one open ask (``cowork.factory.auto_mode``). Mirrored in cowork's
+    src/renderer/cowork/factory/asks/types.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: ``start`` starts the next agent on the pick and start line the ask's proposal opened on.
+    decision: Literal["start", "sign_off", "plan_accepted", "approve_review_edits", "answer"]
+    #: ``plan_accepted`` only: the effort and Ultracode the plan suggested, when the agent's process runs at
+    #: another. None approves the plan for the process as it runs.
+    restart: PlanRestart | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: ``answer`` only: the option the agent suggested.
+    option: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class OpenAsk(Ask):
@@ -458,6 +548,15 @@ class OpenAsk(Ask):
     agent_folder: AgentFolder | None = None
     #: Whether the project's hosted Claude settings skip asks. None if unreadable or unrelated to this ask.
     claude_mindshub_skips_asks: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A next-agent ask only: how Anton's write approval holds an Anton agent's writes for the person
+    #: (``anton_harness.settings.anton_write_approval``). Auto starts an Anton writer only while it holds every
+    #: write. None if unreadable or unrelated to this ask.
+    anton_write_approval: AntonWriteApproval | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A Claude Code writer's own open plan ask only: its Effort and Ultracode rows.
+    plan_picks: PlanPicks | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The answer Auto gives this open ask, which the window sends marked ``by_auto``. None for an ask that
+    #: waits on the user.
+    auto: AutoAnswer | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def ask_row(*, ask: Ask, user_id: str, project_id: str, source: str) -> AskRow:

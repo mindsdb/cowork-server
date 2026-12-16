@@ -936,9 +936,10 @@ def test_a_start_never_waits_on_a_prefix(api, factory_home, monkeypatch):
     assert branch_name(item, prefix="") in local_branches(server.checkout)
 
 
-def test_the_branch_routes_409_is_a_blocked_no_repository_or_changed_ask_refusal(api):
+def test_the_branch_routes_409_is_a_blocked_no_repository_changed_ask_or_auto_declined_refusal(api):
     route = api.http.app.openapi()["paths"]["/api/v1/factory/work-items/{work_item_id}/branch"]["post"]
     assert route["responses"]["409"]["content"]["application/json"]["schema"]["anyOf"] == [
         {"$ref": "#/components/schemas/BranchBlockedRefusal"}, {"$ref": "#/components/schemas/NoRepositoryRefusal"},
         {"$ref": "#/components/schemas/AskChangedRefusal"}, {"$ref": "#/components/schemas/WorktreeUnavailableRefusal"},
+        {"$ref": "#/components/schemas/AutoDeclinedRefusal"},
     ]

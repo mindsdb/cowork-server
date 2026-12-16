@@ -1,20 +1,27 @@
 """Each work item's typed cost line, and the file of lines that a store exports.
 
 A cost line holds ids, kinds, models and counts only: no title, description,
-ticket text, prompt, branch name, user id or session id. Money is integer
-micro-USD. ``cowork.factory.work_item_cost`` builds and saves the lines, and
+ticket text, prompt, branch name, user id or session id. Its keys, work item
+id, ticket refs and PR repos take only the shapes their producers write, so
+the schema refuses text in them. Its ``model`` is the model its Build or
+Debug agent launched on (the person's pick) or ``harness default``, or, when
+no such agent ran, the served model with the most spend or tokens
+(``model_basis`` says which). Its served and other models are the names the
+harness or the proxy reported, kept as they were recorded, since a recorded
+request's model may be any provider's spelling. Money is integer micro-USD.
+``cowork.factory.work_item_cost`` builds and saves the lines, and
 ``cowork.factory.queries`` reads them.
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid5
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, StringConstraints
 
 from cowork.factory.measurement_contracts import Duration, EstimateBasis, InterventionKind, estimate_ratio
-from cowork.factory.work_item_contracts import WorkKind
+from cowork.factory.work_item_contracts import GITHUB_REPOSITORY_PATTERN, WORK_ITEM_ID_TEXT_PATTERN, WorkKind
 
 #: The line's model when the attributed agent kept its harness's own default.
 HARNESS_DEFAULT = "harness default"
@@ -42,17 +49,29 @@ def cost_line_key(record_id: str) -> str:
     return str(uuid5(_KEY_NAMESPACE, record_id))
 
 
+#: ``cost_line_key``'s UUID version 5, in canonical lowercase form.
+CostLineKey = Annotated[
+    str, StringConstraints(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"),
+]
+#: A Linear issue's identifier, such as ``ENG-1``, as the Start box's link and
+#: a to-do's lookup read it, or a GitHub issue or PR as ``owner/name#number``,
+#: as the Start box reads its link (``start_box._source``).
+TicketRefText = Annotated[
+    str, StringConstraints(pattern=r"^(?:[A-Za-z][A-Za-z0-9]*-[0-9]+|[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*)$"),
+]
+
+
 class _Fields(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
 class TicketRef(_Fields):
     provider: Literal["linear", "github"]
-    ref: str
+    ref: TicketRefText
 
 
 class PullRequestRef(_Fields):
-    repo: str
+    repo: Annotated[str, StringConstraints(pattern=GITHUB_REPOSITORY_PATTERN)]
     number: int
     merged_at: AwareDatetime | None = None
 
@@ -83,7 +102,7 @@ class MindshubFigures(_Fields):
     sessions: NonNegativeInt = 0
     truncated_sessions: NonNegativeInt = 0
     unpriced_requests: NonNegativeInt = 0
-    #: Factory's own priced spend for the same sessions, for the difference.
+    #: Factory list prices for every call in the same sessions, including key-paid and untagged calls.
     usd_priced_same_sessions: NonNegativeInt = 0
 
 
@@ -97,8 +116,8 @@ class WorkItemCost(_Fields):
     #: takes the work item's ``line_key``, which the UUID revision set from the
     #: old ``wi_<n>`` ID of a work item made before it, and otherwise
     #: ``cost_line_key`` of its ID (``work_item_cost._line_key``).
-    key: str
-    work_item_id: str
+    key: CostLineKey
+    work_item_id: Annotated[str, StringConstraints(pattern=WORK_ITEM_ID_TEXT_PATTERN)]
     kind: WorkKind | None
     model: str | None
     model_basis: ModelBasis
@@ -106,7 +125,7 @@ class WorkItemCost(_Fields):
     default_served: list[str] = Field(default_factory=list)
     outcome: Outcome | None
     #: The key of the work item this one joined, when its outcome is ``combined``.
-    combined_into: str | None = None
+    combined_into: CostLineKey | None = None
     started_at: AwareDatetime
     finished_at: AwareDatetime | None = None
     tickets: list[TicketRef] = Field(default_factory=list)
@@ -145,7 +164,7 @@ class CoordinatorSpend(_Fields):
     """One coordinator session's spend, which belongs to no work item."""
 
     #: ``cost_line_key`` of the coordinator's session id.
-    key: str
+    key: CostLineKey
     started_at: AwareDatetime
     usd_priced: NonNegativeInt
     unpriced_requests: NonNegativeInt

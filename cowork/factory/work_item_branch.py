@@ -60,6 +60,7 @@ from cowork.factory.branch_ownership import branch_generation
 from cowork.factory.branch_names import is_usable_branch_name, proposed_name
 from cowork.factory.git_worktree_list import checked_out_branches
 from cowork.factory.handoff_answers import HandoffStart, branch_start
+from cowork.factory.library import publish_auto_log
 from cowork.factory.models import AskRow, FactoryWorkItemRepositoryRow
 from cowork.factory.work_item_contracts import (
     PR_FIX,
@@ -693,9 +694,12 @@ def create_branch(
             branch_start(session=session, row=row, item=updated, flow_agent=flow_agent, answer=approval,
                          recorded=True, complete=complete)
 
-        return create_repository_branches(db_uri=db_uri, item=item, branch=branch, repositories=repositories,
-                                          environment=environment, from_project=from_project,
-                                          after_record=approve if approval is not None else None)
+        result = create_repository_branches(db_uri=db_uri, item=item, branch=branch, repositories=repositories,
+                                            environment=environment, from_project=from_project,
+                                            after_record=approve if approval is not None else None)
+    if approval is not None and approval.by_auto:
+        publish_auto_log(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id)
+    return result
 
 
 def create_repository_branches(*, db_uri: str, item: WorkItem, branch: str, repositories: list[WorkItemRepository],

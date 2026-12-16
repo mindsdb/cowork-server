@@ -44,6 +44,7 @@ from cowork.factory.models import (
     FactoryWorkItemRow,
 )
 from cowork.factory.prices import CONCEALED_TIERS
+from cowork.factory.work_item_contracts import SourceLink
 
 #: Turn sources whose requests arrive by telemetry, so a turn with none is missing them.
 TELEMETRY_TURN_SOURCES = ("hook", "agent_view")
@@ -95,7 +96,7 @@ def _served(rows: list[sa.Row]) -> tuple[list[ServedSpend], int]:
         group = totals[row.served_model or row.model]
         group[0] += row.usd_list or 0
         group[1] += int(row.usd_list is None)
-        group[2] += counts.input_total + counts.output
+        group[2] += counts.input_total + counts.output + counts.image_output
         if row.model in CONCEALED_TIERS:
             concealed += row.usd_list or 0
     served = [
@@ -174,12 +175,34 @@ def _mindshub(runs: list[sa.Row]) -> MindshubFigures:
 
 
 def _prs(session: Session, work_item_id: str) -> list[PullRequestRef]:
+    """The work item's PRs. The save runs inside other writes, so a PR whose
+    repo isn't a GitHub ``owner/name`` is left out rather than failing that
+    write. A Project's GitHub reads name no other repo."""
     rows = session.exec(
         select(FactoryPullRequestRow)
         .where(FactoryPullRequestRow.work_item_id == work_item_id, col(FactoryPullRequestRow.superseded_by).is_(None))
         .order_by(FactoryPullRequestRow.repo, FactoryPullRequestRow.number)
     )
-    return [PullRequestRef(repo=row.repo, number=row.number, merged_at=row.merged_at) for row in rows]
+    prs = []
+    for row in rows:
+        try:
+            prs.append(PullRequestRef(repo=row.repo, number=row.number, merged_at=row.merged_at))
+        except ValidationError:
+            continue
+    return prs
+
+
+def _tickets(sources: list[SourceLink]) -> list[TicketRef]:
+    """The work item's ticket refs. As with its PRs, a ref that isn't a Linear
+    identifier or a GitHub ``owner/name#number`` is left out rather than
+    failing the write. The Start box and a to-do write no other ref."""
+    tickets = []
+    for source in sources:
+        try:
+            tickets.append(TicketRef(provider=source.provider, ref=source.ref))
+        except ValidationError:
+            continue
+    return tickets
 
 
 def build_cost_line(*, session: Session, work_item_id: str) -> WorkItemCost | None:
@@ -212,7 +235,7 @@ def build_cost_line(*, session: Session, work_item_id: str) -> WorkItemCost | No
         ) if combined_into else None,
         started_at=rollup.started_at,
         finished_at=rollup.finished_at,
-        tickets=[TicketRef(provider=ref.provider, ref=ref.ref) for ref in rollup.source_refs],
+        tickets=_tickets(rollup.source_refs),
         prs=_prs(session, work_item_id),
         sessions=len(runs),
         usd_priced=rollup.usd_priced,
@@ -269,12 +292,17 @@ def _in_window(column, since: datetime | None, until: datetime | None) -> list:
     return bounds
 
 
-def coordinator_spend(*, session: Session, since: datetime | None, until: datetime | None) -> list[CoordinatorSpend]:
+def coordinator_spend(
+    *, session: Session, since: datetime | None, until: datetime | None, owner_user_id: str | None = None,
+) -> list[CoordinatorSpend]:
+    """Each coordinator session's spend whose start falls in the window; only
+    ``owner_user_id``'s coordinators when one is given."""
     records = FactorySessionRecordRow
+    owner = [] if owner_user_id is None else [records.user_id == owner_user_id]
     rows = session.execute(
         sa.select(records.session_id, records.started_at, tables.runs.c.usd_priced, tables.runs.c.unpriced_requests)
         .join(tables.runs, tables.runs.c.session_id == records.session_id)
-        .where(records.flow_agent == "coordinator", *_in_window(col(records.started_at), since, until))
+        .where(records.flow_agent == "coordinator", *owner, *_in_window(col(records.started_at), since, until))
         .order_by(records.started_at, records.session_id)
     )
     return [
@@ -284,12 +312,23 @@ def coordinator_spend(*, session: Session, since: datetime | None, until: dateti
     ]
 
 
-def read_cost_lines(*, session: Session, since: datetime | None = None, until: datetime | None = None) -> CostLines:
-    """Every work item's line whose ``started_at`` falls in the window: saved, else built now."""
+def read_cost_lines(
+    *, session: Session, since: datetime | None = None, until: datetime | None = None,
+    owner_user_id: str | None = None,
+) -> CostLines:
+    """Every work item's line whose ``started_at`` falls in the window: saved, else built now.
+
+    With ``owner_user_id``, only that account's lines and coordinators, as its
+    usage summary holds them: a work item counts when its work item row names
+    that owner. A rollup whose work item row is gone names no owner, so only
+    the whole store's read lists it."""
     exported_at = datetime.now(UTC)
+    owner = [] if owner_user_id is None else [tables.items.c.work_item_id.in_(
+        sa.select(FactoryWorkItemRow.id).where(FactoryWorkItemRow.owner_user_id == owner_user_id)
+    )]
     rows = session.execute(
         sa.select(tables.items.c.work_item_id, tables.items.c.cost_line)
-        .where(*_in_window(tables.items.c.started_at, since, until))
+        .where(*owner, *_in_window(tables.items.c.started_at, since, until))
         .order_by(tables.items.c.started_at, tables.items.c.work_item_id)
     )
     lines = [
@@ -299,5 +338,5 @@ def read_cost_lines(*, session: Session, since: datetime | None = None, until: d
     ]
     return CostLines(
         exported_at=exported_at, since=since, until=until, lines=lines,
-        coordinators=coordinator_spend(session=session, since=since, until=until),
+        coordinators=coordinator_spend(session=session, since=since, until=until, owner_user_id=owner_user_id),
     )

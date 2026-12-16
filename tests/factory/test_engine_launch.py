@@ -310,7 +310,12 @@ async def test_engine_runs_the_approved_start_pick(
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
     assert (record.launch.prefill_source, record.launch.prefill.model_dump()) == (source, opening["prefill"])
     assert record.launch.took == ("own_pick" if edits else "prefill")
-    assert record.launch.launched.model_dump() == {**opening["prefill"], **edits}
+    # The work item starts in its kind's row's mode, Auto for Tests and Manual for General as shipped. The opening
+    # reports that mode, and the launch records the mode the work item is in, which no Start picks.
+    starts_in = "auto" if kind == "tests" else "manual"
+    assert opening["prefill"]["mode"] == starts_in
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"]).mode == starts_in
+    assert record.launch.launched.model_dump() == {**opening["prefill"], **edits, "mode": starts_in}
 
 
 @pytest.mark.parametrize("repo_count", [0, 2])
@@ -363,7 +368,7 @@ async def test_engine_launch_runs_in_its_prepared_folders_and_direct_code_stays_
         assert "Never push unreviewed changes." in engine.configs[0].developer_instructions
         # The agent's frame opens the developer instructions, before the session's own and the memory.
         instructions = engine.configs[0].developer_instructions
-        assert instructions.startswith("You are Start work on work item ")
+        assert instructions.startswith("You are the Plan agent on work item ")
         assert "Your job skill is start-work." in instructions
         assert instructions.index("Your job skill is") < instructions.index("Never push unreviewed changes.")
         assert invalid_slot.read_bytes() == b"\xff"

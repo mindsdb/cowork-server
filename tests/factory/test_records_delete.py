@@ -3,6 +3,7 @@ live path, the rollup rebuild, the marker, the engine files and the bytes left o
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import logging
@@ -10,7 +11,7 @@ import os
 import shutil
 import sqlite3
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -37,7 +38,7 @@ from cowork.dev_setup import run_dev_setup
 from cowork.factory import events as ev
 from cowork.factory.claude_proxy_usage import record_proxy_reach
 from cowork.factory import measurement_rollup_tables as rollup_tables
-from cowork.factory import records_delete, session_end, snapshot, write_path
+from cowork.factory import hook_timings, records_delete, session_end, snapshot, write_path
 from cowork.factory import start as factory_start
 from cowork.factory.ask_records import RuleItem
 from cowork.factory.contract import (
@@ -52,6 +53,8 @@ from cowork.factory.contract import (
     RestoreMarker,
 )
 from cowork.factory.event_stream import append_event
+from cowork.factory.hook_timings import HookTimingWriter
+from cowork.factory.hooks import HookTiming
 from cowork.factory.hosted_tabs import record_exit
 from cowork.factory.library import list_page_versions, list_pages, write_page, write_resume_card
 from cowork.factory.connection_rules import migration_engine
@@ -68,6 +71,7 @@ from cowork.factory.models import (
     EngineAdapterWindow,
     FactoryChangeTurn,
     FactoryClaudeHookState,
+    FactoryHookTimingRow,
     FactoryHostedExit,
     FactoryHostedTab,
     FactoryPromptSubmission,
@@ -442,6 +446,67 @@ def test_delete_all_recounts_each_work_item_once_for_all_its_agents(store, facto
     with read_transaction(db_uri=store.db_uri) as session:
         rebuilt = get_work_item_rollup(session=session, work_item_id=item.id)
     assert (rebuilt.usd_priced, rebuilt.unpriced_requests, rebuilt.session_ids) == (0, 0, ["review"])
+
+
+def _hook_time(*, store, user_id: str, at: datetime) -> None:
+    """One Stop hook's time, as the receiver keeps it for the hook's owner."""
+    with write_transaction(db_uri=store.db_uri) as session:
+        session.add(FactoryHookTimingRow(received_at=at, user_id=user_id, harness="claude_code", kind="Stop",
+                                         handling_ms=1.0))
+
+
+def _hook_times(*, store) -> list[tuple[str, str]]:
+    return store.rows(sql="SELECT user_id, received_at FROM factory_hook_timings ORDER BY id")
+
+
+def test_delete_all_removes_the_accounts_hook_times_and_a_row_delete_keeps_them(store, factory_work_item_project):
+    """The hook times name the account and no agent, so one agent's delete keeps them, and Delete all removes
+    the account's and keeps another account's."""
+    item = _item(store=store, project=factory_work_item_project)
+    _end_agent(store=store, turn=_measured(store=store, item=item, session_id="build", first=True))
+    _settle(store=store)
+    _hook_time(store=store, user_id=OWNER, at=_at(10))
+    _hook_time(store=store, user_id="someone", at=_at(10))
+
+    delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="build")
+    assert [user_id for user_id, _ in _hook_times(store=store)] == [OWNER, "someone"]
+
+    delete_all_records(db_uri=store.db_uri, user_id=OWNER)
+    assert [user_id for user_id, _ in _hook_times(store=store)] == ["someone"]
+
+
+async def test_delete_all_drops_a_hook_time_the_writer_still_held_and_keeps_later_ones(store, monkeypatch):
+    """The timing writer holds a hook's time before it writes it, so a hook received just before Delete all
+    reaches the store after the delete commits: the writer drops it, and keeps another account's and a hook
+    received after the delete."""
+    # The writer holds its samples until it stops, so the delete commits while they wait.
+    monkeypatch.setattr(hook_timings, "FLUSH_DELAY_SECONDS", 60)
+    writer = HookTimingWriter(db_uri=store.db_uri)
+    before = datetime.now(UTC)
+    for user_id in (OWNER, "someone"):
+        writer.record(HookTiming(received_at=before, user_id=user_id, harness="claude_code", kind="Stop",
+                                 handling_ms=1.0))
+
+    await asyncio.to_thread(delete_all_records, db_uri=store.db_uri, user_id=OWNER)
+    after = datetime.now(UTC)
+    writer.record(HookTiming(received_at=after, user_id=OWNER, harness="claude_code", kind="Stop", handling_ms=2.0))
+    await writer.stop()
+
+    assert [(user_id, datetime.fromisoformat(received_at).replace(tzinfo=UTC))
+            for user_id, received_at in _hook_times(store=store)] == [("someone", before), (OWNER, after)]
+
+
+def test_a_marker_keeps_the_hook_times_the_sidecar_received_after_the_person_asked(store):
+    now = datetime.now(UTC)
+    _hook_time(store=store, user_id=OWNER, at=now - timedelta(minutes=1))
+    _marker(store).write_text(_asked_now())
+    _hook_time(store=store, user_id=OWNER, at=now + timedelta(minutes=1))
+
+    apply_pending_records_delete_at_start(db_uri=store.db_uri)
+
+    assert not _marker(store).exists()
+    [(user_id, received_at)] = _hook_times(store=store)
+    assert (user_id, datetime.fromisoformat(received_at).replace(tzinfo=UTC)) == (OWNER, now + timedelta(minutes=1))
 
 
 def test_an_item_with_no_run_left_keeps_its_row_with_zero_totals(store, factory_work_item_project):
@@ -1694,7 +1759,8 @@ def test_what_a_cut_off_copy_left_goes_at_the_next_start(store, factory_work_ite
     dispose_engines()
     connection = bucket.connect()
     try:
-        connection.execute("UPDATE alembic_version_factory SET version_num = 'ffffffffffff'")
+        connection.execute("DELETE FROM alembic_version_factory")
+        connection.execute("INSERT INTO alembic_version_factory (version_num) VALUES ('ffffffffffff')")
         connection.commit()
     finally:
         connection.close()
@@ -1742,7 +1808,8 @@ def test_a_store_that_waits_for_its_own_start_keeps_its_marker_and_logs_the_defe
     if waits == "bucket_from_a_newer_build":
         connection = bucket.connect()
         try:
-            connection.execute("UPDATE alembic_version_factory SET version_num = 'ffffffffffff'")
+            connection.execute("DELETE FROM alembic_version_factory")
+            connection.execute("INSERT INTO alembic_version_factory (version_num) VALUES ('ffffffffffff')")
             connection.commit()
         finally:
             connection.close()

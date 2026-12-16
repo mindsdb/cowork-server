@@ -4,25 +4,36 @@ the sidecar's local midnight, read in the snapshot's transaction.
 Each part is one query over all agents, never one per agent.
 """
 
-from datetime import UTC, datetime, time
+from collections.abc import Collection
+from datetime import UTC, date, datetime, time
 
 import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory import measurement_rollup_tables as tables
-from cowork.factory.coverage import TELEMETRY_OFF, telemetry_states
+from cowork.factory.coverage import first_launches, telemetry_readings
 from cowork.factory.models import FactoryRequestRecordRow, FactorySessionRecordRow, MeasurementClock
 from cowork.factory.schemas import SessionCost, TodayTotals
 from cowork.factory.session_state import SessionRow
 
 
-def local_midnight(*, now: datetime) -> datetime:
-    """The start of ``now``'s day on the sidecar's clock, in UTC.
+def local_day(moment: datetime) -> date:
+    """The sidecar's local date of ``moment``."""
+    return moment.astimezone().date()
+
+
+def day_start(day: date) -> datetime:
+    """The start of the sidecar's local ``day``, in UTC.
 
     The naive midnight takes the offset the local zone has at that moment, so
     a day that starts or ends daylight saving time starts at its own midnight.
     """
-    return datetime.combine(now.astimezone().date(), time()).astimezone(UTC)
+    return datetime.combine(day, time()).astimezone(UTC)
+
+
+def local_midnight(*, now: datetime) -> datetime:
+    """The start of ``now``'s day on the sidecar's clock, in UTC."""
+    return day_start(local_day(now))
 
 
 def _served_by(*, session: Session) -> dict[str, list[str]]:
@@ -54,8 +65,8 @@ def read_session_costs(
     with ``read_today``, another owner's agents carry none, and without an
     owner no agent does.
 
-    An agent's cost is unavailable while its telemetry state at ``now``
-    (``coverage.telemetry_states``) is off or not arriving, or while its row's
+    An agent's cost is unavailable while its telemetry reading at ``now`` says
+    so (``coverage.TelemetryReading.cost_unavailable``), or while its row's
     ``watch_codes`` hold ``cost_unavailable``."""
     if owner_user_id is None:
         return []
@@ -73,24 +84,24 @@ def read_session_costs(
         ).all()
     }
     served_by = _served_by(session=session)
-    states = telemetry_states(session=session, session_ids=list(totals), now=now)
+    readings = telemetry_readings(session=session, session_ids=list(totals), now=now)
     costs = []
     for row in rows:
         total = totals.get(row.session_id)
         if total is None:
             continue
+        reading = readings.get(row.session_id)
         costs.append(SessionCost(
             session_id=row.session_id, usd_priced=total.usd_priced, unpriced_requests=total.unpriced_requests,
             usd_list=total.usd_list, working_seconds=total.working_seconds,
             served_by=served_by.get(row.session_id, []),
-            cost_unavailable=states.get(row.session_id) in TELEMETRY_OFF
-            or "cost_unavailable" in row.watch_codes,
+            cost_unavailable=(reading is not None and reading.cost_unavailable) or "cost_unavailable" in row.watch_codes,
         ))
     return costs
 
 
 def read_today(
-    *, session: Session, owner_user_id: str | None, since: datetime, agents_without_cost: int,
+    *, session: Session, owner_user_id: str | None, since: datetime, unavailable: Collection[str],
 ) -> TodayTotals:
     """The owner's agents' cost by each request's start, and their working
     time by each turn's start, from ``since`` on.
@@ -101,8 +112,11 @@ def read_today(
     turns began after ``since`` its time here equals its ``working_seconds``
     in ``session_costs``. A turn with no clock holds no working time
     (``measurement_intervals.claim`` credits none), so the join drops nothing.
-    ``agents_without_cost`` is the count of ``read_session_costs``' agents whose
-    cost is unavailable, which the total names beside its sum.
+    ``unavailable`` names ``read_session_costs``' agents whose cost is
+    unavailable. ``agents_without_cost`` counts those active from ``since`` on:
+    a first launch, a turn that ended then or is still running, or a request
+    that began then. An agent ended before ``since`` adds no spend to the
+    total, so the total doesn't name it.
     """
     if owner_user_id is None:
         return TodayTotals(since=since)
@@ -123,5 +137,22 @@ def read_today(
     ).scalar_one()
     return TodayTotals(
         since=since, usd_priced=usd_priced, unpriced_requests=requests - priced, working_seconds=working,
-        agents_without_cost=agents_without_cost,
+        agents_without_cost=_active_since(session=session, session_ids=unavailable, since=since),
     )
+
+
+def _active_since(*, session: Session, session_ids: Collection[str], since: datetime) -> int:
+    """The count of ``session_ids`` with a first launch, a turn or a request from ``since`` on."""
+    ids = sorted(session_ids)
+    if not ids:
+        return 0
+    request, clock = FactoryRequestRecordRow, MeasurementClock
+    launched = first_launches(session_ids=ids).subquery()
+    active = sa.union(
+        sa.select(launched.c.session_id).where(launched.c.at >= since),
+        sa.select(col(clock.session_id)).where(
+            col(clock.session_id).in_(ids), sa.or_(col(clock.ended_at).is_(None), col(clock.ended_at) >= since),
+        ),
+        sa.select(col(request.session_id)).where(col(request.session_id).in_(ids), col(request.began_at) >= since),
+    ).subquery()
+    return session.execute(sa.select(sa.func.count()).select_from(active)).scalar_one()

@@ -16,8 +16,7 @@ from cowork.factory.event_stream import FactoryEventFrame
 from cowork.factory.go_records import GoPick
 from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
-from cowork.factory.measurement_contracts import Effort, Maker, TurnSource
-from cowork.factory.prices import UnpricedReason
+from cowork.factory.measurement_contracts import CoverageUnpricedReason, Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import WorkItem
 
@@ -176,6 +175,18 @@ class SnapshotSessionRow(SessionRow):
     #: on every row of a snapshot read with no owner. cowork shows it on an
     #: Anton agent's row.
     latest_page: LatestPage | None
+    #: An approval of the agent's own plan holds the process of the launch
+    #: ``launch_seq`` names (``plan_picks.holds_launch``): the newest plan ask
+    #: the agent opened since that launch closed as answered with a held
+    #: approval. The window ends that process and starts the agent again when it
+    #: reads true here, and the relaunch answers ``held_plan_go``. False once a
+    #: later launch is on record, so no process that carries the go is ended for
+    #: it, when the hold was discarded or the terminal's answer won, and on
+    #: every other row. A start again that failed leaves the row false while the
+    #: agent's next relaunch still answers ``held_plan_go``
+    #: (``contract.ClaudeRelaunchAnswer``).
+    #: Mirrored in cowork's src/shared/factory-contract.ts.
+    plan_go_held: bool = False
 
 
 class SessionCost(BaseModel):
@@ -198,12 +209,14 @@ class SessionCost(BaseModel):
     #: request got that model. A request on the user's own Claude sign-in never
     #: names one.
     served_by: list[str] = Field(default_factory=list)
-    #: True when the agent's telemetry state (``cowork.factory.coverage.telemetry_states``)
-    #: is off or not arriving: a launch left Cowork's telemetry out
-    #: (``telemetry`` ``user_exporter``), or no request record reached a turn
-    #: that ended over 30 seconds earlier. Also true when its row's
-    #: ``watch_codes`` hold ``cost_unavailable``. Either way requests can be
-    #: missing from the totals.
+    #: True when the agent's telemetry reading
+    #: (``cowork.factory.coverage.TelemetryReading``) says so: its newest launch
+    #: left Cowork's telemetry out (``telemetry`` ``user_exporter``), or no
+    #: request record reached its newest turn that ended over 30 seconds
+    #: earlier. Also true when its row's ``watch_codes`` hold
+    #: ``cost_unavailable``. Either way requests can be missing from the totals.
+    #: A Codex tab whose telemetry stopped arriving keeps its settled spend in
+    #: view, beside its row's ``codex_telemetry_missing``.
     cost_unavailable: bool
 
 
@@ -221,8 +234,9 @@ class TodayTotals(BaseModel):
     unpriced_requests: NonNegativeInt = 0
     #: The working time of the owner's turns that began at or after ``since``.
     working_seconds: float = 0
-    #: The owner's listed agents whose cost is unavailable (``SessionCost.cost_unavailable``), so the total leaves
-    #: their spend out.
+    #: The owner's listed agents whose cost is unavailable (``SessionCost.cost_unavailable``) and that were
+    #: active from ``since`` on: a first launch then, a turn that ended then or is still running, or a request
+    #: that began then. The total leaves their spend out; an agent that ended before ``since`` spent nothing since.
     agents_without_cost: NonNegativeInt = 0
 
 
@@ -437,13 +451,28 @@ class WorkItemEventsPage(BaseModel):
 #: literals and the models below. Change both sides together.
 FACTORY_COVERAGE_PATH = "/coverage"
 
-#: Whether an open session's telemetry reaches Cowork. ``off_user_exporter``:
-#: its launch recorded ``telemetry`` ``user_exporter``. ``off_nothing_arriving``:
-#: Cowork's telemetry block was set but no request record arrived for a turn
-#: that ended over 30 seconds earlier. ``codex_not_arriving``: a Codex tab's
-#: launch recorded ``telemetry`` ``user_exporter``, so Cowork's telemetry
-#: never reaches it. ``not_used``: the session's requests
-#: reach the records another way (Code mode's proxy, Anton's sink).
+#: The usage summary route's path, relative to the factory router.
+#: ``cowork.factory.usage_summary_routes`` serves the .zip, which
+#: ``cowork.factory.usage_summary.read_usage_summary`` reads. cowork's
+#: src/renderer/cowork/factory/health/usageSummary.ts mirrors it as
+#: ``/factory/usage-summary``. Change both sides together.
+FACTORY_USAGE_SUMMARY_PATH = "/usage-summary"
+
+#: Reasons supported by the desktop Health breakdown, plus its fallback for older
+#: missing or unrecognized reasons. The usage summary exports every recorded reason.
+#: cowork's src/renderer/cowork/factory/health/coverage.ts mirrors these values.
+CountedUnpricedReason = CoverageUnpricedReason | Literal["unknown"]
+
+#: Whether a session's telemetry reaches Cowork, read from its newest launch.
+#: ``off_user_exporter``: a Claude Code launch recorded ``telemetry``
+#: ``user_exporter``. ``off_nothing_arriving``: Cowork's telemetry block was
+#: set but no request record, settled or waiting, arrived for that launch's
+#: newest turn that ended over 30 seconds earlier. ``codex_not_arriving``: a
+#: Codex tab's launch recorded ``telemetry`` ``user_exporter``, or a request
+#: its hooks saw on that launch still had no telemetry 30 seconds later
+#: (``codex_health``).
+#: ``not_used``: the session's requests reach the records another way (Code
+#: mode's proxy, Anton's sink).
 TelemetryState = Literal["on", "off_user_exporter", "off_nothing_arriving", "codex_not_arriving", "not_used"]
 
 #: The five launch paths: Claude Code on the user's sign-in or on MindsHub, a
@@ -454,9 +483,7 @@ LaunchPath = Literal["claude_own_login", "claude_mindshub", "codex_tab", "codex_
 #: as one harness.
 EngineerHarness = Literal["claude_code", "codex", "anton"]
 
-#: Who pays for an Anton request. An Anton launch records no MindsHub-or-key
-#: choice, so every Anton session's requests count under ``mindshub``; a
-#: per-request payer arrives with the call records of key-paid Anton calls.
+#: The shipping Health client displays only the MindsHub payer bucket.
 AntonPayer = Literal["mindshub"]
 
 
@@ -486,9 +513,8 @@ class CoverageGroup(BaseModel):
     requests_by_maker: dict[Maker, NonNegativeInt] = Field(default_factory=dict)
     #: Requests with a list price.
     priced_requests: NonNegativeInt = 0
-    #: Requests with no list price (``usd_list`` empty, as the rollups count
-    #: ``unpriced_requests``), by the ``unpriced_reason`` the pricing gave.
-    unpriced_requests_by_reason: dict[UnpricedReason, NonNegativeInt] = Field(default_factory=dict)
+    #: Unpriced requests with a reason in the desktop Health vocabulary.
+    unpriced_requests_by_reason: dict[CountedUnpricedReason, NonNegativeInt] = Field(default_factory=dict)
     #: An Anton group's requests by payer; empty for every other harness.
     anton_requests_by_payer: dict[AntonPayer, NonNegativeInt] = Field(default_factory=dict)
 

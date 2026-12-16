@@ -180,6 +180,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/retry", ("POST",)): (
         "type a stalled Library tray send's notes into the page writer's terminal again as the person's own input"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/reopen", ("POST",)): (
+        "use the person's go to reopen an ended agent and deliver a Library tray send's notes to it as the person's input"
+    ),
     ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
         "rewrite the person's words in a queued Library tray send's notes before they are typed"
     ),
@@ -226,6 +229,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/sessions/{session_id}/picks", ("PUT",)): (
         "change the model and effort a running agent takes at its next resume"
+    ),
+    ("/api/v1/factory/sessions/{session_id}/continue", ("POST",)): (
+        "carry the person's Sign off to an agent again, so its after-sign-off work runs"
     ),
     ("/api/v1/factory/records", ("DELETE",)): "deletes the person's records, which only the person decides",
     ("/api/v1/factory/asks/{ask_id}/undo", ("POST",)): "restore the saved memory from a Factory rule card",
@@ -344,6 +350,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
         "decide whether the person's next Start also starts or resumes the project's coordinator"
+    ),
+    ("/api/v1/factory/work-settings", ("PUT",)): (
+        "turn on Auto for the person's new work items, or decide whether each agent's suggested picks open its asks"
     ),
     ("/api/v1/factory/work-items/{work_item_id}/branch-check", ("POST",)): (
         "run Git in the person's repositories, against their remotes, with an environment it chose"
@@ -787,6 +796,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/hosted-tabs/{session_id}", ("PUT",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/hosted-tabs/{session_id}/exit", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/hosted-tabs/{session_id}/relaunch", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/hosted-tabs/{session_id}/reopen", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/sessions/{session_id}/end", ("POST",)): DESKTOP_MAIN_LAUNCH,
     # Artifacts.
     ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,

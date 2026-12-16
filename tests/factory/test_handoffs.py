@@ -99,6 +99,16 @@ async def test_one_manual_opening_takes_a_late_summary_and_a_deliberate_retry(ca
         assert [(r.state, r.handoff["kind"]) for r in asks(scope)] == [("answered", "next"), ("open", "next")]
 
 
+@pytest.mark.parametrize(("role", "kind"), [
+    ("start_work", "feature"), ("build", "feature"), ("review", "feature"), ("debug", "debug"),
+    ("pr_review", "pr_review"), ("answer", "general"),
+])
+async def test_the_picks_step_is_refused_for_every_flow_agent(caller, factory_work_item_project, role, kind):
+    item, scope, name, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
+    assert await mcp.library_call(client, token, "step_done", agent_step="picks") == "invalid_argument"
+    assert asks(scope) == []
+
+
 async def test_progress_sign_off_answer_and_current_session(caller, factory_work_item_project):
     item, scope, name, token, client = running(caller, factory_work_item_project, role="build")
     peer = mcp.agent_token(scope, "other-build")
@@ -176,7 +186,7 @@ async def test_combined_sign_off_and_handoff_explains_the_sign_off(
     item, scope, _, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
     combined = {"agent_step": "sign_off", "summary": "Checks pass", "next": next_agent}
     refused = await mcp.library_call(client, token, "step_done", **combined)
-    opening = 'invalid_argument: Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
+    opening = 'invalid_argument: Open Sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
     if offered:
         assert refused == f"{opening} End your turn. On Sign off, Cowork offers Start {next_agent.capitalize()}."
     else:
@@ -421,14 +431,7 @@ async def test_draft_requires_a_person_and_sign_off_opens_one_successor(caller, 
     finish = {"next": successor, "summary": "Ready"}
     report = {"agent_step": "sign_off", "summary": draft}
     path = f"/api/v1/factory/work-items/{item.id}/gate"
-    if kind == "general":
-        from tests.factory.test_starter_skills import prose
-
-        assert "recommended_" not in prose("start-work")
-        listed = (await mcp.rpc(client, token, "tools/list"))["result"]["tools"]
-        schema = next(t for t in listed if t["name"] == "step_done")["inputSchema"]
-        assert not any(field.startswith("recommended_") for field in schema["properties"])
-    for step in ("picks", "draft", "ticket_draft", "sign_off"):
+    for step in ("draft", "ticket_draft", "sign_off"):
         assert await mcp.library_call(client, token, "step_done", agent_step=step) == {"agent_step": step}
     if kind == "general":
         assert await mcp.library_call(client, token, "step_done", agent_step="create_ticket") == "invalid_argument"
@@ -449,7 +452,7 @@ async def test_draft_requires_a_person_and_sign_off_opens_one_successor(caller, 
         gate, = asks(scope)
         assert gate.expires_at is None and gate.state == "open" and gate.summary == draft
         saved = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-        assert saved["note"] == {"version": 2, "markdown": f"{item.title}\n\n## Start work draft\n\n{draft}"}
+        assert saved["note"] == {"version": 2, "markdown": f"{item.title}\n\n## Plan draft\n\n{draft}"}
 
         assert "sign_off_required:" in await mcp.library_call(client, token, "step_done", **finish)
         clicks = await asyncio.gather(*(web.post(url, headers=start_box.START, json=decision) for _ in range(2)))
@@ -587,7 +590,7 @@ async def test_submitting_a_draft_preserves_a_persons_description_edit(caller, f
     gate, = asks(scope)
     assert receipt == {"gate_ask_id": gate.ask_id}
     saved = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-    expected = "A clarification from the person\n\n## Start work draft\n\nThe proposed change"
+    expected = "A clarification from the person\n\n## Plan draft\n\nThe proposed change"
     assert saved["note"] == {"version": 3, "markdown": expected}
     assert path.read_text(encoding="utf-8") == expected
 

@@ -5,7 +5,7 @@ from hashlib import sha256
 from typing import Literal, NamedTuple, get_args
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -14,12 +14,14 @@ from cowork.factory.ask_broker import (
     finish_in_transaction, pending_start_draft, record_opening_in_transaction, reopen_launch_ask,
 )
 from cowork.factory.ask_records import (
-    CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, ask_from_row, proposal_of,
+    CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, SuggestedPicks, ask_from_row, proposal_of,
 )
-from cowork.factory.contract import DRAFT_PR_TOOL, LaunchFailedReason, StartHarness
-from cowork.factory.events import END_AGENT_REASON, EventSource, SessionEnded
+from cowork.factory.contract import (
+    DRAFT_PR_TOOL, ClaudeStartEffort, CodexEffort, LaunchFailedReason, ModelId, StartHarness,
+)
+from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, SessionEnded
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
-from cowork.factory.kind_of_work import resolve_start_prefill
+from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import publish_pending_page, save_start_draft
 from cowork.factory.library_update import update_page_of
@@ -37,12 +39,14 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
+from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
     CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, FlowAgent, WorkItem, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_items import (
     WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, report_agent_step, set_agent_kind_pick,
 )
+from cowork.factory.work_settings import work_settings_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
 
@@ -71,6 +75,14 @@ class StepDoneInput(BaseModel):
     #: ``_take_kind_pick`` refuses pr_review with ``KIND_REQUIRED_HINT``, which lists the kinds Start work may pick,
     #: since the MCP layer answers a validation error with a bare invalid_argument and no hint.
     work_kind: WorkKind | None = None
+    #: The picks the agent suggests for the next agent, named as ``session_propose`` names them, with a sign-off
+    #: or a hand-off. The next agent's ask opens on them (``cowork.factory.suggested_picks``). ``_submit``
+    #: refuses them on any other call, with a hint. A writer's plan suggests its own build's effort and
+    #: Ultracode in the plan's last line instead (``cowork.factory.plan_picks``).
+    recommended_harness: StartHarness | None = None
+    recommended_model: ModelId | None = None
+    recommended_effort: ClaudeStartEffort | CodexEffort | None = None
+    recommended_ultracode: bool | None = None
 
     @field_validator("findings", mode="before")
     @classmethod
@@ -86,6 +98,20 @@ class StepDoneInput(BaseModel):
                 raise ValueError("The summary must contain text")
             value.encode("utf-8")
         return value
+
+    @model_validator(mode="after")
+    def _suggestion_fits_its_harness(self) -> "StepDoneInput":
+        self.suggested
+        return self
+
+    @property
+    def suggested(self) -> SuggestedPicks | None:
+        """The suggestion the ``recommended_*`` fields hold, or None when the call sends none."""
+        picks = SuggestedPicks(
+            harness=self.recommended_harness, model=self.recommended_model, effort=self.recommended_effort,
+            ultracode=self.recommended_ultracode,
+        )
+        return None if picks.empty else picks
 
 
 class GateRequest(BaseModel):
@@ -139,12 +165,12 @@ KIND_REQUIRED_HINT = (
 #: Each work-item agent's step ids. Review's ``verify`` and Start work's ``create_ticket`` depend on the kind of
 #: work, so callers check a step with ``step_allowed``.
 AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
-    "start_work": frozenset({"picks", "draft", "ticket_draft", "sign_off", "create_ticket"}),
-    "build": frozenset({"picks", "plan", "code", "sign_off"}),
-    "review": frozenset({"picks", "fix_plan", "push_fixes", "sign_off", "ask_for_reviews"}),
-    "debug": frozenset({"picks", "reproduce", "find_cause", "plan_fix", "fix", "sign_off"}),
-    "pr_review": frozenset({"picks", "read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"}),
-    "answer": frozenset({"picks", "answer"}),
+    "start_work": frozenset({"draft", "ticket_draft", "sign_off", "create_ticket"}),
+    "build": frozenset({"plan", "code", "sign_off"}),
+    "review": frozenset({"fix_plan", "push_fixes", "sign_off", "ask_for_reviews"}),
+    "debug": frozenset({"reproduce", "find_cause", "plan_fix", "fix", "sign_off"}),
+    "pr_review": frozenset({"read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"}),
+    "answer": frozenset({"answer"}),
 }
 
 
@@ -324,21 +350,87 @@ def start_line_for_harness(
     return rebuilt + start_line.removeprefix(head)
 
 
+class Suggestion(NamedTuple):
+    """The pick a hand-off's next-agent ask opens on in place of its prefill, and the agent that suggested it."""
+
+    pick: HarnessPick
+    by: FlowAgent
+
+
 def _proposal(
     *, item: WorkItem, next_agent: FlowAgent, note: str | None, opening: StartPrefill, update_page_id: str | None,
+    suggestion: Suggestion | None = None,
 ) -> Proposal:
+    """The proposal a hand-off's next-agent ask shows. It opens on ``opening``'s prefill, or on ``suggestion``'s
+    pick, which it then also stores whole as its ``recommended_*`` fields with ``suggested_by``, so the card can
+    mark each pick that still holds the suggestion and the launch can record what was recommended."""
     kind = item.work_kind
-    start_line = _start_line_head(item=item, next_agent=next_agent, harness=opening.prefill.harness,
+    pick = suggestion.pick if suggestion is not None else opening.prefill
+    start_line = _start_line_head(item=item, next_agent=next_agent, harness=pick.harness,
                                   update_page_id=update_page_id)
     if note:
         start_line += "\n" + note
     heads = {harness: _start_line_head(item=item, next_agent=next_agent, harness=harness, update_page_id=update_page_id)
              for harness in get_args(StartHarness)}
+    recommended = {} if suggestion is None else {
+        "recommended_harness": pick.harness, "recommended_model": pick.model, "recommended_effort": pick.effort,
+        "recommended_ultracode": pick.ultracode, "suggested_by": suggestion.by,
+    }
     return Proposal(
         flow_agent=next_agent, work_item_id=item.id, work_kind=kind, start_line=start_line,
         repositories=item.repositories, branch=item.branch, working_folder="", start_line_heads=heads,
-        **opening.prefill.model_dump(exclude={"mode"}),
+        **pick.model_dump(exclude={"mode"}), **recommended,
     )
+
+
+def kept_suggestion(*, session: Session, suggested: SuggestedPicks | None) -> SuggestedPicks | None:
+    """``suggested`` while the person's "Suggest each agent's picks" is on, and None while it is off, so a
+    suggestion that arrives then is dropped."""
+    if suggested is None or not work_settings_in_transaction(session=session).suggest_picks:
+        return None
+    return suggested
+
+
+def _suggestion(
+    *, session: Session, launch: FactoryEventRow, flow_agent: FlowAgent, opening: StartPrefill,
+    suggested: SuggestedPicks | None, signed_off: bool = False,
+) -> Suggestion | None:
+    """The suggestion a next-agent ask opens on: ``suggested`` laid over the prefill, by the agent whose launch
+    is ``launch``. Refuses, with a hint for that agent, picks no start on the landing harness takes.
+    ``signed_off`` marks the suggestion of a sign-off the person just signed: the agent's call checked it against
+    the kind's picks of that moment, so one that no longer fits them is dropped, and the person's Sign off stands."""
+    suggested = kept_suggestion(session=session, suggested=suggested)
+    if suggested is None:
+        return None
+    try:
+        pick = suggested_pick(
+            prefill=opening.prefill, suggested=suggested,
+            suggester_on_mindshub=runs_on_mindshub(
+                session=session, harness=launch.harness, launch_mode=launch.data.get("launch_mode"),
+            ),
+        )
+        if pick.harness == "codex_engine" and not EngineStartEfforts(session).offers(pick.model, pick.effort):
+            raise SuggestionRefused(
+                "Codex · MindsHub offers no such effort for that model. Suggest a lower effort, or leave it out."
+            )
+    except SuggestionRefused as refused:
+        if signed_off:
+            return None
+        raise HandoffError("invalid_argument", hint=str(refused)) from None
+    return Suggestion(pick=pick, by=flow_agent)
+
+
+def _sign_off_suggestion(
+    *, session: Session, item: WorkItem, launch: FactoryEventRow, suggested: SuggestedPicks | None,
+) -> SuggestedPicks | None:
+    """The suggestion a sign-off keeps for the ask its Sign off opens: ``suggested`` while the person's setting
+    is on. Refuses, as a hand-off does, picks the next agent's card could not open on."""
+    kept = kept_suggestion(session=session, suggested=suggested)
+    if kept is not None:
+        assert item.flow_step is not None
+        _suggestion(session=session, launch=launch, flow_agent=item.flow_step,
+                    opening=_handoff_opening(session=session, item=item), suggested=kept)
+    return kept
 
 
 def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
@@ -355,7 +447,8 @@ def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
         elif original.prefill_source in ("project_default", "harness_default"):
             fallback_harness = original.prefill.harness
     return resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
-                                 work_kind=item.work_kind, user_default=default, fallback_harness=fallback_harness)
+                                 work_kind=item.work_kind, mode=item.mode, user_default=default,
+                                 fallback_harness=fallback_harness)
 
 
 def _handoff_note(proposal: Proposal) -> str | None:
@@ -400,9 +493,12 @@ def _open(
     *, session: Session, item: WorkItem, subject_session_id: str, kind: Literal["next", "ended", "final", "sign_off"],
     next_agent: FlowAgent | None, summary: str, source: EventSource = "sidecar", redo_of: str | None = None,
     note: str | None = None, report_digest: str | None = None, update_page_id: str | None = None,
+    suggested: SuggestedPicks | None = None, signed_off: bool = False,
 ) -> Ask:
     """Open the subject's hand-off ask. ``update_page_id`` is the Library page the next agent may update, which
-    only a run again of an agent started to update it carries."""
+    only a run again of an agent started to update it carries. ``suggested`` is the picks the subject suggested
+    for the next agent: a next-agent ask opens on them, and a sign-off keeps them for the ask its Sign off opens.
+    ``signed_off`` marks them as the picks of the sign-off the person just signed (``_suggestion``)."""
     assert update_page_id is None or next_agent is not None
     subject = last_launch_state_in_transaction(session=session, session_id=subject_session_id)
     if subject is None or item.flow_step is None:
@@ -417,7 +513,12 @@ def _open(
     opening = proposal = None
     if next_agent:
         opening = _handoff_opening(session=session, item=item)
-        proposal = _proposal(item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=update_page_id)
+        proposal = _proposal(
+            item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=update_page_id,
+            suggestion=_suggestion(session=session, launch=launch, flow_agent=item.flow_step, opening=opening,
+                                   suggested=suggested, signed_off=signed_off),
+        )
+    kept = _sign_off_suggestion(session=session, item=item, launch=launch, suggested=suggested) if kind == "sign_off" else None
     opened, _ = record_opening_in_transaction(
         db=session, user_id=item.owner_user_id, project_id=item.project_id, source=source,
         ask=Ask(
@@ -425,7 +526,8 @@ def _open(
             session_id=subject_session_id, work_item_id=item.id, harness=launch.harness, summary=summary,
             proposal=proposal, answerable_in=["inbox", "tab"],
             handoff=Handoff(kind=kind, flow_agent=item.flow_step, redo_of=redo_of, report_digest=report_digest,
-                            report_written=_report_written(session=session, item=item, subject_session_id=subject_session_id)),
+                            report_written=_report_written(session=session, item=item, subject_session_id=subject_session_id),
+                            suggested=kept),
         ),
     )
     assert opened is not None
@@ -442,14 +544,15 @@ def _open(
 def open_next_in_transaction(
     *, session: Session, item: WorkItem, subject_session_id: str, next_agent: FlowAgent | None,
     summary: str, redo_of: str | None = None, note: str | None = None, update_page_id: str | None = None,
-    source: EventSource = "sidecar",
+    source: EventSource = "sidecar", suggested: SuggestedPicks | None = None,
 ) -> Ask:
     """Open the subject's next-agent ask. ``source`` is ``window`` when the user's own call opens it, so the go
-    on it records ``started_by`` ``user`` (``launches._started_by``)."""
+    on it records ``started_by`` ``user`` (``launches._started_by``). ``suggested`` is the picks the subject
+    suggested for ``next_agent`` with the sign-off the person just signed."""
     return _open(
         session=session, item=item, subject_session_id=subject_session_id, kind="next" if next_agent else "final",
         next_agent=next_agent, summary=summary, source=source, redo_of=redo_of, note=note,
-        update_page_id=update_page_id,
+        update_page_id=update_page_id, suggested=suggested, signed_off=True,
     )
 
 
@@ -684,6 +787,12 @@ def _submit(
     existing = outstanding_handoff(session=session, item=item, subject_session_id=session_id)
     if args.agent_step is not None and not _valid_step(item=item, step=args.agent_step):
         raise HandoffError("invalid_argument")
+    suggested = args.suggested
+    if suggested is not None and "next" not in args.model_fields_set and args.agent_step != "sign_off":
+        raise HandoffError("invalid_argument", hint=(
+            "Send recommended_harness, recommended_model, recommended_effort and recommended_ultracode only with "
+            "your sign-off or your hand-off: they suggest the next agent's picks."
+        ))
     item = _take_kind_pick(session=session, item=item, args=args)
     if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
         _require_start_draft(session=session, item=item, subject_session_id=session_id)
@@ -735,7 +844,7 @@ def _submit(
     if "next" in args.model_fields_set:
         if args.agent_step is not None:
             if args.agent_step == "sign_off" and item.flow_step in _SIGN_OFF_AGENTS:
-                opening = 'Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
+                opening = 'Open Sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
                 if item.work_kind is None:
                     # The sign-off carries Start work's pick, and the kind names the agent Cowork offers next.
                     raise HandoffError("invalid_argument", hint=f"{opening} {KIND_REQUIRED_HINT}")
@@ -780,6 +889,14 @@ def _submit(
             )}
             if sign_off_digest:
                 existing.handoff = {**existing.handoff, "report_digest": sign_off_digest}
+            kept = None
+            if kind == "sign_off" and suggested is not None:
+                subject = last_launch_state_in_transaction(session=session, session_id=session_id)
+                assert subject is not None
+                kept = _sign_off_suggestion(session=session, item=item, launch=subject[0], suggested=suggested)
+            if kept is not None:
+                # The sign-off the person opened from the window keeps the suggestion its report arrives with.
+                existing.handoff = {**existing.handoff, "suggested": kept.model_dump(mode="json")}
             _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
             return {"gate_ask_id": existing.ask_id}, "refresh"
         if kind == "sign_off" and item.flow_step == "start_work" and existing.summary != args.summary:
@@ -797,7 +914,7 @@ def _submit(
     if kind == "sign_off":
         report_agent_step(session=session, item=item, agent_step="sign_off")
     opened = _open(session=session, item=item, subject_session_id=session_id, kind=kind, next_agent=target,
-                   summary=args.summary, report_digest=sign_off_digest)
+                   summary=args.summary, report_digest=sign_off_digest, suggested=suggested)
     _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
     return {"gate_ask_id": opened.ask_id}, "event"
 

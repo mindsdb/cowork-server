@@ -618,6 +618,8 @@ class FactoryPriceCatalog(FactoryModel, table=True):
     # None for a bundled snapshot, zero for a live read by an older build
     # that did not record Statsig's publication time, otherwise Unix milliseconds.
     publication_time: int | None = Field(default=None, sa_type=sa.BigInteger)
+    # Older parsers discarded image prices. Set once the same or a newer publication is read in full.
+    image_rates_loaded: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     active_price_ids: list[int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
     accepted_aliases: dict[str, list[str]] = Field(
         default_factory=dict, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'{}'")),
@@ -915,6 +917,11 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_session_records_user_activity", "user_id", "last_activity_at"),)
 
     verified_launch_item: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_mindshub_used: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_partial_history: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_uncorrelated_dispatch: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    # A live Anton chat retains its gateway ID when its Factory records are deleted.
+    anton_usage_after: datetime | None = Field(default=None, sa_type=UTCDateTime)
     session_id: str = Field(primary_key=True)
     schema_version: int
     record_version: int
@@ -981,6 +988,16 @@ class FactoryConversationRecordRow(FactoryModel, table=True):
     unpriced_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     unattributed_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     has_codex_measurements: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    # A native thread observed only through usage has no authority to switch the active tab.
+    codex_usage_only: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+
+
+class FactoryAntonGatewayDispatch(FactoryModel, table=True):
+    """A trace ID the SDK minted for a paid dispatch in the retained generation of a chat."""
+
+    __tablename__ = "factory_anton_gateway_dispatches"
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    trace_id: str = Field(primary_key=True)
 
 
 class MeasurementClock(FactoryModel, table=True):
@@ -1099,13 +1116,16 @@ class FactoryCodexTelemetryGap(FactoryModel, table=True):
 
     __tablename__ = "factory_codex_telemetry_gaps"
     __table_args__ = (
-        sa.Index("ix_factory_codex_gap_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),
+        sa.Index("ix_factory_codex_gap_due", "due_at", sqlite_where=sa.text("fired = 0")),
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
     launch_seq: int
-    # NULL means the timer fired. A healthy match removes the row.
-    due_at: datetime | None = Field(sa_type=UTCDateTime)
+    #: When the launch's first request with no telemetry runs out of time. It stays once the timer fires, as the
+    #: moment the warning began, so a read at an earlier moment (``codex_health.gap_expired``) finds no warning.
+    due_at: datetime = Field(sa_type=UTCDateTime)
+    #: Whether the timer fired. A healthy match removes the row.
+    fired: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
 
 
 class FactoryCodexObservation(FactoryModel, table=True):
@@ -1125,6 +1145,8 @@ class FactoryCodexObservation(FactoryModel, table=True):
     thread_id: str
     counts_key: str | None = None
     at: datetime = Field(sa_type=UTCDateTime)
+    # Earliest possible completion of a model hook with a proven turn or request-start boundary in that turn.
+    match_from: datetime | None = Field(default=None, sa_type=UTCDateTime)
     due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     matched: bool = False
     payload: dict[str, Any] = Field(sa_type=sa.JSON)
@@ -1464,6 +1486,9 @@ class LibraryTraySendRow(FactoryModel, table=True):
     writer_context: str | None = None
     engine_instruction_id: str | None = None
     transfer_attempt_id: str | None = None
+    #: The ``writer_reopen`` ask of a send made to an ended writer: the go
+    #: that reopens that writer with the send's notes (``tray_reopen``).
+    reopen_ask_id: str | None = None
     #: The current recipient authorized to read the carried notes.
     session_id: str
     agent_name: str
@@ -1721,6 +1746,10 @@ class FactoryRequestRecordRow(FactoryModel, table=True):
     model: str
     requested_model: str | None = Field(default=None)
     provider: str | None = Field(default=None)
+    payer: str | None = None
+    anton_role: str | None = None
+    gateway_session_id: str | None = None
+    usage_known: bool = Field(default=True, sa_column_kwargs={"server_default": "1"})
     effort: str | None = Field(default=None)
     speed: str | None = Field(default=None)
     began_at: datetime = Field(sa_type=UTCDateTime)
@@ -1866,15 +1895,30 @@ class FactoryPromptSubmission(FactoryModel, table=True):
 
 
 class FactoryHookTimingRow(FactoryModel, table=True):
-    """How long the sidecar took to validate and queue one hook it handled
-    (``cowork.factory.hook_timings``). A row names the hook's event and none
-    of its session, user or text, so it outlives a records delete."""
+    """How long the sidecar took over one hook it handled
+    (``cowork.factory.hook_timings``). A row names the hook's owner, its
+    harness and its event, and none of its session or text. The owner's
+    Delete all records removes the owner's rows
+    (``records_delete._delete_owner_sessions``)."""
 
     __tablename__ = "factory_hook_timings"
-    __table_args__ = (sa.CheckConstraint("handling_ms >= 0", name="ck_factory_hook_timings_handling_ms"),)
+    __table_args__ = (
+        sa.CheckConstraint("handling_ms >= 0", name="ck_factory_hook_timings_handling_ms"),
+        # ``contract.HostedHarness``: the harnesses whose hooks reach the hook endpoint.
+        sa.CheckConstraint("harness IN ('claude_code', 'codex_tab')", name="ck_factory_hook_timings_harness"),
+        # The usage summary reads one owner's rows, and a records delete removes them.
+        sa.Index("ix_factory_hook_timings_user_received_at", "user_id", "received_at"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
-    received_at: datetime = Field(sa_type=UTCDateTime, index=True)  # type: ignore[call-overload]
+    received_at: datetime = Field(sa_type=UTCDateTime)
+    #: The hook's owner, its capability's ``SessionScope.user_id``: an id, never text.
+    user_id: str
+    #: ``claude_code`` or ``codex_tab``, the harness whose hook input the body was read as.
+    harness: str
     #: The hook's event name, such as ``PostToolUse``.
     kind: str
+    #: From the hook's receipt to its stored commit, including its wait behind
+    #: the session's earlier hooks and the store's lock, and before any wait for
+    #: a person. A Codex SessionStart's time also holds the build of its memory.
     handling_ms: float

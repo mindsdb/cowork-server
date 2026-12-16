@@ -681,8 +681,9 @@ async def test_the_coordinator_and_its_proposals_open_on_no_kind_of_work_and_lau
         db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
         item=WorkItemCreate(title="Update the guide", work_kind="docs"),
     )
+    # The Docs row ships in Auto, so a new Docs work item starts in Auto and its opening says so.
     table_pick = {"harness": "claude_code", "launch_mode": "own_login", "model": "claude-sonnet-5-5", "effort": "low",
-                  "ultracode": False, "mode": "manual"}
+                  "ultracode": False, "mode": "auto"}
     async with api as client:
         # The table holds a Claude Code pick for the item's kind, which a Start box start would open on.
         prefill = await client.get(FACTORY_START_PREFILL_PATH, headers=START,
@@ -1063,7 +1064,7 @@ async def test_the_state_read_sends_a_proposals_start_line_and_proposer(api, fac
         "start_line": "Work on the login test.", "proposed_by_session_id": "coord", "proposed_by_name": "coord-alpha",
     }
     boxed_proposal = proposals[boxed["proposal_ask_id"]]
-    assert boxed_proposal["start_line"].startswith("Start work on work item")
+    assert boxed_proposal["start_line"].startswith("Plan on work item")
     # The Start box's card has no proposer, and the read still sends both keys.
     assert {key: boxed_proposal[key] for key in ("proposed_by_session_id", "proposed_by_name")} == {
         "proposed_by_session_id": None, "proposed_by_name": None,

@@ -17,7 +17,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.db.session import get_engine
 from cowork.dev_setup import run_dev_setup
 from cowork.factory import anton_events, anton_launch, launch_routes
-from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, anton_turn_workspace
+from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, anton_turn_workspace, installed_anton_version
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH
 from cowork.factory.handoff_answers import NextAgentRefused, NextAgentRequest, open_next_agent
 from cowork.factory.input_contracts import TrayInput
@@ -571,7 +571,7 @@ async def test_first_send_that_ends_before_its_question_reopens_start_for_one_ex
             assert (opening.json()["state"], opening.json()["session_id"]) == ("used", retry)
             with Session(get_engine(db_uri)) as db:
                 saved = db.exec(select(Message.content).where(Message.conversation_id == UUID(retry))).one()
-                assert saved.startswith("You are Start work ")
+                assert saved.startswith("You are the Plan agent ")
                 assert saved.endswith(answer.json()["start_line"])
         finally:
             finish.set()
@@ -644,7 +644,14 @@ async def test_slow_warmup_reaches_deadline_before_creating_a_chat(api, body, st
 
 def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability(monkeypatch):
     from anton.core import session as anton
+    from anton.core.llm import provider
 
+    def capable(sink, *, disable_model_failover, on_gateway_request, on_gateway_attempt):
+        pass
+
+    monkeypatch.setattr(provider, "observe_usage", capable, raising=False)
+    record = SimpleNamespace(model_fields={"attempt_id": None, "agent_id": None})
+    monkeypatch.setattr(provider, "ProviderUsageRecord", record, raising=False)
     monkeypatch.setattr(anton_launch, "version", lambda _: "intermediate")
     monkeypatch.setattr(anton, "ChatSessionConfig", SimpleNamespace(__dataclass_fields__={"cell_working_directory": None}))
     monkeypatch.setattr(anton, "ChatSession", SimpleNamespace())
@@ -656,6 +663,16 @@ def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability
         anton_launch.installed_anton_version()
     monkeypatch.setattr(anton.ChatSessionConfig, "__dataclass_fields__", {"cell_working_directory": None, "worktree_dirs": None})
     assert anton_launch.installed_anton_version() == "intermediate"
+    with monkeypatch.context() as old_receipt:
+        old_receipt.setattr(record, "model_fields", {"request_id": None})
+        with pytest.raises(AntonTooOld) as missing_identity:
+            anton_launch.installed_anton_version()
+        assert missing_identity.value.problem == "missing_support"
+    monkeypatch.setattr(provider, "observe_usage", lambda sink: None)
+    with pytest.raises(AntonTooOld) as missing_failover:
+        anton_launch.installed_anton_version()
+    assert missing_failover.value.problem == "missing_support"
+    monkeypatch.setattr(provider, "observe_usage", capable)
     monkeypatch.setattr(anton.ChatSessionConfig, "__dataclass_fields__", {})
     with pytest.raises(AntonTooOld):
         anton_launch.installed_anton_version()
@@ -679,6 +696,14 @@ def test_the_version_refusal_names_what_keeps_anton_from_factory(monkeypatch, in
     from importlib.metadata import PackageNotFoundError
 
     from anton.core import session as anton
+    from anton.core.llm import provider
+
+    def capable(sink, *, disable_model_failover, on_gateway_request, on_gateway_attempt):
+        pass
+
+    monkeypatch.setattr(provider, "observe_usage", capable, raising=False)
+    monkeypatch.setattr(provider, "ProviderUsageRecord",
+                        SimpleNamespace(model_fields={"attempt_id": None, "agent_id": None}), raising=False)
 
     def package_version(_name):
         if installed is None:
@@ -786,8 +811,8 @@ async def test_confined_writers_require_git_storage_in_the_project(
             launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=go)
             assert launched.status_code == 200, launched.text
             assert len(sent) == roles.index(role) + 1
-            assert f"You are {role.capitalize()} " in sent[-1]
-            assert "Your sign-off" in sent[-1] and "To hand off:" in sent[-1]
+            assert f"You are the {role.capitalize()} agent " in sent[-1]
+            assert "Sign-off (sign_off)" in sent[-1] and "To hand off:" in sent[-1]
             assert "Recall anton-git-pr before working with the repository or a pull request." in sent[-1]
             assert sent[-1].endswith(launched.json()["start_line"])
             # A stopped writer that takes its folders back is checked the same way.
@@ -1442,3 +1467,84 @@ async def test_the_first_turn_replies_in_the_apps_language(api, body, starts, fa
     # This stand-in starts no producer, so the start fails after the handler took the locale.
     assert (response.status_code, response.json()["detail"]) == (409, "anton_start_failed")
     assert seen == [{"ui_locale": "pt-BR"}]
+
+
+async def test_non_streaming_request_to_a_launched_agent_records_the_call_and_preserves_its_json_answer(
+    api, body, factory_home, starts, monkeypatch,
+):
+    from datetime import timedelta
+
+    from anton.core.llm import provider
+    from anton.core.llm.provider import StreamTextDelta
+    from cowork.db import session as db_session
+    from cowork.factory.measurement_writer import flush_due_requests
+    from cowork.handlers.response_routing import RouteDecision
+    from cowork.factory.models import FactoryRequestRecordRow, FactoryTurnRecordRow
+    from cowork.harnesses.anton_harness.stream_formatter import format_responses_stream
+    from tests.factory.test_anton_events import provider_call
+
+    async def accepted(*, turn, ui_locale):
+        pass
+
+    class Harness:
+        id = "anton"
+        formatter = staticmethod(format_responses_stream)
+
+        async def stream_response(self, **kwargs):
+            observer = anton_events.turn_observer()
+            if str(kwargs["conversation"].id) == agent:
+                assert observer is not None
+                observer.record_usage(provider_call("inline-request"))
+            else:
+                assert observer is None
+            yield StreamTextDelta(text="Collected answer.")
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", accepted)
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    agent = str(uuid4())
+    db_uri = factory_home.db_uri
+    monkeypatch.setattr(db_session.settings.database, "uri", db_uri)
+    async with api as client:
+        receipt = await _opening(client, body, starts)
+        await _prepare(client=client, receipt=receipt, session_id=agent)
+        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, agent))
+        assert launched.status_code == 200, launched.text
+
+    adapter = anton_events.AntonEvents(db_uri=db_uri)
+    adapter.start()
+    adapter.register()
+    monkeypatch.setattr(anton_events, "registered_anton_store", lambda: db_uri)
+    try:
+        handler = ResponsesHandler()
+        handler.harness = Harness()
+        reply = await handler.handle(ResponsesRequest(conversation=agent, input="Next step", stream=False,
+                                                     model=starts["model"], project_id=UUID(body["project_id"])))
+        assert reply.output[0].content[0].text == "Collected answer."
+        assert adapter.writer.flush(timeout=5)
+        flush_due_requests(db_uri=db_uri, now=datetime.now(UTC) + timedelta(minutes=5))
+        with read_transaction(db_uri=db_uri) as db:
+            assert db.get(FactoryRequestRecordRow, (agent, "inline-request", 0)).turn_index == 1
+            assert db.get(FactoryTurnRecordRow, (agent, 1)).complete
+
+        # A sidecar still on the pinned package finds the saved Factory agent on its next ordinary send.
+        # Exercise the production capability check after this launch fixture's successful go.
+        monkeypatch.setattr(anton_launch, "version", lambda _: "2.26.12.15.1rc4")
+        monkeypatch.setattr(anton_launch, "installed_anton_version", installed_anton_version)
+        monkeypatch.delattr(provider, "observe_usage", raising=False)
+        with pytest.raises(HTTPException) as refused:
+            await handler.handle(ResponsesRequest(conversation=agent, input="Next step", stream=True,
+                                                  project_id=UUID(body["project_id"])))
+        assert (refused.value.status_code, refused.value.detail) == (409, "anton_too_old")
+        assert refused.value.headers[anton_launch.ANTON_PROBLEM_HEADER] == "missing_support"
+        assert refused.value.headers[anton_launch.ANTON_INSTALLED_HEADER] == "2.26.12.15.1rc4"
+
+        async def delegate(**kwargs):
+            assert not kwargs["is_factory_anton"]
+            return RouteDecision(route=DELEGATED_AGENTIC, reason="fixture"), None
+
+        monkeypatch.setattr(handler, "_route_request", delegate)
+        ordinary = await handler.handle(ResponsesRequest(conversation=str(uuid4()), input="Another task",
+                                                        model=starts["model"], project_id=UUID(body["project_id"])))
+        assert ordinary.output[0].content[0].text == "Collected answer."
+    finally:
+        adapter.close(timeout=5)

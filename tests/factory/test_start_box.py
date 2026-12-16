@@ -78,7 +78,7 @@ APPROVAL_LINE = {
 
 
 @pytest.mark.parametrize(("kind", "agent", "label", "skills"), [
-    ("small_fix", "start_work", "Start work", ["small-fix", "start-work", "findings-format"]),
+    ("small_fix", "start_work", "Plan", ["small-fix", "start-work", "findings-format"]),
     ("pr_review", "pr_review", "PR review", ["pr-review", "findings-format"]),
 ])
 async def test_one_click_records_the_source_and_launches_once(api, body, factory_home, kind, agent, label, skills):
@@ -208,14 +208,18 @@ async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(
         assert (retried.status_code, retried.json()["model"]) == (200, "sonnet")
 
 
-@pytest.mark.parametrize(("kind", "source", "model", "effort"), [
-    ("docs", "kind_of_work_table", "claude-sonnet-5-5", "low"),
-    ("general", "harness_default", None, None),
-    ("general", "user_default", "claude-sonnet-5-5", "high"),
+@pytest.mark.parametrize(("kind", "source", "model", "effort", "starts_in"), [
+    # The Docs row ships in Auto and General's in Manual.
+    ("docs", "kind_of_work_table", "claude-sonnet-5-5", "low", "auto"),
+    ("general", "harness_default", None, None, "manual"),
+    ("general", "user_default", "claude-sonnet-5-5", "high", "manual"),
 ])
 async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_pick(
-    api, body, factory_home, kind, source, model, effort,
+    api, body, factory_home, kind, source, model, effort, starts_in,
 ):
+    """The opening shows the picks a Start may change, and the mode the work item starts in: its kind's row's
+    mode, which no Start picks, whatever source the picks come from. The Start takes that opening, and the go and
+    the launch carry the same mode beside the final pick."""
     async with api as client:
         if source == "user_default":
             saved = await client.put(FACTORY_DEFAULT_PICKS_PATH + "/claude_code", headers=START,
@@ -227,7 +231,7 @@ async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_
         opening = result.json()
         assert opening == {"prefill_source": source, "prefill": {
             "harness": "claude_code", "launch_mode": "own_login", "model": model, "effort": effort,
-            "ultracode": False, "mode": "manual",
+            "ultracode": False, "mode": starts_in,
         }}
         final = PICK if kind == "docs" else {"model": model, "effort": effort, "ultracode": False}
         request = {**body, "work_kind": kind, "opening": opening, "pick": final}
@@ -238,13 +242,16 @@ async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_
         assert (stage.json()["opening"], stage.json()["pick"]) == (opening, {**final, "harness": "claude_code"})
         answered = next(event.data for event in _events(home=factory_home) if event.kind == "ask.answered")
         assert {key: answered[key] for key in opening} == opening
-        assert (answered["work_kind"], answered["pick"]) == (kind, {**opening["prefill"], **final})
+        assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"]).mode == starts_in
+        assert (answered["work_kind"], answered["pick"]) == (kind, {**opening["prefill"], **final, "mode": starts_in})
         session_id = str(uuid4())
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
         assert (launch.json()["model"], launch.json()["effort"], launch.json()["mode"]) == (
-            final["model"], final["effort"], "manual",
+            final["model"], final["effort"], starts_in,
         )
+        # The launch leaves the work item in the mode it started in.
+        assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"]).mode == starts_in
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
     assert (record.launch.prefill.model_dump(), record.launch.prefill_source) == (opening["prefill"], source)
     assert record.launch.launched.model_dump() == answered["pick"]
@@ -309,6 +316,26 @@ async def test_changing_kind_resolves_a_new_opening_and_a_failed_launch_preserve
         )
     latest = [event.data for event in _events(home=factory_home) if event.kind == "ask.answered"][-1]
     assert (latest["work_kind"], latest["prefill"], latest["pick"]["model"]) == ("docs", docs["prefill"], PICK["model"])
+
+
+@pytest.mark.parametrize(("made_as", "changed_to", "mode"), [("docs", "small_fix", "auto"), ("small_fix", "docs", "manual")],
+                         ids=["a Docs Draft, made in Auto", "a Small fix Draft, made in Manual"])
+async def test_a_drafts_new_opening_after_a_kind_change_reports_the_drafts_own_mode(
+    api, body, factory_home, made_as, changed_to, mode,
+):
+    """A Draft keeps the mode it was made in when its kind changes, and its first start runs in that mode. So the
+    opening its first start gets for the new kind reports that mode, not the one a new work item of that kind
+    would start in."""
+    async with api as client:
+        created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**body, "work_kind": made_as})
+        assert created.status_code == 201, created.text
+        item_path = f"{FACTORY_WORK_ITEMS_PATH}/{created.json()['id']}"
+        assert (await client.patch(item_path, headers=START, json={"work_kind": changed_to})).status_code == 200
+        changed = (await client.get(item_path + "/first-start", headers=START)).json()
+        assert (changed["work_kind"], changed["opening"]["prefill_source"], changed["opening"]["prefill"]["mode"]) == (
+            changed_to, "kind_of_work_table", mode,
+        )
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=created.json()["id"]).mode == mode
 
 
 async def test_first_agent_answer_cannot_authorize_a_later_flow_step(api, body, factory_home):
@@ -584,7 +611,7 @@ async def test_a_start_that_names_a_page_lets_its_first_agent_update_that_page(a
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
     # The start line sends the agent to the page, so it saves a version there rather than a new page.
-    label = "PR review" if kind == "pr_review" else "Start work"
+    label = "PR review" if kind == "pr_review" else "Plan"
     assert launch.json()["start_line"] == (
         f"{label} on work item {short_work_item_id(receipt['id'])} ({kind.replace('_', ' ')}). "
         f"Read it with work_item_get for {receipt['id']}, {SKILLS_LINE[kind]}. "
@@ -796,7 +823,7 @@ async def test_start_on_a_todo_makes_it_the_work_item_in_place(api, body, factor
         assert (stage["state"], stage["flow_agent"], stage["work_kind"]) == ("approved", "start_work", "small_fix")
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
-        assert launch.json()["start_line"].startswith(f"Start work on work item {short_work_item_id(todo['id'])}")
+        assert launch.json()["start_line"].startswith(f"Plan on work item {short_work_item_id(todo['id'])}")
         again = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**request, "request_id": str(uuid4())})
         assert (again.status_code, again.json()) == (409, {"reason": "not_a_draft_todo"})
         comments = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{todo['id']}/comments", headers=START)

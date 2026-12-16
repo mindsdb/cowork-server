@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import time
@@ -39,6 +40,7 @@ from cowork.factory.launches import (
     ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, checked_skill_graph, dependency_layers, fail_launch,
     hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
 )
+from cowork.factory.library import publish_pending_page
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
@@ -72,7 +74,7 @@ ANTON_INSTALLED_HEADER = "X-Cowork-Anton-Installed"
 ANTON_REQUIRED_HEADER = "X-Cowork-Anton-Required"
 ANTON_PROBLEM_HEADER = "X-Cowork-Anton-Problem"
 #: What keeps this sidecar's Anton from running a Factory agent: no anton-agent package, a version below
-#: ``ANTON_REQUIRED_VERSION``, or a version at or above it that lacks the worktree support. Mirrored in cowork's
+#: ``ANTON_REQUIRED_VERSION``, or a version at or above it that lacks the Factory worktree or provider support. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 AntonProblem = Literal["not_installed", "too_old", "missing_support"]
 #: The refusals of an Anton go that the same go meets again until the person updates Anton or changes the Project. The
@@ -113,7 +115,7 @@ def anton_package_version() -> str:
     """The installed anton-agent's version, when it is at or above ``ANTON_REQUIRED_VERSION``. Raises ``AntonTooOld``
     with ``not_installed`` or ``too_old`` otherwise. It reads the package's metadata alone, so the go check refuses a
     missing or old Anton before it waits for the agent runtime's warm-up, which imports anton. A version Python's
-    packaging can't read is never below the floor, so only the worktree support decides it."""
+    packaging can't read is never below the floor, so the capability check decides it."""
     try:
         installed = version("anton-agent")
     except PackageNotFoundError:
@@ -132,14 +134,18 @@ def anton_package_version() -> str:
 
 def installed_anton_version() -> str:
     """The installed anton-agent's version, when it can run a Factory agent: at or above the floor
-    (``anton_package_version``) and with the worktree support. Raises ``AntonTooOld`` otherwise."""
+    (``anton_package_version``) and with the worktree, usage and failover controls. Raises ``AntonTooOld`` otherwise."""
     installed = anton_package_version()
     try:
+        from anton.core.llm.provider import ProviderUsageRecord, observe_usage
         from anton.core.session import ChatSession, ChatSessionConfig
-    except ImportError:
+        parameters = inspect.signature(observe_usage).parameters
+    except (ImportError, TypeError, ValueError):
         raise AntonTooOld(problem="missing_support", installed=installed) from None
     if (not {"cell_working_directory", "worktree_dirs"}.issubset(ChatSessionConfig.__dataclass_fields__)
-            or not callable(getattr(ChatSession, "close_worktree_backends", None))):
+            or not callable(getattr(ChatSession, "close_worktree_backends", None))
+            or not {"disable_model_failover", "on_gateway_request", "on_gateway_attempt"}.issubset(parameters)
+            or not {"attempt_id", "agent_id"}.issubset(getattr(ProviderUsageRecord, "model_fields", {}))):
         raise AntonTooOld(problem="missing_support", installed=installed)
     return installed
 
@@ -161,7 +167,9 @@ def reopen_refused_anton_go(*, db_uri: str, owner: str | None, ask_id: str, open
     """Give an unused Anton go that this sidecar refused with ``reason`` a fresh card, so the person's next click can
     pick another harness, as ``launches.reopen_changed_permission`` does for a changed permission mode. The same go
     would meet the same refusal until the person updates Anton or changes the Project. A go of another opening than
-    ``opened_seq`` names, a go that was used, and a go whose work item is gone or closed stay as they are."""
+    ``opened_seq`` names, a go that was used, and a go whose work item is gone or closed stay as they are. A go Auto
+    recorded adds to its work item's Auto decision log that the agent did not start, and why, and the log's page is
+    published once the write commits."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.user_id != owner or (opened_seq is not None and row.opened_seq != opened_seq)
@@ -170,8 +178,10 @@ def reopen_refused_anton_go(*, db_uri: str, owner: str | None, ask_id: str, open
                 or row.go_used_at is not None or row.launch_session_id is not None
                 or go_item_closed(session=db, row=row)):
             return
-        reopen_launch_ask(session=db, row=row, reason=reason)
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    if auto_log_page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=auto_log_page_id)
 
 
 @dataclass(frozen=True)
@@ -273,6 +283,8 @@ def verified_anton_skills(conversation_id: str, digest: str | None) -> tuple[tup
 def requires_anton_turn(*, session: Session, conversation_id: str, project_id: str | None) -> bool:
     if not _factory_chat_ready(session=session, conversation_id=conversation_id, project_id=project_id):
         return False
+    # An existing agent can outlive the sidecar or Anton build that launched it.
+    installed_anton_version()
     state = last_launch_state_in_transaction(session=session, session_id=conversation_id)
     if state is not None:
         verified_anton_skills(conversation_id, state[0].skill_bundle_digest)

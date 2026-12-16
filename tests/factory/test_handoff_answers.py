@@ -457,6 +457,36 @@ async def test_a_proposal_closed_while_git_makes_the_branch_leaves_no_branch(
     assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id).branch is None
 
 
+async def test_a_start_auto_declines_is_refused_before_git_makes_the_branch(
+    api, body, factory_home, monkeypatch, tmp_path, add_work_item_project_resources,
+):
+    """A Start marked ``by_auto`` on an ask Auto doesn't start is refused before the branch route touches Git, and
+    the same Start as a click makes the branch."""
+    monkeypatch.setattr(worktrees, "worktree_role_supported", lambda *, flow_agent: flow_agent == "build")
+    async with api as client:
+        item_id, _, gate, checkout = await _code_cards(
+            client, body, factory_home, tmp_path, add_work_item_project_resources,
+        )
+        create = work_item_branch.create_repository_branches
+        git_runs = []
+
+        def counted(**kwargs):
+            git_runs.append(kwargs["branch"])
+            return create(**kwargs)
+
+        monkeypatch.setattr(work_item_branch, "create_repository_branches", counted)
+        declined = await _branch_start(client, gate, pick=PICK, by_auto=True)
+        assert (declined.status_code, declined.json()) == (409, {"error": "auto_declined"}), declined.text
+        assert git_runs == []
+        assert git(checkout, "branch", "--list", "work-item-fixture") == ""
+        row = _row(factory_home, gate.ask_id)
+        assert (row.state, row.go_recorded_at) == ("open", None)
+        assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id).branch is None
+        clicked = await _branch_start(client, gate, pick=PICK)
+        assert clicked.status_code == 200, clicked.text
+        assert git_runs == ["work-item-fixture"]
+
+
 async def test_exit_before_spawn_registration_recovers_the_new_role_once(api, body, factory_home):
     async with api as client:
         item_id, _ = await _start_item(client, body, "general")
