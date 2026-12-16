@@ -27,6 +27,13 @@ class FactoryConnectorRefusal(Exception):
     """Only safe, agent-facing text may leave the reader in this exception."""
 
 
+LINEAR_CONNECTION_MISSING = (
+    "linear_connection_missing: This project has no Linear connection. "
+    "Tell the user to connect Linear in Connect Apps and Data if needed, "
+    "then select the account in the project's connections and set the Linear team key."
+)
+
+
 _PROVIDER_ERRORS = (WorkspaceError, httpx.HTTPError, OSError, ValueError, TypeError, KeyError, AttributeError)
 _MAX_ISSUE_RESPONSE_BYTES = 4 * 1024 * 1024
 
@@ -195,8 +202,14 @@ class FactoryConnectorReader:
         return {"repo": target.repo, "number": number, "state": state, "url": actual_url, **result}
 
     def _linear_issue(self, *, identifier: str) -> dict:
-        if len(self.linear_names) != 1 or not _team_issue(identifier=identifier, team=self.team):
+        if not self.linear_names:
+            raise FactoryConnectorRefusal(LINEAR_CONNECTION_MISSING)
+
+        issue_team = identifier.partition("-")[0]
+        if len(self.linear_names) != 1 or not self.team or not _team_issue(identifier=identifier, team=issue_team):
             raise FactoryConnectorRefusal("out_of_scope")
+        if issue_team != self.team:
+            raise FactoryConnectorRefusal(f"out_of_scope: This project's Linear team is {self.team}.")
         item = self.integrations.read(self.project, SourceContextRequest(
             provider="linear", kind="issue", url=identifier, connection_name=next(iter(self.linear_names)),
         ), linear_team=self.team)
