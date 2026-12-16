@@ -26,8 +26,15 @@ launch when that comes later.
   moves on, or waits for something else, closes the ask as answered in the
   Terminal.
 - A permission prompt that still shows 5 seconds after the window's allow of
-  the newest wait, with no hook since, sends that ask back to the Terminal,
-  and that tool's later asks in the session.
+  the newest wait, with no hook since but Claude Code's reminder of that
+  prompt, sends that ask back to the Terminal, once. Claude Code 2.1.348 waits
+  for every PermissionRequest hook before it applies an answer, so another hook
+  of the user's can hold the prompt after the allow. Claude Code 2.1.350
+  applies the first answer at once. The ask keeps the answer and
+  its hold, and a row that then works or waits for something else reads the
+  prompt as gone: the ask is sent again, and Claude Code's record says whose
+  answer ran. An idle row, as after an Esc or a No in the Terminal, leaves the
+  ask to the turn's Interrupt or Stop. The tool's later asks keep the Inbox.
 
 A row that disappears never ends or fails a session. Agent-list events carry
 the source ``agent_view``. A repeated poll adds no new event.
@@ -44,7 +51,8 @@ import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import (
-    awaits_draft_pr_call, finish_in_transaction, get_ask_broker, record_opening_in_transaction, return_to_tab_in_transaction,
+    awaits_draft_pr_call, finish_in_transaction, get_ask_broker, prompt_gone_in_transaction, record_opening_in_transaction,
+    return_to_tab_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, HookMatch, opened_ahead
 from cowork.factory.claude_hook_watch import open_window, policy_at
@@ -129,7 +137,7 @@ class _Changes:
 
     stored: bool = False
     state_changed: bool = False
-    #: Asks that closed or went back to the Terminal, whose adapter holds are released.
+    #: Asks that closed, whose adapter holds are released.
     released: list[str] = field(default_factory=list)
 
     def after_commit(self, *, db_uri: str) -> None:
@@ -356,23 +364,28 @@ class _Step:
         ))
 
     def _still_asks(self, *, waits: list[AskRow]) -> None:
-        """An Inbox allow that left the permission prompt showing sends its ask back to the Terminal.
+        """An Inbox allow that left the permission prompt showing sends its ask back to the Terminal, once.
 
         Only the newest wait can be the prompt that shows, and a hook since the
-        allow, such as another tool's request, means the agent moved on."""
+        allow, such as another tool's request, means the agent moved on. Claude
+        Code's reminder of the prompt on screen is a hook too, which can come
+        after a quick allow, so a reminder the ask recorded (``reminded_at``)
+        doesn't count as one. The ask keeps its answer and its hold: Claude Code
+        applies the allow once its other hooks let go, which a held hook makes
+        late, and its record then settles the ask as the Inbox's answer."""
         if not waits:
             return
         row = waits[-1]
         mark = HookMatch.model_validate(row.hook_match) if row.hook_match is not None else None
-        if (mark is not None and mark.launch == self.launch.seq and row.source == "hook" and row.kind == "permission"
-                and row.sent_at is not None and row.decision in ALLOWS and self.polled_at - row.sent_at >= ALLOW_SETTLE
-                and (self.hook is None or self.hook.last_received_at <= row.sent_at)):
+        if (mark is not None and mark.terminal_reason is None and mark.launch == self.launch.seq and row.source == "hook"
+                and row.kind == "permission" and row.sent_at is not None and row.decision in ALLOWS
+                and self.polled_at - row.sent_at >= ALLOW_SETTLE
+                and (self.hook is None or self.hook.last_received_at <= max(row.sent_at, mark.reminded_at or row.sent_at))):
             row.hook_match = mark.model_copy(update={"terminal_reason": "still_asks"}).model_dump(mode="json")
-            return_to_tab_in_transaction(session=self.db, row=row, at=self.polled_at)
-            self.changes.released.append(row.ask_id)
+            return_to_tab_in_transaction(session=self.db, row=row, at=self.polled_at, keep_answer=True)
             self.changes.state_changed = True
 
-    def _moved_on(self, *, waits: list[AskRow]) -> None:
+    def _moved_on(self, *, waits: list[AskRow], idle: bool) -> None:
         """A row that no longer waits, or waits for something else, answered in the Terminal each Claude Code ask
         that a waiting row showed.
 
@@ -381,10 +394,21 @@ class _Step:
         list shows a session waiting for as long as its PermissionRequest hook holds the
         dialog, so moving on means the Terminal answered. An Inbox answer stores
         ``sent_at`` under the writer lock before the hook gets it (``AskBroker.answer``),
-        so a row that moved on because of that answer is skipped here."""
+        so a row that moved on because of that answer is skipped here. A sent allow
+        whose prompt kept showing (``_still_asks``) stays open too. A row that works or
+        waits for something else says the tool ran, so the Inbox shows the ask as sent
+        again until Claude Code's record says whose answer ran. An idle row says only
+        that the turn ended, as after an Esc or a No in the Terminal, which runs no tool,
+        so that ask waits for the Interrupt or the Stop to settle it (``claude_permission_asks``)."""
         waited = self.previous.waited_asks if self.previous is not None else frozenset()
         for row in waits:
-            if row.harness != "claude_code" or row.source not in ("hook", "agent_view") or row.sent_at is not None:
+            if row.harness != "claude_code" or row.source not in ("hook", "agent_view"):
+                continue
+            if row.sent_at is not None:
+                if (not idle and row.hook_match is not None
+                        and HookMatch.model_validate(row.hook_match).terminal_reason == "still_asks"):
+                    prompt_gone_in_transaction(session=self.db, row=row, at=self.polled_at, source="agent_view")
+                    self.changes.state_changed = True
                 continue
             if awaits_draft_pr_call(row=row):
                 # An answer at the Terminal's prompt never counts as the user's: the call takes the ask over.
@@ -460,7 +484,7 @@ class _Step:
         )
         waits = _open_waits(db=self.db, session_id=self.session_id)
         if row.status != "waiting" or switched:
-            self._moved_on(waits=waits)
+            self._moved_on(waits=waits, idle=row.status == "idle")
             waits = [wait for wait in waits if wait.state == "open"]
         if row.status == "waiting" and row.waiting_for == PERMISSION_PROMPT:
             self._still_asks(waits=waits)

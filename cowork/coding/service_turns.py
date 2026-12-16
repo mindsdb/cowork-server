@@ -440,6 +440,8 @@ class CodingTurnOperations:
             busy = self._shared_folder_conflict(session_id, self._shared_roots(session))
             if busy:
                 raise RuntimeError(busy)
+            if factory_input and factory_input.tray_send_id:
+                self.runtimes.check_factory_turn_terminal(session_id, factory_input.launch_seq)
             engine_attachments = validate_references(session, attachments)
             # Mode changes must finish preflight before allocating a new run.
             if continue_completed:

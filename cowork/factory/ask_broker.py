@@ -308,14 +308,43 @@ def tab_only_in_transaction(*, session: Session, row: AskRow) -> None:
 
 
 def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime,
-                                 source: EventSource = "agent_view") -> None:
+                                 source: EventSource = "agent_view", keep_answer: bool = False) -> None:
     """Send an ask back to its tab, which still shows the prompt after the window's sent answer, in the caller's
-    write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended."""
-    tab_only_in_transaction(session=session, row=row)
+    write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended.
+
+    With ``keep_answer`` only the tab answers it now, and the ask keeps the sent answer, its ``sent_at`` and its
+    ``decision``: a Claude Code hook still holds that answer, which Claude Code applies once its other hooks let go,
+    and Claude Code's own record then settles the ask (``claude_permission_asks._settle``). Without it the window's
+    answer is forgotten, as for a Codex tab whose bridge never wrote it."""
+    if keep_answer:
+        row.answerable_in = ["tab"]
+        session.add(row)
+    else:
+        tab_only_in_transaction(session=session, row=row)
     tool = HookMatch.model_validate(row.hook_match).tool if row.hook_match is not None else None
     append_in_transaction(session=session, event=AskReturned(
         **_scope(row=row), source=source, at=at,
         data=AskReturnedData(ask_id=row.ask_id, opened_seq=row.opened_seq or None, tool_name=tool),
+    ))
+
+
+def prompt_gone_in_transaction(*, session: Session, row: AskRow, at: datetime, source: EventSource) -> None:
+    """Undo a return that kept the window's answer (``return_to_tab_in_transaction``), in the caller's write, once the
+    prompt that kept showing is gone: Claude Code applied the allow, or the person answered in the Terminal. The ask
+    stays open with its answer until Claude Code's record says which, and the Inbox shows it as sent again. A sent
+    hook ask was one the Inbox answers, which ``claude_permission_asks`` opens answerable in both places.
+
+    Its new ``ask.sent`` ends the agent's wait again at ``at``, when a poll or a hook saw the prompt gone, and never
+    at the original ``sent_at``: a Stop pressed while the prompt showed reads no event from before its request
+    (``session_stops.apply_stop``)."""
+    row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(
+        update={"terminal_reason": None},
+    ).model_dump(mode="json")
+    row.answerable_in = ["inbox", "tab"]
+    session.add(row)
+    append_in_transaction(session=session, event=AskSent(
+        **_scope(row=row), source=source, at=at,
+        data=AskSentData(ask_id=row.ask_id, opened_seq=row.opened_seq or None, decision=row.decision),
     ))
 
 

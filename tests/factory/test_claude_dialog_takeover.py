@@ -82,8 +82,9 @@ def _after(moment: datetime, seconds: float) -> float:
 
 
 class _Coordinator:
-    """The coordinator's Bash prompt, which opens no ask of its own, so the agent list's card shows it. The
-    Terminal answers it at 11, and the coordinator calls ExitPlanMode before the list's next poll."""
+    """The coordinator's prompt that no hook reports, such as a sandbox network prompt for its Bash command, so the
+    agent list's card shows it. The Terminal answers it at 11, and the coordinator calls ExitPlanMode before the list's
+    next poll."""
 
     def __init__(self, home, tmp_path: Path) -> None:
         self.home = home
@@ -92,8 +93,6 @@ class _Coordinator:
         self.seq = launch(home, flow_agent="coordinator")
         self.hook(1, "SessionStart", source="startup")
         self.hook(2, "UserPromptSubmit", prompt="Plan the next step", prompt_id="p1")
-        assert self.hook(3, "PermissionRequest", prompt_id="p1", tool_name="Bash", tool_input={"command": "make test"}) is None
-        assert asks(home) == []
         poll(home, self.seq, 5, "waiting", "permission prompt")
         poll(home, self.seq, 10, "waiting", "permission prompt")
         self.card, = asks(home)

@@ -183,9 +183,17 @@ class OwnEffort(BaseModel):
     ultracode: StrictBool
 
 
+#: Why Cowork offers to replace the coordinator: it ran four hours, it compacted, a second start found it running,
+#: or it proposed its own replacement (``cowork.factory.coordinator_lifecycle``).
+ReplaceReason = Literal["four_hours", "compacted", "second_start", "proposed"]
+
+
 class Proposal(BaseModel):
     #: The predecessor's immutable session ID on a coordinator replacement.
     replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Why a coordinator replacement's card opened. An open card keeps the reason it opened with, and every other
+    #: proposal has none. Mirrored in cowork's parseAskProposal (src/renderer/cowork/factory/asks/types.ts).
+    replace_reason: ReplaceReason | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_agent: FlowAgent
     work_item_id: str | None = None
     work_kind: WorkKind | None = None
@@ -493,11 +501,11 @@ class AskOpenedData(AskOpening):
     launch_failure_reason: str | None = None
 
 
-#: Why an ask went back to its Terminal: ``still_asks`` when Claude Code still
-#: showed its permission prompt after the window's allow
-#: (``cowork.factory.claude_agent_view``), and for that tool's later asks in
-#: the same session, or would still show it, as for an MCP tool whose server
-#: marks it ``requiresUserInteraction``. Mirrored in cowork's
+#: Why an ask went back to its Terminal: ``still_asks`` while Claude Code
+#: still shows the permission prompt the window's allow answered
+#: (``cowork.factory.claude_agent_view``), until the prompt is gone, or when it
+#: would keep showing it, as for an MCP tool whose server marks it
+#: ``requiresUserInteraction``. Mirrored in cowork's
 #: src/renderer/cowork/factory/asks/types.ts (``ASK_TERMINAL_REASONS``).
 TerminalReason = Literal["still_asks"]
 
@@ -530,6 +538,10 @@ class HookMatch(BaseModel):
     origin: str | None = None
     tool: str | None = None
     terminal_reason: TerminalReason | None = None
+    #: When Claude Code's reminder of the prompt on screen reached the sidecar after the window's allow was sent, while
+    #: this ask was the conversation's only open one. Claude Code sends that reminder only while a prompt still shows,
+    #: so the agent list reads the prompt as this one's despite the reminder's hook (``claude_agent_view``).
+    reminded_at: AwareDatetime | None = None
     #: A generic permission notification opened this card before a detailed
     #: report took it over (``cowork.factory.claude_permission_asks``).
     permission_notice: bool = False

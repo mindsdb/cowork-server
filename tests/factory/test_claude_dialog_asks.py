@@ -296,20 +296,62 @@ def test_a_dialog_the_inbox_cannot_answer_points_to_the_tab(home, tool, tool_inp
         answer(home, {"decision": "plan_accepted"} if tool == "ExitPlanMode" else {"answers": [{"index": 0, "values": ["streaming"]}]})
 
 
-def test_the_coordinator_asks_its_questions_and_plans_and_keeps_its_permissions(home):
+@pytest.mark.parametrize("decision", ["allow_once", "deny"])
+def test_the_coordinators_permission_holds_its_hook_for_the_inbox_with_its_command(home, decision):
+    """The coordinator joins no work item, and its permission opens an ask as any agent's does."""
     coordinator = Agent(home, flow_agent="coordinator", work_item_id=None)
     coordinator.start(permission_mode="acceptEdits")
-    assert coordinator.request("Bash", {"command": "make test"}) is None
-    assert asks(home) == []
+    wait = coordinator.request("Bash", {"command": "make test"})
+    assert wait is not None
+    ask, = asks(home)
+    assert (ask.kind, ask.summary, ask.work_item_id, ask.session_id, ask.answerable_in) == (
+        "permission", "Bash", None, SESSION, ["inbox", "tab"],
+    )
+    assert (ask.grant.type, ask.grant.command) == ("command", "make test")
+    assert get_ask_broker(db_uri=home.db_uri).holding(ask_id=ask.ask_id)
+    answer(home, {"decision": decision})
+    assert hook_answer(wait)["behavior"] == ("allow" if decision == "allow_once" else "deny")
+    with pytest.raises(AskError) as refused:
+        get_ask_broker(db_uri=home.db_uri).answer(ask_id=ask.ask_id, body={"decision": "allow_once"})
+    assert refused.value.status_code == 409
+
+
+def test_the_coordinators_terminal_answer_late_reminder_and_plan_go_as_any_agents(home):
+    coordinator = Agent(home, flow_agent="coordinator", work_item_id=None)
+    coordinator.start(permission_mode="acceptEdits")
+    coordinator.request("Bash", {"command": "make test"})
+    # The Terminal's Yes ran the tool.
     coordinator.hook(3.5, "PostToolUse", prompt_id="p1", tool_name="Bash", tool_input={"command": "make test"},
                      tool_use_id="bash-1", tool_response={"stdout": "ok"})
+    permission, = asks(home)
+    assert (permission.state, permission.answered_in) == ("answered_in_tab", "tab")
+    # A reminder that finds no open card opens one for the Terminal, as for any agent.
     coordinator.hook(3.6, "Notification", notification_type="permission_prompt", message="Claude needs your permission")
-    assert asks(home) == []
+    _, notice = asks(home)
+    assert (notice.state, notice.kind, notice.summary, notice.work_item_id, notice.answerable_in) == (
+        "open", "permission", "Permission", None, ["tab"],
+    )
+    # The plan's request takes that card over, and the Inbox answers it.
     wait = coordinator.hook(4, "PermissionRequest", prompt_id="p1", tool_name="ExitPlanMode", tool_input=PLAN)
-    plan, = asks(home)
-    assert (plan.kind, plan.work_item_id, plan.session_id, plan.answerable_in) == ("plan_review", None, SESSION, ["inbox", "tab"])
+    _, plan = asks(home)
+    assert (plan.ask_id, plan.kind, plan.work_item_id, plan.session_id, plan.answerable_in) == (
+        notice.ask_id, "plan_review", None, SESSION, ["inbox", "tab"],
+    )
     answer(home, {"decision": "plan_accepted"})
     assert hook_answer(wait)["updatedPermissions"] == [{"type": "setMode", "mode": "default", "destination": "session"}]
+
+
+def test_the_coordinators_form_opens_one_terminal_question_that_names_its_server(home):
+    coordinator = Agent(home, flow_agent="coordinator", work_item_id=None)
+    coordinator.start()
+    assert coordinator.hook(3, "Elicitation", prompt_id="p1", mcp_server_name="linear", message="Which team?",
+                            elicitation_id="form-1") is None
+    form, = asks(home)
+    assert (form.kind, form.summary, form.work_item_id, form.answerable_in) == ("question", "linear", None, ["tab"])
+    # Claude Code's reminder of the form on screen is that form's.
+    coordinator.hook(9, "Notification", notification_type="elicitation_dialog", message="linear needs your input",
+                     prompt_id="p1")
+    assert [ask.ask_id for ask in asks(home)] == [form.ask_id]
 
 
 def test_a_restart_points_an_open_plan_to_the_tab(home):
