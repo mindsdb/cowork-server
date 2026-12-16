@@ -60,7 +60,7 @@ DENY = ReachesPeopleAnswer(decision="deny")
 AUTHOR = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com")
 #: The grant every draft PR ask carries, the call's own and a Claude Code tab hook's alike.
 GRANT = {"type": "mcp_tool", "tool_name": "mcp__cowork__pr_create_draft", "command": None, "paths": [], "hosts": [],
-         "remember": None}
+         "arguments": [], "patch": None, "withheld": None, "program": None, "choices": []}
 #: The harnesses whose call opens its own ask: Codex · MindsHub, which sends no PermissionRequest hook, and Codex · your
 #: sign-in, whose hook opens no card for this tool
 #: (``test_a_codex_tabs_permission_call_opens_no_card_and_the_call_opens_the_draft_pr_ask``). Both take the same path

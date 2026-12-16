@@ -13,6 +13,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
+from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission
 from cowork.factory.work_item_contracts import FlowAgent, WorkItemMode, WorkItemRepository, WorkKind
 from cowork.harnesses.memory.registry import StandardSlot
@@ -83,13 +84,42 @@ MemoryScope = Literal["global", "project", "repository"]
 NOT_IN_INBOX = AskRow.kind != "writer_reopen"
 
 
+Withheld = Literal["credential", "too_long", "unprintable"]
+
+
+class GrantArgument(BaseModel):
+    """One argument of a tool call, as the card shows it."""
+
+    name: str
+    value: str
+
+
 class Grant(BaseModel):
+    """What an Allow lets run, as the card shows it, and the lasting choices beside Allow once.
+
+    Mirrored in cowork's src/renderer/cowork/factory/asks/types.ts."""
+
     type: Literal["command", "file_write", "network", "mcp_tool", "other"]
     tool_name: str | None = None
     command: str | None = None
     paths: list[str] = Field(default_factory=list)
     hosts: list[str] = Field(default_factory=list)
-    remember: str | None = None
+    #: Every argument of a tool call that the fields above don't name.
+    arguments: list[GrantArgument] = Field(default_factory=list)
+    #: The whole patch of a Codex file change.
+    patch: str | None = None
+    #: Why the card can't show the whole request, which only the agent's own prompt then answers: it may hold a
+    #: credential, it is longer than a card keeps, or it holds characters the card can't show.
+    withheld: Withheld | None = None
+    #: The program a withheld command runs, so the card never names the tool alone.
+    program: str | None = None
+    choices: list[PermissionChoice] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _one_choice_for_each_decision(self) -> Self:
+        if len({choice.decision for choice in self.choices}) != len(self.choices):
+            raise ValueError("an answer names one choice")
+        return self
 
 
 class AskOption(BaseModel):

@@ -669,6 +669,10 @@ FACTORY_MODEL_MENU_PATH = "/api/v1/factory/model-menu"
 #: Mirrored in cowork src/shared/factory-contract.ts.
 FACTORY_WORK_SETTINGS_PATH = "/api/v1/factory/work-settings"
 
+#: The person's "Ask in the Inbox for this agent" for Claude Code, kept for every new Claude Code agent: GET reads it
+#: and PUT stores it. Mirrored in cowork src/shared/factory-contract.ts.
+FACTORY_CLAUDE_ASK_FIRST_PATH = "/api/v1/factory/claude-ask-first"
+
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session, or an Anton conversation.

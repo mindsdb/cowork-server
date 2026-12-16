@@ -228,15 +228,16 @@ def test_approve_plan_returns_a_writer_that_started_in_accept_edits_to_it_and_cl
     # The probe's ``text`` and ``summary`` are inputs the card can't show, so they go to the Terminal as any such
     # tool does.
     ("I1", [("ExitPlanMode", ["inbox", "tab"], "answered", "inbox", "send_back"),
-            ("mcp__probe__library_write", ["tab"], "answered_in_tab", "tab", None),
-            ("mcp__probe__step_done", ["tab"], "answered_in_tab", "tab", None)]),
+            ("mcp__probe__library_write", ["inbox", "tab"], "answered", "inbox", "allow_once"),
+            ("mcp__probe__step_done", ["inbox", "tab"], "answered", "inbox", "allow_once")]),
     # Approve plan sets default, where the allow rule covers both tools again and neither asks.
     ("I2", [("ExitPlanMode", ["inbox", "tab"], "answered", "inbox", "plan_accepted")]),
 ])
 def test_start_works_own_tools_in_plan_mode_are_not_marked_for_the_terminal(home, tmp_path, run, closed):
     """I1 and I2, Start work in plan mode: Claude Code asks for Cowork's own MCP tools that write, such as
     ``library_write`` and ``step_done``, with no suggestion list at all. Only a tool its server marks
-    ``requiresUserInteraction`` offers an empty list, so no ask says Claude Code still asks in its Terminal."""
+    ``requiresUserInteraction`` offers an empty list, so no ask says Claude Code still asks in its Terminal. Each card
+    shows the tool's every argument, so the Inbox answers it."""
     replay = Replay(home, tmp_path, run, flow_agent="start_work")
     pairs = replay.run()
     assert [sent for sent, _ in pairs] == [answered for _, answered in pairs]
@@ -278,9 +279,8 @@ def test_a_plan_rejected_in_the_terminal_with_words_closes_when_the_revised_plan
 def test_an_mcp_tool_marked_for_the_terminal_gets_no_inbox_answer(home, tmp_path):
     """M3: a fixture server's unmarked ``confirm_plain`` offers a rule, and its ``requiresUserInteraction`` sibling
     ``confirm_deploy`` offers none, whose prompt no hook allow closes. Its card says Claude Code still asks in its
-    Terminal. ``confirm_plain``'s ``target`` is an input the card can't show, so it goes to the Terminal too, as
-    any such tool does."""
-    assert Replay(home, tmp_path, "M3").run() == []
+    Terminal. The card shows ``confirm_plain``'s every argument, ``target`` included, so the Inbox answers it."""
+    assert Replay(home, tmp_path, "M3").run() == [({"behavior": "allow"}, {"behavior": "allow"})]
     assert [(ask.summary, ask.answerable_in, ask.terminal_reason) for ask in asks(home)] == [
-        ("mcp__fixture__confirm_plain", ["tab"], None), ("mcp__fixture__confirm_deploy", ["tab"], "still_asks"),
+        ("mcp__fixture__confirm_plain", ["inbox", "tab"], None), ("mcp__fixture__confirm_deploy", ["tab"], "still_asks"),
     ]

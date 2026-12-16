@@ -164,6 +164,10 @@ def _answer_schema() -> dict:
             },
             "factory_plan": {"value": {"decision": "approve_review_edits", "opened_seq": 3}},
             "permission": {"value": {"decision": "allow_once"}},
+            "permission_choice": {"summary": "Allow a permission with a choice its card offers, until the session ends",
+                                  "value": {"decision": "allow_rule"}},
+            "permission_deny_note": {"summary": "Deny a permission and tell the agent what to do instead",
+                                     "value": {"decision": "deny", "note": "Run the unit tests only."}},
             "draft_pr": {"summary": "Allow a draft PR ask's push once", "value": {"decision": "allow_once"}},
             "linear_ticket": {
                 "summary": "Create a Linear ticket with the text its card shows, edits included",

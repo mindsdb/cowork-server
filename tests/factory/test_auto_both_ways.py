@@ -5,7 +5,8 @@ both_ways_auto.py captured in a worktree of that commit.
 The bar, per cell:
 
 - (a) A click answers as it did at the base: the same status and refusal, the ask left in the same state, and the
-  same decision given to a Claude Code agent's hook.
+  same decision given to a Claude Code agent's hook. Where the cell's reason names the click's outcome at the head
+  (``Reason.click``), the click answers as that reason says.
 - (b) Every change of what Auto did from the base is explained: Auto's side of the outcome (``AUTO_SIDE``) differs
   from the base's in exactly the cells ``why_changed`` names a reason for, and only in the fields that reason may
   change (``Reason.may_change``). A reason that changes only the log's words, or only the offer, allows no other
@@ -286,6 +287,12 @@ class Reason(BaseModel):
 
     why: str
     may_change: frozenset[str]
+    #: The click's outcome at the head, where the change moves the click too. None holds the click to the base's.
+    click: SendResult | None = None
+
+    def __hash__(self) -> int:
+        # Each reason's words are its own, and a click's ``delivered`` dict can't be hashed.
+        return hash(self.why)
 
 
 #: Why Auto's side of a cell changed from the base, one reason per change the head makes.
@@ -314,7 +321,17 @@ ASKED_AGAIN = Reason(may_change=AUTO_SIDE, why=(
     "A question asked again after Cowork restarted is Auto's only when the question first opened in Auto. The base "
     "answered the retry of a question that was open when the person switched to Auto."
 ))
-REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN)
+#: Claude Code's asks for an MCP tool whose input the base's card couldn't show.
+ARGUMENT_CARDS = frozenset({
+    "linear_ticket_create", "linear_sub_issues", "ask_for_reviews", "pr_review_post_comments", "drafted_message",
+})
+ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
+    "A Claude Code card for an MCP tool states each of the tool's arguments, so the Inbox answers it, and a click's "
+    "Allow once goes to the agent. The send marked ``by_auto`` is refused as any permission's is. The base's card "
+    "couldn't show these tools' arguments, so only the tab answered, and a click and Auto's send both found no hold."
+), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
+                    delivered={"behavior": "allow"}))
+REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, ARGUMENTS_SHOWN)
 
 
 def _base_started_anton(cell: AutoCell) -> bool:
@@ -336,6 +353,8 @@ def why_changed(cell: AutoCell) -> Reason | None:
         return ASKED_AGAIN
     if _base_started_anton(cell):
         return ANY_ANTON_AGENT
+    if cell.opener in ARGUMENT_CARDS:
+        return ARGUMENTS_SHOWN
     expected = auto_answers(cell)
     if expected is None or _wrong_send(cell):
         return None
@@ -438,8 +457,10 @@ def _misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
     if head.kind != SPECS[head.cell.opener].kind or base.kind != SPECS[base.cell.opener].kind:
         return [f"opened {base.kind} at the base and {head.kind} at the head"]
     assert head.click is not None and head.auto is not None and base.click is not None
-    if head.click != base.click:
-        misses.append(f"(a) click {base.click} at the base, {head.click} at the head")
+    reason = why_changed(head.cell)
+    click = reason.click if reason is not None and reason.click is not None else base.click
+    if head.click != click:
+        misses.append(f"(a) click {base.click} at the base, {head.click} at the head, not {click}")
     misses += _explained(head, base)
     expected = auto_answers(head.cell)
     if _wrong_send(head.cell) and expected is not None:

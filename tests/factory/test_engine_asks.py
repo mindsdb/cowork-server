@@ -41,6 +41,7 @@ from cowork.factory.engine_asks import EngineAsks, _in_own_folder, shell_script
 from cowork.factory.engine_events import EngineEventAdapter
 from cowork.factory.event_stream import events_after
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.models import AskRow, EngineAdapterCursor
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -228,10 +229,12 @@ async def test_inbox_allow_once_reaches_the_engine_and_the_ask_ends_answered_by_
         pending = service.get_session(session_id).pending_approval
         assert ask.question_id == pending.id
         assert ask.expires_at - ask.opened_at == timedelta(seconds=service.approvals.timeout)
-        # "Allow and remember" is never offered for the engine's own approval.
-        remember = await client.post(answer_path(ask.ask_id), headers=WINDOW,
-                                     json={"decision": "allow_rule", "rule": "curl -sI"})
-        assert remember.status_code == 422
+        # The engine proposed no prefix this command starts with, so the card offers no session choice, and a
+        # Claude Code choice or a note is never an engine's answer.
+        for refused in ({"decision": "allow_session"}, {"decision": "allow_rule"},
+                        {"decision": "deny", "note": "Not that site."}):
+            answer = await client.post(answer_path(ask.ask_id), headers=WINDOW, json=refused)
+            assert answer.status_code == 422, refused
         allowed = await client.post(answer_path(ask.ask_id), headers=WINDOW, json={"decision": "allow_once"})
         assert allowed.status_code == 200, allowed.text
         assert allowed.json()["state"] == "open" and allowed.json()["sent_at"]
@@ -246,6 +249,37 @@ async def test_inbox_allow_once_reaches_the_engine_and_the_ask_ends_answered_by_
     opened, answered = ask_events(db_uri=uri, session_id=session_id)
     assert (opened.kind, answered.kind, answered.source) == ("ask.opened", "ask.answered", "engine")
     assert (answered.data["decision"], answered.data["answered_in"]) == ("allow_once", "inbox")
+
+
+async def test_the_inbox_allows_an_engine_command_for_the_session_by_the_rule_the_card_shows(
+    api, body, local_engine, factory_home, launched_writer,
+):
+    """Code mode's Always allow, on the card: the engine keeps the prefix it proposed for the rest of the task."""
+    service, engine = local_engine
+    turns = AskingTurns(engine)
+    uri = factory_home.db_uri
+    async with api as client:
+        session_id = await launched_writer(client=client, body=body, home=factory_home, service=service)
+        turns.approval("npm test")
+        await next_turn(service=service, session_id=session_id)
+        ask, = await open_asks(db_uri=uri, session_id=session_id)
+        assert Grant.model_validate(ask.grant) == Grant(type="command", command="npm test", choices=[
+            PermissionChoice(decision="allow_session", keeps=["npm test"], warning="editable_scripts")])
+        assert service.get_session(session_id).pending_approval.session_rule == "npm test"
+        allowed = await client.post(answer_path(ask.ask_id), headers=WINDOW, json={"decision": "allow_session"})
+        assert allowed.status_code == 200, allowed.text
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=10)
+        await asyncio.to_thread(wait_for_turn_thread, session_id)
+        # The same prefix with other literal arguments runs with no card.
+        turns.approval("npm test -- --reporter=verbose")
+        await next_turn(service=service, session_id=session_id)
+        await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed, timeout=10)
+    await asyncio.to_thread(until, lambda: drained(db_uri=uri, store=service.store, session_id=session_id))
+    assert turns.replies == [{"decision": "accept"}, {"decision": "accept"}]
+    row, = asks_of(db_uri=uri, session_id=session_id)
+    assert (row.state, row.decision, row.answered_in) == ("answered", "allow_session", "inbox")
+    resolved = [event for event in service.store.events_after(session_id) if event.title == "Approval resolved"]
+    assert [event.data["decision"] for event in resolved] == ["approve_session"]
 
 
 async def test_a_supervised_builds_own_first_approval_reaches_the_engine_from_the_inbox(

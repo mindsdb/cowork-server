@@ -23,6 +23,7 @@ from functools import partial
 from typing import Literal
 
 from cowork.coding.approvals import ApprovalBroker
+from cowork.coding.command_approvals import command_warning
 from cowork.coding.control_errors import CardNoLongerPending
 from cowork.coding.contracts import (
     ANSWER_NEEDED, QUESTION_CANCELLED, YOUR_ANSWERS, ApprovalDecision, CodingSession, EventType,
@@ -35,7 +36,8 @@ from cowork.factory.ask_broker import (
     finish_in_transaction, open_session_asks, record_opening_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant
-from cowork.factory.claude_permission_grants import displayable_command
+from cowork.factory.permission_choices import PermissionChoice
+from cowork.factory.claude_permission_grants import command_grant
 from cowork.factory.contract import EngineWithdrawal
 from cowork.factory.engine_capture import ENGINE_APPROVAL_CLOSES, is_quit_marker, is_stop_marker
 from cowork.factory.engine_events import EngineAskInput, EngineAskWrites
@@ -48,7 +50,10 @@ _ENGINE_WITHDRAWALS: dict[str, EngineWithdrawal] = {
     "withdrawn": "Agent withdrew the request", "failed": "Approval could not start",
 }
 
-_ENGINE_DECISIONS = {"allow_once": ApprovalDecision.approve_once, "deny": ApprovalDecision.deny}
+_ENGINE_DECISIONS = {
+    "allow_once": ApprovalDecision.approve_once, "allow_session": ApprovalDecision.approve_session,
+    "deny": ApprovalDecision.deny,
+}
 _INBOX_DECISIONS = {engine: inbox for inbox, engine in _ENGINE_DECISIONS.items()}
 
 
@@ -137,7 +142,9 @@ class EngineApprovalHold(AskHold):
         self._approval_id = approval_id
 
     def check(self, *, answer: WindowAnswer) -> None:
-        if not isinstance(answer, PermissionAnswer) or answer.decision not in _ENGINE_DECISIONS:
+        # The engine's reply carries no message, so a deny takes no note.
+        if (not isinstance(answer, PermissionAnswer) or answer.decision not in _ENGINE_DECISIONS
+                or answer.note is not None):
             raise invalid_answer()
 
     def waiting(self) -> bool:
@@ -198,13 +205,18 @@ class EngineQuestionHold(AskHold):
         return None
 
 
-def _approval_grant(*, kind: str | None, detail: str, command_only: bool) -> Grant:
+def _approval_grant(*, kind: str | None, detail: str, command_only: bool, session_rule: str | None) -> Grant:
     if kind == "command":
         # Code's detail is the whole command only when approving runs nothing
         # else; otherwise it may be a cut command or the agent's reason.
-        # displayable_command keeps off the record a command that holds a
-        # credential or Code's redaction.
-        return Grant(type="command", command=displayable_command(shell_script(detail)) if command_only else None)
+        # command_grant hides a command that holds a credential or Code's redaction.
+        grant = command_grant(command=shell_script(detail)) if command_only else None
+        if grant is None:
+            return Grant(type="command")
+        if session_rule is not None and grant.withheld is None:
+            grant.choices = [PermissionChoice(decision="allow_session", keeps=[session_rule],
+                                              warning=command_warning(session_rule))]
+        return grant
     # The engine's event names no path or host yet, so these are answered in the agent's Chat.
     if kind == "file_change":
         return Grant(type="file_write")
@@ -262,12 +274,13 @@ class EngineAsks:
 
     def _open_approval(self, *, observed: EngineAskInput, approval_id: str) -> EngineAskWrites | None:
         raw, data = observed.event, observed.data
-        grant = _approval_grant(kind=data.kind, detail=raw.text, command_only=data.command_only)
+        grant = _approval_grant(kind=data.kind, detail=raw.text, command_only=data.command_only,
+                                session_rule=data.session_rule)
         command = grant.type == "command"
         # The Inbox allows only what its card shows: the whole command, which
         # asks for nothing more and runs in one of the agent's own folders. A replay
         # with no waiter in this process opens a card the agent's Chat answers.
-        inbox = (command and grant.command is not None and _in_own_folder(data.cwd, task=observed.task)
+        inbox = (command and grant.command is not None and grant.withheld is None and _in_own_folder(data.cwd, task=observed.task)
                  and observed.live)
         answerable_in: list[Literal["inbox", "tab"]] = ["inbox", "tab"] if inbox else ["tab"]
         ask = Ask(

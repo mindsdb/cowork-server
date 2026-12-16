@@ -10,9 +10,10 @@ notification came first, and the ending: an Inbox answer, an Inbox deny, an answ
 a sidecar restart.
 
 Must catch: on 2.1.337 a question or a plan is answered from the Inbox, its answer reaches the hook, and the ask
-closes as answered. The one permission change: an MCP tool whose request offers an empty suggestion list, which
+closes as answered. The permission changes: an MCP tool whose request offers an empty suggestion list, which
 Claude Code offers only for a tool its server marks ``requiresUserInteraction``, opens answerable in the tab alone,
-because Claude Code keeps its own prompt after a hook's allow. Must stay free: every other permission cell is
+because Claude Code keeps its own prompt after a hook's allow, and an Inbox Deny with no note stops the agent, as No
+in Claude Code's own prompt does, so its hook answer carries ``interrupt``. Must stay free: every other permission cell is
 exactly the base's, an older release keeps every dialog in the tab, the coordinator's permission opens no ask, no
 allow goes out without ``updatedInput``, no typed answer or note lands in an ``asks`` row or an ``ask.*`` event, and
 no sent answer closes as withdrawn. Every changed cell names its reason in ``EXPLAINED``, every reason there names a
@@ -69,6 +70,8 @@ EXPLAINED = {
     "coordinator_dialog_opens": "The coordinator's own question or plan opens an ask, which the base dropped.",
     "marked_mcp_tool_stays_in_the_tab": "An MCP tool whose request offers an empty suggestion list opens answerable "
                                         "in the tab alone, and its card says Claude Code still asks there.",
+    "inbox_deny_stops_the_agent": "On 2.1.337 an Inbox Deny with no note stops the agent, as No in Claude Code's own "
+                                  "prompt does, so its hook answer carries interrupt.",
 }
 #: What a cell records when its dialog opens no ask: the sidecar holds nothing, and the Inbox has nothing to answer.
 NO_ASK = Outcome(opened=None, answerable_in=None, terminal_reason=None, inbox_status=None, hook="unheld",
@@ -82,6 +85,7 @@ MOVED: dict[str, set[str]] = {
     "coordinator_dialog_opens": set(Outcome.model_fields),
     "marked_mcp_tool_stays_in_the_tab": {"answerable_in", "terminal_reason", "inbox_status", "hook", "state",
                                          "answered_in", "decision"},
+    "inbox_deny_stops_the_agent": {"hook"},
 }
 #: Each dialog's Inbox answer and Inbox deny, as the hook sends them and the ask keeps them.
 SENT: dict[tuple[Tool, Ending], InboxAnswer] = {
@@ -123,7 +127,8 @@ def _reason(cell: Cell, base: Outcome) -> str | None:
     if cell.tool == "mcp_empty_list" and base.opened == "permission":
         return "marked_mcp_tool_stays_in_the_tab"
     if cell.tool not in DIALOG_TOOLS:
-        return None
+        held = isinstance(base.hook, dict)
+        return "inbox_deny_stops_the_agent" if held and cell.ending == "inbox_deny" and base.decision == "deny" else None
     if cell.role == "coordinator" and base.opened is None:
         return "coordinator_dialog_opens"
     if cell.version != "2.1.337":
@@ -203,7 +208,7 @@ def test_what_must_stay_free(head):
         cell, now = cells[key], head[key]
         assert not now.text_stored, key
         assert not (now.inbox_status == 200 and now.state == "withdrawn"), key
-        if cell.tool not in DIALOG_TOOLS and cell.tool != "mcp_empty_list":
+        if cell.tool not in DIALOG_TOOLS and _reason(cell, BASE.cells[key]) is None:
             assert now == BASE.cells[key], key
         if cell.version != "2.1.337" and now.answerable_in is not None:
             assert now.answerable_in == ["tab"], key
