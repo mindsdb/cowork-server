@@ -15,7 +15,11 @@ from typing import Any
 MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js"
 MERMAID_INTEGRITY = "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2"
 
+# While Mermaid draws, its scratch node is a child of <body>, which is a flex row
+# on a page with tabs. A source that waits for a slow outside image would shrink
+# the content column for that time, so the node is taken out of the flow.
 DIAGRAM_CSS = """
+body>[id^=ddiagram-]{position:absolute;top:0;left:0;width:100%;visibility:hidden;pointer-events:none}
 .tab>figure.diagram{margin:12px 0}
 figure.diagram img{display:block;max-width:100%;height:auto;margin:0 auto;pointer-events:none;
 -webkit-print-color-adjust:exact;print-color-adjust:exact}"""
@@ -50,7 +54,7 @@ var ink=token('--ink'),ink2=token('--ink-2'),ink3=token('--ink-3'),line=token('-
 surface2=token('--surface-2'),accent=token('--accent'),page=token('--bg');
 probe.remove();
 var scheme=getComputedStyle(root).colorScheme,dark=scheme==='dark'||(scheme!=='light'&&night.matches);
-return{page:page,config:{startOnLoad:false,securityLevel:'strict',theme:'base',htmlLabels:false,
+return{page:page,config:{startOnLoad:false,fontFamily:FONT,securityLevel:'strict',theme:'base',htmlLabels:false,
 flowchart:{htmlLabels:false},gantt:{useWidth:648},maxTextSize:20000,suppressErrorRendering:true,
 secure:['secure','securityLevel','startOnLoad','maxTextSize','suppressErrorRendering','maxEdges',
 'theme','themeVariables','themeCSS','fontFamily','htmlLabels','flowchart'],

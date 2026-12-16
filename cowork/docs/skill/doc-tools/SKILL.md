@@ -26,7 +26,7 @@ Doc Markdown, used in `create_doc`, `insert` and `replace`:
   - Inline data holds up to 8 series.
   - Prefer drawing a chart from its table, so the numbers live in one place and the user's edits flow through.
 - Diagrams are a fenced `mermaid` block holding Mermaid source, drawn as a picture: a flowchart, a sequence, a state, an ER or a gantt diagram. For example, `flowchart LR` on the first line, then `A["Order (new)"] --> B{Paid?}` and `B -->|Yes| C[Ship]`.
-  - Put a label in double quotes when it holds brackets, parentheses, a colon or a semicolon.
+  - In a flowchart, put a node's or a link's label in double quotes when it holds brackets, parentheses, a colon or a semicolon. In other diagrams leave the quotes out, and keep semicolons out of messages and colons out of a gantt task's name.
   - Keep it to about 30 nodes, so it stays readable in the page's column. Split a bigger one.
   - The app sets the colours and fonts. Leave out `%%{init}%%`, front matter, HTML, `click` and image shapes.
   - You can't see whether it drew. Keep the syntax simple, and fix it if the user says it doesn't show.

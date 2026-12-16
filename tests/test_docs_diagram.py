@@ -96,3 +96,14 @@ def test_a_fence_comes_back_as_it_was_written():
 def test_the_agent_is_told_about_diagrams():
     assert "tables, charts, diagrams and tasks" in DOC_PROMPT
     assert "fenced `mermaid` block" in DOC_SKILL_MD
+
+
+def test_both_font_settings_name_the_one_font():
+    assert "startOnLoad:false,fontFamily:FONT" in DIAGRAM_JS
+    assert "fontFamily:FONT,primaryColor" in DIAGRAM_JS
+
+
+def test_mermaids_scratch_node_stays_out_of_the_layout():
+    from cowork.docs.render import PAGE_CSS
+    assert ("body>[id^=ddiagram-]{position:absolute;top:0;left:0;width:100%;"
+            "visibility:hidden;pointer-events:none}") in PAGE_CSS
