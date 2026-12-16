@@ -121,6 +121,28 @@ def test_child_symlinks_and_linked_metadata_never_become_checkouts(tmp_path, see
     assert rows["app"].remote is None
 
 
+def test_selection_opens_only_folders_the_parent_lists(tmp_path, seed):
+    parent = tmp_path / "checkouts"
+    parent.mkdir()
+    outside = clone(tmp_path, "outside", seed)
+    clone(parent, "app", seed)
+    clone(parent, "other", seed)
+    (parent / "redirect").symlink_to(outside, target_is_directory=True)
+    rows = discovery.discover_repositories(
+        folder=str(parent), computer_id="desktop", worktree_roots=[],
+        selected={"app", "gone", "redirect", "../outside", str(outside)},
+    )
+    assert [(row.name, row.status) for row in rows] == [("app", "available")]
+
+
+def test_a_folder_the_picker_never_answers_is_refused(tmp_path):
+    (tmp_path / "checkouts").mkdir()
+    for folder in ("checkouts", f"{tmp_path}/checkouts/../checkouts", f"{tmp_path}/check\0outs"):
+        with pytest.raises(ExtraFolderRefused) as refused:
+            discovery.discover_repositories(folder=folder, computer_id="desktop", worktree_roots=[])
+        assert refused.value.detail.code == "folder_not_absolute"
+
+
 def test_protected_roots_are_refused_before_enumeration(tmp_path, monkeypatch):
     home = tmp_path / "data" / "cowork"
     home.mkdir(parents=True)

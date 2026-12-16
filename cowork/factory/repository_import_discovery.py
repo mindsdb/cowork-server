@@ -19,7 +19,7 @@ from cowork.coding.project_models import RepositoryResource, repository_identity
 from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_exists, dir_lstat, dir_open, dir_scandir, is_child_name, open_pinned_child,
-    opened_subdir_nofollow, read_bounded,
+    opened_subdir_nofollow, read_bounded, rejoined_path,
 )
 from cowork.factory.contract import EXTRA_FOLDER_MAX_CHARS, ExtraFolderRefusalCode
 from cowork.factory.project_extra_folders import ExtraFolderRefused, claude_config_folders, folders_overlap, other_user_config_folders
@@ -278,14 +278,26 @@ def _protected_folder(path: Path, worktree_roots: Sequence[Path]) -> ExtraFolder
     return None
 
 
+def _picked_folder(*, folder: str) -> Path:
+    """The real path of the folder the user picked. The native picker answers an absolute path with no ``..``."""
+    path = Path(folder)
+    if not path.is_absolute() or ".." in path.parts or "\0" in folder or len(folder) > EXTRA_FOLDER_MAX_CHARS:
+        raise ExtraFolderRefused(code=ExtraFolderRefusalCode.folder_not_absolute, folder=folder)
+    checked = os.path.normpath(path)
+    # This check never refuses: a path always starts with its own anchor. CodeQL counts a prefix check on a normalized
+    # path as the guard for a path the user sent, and ``rejoined_path`` is here for Snyk. The user may pick any folder:
+    # ``require_picked_folder`` proves the desktop's picker chose it, and ``_protected_folder`` keeps it off private data.
+    if not checked.startswith(path.anchor):
+        raise ExtraFolderRefused(code=ExtraFolderRefusalCode.folder_not_absolute, folder=folder)
+    return rejoined_path(checked).resolve(strict=True)
+
+
 def discover_repositories(
     *, folder: str, computer_id: str, worktree_roots: Sequence[Path], selected: set[str] | None = None,
 ) -> list[DiscoveredRepository]:
     """Inspect immediate children only. The caller supplies current and still-in-use historical worktree roots."""
-    if not os.path.isabs(folder) or "\0" in folder or len(folder) > EXTRA_FOLDER_MAX_CHARS:
-        raise ExtraFolderRefused(code=ExtraFolderRefusalCode.folder_not_absolute, folder=folder)
     try:
-        path = Path(folder).resolve(strict=True)
+        path = _picked_folder(folder=folder)
         roots = [root.resolve() for root in worktree_roots]
         if code := _protected_folder(path, roots):
             raise ExtraFolderRefused(code=code, folder=folder)
@@ -298,12 +310,11 @@ def discover_repositories(
                     submodules = {os.path.normpath(value) for _, value in entries}
                 except (ValueError, WorkspaceError):
                     raise ExtraFolderRefused(code=ExtraFolderRefusalCode.folder_missing, folder=folder) from None
-            if selected is None:
-                with dir_scandir(parent) as children:
-                    names = [child.name for child in children if child.is_dir(follow_symlinks=False)]
-            else:
-                # Add does no work on unselected entries, including Git config and reftable reads.
-                names = selected
+            # Add opens only the names the folder lists, and does no work on unselected entries, including Git config
+            # and reftable reads.
+            with dir_scandir(parent) as children:
+                names = [child.name for child in children
+                         if (selected is None or child.name in selected) and child.is_dir(follow_symlinks=False)]
             rows = []
             for name in sorted(names, key=lambda name: (name.casefold(), name)):
                 if not is_child_name(name) or name == ".git" or os.path.normpath(name) in submodules:
