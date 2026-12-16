@@ -571,9 +571,10 @@ class RemoteExecutionCoordinator:
             data = parameters if isinstance(parameters, dict) else {}
             method = str(event.payload.get("method") or "runtime")
             approval_id = str(event.payload.get("approvalId") or "")
-            if method in {MCP_ELICITATION_METHOD, PERMISSIONS_METHOD}:
-                # An approved tool call runs the tool, and an approved permission ask
-                # widens the sandbox, so the card says which, as a local card does.
+            if method in {MCP_ELICITATION_METHOD, PERMISSIONS_METHOD} or "fileChange" in method:
+                # An approved tool call runs the tool, an approved permission ask widens
+                # the sandbox, and a file change names its item and the folder it asks
+                # to write under, so the card says which, as a local card does.
                 pending = ApprovalBroker.describe(method, data).model_copy(update={"id": approval_id})
             else:
                 # Always allow is offered only with the words it keeps, shown whole.

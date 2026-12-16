@@ -274,6 +274,25 @@ class CodingEvent(BaseModel):
         return bounded if isinstance(bounded, dict) else {}
 
 
+class GrantedPath(BaseModel):
+    """A path an access request asks for, and the access it asks: a glob pattern when Codex sent one."""
+
+    path: str
+    access: Literal["read", "write", "deny"]
+
+
+class ApprovalGrant(BaseModel):
+    """What a click on the card grants, from the request's structured fields (``approval_grant``)."""
+
+    paths: list[GrantedPath] = Field(default_factory=list)
+    network: bool = False
+    #: The folder a file change asks to write under for the rest of the task (Codex's ``grantRoot``).
+    write_root: str | None = None
+    #: What the request grants that the card can't name field by field, as Codex sent it, so the card shows all of
+    #: what a click grants.
+    other: str | None = None
+
+
 class PendingApproval(BaseModel):
     id: str
     method: str
@@ -283,6 +302,10 @@ class PendingApproval(BaseModel):
     cwd: str | None = None
     risk: str
     scope: str
+    #: Codex's item the approval is for. A file change's item, sent before the approval, lists the files it writes,
+    #: and the card shows them.
+    item_id: str | None = None
+    grant: ApprovalGrant | None = None
     allow_session: bool = False
     #: What Always allow keeps allowing for the rest of the task: commands that start with these words, run in
     #: ``cwd``, as ``command_rule`` remembers them. Set whenever ``allow_session`` is: a card shows what it keeps.

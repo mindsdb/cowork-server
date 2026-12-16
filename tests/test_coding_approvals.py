@@ -7,9 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from cowork.coding.approvals import ApprovalBroker
+from cowork.coding.approvals import GRANT_PATHS, ApprovalBroker
 from cowork.coding.command_approvals import command_warning
-from cowork.coding.contracts import ApprovalDecision
+from cowork.coding.contracts import ApprovalDecision, ApprovalGrant, GrantedPath
 
 
 def request_in_thread(broker: ApprovalBroker, method: str, params: dict):
@@ -102,6 +102,67 @@ def test_always_allow_is_not_offered_for_a_rule_the_card_would_show_redacted(ame
         {"command": shlex.join(["/bin/zsh", "-lc", shlex.join(amendment)]), "cwd": "/repo", "proposedExecpolicyAmendment": amendment},
     )
     assert (pending.allow_session, pending.session_rule) == (False, None)
+
+
+def test_an_access_card_lists_each_path_and_the_network_its_click_grants() -> None:
+    pending = ApprovalBroker.describe("item/permissions/requestApproval", {
+        "itemId": "call-1", "cwd": "/repo", "reason": "Run the integration suite",
+        "permissions": {"network": {"enabled": True}, "fileSystem": {
+            "read": ["/etc/hosts"], "write": ["/repo/out"],
+            "entries": [
+                {"path": {"kind": "special", "value": {"kind": "root"}}, "access": "read"},
+                {"path": {"kind": "special", "value": {"kind": "project_roots", "subpath": "build"}}, "access": "write"},
+                {"path": {"kind": "glob_pattern", "pattern": "/repo/**/*.env"}, "access": "deny"},
+            ],
+        }},
+    })
+    assert (pending.item_id, pending.detail) == ("call-1", "Run the integration suite")
+    assert pending.grant == ApprovalGrant(network=True, paths=[
+        GrantedPath(path="/etc/hosts", access="read"), GrantedPath(path="/repo/out", access="write"),
+        GrantedPath(path="/", access="read"), GrantedPath(path="/repo/build", access="write"),
+        GrantedPath(path="/repo/**/*.env", access="deny"),
+    ])
+
+
+@pytest.mark.parametrize(("permissions", "other"), [
+    # A special path that is no one folder, and a field this card doesn't know, show as Codex sent them.
+    ({"fileSystem": {"entries": [{"path": {"kind": "special", "value": {"kind": "minimal"}}, "access": "read"}]}},
+     '{"fileSystem": {"entries": [{"access": "read", "path": {"kind": "special", "value": {"kind": "minimal"}}}]}}'),
+    ({"network": {"enabled": True, "hosts": ["example.com"]}}, '{"network": {"enabled": true, "hosts": ["example.com"]}}'),
+    ({"macos": {"automation": True}}, '{"macos": {"automation": true}}'),
+])
+def test_an_access_card_shows_what_it_cant_name_as_codex_sent_it(permissions, other) -> None:
+    pending = ApprovalBroker.describe("item/permissions/requestApproval", {"permissions": permissions})
+    assert pending.grant is not None and pending.grant.other == other
+    assert not pending.grant.network
+    # The grant shows the request, so with no reason the detail doesn't repeat it.
+    assert pending.detail == "Codex asks for more access."
+
+
+def test_an_access_card_lists_its_first_paths_and_shows_the_rest_as_codex_sent_them() -> None:
+    write = [f"/repo/{index}" for index in range(GRANT_PATHS + 1)]
+    grant = ApprovalBroker.describe("item/permissions/requestApproval", {"permissions": {"fileSystem": {"write": write}}}).grant
+    assert grant is not None and [path.path for path in grant.paths] == write[:GRANT_PATHS]
+    assert grant.other == f'{{"morePaths": [{{"access": "write", "path": "/repo/{GRANT_PATHS}"}}]}}'
+
+
+def test_a_grant_shows_a_credential_in_a_path_or_in_what_it_cant_name_redacted() -> None:
+    access = ApprovalBroker.describe("item/permissions/requestApproval", {"permissions": {
+        "fileSystem": {"write": ["https://user:secret@example.com/x"]}, "auth": {"token": "Bearer abcdefghijklmnopqrstuvwxyz0123"},
+    }}).grant
+    assert access is not None and access.paths == [GrantedPath(path="https://user:[redacted]@example.com/x", access="write")]
+    assert access.other == '{"auth": {"token": "[redacted]"}}'
+    change = ApprovalBroker.describe("item/fileChange/requestApproval", {"grantRoot": "/mnt/postgres://u:pw@h/db"}).grant
+    assert change == ApprovalGrant(write_root="/mnt/postgres://u:[redacted]@h/db")
+
+
+def test_a_file_change_card_names_its_item_and_the_folder_it_asks_to_write_under() -> None:
+    pending = ApprovalBroker.describe(
+        "item/fileChange/requestApproval", {"itemId": "call-9", "reason": "Edit the docs", "grantRoot": "/repo/docs"},
+    )
+    assert (pending.kind, pending.item_id, pending.detail) == ("file_change", "call-9", "Edit the docs")
+    assert pending.grant == ApprovalGrant(write_root="/repo/docs")
+    assert ApprovalBroker.describe("item/fileChange/requestApproval", {"itemId": "call-9"}).grant is None
 
 
 @pytest.mark.parametrize(
