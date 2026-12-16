@@ -30,7 +30,8 @@ class FactoryConnectorRefusal(Exception):
 LINEAR_CONNECTION_MISSING = (
     "linear_connection_missing: This project has no Linear connection. "
     "Tell the user to connect Linear in Connect Apps and Data if needed, "
-    "then select the account in the project's connections and set the Linear team key."
+    "then select the account in the project's connections and set the Linear team key. "
+    "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."
 )
 
 

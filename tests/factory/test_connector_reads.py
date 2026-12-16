@@ -163,7 +163,8 @@ def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_f
     ((), None, "ENG-4",
      "linear_connection_missing: This project has no Linear connection. "
      "Tell the user to connect Linear in Connect Apps and Data if needed, "
-     "then select the account in the project's connections and set the Linear team key."),
+     "then select the account in the project's connections and set the Linear team key. "
+     "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."),
     (("tracker", "other"), None, "ENG-4", "out_of_scope"),
     (("tracker", "other"), "ENG", "ENG-4", "out_of_scope"),
     (("tracker",), "OPS", "ENG-4", "out_of_scope: This project's Linear team is OPS."),
