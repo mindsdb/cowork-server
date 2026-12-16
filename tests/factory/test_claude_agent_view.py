@@ -1,8 +1,10 @@
 """Claude Code's agent list, as desktop main posts it, against a test-owned store and clock."""
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -15,7 +17,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import claude_agent_view, events, linear_permission_hooks
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, Grant, ask_from_row
+from cowork.factory.ask_records import Ask, Grant, HookMatch, ask_from_row
 from cowork.factory.claude_agent_view import SEEN_TTL, observe_agent_view, record_sidecar_restart
 from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_hook_decisions import SetMode
@@ -33,10 +35,11 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryEventRow, FactorySessionRow, FactoryTurnRecordRow, MeasurementGap,
 )
+from cowork.factory.notifier import StreamNotifier
 from cowork.factory.records import launch_pick
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.tray_turns import LaunchTurns, Place
+from cowork.factory.tray_turns import LaunchTurns, Place, typing_reads
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
 from cowork.server import create_app
@@ -740,32 +743,390 @@ def test_a_question_only_the_tab_answers_takes_over_the_lists_card_with_its_ques
     assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened"]
 
 
-def test_an_allow_that_leaves_the_prompt_showing_sends_the_tool_back_to_the_terminal(home, monkeypatch):
+def _transcript_path(tmp_path: Path) -> Path:
+    """Where Claude Code keeps the conversation: ``<config>/projects/<folder>/<session id>.jsonl``."""
+    path = tmp_path / "claude" / "projects" / "-test-project" / f"{CONVERSATION}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _write_bash_call(path: Path, *, decided: datetime | None = None, settled: datetime | None = None,
+                     source: str = "hook", rejected: bool = False) -> None:
+    """Claude Code's lines for the Bash call the prompt at 3 asks about: the model's call, the hook's decision once
+    Claude Code read every hook's answer (``decided``), and the result with its decision's source once the tool ran or
+    the person rejected it (``settled``), in the shapes ``fixtures/claude_2_1_337/`` holds."""
+    lines: list[dict] = [{"type": "assistant", "timestamp": _stamp(at(2.9)), "sessionId": CONVERSATION, "message": {
+        "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": "make test"}}],
+    }}]
+    if decided is not None:
+        lines.append({"type": "attachment", "timestamp": _stamp(decided), "sessionId": CONVERSATION, "attachment": {
+            "type": "hook_permission_decision", "decision": "allow", "toolUseID": "toolu_bash", "hookEvent": "PermissionRequest",
+        }})
+    if settled is not None:
+        result: dict = {"type": "user", "timestamp": _stamp(settled), "sessionId": CONVERSATION, "promptId": "p1",
+                        "message": {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_bash", "content": "done", "is_error": rejected},
+                        ]}}
+        if rejected:
+            result["toolDenialKind"] = "user-rejected"
+        else:
+            result["permissionDecision"] = {"decision": "accept", "source": source}
+        lines.append(result)
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+
+class HeldAllow:
+    """A Bash prompt at 3 that the Inbox allowed. Another PermissionRequest hook, such as a plugin's in the user's own
+    settings, can hold the prompt on screen for about 65 s, since Claude Code 2.1.348 waits for every hook before it
+    applies an answer."""
+
+    def __init__(self, home, tmp_path: Path) -> None:
+        self.home = home
+        self.transcript = _transcript_path(tmp_path)
+        self.seq = launch(home)
+        self.permissions = ClaudePermissions(home.db_uri)
+        self.hook(1, "SessionStart", source="startup")
+        self.hook(2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+        self.hook(3, "PermissionRequest", prompt_id="p1", tool_name="Bash", tool_input={"command": "make test"})
+        self.ask_id = asks(home)[0].ask_id
+        self.broker = get_ask_broker(db_uri=home.db_uri)
+        self.sent = self.broker.answer(ask_id=self.ask_id, body={"decision": "allow_once"}).sent_at
+
+    def hook(self, seconds: float, kind: str, **fields) -> HookWait | None:
+        return hook(self.home, self.seq, seconds, kind, permissions=self.permissions,
+                    transcript_path=str(self.transcript), **fields)
+
+    def later(self, seconds: float) -> float:
+        """The test clock's reading ``seconds`` after the allow, which the window stamped on the wall clock."""
+        return (self.sent - START).total_seconds() + seconds
+
+    def poll(self, seconds: float, status: str, waiting_for: str | None = None) -> None:
+        poll(self.home, self.seq, 0, status, waiting_for, polled_at=self.sent + timedelta(seconds=seconds))
+
+    def returned(self) -> None:
+        """The agent list still shows the prompt 5 s after the allow."""
+        self.poll(5, "waiting", "permission prompt")
+
+    def reminder(self, seconds: float, *, fired: float | None = None) -> None:
+        """Claude Code's reminder of the prompt on screen, which names no tool, ``seconds`` after the allow. Its shim
+        started ``fired`` seconds after the allow, or then."""
+        started = self.sent + timedelta(seconds=seconds if fired is None else fired)
+        self.hook(self.later(seconds), "Notification", prompt_id="p1", notification_type="permission_prompt",
+                  message="Claude needs your permission", started_at=started.isoformat())
+
+    def ran(self, seconds: float) -> None:
+        self.hook(self.later(seconds), "PostToolUse", prompt_id="p1", tool_name="Bash", tool_use_id="toolu_bash",
+                  tool_input={"command": "make test"}, tool_response={"stdout": ""})
+
+    def row(self) -> AskRow:
+        row, = [row for row in asks(self.home) if row.ask_id == self.ask_id]
+        return row
+
+    def sends(self) -> list[tuple[str, datetime]]:
+        return [(event.source, event.at) for event in events_after(db_uri=self.home.db_uri, after=0)
+                if event.kind == "ask.sent" and event.data["ask_id"] == self.ask_id]
+
+
+def _seen(row: AskRow) -> tuple:
+    return row.state, row.answerable_in, row.sent_at, row.decision, ask_from_row(row=row).terminal_reason
+
+
+def test_an_allow_another_hook_holds_goes_back_to_the_terminal_with_its_answer(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.poll(4.9, "waiting", "permission prompt")
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    held.returned()
+    # Only the prompt that shows goes to the Terminal. The ask keeps the answer the hook holds for Claude Code.
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+    assert held.broker.holding(ask_id=held.ask_id)
+    snapshot, = read_factory_state(db_uri=home.db_uri).open_asks
+    assert (snapshot.terminal_reason, snapshot.sent_at, snapshot.answerable_in) == ("still_asks", held.sent, ["tab"])
+    assert projection(home).state == "needs_you"
+    # Each later poll that still shows the prompt adds nothing.
+    for seconds in (10, 15, 20):
+        held.poll(seconds, "waiting", "permission prompt")
+    assert [kind for kind, _ in kinds(home) if kind.startswith("ask.")] == ["ask.opened", "ask.sent", "ask.returned"]
+    # A second Inbox answer is still refused, and the hook keeps the first.
+    with pytest.raises(AskError) as refused:
+        held.broker.answer(ask_id=held.ask_id, body={"decision": "deny"})
+    assert refused.value.status_code == 409
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+
+
+def test_an_allow_another_hook_held_settles_as_the_inbox_answer_once_claude_code_applies_it(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # The other hook lets go 65 s after the prompt opened, Claude Code applies the allow, and the command ends before
+    # the list's next poll. Claude Code writes the tool's result after its PostToolUse returns.
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60))
+    held.ran(61)
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    assert held.sends() == [("window", held.sent), ("hook", at(held.later(61)))]
+    assert projection(home).state == "working"
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60), settled=held.sent + timedelta(seconds=61))
+    held.hook(held.later(62), "Stop", prompt_id="p1", last_assistant_message="done")
+    settled = held.row()
+    assert (settled.state, settled.decision, settled.answered_in, settled.answered_at) == (
+        "answered", "allow_once", "inbox", held.sent,
+    )
+    assert settled.waited_seconds == (held.sent - at(3)).total_seconds()
+    assert not held.broker.holding(ask_id=held.ask_id)
+    # The same tool's next request keeps the Inbox.
+    held.hook(held.later(70), "UserPromptSubmit", prompt="Again", prompt_id="p2")
+    held.hook(held.later(71), "PermissionRequest", prompt_id="p2", tool_name="Bash", tool_input={"command": "make lint"})
+    _, again = asks(home)
+    assert (again.answerable_in, ask_from_row(row=again).terminal_reason) == (["inbox", "tab"], None)
+    assert held.broker.holding(ask_id=again.ask_id)
+
+
+def test_the_first_busy_poll_after_an_allow_went_back_ends_the_wait_and_keeps_the_ask_sent(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # Claude Code applied the allow and the command runs long.
+    held.poll(66, "busy")
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    assert held.sends() == [("window", held.sent), ("agent_view", held.sent + timedelta(seconds=66))]
+    assert projection(home).state == "working"
+    assert held.broker.holding(ask_id=held.ask_id)
+    held.poll(71, "busy")
+    assert len(held.sends()) == 2
+    # The command's result settles it as the Inbox's answer.
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60), settled=held.sent + timedelta(seconds=90))
+    held.ran(91)
+    settled = held.row()
+    assert (settled.state, settled.decision, settled.answered_in) == ("answered", "allow_once", "inbox")
+
+
+def test_a_yes_in_the_terminal_on_an_allow_that_went_back_ends_it_answered_there(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # The person presses Yes in the Terminal, whose answer wins before the other hook lets go.
+    held.poll(9, "busy")
+    _write_bash_call(held.transcript, settled=held.sent + timedelta(seconds=8.5), source="user_temporary")
+    held.ran(10)
+    closed = held.row()
+    assert (closed.state, closed.answered_in, closed.decision) == ("answered_in_tab", "tab", None)
+    held.hook(held.later(20), "UserPromptSubmit", prompt="Again", prompt_id="p2")
+    held.hook(held.later(21), "PermissionRequest", prompt_id="p2", tool_name="Bash", tool_input={"command": "make lint"})
+    _, again = asks(home)
+    assert (again.answerable_in, ask_from_row(row=again).terminal_reason) == (["inbox", "tab"], None)
+
+
+@pytest.mark.parametrize("poll_first", [False, True])
+def test_an_esc_or_no_on_an_allow_that_went_back_is_never_recorded_as_an_allow(home, tmp_path, poll_first):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    append_event(db_uri=home.db_uri, event=events.StopRequested(
+        user_id="owner", project_id="project", session_id=SESSION, work_item_id="item", harness="claude_code",
+        source="window", at=held.sent + timedelta(seconds=7), data=events.StopRequestedData(attempt_id="stop-1"),
+    ))
+    # The person rejects the prompt in the Terminal, which ends the turn.
+    _write_bash_call(held.transcript, settled=held.sent + timedelta(seconds=8), rejected=True)
+    if poll_first:
+        # The list reads the ended turn before its Interrupt lands. An idle row can't say the allow ran, so the ask
+        # still waits for the Terminal's answer, and the pending Stop waits for no allowed tool.
+        held.poll(9, "idle")
+        assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+        assert not projection(home).stop_attempt.allowed_tool
+    held.hook(held.later(9.5), "Interrupt", prompt_id="p1", reason="permission_denied", source="user", via="terminal")
+    closed = held.row()
+    assert (closed.state, closed.answered_in, closed.decision) == ("answered_in_tab", "tab", None)
+    assert [data["answered_in"] for kind, _, data in stored(home) if kind == "ask.answered"] == ["tab"]
+    assert held.sends() == [("window", held.sent)]
+    stop = projection(home).stop_attempt
+    assert stop is None or not stop.allowed_tool
+
+
+def test_an_idle_poll_before_a_held_allows_reports_leaves_it_to_them(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # Claude Code applies the allow at 60 s, the command and the turn end at once, and the list reads idle before
+    # the tool's report and the Stop reach the sidecar.
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60), settled=held.sent + timedelta(seconds=61))
+    held.poll(62, "idle")
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+    held.ran(62.5)
+    held.hook(held.later(63), "Stop", prompt_id="p1", last_assistant_message="done")
+    settled = held.row()
+    assert (settled.state, settled.decision, settled.answered_in, settled.answered_at) == (
+        "answered", "allow_once", "inbox", held.sent,
+    )
+
+
+def test_a_sidecar_restart_between_the_return_and_the_tools_report_still_settles_the_inbox_answer(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    # The next process holds no hook, and its own observer knows no sent answer.
+    record_sidecar_restart(db_uri=home.db_uri, now=held.sent + timedelta(seconds=30))
+    held.broker.recover()
+    held.permissions = ClaudePermissions(home.db_uri)
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60))
+    held.ran(61)
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60), settled=held.sent + timedelta(seconds=61))
+    held.hook(held.later(62), "Stop", prompt_id="p1", last_assistant_message="done")
+    settled = held.row()
+    assert (settled.state, settled.decision, settled.answered_in) == ("answered", "allow_once", "inbox")
+
+
+def test_a_stop_pressed_while_an_allow_that_went_back_shows_waits_for_the_allowed_tool(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    append_event(db_uri=home.db_uri, event=events.StopRequested(
+        user_id="owner", project_id="project", session_id=SESSION, work_item_id="item", harness="claude_code",
+        source="window", at=held.sent + timedelta(seconds=7), data=events.StopRequestedData(attempt_id="stop-1"),
+    ))
+    assert (projection(home).state, projection(home).stop_attempt.phase) == ("needs_you", "pending_ask")
+    held.poll(66, "busy")
+    row = projection(home)
+    assert (row.state, row.stop_attempt.phase, row.stop_attempt.allowed_tool, row.stop_attempt.tool_name) == (
+        "working", "pending_tool", True, "Bash",
+    )
+
+
+def test_a_reminder_after_a_quick_allow_shows_the_prompt_still_asks(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    # The allow came 3 s after the prompt opened, and Claude Code's reminder of the prompt 3 s after the allow.
+    held.reminder(3)
+    held.returned()
+    assert _seen(held.row()) == ("open", ["tab"], held.sent, "allow_once", "still_asks")
+
+
+def test_an_allowed_command_that_runs_long_never_goes_back(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    # A reminder Claude Code fired just before the allow arrives after it.
+    held.reminder(0.5, fired=-0.5)
+    for seconds in (5, 10, 60):
+        held.poll(seconds, "busy")
+    assert _seen(held.row()) == ("open", ["inbox", "tab"], held.sent, "allow_once", None)
+    assert HookMatch.model_validate(held.row().hook_match).reminded_at is None
+    assert "ask.returned" not in [kind for kind, _ in kinds(home)]
+    # Its report comes before Claude Code writes the result, and the allow that never went back is sent once.
+    _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=0.1))
+    held.ran(61)
+    assert (_seen(held.row()), held.sends()) == (
+        ("open", ["inbox", "tab"], held.sent, "allow_once", None), [("window", held.sent)],
+    )
+
+
+@pytest.mark.parametrize("other", ["subagent", "unsent_request", "parallel_prompt", "subagents_allow", "subagents_reminder"])
+def test_a_reminder_of_another_prompt_never_sends_an_allow_back(home, other):
+    subagent = {"agent_id": "subagent-1", "agent_type": "Explore"}
     seq = launch(home)
     permissions = ClaudePermissions(home.db_uri)
     hook(home, seq, 1, "SessionStart", source="startup")
     hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
-    bash(3, home, seq, permissions)
-    ask, = asks(home)
-    broker = get_ask_broker(db_uri=home.db_uri)
-    sent = broker.answer(ask_id=ask.ask_id, body={"decision": "allow_once"}).sent_at
-    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=4.9))
-    assert asks(home)[0].answerable_in == ["inbox", "tab"]
+    if other == "subagent":
+        # A subagent's question, which only its Terminal answers.
+        hook(home, seq, 2.5, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name="AskUserQuestion",
+             tool_input={"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]}, **subagent)
+    elif other == "unsent_request":
+        # A prompt only the Terminal answers, which holds none of the agent's later asks in the Inbox.
+        hook(home, seq, 2.5, "PermissionRequest", permissions=permissions, prompt_id="p1",
+             tool_name="mcp__fixture__confirm_deploy", tool_input={"path": "/test/project/deploy.yaml"},
+             permission_suggestions=[])
+    # The allow is a subagent's, the conversation's only open ask, so a reminder that names no agent can mean a
+    # dialog of the writer's own that no hook reported.
+    bash(3, home, seq, permissions, **(subagent if other == "subagents_allow" else {}))
+    allowed, = [row for row in asks(home) if row.summary == "Bash"]
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=allowed.ask_id, body={"decision": "allow_once"}).sent_at
+    later = (sent - START).total_seconds()
+    if other == "parallel_prompt":
+        # The allowed command runs while another tool shows its own prompt.
+        bash(later + 1, home, seq, permissions, tool="Write")
+    # A reminder that names an agent is of that agent's dialog, never of the writer's allow.
+    hook(home, seq, later + 3, "Notification", permissions=permissions, prompt_id="p1",
+         notification_type="permission_prompt", message="Claude needs your permission",
+         **(subagent if other == "subagents_reminder" else {}))
     poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=5))
-    row, = asks(home)
-    assert (row.state, row.answerable_in, row.sent_at, row.decision) == ("open", ["tab"], None, None)
-    assert ask_from_row(row=row).terminal_reason == "still_asks"
-    assert not broker.holding(ask_id=ask.ask_id)
-    snapshot, = read_factory_state(db_uri=home.db_uri).open_asks
-    assert snapshot.terminal_reason == "still_asks"
+    row, = [row for row in asks(home) if row.ask_id == allowed.ask_id]
+    assert _seen(row) == ("open", ["inbox", "tab"], sent, "allow_once", None)
+    assert HookMatch.model_validate(row.hook_match).reminded_at is None
 
-    # The same tool's next request opens for the Terminal only, and another tool's keeps the Inbox.
-    bash(4, home, seq, permissions, prompt="p2", command="make lint")
-    bash(5, home, seq, permissions, prompt="p3", tool="Write")
-    _, again, other = asks(home)
-    assert (again.answerable_in, ask_from_row(row=again).terminal_reason) == (["tab"], "still_asks")
-    assert ask_from_row(row=other).terminal_reason is None
-    assert not broker.holding(ask_id=again.ask_id)
+
+@pytest.mark.parametrize(("tool", "tool_input", "body"), [
+    ("Bash", {"command": "make test"}, {"decision": "deny"}),
+    ("AskUserQuestion", {"questions": [{"question": "Which parser?", "options": [{"label": "streaming"}]}]},
+     {"answers": [{"index": 0, "values": ["streaming"]}]}),
+])
+def test_a_reminder_after_an_inbox_deny_or_a_questions_answer_records_nothing(home, tmp_path, tool, tool_input, body):
+    """Only a permission's allow goes back to the Terminal (``_still_asks``), so a reminder marks no other sent
+    answer."""
+    transcript = _transcript_path(tmp_path)
+    _write_bash_call(transcript)
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    hook(home, seq, 3, "PermissionRequest", permissions=permissions, prompt_id="p1", tool_name=tool, tool_input=tool_input,
+         transcript_path=str(transcript))
+    answered, = asks(home)
+    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=answered.ask_id, body=body).sent_at
+    hook(home, seq, (sent - START).total_seconds() + 3, "Notification", permissions=permissions, prompt_id="p1",
+         notification_type="permission_prompt", message="Claude needs your permission", transcript_path=str(transcript))
+    row, = asks(home)
+    assert (row.state, row.sent_at) == ("open", sent)
+    assert HookMatch.model_validate(row.hook_match).reminded_at is None
+
+
+@pytest.mark.parametrize("gone_by", ["poll", "report"])
+def test_each_move_of_a_held_allow_between_the_terminal_and_the_inbox_reloads_the_asks(home, tmp_path, monkeypatch,
+                                                                                         gone_by):
+    """No event carries where the ask is answered, so each move asks the window to reload its asks."""
+    reloads: list[str] = []
+    monkeypatch.setattr(StreamNotifier, "publish_state_change", lambda self: reloads.append("reload"))
+    held = HeldAllow(home, tmp_path)
+    reloads.clear()
+    held.returned()
+    assert (held.row().answerable_in, reloads) == (["tab"], ["reload"])
+    reloads.clear()
+    if gone_by == "poll":
+        held.poll(66, "busy")
+    else:
+        _write_bash_call(held.transcript, decided=held.sent + timedelta(seconds=60))
+        held.ran(61)
+    assert (held.row().answerable_in, reloads) == (["inbox", "tab"], ["reload"])
+
+
+def _coordinator(home) -> tuple[int, ClaudePermissions]:
+    """The project's coordinator, which joins no work item, in its first turn."""
+    seq = launch(home, flow_agent="coordinator")
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup", flow_agent="coordinator")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Plan the next step", prompt_id="p1", flow_agent="coordinator")
+    return seq, permissions
+
+
+def test_two_waiting_polls_beside_the_coordinators_held_request_leave_its_one_ask(home):
+    seq, permissions = _coordinator(home)
+    assert hook(home, seq, 3, "PermissionRequest", permissions=permissions, flow_agent="coordinator", prompt_id="p1",
+                tool_name="Bash", tool_input={"command": "make test"}) is not None
+    poll(home, seq, 5, "waiting", "permission prompt")
+    poll(home, seq, 10, "waiting", "permission prompt")
+    ask, = asks(home)
+    assert (ask.source, ask.kind, ask.summary, ask.work_item_id, ask.state, ask.answerable_in) == (
+        "hook", "permission", "Bash", None, "open", ["inbox", "tab"],
+    )
+    assert projection(home).state == "needs_you"
+
+
+def test_a_terminal_answer_to_the_coordinators_permission_reads_as_a_dialog_since_its_prompt(home):
+    """A wrap-up typed into the coordinator's tab, as a Replace asks for, reads a lone digit after that answer as the
+    dialog's (``tray_turns.asked_since_prompt``)."""
+    seq, permissions = _coordinator(home)
+    hook(home, seq, 3, "PermissionRequest", permissions=permissions, flow_agent="coordinator", prompt_id="p1",
+         tool_name="Bash", tool_input={"command": "make test"})
+    hook(home, seq, 4, "PostToolUse", permissions=permissions, flow_agent="coordinator", prompt_id="p1", tool_name="Bash",
+         tool_use_id="t1", tool_input={"command": "make test"}, tool_response={"stdout": ""})
+    ask, = asks(home)
+    assert (ask.state, ask.answered_in) == ("answered_in_tab", "tab")
+    with read_transaction(db_uri=home.db_uri) as db:
+        assert typing_reads(session=db, launch=db.get(FactoryEventRow, seq)).asked_since_prompt
 
 
 def test_a_row_that_disappears_changes_nothing(home):
@@ -1036,26 +1397,18 @@ def test_a_hook_since_the_allow_keeps_its_inbox(home, monkeypatch):
     assert (allowed.state, allowed.answerable_in, ask_from_row(row=allowed).terminal_reason) == ("open", ["inbox", "tab"], None)
 
 
-def test_a_tool_that_still_asks_goes_to_the_terminal_for_the_rest_of_the_session(home, monkeypatch):
-    first = launch(home)
-    hook(home, first, 1, "SessionStart", source="startup")
-    hook(home, first, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
-    bash(3, home, first, ClaudePermissions(home.db_uri))
-    ask, = asks(home)
-    sent = get_ask_broker(db_uri=home.db_uri).answer(ask_id=ask.ask_id, body={"decision": "allow_once"}).sent_at
-    poll(home, first, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=5))
-    assert ask_from_row(row=asks(home)[0]).terminal_reason == "still_asks"
-    record_exit(db_uri=home.db_uri, session_id=SESSION, expected_seq=first, exited=HostedTabExit(quitting=True, pid=PID))
-    # A relaunch keeps whatever made Claude Code ask again.
+def test_a_relaunch_after_an_allow_went_back_keeps_the_inbox_for_the_tool(home, tmp_path):
+    held = HeldAllow(home, tmp_path)
+    held.returned()
+    record_exit(db_uri=home.db_uri, session_id=SESSION, expected_seq=held.seq, exited=HostedTabExit(quitting=True, pid=PID))
+    # Only the prompt that showed went to the Terminal, so the relaunch's requests of the same tool keep the Inbox.
     second = launch(home, launched_at=at(100))
     permissions = ClaudePermissions(home.db_uri)
     hook(home, second, 101, "SessionStart", source="resume")
     hook(home, second, 102, "UserPromptSubmit", prompt="Again", prompt_id="p2")
     bash(103, home, second, permissions, prompt="p2", command="make lint")
-    bash(104, home, second, permissions, prompt="p2", tool="Write")
-    *_, again, other = asks(home)
-    assert (again.answerable_in, ask_from_row(row=again).terminal_reason) == (["tab"], "still_asks")
-    assert ask_from_row(row=other).terminal_reason is None
+    *_, again = asks(home)
+    assert (again.answerable_in, ask_from_row(row=again).terminal_reason) == (["inbox", "tab"], None)
 
 
 async def test_the_sidecar_start_marks_a_running_tab_unwatched_since_its_launch(home, boot, monkeypatch):
