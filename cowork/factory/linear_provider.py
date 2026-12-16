@@ -85,10 +85,11 @@ class _Relation:
 
 
 class LinearProvider:
-    def __init__(self, project: CodeProject, connection: str, team: str):
+    def __init__(self, project: CodeProject, connection: str, team: str, sources: list[SourceLink]):
         self.project = project
         self.connection = connection
         self.team = team
+        self.sources = [source for source in sources if source.provider == "linear"]
         self.integrations = DeveloperIntegrationService(LOCAL_SCOPE)
 
     def __enter__(self) -> LinearProvider:
@@ -130,6 +131,24 @@ class LinearProvider:
             raise LinearRefusal("out_of_scope")
         return found
 
+    def _linked_issue(self, ref: str) -> _Issue:
+        """The same team key and issue number can exist in two Linear workspaces."""
+        issue = self._issue(ref)
+        link = linear_issue_link(issue.url, issue.identifier)
+        if not link:
+            raise LinearRefusal("out_of_scope")
+        matches = [source for source in self.sources if source.ref.casefold() == issue.identifier.casefold()]
+        if matches:
+            if any(linear_issue_link(source.url, source.ref) == link for source in matches):
+                return issue
+        else:
+            # Older part rows store just a ticket_ref. Their parent identifies the work item's workspace.
+            for source in self.sources:
+                parent_link = linear_issue_link(source.url, source.ref)
+                if parent_link and parent_link.rsplit("/issue/", 1)[0] == link.rsplit("/issue/", 1)[0]:
+                    return issue
+        raise LinearRefusal("out_of_scope")
+
     def _mutate(self, query: str, name: str, **variables: Any) -> dict[str, Any]:
         answer = self._query(query, **variables).get(name)
         if not isinstance(answer, dict) or answer.get("success") is not True:
@@ -138,7 +157,7 @@ class LinearProvider:
 
     def create(self, *, id: str, title: str, description: str, priority: int, parent: str | None) -> SourceLink:
         """Reuse a reserved issue UUID if the response or local receipt was lost after creation."""
-        parent_id = self._issue(parent).id if parent else None
+        parent_id = self._linked_issue(parent).id if parent else None
         existing = self._find(id)
         if existing is not None:
             if (existing.parent or {}).get("id") != parent_id:
@@ -207,7 +226,7 @@ class LinearProvider:
         return _Relation(left, right, kind, self._relation_id(left, right, kind))
 
     def preview(self, args: LinearUpdateInput) -> list[LinearChange]:
-        item = self._issue(args.issue)
+        item = self._linked_issue(args.issue)
         changes = []
         if args.status is not None:
             self._state(args.status)
@@ -227,7 +246,7 @@ class LinearProvider:
 
     def update(self, args: LinearUpdateInput, changes: list[LinearChange]) -> SourceLink:
         """Check every approved field first. A retry skips each effect Linear already applied."""
-        item = self._issue(args.issue)
+        item = self._linked_issue(args.issue)
         fields = {}
         relations = []
         edits = iter(args.relations)

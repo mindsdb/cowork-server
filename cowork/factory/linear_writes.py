@@ -120,7 +120,8 @@ def preview_hook(*, session_id: str, scope: SessionScope, tool_name: str, argume
     with read_transaction(db_uri=scope.db_uri) as db:
         target = _target(db=db, scope=scope, session_id=session_id)
         _authorize_update(target=target, args=args)
-    with LinearProvider(project=target.project, connection=target.connection, team=target.team) as provider:
+    with LinearProvider(project=target.project, connection=target.connection, team=target.team,
+                        sources=target.item.sources) as provider:
         changes = provider.preview(args)
     if not changes:
         raise LinearRefusal("invalid_argument")
@@ -409,7 +410,8 @@ def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call_id: str
                         raise LinearRefusal("not_allowed")
                     approved = {"title": part.title, "description": part.description}
         # Reserve the provider id before sending: a response lost after Linear committed retries with that same id.
-        with LinearProvider(project=target.project, connection=target.connection, team=target.team) as provider:
+        with LinearProvider(project=target.project, connection=target.connection, team=target.team,
+                            sources=target.item.sources) as provider:
             if isinstance(args, LinearUpdateInput):
                 assert card.kind == "update"
                 source = provider.update(args, card.changes)

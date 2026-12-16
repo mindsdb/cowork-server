@@ -10,6 +10,7 @@ from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject, ProjectConnection
 from cowork.factory import linear_provider
 from cowork.factory.linear_contracts import LinearRefusal, LinearUpdateInput
+from cowork.factory.work_item_contracts import SourceLink
 
 
 class LinearService:
@@ -101,7 +102,8 @@ def provider_for(monkeypatch):
         monkeypatch.setattr(service.connections, "runtime_fields", lambda engine, name: credentials)
         monkeypatch.setattr(linear_provider, "DeveloperIntegrationService", lambda scope: service)
         project = CodeProject(id="alpha", name="Alpha", connections=[ProjectConnection(provider="linear", name="tracker")])
-        return linear_provider.LinearProvider(project, "tracker", "ENG"), remote
+        source = SourceLink(provider="linear", ref="ENG-1", url="https://linear.app/example/issue/ENG-1/draft")
+        return linear_provider.LinearProvider(project, "tracker", "ENG", [source]), remote
 
     yield make
     for service in services:
@@ -183,3 +185,35 @@ def test_revoked_credential_reports_the_provider_message(provider_for):
     with pytest.raises(LinearRefusal, match="linear_failed: The issue could not be saved"):
         provider.create(id=str(uuid4()), title="Draft", description="Text", priority=2, parent=None)
     assert remote.posts == []
+
+
+def test_linked_identifiers_are_scoped_to_the_original_workspace(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    parent = remote.issue(1)
+    child = remote.issue(2, parent=parent["id"])
+    args = LinearUpdateInput(issue=parent["identifier"], status="Done")
+    changes = provider.preview(args)
+    assert provider.preview(LinearUpdateInput(issue=child["identifier"], status="Done"))
+    for issue in (parent, child):
+        issue["url"] = issue["url"].replace("/example/", "/another-team/")
+    with pytest.raises(LinearRefusal, match="out_of_scope"):
+        provider.preview(args)
+    with pytest.raises(LinearRefusal, match="out_of_scope"):
+        provider.update(args, changes)
+    with pytest.raises(LinearRefusal, match="out_of_scope"):
+        provider.preview(LinearUpdateInput(issue=child["identifier"], status="Done"))
+    with pytest.raises(LinearRefusal, match="out_of_scope"):
+        provider.create(id=str(uuid4()), title="Part", description="Child", priority=0, parent="ENG-1")
+    assert remote.posts == []
+
+
+def test_removing_a_symmetric_link_stored_on_the_other_endpoint(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    target, peer = remote.issue(1), remote.issue(2)
+    remote.links["original"] = {"id": "original", "type": "related",
+                                "issue": {"id": peer["id"]}, "relatedIssue": {"id": target["id"]}}
+    args = LinearUpdateInput(issue="ENG-1", relations=[{"action": "remove", "type": "related", "issue": "ENG-2"}])
+    changes = provider.preview(args)
+    assert [(change.before, change.after) for change in changes] == [("ENG-1 relates to ENG-2", "")]
+    assert provider.update(args, changes).ref == "ENG-1"
+    assert remote.posts == [("FactoryLinearRemoveRelation", {"id": "original"})]
