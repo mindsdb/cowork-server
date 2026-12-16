@@ -48,13 +48,11 @@ async def test_an_outside_edit_to_a_nested_listed_file_adds_one_external_version
     assert file.read_bytes() == b"# Notes\n\nA line from the user's editor.\n"
 
 
-def test_an_event_that_spells_a_watched_folder_or_name_another_way_still_matches(
+def test_watcher_matches_path_spellings_that_refer_to_the_same_file(
     watched_home, factory_work_item_project, tmp_path, monkeypatch,
 ):
-    """An agent's page stored under ``findings/`` lands in the user's
-    ``Findings/`` on APFS, which reports the folder as it is on disk. A name
-    the system reports in NFD matches a page stored in NFC. An event for an
-    unregistered name, or in a folder no page is in, opens nothing."""
+    """Case and Unicode variants can identify the same file on some volumes.
+    Only an event for the registered file should create an external version."""
     home = watched_home
     folder = _own_folder(db_uri=home.db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
     old_id, _ = _listed(
@@ -79,8 +77,12 @@ def test_an_event_that_spells_a_watched_folder_or_name_another_way_still_matches
     agent_file = folder / stored
     agent_file.write_bytes(b"# Edited by the user\n")
     on_disk = folder / "Findings" / agent_file.name
-    case_insensitive = on_disk.exists()
+    case_insensitive = on_disk.parent.samefile(agent_file.parent)
     watcher._process(changes={(Change.modified, os.fspath(on_disk))})
+    if not case_insensitive:
+        assert opened == []
+        assert _versions(home=home, page_id=agent_id) == [(1, "user")]
+        watcher._process(changes={(Change.modified, os.fspath(agent_file))})
     assert opened == [agent_id]
     assert _versions(home=home, page_id=agent_id) == [(1, "user"), (2, "external")]
 
@@ -102,9 +104,7 @@ def test_an_event_that_spells_a_watched_folder_or_name_another_way_still_matches
     })
     assert opened == []
     assert _versions(home=home, page_id=old_id) == [(1, "external")]
-    # Each stored spelling is a watched folder of its own, which on APFS is one folder on disk.
-    assert {folder / "Findings", folder / "findings"} <= watcher.roots
-    assert (folder / "findings").samefile(folder / "Findings") == case_insensitive
+    assert {on_disk.parent, agent_file.parent} <= watcher.roots
 
 
 def test_a_stop_past_the_entry_limit_in_one_subfolder_leaves_the_projects_other_folders_watched(
