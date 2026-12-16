@@ -12,10 +12,10 @@ from sqlmodel import select
 from cowork import app_secret, capability_tokens
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.factory import claude_agent_view, events
+from cowork.factory import claude_agent_view, events, linear_permission_hooks
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import ask_from_row
+from cowork.factory.ask_records import Ask, Grant, ask_from_row
 from cowork.factory.claude_agent_view import SEEN_TTL, observe_agent_view, record_sidecar_restart
 from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_hook_decisions import SetMode
@@ -28,6 +28,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
 from cowork.factory.hosted_tabs import record_exit, record_spawned
+from cowork.factory.linear_contracts import LinearPart, LinearPartsCard
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import (
     AskRow, FactoryClaudeHookState, FactoryEventRow, FactorySessionRow, FactoryTurnRecordRow, MeasurementGap,
@@ -604,6 +605,35 @@ def test_a_held_inbox_ask_the_window_answered_stays_open_when_the_row_moves_on(h
     hook(home, seq, 12, "PostToolUse", permissions=permissions, prompt_id="p1", tool_name="Bash", tool_use_id="t1",
          tool_input={"command": "make test"}, tool_response={"stdout": ""})
     assert asks(home)[0].state != "open"
+
+
+def test_the_list_opens_no_card_while_a_linear_hook_reads_what_its_own_card_shows(home, monkeypatch):
+    """Linear can take seconds to answer that read. Until it does, no card is open and the dialog is on the screen."""
+    seq = launch(home)
+    poll(home, seq, 10, "idle")
+    with monkeypatch.context() as hook_waits:
+        hook_waits.setitem(linear_permission_hooks._waiting, (home.db_uri, SESSION), 1)
+        poll(home, seq, 15, "waiting", "permission prompt")
+        assert asks(home) == []
+    # With no hook waiting, the same row gets the list's own card.
+    poll(home, seq, 17, "waiting", "permission prompt")
+    assert [ask.source for ask in asks(home)] == ["agent_view"]
+
+
+def test_a_dialog_beside_the_sub_issues_card_gets_its_own_card(home):
+    """Build works on while that card waits for the person, so the dialog on its screen is another one."""
+    seq = launch(home)
+    get_ask_broker(db_uri=home.db_uri).open(
+        ask=Ask(ask_id="linear", kind="reaches_people", summary="Create the Linear sub-issues", session_id=SESSION,
+                work_item_id=_work_item("build"), harness="claude_code", opened_at=at(3), answerable_in=["inbox", "tab"],
+                grant=Grant(type="mcp_tool", tool_name="mcp__cowork__linear_issue_create"), linear_write=LinearPartsCard(
+                    team="ENG", priority=2, parent="ENG-12",
+                    parts=[LinearPart(label="a", title="Retry the sync job", description="Part a of ENG-12.")])),
+        user_id="owner", project_id="project", source="sidecar", tool_name="mcp__cowork__linear_issue_create",
+    )
+    poll(home, seq, 10, "idle")
+    poll(home, seq, 15, "waiting", "permission prompt")
+    assert {ask.source: ask.state for ask in asks(home)} == {"sidecar": "open", "agent_view": "open"}
 
 
 def test_a_waiting_row_with_no_ask_opens_a_terminal_card_until_the_agent_moves_on(home):

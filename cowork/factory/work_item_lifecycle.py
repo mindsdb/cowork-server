@@ -20,7 +20,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
 from cowork.factory.ask_answers import hook_question_texts
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
-from cowork.factory.ask_records import draft_pr_of
+from cowork.factory.ask_records import draft_pr_of, linear_kind_of
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.contract import SESSION_ID_PATTERN
 from cowork.factory.environment import factory_owner_user_id
@@ -124,7 +124,8 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
         item_id = check.item.id
         asks = [a for a in check.asks if action == "done" and not _lifecycle_ask(a)]
         result.open_asks.extend(OpenAsk(work_item_id=item_id, ask_id=a.ask_id, summary=a.summary,
-                                        draft_pr=draft_pr_of(row=a), question_texts=hook_question_texts(row=a))
+                                        draft_pr=draft_pr_of(row=a), linear_kind=linear_kind_of(row=a),
+                                        question_texts=hook_question_texts(row=a))
                                 for a in asks)
         result.running_agents.extend(_running(item_id, agent) for agent in check.agents)
         targets = []

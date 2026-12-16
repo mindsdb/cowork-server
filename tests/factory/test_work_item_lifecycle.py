@@ -13,6 +13,7 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.lifecycle_contracts import Confirmation
+from cowork.factory.linear_contracts import LinearTicketCard
 from cowork.factory.models import FactoryWorkItemRow
 from cowork.factory.pr_records import apply_pr_observations
 from cowork.factory.records import read_session_record
@@ -177,6 +178,20 @@ def test_the_close_check_names_a_draft_pr_asks_push_and_pr_for_the_window_to_wor
                                "draft_pr": DRAFT_PR.model_dump(mode="json")}
     # Every other ask leaves the field off.
     assert named[permission] == {"work_item_id": item.id, "ask_id": permission, "summary": "The permission ask"}
+
+
+def test_the_close_check_names_what_a_linear_ask_writes_for_the_window_to_word(work_item_api, factory_home):
+    client, item = work_item_api
+    running(factory_home.db_uri, item.id)
+    store = Store(factory_home.db_uri, item.project_id, item.id)
+    agent_id, _ = launch(store)
+    join_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id, session_id=agent_id)
+    ticket = open_ask(store, agent_id, "reaches_people", linear_write=LinearTicketCard(
+        team="ENG", priority=2, title="Retry the sync job", description="Retries it."))
+    check = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()
+    assert check["needs_confirm"]
+    assert check["open_asks"] == [{"work_item_id": item.id, "ask_id": ticket, "summary": "The reaches_people ask",
+                                   "linear_kind": "ticket"}]
 
 
 def test_the_close_check_names_a_claude_code_question_by_its_texts_as_its_card_does(work_item_api, factory_home):

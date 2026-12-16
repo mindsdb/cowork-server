@@ -849,8 +849,12 @@ class DeveloperIntegrationService:
                 result = None
             errors = result.get("errors") if isinstance(result, dict) else None
             if isinstance(errors, list) and errors:
-                message = errors[0].get("message") if isinstance(errors[0], dict) else None
-                raise WorkspaceError(message if isinstance(message, str) and message else "Linear refused the operation")
+                error = errors[0] if isinstance(errors[0], dict) else {}
+                extensions = error.get("extensions")
+                # Linear writes its readable reason beside a generic message such as "Argument Validation Error".
+                readable = extensions.get("userPresentableMessage") if isinstance(extensions, dict) else None
+                message = next((text for text in (readable, error.get("message")) if isinstance(text, str) and text), None)
+                raise WorkspaceError(message or "Linear refused the operation")
         if response.status_code in {401, 403}:
             raise DeveloperAccessRefused(
                 "This connection has expired or lacks permission for that resource", response=response,

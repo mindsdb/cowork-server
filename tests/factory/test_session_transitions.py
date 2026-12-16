@@ -103,6 +103,27 @@ def test_blocking_asks_wait_until_answered(ask_kind):
     assert agent.apply("ask.answered", "window", ask_id="a").state == "working"
 
 
+def test_the_sub_issues_card_leaves_build_working_and_stop_now_ready():
+    """Cowork opens the card when the split is approved, before Build calls the tool that waits on it."""
+    agent = Agent()
+    working = agent.working()
+    assert ask(agent, "reaches_people", "sidecar", ask_id="card") is working
+    assert ask(agent, ask_id="permission").state == "needs_you"
+    assert agent.apply("ask.answered", ask_id="permission", decision="allow_once").state == "working"
+    row = agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    assert (row.state, row.stop_attempt.phase) == ("working", "ready")
+    row = agent.apply("ask.answered", "window", ask_id="card", decision="create_sub_issues")
+    assert (row.state, row.stop_attempt.phase) == ("working", "ready")
+
+
+@pytest.mark.parametrize("source", ["mcp", "hook"])
+def test_a_card_for_other_people_that_a_call_or_a_hook_opened_holds_its_agent(source):
+    agent = Agent()
+    agent.working()
+    assert ask(agent, "reaches_people", source).state == "needs_you"
+    assert agent.apply("stop.requested", "window", attempt_id="one", how="now").stop_attempt.phase == "pending_ask"
+
+
 @pytest.mark.parametrize(("ended", "state", "line"), [
     ({}, "idle", "idle"),
     ({"background_tasks": {"count": 2}}, "waiting_outside", "background_tasks"),
@@ -1353,6 +1374,32 @@ def test_a_codex_engines_cowork_tool_fires_the_stop_its_prefixed_ask_held():
     assert agent.apply("tool.used", "engine", tool_name="ask_user", success=True).stop_attempt.phase == "pending_tool"
     row = agent.apply("tool.used", "engine", tool_name="pr_create_draft", tool_use_id="item-1", success=True)
     assert row.stop_attempt.phase == "ready"
+
+
+def _linear_card_under_a_stop(tool):
+    agent = Agent("codex_engine", mode=None)
+    agent.working()
+    ask(agent, ask_kind="reaches_people", source="mcp", tool_name=f"mcp__cowork__{tool}")
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    return agent
+
+
+@pytest.mark.parametrize(("tool", "decision"), [
+    ("linear_issue_create", "create_ticket"), ("linear_issue_create", "create_sub_issues"),
+    ("linear_issue_update", "update_issue"),
+])
+def test_an_approved_linear_write_finishes_before_the_stop(tool, decision):
+    agent = _linear_card_under_a_stop(tool)
+    row = agent.apply("ask.answered", "window", ask_id="a", decision=decision)
+    assert (row.state, row.stop_attempt.phase) == ("working", "pending_tool")
+    row = agent.apply("tool.used", "engine", tool_name=tool, tool_use_id="item-1", success=True)
+    assert row.stop_attempt.phase == "ready"
+
+
+def test_not_now_on_a_linear_card_leaves_no_write_for_the_stop_to_wait_for():
+    agent = _linear_card_under_a_stop("linear_issue_create")
+    row = agent.apply("ask.answered", "window", ask_id="a", decision="not_now")
+    assert (row.state, row.stop_attempt.phase) == ("working", "ready")
 
 
 def test_conversation_replacement_invalidates_force_and_a_late_original_opener_keeps_its_turn_stopped():

@@ -1552,6 +1552,22 @@ def test_every_tool_that_can_write_outside_cowork_is_a_write_tool():
     assert outside_writers <= set(contract.COWORK_WRITE_TOOLS)
 
 
+def test_the_linear_write_values_the_window_reads():
+    """The names the window mirrors for a Linear ask outside its card: the New lines, the close check's field and the
+    work item's."""
+    from cowork.factory.inbox_new import NewLineCode
+    from cowork.factory.linear_contracts import LinearWriteKind
+    from cowork.factory.session_end import CloseCheckAsk
+
+    assert get_args(LinearWriteKind) == ("ticket", "sub_issues", "update")
+    assert [code for code in get_args(NewLineCode) if code.startswith("ask.linear_")] == [
+        f"ask.linear_{kind}" for kind in get_args(LinearWriteKind)
+    ]
+    assert CloseCheckAsk.model_fields["linear_kind"].annotation == LinearWriteKind | None
+    takes_ticket = schemas.SnapshotWorkItem.model_fields["takes_linear_ticket"]
+    assert takes_ticket.annotation is bool and takes_ticket.is_required()
+
+
 def test_the_coordinator_prepares_new_work_values():
     """The names the window mirrors for the coordinator's preparation of new work: Start's field and its refusal,
     the model menu's route and body, the suggestion's shape and the API marker."""

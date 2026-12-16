@@ -13,6 +13,10 @@ from cowork.factory.linear_contracts import LinearRefusal, LinearUpdateInput
 from cowork.factory.work_item_contracts import SourceLink
 
 
+#: The statuses of the fake team's workflow.
+STATES = ("Todo", "In Progress", "Done")
+
+
 class LinearService:
     def __init__(self, auth):
         self.auth = auth
@@ -29,6 +33,7 @@ class LinearService:
             "id": uid, "identifier": ref, "url": f"https://linear.app/example/issue/{ref}", "title": "Draft",
             "description": "One change.", "priority": 0, "state": {"id": "todo", "name": "Todo"},
             "team": {"id": f"team-{team}", "key": team}, "parent": {"id": parent} if parent else None,
+            "archivedAt": None, "trashed": None,
         }
         return self.issues[uid]
 
@@ -51,10 +56,12 @@ class LinearService:
                          if issue["team"]["key"] == team and issue["id"] == match["id"]["eq"]]
             data = {"issues": {"nodes": nodes}}
         elif op == "FactoryLinearTeam":
-            data = {"teams": {"nodes": [{"id": "team-ENG", "key": "ENG"}]}}
+            data = {"teams": {"nodes": [{"id": "team-ENG", "key": "ENG", "name": "Engineering"}]}}
         elif op == "FactoryLinearState":
             name = args["filter"]["name"]["eq"]
-            data = {"workflowStates": {"nodes": [{"id": name.lower(), "name": name, "team": {"key": "ENG"}}]}}
+            data = {"workflowStates": {"nodes": [
+                {"id": state.lower(), "name": state, "team": {"key": "ENG"}} for state in STATES if state == name
+            ]}}
         elif op == "FactoryLinearRelations":
             issue = self.issues[args["id"]]
             field = "relatedIssue" if "links: inverseRelations" in body["query"] else "issue"
@@ -75,8 +82,8 @@ class LinearService:
                 if "stateId" in args["input"]:
                     state = args["input"]["stateId"]
                     issue["state"] = {"id": state, "name": state.title()}
-                if "description" in args["input"]:
-                    issue["description"] = args["input"]["description"]
+                issue.update({field: args["input"][field] for field in ("title", "description", "priority")
+                              if field in args["input"]})
                 data = {"issueUpdate": {"success": True}}
             elif op == "FactoryLinearAddRelation":
                 fields = args["input"]
@@ -119,14 +126,84 @@ def test_parent_and_part_retry_use_the_same_issue_id(provider_for, credentials, 
     parent = provider.create(**args)
     assert parent.ref == "ENG-1" and parent.url.endswith("/issue/ENG-1")
     assert provider.create(**args) == parent
-    for edited in ({"title": "Later edit"}, {"description": "Later text"}, {"priority": 4}):
-        with pytest.raises(LinearRefusal, match="go_changed"):
-            provider.create(**{**args, **edited})
     fields = remote.posts[0][1]["input"]
     assert fields == {"teamId": "team-ENG", **{k: v for k, v in args.items() if k != "parent"}}
     child = provider.create(**{**args, "id": str(uuid4()), "parent": parent.ref})
     assert child.ref == "ENG-2" and remote.posts[1][1]["input"]["parentId"] == args["id"]
     assert len(remote.posts) == 2
+    # The issue exists under another parent, so it isn't the one this request reserved the id for.
+    with pytest.raises(LinearRefusal, match="out_of_scope"):
+        provider.create(**{**args, "parent": child.ref})
+
+
+def test_a_later_approval_takes_over_the_issue_and_publishes_only_what_differs(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    args = dict(id=str(uuid4()), title="Retry the sync", description="- Keep retries bounded.", priority=1, parent=None)
+    created = provider.create(**args)
+    # Linear saves its own Markdown, which is no difference the person made.
+    remote.issues[args["id"]]["description"] = "* Keep retries bounded.  \n"
+    assert provider.create(**args) == created
+    assert [op for op, _ in remote.posts] == ["FactoryLinearCreate"]
+    for edited in ({"title": "Retry the sync twice"}, {"description": "- Keep retries bounded to three."}, {"priority": 4}):
+        args |= edited
+        assert provider.create(**args) == created
+        assert remote.posts[-1] == ("FactoryLinearUpdate", {"id": args["id"], "input": edited})
+    assert [op for op, _ in remote.posts].count("FactoryLinearCreate") == 1
+
+
+@pytest.mark.parametrize("gone", [{"archivedAt": "2026-01-01T00:00:00Z"}, {"trashed": True}])
+def test_an_issue_the_person_archived_asks_for_another_id(provider_for, gone):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    args = dict(id=str(uuid4()), title="Draft", description="Text", priority=0, parent=None)
+    created = provider.create(**args)
+    assert provider.reserved(args["id"]) == created
+    remote.issues[args["id"]].update(gone)
+    assert provider.reserved(args["id"]) is None
+    with pytest.raises(linear_provider.ReservedIssueArchived):
+        provider.create(**args)
+    assert len(remote.posts) == 1
+
+
+def test_the_team_name_is_left_out_when_linear_does_not_give_it(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    assert provider.team_name() == "Engineering"
+    remote.refuse = "FactoryLinearTeam"
+    assert provider.team_name() is None
+
+
+def test_an_unknown_status_is_refused_before_a_card_opens(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    remote.issue(1)
+    with pytest.raises(LinearRefusal, match="invalid_argument: the team has no status with that exact name"):
+        provider.preview(LinearUpdateInput(issue="ENG-1", status="done"))
+    assert remote.posts == []
+
+
+def test_a_preview_leaves_out_what_linear_already_holds(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    item, peer = remote.issue(1), remote.issue(2)
+    remote.links["held"] = {"id": "held", "type": "related", "issue": {"id": peer["id"]}, "relatedIssue": {"id": item["id"]}}
+    held = {"action": "add", "type": "related", "issue": "ENG-2"}
+    preview = provider.preview(LinearUpdateInput(issue="ENG-1", status="Done", relations=[held]))
+    assert [change.label for change in preview.changes] == ["status"]
+    with pytest.raises(LinearRefusal, match="invalid_argument: the issue already has every change"):
+        provider.preview(LinearUpdateInput(issue="ENG-1", status="Todo", relations=[held]))
+    twice = [{"action": "add", "type": "blocks", "issue": ref} for ref in ("ENG-2", peer["id"])]
+    with pytest.raises(LinearRefusal, match="invalid_argument: name each relation once"):
+        provider.preview(LinearUpdateInput(issue="ENG-1", relations=twice))
+
+
+def test_a_description_patch_goes_through_after_linear_rewrote_the_bullets(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    item, _ = remote.issue(1), remote.issue(2)
+    item["description"] = "- Keep the cursor.\n- Retry once."
+    args = LinearUpdateInput(issue="ENG-1", description_patch={"old": "Retry once.", "new": "Retry twice."},
+                             relations=[{"action": "add", "type": "blocks", "issue": "ENG-2"}])
+    preview = provider.preview(args)
+    item["description"] = "* Keep the cursor.\n* Retry once.\n"
+    assert provider.update(args, preview.changes, preview.description_digest).ref == "ENG-1"
+    assert item["description"] == "* Keep the cursor.\n* Retry twice.\n"
+    assert len(remote.links) == 1
 
 
 def test_a_reserved_issue_is_found_only_in_the_team_it_was_created_in(provider_for):
@@ -143,34 +220,42 @@ def test_edited_fields_and_relations_retry_after_partial_success(provider_for):
     item, peer = remote.issue(1), remote.issue(2)
     args = LinearUpdateInput(issue="ENG-1", status="Done", description_patch={"old": "One", "new": "Two"},
                              relations=[{"action": "add", "type": "blocked_by", "issue": "ENG-2"}])
-    changes = provider.preview(args)
-    assert [(c.label, c.before, c.after) for c in changes] == [
-        ("status", "Todo", "Done"), ("description", "One change.", "Two change."),
-        ("relation", "", "ENG-2 blocks ENG-1"),
+    preview = provider.preview(args)
+    assert [change.model_dump() for change in preview.changes] == [
+        {"label": "status", "before": "Todo", "after": "Done"},
+        {"label": "description", "before": "One", "after": "Two"},
+        {"label": "relation", "action": "add", "type": "blocks", "left": "ENG-2", "right": "ENG-1"},
     ]
     remote.refuse = "FactoryLinearAddRelation"
-    with pytest.raises(LinearRefusal, match="The issue could not be saved"):
-        provider.update(args, changes)
+    # The agent can't repeat what Linear took, so the refusal names it.
+    with pytest.raises(LinearRefusal, match="The issue could not be saved. Already applied: status, description."):
+        provider.update(args, preview.changes, preview.description_digest)
     assert remote.issues[item["id"]]["description"] == "Two change."
     remote.refuse = None
-    assert provider.update(args, changes).ref == "ENG-1"
-    assert provider.update(args, changes).ref == "ENG-1"
+    # What is left gets its own card, and the approval of the whole change is no approval to patch the new text.
+    with pytest.raises(LinearRefusal, match="go_changed"):
+        provider.update(args, preview.changes, preview.description_digest)
+    rest = LinearUpdateInput(issue="ENG-1", relations=args.relations)
+    left = provider.preview(rest)
+    assert provider.update(rest, left.changes, left.description_digest).ref == "ENG-1"
     assert [op for op, params in remote.posts] == ["FactoryLinearUpdate", "FactoryLinearAddRelation"]
     assert remote.posts[-1][1]["input"] == {"type": "blocks", "issueId": peer["id"], "relatedIssueId": item["id"]}
     remove = LinearUpdateInput(issue="ENG-1", relations=[{"action": "remove", "type": "blocked_by", "issue": "ENG-2"}])
     preview = provider.preview(remove)
-    assert (preview[0].before, preview[0].after) == ("ENG-2 blocks ENG-1", "")
-    assert provider.update(remove, preview).ref == "ENG-1" and remote.links == {}
+    assert (preview.changes[0].action, preview.changes[0].left, preview.changes[0].right) == ("remove", "ENG-2", "ENG-1")
+    assert provider.update(remove, preview.changes, preview.description_digest).ref == "ENG-1" and remote.links == {}
 
 
 def test_changed_description_refuses_before_any_mutation(provider_for):
     provider, remote = provider_for({"api_key": "key"}, "key")
     item = remote.issue(1)
     args = LinearUpdateInput(issue="ENG-1", status="Done", description_patch={"old": "One", "new": "Two"})
-    changes = provider.preview(args)
-    item["description"] = "Edited by a teammate."
-    with pytest.raises(LinearRefusal, match="go_changed"):
-        provider.update(args, changes)
+    preview = provider.preview(args)
+    # A card shows only the passage, so an edit that leaves the passage alone asks again too.
+    for edited in ("Edited by a teammate.", "One change. And a teammate's line."):
+        item["description"] = edited
+        with pytest.raises(LinearRefusal, match="go_changed"):
+            provider.update(args, preview.changes, preview.description_digest)
     assert remote.posts == []
 
 
@@ -203,14 +288,14 @@ def test_linked_identifiers_are_scoped_to_the_original_workspace(provider_for):
     parent = remote.issue(1)
     child = remote.issue(2, parent=parent["id"])
     args = LinearUpdateInput(issue=parent["identifier"], status="Done")
-    changes = provider.preview(args)
+    preview = provider.preview(args)
     assert provider.preview(LinearUpdateInput(issue=child["identifier"], status="Done"))
     for issue in (parent, child):
         issue["url"] = issue["url"].replace("/example/", "/another-team/")
     with pytest.raises(LinearRefusal, match="out_of_scope"):
         provider.preview(args)
     with pytest.raises(LinearRefusal, match="out_of_scope"):
-        provider.update(args, changes)
+        provider.update(args, preview.changes, preview.description_digest)
     with pytest.raises(LinearRefusal, match="out_of_scope"):
         provider.preview(LinearUpdateInput(issue=child["identifier"], status="Done"))
     with pytest.raises(LinearRefusal, match="out_of_scope"):
@@ -224,7 +309,8 @@ def test_removing_a_symmetric_link_stored_on_the_other_endpoint(provider_for):
     remote.links["original"] = {"id": "original", "type": "related",
                                 "issue": {"id": peer["id"]}, "relatedIssue": {"id": target["id"]}}
     args = LinearUpdateInput(issue="ENG-1", relations=[{"action": "remove", "type": "related", "issue": "ENG-2"}])
-    changes = provider.preview(args)
-    assert [(change.before, change.after) for change in changes] == [("ENG-1 relates to ENG-2", "")]
-    assert provider.update(args, changes).ref == "ENG-1"
+    preview = provider.preview(args)
+    assert [(change.action, change.type, change.left, change.right) for change in preview.changes] == [
+        ("remove", "related", "ENG-1", "ENG-2")]
+    assert provider.update(args, preview.changes, preview.description_digest).ref == "ENG-1"
     assert remote.posts == [("FactoryLinearRemoveRelation", {"id": "original"})]

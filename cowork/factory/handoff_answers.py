@@ -13,9 +13,9 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.auto_mode import (
     AUTO_DECLINED, log_auto_answer_in_transaction, require_auto_answer, require_auto_start,
 )
-from cowork.factory.ask_broker import settle_in_transaction
+from cowork.factory.ask_broker import settle_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, AutoAnswer, Handoff, Proposal, ask_from_row, proposal_of
-from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText, NextAgentRefusalCode
+from cowork.factory.contract import ASK_ID_MAX_CHARS, LINEAR_CREATE_TOOL, AskNoteText, NextAgentRefusalCode
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
@@ -24,9 +24,10 @@ from cowork.factory.go_records import (
 )
 from cowork.factory.library import LibraryError, append_to_work_item_note, publish_auto_log, publish_pending_page
 from cowork.factory.library_update import update_page_of
-from cowork.factory.models import AskRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow,
+)
 from cowork.factory.notifier import notifier_for
-from cowork.factory.project_connections import connector_read_scope_in_session
 from cowork.factory.session_launches import (
     active_launch_in_transaction, ended_by_user_in_transaction, last_launch_state_in_transaction, started_no_agent,
 )
@@ -159,7 +160,7 @@ def _start_proposal(*, session: Session, row: AskRow, item: WorkItem, answer: Ha
         signed = handoffs.approved_start_draft(session=session, item=item, subject_session_id=row.session_id)
         if signed is None:
             raise AskError(status_code=409, body={"reason": "sign_off_required"})
-        if handoffs.linear_ticket_pending(item=item, signed=signed):
+        if handoffs.linear_ticket_pending(session=session, item=item, signed=signed):
             raise AskError(status_code=409, body={"reason": "linear_ticket_due"})
     if answer.start_line is None:
         # A retry can keep the last prompt while selecting a different launcher.
@@ -323,26 +324,49 @@ def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
 
 
 def _offers_ticket(*, session: Session, item: WorkItem, row: AskRow) -> bool:
+    """Whether the draft's Sign off leaves a Linear ticket due: the Plan behind ``row`` has the tool that creates it,
+    and the work item can take the ticket now (``handoffs.takes_linear_ticket``)."""
     from cowork.factory.mcp_tools import TOOLS
 
-    tool = TOOLS.get("linear_issue_create")
-    if (tool is None or not handoffs.step_allowed(work_kind=item.work_kind, flow_agent="start_work", step="create_ticket")
-            or any(source.provider == "linear" for source in item.sources)
-            or not tool.offered_to(flow_agent="start_work", harness=row.harness, work_item_id=item.id)):
+    tool = TOOLS.get(LINEAR_CREATE_TOOL)
+    return (tool is not None
+            and tool.offered_to(flow_agent="start_work", harness=row.harness, work_item_id=item.id)
+            and handoffs.takes_linear_ticket(session=session, item=item))
+
+
+def _starts_again(*, session: Session, launch: FactoryEventRow) -> bool:
+    """Whether no agent ran in ``launch``, a Codex tab's, so the user's Start again or Resume of the tab still starts
+    its agent. A run again would start a second agent beside it, as ``handoffs.agent_ended`` says. End agent rules
+    Start again out."""
+    return (started_no_agent(launch=launch, tab=session.get(FactoryHostedTab, launch.session_id))
+            and not ended_by_user_in_transaction(session=session, launch=launch))
+
+
+def _ended_before_sign_off(*, session: Session, session_id: str) -> bool:
+    """Whether the Plan behind a draft ended while the draft waited for its answer. ``handoffs.agent_ended`` opens no
+    ended card beside a waiting draft, and no later end comes to open one."""
+    newest = last_launch_state_in_transaction(session=session, session_id=session_id)
+    if newest is None:
         return False
-    _, team = connector_read_scope_in_session(session=session, project_id=item.project_id)
-    return team is not None
+    launch, running = newest
+    return not running and not _starts_again(session=session, launch=launch)
 
 
 def after_linear_ticket_created(*, session: Session, item: WorkItem, session_id: str) -> None:
-    """Offer the successor using the signed draft and picks, in the write that attaches its Linear receipt."""
+    """Offer the successor using the signed draft and picks, in the write that attaches its Linear receipt. A Plan that
+    ended while Linear created the ticket has its ended card open by now. That card offers only a run again, since
+    the ticket was still due, so the successor's ask takes its place."""
     signed = handoffs.approved_start_draft(session=session, item=item, subject_session_id=session_id)
     if (item.state != "in_progress" or item.flow_step != "start_work" or signed is None
             or not signed.handoff.get("linear_ticket_due")
             or not any(source.provider == "linear" for source in item.sources)
-            or handoffs.current_flow_session(session=session, item=item) != session_id
-            or handoffs.outstanding_handoff(session=session, item=item, subject_session_id=session_id)):
+            or handoffs.current_flow_session(session=session, item=item) != session_id):
         return
+    held = handoffs.outstanding_handoff(session=session, item=item, subject_session_id=session_id)
+    if held is not None:
+        if held.state != "open" or held.proposal is not None or Handoff.model_validate(held.handoff).kind != "ended":
+            return
+        withdraw_in_transaction(session=session, row=held, reason="Linear ticket created")
     handoffs.open_next_in_transaction(
         session=session, item=item, subject_session_id=session_id,
         next_agent=handoffs.following_agent(work_kind=item.work_kind, flow_agent="start_work"),
@@ -461,7 +485,11 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # A sign-off takes one answer, so a draft enters the description once. A Send back adds nothing.
         note_page_id = _add_signed_draft(session=session, row=row, item=item)
     opened = None
-    if handoff.kind == "ended" and choice.decision == "start":
+    if handoff.linear_ticket_due and _ended_before_sign_off(session=session, session_id=row.session_id):
+        # Nothing runs that could create the ticket, so the card offers the Plan's run again, which goes on with
+        # this signed draft (handoffs.carried_start_draft).
+        opened = handoffs.open_ended_card(session=session, item=item, subject_session_id=row.session_id)
+    elif handoff.kind == "ended" and choice.decision == "start":
         opened = handoffs.open_manual_gate_in_transaction(
             session=session, item=item, subject_session_id=row.session_id, request=handoffs.GateRequest(),
         )
@@ -638,7 +666,8 @@ def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: 
         return _settle_ended_card(session=session, held=held, handoff=handoff, item=item, again=again)
     if not again:
         if item.flow_step == "start_work" and handoffs.linear_ticket_pending(
-            item=item, signed=handoffs.approved_start_draft(session=session, item=item, subject_session_id=subject),
+            session=session, item=item,
+            signed=handoffs.approved_start_draft(session=session, item=item, subject_session_id=subject),
         ):
             raise NextAgentRefused("linear_ticket_due")
         if handoffs.hand_off_due_after_sign_off(session=session, item=item, subject_session_id=subject):
@@ -654,11 +683,7 @@ def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: 
         return NextAgentOpened(ask_id=opened.ask_id, created=True)
     if launch[1]:
         raise NextAgentRefused("agent_running")
-    if started_no_agent(launch=launch[0], tab=session.get(FactoryHostedTab, subject)) and not (
-        ended_by_user_in_transaction(session=session, launch=launch[0])
-    ):
-        # The user's Start again or Resume of this Codex tab starts its agent, as ``handoffs.agent_ended`` keeps
-        # the ended card closed for, so a run again would start a second agent beside it.
+    if _starts_again(session=session, launch=launch[0]):
         raise NextAgentRefused("agent_running")
     # The current agent ended without its card: its run again is a redo, as the card's Rerun is, and an agent
     # started to update a Library page may update that page again.

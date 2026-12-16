@@ -6,7 +6,7 @@ from typing import Literal, Self, get_args
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
-from cowork.factory.linear_contracts import LinearCard
+from cowork.factory.linear_contracts import LinearCard, LinearWriteKind
 from cowork.factory.contract import (
     ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness, WorkItemChangeOutcome,
     WorkItemChangeRefusal,
@@ -63,6 +63,15 @@ AskKind = Literal[
 #: notes, which only that send's Sent row shows (``cowork.factory.tray_reopen``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
                                     "coordinator_replace", "coordinator_restart", "writer_reopen"})
+
+
+def opened_ahead(*, kind: str | None, source: str | None) -> bool:
+    """Whether Cowork itself opened this ask of other people before its agent waits on it: the sub-issues' card,
+    which opens when the user approves Build's split. Build keeps working while it waits, and only its call for one
+    of the parts holds it later. A card that a tool call or a hook opened holds its agent, as its kind says."""
+    return kind == "reaches_people" and source == "sidecar"
+
+
 MemorySlot = Literal["profile", "rules", "lessons"]
 #: A repository item is a fact an agent learned about one of its work item's
 #: repositories; it lives in that repository's ``lessons`` slot.
@@ -377,8 +386,9 @@ class AskOpening(BaseModel):
     handoff: Handoff | None = Field(default=None, exclude_if=lambda value: value is None)
     changes: list[WorkItemChange] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
-    #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
+    #: The ticket, sub-issues or update a Linear ask shows, on a ``reaches_people`` ask; None on every other ask.
     linear_write: LinearCard | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
     draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
     answerable_in: list[Literal["inbox", "tab"]]
     opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -626,3 +636,8 @@ def proposal_of(*, row: AskRow) -> Proposal | None:
 def draft_pr_of(*, row: AskRow) -> DraftPr | None:
     """The stored push and PR of a draft PR ask, read as its model; None for an ask that carries none."""
     return None if row.draft_pr is None else DraftPr.model_validate(row.draft_pr)
+
+
+def linear_kind_of(*, row: AskRow) -> LinearWriteKind | None:
+    """What a Linear ask writes: the ticket, the sub-issues or an update; None for every other ask."""
+    return None if row.linear_write is None else row.linear_write["kind"]

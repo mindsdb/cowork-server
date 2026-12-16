@@ -25,7 +25,7 @@ from cowork.factory.ask_answers import (
 )
 from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
-    Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row,
+    Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row, opened_ahead,
 )
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -321,7 +321,8 @@ def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime,
 
 def held_by_tool_call(*, row: AskRow | OpenAsk) -> bool:
     """Whether the agent's own Cowork tool call holds the ask and waits for its answer: an ``ask_user``
-    question, or a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``)."""
+    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), or the
+    card of a ticket or an update in Linear (``cowork.factory.linear_writes``)."""
     return row.source == "mcp" and row.kind in ("question", "reaches_people")
 
 
@@ -372,11 +373,12 @@ def queues_inbox_answers(*, row: AskRow) -> bool:
     the agent's later asks free, so they never wait on a card the Inbox offers
     no answer for. A question on the agent's Library page waits on the user,
     never the agent, so it holds nothing either, and neither does an ask the
-    Inbox answers in any order (``answers_in_any_order``). ``AskBroker._reserve``
+    Inbox answers in any order (``answers_in_any_order``) or the sub-issues'
+    card, which Build works on beside (``opened_ahead``). ``AskBroker._reserve``
     refuses an answer behind such an ask, and the snapshot marks the asks behind
     it ``queue_blocked``.
     """
-    if answers_in_any_order(row=row):
+    if answers_in_any_order(row=row) or opened_ahead(kind=row.kind, source=row.source):
         return False
     if row.sent_at is not None and (row.harness, row.source) in (("codex_engine", "engine"), ("claude_code", "hook")):
         # ``AskBroker.answer`` keeps ``sent_at`` past the writer lock only once
@@ -578,7 +580,11 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_
     A launcher's relaunch keeps an agent's submitted sign-off (``submitted_sign_off``), and so does the end of a
     process that ran no agent (``ran_no_agent``): Codex's trust step, which desktop main opens in place of a
     restore's ``codex resume`` (``session_launches.runs_the_trust_step``). The agent still waits at its sign-off, so
-    neither withdraws it. Any other end keeps only a Start work draft (``pending_start_draft``)."""
+    neither withdraws it. Any other end keeps only a Start work draft (``pending_start_draft``).
+
+    The sub-issues' card (``opened_ahead``) stays through both too, since it opens only once, at the split's
+    approval, and the agent's next process asks for the same parts. No turn waits on it, so an interrupted or failed
+    turn leaves it open as well. Only an end of the agent withdraws it."""
     if event.kind == "session.launching" and event.source != "launcher":
         return []
     if event.kind == "session.ended" and event.source not in ("launcher", "hook"):
@@ -608,12 +614,15 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_
     if event.kind == "failed" or (event.kind == "turn.ended" and event.data.reason == "failed"):
         reason = AGENT_FAILED
     explicit_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason == END_AGENT_REASON
+    ends_agent = explicit_end or (event.kind == "session.ended" and not ran_no_agent)
     kept = submitted_sign_off if event.kind == "session.launching" or ran_no_agent else pending_start_draft
     closed = []
     for row in open_session_asks(
         session=session, user_id=event.user_id, project_id=event.project_id, session_id=event.session_id,
         harness=event.harness,
     ):
+        if opened_ahead(kind=row.kind, source=row.source) and not ends_agent:
+            continue
         if withdrawable(row=row) and (explicit_end or not kept(row=row)):
             finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason, at=event.at)
             closed.append(row.ask_id)
@@ -795,6 +804,21 @@ class AskBroker:
         for session_id in sessions:
             drain_engine_events(db_uri=self.db_uri, session_id=session_id)
 
+    def _require_oldest(self, *, session: Session, row: AskRow) -> None:
+        """Refuse an answer to an ask that waits behind an older ask of the same agent (``queues_inbox_answers``)."""
+        if row.session_id is None or not queues_inbox_answers(row=row):
+            return
+        agent_asks = session.exec(select(AskRow).where(
+            AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
+            AskRow.project_id == row.project_id, AskRow.state == "open",
+        ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all()
+        # This ask queues too, so the first queueing ask always exists. An ask
+        # whose engine no longer waits holds nothing, though its record has yet to close it.
+        oldest = next(open_row.ask_id for open_row in agent_asks if queues_inbox_answers(row=open_row)
+                      and (open_row.ask_id == row.ask_id or not self.stopped_waiting(ask_id=open_row.ask_id)))
+        if oldest != row.ask_id:
+            raise _refused(reason="older_ask_open")
+
     def _reserve(self, *, session: Session, ask_id: str, body: object, owner_for_mcp: Callable[[], str] | None) -> _Reservation:
         row = _require_row(session=session, ask_id=ask_id)
         if answers_in_chat(row=row):
@@ -847,20 +871,11 @@ class AskBroker:
         if row.linear_write is not None:
             from cowork.factory.linear_writes import answer_linear
 
+            self._require_oldest(session=session, row=row)
             answer_linear(db=session, row=row, body=body)
             return _Reservation(ask_from_row(row=row))
         validated = validate_answer(row=row, body=body)
-        if row.session_id is not None and queues_inbox_answers(row=row):
-            agent_asks = session.exec(select(AskRow).where(
-                AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
-                AskRow.project_id == row.project_id, AskRow.state == "open",
-            ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all()
-            # This ask queues too, so the first queueing ask always exists. An ask
-            # whose engine no longer waits holds nothing, though its record has yet to close it.
-            oldest = next(open_row.ask_id for open_row in agent_asks if queues_inbox_answers(row=open_row)
-                          and (open_row.ask_id == ask_id or not self.stopped_waiting(ask_id=open_row.ask_id)))
-            if oldest != ask_id:
-                raise _refused(reason="older_ask_open")
+        self._require_oldest(session=session, row=row)
         sidecar_settles = _from_page(row=row)
         hold = self._holds.get(ask_id)
         # A draft PR ask whose hook no longer holds it keeps the window's answer for the
@@ -1122,7 +1137,9 @@ class AskBroker:
         question waited in the previous process's memory, so it closes here
         the same way. A Codex tab's hook ask, a sent one included, turns
         tab-only, since its call ended with the previous process, unless the
-        agent's hooks showed it moved past a sent one (``_lose_hold``).
+        agent's hooks showed it moved past a sent one (``_lose_hold``). A
+        hand-off's card and the sub-issues' card (``opened_ahead``) had no
+        hold in the previous process, so both stay open.
         """
         from cowork.factory.engine_events import drain_engine_events
 
@@ -1144,7 +1161,8 @@ class AskBroker:
             with write_transaction(db_uri=self.db_uri) as db:
                 rows = db.exec(select(AskRow).where(AskRow.state == "open")).all()
                 for row in rows:
-                    if _from_page(row=row) or row.handoff is not None:
+                    if (_from_page(row=row) or row.handoff is not None
+                            or opened_ahead(kind=row.kind, source=row.source)):
                         continue
                     if claude_dialog(row=row):
                         if row.answerable_in == ["tab"] or row.sent_at is not None:

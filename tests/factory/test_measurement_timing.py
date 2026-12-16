@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import TypeAdapter
 
+from cowork.factory.ask_broker import record_opening_in_transaction
+from cowork.factory.ask_records import Ask, Grant
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FactoryEvent
 from cowork.factory.measurement_contracts import RequestInput
@@ -195,6 +197,35 @@ def test_nonblocking_open_ask_leaves_turn_time_in_work(store):
     emit(store, "ask.opened", 10, ask_id="proposal", kind="rule_proposal", summary="Use rule?", answerable_in=["inbox"])
     emit(store, "turn.ended", 40, turn_index=0, reason="stop")
     assert store.rows(sql="SELECT working_seconds, waiting_on_person_seconds FROM factory_turn_records") == [(40, 0)]
+
+
+@pytest.mark.parametrize(("turn_began", "start_comes_late"), [(0, False), (20, False), (0, True)],
+                         ids=["opens-in-the-turn", "opens-before-the-turn", "opens-before-a-late-turn-start"])
+@pytest.mark.parametrize(("source", "holds"), [("sidecar", False), ("mcp", True)],
+                         ids=["sub-issues-card", "tool-call-card"])
+def test_only_a_card_that_holds_its_agent_counts_as_waiting_on_the_person(
+    store, source, holds, turn_began, start_comes_late,
+):
+    """Build works on beside the sub-issues' card that Cowork opens, while a tool call waits on its own card."""
+    def start_turn():
+        emit(store, "turn.started", turn_began, turn_index=0, opened_by="user")
+
+    if turn_began < 10 and not start_comes_late:
+        start_turn()
+    card = Ask(ask_id="card", kind="reaches_people", session_id="tab", harness="claude_code", opened_at=when(10),
+               summary="Create the Linear sub-issues", answerable_in=["inbox", "tab"],
+               grant=Grant(type="mcp_tool", tool_name="mcp__cowork__linear_issue_create"))
+    with write_transaction(db_uri=store.db_uri) as session:
+        _, opened = record_opening_in_transaction(db=session, ask=card, user_id="owner", project_id="project",
+                                                  source=source)
+    assert opened
+    if turn_began > 10 or start_comes_late:
+        start_turn()
+    emit(store, "turn.ended", 40, turn_index=0, reason="stop")
+    waited = 40 - max(10, turn_began) if holds else 0
+    assert store.rows(sql="SELECT working_seconds, waiting_on_person_seconds FROM factory_turn_records") == [
+        (40 - turn_began - waited, waited),
+    ]
 
 
 def test_delayed_turn_end_discards_the_later_unassigned_interval(store):
