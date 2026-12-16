@@ -51,9 +51,10 @@ class AnswerReceipt(BaseModel):
     ask_id: str
     state: Literal["open", "answered"]
     sent_at: AwareDatetime | None = None
-    #: True when the answer signed off an agent whose own work goes on after its sign-off (``Handoff.continue_line``):
-    #: the window then types ``SIGN_OFF_LINE`` into a hosted tab, and the sidecar starts a Codex engine agent's turn.
-    #: Left out when false, so every other answer's receipt reads as before.
+    #: True when the answer signed off an agent whose own work goes on after its sign-off, or approved or sent back a
+    #: Codex tab writer's plan (``Handoff.continue_line``): the window then types ``SIGN_OFF_LINE``, or the plan
+    #: answer's line from ``send_record_contracts.PLAN_LINES``, into a hosted tab, and the sidecar starts a Codex
+    #: engine agent's turn. Left out when false, so every other answer's receipt reads as before.
     continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
     #: True when the answer approved a Claude Code agent's plan with an Effort or Ultracode row its process
     #: doesn't run at. The agent is held in plan mode, and once this ask closes as answered the window ends the

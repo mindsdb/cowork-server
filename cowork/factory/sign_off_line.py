@@ -33,6 +33,10 @@ line is still on its way in the agent's newest launch: a ``sign_off_delivery`` r
 or Cowork's Enter typed one so recently that the hook may not have reported its turn yet (_hosted_line_on_its_way).
 For a Codex engine agent, Continue claims the line and gives it under the agent's sender lock (send_continue_line),
 so neither the answer route's retries nor the sweep send it a second time.
+
+Continue, on the agent's page and on its work item's page, carries a Codex tab writer's plan answer the same way when
+no sign-off line is due (``cowork.factory.plan_line``): it clears that plan's claim, and the window's next
+``plan_delivery`` send record claims it again (``plan_line.claim_plan_line``).
 """
 
 import logging
@@ -46,7 +50,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.control_errors import EngineRecordsDeleted, NoActiveTurn, StateConflict
 from cowork.coding.engines.base import EngineCredentials
 from cowork.factory.ask_records import Harness
-from cowork.factory.contract import HOSTED_HARNESSES, SessionContinue, SessionContinueSent
+from cowork.factory.contract import HOSTED_HARNESSES, ContinueLine, SessionContinue, SessionContinueSent
 from cowork.factory.engine_plan_go import (
     REFUSED_MOVE_WAITS,
     TURN_RUNNING,
@@ -60,6 +64,7 @@ from cowork.factory.engine_plan_go import (
 from cowork.factory.engine_wrap_up import EngineTexts
 from cowork.factory.event_stream import UnknownSession
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySendRecordRow, FactorySessionRow
+from cowork.factory.plan_line import carries_line, due_plan_line, plan_line_asks
 from cowork.factory.send_record_contracts import SIGN_OFF_LINE
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
@@ -88,10 +93,23 @@ def _engine_line_asks():
 
 
 def continues(*, db_uri: str, ask_id: str) -> bool:
-    """Whether the answer to ``ask_id`` signed off an agent whose own work goes on after its sign-off, read after the
-    answer committed."""
+    """Whether the answer to ``ask_id`` signed off an agent whose own work goes on after its sign-off, or answered a
+    Codex tab writer's plan (``cowork.factory.plan_line``), so a line carries it to the agent, read after the answer
+    committed."""
     with read_transaction(db_uri=db_uri) as db:
-        return db.exec(select(AskRow.ask_id).where(AskRow.ask_id == ask_id, *_line_asks())).first() is not None
+        return (db.exec(select(AskRow.ask_id).where(AskRow.ask_id == ask_id, *_line_asks())).first() is not None
+                or carries_line(db=db, ask_id=ask_id))
+
+
+#: The boxes of desktop main's send queue that carry a line Continue carries again.
+_LINE_BOXES = ("sign_off_delivery", "plan_delivery")
+
+
+def _line_of(row: AskRow) -> ContinueLine:
+    """Which line the answered ask ``row`` carries: a Sign off's, or the approval or Keep planning of a plan."""
+    if row.kind != "plan_review":
+        return "sign_off"
+    return "plan_approved" if row.decision == "approve_review_edits" else "keep_planning"
 
 
 def claim_typed_line(*, session: Session, owner: str, project_id: str, ask_id: str, session_id: str) -> bool:
@@ -299,13 +317,14 @@ class _ContinueClaim(NamedTuple):
 
 
 def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
-    """The answered sign-off whose line Continue carries to ``owner``'s agent in ``session_id`` now, read in the
-    caller's transaction. None when no line is due.
+    """The answered ask whose line Continue carries to ``owner``'s agent in ``session_id`` now, read in the caller's
+    transaction: a sign-off, or else a Codex tab writer's plan (``plan_line.due_plan_line``). None when no line is due.
 
-    The line is due while the agent's newest sign-off is a Sign off that asked for it (_line_asks), on a harness Cowork
-    has a sender for (LINE_HARNESSES), and no ``turn.started`` of the session has a ``seq`` past that answer's
-    ``ask.answered``. Every event kind takes the stream's ``seq``, so the order holds whatever the events' own clocks
-    say, and a restore, which moves the agent's ``state_since``, changes nothing. Raises ``UnknownSession`` for a
+    A sign-off's line is due while the agent's newest sign-off is a Sign off that asked for it (_line_asks), on a
+    harness Cowork has a sender for (LINE_HARNESSES), and no ``turn.started`` of the session has a ``seq`` past that
+    answer's ``ask.answered``. Every event kind takes the stream's ``seq``, so the order holds whatever the events' own
+    clocks say, and a restore, which moves the agent's ``state_since``, changes nothing. Both lines can't be due at
+    once, since the agent's turns after one answer are what bring it to the other. Raises ``UnknownSession`` for a
     session that isn't one of ``owner``'s agents.
     """
     agent = db.get(FactorySessionRow, session_id)
@@ -316,7 +335,7 @@ def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
     ).order_by(col(AskRow.opened_seq).desc(), col(AskRow.opened_at).desc()).limit(1).scalar_subquery()
     row = db.exec(select(AskRow).where(AskRow.ask_id == newest, *_line_asks())).first()
     if row is None or row.harness not in LINE_HARNESSES:
-        return None
+        return due_plan_line(db=db, owner=owner, session_id=session_id)
     answered = db.exec(select(func.max(FactoryEventRow.seq)).where(
         FactoryEventRow.user_id == owner, FactoryEventRow.session_id == session_id,
         FactoryEventRow.kind == "ask.answered", col(FactoryEventRow.data)["ask_id"].as_string() == row.ask_id,
@@ -327,15 +346,17 @@ def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
         FactoryEventRow.user_id == owner, FactoryEventRow.session_id == session_id,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > answered,
     ).limit(1)).first()
-    return row if turned is None else None
+    return row if turned is None else due_plan_line(db=db, owner=owner, session_id=session_id)
 
 
 def continue_due(*, db_uri: str, owner: str, session_id: str) -> SessionContinue:
-    """Whether Continue's line is due for ``owner``'s agent in ``session_id`` (_due_line), for the window to show
-    Continue. Raises ``UnknownSession`` for a session that isn't one of ``owner``'s agents."""
+    """Whether Continue's line is due for ``owner``'s agent in ``session_id`` (_due_line), and which line, for the
+    window to show Continue. Raises ``UnknownSession`` for a session that isn't one of ``owner``'s agents."""
     with read_transaction(db_uri=db_uri) as db:
         row = _due_line(db=db, owner=owner, session_id=session_id)
-        return SessionContinue(due=row is not None, ask_id=row.ask_id if row is not None else None)
+        if row is None:
+            return SessionContinue(due=False, ask_id=None)
+        return SessionContinue(due=True, ask_id=row.ask_id, line=_line_of(row))
 
 
 def _claim_continue_line(*, db_uri: str, owner: str, session_id: str) -> _ContinueClaim:
@@ -407,7 +428,8 @@ def _send_engine_continue(*, db_uri: str, owner: str, session_id: str) -> str:
 def _hosted_line_on_its_way(*, db: Session, session_id: str, answered_at: datetime | None) -> bool:
     """Whether a hosted tab's line may still reach the agent without Continue, read in the caller's transaction.
 
-    It may while a ``sign_off_delivery`` send record of the session's newest launch waits in desktop main's queue,
+    It may while a send record of the line's box (_LINE_BOXES) in the session's newest launch waits in desktop
+    main's queue,
     held for unsent text or a dialog, or while Cowork's Enter typed one after the answer less than ``SUBMIT_CHECK``
     ago, so the hook may not have reported the turn it starts yet. A line typed longer ago that started no turn never
     reached the agent, as a tray send that reads "typed, not sent". A record of an earlier launch counts for nothing,
@@ -421,7 +443,7 @@ def _hosted_line_on_its_way(*, db: Session, session_id: str, answered_at: dateti
         typed_since = max(typed_since, answered_at)
     record = FactorySendRecordRow
     return db.exec(select(record.record_id).where(
-        record.session_id == session_id, record.box == "sign_off_delivery", record.launch_seq == latest[0].seq,
+        record.session_id == session_id, col(record.box).in_(_LINE_BOXES), record.launch_seq == latest[0].seq,
         or_(col(record.state) == "queued", and_(col(record.state) == "written", col(record.written_at) >= typed_since)),
     ).limit(1)).first() is not None
 
@@ -435,13 +457,12 @@ def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
     recent = datetime.now(UTC) - SUBMIT_CHECK
     record = FactorySendRecordRow
     held = select(record.session_id).where(
-        record.owner_user_id == owner, record.box == "sign_off_delivery",
+        record.owner_user_id == owner, col(record.box).in_(_LINE_BOXES),
         or_(col(record.state) == "queued", and_(col(record.state) == "written", col(record.written_at) >= recent)),
     )
-    candidates = db.exec(select(AskRow.session_id).where(
-        AskRow.user_id == owner, *_line_asks(),
-        or_(col(AskRow.answered_at) >= recent, col(AskRow.go_used_at) >= recent, col(AskRow.session_id).in_(held)),
-    ).distinct()).all()
+    lately = or_(col(AskRow.answered_at) >= recent, col(AskRow.go_used_at) >= recent, col(AskRow.session_id).in_(held))
+    candidates = {*db.exec(select(AskRow.session_id).where(AskRow.user_id == owner, *_line_asks(), lately)).all(),
+                  *db.exec(select(AskRow.session_id).where(AskRow.user_id == owner, *plan_line_asks(), lately)).all()}
     items: set[str] = set()
     for session_id in candidates:
         assert session_id is not None
@@ -462,7 +483,8 @@ def send_continue_line(*, db_uri: str, owner: str, session_id: str) -> SessionCo
     (_due_line).
 
     A hosted tab's line goes through desktop main's send queue: the write that checks the line again clears the ask's
-    ``go_used_at``, so the window's ``sign_off_delivery`` send record claims it again (claim_typed_line). That write
+    ``go_used_at``, so the window's ``sign_off_delivery`` or ``plan_delivery`` send record claims it again
+    (claim_typed_line, ``plan_line.claim_plan_line``). The answer names the line (_line_of). That write
     keeps the claim while the line is still on its way (_hosted_line_on_its_way), since the claim is the only guard
     that keeps the line to one send. A Codex engine agent's line goes from here (_send_engine_continue). Raises
     ``ContinueNotDue`` when the line isn't due, ``ContinueOnItsWay`` when a hosted line is still on its way, and
@@ -476,6 +498,7 @@ def send_continue_line(*, db_uri: str, owner: str, session_id: str) -> SessionCo
     if engine:
         return SessionContinueSent(
             delivery="sent", ask_id=_send_engine_continue(db_uri=db_uri, owner=owner, session_id=session_id),
+            line="sign_off",
         )
     with write_transaction(db_uri=db_uri) as db:
         row = _due_line(db=db, owner=owner, session_id=session_id)
@@ -485,4 +508,4 @@ def send_continue_line(*, db_uri: str, owner: str, session_id: str) -> SessionCo
             raise ContinueOnItsWay
         row.go_used_at = None
         db.add(row)
-        return SessionContinueSent(delivery="window", ask_id=row.ask_id)
+        return SessionContinueSent(delivery="window", ask_id=row.ask_id, line=_line_of(row))

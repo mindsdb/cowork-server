@@ -71,6 +71,7 @@ from cowork.factory.mail_wake import acknowledge_delivery, refresh_mail
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
 from cowork.factory.notifier import notifier_for
+from cowork.factory.plan_line import claim_plan_line, line_still_due
 from cowork.factory.send_record_contracts import (
     COORDINATOR_LINE_BOXES,
     SEND_RECORD_AFTER_STATES,
@@ -90,6 +91,8 @@ from cowork.factory.session_state import held_mail_ids
 from cowork.factory.sign_off_line import claim_typed_line
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
+    QueueOutcome,
+    WriterAnswer,
     count_send_now,
     hex_id_key,
     launch_writer_answer,
@@ -124,7 +127,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
 #: The harnesses whose hosted tab a text send types into.
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
 #: The boxes whose text is a fixed line that desktop main supplies, which no box takes back once it closed unsent.
-_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery", *COORDINATOR_LINE_BOXES)
+_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery", "plan_delivery", *COORDINATOR_LINE_BOXES)
 #: The item each coordinator line names: the Start box's new work item, or Capture's new to-do.
 _LINE_ITEM_TYPES: dict[str, ItemType] = {"coordinator_prepare": "work_item", "coordinator_suggest": "todo"}
 
@@ -258,6 +261,16 @@ def _check_coordinator_line(*, session: Session, owner: str, launch: FactoryEven
         raise SendRecordError(code="not_found")
 
 
+def _plan_line_hold(*, outcome: QueueOutcome, answer: WriterAnswer) -> SendRecordReason | None:
+    """Why a plan's line (``cowork.factory.plan_line``) waits where ``outcome`` would type it, or None: it types only
+    into an idle writer, so it never joins a running turn, Send now or not. A running turn holds it as
+    ``writer_working``, and a writer whose state can't be read as ``no_input_state``, since Cowork can't tell whether
+    a turn runs then."""
+    if outcome.delivered != "to_type" or outcome.writer_state == "idle":
+        return None
+    return "writer_working" if answer == "working" else "no_input_state"
+
+
 def write_send_record(
     *, db_uri: str, owner_user_id: str, record_id: str, write: SendRecordWrite,
 ) -> SendRecordAnswer:
@@ -330,6 +343,11 @@ def write_send_record(
                 if not claim_typed_line(session=session, owner=owner_user_id, project_id=launch.project_id,
                                         ask_id=write.ask_id, session_id=write.session_id):
                     raise SendRecordError(code="send_record_closed")
+            if write.box == "plan_delivery":
+                assert write.ask_id is not None and write.text is not None
+                if not claim_plan_line(session=session, owner=owner_user_id, project_id=launch.project_id,
+                                       ask_id=write.ask_id, session_id=write.session_id, text=write.text):
+                    raise SendRecordError(code="send_record_closed")
             names = agent_names(
                 session=session, user_id=owner_user_id, project_id=launch.project_id, session_ids=[write.session_id],
             )
@@ -370,8 +388,17 @@ def write_send_record(
             record.launch_seq = launch.seq
             answer = launch_writer_answer(session=session, launch=launch, active=active, screen=write.screen)
             outcome = queue_outcome(answer=answer, send_now=write.send_now)
+            plan_hold = _plan_line_hold(outcome=outcome, answer=answer) if write.box == "plan_delivery" else None
             record.state = "queued"
-            if outcome.delivered == "to_type":
+            if (write.box == "plan_delivery" and outcome.delivered != "held" and write.ask_id is not None
+                    and not line_still_due(session=session, ask_id=write.ask_id, session_id=write.session_id)):
+                # A revised plan, a new turn or another conversation made the line stale since it queued.
+                _close(record=record, state="removed", reason="not_due")
+            elif plan_hold is not None:
+                record.writer_state = None
+                record.reason = plan_hold
+                delivered = "queued"
+            elif outcome.delivered == "to_type":
                 record.writer_state = outcome.writer_state
                 record.reason = None
                 delivered = "to_type"

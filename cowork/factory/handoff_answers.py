@@ -45,14 +45,25 @@ HandoffDecision = Literal["start", "not_now", "sign_off", "send_back", "rerun"]
 
 
 class FactoryPlanAnswer(BaseModel):
-    """Approve the plan, and any parts, displayed on this Factory Plan ask's opening."""
+    """Approve the plan, and any parts, displayed on this Factory Plan ask's opening, or, on a Codex tab writer's
+    plan, Keep planning with the person's note (``send_back``)."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    decision: Literal["approve_review_edits"]
+    decision: Literal["approve_review_edits", "send_back"]
     opened_seq: int = Field(gt=0)
+    #: Keep planning's note, required with ``send_back`` and refused otherwise.
+    note: AskNoteText | None = None
     #: The window sends Auto's approval, not a click's (``cowork.factory.auto_mode``).
     by_auto: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def _note_with_keep_planning(self) -> "FactoryPlanAnswer":
+        if (self.note is not None) != (self.decision == "send_back"):
+            raise ValueError("a note comes with Keep planning, and only with it")
+        if self.by_auto and self.decision != "approve_review_edits":
+            raise ValueError("Auto never keeps a plan in planning")
+        return self
 
 
 HANDOFF_DECISIONS = (*get_args(HandoffDecision), "approve_review_edits")
@@ -385,6 +396,10 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         ):
             raise _invalid_answer()
         approval = FactoryPlanAnswer.model_validate(body)
+        if approval.decision == "send_back" and row.harness != "codex_tab":
+            # Keep planning reaches only a Codex tab's plan on this route. A Claude Code agent's own plan takes it
+            # through the broker (``ask_routes.answer_ask``).
+            raise _invalid_answer()
         if row.opened_seq != approval.opened_seq:
             raise AskError(status_code=409, body={"reason": "ask_reopened"})
         if row.harness == "codex_tab":
@@ -400,7 +415,12 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
                 # (handoffs.withdraw_hosted_plan_on_conversation_change); this refuses one that is still open.
                 if row.conversation_id and row.conversation_id != tab.harness_session_id:
                     raise AskError(status_code=409, body={"reason": "go_changed"})
-                tab.approved_plan_seq = row.opened_seq
+                if approval.decision == "approve_review_edits":
+                    tab.approved_plan_seq = row.opened_seq
+            # The tab never shows this ask, so the answer carries a line the window types into it
+            # (cowork.factory.plan_line). Keep planning's note stays beside the decision, where the agent reads it.
+            line = handoff.model_copy(update={"continue_line": True, "note": approval.note})
+            row.handoff = line.model_dump(mode="json")
         _settle(session=session, row=row, decision=approval.decision,
                 auto=AutoAnswer(decision="approve_review_edits") if approval.by_auto else None)
         return _Decided(settled=ask_from_row(row=row), opened=None)

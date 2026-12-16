@@ -21,11 +21,13 @@ from cowork.factory.tray_contracts import TrayPrompt, TrayScreenRead, TraySendRo
 from cowork.factory.work_item_contracts import canonical_work_item_id, short_work_item_id
 
 #: The box a text send came from: Chat or the coordinator's panel, a Deliver now or Continue click on held mail, a
-#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``), or the Start box's Start and
-#: Capture's Add or Start work, which ask the project's coordinator to prepare a new work item or to suggest picks for
-#: a new to-do (``cowork.factory.coordinator_suggestions``).
+#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``), the answer to a Codex tab
+#: writer's plan (``cowork.factory.plan_line``), or the Start box's Start and Capture's Add or Start work, which ask
+#: the project's coordinator to prepare a new work item or to suggest picks for a new to-do
+#: (``cowork.factory.coordinator_suggestions``).
 SendBox = Literal[
-    "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
+    "chat_view", "dock", "mail_delivery", "sign_off_delivery", "plan_delivery", "coordinator_prepare",
+    "coordinator_suggest",
 ]
 #: The boxes whose fixed line names a work item or a to-do by its short id (``coordinator_line``).
 COORDINATOR_LINE_BOXES = ("coordinator_prepare", "coordinator_suggest")
@@ -34,6 +36,17 @@ FACTORY_MAIL_DELIVERY_TEXT = "Read your new messages with mail_read."
 #: The fixed line a Sign off sends an agent whose own work goes on after its sign-off. Mirrored in cowork's
 #: src/shared/factory-send-queue.ts.
 SIGN_OFF_LINE = "Sign off is recorded. Read sign_off with work_item_get and go on."
+#: The fixed line an approval of a Codex tab writer's plan types into its tab, box ``plan_delivery``
+#: (``cowork.factory.plan_line``). Mirrored in cowork's src/shared/factory-send-queue.ts.
+PLAN_APPROVED_LINE = "Your plan is approved. Read plan_review with work_item_get and go on."
+#: The fixed line Keep planning on a Codex tab writer's plan types into its tab, box ``plan_delivery``. The person's
+#: note stays in ``plan_review``, so no word of it is ever typed as a command. Mirrored in cowork's
+#: src/shared/factory-send-queue.ts.
+KEEP_PLANNING_LINE = "Keep planning. Read the note in plan_review with work_item_get, then report your revised plan."
+#: The fixed lines of box ``plan_delivery``, by the plan's answer.
+PLAN_LINES: dict[str, str] = {"approve_review_edits": PLAN_APPROVED_LINE, "send_back": KEEP_PLANNING_LINE}
+#: The boxes whose fixed line carries the answer to an ask, which their record names (``SendRecordWrite.ask_id``).
+_ASK_LINE_BOXES = ("sign_off_delivery", "plan_delivery")
 #: The fixed line the Start box's Start types into the project's coordinator, box ``coordinator_prepare``, with the
 #: work item's short id (``work_item_contracts.short_work_item_id``). Mirrored in cowork's
 #: src/shared/factory-send-queue.ts.
@@ -89,13 +102,16 @@ SEND_RECORD_TEXT_STATES: frozenset[SendRecordState] = frozenset(
 
 #: Why a record holds or closed: the sidecar's answer of the writer's state
 #: on a queued record (``needs_you``, ``no_input_state``, ``stopped``), the
-#: other holds as ``TrayHoldReason`` names them, and on a removed record,
-#: why desktop main took it out of its queue: the user's Remove, a restart,
-#: a sign-out or account switch, or ``not_delivered``, when Cowork's typing
-#: stopped after its first key.
+#: other holds as ``TrayHoldReason`` names them, ``writer_working`` for a
+#: plan's line, which waits for the writer's turn to end
+#: (``cowork.factory.plan_line``), and on a removed record, why desktop main
+#: took it out of its queue: the user's Remove, a restart, a sign-out or
+#: account switch, or ``not_delivered``, when Cowork's typing stopped after
+#: its first key. The sidecar removes a plan's line that is no longer due as
+#: ``not_due``.
 SendRecordReason = Literal[
-    "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
-    "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+    "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused", "writer_working",
+    "removed_by_user", "restarted", "switched_accounts", "not_delivered", "not_due",
     "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
     "turn_error", "writer_ended",
 ]
@@ -153,8 +169,8 @@ class SendRecordWrite(BaseModel):
     #: It must stay the record's box after the first write.
     box: SendBox
     mail_batch_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    #: The answered sign-off whose line a ``sign_off_delivery`` record types: required with a queued write of that
-    #: box, and refused otherwise.
+    #: The answered sign-off whose line a ``sign_off_delivery`` record types, or the answered plan whose line a
+    #: ``plan_delivery`` record types: required with a queued write of those boxes, and refused otherwise.
     ask_id: str | None = Field(default=None, min_length=1, max_length=ASK_ID_MAX_CHARS)
     #: The work item or to-do whose short id a ``COORDINATOR_LINE_BOXES`` record's fixed line names, as a canonical
     #: UUID: required with a queued write of those boxes, and refused otherwise.
@@ -195,10 +211,12 @@ class SendRecordWrite(BaseModel):
             raise ValueError("text comes with a queued write, and only with it")
         if self.box == "mail_delivery" and self.state == "queued" and self.text != FACTORY_MAIL_DELIVERY_TEXT:
             raise ValueError("manual mail delivery requires its fixed text")
-        if (self.ask_id is not None) != ((self.state, self.box) == ("queued", "sign_off_delivery")):
-            raise ValueError("a sign-off's ask comes with a queued sign-off delivery, and only with it")
+        if (self.ask_id is not None) != (self.state == "queued" and self.box in _ASK_LINE_BOXES):
+            raise ValueError("an answered ask comes with a queued sign-off or plan delivery, and only with it")
         if self.box == "sign_off_delivery" and self.state == "queued" and self.text != SIGN_OFF_LINE:
             raise ValueError("a sign-off delivery requires its fixed line")
+        if self.box == "plan_delivery" and self.state == "queued" and self.text not in PLAN_LINES.values():
+            raise ValueError("a plan delivery requires one of its fixed lines")
         coordinator_line_write = self.state == "queued" and self.box in COORDINATOR_LINE_BOXES
         if (self.work_item_id is not None) != coordinator_line_write:
             raise ValueError("a work item comes with a queued coordinator line, and only with it")
