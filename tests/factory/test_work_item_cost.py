@@ -585,7 +585,8 @@ def test_a_difference_that_rounds_to_zero_prints_unsigned():
 
 def test_the_command_refuses_a_store_at_another_factory_revision(store, capsys):
     with write_transaction(db_uri=store.db_uri) as session:
-        session.execute(sa.text("UPDATE alembic_version_factory SET version_num = '4288dc9d35bd'"))
+        session.execute(sa.text("DELETE FROM alembic_version_factory"))
+        session.execute(sa.text("INSERT INTO alembic_version_factory (version_num) VALUES ('4288dc9d35bd')"))
     assert main(["cost-per-task", "--db", str(store.path)]) == 2
     error = capsys.readouterr().err
     assert "holds factory revision 4288dc9d35bd" in error and "make dev" in error
