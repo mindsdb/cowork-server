@@ -27,7 +27,7 @@ from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent
 
-# The Factory MCP question hold and the Codex engine's cowork tool timeout.
+# The Factory MCP question hold, and the Codex engine's cowork tool timeout.
 ASK_USER_TIMEOUT_SECONDS = 600
 
 #: The reason ``AskBroker.answer`` gives with a 409 when the agent no longer
