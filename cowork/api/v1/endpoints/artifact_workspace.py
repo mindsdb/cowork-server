@@ -19,9 +19,10 @@ import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictBool, model_validator
+from starlette.background import BackgroundTask
 from anton.core.artifacts.internal_files import NON_CONTENT_NAMES
 
 from cowork.api.v1.artifact_preview import wants_comment_layer, wants_download
@@ -50,6 +51,7 @@ from cowork.services.artifact_permissions import (
     with_display_limits,
     with_export_formats,
 )
+from cowork.services import artifact_bundle
 from cowork.services import artifact_files
 from cowork.services import pdf_viewer
 from cowork.services.artifact_autopublish import (
@@ -100,6 +102,7 @@ from cowork.services.artifact_revisions import (
     release_repairs_for_comment,
     restore_revision,
     revision_content,
+    revision_file,
     revision_with_content,
     save_source,
 )
@@ -166,6 +169,11 @@ _STATS_TRACKING_LOCK_TIMEOUT_S = 5.0
 # walk refuses them there casefolded too, and the store-owned ones at any
 # depth (`artifact_files.refuse_housekeeping`).
 _PRIVATE_DRAFT_ENTRIES = NON_CONTENT_NAMES
+#: The draft responses that keep today's headers: pages, which run as the
+#: preview on the draft origin, and PDFs, which a sandboxed document could not
+#: show in the browser's own viewer. Every other file gets
+#: ``Content-Security-Policy: sandbox`` beside ``nosniff``.
+_DRAFT_DOCUMENT_TYPES = frozenset({"text/html", pdf_viewer.PDF_TYPE})
 
 
 def _artifact_folder_component(source, folder: Path) -> str:
@@ -432,7 +440,19 @@ def _draft_file_response(
     if name is not None:
         return _pdf_asset_response(name, cors=cors)
     parts = _draft_file_parts(rel_path, artifact.metadata)
-    media_type = mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
+    bundled = artifact_bundle.serves_as_bundle(artifact.metadata)
+    # The path exactly as the framework decoded it (once), before any split:
+    # a backslash, an empty or dot segment is refused here, not normalized.
+    # The page itself always loads; a dot-file, anton's own files and a
+    # secret-looking sibling never do; anything else off anton's rules only
+    # while COWORK_MULTI_FILE_ARTIFACTS is on (ENG-5509).
+    if bundled and artifact_bundle.draft_path_refused(artifact.metadata, rel_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact file not found")
+    media_type = (
+        artifact_bundle.media_type_for(parts[-1])
+        if bundled
+        else mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
+    )
     try:
         resources, fd, file_stat = artifact_files.open_pinned_draft_file(
             artifact.source, artifact.folder, parts
@@ -459,6 +479,10 @@ def _draft_file_response(
         )
         if viewer and media_type == pdf_viewer.PDF_TYPE:
             extra |= _pdf_headers(cors)
+        if media_type not in _DRAFT_DOCUMENT_TYPES:
+            # A file that isn't a page, opened on its own (an SVG, a script),
+            # runs nothing on this origin (ENG-5509).
+            extra["Content-Security-Policy"] = "sandbox"
         return _draft_stream(resources, fd, file_stat.st_size, media_type, scope=scope, extra_headers=extra)
     except BaseException:
         resources.close()
@@ -2184,6 +2208,133 @@ async def artifact_revision_content(
     return Response(content=found.data, media_type=found.content_type, headers=_DRAFT_RESPONSE_HEADERS)
 
 
+#: Every file the API origin serves out of a revision: no script in it runs
+#: with the API's origin, whatever its type, and the type is never guessed.
+_REVISION_FILE_HEADERS = {**_DRAFT_RESPONSE_HEADERS, "Content-Security-Policy": "sandbox"}
+
+
+@router.get("/workspace/{project_ref}/{artifact_id}/revisions/{revision_id}/files/{rel_path:path}")
+async def artifact_revision_file(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    revision_id: str,
+    rel_path: str,
+    scope: ScopeDep,
+):
+    """One file of a multi-file page as it was at a revision (ENG-5509): the
+    page itself or one of its images, styles, scripts or data files, so an
+    earlier version (a chat card, the comparison view, the history) shows with
+    the files it had, not today's.
+
+    Owner-authorized as the revision GET is. Only bundle paths are served
+    (anton's allowlist; no ``..``, dot or internal names); a revision recorded
+    before ENG-5509 serves today's file under the same rules. Every answer has
+    its real media type, ``nosniff``, ``Content-Security-Policy: sandbox`` and
+    no caching: these bytes come from the API's own origin, so they are only
+    ever data for the app (which inlines them into a sandboxed preview),
+    never a page that runs here.
+    """
+    source, folder, metadata, _capabilities = await _owner_workspace(
+        scope, project_ref, artifact_id
+    )
+    try:
+        found = await run_efs(
+            partial(
+                artifact_bundle.run_trusted, source, folder,
+                revision_file, folder, metadata, revision_id, rel_path,
+            ),
+            scope=scope,
+        )
+    except (FileNotFoundError, artifact_bundle.BundleUnavailable) as exc:
+        detail = _not_found_detail(exc) if isinstance(exc, FileNotFoundError) else "Revision file not found"
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
+    except RevisionValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    headers = dict(_REVISION_FILE_HEADERS)
+    if found.current:
+        # A revision from before ENG-5509 recorded its page alone: this file
+        # is today's, which the app may label as such.
+        headers["X-Cowork-Revision-File"] = "current"
+    return Response(content=found.data, media_type=found.content_type, headers=headers)
+
+
+@router.get("/workspace/{project_ref}/{artifact_id}/files")
+async def artifact_bundle_files(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    scope: ScopeDep,
+):
+    """The files that make up the artifact (ENG-5509): for a page, its bundle
+    (the page first, then every file beside it that anton's rules allow: what
+    a download zips, a version keeps and a publish sends); for anything else,
+    its primary file alone.
+
+    ``{"multi_file": bool, "files": [{"path", "size", "sha256", "media_type"}],
+    "total_bytes": int}``. 413 when the folder is over a bundle cap (500
+    files, 15 MB per file, 50 MB in all), 404 when it has no file.
+    """
+    source, folder, metadata, _capabilities = await _owner_workspace(
+        scope, project_ref, artifact_id
+    )
+    try:
+        return await run_efs(
+            partial(artifact_bundle.run_trusted, source, folder, artifact_bundle.list_files, folder, metadata),
+            scope=scope,
+        )
+    except artifact_bundle.BundleTooLargeError as exc:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)) from exc
+    except (artifact_bundle.BundleUnavailable, OSError) as exc:
+        # OSError: a link where the folder or a file should be (ELOOP), or
+        # one gone since the lookup.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found") from exc
+
+
+@router.get("/workspace/{project_ref}/{artifact_id}/download")
+async def download_artifact(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    scope: ScopeDep,
+    download_format: Literal["auto", "zip", "page"] = Query(default="auto", alias="format"),
+):
+    """The artifact as a file to save (ENG-5509).
+
+    ``auto``: a ``<slug>.zip`` of the page's bundle when it has more than the
+    page, else the page alone (``<slug>.html``, or the primary's own suffix
+    for a document). ``zip`` always zips; ``page`` is the primary file alone.
+    The zip is anton's (sorted, fixed timestamps, names from the listing
+    only), built within the bundle caps and streamed. 413 over a cap.
+    """
+    source, folder, metadata, _capabilities = await _owner_workspace(
+        scope, project_ref, artifact_id
+    )
+    try:
+        download = await run_efs(
+            partial(
+                artifact_bundle.run_trusted, source, folder,
+                artifact_bundle.build_download, folder, metadata, download_format,
+            ),
+            scope=scope,
+        )
+    except artifact_bundle.BundleTooLargeError as exc:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)) from exc
+    except (artifact_bundle.BundleUnavailable, OSError) as exc:
+        # OSError: a link where the folder or a file should be (ELOOP), or
+        # one gone since the lookup.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found") from exc
+    return StreamingResponse(
+        artifact_bundle.iter_body(download.body),
+        media_type=download.media_type,
+        headers={
+            **_DRAFT_RESPONSE_HEADERS,
+            # An attachment, and never a page that runs on the API's origin.
+            "Content-Security-Policy": "sandbox",
+            "Content-Disposition": attachment_disposition(download.filename),
+            "Content-Length": str(download.size),
+        },
+        background=BackgroundTask(download.body.close),
+    )
+
+
 @router.post(
     "/workspace/{project_ref}/{artifact_id}/revisions/{revision_id}/restore",
     dependencies=[Depends(require(WindowProof))],
@@ -2203,6 +2354,9 @@ async def restore_artifact_revision(
         actor_id = str(scope.user_id) if scope and scope.user_id else None
         saved = await run_efs(
             partial(
+                artifact_bundle.run_trusted,
+                source,
+                folder,
                 restore_revision,
                 folder,
                 metadata,
@@ -2381,13 +2535,16 @@ async def decide_agent_repair(
     scope: ScopeDep,
 ):
     await require_product_permission(scope, "artifact.manage")
-    _source, folder, metadata, _capabilities = await _owner_workspace(
+    source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
     try:
         actor_id = str(scope.user_id) if scope and scope.user_id else None
         return await run_efs(
             partial(
+                artifact_bundle.run_trusted,
+                source,
+                folder,
                 finalize_agent_repair,
                 folder,
                 metadata,

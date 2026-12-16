@@ -268,6 +268,9 @@ class ScheduleRunResponse(CamelResponse):
     outcome: AttemptOutcome | None = None
     # The pinned model that could not be served before using the account default.
     unavailable_model: str | None = None
+    # The database connections this run no longer had since the last run that
+    # knew its set, as {id, name}; the app names them. None before it was recorded.
+    datasource_lost: list[dict] | None = None
     # Posting the result to the owner's Teams chat: sending, delivered, failed or unknown (the server
     # stopped while sending, so it isn't sent again); None when the schedule doesn't post to Teams.
     teams_delivery: str | None = None

@@ -49,6 +49,7 @@ from cowork.services import decisions_proxy, product_permissions
 from cowork.services.connectors.custom_connectors import MemberTurnTemplate, member_turn_templates
 from cowork.services.connectors.notion_pages import describe_project_pages
 from cowork.services.connectors.specs._registry import registry
+from cowork.streaming.registry import registry as stream_registry
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.product_permissions import require_product_permission
 from cowork.turnqueue.auth_keys import (
@@ -127,6 +128,15 @@ class RemoteWorkspace(BaseModel):
     workspace_rel_path: str
     # Picked Notion pages are tagged with project names, as on desktop.
     project_name: str | None = None
+
+
+def _multi_file_param() -> dict[str, bool]:
+    """``{"multi_file_artifacts": True}`` while COWORK_MULTI_FILE_ARTIFACTS
+    is on, else nothing: the pod's anton reads it as its own
+    ``multi_file_artifacts`` setting (ENG-5509)."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return {"multi_file_artifacts": True} if getattr(get_app_settings(), "multi_file_artifacts", False) is True else {}
 
 
 def _trace_block(*, user_id: str | None = None, org_id: str | None = None) -> dict[str, str]:
@@ -660,13 +670,23 @@ def _datasource_connection_refs(
     An entry also carrying a ``datasource_id`` is matched by that id, which
     survives a rename. Once the id is gone from the listing, its datasource
     was deleted, and the entry falls back to its name: one added again under
-    that name gets a new id and must stay left out."""
+    that name gets a new id and must stay left out.
+
+    An entry marked ``shared`` names a connection another member shared and
+    matches only its id, never a name. A name matches only the person's own
+    connections (auth's ``editable`` is not false), so an own and a shared
+    connection with one name are never confused. A shared connection's ref
+    carries ``shared: true``."""
+    disabled = [
+        entry for entry in disabled or []
+        if not (isinstance(entry, dict) and entry.get("shared") is True and not entry.get("datasource_id"))
+    ]
     disabled_keys = {
-        (entry.get("engine"), entry.get("name")) for entry in disabled or []
+        (entry.get("engine"), entry.get("name")) for entry in disabled
         if isinstance(entry, dict) and entry.get("datasource_id") is None
     }
     disabled_ids = {
-        (entry.get("engine"), entry["datasource_id"]) for entry in disabled or []
+        (entry.get("engine"), entry["datasource_id"]) for entry in disabled
         if isinstance(entry, dict) and entry.get("datasource_id")
     }
     # Old saved exclusions lack a stable id. A renamed datasource may now
@@ -674,8 +694,8 @@ def _datasource_connection_refs(
     legacy_engines = {engine for engine, _ in disabled_keys} if scheduled else set()
     listed_ids = {(c.get("connector_id"), c.get("id")) for c in connections if isinstance(c, dict)}
     disabled_keys |= {
-        (entry.get("engine"), entry.get("name")) for entry in disabled or []
-        if isinstance(entry, dict) and entry.get("datasource_id")
+        (entry.get("engine"), entry.get("name")) for entry in disabled
+        if isinstance(entry, dict) and entry.get("datasource_id") and entry.get("shared") is not True
         and (entry.get("engine"), entry["datasource_id"]) not in listed_ids
     }
     refs: list[dict] = []
@@ -711,15 +731,16 @@ def _datasource_connection_refs(
             )
         seen.add(connection_id)
         engine = connection["connector_id"]
-        if (
-            (engine, connection_id) in disabled_ids
-            or engine in legacy_engines
-            or (engine, connection["name"]) in disabled_keys
+        shared = connection.get("editable") is False
+        if (engine, connection_id) in disabled_ids or (
+            not shared and (engine in legacy_engines or (engine, connection["name"]) in disabled_keys)
         ):
             continue
         ref = {"connection_id": connection_id, "credential_version": credential_version}
         if with_labels:
             ref.update(_connection_labels(connection))
+        if shared:
+            ref["shared"] = True
         refs.append(ref)
     # Auth caps what is registered, so the cap applies after the disabled ones are gone.
     if len(refs) > MAX_DATASOURCE_CONNECTIONS:
@@ -752,8 +773,13 @@ def _connection_labels(connection: dict) -> dict[str, str]:
 async def _mint_datasource_block(*, org_id: str | None, user_id: str | None,
                                  correlation_id: str, turn_key_id: str | None,
                                  disabled: list[dict] | None,
-                                 settings: TurnQueueSettings, scheduled: bool = False) -> dict | None:
-    """Register verified datasource grants before a datasource block is queued."""
+                                 settings: TurnQueueSettings, scheduled: bool = False,
+                                 conversation_id: str | None = None) -> dict | None:
+    """Register verified datasource grants before a datasource block is queued.
+
+    With ``conversation_id``, what the turn was granted is left on its run
+    handle for a scheduled run's report (``_record_datasource_grants``).
+    """
     if not settings.datasource_enabled or not org_id or not user_id:
         return None
     # A datasource-enabled dispatch without the key prefix is a producer
@@ -762,34 +788,52 @@ async def _mint_datasource_block(*, org_id: str | None, user_id: str | None,
         raise _refuse_datasource_grants(
             "dispatch carries no turn key prefix", route=DATASOURCE_CONNECTIONS_ROUTE,
         )
-    try:
-        connections = await list_verified_datasource_connections(
-            org_id=org_id, user_id=user_id, turn_key_id=turn_key_id, settings=settings
+    for attempt in (1, 2):
+        try:
+            connections = await list_verified_datasource_connections(
+                org_id=org_id, user_id=user_id, turn_key_id=turn_key_id, settings=settings
+            )
+        except Exception:
+            # Never fail a turn over datasource availability, for the same reason
+            # _mint_oauth_block does not: a turn that cannot reach the listing
+            # still runs, just without databases. The checks below stay closed,
+            # because those are answers that contradict this turn rather than
+            # answers that did not arrive.
+            logger.warning(
+                "[producer] could not list verified datasource connections for org %s; datasource block omitted",
+                org_id, exc_info=True,
+            )
+            return None
+        refs = _datasource_connection_refs(
+            connections, disabled, with_labels=settings.datasource_labels_enabled, scheduled=scheduled,
         )
-    except Exception:
-        # Never fail a turn over datasource availability, for the same reason
-        # _mint_oauth_block does not: a turn that cannot reach the listing
-        # still runs, just without databases. The checks below stay closed,
-        # because those are answers that contradict this turn rather than
-        # answers that did not arrive.
-        logger.warning(
-            "[producer] could not list verified datasource connections for org %s; datasource block omitted",
-            org_id, exc_info=True,
-        )
-        return None
-    refs = _datasource_connection_refs(
-        connections, disabled, with_labels=settings.datasource_labels_enabled, scheduled=scheduled,
-    )
-    if not refs:
-        return None
-    response = await register_datasource_grants(
-        user_id=user_id,
-        org_id=org_id,
-        correlation_id=correlation_id,
-        turn_key_id=turn_key_id,
-        connection_ids=[ref["connection_id"] for ref in refs],
-        settings=settings,
-    )
+        names = {c.get("id"): c.get("name") for c in connections if isinstance(c, dict)}
+        if not refs:
+            _record_datasource_grants(conversation_id, [])
+            return None
+        try:
+            response = await register_datasource_grants(
+                user_id=user_id,
+                org_id=org_id,
+                correlation_id=correlation_id,
+                turn_key_id=turn_key_id,
+                connection_ids=[ref["connection_id"] for ref in refs],
+                settings=settings,
+            )
+        except product_permissions.ProductPermissionUnavailable as refused:
+            if not _access_changed(refused):
+                raise
+            if attempt == 2:
+                # Access moved under the turn twice: it runs without databases,
+                # as a listing failure does, and its report names none.
+                logger.warning(
+                    "[producer] datasource grants refused twice for org %s; datasource block omitted", org_id,
+                )
+                return None
+            # A connection lost its access, or changed, between the listing and
+            # the registration: list again, so the turn gets what is left.
+            continue
+        break
     if (
         not _same_identifier(response.get("user_id"), user_id)
         or not _same_identifier(response.get("organization_id"), org_id)
@@ -814,7 +858,35 @@ async def _mint_datasource_block(*, org_id: str | None, user_id: str | None,
         raise _refuse_datasource_grants(
             "grants differ from the requested connection references", route=DATASOURCE_GRANTS_ROUTE,
         )
+    _record_datasource_grants(
+        conversation_id, [{"id": ref["connection_id"], "name": names.get(ref["connection_id"])} for ref in refs]
+    )
     return {"protocol_version": 1, "connections": refs}
+
+
+#: Auth's answers to a grant registration that mean access moved since the
+#: listing: a connection no longer the person's to use, or changed (409). A 404
+#: also covers a turn key that is gone, which the second registration repeats.
+_ACCESS_CHANGED_STATUSES = frozenset({404, 409})
+
+
+def _access_changed(refused: product_permissions.ProductPermissionUnavailable) -> bool:
+    """Whether auth refused the grants because access moved, not for a quota or an outage."""
+    cause = refused.auth_cause
+    return cause is not None and cause.status_code in _ACCESS_CHANGED_STATUSES
+
+
+def _record_datasource_grants(conversation_id: str | None, granted: list[dict]) -> None:
+    """Leave what the turn was granted, as ``{id, name}``, on its run handle.
+
+    The scheduler reads it once the turn ends (``_run_evidence``). Left unset,
+    the handle's ``None`` means the turn never learned what it may use.
+    """
+    if conversation_id is None:
+        return
+    handle = stream_registry.get(conversation_id)
+    if handle is not None:
+        handle.datasource_grants = granted
 
 
 
@@ -1661,6 +1733,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                 disabled=disabled,
                 settings=settings,
                 scheduled=scheduled,
+                conversation_id=conversation_id,
             ),
             _mint_custom_api_block(
                 scope=scope, correlation_id=corr, turn_key_id=turn_key_id, disabled=disabled, settings=settings,
@@ -1834,6 +1907,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # False when ZDR is known on: the pod's scratchpad then has no web_search().
               # A controller that doesn't relay it yet, or an older pod, keeps the helper.
               "web_search": zdr is not ZdrState.ON,
+              # COWORK_MULTI_FILE_ARTIFACTS (ENG-5509): the pod's anton may
+              # build a page as a folder. Sent only while on; a controller
+              # or pod that predates it drops it and builds single-file pages.
+              **_multi_file_param(),
               # The app's language (ENG-4149), read by anton's TurnRequestV1.
               # Absent without one. scratchpad-controller relays it to the pod
               # (mindsdb/scratchpad-controller#124, which merges first).
