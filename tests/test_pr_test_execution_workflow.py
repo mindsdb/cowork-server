@@ -472,12 +472,17 @@ def test_the_environment_comment_reads_the_deploy_label_in_any_case(tmp_path, la
     assert output.read_text() == f"status={status}\n"
 
 
-# Points the step's cowork remote at a local repository, and passes every other
-# git call through. Actions runs a bash step with -e and pipefail.
+# Points the step's cowork remote at a local repository, fails the first FAILURES
+# calls of the git command FAILING names, skips the waits, and passes every other
+# call through.
+# Actions runs a bash step with -e and pipefail.
 COWORK_REMOTE_STUB = (
     "set -eo pipefail\n"
+    "sleep() { :; }\n"
     'git() { if [[ "$*" == "-C tooling remote add origin https://github.com/mindsdb/cowork.git" ]]; then '
-    'command git -C tooling remote add origin "$COWORK_URL"; else command git "$@"; fi; }\n'
+    'command git -C tooling remote add origin "$COWORK_URL"; '
+    'elif [[ "$3" == "$FAILING" && $FAILURES -gt 0 ]]; then FAILURES=$((FAILURES - 1)); return 128; '
+    'else command git "$@"; fi; }\n'
 )
 PAIRED_SCRIPT = "scripts/factory_paired_contract.py"
 
@@ -486,7 +491,7 @@ def factory_contract_steps():
     return {step.get("name"): step for step in jobs("dev-build-deploy.yml")["factory-contract"]["steps"]}
 
 
-def cowork_origin(tmp_path, branches):
+def cowork_origin(*, tmp_path, branches):
     """A local cowork whose branches each hold the given script text, or none."""
     origin = tmp_path / "cowork-origin"
     identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid",
@@ -498,6 +503,7 @@ def cowork_origin(tmp_path, branches):
     origin.mkdir()
     git("init", "-q", "-b", "root")
     git("config", "uploadpack.allowFilter", "true")
+    git("config", "uploadpack.allowAnySHA1InWant", "true")
     git("commit", "-q", "--allow-empty", "-m", "root")
     for branch, script in branches.items():
         git("checkout", "-q", "-b", branch, "root")
@@ -509,43 +515,38 @@ def cowork_origin(tmp_path, branches):
     return origin.as_uri()
 
 
-@pytest.mark.parametrize(
-    ("branches", "ref"),
-    [
-        ({"factory-m0": "m0\n", "ci/paired-change": "branch\n"}, "factory-m0"),
-        # Only the pair that adds the script runs before cowork's factory-m0 holds it.
-        ({"factory-m0": None, "ci/paired-change": "branch\n"}, "ci/paired-change"),
-    ],
-)
-def test_factory_contract_takes_the_script_from_coworks_factory_m0_first(tmp_path, branches, ref):
+def fetch_paired_script(*, tmp_path, branches, failing="", failures=0):
     step = factory_contract_steps()["Fetch the paired-test script from cowork"]
-    assert step["env"]["HEAD_REF"] == "${{ github.head_ref }}"
-    result = subprocess.run(
+    return subprocess.run(
         ["bash", "-c", COWORK_REMOTE_STUB + step["run"]], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={**os.environ, "HEAD_REF": "ci/paired-change", "COWORK_URL": cowork_origin(tmp_path, branches)},
+        env={**os.environ, "FAILING": failing, "FAILURES": str(failures),
+             "COWORK_URL": cowork_origin(tmp_path=tmp_path, branches=branches)},
+    )
+
+
+@pytest.mark.parametrize(("failing", "failures"), [("", 0), ("fetch", 2), ("show", 2)])
+def test_factory_contract_takes_the_script_from_coworks_factory_m0(tmp_path, failing, failures):
+    result = fetch_paired_script(
+        tmp_path=tmp_path, branches={"factory-m0": "m0\n", "ci/paired-change": "branch\n"},
+        failing=failing, failures=failures,
     )
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "factory_paired_contract.py").read_text() == branches[ref]
-    assert result.stdout.startswith(f"Paired-test script from cowork {ref} at ")
+    assert (tmp_path / "factory_paired_contract.py").read_text() == "m0\n"
+    assert result.stdout.startswith("Paired-test script from cowork factory-m0 at ")
 
 
-@pytest.mark.parametrize(
-    "branches",
-    [
-        {"factory-m0": None, "ci/paired-change": None},
-        {"factory-m0": None},
-        # A factory-m0 that can't be fetched never falls back to the PR's own branch.
-        {"ci/paired-change": "branch\n"},
-    ],
-)
-def test_factory_contract_fails_without_a_script_to_run(tmp_path, branches):
-    step = factory_contract_steps()["Fetch the paired-test script from cowork"]
-    result = subprocess.run(
-        ["bash", "-c", COWORK_REMOTE_STUB + step["run"]], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-        env={**os.environ, "HEAD_REF": "ci/paired-change", "COWORK_URL": cowork_origin(tmp_path, branches)},
-    )
-    assert result.returncode != 0
-    assert not (tmp_path / "factory_paired_contract.py").exists() or not (tmp_path / "factory_paired_contract.py").read_text()
+def test_factory_contract_names_a_script_that_coworks_factory_m0_lacks(tmp_path):
+    result = fetch_paired_script(tmp_path=tmp_path, branches={"factory-m0": None, "ci/paired-change": "branch\n"})
+    assert result.returncode == 1
+    assert "cowork's factory-m0 has no scripts/factory_paired_contract.py" in result.stdout
+    assert not (tmp_path / "factory_paired_contract.py").exists()
+
+
+@pytest.mark.parametrize("failing", ["fetch", "show"])
+def test_factory_contract_fails_when_it_cannot_download_the_script(tmp_path, failing):
+    result = fetch_paired_script(tmp_path=tmp_path, branches={"factory-m0": "m0\n"}, failing=failing, failures=3)
+    assert result.returncode == 1
+    assert "Paired-test script from cowork" not in result.stdout
 
 
 def test_factory_contract_merges_both_sides_before_it_installs():
@@ -557,6 +558,21 @@ def test_factory_contract_merges_both_sides_before_it_installs():
         'python3 factory_paired_contract.py prepare --pr-side cowork-server --server-head "$PR_HEAD"'
         ' --pair-branch "$HEAD_REF"'
     )
-    setup_node = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/setup-node"))
-    assert steps.index(merge) < setup_node
+    order = [step.get("name") or step["uses"].split("@")[0] for step in steps]
+    assert order == [
+        "Fetch the paired-test script from cowork", "Merge each side with its factory-m0", "actions/setup-node",
+        "astral-sh/setup-uv", "Run the paired Factory tests",
+    ]
     assert named["Run the paired Factory tests"]["run"] == "python3 factory_paired_contract.py test"
+
+
+def test_factory_contract_cannot_fail_and_leave_pr_tests_green():
+    job = jobs("dev-build-deploy.yml")["factory-contract"]
+    assert job["if"] == "github.base_ref == 'factory-m0'"
+    assert "permissions" not in job
+    for part in (job, *job["steps"]):
+        assert "continue-on-error" not in part
+    assert [step for step in job["steps"] if "if" in step] == []
+    pr_tests = jobs("dev-build-deploy.yml")["pr-tests"]
+    assert "factory-contract" in pr_tests["needs"]
+    assert pr_tests["steps"][0]["env"]["FACTORY_CONTRACT"] == "${{ needs.factory-contract.result }}"

@@ -21,25 +21,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      # Cowork owns the paired tests and the script that runs them. Only the
-      # pair that adds the script runs before cowork's factory-m0 holds it, so
-      # that pair takes it from its own cowork branch.
+      # Cowork owns the paired tests and the script that runs them. The script
+      # always comes from cowork's factory-m0, so a pair that changes it tests
+      # the change in cowork's job. A download that fails is tried three times.
       - name: Fetch the paired-test script from cowork
-        env:
-          HEAD_REF: ${{ github.head_ref }}
         run: |
           git init -q tooling
           git -C tooling remote add origin https://github.com/mindsdb/cowork.git
           script=scripts/factory_paired_contract.py
-          fetch() { git -C tooling fetch -q --depth 1 --filter=blob:none origin "+refs/heads/$1:refs/remotes/origin/$1"; }
-          ref=factory-m0
-          fetch "$ref"
-          if [[ -z $(git -C tooling ls-tree --name-only "refs/remotes/origin/$ref" -- "$script") ]]; then
-            ref=$HEAD_REF
-            fetch "$ref"
-          fi
-          git -C tooling show "refs/remotes/origin/$ref:$script" > factory_paired_contract.py
-          git -C tooling log -1 --format="Paired-test script from cowork $ref at %H" "refs/remotes/origin/$ref"
+          tip=refs/remotes/origin/factory-m0
+          for attempt in 1 2 3; do
+            [[ $attempt == 1 ]] || sleep $((attempt * 5))
+            git -C tooling fetch -q --depth 1 --filter=blob:none origin "+refs/heads/factory-m0:$tip" || continue
+            if [[ -z $(git -C tooling ls-tree --name-only "$tip" -- "$script") ]]; then
+              echo "::error title=No paired-test script::cowork's factory-m0 has no $script, so this job can't run the paired tests."
+              exit 1
+            fi
+            # The fetch leaves the file out, so this downloads it.
+            git -C tooling show "$tip:$script" > factory_paired_contract.py && break
+          done
+          [[ -s factory_paired_contract.py ]] || exit 1
+          git -C tooling log -1 --format="Paired-test script from cowork factory-m0 at %H" "$tip"
       # Merges this PR's head with cowork-server's factory-m0 as it is now, and
       # the cowork branch of the same name, if there is one, with cowork's
       # factory-m0. A rerun or a label event merges again.
