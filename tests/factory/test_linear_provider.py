@@ -1,0 +1,185 @@
+"""Exercise the Project credential, scope, and GraphQL mutations through the real HTTP adapter."""
+
+import json
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.coding.project_models import CodeProject, ProjectConnection
+from cowork.factory import linear_provider
+from cowork.factory.linear_contracts import LinearRefusal, LinearUpdateInput
+
+
+class LinearService:
+    def __init__(self, auth):
+        self.auth = auth
+        self.issues = {}
+        self.links = {}
+        self.posts = []
+        self.refuse = None
+        self.error_status = 200
+
+    def issue(self, number, *, team="ENG", uid=None, parent=None):
+        uid = uid or str(uuid4())
+        ref = f"{team}-{number}"
+        self.issues[uid] = {
+            "id": uid, "identifier": ref, "url": f"https://linear.app/example/issue/{ref}", "title": "Draft",
+            "description": "One change.", "priority": 0, "state": {"id": "todo", "name": "Todo"},
+            "team": {"id": f"team-{team}", "key": team}, "parent": {"id": parent} if parent else None,
+        }
+        return self.issues[uid]
+
+    def respond(self, request):
+        assert request.url == "https://api.linear.app/graphql"
+        assert request.headers["Authorization"] == self.auth
+        body = json.loads(request.content)
+        op = body["query"].split()[1].split("(")[0]
+        args = body["variables"]
+        if op == self.refuse:
+            return httpx.Response(self.error_status, json={"errors": [{"message": "The issue could not be saved"}]})
+        if op == "FactoryLinearIssues":
+            match = args["filter"]
+            team = match["team"]["key"]["eq"]
+            if "number" in match:
+                ref = f"{team}-{match['number']['eq']}"
+                nodes = [issue for issue in self.issues.values() if issue["identifier"] == ref]
+            else:
+                nodes = [issue for issue in self.issues.values()
+                         if issue["team"]["key"] == team and issue["id"] == match["id"]["eq"]]
+            data = {"issues": {"nodes": nodes}}
+        elif op == "FactoryLinearTeam":
+            data = {"teams": {"nodes": [{"id": "team-ENG", "key": "ENG"}]}}
+        elif op == "FactoryLinearState":
+            name = args["filter"]["name"]["eq"]
+            data = {"workflowStates": {"nodes": [{"id": name.lower(), "name": name, "team": {"key": "ENG"}}]}}
+        elif op == "FactoryLinearRelations":
+            issue = self.issues[args["id"]]
+            field = "relatedIssue" if "links: inverseRelations" in body["query"] else "issue"
+            nodes = [link for link in self.links.values() if link[field]["id"] == issue["id"]]
+            data = {"issue": {"team": issue["team"], "links": {
+                "nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }}}
+        else:
+            self.posts.append((op, args))
+            if op == "FactoryLinearCreate":
+                fields = args["input"]
+                assert fields["id"] not in self.issues
+                issue = self.issue(len(self.issues) + 1, uid=fields["id"], parent=fields.get("parentId"))
+                issue.update(title=fields["title"], description=fields["description"], priority=fields["priority"])
+                data = {"issueCreate": {"success": True, "issue": issue}}
+            elif op == "FactoryLinearUpdate":
+                issue = self.issues[args["id"]]
+                if "stateId" in args["input"]:
+                    state = args["input"]["stateId"]
+                    issue["state"] = {"id": state, "name": state.title()}
+                if "description" in args["input"]:
+                    issue["description"] = args["input"]["description"]
+                data = {"issueUpdate": {"success": True}}
+            elif op == "FactoryLinearAddRelation":
+                fields = args["input"]
+                uid = str(uuid4())
+                self.links[uid] = {"id": uid, "type": fields["type"], "issue": {"id": fields["issueId"]},
+                                   "relatedIssue": {"id": fields["relatedIssueId"]}}
+                data = {"issueRelationCreate": {"success": True}}
+            else:
+                assert op == "FactoryLinearRemoveRelation"
+                del self.links[args["id"]]
+                data = {"issueRelationDelete": {"success": True}}
+        return httpx.Response(200, json={"data": data})
+
+
+@pytest.fixture
+def provider_for(monkeypatch):
+    services = []
+
+    def make(credentials, auth):
+        remote = LinearService(auth)
+        service = DeveloperIntegrationService(None, transport=httpx.MockTransport(remote.respond))
+        services.append(service)
+        monkeypatch.setattr(service.connections, "runtime_fields", lambda engine, name: credentials)
+        monkeypatch.setattr(linear_provider, "DeveloperIntegrationService", lambda scope: service)
+        project = CodeProject(id="alpha", name="Alpha", connections=[ProjectConnection(provider="linear", name="tracker")])
+        return linear_provider.LinearProvider(project, "tracker", "ENG"), remote
+
+    yield make
+    for service in services:
+        service.close()
+
+
+@pytest.mark.parametrize(("credentials", "auth"), [
+    ({"access_token": "oauth-test"}, "Bearer oauth-test"), ({"api_key": "key-test"}, "key-test"),
+])
+def test_parent_and_part_retry_use_the_same_issue_id(provider_for, credentials, auth):
+    provider, remote = provider_for(credentials, auth)
+    args = dict(id=str(uuid4()), title="Edited title", description="Edited text", priority=1, parent=None)
+    parent = provider.create(**args)
+    assert parent.ref == "ENG-1" and parent.url.endswith("/issue/ENG-1")
+    assert provider.create(**args) == parent
+    for edited in ({"title": "Later edit"}, {"description": "Later text"}, {"priority": 4}):
+        with pytest.raises(LinearRefusal, match="go_changed"):
+            provider.create(**{**args, **edited})
+    fields = remote.posts[0][1]["input"]
+    assert fields == {"teamId": "team-ENG", **{k: v for k, v in args.items() if k != "parent"}}
+    child = provider.create(**{**args, "id": str(uuid4()), "parent": parent.ref})
+    assert child.ref == "ENG-2" and remote.posts[1][1]["input"]["parentId"] == args["id"]
+    assert len(remote.posts) == 2
+
+
+def test_edited_fields_and_relations_retry_after_partial_success(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    item, peer = remote.issue(1), remote.issue(2)
+    args = LinearUpdateInput(issue="ENG-1", status="Done", description_patch={"old": "One", "new": "Two"},
+                             relations=[{"action": "add", "type": "blocked_by", "issue": "ENG-2"}])
+    changes = provider.preview(args)
+    assert [(c.label, c.before, c.after) for c in changes] == [
+        ("status", "Todo", "Done"), ("description", "One change.", "Two change."),
+        ("relation", "", "ENG-2 blocks ENG-1"),
+    ]
+    remote.refuse = "FactoryLinearAddRelation"
+    with pytest.raises(LinearRefusal, match="The issue could not be saved"):
+        provider.update(args, changes)
+    assert remote.issues[item["id"]]["description"] == "Two change."
+    remote.refuse = None
+    assert provider.update(args, changes).ref == "ENG-1"
+    assert provider.update(args, changes).ref == "ENG-1"
+    assert [op for op, params in remote.posts] == ["FactoryLinearUpdate", "FactoryLinearAddRelation"]
+    assert remote.posts[-1][1]["input"] == {"type": "blocks", "issueId": peer["id"], "relatedIssueId": item["id"]}
+    remove = LinearUpdateInput(issue="ENG-1", relations=[{"action": "remove", "type": "blocked_by", "issue": "ENG-2"}])
+    preview = provider.preview(remove)
+    assert (preview[0].before, preview[0].after) == ("ENG-2 blocks ENG-1", "")
+    assert provider.update(remove, preview).ref == "ENG-1" and remote.links == {}
+
+
+def test_changed_description_refuses_before_any_mutation(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    item = remote.issue(1)
+    args = LinearUpdateInput(issue="ENG-1", status="Done", description_patch={"old": "One", "new": "Two"})
+    changes = provider.preview(args)
+    item["description"] = "Edited by a teammate."
+    with pytest.raises(LinearRefusal, match="go_changed"):
+        provider.update(args, changes)
+    assert remote.posts == []
+
+
+def test_other_team_and_ambiguous_patch_never_write(provider_for):
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    item, peer = remote.issue(1), remote.issue(2, team="OPS")
+    for ref in ("OPS-2", peer["id"]):
+        args = LinearUpdateInput(issue="ENG-1", relations=[{"action": "add", "type": "related", "issue": ref}])
+        with pytest.raises(LinearRefusal, match="out_of_scope"):
+            provider.preview(args)
+    item["description"] = "One. One."
+    with pytest.raises(LinearRefusal, match="invalid_argument"):
+        provider.preview(LinearUpdateInput(issue="ENG-1", description_patch={"old": "One", "new": "Two"}))
+    assert remote.posts == []
+
+
+def test_revoked_credential_reports_the_provider_message(provider_for):
+    provider, remote = provider_for({"api_key": "revoked"}, "revoked")
+    remote.refuse = "FactoryLinearIssues"
+    remote.error_status = 401
+    with pytest.raises(LinearRefusal, match="linear_failed: The issue could not be saved"):
+        provider.create(id=str(uuid4()), title="Draft", description="Text", priority=2, parent=None)
+    assert remote.posts == []

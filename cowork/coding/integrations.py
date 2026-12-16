@@ -243,6 +243,21 @@ class DeveloperIntegrationService:
             team=team, query=query, limit=limit, linked_refs=linked_refs,
         )
 
+    def project_linear_graphql(
+        self, *, project: CodeProject, connection_name: str, query: str, variables: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Run one project-scoped operation on Linear's fixed API origin with the selected credential."""
+        _, fields = self._connection(project, "linear", connection_name, exact=True)
+        response = self._request(
+            "POST", "https://api.linear.app/graphql", allow_redirects=False, graphql_errors=True,
+            headers={"Authorization": self._linear_authorization(fields=fields)},
+            json={"query": query, "variables": variables},
+        )
+        result = response.json()
+        if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
+            raise WorkspaceError("Linear returned an incomplete result")
+        return result["data"]
+
     def _account_connection(
         self,
         provider: str,
@@ -794,7 +809,9 @@ class DeveloperIntegrationService:
             path_parts[-1],
         )
 
-    def _request(self, method: str, url: str, *, allow_redirects: bool = True, **kwargs) -> httpx.Response:
+    def _request(
+        self, method: str, url: str, *, allow_redirects: bool = True, graphql_errors: bool = False, **kwargs,
+    ) -> httpx.Response:
         try:
             response = self.client.request(method, url, follow_redirects=False, **kwargs)
             hops = 0
@@ -812,6 +829,15 @@ class DeveloperIntegrationService:
             raise WorkspaceError(str(exc)) from exc
         except httpx.HTTPError as exc:
             raise WorkspaceError("The connected developer tool is currently unavailable") from exc
+        if graphql_errors:
+            try:
+                result = response.json()
+            except ValueError:
+                result = None
+            errors = result.get("errors") if isinstance(result, dict) else None
+            if isinstance(errors, list) and errors:
+                message = errors[0].get("message") if isinstance(errors[0], dict) else None
+                raise WorkspaceError(message if isinstance(message, str) and message else "Linear refused the operation")
         if response.status_code in {401, 403}:
             raise WorkspaceError("This connection has expired or lacks permission for that resource")
         if response.status_code in {404, 410}:

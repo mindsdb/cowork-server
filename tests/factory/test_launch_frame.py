@@ -337,7 +337,7 @@ def test_start_work_with_no_kind_picks_one_with_its_sign_off(harness):
     line = line_starting(frame, "To hand off:")
     assert "read the work item again with `work_item_get`" in line
     assert "send it as work_kind with the sign-off summary" in line
-    assert "On Sign off, Cowork offers the kind's next agent." in line
+    assert "wait for the ticket before Cowork offers the next agent" in line
     assert "Start Build" not in line and "next set to" not in line
 
 
@@ -367,6 +367,9 @@ def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness
             f"turn, read sign_off with `work_item_get` first. Only after Sign off, {DRAFT_PR_CALL} Then ")
         assert f'call `step_done` with a summary and next set to "{following}", and no agent_step.' in line
         assert "Cowork offers Start" not in line
+    elif flow_agent == "start_work" and kind != "general":
+        assert "wait for the ticket before Cowork offers the next agent" in line
+        assert f"The next agent is {following.capitalize()}." in line
     elif following is not None:
         assert f"On Sign off, Cowork offers Start {following.capitalize()}." in line
         assert "next set to" not in line
@@ -543,7 +546,11 @@ def test_an_anton_writer_or_start_work_signs_off_with_step_done_and_cowork_offer
     assert "Wait for each recorded decision before the next step." in frame
     assert '`step_done` with agent_step "sign_off"' in stop_line(frame, "sign_off")
     hand_off = line_starting(frame, "To hand off:")
-    assert f"submit the sign-off summary and end your turn. On Sign off, Cowork offers Start {FLOW_AGENT_LABELS[following]}." in hand_off
+    if flow_agent == "start_work" and kind != "general":
+        assert "wait for the ticket before Cowork offers the next agent" in hand_off
+        assert f"The next agent is {FLOW_AGENT_LABELS[following]}." in hand_off
+    else:
+        assert f"submit the sign-off summary and end your turn. On Sign off, Cowork offers Start {FLOW_AGENT_LABELS[following]}." in hand_off
     assert "In a skill written for another tool, an approval is your `ask_user` question to the person," in frame
     assert "a sign-off is your `ask_user` question" not in frame
 

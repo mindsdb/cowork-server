@@ -86,16 +86,18 @@ TOOL_FIELDS = {
     "mail_wait": {"timeout_seconds"},
     # ``suggested`` names the option the agent would pick, which the card marks and Auto answers with.
     "ask_user": {"question", "options", "files", "suggested"},
+    "linear_issue_update": {"issue", "status", "description_patch", "relations"},
     "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
     "memory_read": {"scope", "slot", "repo"},
 }
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
 DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
 #: What the default caller, a Build agent, sees.
-BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
+CREATE_FIELDS = {"linear_issue_create": {"parent", "part_label", "title", "description"}}
+BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | CREATE_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.
-NOT_THE_COORDINATORS = {"step_done"}
+NOT_THE_COORDINATORS = {"step_done", "linear_issue_update"}
 
 
 COORDINATOR_TOOL_FIELDS = {
@@ -193,8 +195,8 @@ async def test_handshake_and_typed_tool(caller):
     tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
     assert tools.keys() == BUILD_TOOL_FIELDS.keys()
     for name, fields in BUILD_TOOL_FIELDS.items():
-        if name == "pr_create_draft":
-            # The one tool that changes an outside system declares neither hint false, and asks for no interaction.
+        if name in {"pr_create_draft", "linear_issue_create", "linear_issue_update"}:
+            # Outside writes carry their own window approval.
             assert tools[name]["annotations"] == {}
         elif name in {
             "library_write", "resume_card_write", "work_item_note_append", "session_close", "ask_user", "step_done",
@@ -1412,8 +1414,12 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
         if coordinator:
             assert tools.keys() == (TOOL_FIELDS.keys() - NOT_THE_COORDINATORS) | COORDINATOR_TOOL_FIELDS.keys()
-        elif agent in {"build", "debug"}:
+        elif agent == "build":
             assert tools.keys() == BUILD_TOOL_FIELDS.keys()
+        elif agent == "debug":
+            assert tools.keys() == BUILD_TOOL_FIELDS.keys() - CREATE_FIELDS.keys()
+        elif agent == "start_work":
+            assert tools.keys() == TOOL_FIELDS.keys() | CREATE_FIELDS.keys()
         elif agent == "review":
             assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys()
         else:

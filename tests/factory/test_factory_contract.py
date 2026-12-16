@@ -608,7 +608,7 @@ def test_the_next_agent_route_and_bodies():
     assert contract.WORK_ITEM_NEXT_AGENT_PATH == "/api/v1/factory/work-items/{work_item_id}/next-agent"
     assert get_args(contract.NextAgentRefusalCode) == (
         "not_open", "invalid_agent", "wrong_agent", "ask_open", "redo_session_unavailable", "go_pending",
-        "agent_running", "sign_off_required", "draft_pr_due",
+        "agent_running", "sign_off_required", "draft_pr_due", "linear_ticket_due",
     )
     assert {code: NextAgentRefused(code).status_code for code in get_args(contract.NextAgentRefusalCode)} == {
         code: 422 if code == "invalid_agent" else 409 for code in get_args(contract.NextAgentRefusalCode)
@@ -953,7 +953,7 @@ def test_the_launch_routes_and_codes():
     assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
     assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
     assert contract.DRAFT_PR_TOOL == "pr_create_draft"
-    assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create")
+    assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create", "linear_issue_update")
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
     # The 409 reasons of an Inbox answer the agent no longer waits on.

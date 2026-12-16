@@ -159,7 +159,7 @@ def actionable_grant(grant: Grant | None) -> bool:
 
 _DISPLAY_FIELDS = {
     "summary", "grant", "questions", "plan", "parts", "draft_message", "rules", "memory_change",
-    "proposal", "changes", "files", "draft_pr", "estimate_text",
+    "proposal", "changes", "files", "draft_pr", "linear_write", "estimate_text",
 }
 
 
@@ -223,10 +223,24 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     # Start work's draft is likewise one text the person reads whole before the sign-off, with its own bound.
     start_draft = shows_start_draft(ask=ask)
     whole = ({"plan"} if own_plan else set()) | ({"summary"} if start_draft else set())
+    if ask.linear_write is not None:
+        whole.add("linear_write")
     original = ask.model_dump(mode="json", include=_DISPLAY_FIELDS - whole)
     display = sanitize(original)
     if start_draft:
         display["summary"] = redact_text(ask.summary)[:START_DRAFT_MAX_CHARS]
+    if ask.linear_write is not None:
+        # Each field has its own model bound. A whole ticket often exceeds the generic log-string limit.
+        card = ask.linear_write.model_dump(mode="json")
+        def redacted(value):
+            if isinstance(value, str):
+                return redact_text(value)
+            if isinstance(value, dict):
+                return {key: redacted(part) for key, part in value.items()}
+            if isinstance(value, list):
+                return [redacted(part) for part in value]
+            return value
+        display["linear_write"] = redacted(card)
     identity = ask.model_dump(exclude=_DISPLAY_FIELDS)
     try:
         safe = Ask.model_validate({**identity, **display})
@@ -244,7 +258,10 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     ) or (safe.kind == "question" and original["questions"] != display.get("questions")) or (
         # A draft PR ask's card shows in full what its Allow once may publish: the push, and the title and the body
         # with its tail for a PR the allow opens. A PR already open on the branch keeps its own title and body.
-        safe.kind == "reaches_people" and (safe.draft_pr is None or original["draft_pr"] != display.get("draft_pr"))
+        safe.kind == "reaches_people" and (
+            safe.linear_write != ask.linear_write if ask.linear_write is not None else
+            safe.draft_pr is None or original["draft_pr"] != display.get("draft_pr")
+        )
     ) or (
         # A Claude Code agent's own plan is answered only when it shows whole: redaction or the length cut
         # changed none of it.

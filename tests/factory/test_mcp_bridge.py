@@ -256,8 +256,8 @@ async def test_question_reconnects_with_the_same_identity_after_a_restart(tmp_pa
         await listener.stop()
 
 
-#: A question and a draft PR call both wait on the user, so a harness's cancel or exit reaches the sidecar.
-@pytest.mark.parametrize("tool", ["ask_user", "pr_create_draft"])
+# Every held call must forward its cancellation even while all bridge slots are occupied.
+@pytest.mark.parametrize("tool", ["ask_user", *mcp_bridge.HELD_WRITE_TOOLS])
 @pytest.mark.parametrize("explicit_cancel", [True, False])
 async def test_cancellation_reaches_a_question_with_every_tool_slot_occupied(tmp_path, monkeypatch, explicit_cancel, tool):
     folder = session_folder(home=tmp_path)
@@ -512,6 +512,7 @@ def test_the_bridge_names_the_server_and_the_variable_the_contract_names():
     assert mcp_bridge.SERVER_NAME == contract.COWORK_MCP_SERVER
     assert mcp_bridge.SESSION_FOLDER_ENV == contract.SESSION_FOLDER_ENV
     assert mcp_bridge.DRAFT_PR_TOOL == contract.DRAFT_PR_TOOL
+    assert mcp_bridge.HELD_WRITE_TOOLS == contract.COWORK_WRITE_TOOLS
     assert mcp_bridge.USAGE == "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 
 
