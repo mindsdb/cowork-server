@@ -34,6 +34,19 @@ class FakeLinear:
     def __init__(self):
         self.created = []
         self.updated = []
+        self.team = None
+        #: Issues whose reply was lost, by their team and their reserved UUID.
+        self.left = {}
+        self.unreachable = False
+
+    def open(self, *, team, **_):
+        self.team = team
+        return self
+
+    def reserved(self, id):
+        if self.unreachable:
+            raise LinearRefusal("linear_failed: no reply")
+        return self.left.get((self.team, id))
 
     def __enter__(self):
         return self
@@ -60,7 +73,7 @@ class FakeLinear:
 @pytest.fixture
 def provider(monkeypatch):
     fake = FakeLinear()
-    monkeypatch.setattr(linear_provider, "LinearProvider", lambda **kwargs: fake)
+    monkeypatch.setattr(linear_provider, "LinearProvider", fake.open)
     return fake
 
 
@@ -280,3 +293,91 @@ async def test_update_lost_response_reuses_original_approval_and_receipt(caller,
     assert (await call(scope, sid, args))["id"] == "ENG-1"
     assert (await call(scope, sid, args))["id"] == "ENG-1"
     assert len([r for r in asks(scope) if r.linear_write]) == len(provider.updated) == 1
+
+
+def select_team(scope, *, connection="team", team="ENG"):
+    """Correct the Project's Linear connection or team, as its settings do."""
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(Project, UUID(scope.project_id)).code_connections = [{"provider": "linear", "name": connection}]
+        row = db.get(FactoryProjectLinearTeam, UUID(scope.project_id))
+        row.connection_name, row.team_key = connection, team
+
+
+async def approve_ticket(scope, sid, n):
+    task = call(scope, sid, CREATE, n)
+    row = await wait_for_ask(scope, task)
+    ask_answer(scope, row.ask_id, decision="allow_once", title=CREATE.title, description=CREATE.description)
+    return await task
+
+
+@pytest.fixture
+def failed_create(caller, factory_work_item_project, provider, monkeypatch):
+    """A signed Plan whose first approved create failed, and the UUID that create reserved."""
+    async def run(*, team="ENG", reason="out_of_scope"):
+        _, scope, sid = await signed(caller, factory_work_item_project)
+        monkeypatch.setattr("cowork.factory.handoff_answers.after_linear_ticket_created", lambda **_: None)
+        select_team(scope, team=team)
+        tried = []
+
+        def fail(**kwargs):
+            tried.append(kwargs["id"])
+            raise LinearRefusal(reason)
+
+        with monkeypatch.context() as broken:
+            broken.setattr(provider, "create", fail)
+            with pytest.raises(LinearRefusal, match=reason):
+                await approve_ticket(scope, sid, 1)
+        return scope, sid, tried[0]
+    return run
+
+
+@pytest.mark.parametrize(("first", "corrected"), [
+    ({"team": "ENGG"}, {"team": "ENG"}),
+    ({"reason": "linear_failed: the key was revoked"}, {"connection": "second"}),
+], ids=["team", "connection"])
+async def test_a_failed_create_leaves_the_ticket_creatable_once_the_project_is_corrected(
+    failed_create, provider, first, corrected,
+):
+    scope, sid, first_id = await failed_create(**first)
+    select_team(scope, **corrected)
+    assert (await approve_ticket(scope, sid, 2))["id"] == "ENG-1"
+    made, = provider.created
+    assert made["id"] != first_id
+    assert [source.ref for source in get_work_item(
+        db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=scope.work_item_id).sources] == ["ENG-1"]
+
+
+@pytest.mark.parametrize("corrected", [{"team": "OPS"}, {"connection": "second", "team": "OPS"}],
+                         ids=["team", "connection-and-team"])
+async def test_an_issue_an_earlier_create_left_behind_gets_no_twin(failed_create, provider, corrected):
+    scope, sid, first_id = await failed_create(reason="linear_failed: no reply")
+    provider.left[("ENG", first_id)] = provider.issue("ENG-7")
+    select_team(scope, **corrected)
+    with pytest.raises(LinearRefusal, match="go_changed: an earlier approval already created ENG-7 in team ENG"):
+        await approve_ticket(scope, sid, 2)
+    assert provider.created == []
+    # Once the person archives it, Linear no longer lists it and the ticket can be created.
+    provider.left.clear()
+    assert (await approve_ticket(scope, sid, 3))["id"] == "ENG-1"
+    assert provider.created[0]["id"] != first_id
+
+
+async def test_a_replaced_connection_takes_over_the_issue_its_team_already_has(failed_create, provider):
+    scope, sid, first_id = await failed_create(reason="linear_failed: no reply")
+    provider.left[("ENG", first_id)] = provider.issue("ENG-7")
+    select_team(scope, connection="second")
+    await approve_ticket(scope, sid, 2)
+    assert [made["id"] for made in provider.created] == [first_id]
+
+
+async def test_a_failed_lookup_keeps_the_reserved_id_for_the_next_try(failed_create, provider):
+    """Until Linear says whether the earlier create left an issue, another one could be its twin."""
+    scope, sid, first_id = await failed_create(team="OPS")
+    select_team(scope)
+    provider.unreachable = True
+    with pytest.raises(LinearRefusal, match="no reply"):
+        await approve_ticket(scope, sid, 2)
+    with read_transaction(db_uri=scope.db_uri) as db:
+        assert db.get(LinearWriteReceipt, (scope.work_item_id, "ticket")).provider_id == first_id
+    provider.unreachable = False
+    assert (await approve_ticket(scope, sid, 3))["id"] == "ENG-1"

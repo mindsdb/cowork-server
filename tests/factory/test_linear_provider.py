@@ -129,6 +129,15 @@ def test_parent_and_part_retry_use_the_same_issue_id(provider_for, credentials, 
     assert len(remote.posts) == 2
 
 
+def test_a_reserved_issue_is_found_only_in_the_team_it_was_created_in(provider_for):
+    provider, remote = provider_for({"api_key": "key-test"}, "key-test")
+    left = remote.issue(7)
+    assert provider.reserved(left["id"]).ref == "ENG-7"
+    assert provider.reserved(str(uuid4())) is None
+    provider.team = "OPS"
+    assert provider.reserved(left["id"]) is None
+
+
 def test_edited_fields_and_relations_retry_after_partial_success(provider_for):
     provider, remote = provider_for({"api_key": "key"}, "key")
     item, peer = remote.issue(1), remote.issue(2)
