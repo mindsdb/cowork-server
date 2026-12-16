@@ -43,18 +43,30 @@ def _bare(model: str) -> str:
     return model.removeprefix("latest:")
 
 
-def served_models_payload(calls: tuple[tuple[str, str, str], ...]) -> dict[str, Any] | None:
-    """The reply's model and the others its router picked, or None without a planning call.
+def served_models_payload(
+    calls: tuple[tuple[str, str, str], ...], routers: frozenset[str],
+) -> dict[str, Any] | None:
+    """The reply's model and the others its router picked, or None when the reply wasn't routed.
 
     The reply is the last planning call's answer. ``also`` lists the other models
-    that answered calls sent to the same model, in the order they last answered.
+    that answered calls sent to the same router, in the order they last answered.
+    Router-ness is decided here, when the event is saved, so a later catalog change
+    can't hide the label.
     """
     planning = [call for call in calls if call[0] == "planning"]
     if not planning:
         return None
     _, model, served = planning[-1]
+    if _bare(model) not in routers or _bare(served) == _bare(model):
+        # A fixed model, or an inference that still echoes the router's name.
+        return None
     also: list[str] = []
     for _, requested, answered in calls:
         if _bare(requested) == _bare(model) and answered != served and answered not in also:
             also.append(answered)
     return {"model": _bare(model), "served": served, "also": also}
+
+
+def served_models_event(payload: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """The ``response.served_models`` event for a payload, with any frame fields."""
+    return {"type": "response.served_models", **fields, **payload}

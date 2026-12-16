@@ -19,8 +19,15 @@ async def _events(*items):
         yield item
 
 
-async def _frames(*items, event_sink=None) -> list[tuple[str, dict]]:
-    chunks = [c async for c in format_responses_stream(_events(*items), model="auto", event_sink=event_sink)]
+_ROUTERS = frozenset({"auto"})
+
+
+async def _frames(*items, event_sink=None, routers=_ROUTERS) -> list[tuple[str, dict]]:
+    chunks = [
+        c async for c in format_responses_stream(
+            _events(*items), model="auto", event_sink=event_sink, routers=routers,
+        )
+    ]
     frames = []
     for chunk in chunks:
         head, body = chunk.split("data:", 1)
@@ -34,18 +41,37 @@ def test_the_reply_is_the_last_planning_call():
         ("coding", "auto", "claude-haiku-5-5"),
         ("planning", "auto", "claude-opus-5-5"),
     )
-    assert served_models_payload(calls) == {
+    assert served_models_payload(calls, _ROUTERS) == {
         "model": "auto", "served": "claude-opus-5-5", "also": ["claude-sonnet-5-5", "claude-haiku-5-5"],
     }
 
 
 def test_also_leaves_out_calls_sent_to_another_model():
     calls = (("coding", "haiku", "claude-haiku-5-5"), ("planning", "latest:auto", "claude-opus-5-5"))
-    assert served_models_payload(calls) == {"model": "auto", "served": "claude-opus-5-5", "also": []}
+    assert served_models_payload(calls, _ROUTERS) == {"model": "auto", "served": "claude-opus-5-5", "also": []}
 
 
 def test_no_planning_call_means_no_label():
-    assert served_models_payload((("coding", "auto", "claude-haiku-5-5"),)) is None
+    assert served_models_payload((("coding", "auto", "claude-haiku-5-5"),), _ROUTERS) is None
+
+
+def test_a_fixed_model_gets_no_label():
+    calls = (("planning", "opus-5-5", "claude-opus-5-5"),)
+    assert served_models_payload(calls, _ROUTERS) is None
+
+
+def test_an_inference_that_echoes_the_router_gets_no_label():
+    """An inference without ENG-5543 still answers `auto`; no "Auto → Auto"."""
+    assert served_models_payload((("planning", "auto", "auto"),), _ROUTERS) is None
+
+
+async def test_router_ness_is_decided_when_the_event_is_saved():
+    frames = await _frames(
+        StreamTextDelta(text="Hello."),
+        ServedModels(calls=(("planning", "auto", "claude-opus-5-5"),)),
+        routers=frozenset(),
+    )
+    assert "response.served_models" not in [name for name, _ in frames]
 
 
 def test_calls_from_wire_drops_malformed_entries():
