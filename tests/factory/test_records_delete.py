@@ -1759,7 +1759,8 @@ def test_what_a_cut_off_copy_left_goes_at_the_next_start(store, factory_work_ite
     dispose_engines()
     connection = bucket.connect()
     try:
-        connection.execute("UPDATE alembic_version_factory SET version_num = 'ffffffffffff'")
+        connection.execute("DELETE FROM alembic_version_factory")
+        connection.execute("INSERT INTO alembic_version_factory (version_num) VALUES ('ffffffffffff')")
         connection.commit()
     finally:
         connection.close()
@@ -1807,7 +1808,8 @@ def test_a_store_that_waits_for_its_own_start_keeps_its_marker_and_logs_the_defe
     if waits == "bucket_from_a_newer_build":
         connection = bucket.connect()
         try:
-            connection.execute("UPDATE alembic_version_factory SET version_num = 'ffffffffffff'")
+            connection.execute("DELETE FROM alembic_version_factory")
+            connection.execute("INSERT INTO alembic_version_factory (version_num) VALUES ('ffffffffffff')")
             connection.commit()
         finally:
             connection.close()
