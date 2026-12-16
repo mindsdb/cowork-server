@@ -222,23 +222,57 @@ def test_each_agent_reports_all_its_steps(name, steps):
     assert "step_done" in body and "agent_step" in body
 
 
-def test_start_work_saves_the_draft_before_requesting_one_durable_sign_off():
+def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it_is_signed():
     body = prose("start-work")
-    in_order(body, "prepare a draft", "sources", "provider linear", "pasted ticket link",
+    in_order(body, "prepare the whole ticket", "sources", "provider linear", "pasted ticket link",
              "reuse its ref and url", "never request a second ticket", "existing linear issue",
-             "saved draft", "person's note", "resume_card_write", "manual and auto",
+             "send back attempt", "ended before the person answered its draft", "earlier draft", "any note",
+             "sent_back_draft", "work_item_get", "revise that draft", "resume_card_write", "manual and auto",
              'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
-             "when they sign off", "send back", "separate create the ticket decision")
+             "adds the draft to the work item's description when they sign off", "send back",
+             "separate create the ticket decision")
     assert "ask_user" not in body
+
+
+def test_start_work_drafts_the_whole_ticket_within_its_bound():
+    body = prose("start-work")
+    in_order(body, "the whole ticket, not a short note", "the goal and who it is for", "why it matters",
+             "what happens today and what should happen", "in scope and out of scope",
+             "acceptance criteria as checks the work must pass", "how to test them",
+             "text that goes to the tracker", "text the next agents work from", "under 65,536 characters")
+
+
+def test_no_skill_says_the_draft_is_saved_or_retained_before_the_sign_off():
+    body = prose("start-work")
+    for stale in ("saved draft", "draft retained", "retained on the work item", "on the item", "keep the draft on the work item"):
+        assert stale not in body, stale
+    assert "adds nothing when they choose send back" in body
+
+
+@pytest.mark.parametrize(("name", "what"), (
+    ("kickoff-ticket", "what you built, what you left out, and how you checked it"),
+    ("find-and-fix", "what you fixed, what you left out, and how you checked it"),
+    ("review-own-pr", "what you found, what you changed in your fixes, and how you checked it"),
+))
+def test_build_debug_and_review_append_what_changed_before_their_sign_off(name, what):
+    body = prose(name)
+    in_order(body, "before you open sign-off, append what changed to the work item's description",
+             "short heading of your own", what, "a few lines, not the diff", "sign-off operation",
+             'step_done(agent_step="sign_off", summary=...)')
+    # The launch frame names the tool, so no skill does.
+    assert "work_item_note_append" not in body and "note_append" not in body
 
 
 @pytest.mark.parametrize("kind", [kind for kind, roles in KINDS.items() if "start-work" in roles])
 def test_each_start_work_kind_opens_sign_off_and_stops(kind):
     body = prose(kind)
-    in_order(body, "saves the draft", 'step_done(agent_step="sign_off", summary=...)', "ends its turn")
+    in_order(body, 'step_done(agent_step="sign_off", summary=...)', "ends its turn", "when the person signs off",
+             "adds the draft to the work item's description")
+    # The draft enters the description at the person's sign-off, so no kind says Start work saves it first.
+    assert "saves the draft" not in body and "keep the draft on the item" not in body
     assert "ask_user" not in body
     if kind == "general":
-        in_order(body, "skip ticket creation", "sign-off", "cowork offers answer", "user closes")
+        in_order(body, "skip ticket creation", "sign-off", "offers answer", "user closes")
 
 
 def test_pr_reviews_only_agent_keeps_its_own_sign_off():
@@ -263,8 +297,9 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
         )
         # The launch text also tells agents without the role skill when to stop.
         assert approval_instruction(agent, harness=harness) == (
-            " Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
-            "Omit next and end your turn. Cowork opens the next prompt when the person signs off." if agent == "start_work" else "")
+            " Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+            "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt when the "
+            "person signs off." if agent == "start_work" else "")
     for name in names:
         # Claude Code's plugin and Codex's snapshot both carry the named skill.
         assert name in starter_skill_names(work_kind, agent)
@@ -272,8 +307,9 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
     # names none, not even in the approval's sentence.
     assert skills_instruction(work_kind, agent, harness="codex_tab") == ""
     assert approval_instruction(agent, harness="codex_tab") == (
-        " Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
-        "Omit next and end your turn. Cowork opens the next prompt when the person signs off." if agent == "start_work" else "")
+        " Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
+        "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt when the "
+        "person signs off." if agent == "start_work" else "")
 
 
 def test_the_plugin_name_matches_the_desktops_inline_plugin():

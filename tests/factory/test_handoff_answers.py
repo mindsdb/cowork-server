@@ -525,8 +525,9 @@ async def test_a_run_again_of_an_update_agent_updates_the_same_page(api, body, f
         assert rerun.proposal.start_line.endswith(
             f"and follow them. Then update Library page {page_id}: read it with library_read, "
             "and save a new version with library_write, its page_id and the base_version you read. "
-            "Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
-            "Omit next and end your turn. Cowork opens the next prompt when the person signs off."
+            "Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+            "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next "
+            "prompt when the person signs off."
         )
         assert (await _answer(client, rerun, "start", pick=PICK)).status_code == 200
         second = await _launch(client, rerun.ask_id)

@@ -9,6 +9,7 @@ import pytest
 from sqlmodel import col, select
 
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
+from cowork.factory.contract import START_DRAFT_MAX_CHARS
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ConversationEnded, SessionEnded
 from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH
@@ -451,12 +452,16 @@ async def test_draft_requires_a_person_and_sign_off_opens_one_successor(caller, 
         assert conflict.startswith("gate_open:") and "earlier draft" in conflict
         gate, = asks(scope)
         assert gate.expires_at is None and gate.state == "open" and gate.summary == draft
-        saved = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-        assert saved["note"] == {"version": 2, "markdown": f"{item.title}\n\n## Plan draft\n\n{draft}"}
+        # The submitted draft waits in its sign-off, and the description takes it only at Sign off.
+        waiting = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
+        assert waiting["note"] == {"version": 1, "markdown": item.title}
 
         assert "sign_off_required:" in await mcp.library_call(client, token, "step_done", **finish)
         clicks = await asyncio.gather(*(web.post(url, headers=start_box.START, json=decision) for _ in range(2)))
         assert sorted(click.status_code for click in clicks) == [200, 409]
+        # Of two clicks at once only one signs off, so the description holds the draft once, under no heading.
+        saved = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
+        assert saved["note"] == {"version": 2, "markdown": f"{item.title}\n\n{draft}"}
         signed, following = asks(scope)
         assert (signed.decision, following.proposal["flow_agent"], following.summary) == ("sign_off", successor, draft)
         assert following.go_recorded_at is None
@@ -579,7 +584,7 @@ async def test_sign_off_waits_for_a_draft_pr_only_when_offered_to_this_agent(
     assert (review.proposal["flow_agent"], review.summary) == ("review", "PR ready for review" if pr_due else "Tests passed")
 
 
-async def test_submitting_a_draft_preserves_a_persons_description_edit(caller, factory_work_item_project, factory_home):
+async def test_signing_off_a_draft_preserves_a_persons_description_edit(caller, factory_work_item_project, factory_home, api):
     from cowork.factory.library import get_page
 
     item, scope, _, token, client = running(caller, factory_work_item_project)
@@ -589,20 +594,31 @@ async def test_submitting_a_draft_preserves_a_persons_description_edit(caller, f
     receipt = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="The proposed change")
     gate, = asks(scope)
     assert receipt == {"gate_ask_id": gate.ask_id}
+    # Submitting the draft saves nothing, so the file still holds only the person's words.
+    assert path.read_text(encoding="utf-8") == "A clarification from the person"
+    async with api as web:
+        signed = await web.post(f"/api/v1/factory/asks/{gate.ask_id}/answer", headers=start_box.START,
+                                json={"decision": "sign_off", "opened_seq": gate.opened_seq})
+        assert signed.status_code == 200, signed.text
     saved = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-    expected = "A clarification from the person\n\n## Plan draft\n\nThe proposed change"
+    expected = "A clarification from the person\n\nThe proposed change"
     assert saved["note"] == {"version": 3, "markdown": expected}
     assert path.read_text(encoding="utf-8") == expected
 
 
-async def test_draft_must_fit_the_sign_off_before_it_is_saved(caller, factory_work_item_project):
+async def test_draft_must_fit_the_sign_off_to_open_it(caller, factory_work_item_project):
     item, scope, _, token, client = running(caller, factory_work_item_project)
     original = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-    refused = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="x" * 9000)
-    assert "draft_not_shown_in_full" in refused
+    refused = await mcp.library_call(client, token, "step_done", agent_step="sign_off",
+                                     summary="x" * (START_DRAFT_MAX_CHARS + 1))
+    assert "draft_not_shown_in_full" in refused and f"{START_DRAFT_MAX_CHARS:,} characters" in refused
     assert asks(scope) == []
     current = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
     assert current["note"] == original["note"] and current["agent_step"] == original["agent_step"]
+    # A draft past the 8,192 characters any other summary keeps opens its sign-off whole.
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="x" * 9000)
+    gate, = asks(scope)
+    assert gate.summary == "x" * 9000
 
 
 async def test_send_back_proposes_a_fresh_start_work_with_the_note(api, caller, factory_work_item_project):
