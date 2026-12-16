@@ -151,6 +151,8 @@ REFUSAL_STATUS: dict[TrayRefusal | TraySendRefusal, int] = {
     "send_not_retryable": 409,
     "reopen_unavailable": 409,
     "go_used": 409,
+    "skill_unavailable": 409,
+    "team_sources_unreadable": 409,
     "branch_not_held": 409,
     "work_item_not_found": 404,
     "invalid_argument": 422,
@@ -356,8 +358,9 @@ def retry_tray_send(
 def reopen_tray_send(
     *, send_id: str, retry: TrayRetry, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner,
 ) -> TraySendAnswer | JSONResponse:
-    """The user's Send from the Chat composer that holds a Proposed send's notes, which reopens its ended Codex ·
-    MindsHub or Anton writer (``retry_send`` with ``reopen``), refused as a send is."""
+    """Send from the composer of an ended Codex · MindsHub or Anton writer, or desktop main's fallback
+    for a writer of any harness that runs again. A hosted reopen can report not_reopenable, or running
+    when this run holds the live tab. Both paths call retry_send with reopen."""
     with _tray_errors():
         try:
             return retry_send(db_uri=_db_uri(), owner_user_id=owner, send_id=_send_key(send_id=send_id), retry=retry,

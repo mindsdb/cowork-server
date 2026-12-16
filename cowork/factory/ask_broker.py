@@ -150,7 +150,8 @@ def event_session_id():
     )
 
 
-def _window_conflict(*, row: AskRow) -> AskError:
+def window_conflict(*, row: AskRow) -> AskError:
+    """The window's 409 on an ask it can't answer as it stands: the ask's state, and when an open ask was sent."""
     body = {"state": row.state}
     if row.state == "open" and row.sent_at is not None:
         body["sent_at"] = row.sent_at.isoformat()
@@ -224,7 +225,7 @@ def _discard_unconfirmed_answer(*, session: Session, row: AskRow) -> None:
     row.answered_in = None
     row.answer_chars = None
     row.answer_text = None
-    if (row.hook_match or {}).get("held"):
+    if row.hook_match is not None and HookMatch.model_validate(row.hook_match).held:
         # The approval that held the agent in plan mode is gone, with the note it carried and the rows it asked
         # for, which were never saved as the agent's picks. A later answer reads as itself again. A new value,
         # since SQLAlchemy does not see a change made inside a JSON column's value.
@@ -424,7 +425,7 @@ def _apply_deadline(*, session: Session, row: AskRow, now: datetime, stopped_wai
         return _lost()
     if action == "expired":
         finish_in_transaction(session=session, row=row, state="expired", source="sidecar", at=now)
-        return _window_conflict(row=row)
+        return window_conflict(row=row)
     if action == "tab_only":
         tab_only_in_transaction(session=session, row=row)
         return _lost()
@@ -806,7 +807,7 @@ class AskBroker:
             if row.user_id != owner_for_mcp():
                 raise AskError(status_code=404, body={"detail": "Ask not found"})
         if row.state != "open" or row.sent_at is not None:
-            raise _window_conflict(row=row)
+            raise window_conflict(row=row)
         now = datetime.now(UTC)
         if row.kind == "memory_change":
             from cowork.factory.memory_change_asks import MemoryChangeAnswer, stale_change
@@ -1059,11 +1060,11 @@ class AskBroker:
                     return ask_from_row(row=row)
                 if _from_page(row=row) or superseded_page_id is not None:
                     if not _from_page(row=row) or superseded_page_id != row.page_id or state != "withdrawn":
-                        raise _window_conflict(row=row)
+                        raise window_conflict(row=row)
                 if state == "answered" and row.sent_at is None:
-                    raise _window_conflict(row=row)
+                    raise window_conflict(row=row)
                 if state == "expired" and not _can_expire(row=row):
-                    raise _window_conflict(row=row)
+                    raise window_conflict(row=row)
                 finish_in_transaction(session=db, row=row, state=state, source=source, reason=reason)
                 result = ask_from_row(row=row)
             self.release_closed(ask_ids=[ask_id])

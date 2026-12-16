@@ -249,8 +249,8 @@ def send_changed(
 def _late(*, send: LibraryTraySendRow) -> bool:
     """Whether ``send`` is a ``needs_attention`` send no prompt held in time,
     which a prompt that holds its whole message still reads: the user
-    submitted the waiting message late."""
-    return send.state == "needs_attention" and send.reason == "typed_not_sent"
+    submitted the waiting message late or the reopened writer reported its prompt late."""
+    return send.state == "needs_attention" and send.reason in ("typed_not_sent", "reopen_unconfirmed")
 
 
 def attend(*, send: CheckedSend, reason: TrayAttentionReason, at: datetime) -> None:
@@ -935,7 +935,10 @@ def _edit_tool_version(
         return None
     file = _library_file(session=session, page=page)
     if file is None:
-        _warn_unplaced(join="edit_tool_answer", pages=1)
+        # The library imports this module, so its import waits for the call.
+        from cowork.factory.library import warn_unplaced
+
+        warn_unplaced(event="factory_tray_join_unplaced", join="edit_tool_answer", count=1)
         return None
     steps = _file_steps(session=session, file=file, matching=(
         FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
@@ -1232,14 +1235,15 @@ def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: Factor
     end, or at a newer launch. A text send's record the writer read moves
     the same way (``send_records.attend_records_at_launch_end``). A
     ``proposed`` send whose go reopened its writer, and which no prompt read,
-    moves the same way at the launch's end, though not at the reopen's own
-    launch. Runs in the transaction that stores ``end`` as ``row``, after it
+    moves the same way at the launch's end. A new launch interrupts every such
+    send except the one that opened it. Runs in the transaction that stores ``end`` as ``row``, after it
     is stored."""
     assert end.session_id is not None
     _return_undrainable(
         session=session, session_id=end.session_id, user_id=end.user_id, project_id=end.project_id,
         before=row.seq, at=row.at, attention="writer_interrupted" if end.kind == "interrupted" else "writer_ended",
-        reopened=end.kind != "session.launching",
+        kept_send_id=end.data.reopen_send_id if end.kind == "session.launching" else None,
+        proposed_attention="writer_interrupted" if end.kind in ("interrupted", "session.launching") else "writer_ended",
     )
 
 
@@ -1255,7 +1259,8 @@ def return_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datet
     return_unwritten_sends_at_quit(session=session, launch=launch, at=at)
     _return_undrainable(
         session=session, session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
-        before=UNSTORED_SEQ, at=at, attention="writer_interrupted", reopened=True,
+        before=UNSTORED_SEQ, at=at, attention="writer_interrupted",
+        kept_send_id=None, proposed_attention="writer_interrupted",
     )
 
 
@@ -1342,19 +1347,19 @@ def close_sends_at_records_delete(*, session: Session, session_id: str, user_id:
 
 def _return_undrainable(
     *, session: Session, session_id: str, user_id: str, project_id: str, before: int, at: datetime,
-    attention: TrayAttentionReason, reopened: bool,
+    attention: TrayAttentionReason, kept_send_id: str | None, proposed_attention: TrayAttentionReason,
 ) -> None:
-    """``reopened`` moves each ``proposed`` send whose go launched the writer, as ``read`` sends move."""
+    """Settle unread reopens except the one that belongs to the new launch."""
     with _join(session=session, join="launch_end"):
         sends = _writer_sends(
             session=session, session_id=session_id, user_id=user_id, project_id=project_id,
-            matching=col(LibraryTraySendRow.state).in_((*_TYPED_STATES, "read", *(("proposed",) if reopened else ()))),
+            matching=col(LibraryTraySendRow.state).in_((*_TYPED_STATES, "read", "proposed")),
         )
         changes: list[TraySendChanged] = []
         for send in sends:
             if send.state == "proposed":
-                if reopen_go_used(session=session, send=send):
-                    attend(send=send, reason=attention, at=at)
+                if send.send_id != kept_send_id and reopen_go_used(session=session, send=send):
+                    attend(send=send, reason=proposed_attention, at=at)
                     session.add(send)
                     changes.append(send_changed(session=session, send=send, source="sidecar"))
                 continue
@@ -1533,16 +1538,6 @@ def _library_file(*, session: Session, page: LibraryPageRow) -> Path | None:
         return None
 
 
-def _warn_unplaced(*, join: str, pages: int) -> None:
-    """One warning for the ``pages`` whose file ``join`` left out
-    (``_library_file``), with their number in ``count``. The JSON log keeps
-    ``join`` and ``count`` (``EVENT_FIELDS`` in ``cowork.common.structured_logging``)."""
-    logger.warning(
-        "A tray send join left out pages whose stored path no Library folder holds",
-        extra={"event": "factory_tray_join_unplaced", "join": join, "count": pages},
-    )
-
-
 def answer_sends_with_outside_edit(
     *, session: Session, page: LibraryPageRow, file: Path, version: int, edited_at: datetime,
 ) -> None:
@@ -1631,7 +1626,7 @@ def answer_sends_at_edit_step(*, session: Session, step: ToolUsed, row: FactoryE
         if launch is None:
             return
         # The library imports this module, so its import waits for the call.
-        from cowork.factory.library import page_file_sha256
+        from cowork.factory.library import page_file_sha256, warn_unplaced
 
         turns = LaunchTurns(session=session, launch=launch)
         placed = Place(at=row.at, seq=row.seq)
@@ -1656,4 +1651,4 @@ def answer_sends_at_edit_step(*, session: Session, step: ToolUsed, row: FactoryE
             if kept is not None and kept.sha256 == page_file_sha256(session=session, page=page):
                 _answer_with_version(session=session, send=send, version=kept.version)
         if unplaced:
-            _warn_unplaced(join="edit_step", pages=len(unplaced))
+            warn_unplaced(event="factory_tray_join_unplaced", join="edit_step", count=len(unplaced))

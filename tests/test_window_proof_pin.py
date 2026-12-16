@@ -276,7 +276,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/work-items/{work_item_id}/next-agent", ("POST",)): (
         "open the person's Start for the next agent or the current one again, settling an ended agent's card"
     ),
-    ("/api/v1/factory/work-items", ("POST",)): "create a work item and authorize its first agent",
+    ("/api/v1/factory/work-items", ("POST",)): "create a work item, set its mode, Auto included, and authorize its first agent",
     ("/api/v1/factory/work-items/{work_item_id}/done", ("POST",)): (
         "close the person's work item, withdraw its held asks and discard its approved local work"
     ),
@@ -296,7 +296,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
     ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
-        "edit the person's work item and change which repositories and base branches its agents use"
+        "edit the person's work item, change which repositories and base branches its agents use, and switch it to"
+        " Auto, so Auto answers its agents' asks and starts its next agents with no click"
     ),
     ("/api/v1/factory/work-items/todos", ("POST",)): (
         "write a to-do and its note as the person, so plant text that a later Start hands an agent as the person's own"

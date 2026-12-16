@@ -2,13 +2,14 @@
 
 The writer is a Claude Code agent that End agent ended. Its send's notes leave the tray, and its ``writer_reopen``
 ask shows on the send's Sent row alone. Resolve, Back to tray and Send to the coordinator each take the send out of
-Proposed and withdraw that ask. A missing transcript turns Reopen off. The window's Reopen records the go, and
-desktop main's reopen uses it once: a Claude Code writer takes the notes as its prompt, whose read the first prompt
-records, and a Codex tab's send joins the send queue. A reopened launch that ends before that read moves the send to
-Needs attention.
+Proposed and withdraw that ask. A missing transcript turns Reopen off for each send then waiting, until that send's
+go. The window's Reopen records the go, and desktop main's reopen uses it once: a Claude Code writer and a Codex tab
+take the notes as their first prompt, whose read that prompt records. A reopened launch that ends before that read
+moves the send to Needs attention.
 """
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -34,12 +35,14 @@ from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.hooks import ReceivedHook
 from cowork.factory.library import write_page
-from cowork.factory.models import AskRow, FactorySessionRow, LibraryTraySendRow
+from cowork.factory.models import AskRow, FactoryHostedTab, FactorySessionRow, LibraryTraySendRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_reopen import REOPEN_WITHDRAW_REASON, reopen_go_recorded, reopen_pending
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_codex_tab import CODEX_CONVERSATION, codex_launched, codex_spawn, exit_tab, telemetry_started
-from tests.factory.test_hosted_tab_relaunch import Agent, exited, launched, relaunch, seq_headers, spawned, started
+from tests.factory.test_hosted_tab_relaunch import (
+    Agent, exited, launched, relaunch, seq_headers, spawned, started, stop_now,
+)
 from tests.factory.test_launch_go import (  # noqa: F401
     DESKTOP, HANDOFF, HARNESS_VERSION, OWNER, START_HEADERS, Store, _client, launches_of, store,
 )
@@ -121,11 +124,19 @@ def _send(*, store: Store, send_id: str) -> LibraryTraySendRow:
 
 
 def use_go(*, store: Store, ask_id: str) -> None:
-    """The user's go recorded and the launch that reopens the writer using it, as the reopen's relaunch does."""
+    """A used go with no new launch, for the refusal that needs that state."""
     with write_transaction(db_uri=store.db_uri) as db:
         ask = db.get(AskRow, ask_id)
         now = datetime.now(UTC)
         ask.state, ask.decision, ask.go_by, ask.go_recorded_at, ask.go_used_at = "answered", "reopen", "click", now, now
+        db.add(ask)
+
+
+def record_go(*, store: Store, ask_id: str) -> None:
+    """The user's go recorded and not yet used, as a Reopen recorded it before the send's Reopen turned off."""
+    with write_transaction(db_uri=store.db_uri) as db:
+        ask = db.get(AskRow, ask_id)
+        ask.state, ask.decision, ask.go_by, ask.go_recorded_at = "answered", "reopen", "click", datetime.now(UTC)
         db.add(ask)
 
 
@@ -219,33 +230,160 @@ async def test_desktop_main_reads_the_ended_writers_conversation_while_its_reope
         assert (await client.get(path, params={"reopen": "true"}, headers=START_HEADERS)).status_code == 409
 
 
-async def test_a_missing_transcript_at_reopen_marks_the_ended_row_and_turns_that_sends_reopen_off(store):
+async def report_missing(*, client: httpx.AsyncClient, session_id: str, launch_seq: int,
+                         conversation: str) -> httpx.Response:
+    """Desktop main's report that its check found the writer's conversation file gone."""
+    return await client.post(SESSION_RESUME_MISSING_TRANSCRIPT_PATH.format(session_id=session_id), headers=START_HEADERS,
+                             json={"launch_seq": launch_seq, "harness_session_id": conversation})
+
+
+def _reopen(sends: list[dict], send_id: str) -> dict:
+    return next(sent["reopen"] for sent in sends if sent["send_id"] == send_id)
+
+
+def _stamped(*, store: Store, send_id: str) -> int:
+    """How many times the sidecar told the window that the send's Reopen changed."""
+    return len([event for event in events_after(db_uri=store.db_uri, after=0) if event.kind == "tray_send.changed"
+                and event.source == "sidecar" and event.data["send_id"] == send_id])
+
+
+async def test_a_missing_transcript_turns_off_each_waiting_sends_reopen_until_that_sends_go(store):
     async with _client() as client:
         agent, page_id = await ended_writer(client=client, store=store)
-        path = SESSION_RESUME_MISSING_TRANSCRIPT_PATH.format(session_id=agent.session_id)
-        evidence = {"launch_seq": agent.launch_seq, "harness_session_id": agent.conversation}
+        missing = dict(client=client, session_id=agent.session_id, launch_seq=agent.launch_seq,
+                       conversation=agent.conversation)
         # An ended agent no send waits on takes no such report, as before.
-        early = await client.post(path, json=evidence, headers=START_HEADERS)
+        early = await report_missing(**missing)
         assert (early.status_code, early.json()["detail"]) == (409, "resume_changed")
-        note = await add_note(client=client, page_id=page_id)
-        answer = (await send_notes(client=client, page_id=page_id, notes=[note])).json()
-        # The window's Reopen records the go, then desktop main's check finds the transcript gone.
-        assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
+        first = (await send_notes(client=client, page_id=page_id,
+                                  notes=[await add_note(client=client, page_id=page_id)])).json()
+        assert first["reopen"]["off"] is None
+        # Desktop main checks the transcript before the window posts the go, so the report comes while it is open.
         for _ in range(2):
-            marked = await client.post(path, json=evidence, headers=START_HEADERS)
+            marked = await report_missing(**missing)
             assert marked.status_code == 204, marked.text
         projection = _row(store=store, session_id=agent.session_id).projection
         assert (projection["state"], projection["line_code"], projection["action_code"]) == (
             "done", "transcript_missing", None,
         )
         (row,) = await listed_sends(client=client, page_id=page_id)
-        assert row["reopen"] == {**answer["reopen"], "go": "recorded", "off": "transcript_missing"}
-        # A later send offers Reopen, so a transcript that came back reopens; its own Reopen checks again.
-        again = (await send_notes(client=client, page_id=page_id, notes=[await add_note(client=client, page_id=page_id)])).json()
-        assert again["reopen"].get("off") is None
-        assert (await give_go(client=client, store=store, ask_id=again["reopen"]["ask_id"])).status_code == 200
-        later = next(sent for sent in await listed_sends(client=client, page_id=page_id) if sent["send_id"] == again["send_id"])
+        assert row["reopen"] == {**first["reopen"], "go": "open", "off": "transcript_missing"}
+        assert _stamped(store=store, send_id=first["send_id"]) == 1
+        # A later send to a row that says the transcript is gone starts off, and its Reopen checks again.
+        later = (await send_notes(client=client, page_id=page_id,
+                                  notes=[await add_note(client=client, page_id=page_id)])).json()
         assert later["reopen"]["off"] == "transcript_missing"
+        # The check found the transcript back, so the window posts the later send's go, which turns its own Reopen on.
+        assert (await give_go(client=client, store=store, ask_id=later["reopen"]["ask_id"])).status_code == 200
+        sends = await listed_sends(client=client, page_id=page_id)
+        assert (_reopen(sends, later["send_id"])["go"], _reopen(sends, later["send_id"])["off"]) == ("recorded", None)
+        assert _reopen(sends, first["send_id"])["off"] == "transcript_missing"
+        # Desktop main's reopen checks again and finds it gone: the report turns the recorded go's Reopen off again,
+        # and the reopen uses no go.
+        assert (await report_missing(**missing)).status_code == 204
+        sends = await listed_sends(client=client, page_id=page_id)
+        assert [_reopen(sends, sent["send_id"])["off"] for sent in (first, later)] == [
+            "transcript_missing", "transcript_missing",
+        ]
+        before = len(launches_of(store))
+        refused = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
+                                      send_id=later["send_id"])
+        assert (refused.status_code, refused.json()) == (409, {"detail": "reopen_unavailable"})
+        assert _ask(store=store, ask_id=later["reopen"]["ask_id"]).go_used_at is None
+        assert len(launches_of(store)) == before
+        # A repeated Reopen, once the check finds the transcript back, answers the recorded go and turns it on again.
+        repeated = await give_go(client=client, store=store, ask_id=later["reopen"]["ask_id"])
+        assert (repeated.status_code, repeated.json()["state"]) == (200, "answered")
+        sends = await listed_sends(client=client, page_id=page_id)
+        assert (_reopen(sends, later["send_id"])["off"], _reopen(sends, first["send_id"])["off"]) == (
+            None, "transcript_missing",
+        )
+
+
+async def test_a_row_an_agents_resume_marked_takes_a_send_whose_go_turns_its_reopen_on(store):
+    """The Agents row's Resume found the transcript gone, not any tray send's Reopen."""
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        page = write_page(
+            db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id, session_id=agent.session_id,
+            flow_agent="start_work", harness="claude_code", work_item_id=store.work_item_id, kind="findings",
+            title="Clock test", markdown=FIRST, base_version=None,
+        )
+        await stop_now(client=client, agent=agent)
+        await exited(client=client, agent=agent, quitting=True)
+        marked = await report_missing(client=client, session_id=agent.session_id, launch_seq=agent.launch_seq,
+                                      conversation=agent.conversation)
+        assert marked.status_code == 204, marked.text
+        assert _row(store=store, session_id=agent.session_id).projection["line_code"] == "transcript_missing"
+        answer = (await send_notes(client=client, page_id=page.page_id,
+                                   notes=[await add_note(client=client, page_id=page.page_id)])).json()
+        assert (answer["delivered"], answer["reopen"]["off"]) == ("proposed", "transcript_missing")
+        assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
+        (row,) = await listed_sends(client=client, page_id=page.page_id)
+        assert (row["reopen"]["go"], row["reopen"]["off"]) == ("recorded", None)
+        assert _send(store=store, send_id=answer["send_id"]).reopen_transcript_missing_at is None
+
+
+async def writer_with_a_stamped_go(*, client: httpx.AsyncClient, store: Store) -> tuple[Agent, str, dict]:
+    """An ended writer whose send's go is recorded and whose check then found the transcript gone: the writer, its
+    page and the send."""
+    agent, page_id, answer = await proposed_send(client=client, store=store)
+    assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
+    marked = await report_missing(client=client, session_id=agent.session_id, launch_seq=agent.launch_seq,
+                                  conversation=agent.conversation)
+    assert marked.status_code == 204, marked.text
+    (row,) = await listed_sends(client=client, page_id=page_id)
+    assert (row["reopen"]["go"], row["reopen"]["off"]) == ("recorded", "transcript_missing")
+    return agent, page_id, answer
+
+
+async def test_a_send_whose_transcript_is_gone_keeps_its_notes_and_the_coordinator_gets_them_once(store):
+    async with _client() as client:
+        _, page_id, answer = await writer_with_a_stamped_go(client=client, store=store)
+        # The stored message still holds the note's own words and its passage, not only the send's header line.
+        message = "".join(part["text"] for part in _send(store=store, send_id=answer["send_id"]).parts)
+        written = note_body(page_id=page_id)
+        assert answer["send_id"] in message
+        assert written["note"] in message and written["anchor"]["quote"] in message
+        coordinator = "a3161e32-e525-4a49-8238-dcf69aa321c6"
+        seq = append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
+            user_id=OWNER, project_id=store.project_id, session_id=coordinator, harness="claude_code",
+            source="launcher", data=ev.SessionLaunchingData(
+                name="coord-alpha", mode="manual", flow_agent="coordinator", launch_mode="own_login",
+            ),
+        )).row.seq
+        spawn(db_uri=store.db_uri, session_id=coordinator, expected_seq=seq)
+        set_state(db_uri=store.db_uri, state="idle", session_id=coordinator)
+        path = FACTORY_TRAY_COORDINATOR_PATH.replace("{send_id}", answer["send_id"])
+        attempt = {"attempt_id": "ra_" + "a" * 32}
+        moved = [await client.post(path, json=attempt, headers=TRAY) for _ in range(2)]
+        assert [reply.status_code for reply in moved] == [200, 200], moved[-1].text
+        assert moved[0].json() == moved[1].json()
+        assert (moved[0].json()["delivered"], moved[0].json()["session_id"]) == ("to_type", coordinator)
+        stored = _send(store=store, send_id=answer["send_id"])
+        assert (stored.state, stored.recipient_kind, stored.transfer_attempt_id) == (
+            "sending", "coordinator", attempt["attempt_id"],
+        )
+        # The go was recorded, so the ask stays answered, and no reopen uses it: the send left Proposed.
+        ask = _ask(store=store, ask_id=answer["reopen"]["ask_id"])
+        assert (ask.state, ask.go_used_at) == ("answered", None)
+        assert await tray_note_ids(client=client, page_id=page_id) == []
+
+
+async def test_a_later_send_reopens_the_writer_once_its_transcript_is_back(store):
+    async with _client() as client:
+        agent, page_id, _ = await writer_with_a_stamped_go(client=client, store=store)
+        later = (await send_notes(client=client, page_id=page_id,
+                                  notes=[await add_note(client=client, page_id=page_id)])).json()
+        # The window's check found the transcript back, so it posts the go with no new report.
+        assert (await give_go(client=client, store=store, ask_id=later["reopen"]["ask_id"])).status_code == 200
+        before = len(launches_of(store))
+        reopened_answer = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
+                                              send_id=later["send_id"])
+        assert reopened_answer.status_code == 200, reopened_answer.text
+        assert len(launches_of(store)) == before + 1
+        assert _row(store=store, session_id=agent.session_id).projection["line_code"] != "transcript_missing"
+        assert _ask(store=store, ask_id=later["reopen"]["ask_id"]).go_used_at is not None
 
 
 async def reopened(*, client: httpx.AsyncClient, store: Store, agent: Agent) -> int:
@@ -258,19 +396,33 @@ async def reopened(*, client: httpx.AsyncClient, store: Store, agent: Agent) -> 
     return seq
 
 
+async def reopened_with_go(*, client, store, agent, answer, seq=None):
+    assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
+    result = await reopen_writer(client=client, session_id=agent.session_id, seq=seq or agent.launch_seq,
+                                 send_id=answer["send_id"])
+    assert result.status_code == 200, result.text
+    launch_seq = result.json()["launch"]["launch_seq"]
+    await spawned(client=client, agent=agent, seq=launch_seq)
+    started(store=store, agent=agent, work_item_id=store.work_item_id)
+    return launch_seq
+
+
 async def test_the_reopened_writers_first_prompt_reads_the_proposed_send(store):
     async with _client() as client:
         agent, page_id, answer = await proposed_send(client=client, store=store)
         message = "".join(part["text"] for part in _send(store=store, send_id=answer["send_id"]).parts)
         seq = await reopened(client=client, store=store, agent=agent)
         capability = hook_capability(db_uri=store.db_uri, seq=seq, session_id=agent.session_id)
-        # The reopen's own launch never moved the send, and a prompt before the go is used reads nothing.
+        # A plain reopen has not used this send's go, so even the same prompt reads nothing.
+        assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
         assert _send(store=store, send_id=answer["send_id"]).state == "proposed"
         hook(capability=capability, kind="UserPromptSubmit", prompt=message, prompt_id="p-early",
              session_id=agent.conversation)
         hook(capability=capability, kind="Stop", last_assistant_message="Read it.", session_id=agent.conversation)
         assert _send(store=store, send_id=answer["send_id"]).state == "proposed"
-        use_go(store=store, ask_id=answer["reopen"]["ask_id"])
+        await exited(client=client, agent=agent, quitting=False, seq=seq, exit_code=0)
+        seq = await reopened_with_go(client=client, store=store, agent=agent, answer=answer, seq=seq)
+        capability = hook_capability(db_uri=store.db_uri, seq=seq, session_id=agent.session_id)
         (row,) = await listed_sends(client=client, page_id=page_id)
         assert row["reopen"]["go"] == "used"
         hook(capability=capability, kind="UserPromptSubmit", prompt=message, prompt_id="p-1", session_id=agent.conversation)
@@ -280,16 +432,25 @@ async def test_the_reopened_writers_first_prompt_reads_the_proposed_send(store):
         assert (row["state"], row.get("reopen")) == ("read", None)
 
 
-@pytest.mark.parametrize("go_used", [True, False], ids=["go-used", "go-unused"])
-async def test_a_reopened_launch_that_ends_before_its_prompt_moves_only_a_used_go_to_needs_attention(store, go_used):
+@pytest.mark.parametrize("go_used,quitting,working", [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+])
+async def test_a_reopened_launch_that_ends_before_its_prompt_moves_only_a_used_go_to_needs_attention(
+    store, go_used, quitting, working,
+):
     async with _client() as client:
         agent, _, answer = await proposed_send(client=client, store=store)
         if go_used:
-            use_go(store=store, ask_id=answer["reopen"]["ask_id"])
-        seq = await reopened(client=client, store=store, agent=agent)
-        await exited(client=client, agent=agent, quitting=False, seq=seq, exit_code=1)
+            seq = await reopened_with_go(client=client, store=store, agent=agent, answer=answer)
+        else:
+            seq = await reopened(client=client, store=store, agent=agent)
+        if working:
+            hook(capability=hook_capability(db_uri=store.db_uri, seq=seq, session_id=agent.session_id),
+                 kind="UserPromptSubmit", prompt="Other work", prompt_id="p-else", session_id=agent.conversation)
+        await exited(client=client, agent=agent, quitting=quitting, seq=seq, exit_code=None if quitting else 1)
         stored = _send(store=store, send_id=answer["send_id"])
-        assert (stored.state, stored.reason) == (("needs_attention", "writer_ended") if go_used else ("proposed", None))
+        reason = "writer_interrupted" if quitting else "writer_ended"
+        assert (stored.state, stored.reason) == (("needs_attention", reason) if go_used else ("proposed", None))
         if not go_used:
             assert _ask(store=store, ask_id=answer["reopen"]["ask_id"]).state == "open"
 
@@ -299,8 +460,7 @@ async def test_a_retry_after_a_reopen_that_ended_unread_waits_proposed_on_a_new_
 
     async with _client() as client:
         agent, page_id, answer = await proposed_send(client=client, store=store)
-        use_go(store=store, ask_id=answer["reopen"]["ask_id"])
-        seq = await reopened(client=client, store=store, agent=agent)
+        seq = await reopened_with_go(client=client, store=store, agent=agent, answer=answer)
         # The reopened writer ended before its first prompt read the notes.
         await exited(client=client, agent=agent, quitting=False, seq=seq, exit_code=0)
         assert (_send(store=store, send_id=answer["send_id"]).state, _row(store=store, session_id=agent.session_id).projection["state"]) == (
@@ -311,6 +471,10 @@ async def test_a_retry_after_a_reopen_that_ended_unread_waits_proposed_on_a_new_
         assert retried.status_code == 200, retried.text
         again = retried.json()
         assert (again["delivered"], again["parts"], again["reopen"]["go"]) == ("proposed", [], "open")
+        repeated = await client.post(FACTORY_TRAY_RETRY_PATH.format(send_id=answer["send_id"]),
+                                     json={"attempt_id": "ra_" + "c" * 32}, headers=TRAY)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json() == again
         assert again["reopen"]["ask_id"] != answer["reopen"]["ask_id"]
         assert _ask(store=store, ask_id=again["reopen"]["ask_id"]).state == "open"
         (row,) = await listed_sends(client=client, page_id=page_id)
@@ -354,6 +518,46 @@ async def test_only_the_windows_reopen_records_the_go_and_once(store):
         assert (row["state"], row["reopen"]["go"]) == ("proposed", "recorded")
 
 
+@pytest.mark.parametrize("case", ["other_opening", "resolved", "other_account", "go_used"])
+async def test_a_reopen_the_go_cant_take_records_nothing(store, monkeypatch, case):
+    """An opening other than the Sent row's, a send resolved in another window, another account's ask, and a go a
+    reopen already used each leave the ask as it was and launch nothing."""
+    from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+
+    async with _client() as client:
+        agent, _, answer = await proposed_send(client=client, store=store)
+        ask_id = answer["reopen"]["ask_id"]
+        opened_seq = _ask(store=store, ask_id=ask_id).opened_seq
+        if case == "other_opening":
+            opened_seq += 1
+            expected = (409, {"reason": "moved_on"})
+        elif case == "resolved":
+            # Resolve in one window, then Reopen in another.
+            resolved = await client.post(FACTORY_TRAY_RESOLVE_PATH.replace("{send_id}", answer["send_id"]),
+                                         headers=TRAY)
+            assert resolved.status_code == 200, resolved.text
+            expected = (409, {"state": "withdrawn"})
+        elif case == "other_account":
+            monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "someone-else")
+            expected = (404, {"detail": "Ask not found"})
+        else:
+            assert (await give_go(client=client, store=store, ask_id=ask_id)).status_code == 200
+            reopened_answer = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
+                                                  send_id=answer["send_id"])
+            assert reopened_answer.status_code == 200, reopened_answer.text
+            expected = (409, {"state": "answered"})
+        before = _ask(store=store, ask_id=ask_id)
+        launched_count = len(launches_of(store))
+        refused = await client.post(answer_path(ask_id), headers=START_HEADERS,
+                                    json={"decision": "reopen", "opened_seq": opened_seq})
+        assert (refused.status_code, refused.json()) == expected
+        after = _ask(store=store, ask_id=ask_id)
+        assert (after.state, after.go_recorded_at, after.go_used_at) == (
+            before.state, before.go_recorded_at, before.go_used_at,
+        )
+        assert len(launches_of(store)) == launched_count
+
+
 async def test_a_reopen_with_no_recorded_go_or_a_used_one_launches_nothing(store):
     async with _client() as client:
         agent, _, answer = await proposed_send(client=client, store=store)
@@ -384,6 +588,11 @@ async def test_a_claude_code_reopen_takes_the_notes_as_its_prompt_and_its_first_
         assert _ask(store=store, ask_id=answer["reopen"]["ask_id"]).go_used_at is not None
         (row,) = await listed_sends(client=client, page_id=page_id)
         assert (row["state"], row["reopen"]["go"]) == ("proposed", "used")
+        moved = await client.post(FACTORY_TRAY_COORDINATOR_PATH.format(send_id=answer["send_id"]),
+                                  json={"attempt_id": "ra_" + "a" * 32}, headers=TRAY)
+        assert (moved.status_code, moved.json()["detail"]) == (409, "send_not_retryable")
+        stored = _send(store=store, send_id=answer["send_id"])
+        assert (stored.state, stored.session_id) == ("proposed", agent.session_id)
         # Desktop main lost that answer: its retry on the reopen's own launch answers the same send again.
         replay = await reopen_writer(client=client, session_id=agent.session_id, seq=launch["launch_seq"],
                                      send_id=answer["send_id"])
@@ -408,7 +617,8 @@ async def test_a_go_whose_send_was_resolved_launches_nothing(store):
         resolved = await client.post(FACTORY_TRAY_RESOLVE_PATH.replace("{send_id}", answer["send_id"]), headers=TRAY)
         assert resolved.status_code == 200, resolved.text
         with read_transaction(db_uri=store.db_uri) as db:
-            assert not reopen_go_recorded(session=db, owner=OWNER, session_id=agent.session_id)
+            assert not reopen_go_recorded(session=db, owner=OWNER, session_id=agent.session_id,
+                                          send_id=answer["send_id"])
             assert not reopen_pending(session=db, owner=OWNER, session_id=agent.session_id)
         before = len(launches_of(store))
         refused = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
@@ -469,7 +679,8 @@ def codex_hook(*, store: Store, session_id: str, seq: int, name: str, **fields) 
     ))
 
 
-async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_prompt_reads_them(store):
+@pytest.mark.parametrize("oversize", [False, True])
+async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_prompt_reads_them(store, oversize):
     """A resumed Codex runs no hook before its first prompt, so its row never reads as taking input until then:
     the notes ride ``codex resume`` as that prompt, and the send stays Proposed until the prompt reads it."""
     async with _client() as client:
@@ -482,8 +693,13 @@ async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_pr
         )
         assert (await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)).status_code == 204
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=None)
-        note = await add_note(client=client, page_id=page.page_id)
-        answer = (await send_notes(client=client, page_id=page.page_id, notes=[note])).json()
+        if oversize:
+            notes = [(await client.post(FACTORY_TRAY_NOTES_PATH, headers=TRAY, json=note_body(
+                page_id=page.page_id, note="字" * 4000,
+            ))).json() for _ in range(100)]
+        else:
+            notes = [await add_note(client=client, page_id=page.page_id)]
+        answer = (await send_notes(client=client, page_id=page.page_id, notes=notes)).json()
         assert (answer["delivered"], answer["harness"]) == ("proposed", "codex_tab")
         assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
         reopened_answer = await reopen_writer(client=client, session_id=session_id, seq=seq, send_id=answer["send_id"])
@@ -493,6 +709,9 @@ async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_pr
         assert (send["delivered"], send["reason"]) == ("proposed", None)
         message = "".join(part["text"] for part in send["parts"])
         assert message.startswith(answer["send_id"] + ":")
+        if oversize:
+            assert not send["inline"] and len(send["parts"]) == 1
+            assert "tray_read" in message and len(message.encode()) <= 262_144
         assert _send(store=store, send_id=answer["send_id"]).state == "proposed"
         reopen_seq = launch["launch_seq"]
         put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=reopen_seq),
@@ -502,3 +721,361 @@ async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_pr
         codex_hook(store=store, session_id=session_id, seq=reopen_seq, name="UserPromptSubmit", turn_id="turn-1",
                    prompt=message)
         assert _send(store=store, send_id=answer["send_id"]).state == "read"
+
+
+async def ended_coordinator_page(*, client: httpx.AsyncClient, store: Store) -> tuple[Agent, str]:
+    """A coordinator that wrote a findings page with ``library_write`` and that End agent then ended; the agent and
+    its page."""
+    from tests.factory.test_coordinator_lifecycle import coordinator
+
+    first = await coordinator(client, store, datetime.now(UTC))
+    page = write_page(
+        db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id, session_id=first.session_id,
+        flow_agent="coordinator", harness="claude_code", work_item_id=None, kind="findings", title="Clock test",
+        markdown=FIRST, base_version=None,
+    )
+    ended = await client.post(SESSION_END_PATH.format(session_id=first.session_id), headers=DESKTOP)
+    assert ended.status_code == 204, ended.text
+    await exited(client=client, agent=first, quitting=False, exit_code=None)
+    return first, page.page_id
+
+
+async def take_over(*, client: httpx.AsyncClient, store: Store, how: str, replaces: str) -> str:
+    """A later coordinator of the project: the launch of a replacement's successor, or one the user started fresh."""
+    from tests.factory.test_coordinator_lifecycle import coordinator
+
+    if how == "fresh":
+        return (await coordinator(client, store, datetime.now(UTC))).session_id
+    successor = "b4272f43-f636-4b5a-9349-ed07a8b432d7"
+    append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
+        user_id=OWNER, project_id=store.project_id, session_id=successor, harness="claude_code", source="launcher",
+        data=ev.SessionLaunchingData(
+            name="coord-alpha", mode="manual", flow_agent="coordinator", launch_mode="own_login", replaces=replaces,
+        ),
+    ))
+    return successor
+
+
+@pytest.mark.parametrize("how", ["replaced", "fresh"])
+async def test_a_coordinator_a_later_one_took_over_from_is_never_reopened(store, how):
+    """Its page still names it as the writer, but a reopen would run a second coordinator beside the current one."""
+    async with _client() as client:
+        first, page_id = await ended_coordinator_page(client=client, store=store)
+        earlier = (await send_notes(client=client, page_id=page_id,
+                                    notes=[await add_note(client=client, page_id=page_id)])).json()
+        assert (earlier["delivered"], earlier["reopen"]["off"]) == ("proposed", None)
+        await take_over(client=client, store=store, how=how, replaces=first.session_id)
+        # A new send finds no writer, so the Send menu offers the project's coordinator.
+        refused = await send_notes(client=client, page_id=page_id,
+                                   notes=[await add_note(client=client, page_id=page_id)])
+        assert (refused.status_code, refused.json()["detail"]) == (422, "no_writer")
+        listed = await client.get(FACTORY_TRAY_NOTES_PATH, params={"page_id": page_id}, headers=TRAY)
+        assert listed.json()["writer"] is None
+        # The send made before the takeover turns its Reopen off, and neither its go nor a reopen takes it.
+        (row,) = await listed_sends(client=client, page_id=page_id)
+        assert (row["reopen"]["off"], row["reopen"]["held_by"]) == ("coordinator_replaced", None)
+        ask_id = earlier["reopen"]["ask_id"]
+        moved_on = await give_go(client=client, store=store, ask_id=ask_id)
+        assert (moved_on.status_code, moved_on.json()) == (409, {"reason": "moved_on"})
+        assert _ask(store=store, ask_id=ask_id).go_recorded_at is None
+        record_go(store=store, ask_id=ask_id)
+        before = len(launches_of(store))
+        reopened_answer = await reopen_writer(client=client, session_id=first.session_id, seq=first.launch_seq,
+                                              send_id=earlier["send_id"])
+        assert (reopened_answer.status_code, reopened_answer.json()) == (409, {"detail": "reopen_unavailable"})
+        # The composer's Send reopens the send's own writer, so it is refused as the reopen is, not as a new send.
+        composer = await client.post(FACTORY_TRAY_REOPEN_PATH.replace("{send_id}", earlier["send_id"]), headers=TRAY,
+                                     json={"attempt_id": "ra_" + "f" * 32})
+        assert (composer.status_code, composer.json()["detail"]) == (409, "reopen_unavailable")
+        assert _ask(store=store, ask_id=ask_id).go_used_at is None
+        assert _send(store=store, send_id=earlier["send_id"]).state == "proposed"
+        assert len(launches_of(store)) == before
+
+
+async def test_the_reopen_preview_names_no_coordinator_so_one_that_cant_resume_never_fails_it(store):
+    """Desktop main reads only the writer from it, to check the writer's transcript before the reopen."""
+    async with _client() as client:
+        agent, _, _ = await proposed_send(client=client, store=store)
+        coordinator = "a3161e32-e525-4a49-8238-dcf69aa321c6"
+        append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
+            user_id=OWNER, project_id=store.project_id, session_id=coordinator, harness="codex_engine",
+            source="launcher", data=ev.SessionLaunchingData(name="coord-alpha", mode="manual", flow_agent="coordinator"),
+        ))
+        # The Codex · MindsHub coordinator ended and its records were deleted, so nothing continues its thread.
+        with write_transaction(db_uri=store.db_uri) as db:
+            row = db.get(FactorySessionRow, coordinator)
+            row.projection = {**row.projection, "state": "done", "records_deleted": True}
+            db.add(row)
+        path = SESSION_RESUME_PATH.format(session_id=agent.session_id)
+        preview = await client.get(path, params={"reopen": "true"}, headers=START_HEADERS)
+        assert preview.status_code == 200, preview.text
+        assert (preview.json()["agent"]["session_id"], preview.json()["coordinator"]) == (agent.session_id, None)
+
+
+async def ended_codex_writer(*, client: httpx.AsyncClient, store: Store, trust_step: bool) -> tuple[str, int, str]:
+    """A Codex tab writer that wrote a page and that End agent then ended, with no SessionStart hook, so its tab
+    recorded no conversation. With ``trust_step``, its launch opened Codex's trust step and its tab names an earlier
+    conversation. The session, its launch seq and its page."""
+    session_id, seq = await codex_launched(client, store, trust_step=trust_step)
+    if trust_step:
+        with write_transaction(db_uri=store.db_uri) as db:
+            tab = db.get(FactoryHostedTab, session_id)
+            tab.harness_session_id = CODEX_CONVERSATION
+            db.add(tab)
+    page = write_page(
+        db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id, session_id=session_id,
+        flow_agent="start_work", harness="codex_tab", work_item_id=store.work_item_id, kind="findings",
+        title="Clock test", markdown=FIRST, base_version=None,
+    )
+    assert (await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)).status_code == 204
+    await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=None)
+    return session_id, seq, page.page_id
+
+
+async def test_a_codex_tab_writer_with_no_conversation_offers_no_reopen_and_its_reopen_uses_no_go(store):
+    async with _client() as client:
+        session_id, seq, page_id = await ended_codex_writer(client=client, store=store, trust_step=False)
+        answer = (await send_notes(client=client, page_id=page_id,
+                                   notes=[await add_note(client=client, page_id=page_id)])).json()
+        assert (answer["delivered"], answer["reopen"]["off"]) == ("proposed", "conversation_unknown")
+        ask_id = answer["reopen"]["ask_id"]
+        moved_on = await give_go(client=client, store=store, ask_id=ask_id)
+        assert (moved_on.status_code, moved_on.json()) == (409, {"reason": "moved_on"})
+        record_go(store=store, ask_id=ask_id)
+        before = len(launches_of(store))
+        refused = await reopen_writer(client=client, session_id=session_id, seq=seq, send_id=answer["send_id"])
+        assert (refused.status_code, refused.json()) == (409, {"detail": "conversation_unknown"})
+        assert _ask(store=store, ask_id=ask_id).go_used_at is None
+        assert len(launches_of(store)) == before
+
+
+async def test_a_codex_tab_reopen_that_would_run_codexs_trust_step_uses_no_go(store):
+    """The trust step runs in place of ``codex resume``, so the notes would reach no conversation."""
+    async with _client() as client:
+        session_id, seq, page_id = await ended_codex_writer(client=client, store=store, trust_step=True)
+        answer = (await send_notes(client=client, page_id=page_id,
+                                   notes=[await add_note(client=client, page_id=page_id)])).json()
+        assert (answer["delivered"], answer["reopen"]["off"]) == ("proposed", None)
+        ask_id = answer["reopen"]["ask_id"]
+        assert (await give_go(client=client, store=store, ask_id=ask_id)).status_code == 200
+        before = len(launches_of(store))
+        refused = await reopen_writer(client=client, session_id=session_id, seq=seq, send_id=answer["send_id"])
+        assert (refused.status_code, refused.json()) == (409, {"detail": "conversation_unknown"})
+        assert _ask(store=store, ask_id=ask_id).go_used_at is None
+        assert len(launches_of(store)) == before
+
+
+async def test_a_codex_tab_writers_missing_rollout_turns_its_sends_reopen_off(store):
+    """Desktop main reads the tab's Codex home from the reopen preview and checks the conversation's rollout file
+    under it, then reports a missing one as it does a Claude Code transcript."""
+    codex_home = "/Users/someone/.codex"
+    async with _client() as client:
+        session_id, seq = await codex_launched(client, store)
+        codex_hook(store=store, session_id=session_id, seq=seq, name="SessionStart", source="startup")
+        codex_hook(store=store, session_id=session_id, seq=seq, name="UserPromptSubmit", turn_id="turn-1",
+                   prompt="Fix the clock.")
+        with write_transaction(db_uri=store.db_uri) as db:
+            tab = db.get(FactoryHostedTab, session_id)
+            tab.codex_home = codex_home
+            db.add(tab)
+        page = write_page(
+            db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id, session_id=session_id,
+            flow_agent="start_work", harness="codex_tab", work_item_id=store.work_item_id, kind="findings",
+            title="Clock test", markdown=FIRST, base_version=None,
+        )
+        assert (await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)).status_code == 204
+        await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=None)
+        answer = (await send_notes(client=client, page_id=page.page_id,
+                                   notes=[await add_note(client=client, page_id=page.page_id)])).json()
+        assert (answer["delivered"], answer["reopen"]["off"]) == ("proposed", None)
+        preview = await client.get(SESSION_RESUME_PATH.format(session_id=session_id), params={"reopen": "true"},
+                                   headers=START_HEADERS)
+        assert preview.status_code == 200, preview.text
+        target = preview.json()["agent"]
+        assert (target["harness"], target["harness_session_id"], target["codex_home"]) == (
+            "codex_tab", CODEX_CONVERSATION, codex_home,
+        )
+        marked = await report_missing(client=client, session_id=session_id, launch_seq=seq,
+                                      conversation=CODEX_CONVERSATION)
+        assert marked.status_code == 204, marked.text
+        projection = _row(store=store, session_id=session_id).projection
+        assert (projection["state"], projection["line_code"]) == ("done", "transcript_missing")
+        (row,) = await listed_sends(client=client, page_id=page.page_id)
+        assert (row["reopen"]["go"], row["reopen"]["off"]) == ("open", "transcript_missing")
+
+
+@pytest.mark.parametrize("case", ["moved", "stale", "during_take_back"])
+async def test_hosted_reopen_checks_the_passages_before_spending_the_go(store, monkeypatch, case):
+    from cowork.factory import relaunch as launches
+
+    async with _client() as client:
+        agent, page_id = await ended_writer(client=client, store=store)
+        notes = [await add_note(client=client, page_id=page_id) for _ in range(2)]
+        answer = (await send_notes(client=client, page_id=page_id, notes=notes)).json()
+        ask_id = answer["reopen"]["ask_id"]
+        assert (await give_go(client=client, store=store, ask_id=ask_id)).status_code == 200
+        before = len(launches_of(store))
+
+        def advance():
+            write_page(
+                db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id, session_id=agent.session_id,
+                flow_agent="start_work", harness="claude_code", work_item_id=store.work_item_id, kind="findings",
+                title="Clock test", markdown=FIRST.replace("The clock drifts.", "A new line.\n\nThe clock drifts."
+                                                          if case == "moved" else "The clock stopped."),
+                page_id=page_id, base_version=1,
+            )
+
+        if case == "during_take_back":
+            original = launches.take_branch_back
+
+            def advance_before_launch(**kwargs):
+                advance()
+                return original(**kwargs)
+
+            monkeypatch.setattr(launches, "take_branch_back", advance_before_launch)
+        else:
+            advance()
+        ids = [note["note_id"] for note in notes]
+        found = [{"note_id": key, "resolved_version": 2, "line": 5} for key in ids] if case == "moved" else []
+        result = await client.post(HOSTED_TAB_REOPEN_PATH.format(session_id=agent.session_id),
+                                   headers=seq_headers(seq=agent.launch_seq), json={
+                                       "send_id": answer["send_id"], "harness_version": HARNESS_VERSION,
+                                       "telemetry": "cowork", "notes": found,
+                                   })
+        if case == "moved":
+            assert result.status_code == 200, result.text
+            message = "".join(part["text"] for part in result.json()["send"]["parts"])
+            assert message.count(f"library:{page_id}#L5") == 2
+        else:
+            assert result.status_code == 409, result.text
+            assert result.json()["detail"] == "stale_passage"
+            assert set(result.json()["notes"]) == set(ids)
+            stored = _send(store=store, send_id=answer["send_id"])
+            assert (stored.state, stored.reason) == ("returned", "stale_passage")
+            assert set(await tray_note_ids(client=client, page_id=page_id)) == set(ids)
+            assert _ask(store=store, ask_id=ask_id).go_used_at is None
+            assert len(launches_of(store)) == before
+
+
+@pytest.mark.parametrize("case", ["other_writer", "not_found", "invalid_argument", "page_check_failed",
+                                  "malformed", "surrogate"])
+async def test_hosted_reopen_rejects_bad_requests_before_launch(store, monkeypatch, case):
+    from cowork.factory import tray
+
+    async with _client() as client:
+        agent, _, answer = await proposed_send(client=client, store=store)
+        ask_id = answer["reopen"]["ask_id"]
+        assert (await give_go(client=client, store=store, ask_id=ask_id)).status_code == 200
+        before = len(launches_of(store))
+        other = case == "other_writer"
+        session_id = "a3161e32-e525-4a49-8238-dcf69aa321c6" if other else agent.session_id
+        send_id = {"not_found": "snd_" + "f" * 32, "malformed": "snd_XYZ", "surrogate": "snd_\ud800"}.get(
+            case, answer["send_id"],
+        )
+        if other or case == "page_check_failed":
+            def failed(**kwargs):
+                raise tray.TrayError(code="page_check_failed")
+
+            monkeypatch.setattr(tray, "_check_page_for_a_send", failed)
+        notes = [{"note_id": "other", "resolved_version": 1, "line": 1}] if case == "invalid_argument" else []
+        result = await client.post(HOSTED_TAB_REOPEN_PATH.format(session_id=session_id),
+                                   headers={**seq_headers(seq=agent.launch_seq), "Content-Type": "application/json"},
+                                   content=json.dumps({"send_id": send_id, "harness_version": HARNESS_VERSION,
+                                                       "telemetry": "cowork", "notes": notes}))
+        if case in ("malformed", "surrogate"):
+            assert result.status_code == 422, result.text
+        else:
+            reason = "page_check_failed" if case == "page_check_failed" else "reopen_unavailable"
+            assert (result.status_code, result.json()) == (409, {"detail": reason})
+        assert _ask(store=store, ask_id=ask_id).go_used_at is None
+        assert len(launches_of(store)) == before
+
+
+@pytest.mark.parametrize("next_launch", ["restore", "second_send", "replay"])
+async def test_only_the_reopen_launch_for_the_same_send_keeps_it_proposed(store, next_launch):
+    from cowork.factory.tray_checks import settle_due_sends
+
+    async with _client() as client:
+        agent, page_id, first = await proposed_send(client=client, store=store)
+        note = await add_note(client=client, page_id=page_id)
+        second = (await send_notes(client=client, page_id=page_id, notes=[note])).json()
+        for send in (first, second):
+            assert (await give_go(client=client, store=store, ask_id=send["reopen"]["ask_id"])).status_code == 200
+        initial = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
+                                      send_id=first["send_id"])
+        assert initial.status_code == 200, initial.text
+        seq = initial.json()["launch"]["launch_seq"]
+        assert launches_of(store)[-1].data["reopen_send_id"] == first["send_id"]
+        due = _send(store=store, send_id=first["send_id"]).check_due_at
+        assert due is not None
+        if next_launch == "restore":
+            result = await relaunch(client=client, session_id=agent.session_id, seq=seq, intent="restore")
+        else:
+            target = second if next_launch == "second_send" else first
+            result = await reopen_writer(client=client, session_id=agent.session_id, seq=seq, send_id=target["send_id"])
+        assert result.status_code == 200, result.text
+        stored = _send(store=store, send_id=first["send_id"])
+        if next_launch != "replay":
+            assert (stored.state, stored.reason) == ("needs_attention", "writer_interrupted")
+            if next_launch == "second_send":
+                assert _send(store=store, send_id=second["send_id"]).state == "proposed"
+                before = len(launches_of(store))
+                rejected = await reopen_writer(client=client, session_id=agent.session_id,
+                                               seq=result.json()["launch"]["launch_seq"], send_id=first["send_id"])
+                assert (rejected.status_code, rejected.json()) == (409, {"detail": "go_used"})
+                assert len(launches_of(store)) == before
+            return
+        assert stored.state == "proposed" and stored.check_due_at > due
+        assert settle_due_sends(db_uri=store.db_uri, now=stored.check_due_at - timedelta(milliseconds=1)) == 0
+        assert settle_due_sends(db_uri=store.db_uri, now=stored.check_due_at) == 1
+        late = _send(store=store, send_id=first["send_id"])
+        assert (late.state, late.reason) == ("needs_attention", "reopen_unconfirmed")
+        seq = result.json()["launch"]["launch_seq"]
+        await spawned(client=client, agent=agent, seq=seq)
+        started(store=store, agent=agent, work_item_id=store.work_item_id)
+        hook(capability=hook_capability(db_uri=store.db_uri, seq=seq, session_id=agent.session_id),
+             kind="UserPromptSubmit", prompt="".join(part["text"] for part in stored.parts), prompt_id="p-late",
+             session_id=agent.conversation)
+        assert _send(store=store, send_id=first["send_id"]).state == "read"
+
+
+async def test_a_withdrawn_reopen_ask_gives_the_sent_row_no_reopen(store):
+    from cowork.factory.tray_reopen import withdraw_reopen
+
+    async with _client() as client:
+        _, page_id, answer = await proposed_send(client=client, store=store)
+        with write_transaction(db_uri=store.db_uri) as db:
+            withdraw_reopen(session=db, send=db.get(LibraryTraySendRow, answer["send_id"]))
+        (row,) = await listed_sends(client=client, page_id=page_id)
+        assert row["state"] == "proposed" and row.get("reopen") is None
+
+
+@pytest.mark.parametrize("spent", [False, True])
+async def test_a_stale_composer_fallback_cannot_return_notes_without_an_unused_approval(store, spent):
+    async with _client() as client:
+        agent, page_id, answer = await proposed_send(client=client, store=store)
+        ask_id = answer["reopen"]["ask_id"]
+        if spent:
+            await reopened_with_go(client=client, store=store, agent=agent, answer=answer)
+        write_page(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
+                   session_id=agent.session_id, flow_agent="start_work", harness="claude_code",
+                   work_item_id=store.work_item_id, kind="findings", title="Clock test",
+                   markdown="The clock stopped.", page_id=page_id, base_version=1)
+        response = await client.post(FACTORY_TRAY_REOPEN_PATH.format(send_id=answer["send_id"]), headers=TRAY,
+                                     json={"attempt_id": "ra_" + "d" * 32})
+        assert response.status_code == 409
+        assert response.json()["detail"] == ("go_used" if spent else "reopen_unavailable")
+        assert _send(store=store, send_id=answer["send_id"]).state == "proposed"
+        assert (_ask(store=store, ask_id=ask_id).go_used_at is not None) == spent
+
+
+async def test_a_page_keeps_its_reopen_until_permanent_deletion(store):
+    from cowork.factory.library import move_to_trash
+    from cowork.factory.models import LibraryPageRow
+
+    async with _client() as client:
+        agent, page_id, answer = await proposed_send(client=client, store=store)
+        with write_transaction(db_uri=store.db_uri) as session:
+            assert move_to_trash(session=session, page=session.get(LibraryPageRow, page_id), at=datetime.now(UTC))
+        await reopened_with_go(client=client, store=store, agent=agent, answer=answer)
+        assert _ask(store=store, ask_id=answer["reopen"]["ask_id"]).go_used_at is not None

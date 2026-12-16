@@ -274,26 +274,32 @@ def create_thread(*, db_uri: str, owner_user_id: str, page_id: str, create: Thre
         return _conversation(session=session, page=page, thread_id=row.thread_id).view(page=page)
 
 
-def _resolve(*, session: Session, group: _Conversation) -> None:
+def _resolve(*, session: Session, group: _Conversation) -> set[str]:
     """Settle the whole conversation in one write, with the tray's delivery guards."""
     wait = group.wait()
     if wait is not None:
         raise tray.TrayError(code="send_queued" if wait == "queued" else "delivery_pending")
+    writers_to_release: set[str] = set()
     for send in group.sends:
         if send.state == "returned" and tray._closed(session=session, send=send):
             continue
-        if not tray.resolve_in_transaction(session=session, send=send):
+        changed, writer = tray.resolve_in_transaction(session=session, send=send)
+        if not changed:
             continue
+        if writer is not None:
+            writers_to_release.add(writer)
         send.updated_at = datetime.now(UTC)
         session.add(send)
         session.flush()
         append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
     group.row.state = "resolved"
+    return writers_to_release
 
 
 def change_thread(
     *, db_uri: str, owner_user_id: str, page_id: str, thread_id: str, change: ThreadChange,
 ) -> LibraryThread:
+    writers_to_release: set[str] = set()
     with write_transaction(db_uri=db_uri) as session:
         page = tray._owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         group = _conversation(session=session, page=page, thread_id=thread_id)
@@ -312,7 +318,7 @@ def change_thread(
                 session.add(row)
             return group.view(page=page)
         if change.action == "resolve" and state in ("open", "orphaned"):
-            _resolve(session=session, group=group)
+            writers_to_release = _resolve(session=session, group=group)
         elif change.action == "reopen" and state == "resolved":
             row.state = "open"
             row.resolved_at_reopen = group.resolved_count()
@@ -328,6 +334,8 @@ def change_thread(
         row.revision += 1
         session.add(row)
         result = group.view(page=page)
+    for writer in writers_to_release:
+        tray.give_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=writer)
     if change.action == "resolve" and result.send_ids:
         notifier_for(db_uri=db_uri).publish()
     return result

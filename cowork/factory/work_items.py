@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Literal
 from uuid import UUID
 
 from sqlmodel import Session, col, delete, func, select
@@ -11,7 +10,7 @@ from cowork.coding.project_models import RepositoryResource
 from cowork.factory import measurement_rollup_tables as totals
 from cowork.factory.branch_ownership import record_lifetime
 from cowork.factory.ask_broker import reopen_launch_ask
-from cowork.factory.ask_records import Proposal
+from cowork.factory.ask_records import NOT_IN_INBOX, Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
 from cowork.factory.events import WorkItemChanged, WorkItemChanges, WorkItemCreated
 from cowork.factory.first_start import reopen_for_kind
@@ -35,6 +34,7 @@ from cowork.factory.work_item_contracts import (
     SavedPrompt,
     WorkItem,
     WorkItemCreate,
+    WorkItemMode,
     WorkItemPatch,
     WorkItemRepository,
     WorkItemState,
@@ -211,7 +211,7 @@ def _add_repositories(
 def create_work_item_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, require_checkout: bool = False,
     branch: str | None = None, item_type: ItemType = "work_item", flow_step: FlowAgent | None = "start_work",
-    origin: Origin | None = None, mode: Literal["manual", "auto"] = "manual",
+    origin: Origin | None = None, mode: WorkItemMode = "manual",
 ) -> WorkItem:
     """``branch`` names an existing branch the work item takes at its first writer's start, as Fix my PR's PR head.
     A Fix my PR item needs it, and its kind is fixed from the start. A to-do is a Draft with no flow step, which
@@ -248,7 +248,7 @@ def create_work_item_in_transaction(
 
 def start_todo_in_transaction(
     *, session: Session, owner_user_id: str, work_item_id: str, project_id: str, item: WorkItemCreate,
-    require_checkout: bool = False, branch: str | None = None, mode: Literal["manual", "auto"] = "manual",
+    require_checkout: bool = False, branch: str | None = None, mode: WorkItemMode = "manual",
 ) -> WorkItem:
     """Make the owner's Draft to-do in ``project_id`` the work item ``item`` describes, in place: the kind of work,
     the repositories, the branch and the mode a new work item takes, and Start work as its flow step. The to-do keeps
@@ -340,7 +340,7 @@ def list_project_work_items(
         ids = [row.id for row in rows]
         open_asks = dict(session.exec(
             select(AskRow.work_item_id, func.count()).where(
-                AskRow.user_id == owner_user_id, AskRow.project_id == project_id, AskRow.state == "open",
+                AskRow.user_id == owner_user_id, AskRow.project_id == project_id, AskRow.state == "open", NOT_IN_INBOX,
                 col(AskRow.work_item_id).in_(ids),
             ).group_by(col(AskRow.work_item_id))
         ).all())

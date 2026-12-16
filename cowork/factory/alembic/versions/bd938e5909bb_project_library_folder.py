@@ -173,6 +173,30 @@ def _keep_unpublished_listed_pages() -> None:
         _reach_kept_pages_images(kept=list(kept.values()))
 
 
+def _keep_found_pages() -> None:
+    """Give each page whose file the folder's Save found at its path
+    ``file_origin`` ``cowork`` again, before the rollback deletes the pages a
+    listing made (``copy_pages_into_folder_in_transaction`` in
+    ``cowork/factory/library.py`` gives it ``folder``, since the file may be
+    the person's). Cowork made such a page in the store's Library folder,
+    under its own kind, where the preceding build places it, so the rollback
+    marks it for its publish there (``_republish_pages_in_own_folders``), and
+    its versions stay. A page Cowork made has the path ``initial_path`` gave
+    it, which ends in its own page id; a page a listing made has the path of
+    the person's file, which never does. The person's file in the folder
+    stays as it is."""
+    connection = op.get_bind()
+    found = [
+        {"page_id": page_id}
+        for page_id, path in connection.exec_driver_sql(
+            "SELECT page_id, path FROM library_pages WHERE file_origin = 'folder'"
+        )
+        if path.endswith(f"-{page_id}.md")
+    ]
+    if found:
+        connection.execute(sa.text("UPDATE library_pages SET file_origin = 'cowork' WHERE page_id = :page_id"), found)
+
+
 def _republish_pages_in_own_folders() -> None:
     """Mark each page Cowork made in a project that has its own Library
     folder as waiting for its publish. The preceding build places those
@@ -211,7 +235,7 @@ def _stem_and_suffix(name: str) -> tuple[str, str]:
 
 
 def _kept_name(name: str) -> str:
-    """``cowork.factory.library_purge._kept_name`` as this revision ships it:
+    """``cowork.common.paths.kept_name`` as this revision ships it:
     ``<name without .md> (kept <6 hex>).md``."""
     stem, suffix = _stem_and_suffix(name)
     return f"{stem} (kept {secrets.token_hex(3)}){suffix}"
@@ -332,26 +356,33 @@ _UNREADABLE = frozenset({errno.EACCES, errno.EPERM})
 
 def _walk_skips(name: str) -> bool:
     """``cowork.factory.library_folder.walk_skips_folder`` as this revision
-    ships it, kept here so the downgrade walks as the delete walks when a
-    later build changes the module: the Library's own walk leaves out a
+    ships it, kept here so the downgrade walks as the start's walk for a
+    marker does when a later build changes the module: it leaves out a
     folder whose name starts with ``.``, such as ``.git`` and a volume's
-    ``.Trashes``, one named ``node_modules``, and one named
-    ``_cowork-factory`` in any case, where Factory keeps worktrees."""
-    return name.startswith(".") or name == "node_modules" or _path_key(path=name) == _path_key(path="_cowork-factory")
+    ``.Trashes``, one named ``node_modules``, one named ``_cowork-factory``
+    in any case, where Factory keeps worktrees, and Windows' ``$RECYCLE.BIN``
+    and ``System Volume Information`` in any case."""
+    if name.startswith(".") or name == "node_modules":
+        return True
+    return _path_key(path=name) in {
+        _path_key(path=skipped) for skipped in ("_cowork-factory", "$RECYCLE.BIN", "System Volume Information")
+    }
 
 
 def _holder(*, root: Path, folder: tuple[str, ...], aside: str) -> Path | None:
     """The folder that holds the hidden name ``aside``, as this revision's
-    delete looks for it (``_find_set_aside`` in
+    start looks for it (``_find_set_aside`` in
     ``cowork.factory.library_purge``): ``folder`` below ``root`` when each
     folder on the way is a folder, not a link, and holds the name there;
     otherwise the first folder below ``root`` that a walk finds the name in,
-    in name order and depth first, as the delete's walk goes. The walk enters
+    in name order and depth first, as the start's walk goes. The walk enters
     no link and leaves out each folder ``_walk_skips`` names, and a folder
-    below ``root`` that it may not read, as the Library's own walk does. It
-    lists each folder before it looks for the name there, so it leaves out a
-    folder that can be entered but not listed, as with mode 0333, as the
-    delete's walk leaves out a folder it can't open to read. None when no
+    below ``root`` that it may not read. It enters a folder that only the
+    Library's own walk leaves out, such as one whose name a page's path
+    can't hold. It lists each folder before it looks for the name there, so
+    it leaves out a folder that can be entered but not listed, as with mode
+    0333, as the start's walk leaves out a folder it can't open to read. It
+    has no limit on the entries it reads. None when no
     folder the walk reads holds the name. A root that isn't there or isn't a
     folder, a folder on ``folder``'s path that can't be read, and any other
     error of the walk raise."""
@@ -504,9 +535,9 @@ def _give_back_set_aside_files() -> None:
 
     Each file is looked for where its row records it, and when that folder
     lacks the name or isn't there, by a walk of the row's Library folder
-    that enters no link and leaves out each folder the Library's own walk
-    leaves out, dot folders such as ``.git`` and ``.Trashes`` among them,
-    and a folder it may not read (``_holder``). A walk that finds it nowhere
+    that enters no link and leaves out each folder ``_walk_skips`` names,
+    dot folders such as ``.git`` and ``.Trashes`` among them, and a folder
+    it may not read (``_holder``). A walk that finds it nowhere
     leaves nothing to give back: the person moved or removed it, or moved it
     into a folder the walk leaves out. A file found goes back in the folder
     it is in, at its page's name, or beside a file that has the name as
@@ -575,13 +606,19 @@ _PASTED_IMAGE = re.compile(r"[0-9a-f]{32}\.(?:png|jpg|gif|webp)")
 
 
 def _store_library() -> Path:
-    """The store's Library folder of the database the downgrade runs on, as
-    the app's settings place it (``store_library_folder``): the folder
-    ``COWORK_LIBRARY_DIR`` names, else ``library`` beside the database. The
-    preceding build places it the same way."""
-    from cowork.factory.library import store_library_folder
+    """``cowork.factory.library.store_library_folder`` as this revision ships
+    it, for the database the downgrade runs on: the folder the app's
+    ``COWORK_LIBRARY_DIR`` setting names, else ``library`` beside the
+    database file, expanded and absolute. The preceding build places it the
+    same way. The setting comes from the app's settings, which also read it
+    from an ``.env`` file and match its name in any letter case, so the
+    downgrade finds the folder the build reads."""
+    from cowork.common.settings.app_settings import get_app_settings
 
-    return store_library_folder(db_uri=op.get_bind().engine.url.render_as_string(hide_password=False))
+    database = op.get_bind().engine.url.database
+    if not database or database == ":memory:":
+        raise ValueError("a Library requires a database file")
+    return (get_app_settings().library_dir or Path(database).parent / "library").expanduser().absolute()
 
 
 def _staged_image(name: str) -> str:
@@ -656,13 +693,18 @@ def _copy_back_pasted_images() -> None:
     shows its page's alt text until the image is copied there by hand. So is
     an image whose name the store's ``images/`` already gives another file,
     which stays as it is: the preceding build shows that file until the
-    image is copied over it by hand."""
-    store = _store_library()
-    unreached = []
-    taken = []
+    image is copied over it by hand.
+
+    A store with no project's own Library folder has nothing to copy, so
+    the downgrade never looks for its store's Library folder."""
     rows = op.get_bind().exec_driver_sql(
         "SELECT project_id, folder FROM factory_project_library_folders ORDER BY project_id"
     ).all()
+    if not rows:
+        return
+    store = _store_library()
+    unreached = []
+    taken = []
     for project_id, folder in rows:
         source = Path(folder) / "images"
         target = store / str(UUID(hex=project_id)) / "images"
@@ -789,6 +831,7 @@ def _reach_kept_pages_images(*, kept: list[_KeptPage]) -> None:
 def downgrade() -> None:
     _give_back_set_aside_files()
     _copy_back_pasted_images()
+    _keep_found_pages()
     _keep_unpublished_listed_pages()
     # Delete each page listed from a project's own Library folder, with every
     # row that names it. The preceding build places a page's file only at
@@ -800,10 +843,12 @@ def downgrade() -> None:
     # from Cowork, so its file held each of its versions that a later one from
     # Cowork didn't replace: a page that may hold one no file held is kept
     # first, as a page of the store's Library folder
-    # (_keep_unpublished_listed_pages). These statements sit in downgrade()
-    # itself, since only a downgrade clears the tray's send notes, which the
-    # send checks' sibling revision ef7e5a025404 fills on its upgrade
-    # (scripts/check_factory_lineage.py reads downgrade() as a store going back).
+    # (_keep_unpublished_listed_pages), and a page Cowork made whose file the
+    # Save found at its path is Cowork's again (_keep_found_pages). These
+    # statements sit in downgrade() itself, since only a downgrade clears the
+    # tray's send notes, which the send checks' sibling revision ef7e5a025404
+    # fills on its upgrade (scripts/check_factory_lineage.py reads downgrade()
+    # as a store going back).
     op.execute(
         "DELETE FROM library_tray_send_notes "
         f"WHERE send_id IN (SELECT send_id FROM library_tray_sends WHERE page_id IN ({_LISTED_PAGES})) "
@@ -811,13 +856,14 @@ def downgrade() -> None:
     )
     for table in ("library_tray_sends", "library_tray_notes", "library_source_requests"):
         op.execute(f"DELETE FROM {table} WHERE page_id IN ({_LISTED_PAGES})")
-    # A blob that only these pages' versions name goes with them, as a delete removes it.
+    # A blob that only these pages' versions name goes with them, as a delete removes it. Neither sha256 column
+    # has an index, so each check reads its table once as a list rather than once for each blob, and both columns
+    # are NOT NULL, so NOT IN keeps every blob another row names.
     op.execute(
         "DELETE FROM page_blobs "
         f"WHERE sha256 IN (SELECT sha256 FROM page_versions WHERE page_id IN ({_LISTED_PAGES})) "
-        "AND NOT EXISTS (SELECT 1 FROM page_versions AS kept WHERE kept.sha256 = page_blobs.sha256 "
-        f"AND kept.page_id NOT IN ({_LISTED_PAGES})) "
-        "AND NOT EXISTS (SELECT 1 FROM factory_memory_slot_versions AS slot WHERE slot.sha256 = page_blobs.sha256)"
+        f"AND sha256 NOT IN (SELECT sha256 FROM page_versions WHERE page_id NOT IN ({_LISTED_PAGES})) "
+        "AND sha256 NOT IN (SELECT sha256 FROM factory_memory_slot_versions)"
     )
     op.execute(f"DELETE FROM page_versions WHERE page_id IN ({_LISTED_PAGES})")
     op.execute("DELETE FROM library_pages WHERE file_origin = 'folder'")

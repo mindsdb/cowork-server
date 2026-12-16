@@ -1,24 +1,29 @@
-"""Auto, both ways: each cell of both_ways_auto.py runs at the head and is held to the outcome its base captured.
+"""Auto, both ways: each cell of both_ways_auto.py runs at the head and is held to the outcome it had at the base,
+the merge base 8e0f45467, whose code already holds Auto. ``FIXTURE`` holds the base's outcomes, which
+both_ways_auto.py captured in a worktree of that commit.
 
 The bar, per cell:
 
 - (a) A click answers as it did at the base: the same status and refusal, the ask left in the same state, and the
-  same decision given to a Claude Code agent's hook. A Start on Anton, which the base refuses, is the one intended
-  difference: the head records the person's go.
-- (b) At the base, no send marked ``by_auto`` answers anything: each is refused, the ask stays open as it was, and
-  the work item has no Auto decision log.
+  same decision given to a Claude Code agent's hook.
+- (b) Every change of what Auto did from the base is explained: Auto's side of the outcome (``AUTO_SIDE``) differs
+  from the base's in exactly the cells ``why_changed`` names a reason for, and only in the fields that reason may
+  change (``Reason.may_change``). A reason that changes only the log's words, or only the offer, allows no other
+  field to move. A reason that turns an answer into a wait, or a wait into an answer, may change all of Auto's
+  side, and bar (c) or (d) holds the head's side of its cell as it holds every other cell's.
 - (c) At the head, in exactly the cells ``auto_answers`` names, the snapshot serves the card and offers Auto's
   whole answer (its decision, its restart and its option), the send marked ``by_auto`` is accepted, the ask records
   Auto's decision with ``answered_in`` ``auto`` (and ``go_by`` ``auto`` for a start) in the state a click leaves it
   (a hook's or ``ask_user``'s ask stays open until its agent takes the answer), and the work item's Auto decision
-  log holds exactly the line ``expected_line`` writes. A start records its go with the engine mode its card showed.
+  log holds exactly the line ``auto_answers`` gives. A start records its go with the engine mode its card showed.
   A plan approval with no restart lets the agent go on in the mode it started in, never ``acceptEdits``.
 - (d) In every other cell the snapshot serves the card and offers nothing, the ask stays open as it was (no answer
   sent, no go recorded), the log holds no line, no branch is made, and the send is refused with the status and code
   its opener pins (``OpenerSpec.declined``). That is 409 ``auto_declined`` where the answer's body takes the
   ``by_auto`` mark and the route reaches Auto's check. Where the body takes no mark, it is the route's own refusal
-  of that body. Where the route refuses every Inbox answer to the ask before it reads the body, it is the click's
-  own refusal.
+  of that body. Where the route refuses every Inbox answer to the ask before it reads the body, or the broker
+  refuses every answer before Auto's check, as for an ask behind an older ask of its agent, it is the click's own
+  refusal.
 - (e) A wrong answer marked ``by_auto`` on an ask Auto answers, or Auto's Start sent from a coordinator's card that
   routes onto the hand-off: the snapshot offers Auto's own answer, and the send is refused 409 ``auto_declined``,
   the ask stays open as it was, and the log holds no new line.
@@ -27,21 +32,32 @@ The bar, per cell:
 
 ``auto_answers`` states the allow-list from cowork/factory/auto_mode.py's docstrings over the cell's own fields. It
 never calls ``auto_answer``, so a change to the allow-list shows up here as a cell that misses its bar.
+
+AUTO_BOTH_WAYS_TABLE=<file> writes the counts per 100 cells, both ways, each changed cell with its reason, and every
+cell as Markdown, once every group ran in one process (``-n 0``) in a tree whose cowork package and tests hold
+exactly its checkout's commit.
 """
 
 import faulthandler
 import json
+import os
+from collections import Counter
 from pathlib import Path
 from typing import get_args
 
 import pytest
 from pydantic import BaseModel, ConfigDict
 
+from cowork.db import session as db_session
 from cowork.factory.ask_records import AskKind, Harness
+from cowork.factory.auto_mode import auto_answer
+from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH
+from cowork.factory.lineage import checkout_commit
 from cowork.factory.models import AskRow
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent
 from cowork.factory.write_path import read_transaction
+from cowork.harnesses.anton_harness.settings import anton_write_approval
 from tests.factory import both_ways_auto
 from tests.factory.both_ways_auto import (
     ASKER_PATHS,
@@ -54,6 +70,7 @@ from tests.factory.both_ways_auto import (
     QUESTION,
     SPECS,
     START_PATHS,
+    TREE,
     WRONG_ANSWERS,
     AskAfter,
     AutoCell,
@@ -62,18 +79,22 @@ from tests.factory.both_ways_auto import (
     Bench,
     BenchParts,
     Opener,
+    SendResult,
     Setting,
     StartPath,
     Variant,
     auto_log,
     cell_id,
+    fixture_name,
     plant,
     run_group,
     set_mode,
+    tree_mismatches,
 )
 from tests.factory.test_launch_go import OWNER
 from tests.factory.test_session_end import Store, open_ask
 from tests.factory.test_start_box import START
+from tests.factory.test_worktrees import git
 
 # The fixtures each group's bench runs on.
 api = both_ways_auto.api
@@ -89,8 +110,12 @@ def _no_thread_dump_mid_group():
     faulthandler.cancel_dump_traceback_later()
     yield
 
-BASE_COMMIT = "8b6d0611e733fadcf02c4d06002f798f71507e33"
-FIXTURE = Path(__file__).parent / "fixtures" / "auto_both_ways_8b6d0611e.json"
+BASE_COMMIT = "8e0f4546741c586360b25a39966f0cd67d808bb2"
+FIXTURE = Path(__file__).parent / "fixtures" / fixture_name(BASE_COMMIT)
+TABLE_VAR = "AUTO_BOTH_WAYS_TABLE"
+#: The folders whose files make the table: the cowork package the cells measure, and the tests that run them, hold
+#: their bars and keep the base's fixture.
+TABLE_TREE = ("cowork", "tests")
 
 #: The paths an agent runs on MindsHub on: Claude · MindsHub, Codex · MindsHub and Anton.
 ON_MINDSHUB = {"claude_mindshub", "codex_engine", "anton"}
@@ -102,10 +127,10 @@ HANDOFF_STARTS: dict[Opener, FlowAgent] = {
     "auto_sign_off_opens_review": "review", "routed_proposal": "review",
 }
 #: The kinds whose ask the Inbox never shows, so the window never sends Auto an answer for one: a tray send's reopen
-#: go shows on its Sent row alone (``snapshot.read_factory_state``). The kind came after the base, which holds no
-#: outcome for it, so ``test_auto_never_answers_a_reopen_go`` holds Auto's bar for it at the head.
+#: go shows on its Sent row alone (``snapshot.read_factory_state``). No cell opens one, so neither column holds an
+#: outcome for it, and ``test_auto_never_answers_a_reopen_go`` holds Auto's bar for it at the head.
 INBOX_LESS_KINDS = {"writer_reopen"}
-#: The lines Auto wrote while the opener set its ask up: Auto's own Sign off of Build, at the head.
+#: The lines Auto wrote while the opener set its ask up: Auto's own Sign off of Build.
 SETUP_LOG: dict[Opener, list[str]] = {"auto_sign_off_opens_review": ["Signed off Build's work."]}
 
 
@@ -138,12 +163,14 @@ ENGINE_HOLDS: set[Setting] = {"engine_skips", "engine_workspace"}
 READ_ONLY: set[FlowAgent] = {"start_work", "answer", "pr_review", "coordinator"}
 #: The restart ``restart_plan_hook``'s plan suggests: effort max, Ultracode off, against Build's running effort.
 SUGGESTED_RESTART = {"effort": "max", "ultracode": False}
-#: The words each next agent's path takes in Auto's line: its harness, and Claude's model.
+#: The words each next agent's path takes in Auto's line: its harness, and Claude's model, which the log shows as a
+#: code span, as it shows each value an agent or the person wrote.
 START_LABELS: dict[StartPath, str] = {
-    "claude_mindshub": "Claude · MindsHub, claude-opus-5-5", "codex_engine": "Codex · MindsHub", "anton": "Anton",
+    "claude_mindshub": "Claude · MindsHub, `claude-opus-5-5`", "codex_engine": "Codex · MindsHub", "anton": "Anton",
 }
-#: The writers, which an Anton start needs write approval holding every write for.
-WRITERS: set[FlowAgent] = {"build", "debug", "review"}
+#: The Anton settings under which Anton's write approval holds every write: on, with ``all`` unchecked writes
+#: held. ``anton_own_key`` keeps that approval and moves only the key.
+ANTON_HOLDS_EVERY_WRITE: set[Setting] = {"anton_write_all", "anton_own_key"}
 
 
 class Expected(BaseModel):
@@ -172,13 +199,13 @@ def _label(agent: FlowAgent) -> str:
 def _start(cell: AutoCell) -> Expected | None:
     """Start, when the next agent runs on MindsHub on both the picks the ask opened on and the person's own picks,
     and no setting would leave it unwatched: a hosted Claude setting that skips asks or can't be read, or a Codex ·
-    MindsHub Project mode that skips asks for an agent that writes code. An Anton writer starts only while Anton's
-    write approval holds every write (on, with ``all`` unchecked writes held)."""
+    MindsHub Project mode that skips asks for an agent that writes code. Any Anton agent, a writer or not, starts
+    only while Anton's write approval holds every write, since every Anton agent can run a cell that writes."""
     agent = HANDOFF_STARTS[cell.opener]
     if not (_start_runs_on_mindshub(cell.next_path, cell.setting)
             and _start_runs_on_mindshub(cell.prefill, cell.setting)):
         return None
-    if cell.next_path == "anton" and agent in WRITERS and cell.setting not in ("anton_write_all", "anton_own_key"):
+    if cell.next_path == "anton" and cell.setting not in ANTON_HOLDS_EVERY_WRITE:
         return None
     if cell.next_path == "claude_mindshub" and cell.setting in CLAUDE_HOLDS:
         return None
@@ -195,13 +222,23 @@ def _start(cell: AutoCell) -> Expected | None:
                     engine_mode=engine_mode)
 
 
+def _plan_line(cell: AutoCell, agent: str) -> str:
+    """Auto's line for a plan it approved with no restart, naming the effort the build goes on at, the high effort
+    every asker runs at, and on Claude Code, the one harness that takes Ultracode, its Ultracode, off."""
+    assert cell.asker is not None
+    ultracode = " with Ultracode off" if HARNESS_OF[cell.asker][0] == "claude_code" else ""
+    return f"Approved {agent}'s plan, for a build at high effort{ultracode}."
+
+
 def auto_answers(cell: AutoCell) -> Expected | None:
     """What Auto gives the cell's ask, or None when the ask waits on the user. A wrong answer marked ``by_auto``
     changes only what the window sends, so its cell expects Auto's own answer here."""
-    # Auto answers only on a work item in Auto, for an ask that opened after the item's mode last changed, only
-    # when the agent that asks runs on MindsHub by its newest launch, and for a question, a plan or a sign-off only
-    # when the asker is the work item's current agent.
-    if cell.mode != "auto" or cell.asker not in ON_MINDSHUB or cell.variant in ("relaunched_own", "earlier_agent"):
+    # Auto answers only on a work item in Auto, for an ask that first opened after the item's mode last changed,
+    # only when the agent that asks runs on MindsHub by its newest launch, and for a question, a plan or a sign-off
+    # only when the asker is the work item's current agent. An ask behind an older ask of its agent waits until
+    # that ask closes, since the broker answers it only then.
+    if (cell.mode != "auto" or cell.asker not in ON_MINDSHUB
+            or cell.variant in ("relaunched_own", "earlier_agent", "behind_older_ask")):
         return None
     if cell.asker == "anton" and cell.setting == "anton_own_key":
         return None
@@ -215,19 +252,99 @@ def auto_answers(cell: AutoCell) -> Expected | None:
             # Auto restarts an agent for its plan's suggestion once.
             return Expected(decision="plan_accepted", restart=SUGGESTED_RESTART,
                             line=f"Approved {agent}'s plan, for a build at max effort with Ultracode off.")
-        return Expected(decision="plan_accepted", line=f"Approved {agent}'s plan as written.")
+        return Expected(decision="plan_accepted", line=_plan_line(cell, agent))
     if cell.opener in CODEX_PLANS:
         # A Codex · MindsHub writer's plan waits when its go runs the task in a mode that skips asks.
         if cell.opener != "split_build_plan" and cell.asker != "codex_engine":
             return None
         if cell.asker == "codex_engine" and cell.setting in ENGINE_HOLDS:
             return None
-        return Expected(decision="approve_review_edits",
-                        line=f"Approved {_label(CODEX_PLAN_AGENTS[cell.opener])}'s plan as written.")
+        return Expected(decision="approve_review_edits", line=_plan_line(cell, _label(CODEX_PLAN_AGENTS[cell.opener])))
     if cell.opener == "ask_user_suggested":
+        # The question and its option go into the line as code spans.
         return Expected(decision="answer", option=OPTIONS[1], line=(
-            f'Answered Plan\'s question "{QUESTION}" with its suggested option, "{OPTIONS[1]}".'))
+            f'Answered Plan\'s question "`{QUESTION}`" with its suggested option, "`{OPTIONS[1]}`".'))
     return None
+
+
+#: What an outcome says Auto did, beside the click: whether the snapshot served the card and the answer it offered,
+#: the send marked ``by_auto`` and the ask, the go and the branch it left, the go check once back in Manual, and the
+#: Auto decision log.
+AUTO_SIDE = {"carded", "offered", "auto", "go_pick", "branch", "launch", "log"}
+
+
+class Reason(BaseModel):
+    """Why Auto's side of a cell changed from the base, and the fields of Auto's side (``AUTO_SIDE``) that the
+    change may move. A move of any other field is no part of it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    why: str
+    may_change: frozenset[str]
+
+
+#: Why Auto's side of a cell changed from the base, one reason per change the head makes.
+ANY_ANTON_AGENT = Reason(may_change=AUTO_SIDE, why=(
+    "Auto starts any Anton agent only while Anton's write approval holds every write, since every Anton agent can "
+    "run a cell that writes. The base started an Anton agent that writes no code, such as Answer, under any write "
+    "approval."
+))
+CODE_SPANS = Reason(may_change={"log"}, why=(
+    "Auto's log shows each value an agent or the person wrote, such as Claude's model, a question and its option, "
+    "as a code span. The base wrote it as text with its Markdown punctuation escaped."
+))
+PLAN_BUILD = Reason(may_change={"log"}, why=(
+    "Auto's line for a plan it approved with no restart names the effort the build goes on at, and on Claude Code "
+    "its Ultracode, from the agent's running process or its launch. The base wrote \"as written\" for each such plan."
+))
+QUEUED = Reason(may_change={"offered"}, why=(
+    "The snapshot offers no Auto answer for an ask behind an older ask of its agent, since the broker refuses every "
+    "answer to it until that ask closes. The base offered one, which the broker refused."
+))
+EDITED_WHILE_WAITING = Reason(may_change=AUTO_SIDE, why=(
+    "Auto starts the agent of a next-agent ask that the person's change of the work item's repositories opened "
+    "again, on the picks it opened on again. The base left every ask opened again to the person."
+))
+ASKED_AGAIN = Reason(may_change=AUTO_SIDE, why=(
+    "A question asked again after Cowork restarted is Auto's only when the question first opened in Auto. The base "
+    "answered the retry of a question that was open when the person switched to Auto."
+))
+REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN)
+
+
+def _base_started_anton(cell: AutoCell) -> bool:
+    """Whether the base started the cell's next agent on Anton where the head waits: an agent that writes no code,
+    under write approval that doesn't hold every write, which Auto would start were it held."""
+    if (cell.next_path != "anton" or cell.opener not in HANDOFF_STARTS or HANDOFF_STARTS[cell.opener] in WRITERS
+            or cell.setting in ANTON_HOLDS_EVERY_WRITE):
+        return False
+    return auto_answers(cell.model_copy(update={"setting": "anton_write_all"})) is not None
+
+
+def why_changed(cell: AutoCell) -> Reason | None:
+    """Why Auto's side of the cell (``AUTO_SIDE``) differs from the base's, or None where it is the same."""
+    if cell.variant == "behind_older_ask":
+        return QUEUED
+    if cell.variant == "edited_while_waiting":
+        return EDITED_WHILE_WAITING
+    if cell.variant == "asked_again_after_restart" and cell.mode == "auto_after":
+        return ASKED_AGAIN
+    if _base_started_anton(cell):
+        return ANY_ANTON_AGENT
+    expected = auto_answers(cell)
+    if expected is None or _wrong_send(cell):
+        return None
+    if (expected.decision == "start" and cell.next_path == "claude_mindshub") or expected.decision == "answer":
+        return CODE_SPANS
+    if expected.decision in ("plan_accepted", "approve_review_edits") and expected.restart is None:
+        return PLAN_BUILD
+    return None
+
+
+def _why(cell: AutoCell) -> str:
+    """The table's words for why the cell's Auto side changed."""
+    reason = why_changed(cell)
+    return reason.why if reason is not None else "UNEXPLAINED"
 
 
 def _fixture() -> dict[AutoCell, AutoOutcome]:
@@ -284,16 +401,29 @@ def _left_open(head: AutoOutcome, refusal: tuple[int | None, str | None], bar: s
     return []
 
 
-def _click_misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
-    """Bar (a). Its one intended difference: a Start on Anton, which the base's Start doesn't take
-    (``StartHarness``), is the person's to click at the head, and records their go."""
-    assert head.click is not None and base.click is not None
-    if head.cell.next_path != "anton":
-        return [] if head.click == base.click else [f"(a) click {base.click} at the base, {head.click} at the head"]
-    clicked = head.click.ask
-    if (_accepted(base.click.status) or not _accepted(head.click.status) or clicked is None
-            or (clicked.decision, clicked.go_by, clicked.answered_in) != ("start", "click", "inbox")):
-        return [f"(a) Anton's Start: {base.click} at the base, {head.click} at the head"]
+def _auto_side(outcome: AutoOutcome) -> dict:
+    return outcome.model_dump(include=AUTO_SIDE)
+
+
+def _changed_fields(head: AutoOutcome, base: AutoOutcome) -> set[str]:
+    """The fields of Auto's side (``AUTO_SIDE``) in which ``head`` differs from ``base``."""
+    head_side, base_side = _auto_side(head), _auto_side(base)
+    return {name for name in AUTO_SIDE if head_side[name] != base_side[name]}
+
+
+def _explained(head: AutoOutcome, base: AutoOutcome) -> list[str]:
+    """Bar (b): Auto's side changed from the base exactly where ``why_changed`` names a reason, and only in the
+    fields that reason may change."""
+    reason = why_changed(head.cell)
+    changed = _changed_fields(head, base)
+    sides = f"{_auto_side(base)} at the base, {_auto_side(head)} at the head"
+    if reason is None:
+        return [f"(b) Auto's side changed in {sorted(changed)} with no reason named: {sides}"] if changed else []
+    if not changed:
+        return [f"(b) Auto's side is as it was at the base, where this change was named: {reason.why}"]
+    if beyond := changed - reason.may_change:
+        return [f"(b) Auto's side changed in {sorted(beyond)}, which this reason doesn't change: {reason.why} "
+                f"{sides}"]
     return []
 
 
@@ -302,10 +432,10 @@ def _misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
     misses: list[str] = []
     if head.kind != SPECS[head.cell.opener].kind or base.kind != SPECS[base.cell.opener].kind:
         return [f"opened {base.kind} at the base and {head.kind} at the head"]
-    assert head.click is not None and head.auto is not None and base.click is not None and base.auto is not None
-    misses += _click_misses(head, base)
-    if _accepted(base.auto.status) or base.auto.ask != OPEN or base.log or base.offered is not None:
-        misses.append(f"(b) by_auto at the base: {base.auto}, log {base.log}")
+    assert head.click is not None and head.auto is not None and base.click is not None
+    if head.click != base.click:
+        misses.append(f"(a) click {base.click} at the base, {head.click} at the head")
+    misses += _explained(head, base)
     expected = auto_answers(head.cell)
     if _wrong_send(head.cell) and expected is not None:
         offer = {"decision": expected.decision, "restart": expected.restart, "option": expected.option}
@@ -323,6 +453,10 @@ def _misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
     if head.cell.variant == "earlier_agent" and head.cell.opener in AUTO_SIGN_OFFS:
         # The sign-off route refuses every answer to a sign-off whose agent is no longer the current one
         # (``go_changed``), a click's too, before it reads the mark.
+        declined = "as_click"
+    if head.cell.variant == "behind_older_ask":
+        # The broker refuses every answer to an ask behind an older ask of its agent (``older_ask_open``), a
+        # click's too, before Auto's check.
         declined = "as_click"
     refusal = (head.click.status, head.click.reason) if declined == "as_click" else declined
     if not head.carded or head.offered is not None:
@@ -346,8 +480,98 @@ def test_cells_cover_every_kind_path_mode_setting_and_variant():
     assert decisions == {None, "start", "sign_off", "plan_accepted", "approve_review_edits", "answer"}
 
 
+def test_each_reason_names_a_cell():
+    """Each change the head makes from the base names a cell, so a reason no cell shows is gone."""
+    assert {why_changed(cell) for cell in CELLS} == {None, *REASONS}
+
+
+def test_a_reason_explains_only_the_fields_it_changes():
+    """A named change passes bar (b) only in the fields its reason may change: a reason that changes the log's
+    words alone explains no move of the go."""
+    cell = AutoCell(opener="hand_off_review", asker="claude_mindshub", next_path="claude_mindshub",
+                    prefill="claude_mindshub", mode="auto")
+    assert why_changed(cell) == CODE_SPANS
+    base = AutoOutcome(cell=cell, kind="next_agent", go_pick={"harness": "claude_code"}, log=["Started at the base."])
+    head = base.model_copy(update={"log": ["Started at the head."]})
+    assert _explained(head, base) == []
+    assert _explained(base, base) != []
+    assert _explained(head.model_copy(update={"go_pick": {"harness": "codex_engine"}}), base) != []
+
+
 def test_fixture_holds_every_cell():
     assert set(_fixture()) == set(CELLS)
+
+
+def test_a_capture_measures_only_the_commit_it_names(tmp_path, monkeypatch):
+    """The capture's check finds each file of the tree's cowork package that isn't the named commit's, a changed
+    file and a Python file the commit doesn't hold, and reads the commit from the tree's own repository even where
+    the environment points git at another. The table's check covers the tree's tests too."""
+    tree = tmp_path / "tree"
+    (tree / "cowork").mkdir(parents=True)
+    git(tree, "init", "-q")
+    (tree / "cowork" / "auto_mode.py").write_text("ANSWERS = True\n", encoding="utf-8")
+    (tree / "README.md").write_text("one\n", encoding="utf-8")
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", "one")
+    commit = git(tree, "rev-parse", "HEAD")
+    other = tmp_path / "other"
+    other.mkdir()
+    git(other, "init", "-q")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    assert tree_mismatches(root=tree, commit=commit) == []
+    # The capture measures the cowork package alone.
+    (tree / "README.md").write_text("two\n", encoding="utf-8")
+    assert tree_mismatches(root=tree, commit=commit) == []
+    (tree / "cowork" / "auto_mode.py").write_text("ANSWERS = False\n", encoding="utf-8")
+    (tree / "cowork" / "extra.py").write_text("", encoding="utf-8")
+    assert tree_mismatches(root=tree, commit=commit) == ["cowork/auto_mode.py", "cowork/extra.py"]
+    # The table measures the tests too.
+    (tree / "tests").mkdir()
+    (tree / "tests" / "helper.py").write_text("", encoding="utf-8")
+    assert tree_mismatches(root=tree, commit=commit) == ["cowork/auto_mode.py", "cowork/extra.py"]
+    assert tree_mismatches(root=tree, commit=commit, paths=TABLE_TREE) == [
+        "cowork/auto_mode.py", "cowork/extra.py", "tests/helper.py",
+    ]
+
+
+def test_the_bench_reads_no_env_file_for_antons_write_approval(bench_parts, monkeypatch, tmp_path):
+    """The bench's ``none`` reads Anton's own default for write approval, off, whatever .env file the machine that
+    runs the cells holds."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("ANTON_WRITE_APPROVAL=true\n", encoding="utf-8")
+    approval = anton_write_approval()
+    assert approval is not None and approval.on is False
+
+
+async def test_a_suggestion_onto_anton_reaches_the_card_through_step_done_alone(
+    api, bench_parts: BenchParts, monkeypatch,
+):
+    """A cell that suggests Anton keeps the proposal ``step_done`` opened. With "Suggest each agent's picks" off,
+    the hand-off drops the suggestion, so the card opens on the person's own picks, and Auto starts Review on
+    Claude · MindsHub where the suggestion would have left it waiting on Anton's write approval."""
+    # The window's settings routes write the store the Factory reads, as one database is outside tests.
+    monkeypatch.setattr(db_session.settings.database, "uri", bench_parts.home.db_uri)
+    cell = AutoCell(opener="hand_off_review", asker="claude_mindshub", next_path="anton", prefill="claude_mindshub",
+                    mode="auto", setting="anton_write_off")
+    async with api as client:
+        dropped = await client.put(FACTORY_WORK_SETTINGS_PATH, headers=START,
+                                   json={"suggest_picks": False, "new_work_item_mode": "manual"})
+        assert dropped.status_code == 200, dropped.text
+        outcome, = await run_group(client, bench_parts, [cell])
+    assert (outcome.offered or {}).get("decision") == "start", outcome
+    assert (outcome.go_pick or {}).get("harness") == "claude_code", outcome
+
+
+class Row(BaseModel):
+    """One cell's outcome at the base and at the head."""
+
+    model_config = ConfigDict(frozen=True)
+
+    base: AutoOutcome
+    head: AutoOutcome
+
+
+ROWS: list[Row] = []
 
 
 # The largest group runs about 70 seconds under coverage on a fast machine, past the 180-second default on CI.
@@ -357,9 +581,123 @@ async def test_auto_both_ways(api, bench_parts: BenchParts, group: Opener):
     base = _fixture()
     async with api as client:
         outcomes = await run_group(client, bench_parts, CELL_GROUPS[group])
+    ROWS.extend(Row(base=base[outcome.cell], head=outcome) for outcome in outcomes)
     misses = {cell_id(outcome.cell): found for outcome in outcomes
               if (found := _misses(outcome, base[outcome.cell]))}
     assert not misses, "\n".join(f"{cell}: {'; '.join(found)}" for cell, found in misses.items())
+
+
+def _per_100(*, count: int, of: int) -> str:
+    return f"{100 * count / of:.1f}" if of else "-"
+
+
+def _auto_words(outcome: AutoOutcome) -> str:
+    """Auto's side of one outcome for the table: what the snapshot offered, what the send marked ``by_auto`` got,
+    and the log's newest line."""
+    if outcome.auto is None:
+        return "opened no ask"
+    offered = (outcome.offered or {}).get("decision") or "nothing"
+    sent = f"{outcome.auto.status} {outcome.auto.reason or ''}".strip()
+    newest = outcome.log[0] if outcome.log else "no line"
+    return f"offered {offered}; sent {sent}; log: {newest}".replace("|", "\\|")
+
+
+def _auto_answered(outcome: AutoOutcome) -> bool:
+    return outcome.auto is not None and _accepted(outcome.auto.status)
+
+
+def _table(*, rows: list[Row], head: str) -> str:
+    """The pull request's table: the counts per 100 cells, each changed cell with its reason, and every cell."""
+    order = {cell: index for index, cell in enumerate(CELLS)}
+    rows = sorted(rows, key=lambda row: order[row.head.cell])
+    total = len(rows)
+    answered_base = sum(_auto_answered(row.base) for row in rows)
+    answered_head = sum(_auto_answered(row.head) for row in rows)
+    # Both ways: the cells the head holds that the base answered, and the cells it answers that the base held.
+    newly_held = sum(_auto_answered(row.base) and not _auto_answered(row.head) for row in rows)
+    newly_answered = sum(_auto_answered(row.head) and not _auto_answered(row.base) for row in rows)
+    changed = [row for row in rows if _changed_fields(row.head, row.base)]
+    by_reason = Counter(_why(row.head.cell) for row in changed)
+    missed = sum(bool(_misses(row.head, row.base)) for row in rows)
+    lines = [
+        "# Auto, both ways",
+        "",
+        f"TLDR; Over {total} cells, Auto answers {answered_base} at the base ({BASE_COMMIT[:9]}) and "
+        f"{answered_head} at the head ({head[:9]}): the head holds {newly_held} cells the base answered and answers "
+        f"{newly_answered} cells the base held. Auto's side changes in {len(changed)} cells, "
+        f"{by_reason['UNEXPLAINED']} of them with no reason, and {missed} cells miss their bar at the head.",
+        "",
+        "tests/factory/test_auto_both_ways.py wrote this table from real runs through the routes the window calls. "
+        f"The base column is the fixture tests/factory/fixtures/{FIXTURE.name}, which tests/factory/both_ways_auto.py "
+        f"captured in a worktree of {BASE_COMMIT[:9]}. No measured rates exist for these asks, so every cell weighs "
+        "the same, and each count per 100 counts cells, not asks in use.",
+        "",
+        "## Counts",
+        "",
+        f"| | Base {BASE_COMMIT[:9]} | Head {head[:9]} |",
+        "|---|---|---|",
+        f"| Cells | {total} | {total} |",
+        f"| Auto answers | {answered_base} | {answered_head} |",
+        f"| Auto answers per 100 cells | {_per_100(count=answered_base, of=total)} | "
+        f"{_per_100(count=answered_head, of=total)} |",
+        f"| Cells the base answered that the head holds | | {newly_held} |",
+        f"| Cells the base answered that the head holds, per 100 cells | | {_per_100(count=newly_held, of=total)} |",
+        f"| Cells the base held that the head answers | | {newly_answered} |",
+        f"| Cells the base held that the head answers, per 100 cells | | "
+        f"{_per_100(count=newly_answered, of=total)} |",
+        f"| Cells whose Auto side changed | | {len(changed)} |",
+        f"| Changed cells per 100 cells | | {_per_100(count=len(changed), of=total)} |",
+        f"| Cells that miss their bar | | {missed} |",
+        "",
+        "## Changes by reason",
+        "",
+        "| Reason | Cells | Per 100 cells |",
+        "|---|---|---|",
+        *(f"| {reason} | {count} | {_per_100(count=count, of=total)} |" for reason, count in by_reason.most_common()),
+        "",
+        "## Changed cells",
+        "",
+        "| Cell | Base | Head | Why |",
+        "|---|---|---|---|",
+        *(f"| {cell_id(row.head.cell)} | {_auto_words(row.base)} | {_auto_words(row.head)} | "
+          f"{_why(row.head.cell)} |" for row in changed),
+        "",
+        "## Every cell",
+        "",
+        "| Cell | Base | Head |",
+        "|---|---|---|",
+        *(f"| {cell_id(row.head.cell)} | {_auto_words(row.base)} | {_auto_words(row.head)} |" for row in rows),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def test_the_table_counts_both_ways():
+    """The table counts the cells the head holds that the base answered apart from the cells it answers that the
+    base held, so a move one way never hides a move the other way."""
+    accepted, declined = SendResult(status=200), SendResult(status=409, reason="auto_declined")
+    held, answered = CELLS[0], CELLS[1]
+    rows = [
+        Row(base=AutoOutcome(cell=held, kind=None, auto=accepted),
+            head=AutoOutcome(cell=held, kind=None, auto=declined)),
+        Row(base=AutoOutcome(cell=answered, kind=None, auto=declined),
+            head=AutoOutcome(cell=answered, kind=None, auto=accepted)),
+    ]
+    table = _table(rows=rows, head="0" * 40)
+    assert "| Cells the base answered that the head holds | | 1 |" in table
+    assert "| Cells the base held that the head answers | | 1 |" in table
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _write_table():
+    """Write the table once every group ran, naming the head by the commit its tree holds exactly. Nothing is
+    written when a group was left out, or when the tree's cowork package or tests hold a change its checked-out
+    commit doesn't (``TABLE_TREE``)."""
+    yield
+    if (path := os.environ.get(TABLE_VAR)) and len(ROWS) == len(CELLS):
+        head = checkout_commit(folder=TREE)
+        mismatches = tree_mismatches(root=TREE, commit=head, paths=TABLE_TREE)
+        assert not mismatches, f"{TREE} doesn't run {head}'s code, so the table names no commit: {mismatches[:20]}"
+        Path(path).write_text(_table(rows=ROWS, head=head), encoding="utf-8")
 
 
 async def test_auto_never_answers_a_reopen_go(api, bench_parts: BenchParts):
@@ -386,4 +724,5 @@ async def test_auto_never_answers_a_reopen_go(api, bench_parts: BenchParts):
     with read_transaction(db_uri=bench.db_uri) as db:
         row = db.get(AskRow, ask_id)
         assert (row.state, row.go_by, row.go_recorded_at) == ("open", None, None)
+        assert auto_answer(session=db, row=row) is None
     assert auto_log(bench, agent.item_id) == []

@@ -175,6 +175,7 @@ from cowork.factory.start import (
     store_schema,
 )
 from cowork.factory.send_records import close_send_records_at_records_delete
+from cowork.factory.store_folders import store_folders
 from cowork.factory.tray_joins import close_sends_at_records_delete
 from cowork.factory.write_path import (
     ScrubFailed,
@@ -977,35 +978,21 @@ def _account_stores(*, root: Path) -> list[Path]:
     The account root may be a link, since ``COWORK_HOME`` names it
     (``OtherStore.account_root``). A link, or a junction on Windows, in its
     ``ORGS_FOLDER`` is never followed, nor that folder itself if it is one: a
-    store there is a real folder of the account. An ``ORGS_FOLDER`` that can't be
-    listed skips only the stores in it, and an entry that can't be checked
-    skips only that entry. Each logs ``factory_records_marker_failed`` with
-    its error's class, and the account root's own store is always listed.
+    store there is a real folder of the account (``store_folders``, which the
+    overlap checks' listing of the other stores shares). An ``ORGS_FOLDER``
+    that can't be listed skips only the stores in it, and an entry that can't
+    be checked skips only that entry. Each logs ``factory_records_marker_failed``
+    with its error's class, and the account root's own store is always listed.
     """
-    stores = [root]
-    orgs = root / ORGS_FOLDER
-    try:
-        if orgs.is_symlink() or orgs.is_junction() or not orgs.is_dir():
-            return stores
-        entries = sorted(orgs.iterdir())
-    except OSError as error:
-        _log_unlisted_store(error=error, store_folder=ORGS_FOLDER)
-        return stores
-    for entry in entries:
-        try:
-            if not entry.is_symlink() and not entry.is_junction() and entry.is_dir():
-                stores.append(entry)
-        except OSError as error:
-            _log_unlisted_store(error=error, store_folder=_store_folder(folder=entry, account_root=False))
-    return stores
 
+    def unlisted(error: OSError, folder: Path) -> None:
+        logger.error(
+            "An account folder could not be listed; the markers of the stores it holds stay for a later start",
+            extra={"event": "factory_records_marker_failed", "error_class": type(error).__name__,
+                   "store_folder": folder.relative_to(root).as_posix()},
+        )
 
-def _log_unlisted_store(*, error: OSError, store_folder: str) -> None:
-    logger.error(
-        "An account folder could not be listed; the markers of the stores it holds stay for a later start",
-        extra={"event": "factory_records_marker_failed", "error_class": type(error).__name__,
-               "store_folder": store_folder},
-    )
+    return [root, *store_folders(folder=root / ORGS_FOLDER, unlisted=unlisted)]
 
 
 def _apply_store_marker(*, other_store: OtherStore, scripts: LineageScripts | None = None) -> None:

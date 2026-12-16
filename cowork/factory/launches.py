@@ -28,7 +28,7 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -107,6 +107,7 @@ from cowork.factory.library import (
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.notifier import notifier_for
+from cowork.factory.other_stores import other_stores_library_folders
 from cowork.factory.otlp_store import skill_switches
 from cowork.factory.project_extra_folders import go_extra_folders
 from cowork.factory.records import launch_pick
@@ -199,15 +200,16 @@ def launch_memory(*, db_uri: str, ask_id: str) -> str:
     return FactoryLaunchMemory().compose(project_path=project_path, repositories=tiers)
 
 
-def go_memory_folder(*, db_uri: str, ask_id: str) -> str | None:
+def go_memory_folder(*, db_uri: str, ask_id: str, library_folders: Sequence[Path]) -> str | None:
     """The Claude Code memory folder a go on ``ask_id`` takes (``effective_memory_folder``), read and checked before
-    the go's write, since the check reads the disk. None for an unknown ask, whose go the go check refuses."""
+    the go's write, since the check reads the disk. ``library_folders`` are the ones the go answers. None for an
+    unknown ask, whose go the go check refuses."""
     with read_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if row is None:
             return None
         owner, project_id = row.user_id, row.project_id
-    return effective_memory_folder(db_uri=db_uri, owner=owner, project_id=project_id)
+    return effective_memory_folder(db_uri=db_uri, owner=owner, project_id=project_id, library_folders=library_folders)
 
 
 def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
@@ -544,18 +546,21 @@ class _Recommended(TypedDict):
 
 def _recommended(*, proposal: Proposal | None) -> _Recommended:
     """What the start's proposal recommended, for the launch's ``LaunchPick``: the picks an agent's hand-off
-    suggested (``Proposal.suggested_by``), or a coordinator's ``session_propose`` suggestion. None of each when
-    the proposal holds no suggestion, as it does while "Suggest each agent's picks" is off. A ``session_propose`` card
-    starts on Claude Code alone and never applies its suggested harness, so that harness doesn't decide ``took``."""
-    if proposal is None or all(value is None for value in (
-        proposal.recommended_harness, proposal.recommended_model, proposal.recommended_effort,
-        proposal.recommended_ultracode,
-    )):
+    suggested, which its card showed beside the agent's name (``Proposal.suggested_by``), or the coordinator's
+    suggestion that the Start box or Plan's card opened on, which the Start box's own proposal keeps at the click
+    (``start_box._record_suggestion``). None of each when the proposal holds no suggestion, as for a hand-off or a
+    Start while "Suggest each agent's picks" is off. A coordinator's ``session_propose`` stores its ``recommended_*``
+    fields with no ``suggested_by``, and its card shows none of them, so its start records no recommendation."""
+    if proposal is None or (proposal.suggested_by is None and proposal.proposed_by_session_id is not None) or all(
+        value is None for value in (
+            proposal.recommended_harness, proposal.recommended_model, proposal.recommended_effort,
+            proposal.recommended_ultracode,
+        )
+    ):
         return _Recommended(recommended=None, recommended_ultracode=None, recommended_harness=None, agent_suggested=False)
     return _Recommended(
         recommended=SuggestedModelEffort(model=proposal.recommended_model, effort=proposal.recommended_effort),
-        recommended_ultracode=proposal.recommended_ultracode,
-        recommended_harness=proposal.recommended_harness if proposal.proposed_by_session_id is None else None,
+        recommended_ultracode=proposal.recommended_ultracode, recommended_harness=proposal.recommended_harness,
         agent_suggested=proposal.suggested_by is not None,
     )
 
@@ -734,11 +739,12 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
     """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
     then: a go whose Code Project's permission mode changed, a go Auto recorded for a work item that went back to
     Manual, and a go Auto recorded whose agent would no longer run on MindsHub or would no longer ask before it
-    writes. Each is read again here, in the write."""
+    writes. A go whose work item is gone or closed (``go_item_closed``) gets no card, as in ``fail_launch``, since
+    no go on that work item can start. Each is read again here, in the write."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
-                or row.go_pick is None or row.launch_session_id is not None):
+                or row.go_pick is None or row.launch_session_id is not None or go_item_closed(session=db, row=row)):
             return
         pick = GoPick.model_validate(row.go_pick)
         if _auto_go_left_auto(session=db, row=row):
@@ -793,6 +799,10 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # record_go refuses such a go; this refuses any other way one was stored.
     if row.go_by not in ("click", "auto"):
         raise GoRefused(status_code=409, detail="go_invalid_origin")
+    # Auto's go on a work item that closed starts nothing, whatever else changed since Auto recorded it, so it
+    # closes with its ask (``drop_closed_auto_go``) before the rechecks below can open its card again.
+    if row.go_by == "auto" and go_item_closed(session=session, row=row):
+        raise GoWorkItemClosed(row.opened_seq)
     # record_go refuses Auto's go on the user's own sign-in. Anton's provider and write approval are settings that
     # can change after the go, so Auto's go is read again here. One whose harness now runs on the person's own
     # sign-in or key, or whose agent would now write without asking, opens its card again
@@ -898,7 +908,7 @@ def go_write_in_transaction(
 
     ``auto_memory_directory`` is the Claude Code memory folder the caller read and checked before the write
     (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none.
-    ``library_folders`` are every saved Library folder on this desktop, which the caller read before the write
+    ``library_folders`` are every saved Library folder of this build's stores, which the caller read before the write
     (``standards.desktop_library_folders``); a Codex engine session's caller and an Anton agent's pass none."""
     row, pick, work_item = approved_launch(session=session, request=request)
     proposal = proposal_of(row=row)
@@ -1113,9 +1123,11 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
     notice.
 
     Prepare the shim, the memory, Claude Code's memory folder, the
-    Project's extra folders and every saved Library folder on this desktop
-    first, outside the writer lock, since the folders' checks read the disk
-    and the Library folders come from every store. A listed folder that
+    Project's extra folders and every saved Library folder of this build's
+    stores first, outside the writer lock, since the folders' checks read the
+    disk and the Library folders come from every store. One read of the other
+    stores' Library folders serves the memory folder's check, the extra
+    folders' check and the answer. A listed folder that
     fails its check raises ``ExtraFolderUnavailable`` before any write, and
     a memory folder Cowork now refuses answers None. Reading the approved
     bundle inside the transaction keeps a failed plugin read from consuming
@@ -1129,12 +1141,16 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
     except OSError:
         raise GoRefused(status_code=409, detail="mcp_shim_unavailable") from None
     memory_md = launch_memory(db_uri=db_uri, ask_id=request.ask_id)
+    # One read of the other stores' Library folders serves the memory folder's check, the extra folders' check and the
+    # answer, so each other store is opened once and all three use one list.
+    others = other_stores_library_folders(db_uri=db_uri)
+    library_folders = desktop_library_folders(db_uri=db_uri, others=others)
     # The go check refuses a request whose harness isn't its go's pick, so only a Claude Code request needs the folder.
     auto_memory_directory = (
-        go_memory_folder(db_uri=db_uri, ask_id=request.ask_id) if request.harness == "claude_code" else None
+        go_memory_folder(db_uri=db_uri, ask_id=request.ask_id, library_folders=library_folders)
+        if request.harness == "claude_code" else None
     )
-    extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id)
-    library_folders = [str(folder) for folder in desktop_library_folders(db_uri=db_uri)]
+    extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id, others=others)
     released_asks: list[str] = []
     written: GoWrite | None = None
 
@@ -1144,8 +1160,8 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
             with write_transaction(db_uri=db_uri) as db:
                 written = go_write_in_transaction(
                     session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
-                    library_folders=library_folders, auto_memory_directory=auto_memory_directory,
-                    released_asks=released_asks, rollback=rollback,
+                    library_folders=[str(folder) for folder in library_folders],
+                    auto_memory_directory=auto_memory_directory, released_asks=released_asks, rollback=rollback,
                 )
                 if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                     raise GoRefused(status_code=503, detail="go_check_late")

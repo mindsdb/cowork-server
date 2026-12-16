@@ -212,6 +212,7 @@ def test_the_mirrored_tray_values():
     assert contract.FACTORY_TRAY_PREVIEW_PATH == "/api/v1/factory/library/tray/preview"
     assert contract.TRAY_CODEX_ENGINE_MAX_CHARS == 200_000
     assert contract.TRAY_CODEX_TAB_MAX_CHARS == 1_048_576
+    assert contract.TRAY_CODEX_TAB_PROMPT_MAX_BYTES == 262_144
     assert contract.TRAY_TYPED_MAX_CHARS == 16_000
     assert contract.TRAY_NOTE_MAX_CHARS == 4_000
     assert contract.TRAY_SEND_MAX_NOTES == 200
@@ -244,11 +245,11 @@ def test_the_tray_literals_and_bodies():
         "writer_paused", "taken_back_by_user", "stopped_by_hook", "open_sends_limit",
         "removed_by_user", "restarted", "switched_accounts",
         "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
-        "turn_error", "writer_ended",
+        "turn_error", "writer_ended", "reopen_unconfirmed",
     )
     assert get_args(tray_contracts.TrayAttentionReason) == (
         "typed_not_sent", "queued_too_long", "tab_gone", "writer_stopped", "writer_interrupted", "writer_failed",
-        "writer_limited", "turn_error", "writer_ended",
+        "writer_limited", "turn_error", "writer_ended", "reopen_unconfirmed",
     )
     assert get_args(tray_contracts.TrayHoldReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
@@ -266,6 +267,7 @@ def test_the_tray_literals_and_bodies():
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
         "send_not_retryable", "work_item_not_found", "reopen_unavailable", "go_used", "branch_not_held",
+        "skill_unavailable", "team_sources_unreadable",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -277,11 +279,14 @@ def test_the_tray_literals_and_bodies():
         "to_type", "queued", "held", "started", "already_dispatched", "proposed",
     )
     assert get_args(tray_contracts.TrayReopenGo) == ("open", "recorded", "used")
-    assert get_args(tray_contracts.TrayReopenOff) == ("transcript_missing",)
-    assert list(tray_contracts.TrayReopen.model_fields) == ["ask_id", "opened_seq", "go", "off"]
+    assert get_args(tray_contracts.TrayReopenOff) == (
+        "work_item_closed", "task_deleted", "chat_deleted", "coordinator_replaced", "conversation_unknown",
+        "transcript_missing", "branch_folder_removed", "branch_held",
+    )
+    assert list(tray_contracts.TrayReopen.model_fields) == ["ask_id", "opened_seq", "go", "off", "held_by"]
     assert list(tray_contracts.TrayReopenGoAnswer.model_fields) == ["decision", "opened_seq"]
     assert list(tray_contracts.TrayReopenRequest.model_fields) == [
-        "send_id", "harness_version", "telemetry", "shell_effort_override",
+        "send_id", "harness_version", "telemetry", "shell_effort_override", "notes",
     ]
     assert list(tray_contracts.TrayReopenAnswer.model_fields) == ["launch", "send"]
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
@@ -317,7 +322,7 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "harness", "intent", "note_count", "notes",
-        "page_id", "passages", "project_id", "read_at", "reason", "reopen", "reply", "resolved_at", "send_id",
+        "page_id", "passages", "project_id", "read_at", "reason", "reopen", "reopen_message", "reply", "resolved_at", "send_id",
         "sent_message", "sent_notes", "session_id", "state", "thread_id", "to", "updated_at", "work_item_id",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
@@ -693,7 +698,16 @@ def test_the_library_folder_routes_and_bodies():
 
     from cowork.factory.library_contracts import LibraryPage
     from cowork.factory.library_folder import (
-        LibraryFolderRefused,
+        LIBRARY_FOLDER_REFUSED,
+        LibraryFolderError,
+        LibraryFolderLimitRefusal,
+        LibraryFolderLimitRefused,
+        LibraryFolderPathRefusal,
+        LibraryFolderPathRefused,
+        LibraryFolderPlainRefusal,
+        LibraryFolderPlainRefused,
+        LibraryFolderProjectRefusal,
+        LibraryFolderProjectRefused,
         ProjectLibraryFolder,
         ProjectLibraryFolderListing,
         ProjectLibraryFolderSave,
@@ -702,6 +716,7 @@ def test_the_library_folder_routes_and_bodies():
     from cowork.server import create_app
 
     assert "project-library-folder" in factory_api_markers()
+    assert "library-folder-review" in factory_api_markers()
     served = {
         (route.path, method)
         for route in create_app().routes if isinstance(route, APIRoute)
@@ -718,10 +733,35 @@ def test_the_library_folder_routes_and_bodies():
     assert ProjectLibraryFolder.model_fields["over_limit"].annotation == contract.LibraryFolderLimit | None
     assert ProjectLibraryFolder.model_fields["file_limit"].default == contract.LIBRARY_FOLDER_FILE_LIMIT
     assert ProjectLibraryFolder.model_fields["entry_limit"].default == contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT
-    assert list(ProjectLibraryFolderListing.model_fields) == [*ProjectLibraryFolder.model_fields, "listed"]
+    assert list(ProjectLibraryFolderListing.model_fields) == [
+        *ProjectLibraryFolder.model_fields, "listed", "unlisted_files", "unread_folders",
+    ]
     assert list(ProjectLibraryFolderSave.model_fields) == ["folder"]
-    assert list(LibraryFolderRefused.model_fields) == ["error", "project_name", "limit", "path"]
-    assert LibraryFolderRefused(error="library_folder_link").model_dump() == {"error": "library_folder_link"}
+    # A refusal's detail is one of four shapes, chosen by its code, so each code carries exactly the extra the
+    # desktop reads for it and no code goes without it.
+    shapes = {
+        LibraryFolderProjectRefused: (LibraryFolderProjectRefusal, ["error", "project_name"]),
+        LibraryFolderLimitRefused: (LibraryFolderLimitRefusal, ["error", "limit"]),
+        LibraryFolderPathRefused: (LibraryFolderPathRefusal, ["error", "path"]),
+        LibraryFolderPlainRefused: (LibraryFolderPlainRefusal, ["error"]),
+    }
+    codes = [code for group, _ in shapes.values() for code in get_args(group)]
+    assert sorted(codes) == sorted(get_args(contract.LibraryFolderRefusal))
+    for shape, (group, fields) in shapes.items():
+        assert (list(shape.model_fields), shape.model_fields["error"].annotation) == (fields, group)
+    assert LIBRARY_FOLDER_REFUSED.validate_python({"error": "library_folder_link"}).model_dump() == {
+        "error": "library_folder_link",
+    }
+    assert LibraryFolderError(code="library_folder_in_use", project_name="team").detail.model_dump() == {
+        "error": "library_folder_in_use", "project_name": "team",
+    }
+    for code, extras in [
+        ("library_folder_in_use", {}),
+        ("library_folder_too_large", {"path": "a.md"}),
+        ("library_folder_link", {"project_name": "team"}),
+    ]:
+        with pytest.raises(ValidationError):
+            LibraryFolderError(code=code, **extras)
     assert get_args(LibraryPage.model_fields["file_origin"].annotation) == ("cowork", "folder")
 
 
@@ -847,7 +887,7 @@ def test_the_extra_folders_values():
     assert contract.EXTRA_FOLDER_UNAVAILABLE == "extra_folder_unavailable"
     assert [code.value for code in contract.ExtraFolderRefusalCode] == [
         "folder_not_absolute", "folder_missing", "not_a_folder", "inside_private_storage", "contains_private_storage",
-        "user_config_folder", "overlaps_project_folder", "unsupported_characters",
+        "user_config_folder", "overlaps_project_folder", "overlaps_library_folder", "unsupported_characters",
     ]
     assert contract.ExtraFolderRefusalDetail(code="not_a_folder", folder="/f").model_dump(mode="json") == {
         "code": "not_a_folder", "folder": "/f",
@@ -1070,7 +1110,7 @@ def test_the_relaunch_routes_and_values():
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
         "extra_folder_unavailable", "mindshub_cost_records_pending",
         "skill_unavailable", "skill_missing", "skill_cycle", "skill_files_unsupported", "skill_paging_required",
-        "team_sources_unreadable", "reopen_unavailable", "go_used",
+        "team_sources_unreadable", "reopen_unavailable", "go_used", "stale_passage", "page_check_failed",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -1097,13 +1137,15 @@ def test_the_relaunch_bodies():
         "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
-    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
-    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go, and the go
+    # line it leaves untyped on the person's own sign-in.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go", "untyped_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
     assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
+    assert contract.ClaudeRelaunchAnswer.model_fields["untyped_plan_go"].annotation == str | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,

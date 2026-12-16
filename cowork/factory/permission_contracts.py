@@ -64,8 +64,8 @@ class AntonWriteApproval(BaseModel):
 
     @property
     def holds_every_write(self) -> bool:
-        """Whether no write of an Anton turn runs without a card the person approves. Auto starts an Anton agent
-        that writes code only then."""
+        """Whether no write of an Anton turn runs without a card the person approves. Auto starts any Anton agent
+        only then: every Anton agent can run a cell that writes."""
         return self.on and self.unchecked == "all"
 
 

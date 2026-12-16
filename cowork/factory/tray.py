@@ -46,7 +46,8 @@ send refused before it is made, a ``TrayReason``.
 import json
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Literal, NamedTuple, get_args
 from uuid import uuid4
@@ -60,11 +61,13 @@ from sqlmodel import Session, col, select
 from cowork.factory.contract import (
     TRAY_CODEX_ENGINE_MAX_CHARS,
     TRAY_CODEX_TAB_MAX_CHARS,
+    TRAY_CODEX_TAB_PROMPT_MAX_BYTES,
     TRAY_DRAIN_MARGIN_SECONDS,
     TRAY_SENDING_TIMEOUT_SECONDS,
     SessionState,
 )
 from cowork.factory.coordinator import project_coordinator_launch
+from cowork.factory.coordinator_lifecycle import superseded_coordinator
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.library import LibraryError, OutsideCheck, PageLocationError, check_page_file, owned_page
 from cowork.factory.library_contracts import Anchor
@@ -152,8 +155,9 @@ from cowork.factory.tray_message import (
 )
 from cowork.factory.tray_phantoms import end_phantom_turn, end_restored_turn
 from cowork.factory.tray_reopen import (
-    ReopenRefused, claim_reopen_go, open_reopen_ask, pin_reopen_skills, record_reopen_launch_in_transaction, reopen_of,
-    take_branch_back, withdraw_reopen,
+    ReopenRefused, claim_reopen_go, drop_unused_reopen_skills, give_branch_back, gone_line, open_reopen_ask,
+    pin_reopen_skills, record_reopen_launch_in_transaction, reopen_go_recorded, reopen_go_used, reopen_of,
+    reopen_off_refusal, take_branch_back, withdraw_reopen,
 )
 from cowork.factory.tray_turns import (
     NO_TYPING_READS,
@@ -165,7 +169,7 @@ from cowork.factory.tray_turns import (
     typing_reads,
 )
 from cowork.factory.work_items import owned_work_item_id
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 logger = logging.getLogger(__name__)
 
@@ -416,10 +420,10 @@ def _carried(*, not_carrying: frozenset[str] = frozenset({"returned"})) -> Colum
 
 
 #: The send states in which a repeated note request still answers the note:
-#: a returned send gave it back, and a send still ``sending`` or ``queued``
+#: a returned send gave it back, and a sending, queued or proposed send
 #: may yet return it, so a second note made then would duplicate it in the
 #: tray.
-_REQUEST_ANSWERS_IN = frozenset({"returned", "sending", "queued"})
+_REQUEST_ANSWERS_IN = frozenset({"returned", "sending", "queued", "proposed"})
 
 
 def _note(*, row: LibraryTrayNoteRow) -> TrayNote:
@@ -438,7 +442,7 @@ def _note_words(*, note: str | None) -> str | None:
 def create_note(*, db_uri: str, owner_user_id: str, create: TrayNoteCreate) -> TrayNote:
     """Add a note to its page's tray. A repeat of the same request answers
     the note it made while that note is still in the tray, or rides a send
-    still in ``sending`` or ``queued``, which may yet bring it back. Once a send typed it,
+    still sending, queued or proposed, which may yet bring it back. Once a send typed it,
     or the user removed it, the repeat makes a new note: the window repeats
     a request id only for a save that failed, when the user saves that
     passage again, so a retry whose first attempt reached the sidecar may
@@ -550,6 +554,18 @@ def _page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | Non
     return _candidate(session=session, page=page, session_id=page.writer_session_id)
 
 
+def _current_page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
+    """The page's writer as a send names it: none for a coordinator that a later coordinator of the project took
+    over from, whose reopen would run a second coordinator beside the current one. The Send menu then offers the
+    project's coordinator."""
+    found = _page_writer(session=session, page=page)
+    if found is None or found.launch.data.get("flow_agent") != "coordinator":
+        return found
+    replaced = superseded_coordinator(session=session, owner=page.owner_user_id, project_id=page.project_id,
+                                      session_id=found.writer.session_id)
+    return None if replaced else found
+
+
 def _page_coordinator(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
     launch = project_coordinator_launch(session=session, owner=page.owner_user_id, project_id=page.project_id)
     return _candidate(session=session, page=page, session_id=launch.session_id) if launch else None
@@ -644,7 +660,7 @@ def list_notes(*, db_uri: str, owner_user_id: str, page_id: str) -> TrayNoteList
         rows = session.exec(select(LibraryTrayNoteRow).where(
             LibraryTrayNoteRow.owner_user_id == owner_user_id, LibraryTrayNoteRow.page_id == page_id, ~_carried(),
         ).order_by(col(LibraryTrayNoteRow.created_at), col(LibraryTrayNoteRow.note_id))).all()
-        writer = _page_writer(session=session, page=page)
+        writer = _current_page_writer(session=session, page=page)
         coordinator = _page_coordinator(session=session, page=page)
         return TrayNoteList(
             coordinator=coordinator.writer if coordinator else None,
@@ -739,23 +755,27 @@ def _recipient(
     if selected_session_id is not None:
         found = _candidate(session=session, page=page, session_id=selected_session_id)
     elif to == "writer":
-        found = _page_writer(session=session, page=page)
+        found = _current_page_writer(session=session, page=page)
     else:
         found = _page_coordinator(session=session, page=page)
     if found is None:
         if to == "writer":
             raise TrayError(code="no_writer")
         raise TrayError(code="no_coordinator")
+    ended = found.writer.state == "done"
     if found.writer.harness in ("codex_engine", "anton"):
         if (not preview and found.writer.harness == "codex_engine"
                 and found.writer.state in {"stopping", "stopped", "interrupted", "failed"}):
             raise TrayError(code="engine_unavailable")
-        answer: WriterAnswer = "tab_gone" if found.writer.state == "done" else "idle"
+        answer: WriterAnswer = "tab_gone" if ended else "idle"
+        # A writer whose Code task or Anton chat was deleted never reopens, so a send to it is held.
+        ended = ended and gone_line(session=session, owner=page.owner_user_id, project_id=page.project_id,
+                                    session_id=found.writer.session_id) is None
     else:
         answer = launch_writer_answer(session=session, launch=found.launch, active=found.active, screen=screen)
     return _Recipient(
         session_id=found.writer.session_id, agent_name=found.writer.agent_name, launch=found.launch, answer=answer,
-        ended=answer == "tab_gone" and found.writer.state == "done",
+        ended=answer == "tab_gone" and ended,
     )
 
 
@@ -794,11 +814,11 @@ def _number(*, link: LibraryTraySendNoteRow) -> int:
 
 def _message(
     *, send_id: str, page: LibraryPageRow, notes: Sequence[TrayMessageNote], harness: TrayWriterHarness = "claude_code",
-    summary: str | None = None, intent: TrayIntent = "discuss",
+    summary: str | None = None, intent: TrayIntent = "discuss", prompt_max_bytes: int | None = None,
 ) -> TrayMessage:
     _require_utf8(texts=[summary])
     return build_message(send_id=send_id, page_id=page.page_id, file_name=os.path.basename(page.path),
-                         harness=harness, notes=notes, summary=summary, intent=intent)
+                         harness=harness, notes=notes, summary=summary, intent=intent, prompt_max_bytes=prompt_max_bytes)
 
 
 def _limit(*, harness: TrayWriterHarness) -> int | None:
@@ -861,6 +881,7 @@ def _reply_passage(
 
 def _request_message(
     *, page: LibraryPageRow, send_id: str, request: TraySendRequest, harness: TrayWriterHarness, passages: _Passages,
+    prompt_max_bytes: int | None = None,
 ) -> TrayMessage:
     notes = [
         TrayMessageNote(
@@ -869,6 +890,7 @@ def _request_message(
     ]
     return _message(
         send_id=send_id, page=page, harness=harness, summary=request.summary, intent=request.intent, notes=notes,
+        prompt_max_bytes=prompt_max_bytes,
     )
 
 
@@ -963,10 +985,13 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
         send_id = f"snd_{uuid4().hex}"
         harness = recipient.launch.harness
         passages = snapshot if snapshot is not None else _tray_passages(session=session, page=page, request=request)
-        message = _request_message(page=page, send_id=send_id, request=request, harness=harness, passages=passages)
+        proposed = request.to == "writer" and recipient.ended
+        message = _request_message(
+            page=page, send_id=send_id, request=request, harness=harness, passages=passages,
+            prompt_max_bytes=TRAY_CODEX_TAB_PROMPT_MAX_BYTES if proposed and harness == "codex_tab" else None,
+        )
         _check_size(message=message, harness=harness)
         outcome = queue_outcome(answer=recipient.answer, send_now=False)
-        proposed = request.to == "writer" and recipient.ended
         if proposed:
             outcome = QueueOutcome(delivered="proposed")
         to_type = outcome.delivered == "to_type"
@@ -1035,12 +1060,79 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
     )
 
 
-def reopen_send_in_transaction(*, session: Session, send: LibraryTraySendRow) -> TraySendAnswer:
+def check_reopen_send(
+    *, db_uri: str, owner_user_id: str, session_id: str, send_id: str, notes: Sequence[TrayRetryNote],
+) -> str:
+    """Return the stored writer ID after checking the requested writer and its page.
+
+    Commit a stale return before answering the window. A replay uses the same stored writer.
+    """
+    with read_transaction(db_uri=db_uri) as session:
+        send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
+        if send.session_id != session_id:
+            raise TrayError(code="reopen_unavailable")
+        writer_id = send.session_id
+        if not _waits_on_reopen(send=send) or reopen_go_used(session=session, send=send):
+            return writer_id
+        page_id = send.page_id
+    _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
+    with write_transaction(db_uri=db_uri) as session:
+        stale = check_reopen_in_transaction(
+            session=session, owner=owner_user_id, session_id=writer_id, send_id=send_id, notes=notes,
+        )
+    if stale:
+        notifier_for(db_uri=db_uri).publish()
+        raise stale
+    return writer_id
+
+
+def check_reopen_in_transaction(
+    *, session: Session, owner: str, session_id: str, send_id: str, notes: Sequence[TrayRetryNote] = (),
+) -> TrayStale | None:
+    """Resolve the reader's notes before take-back and check the head again in the hosted launch's write.
+
+    A stale result must commit without claiming the go. Leave missing and spent goes to the claim.
+    """
+    send = _owned_send(session=session, owner_user_id=owner, send_id=send_id)
+    if send.session_id != session_id:
+        raise TrayError(code="reopen_unavailable")
+    if not _waits_on_reopen(send=send):
+        return None
+    reopen = reopen_of(session=session, send=send)
+    if reopen is None or reopen.go != "recorded":
+        return None
+    if reopen.off != "transcript_missing":
+        refusal = reopen_off_refusal(reopen.off)
+        if refusal is not None:
+            raise TrayError(code=refusal)
+    page = _owned_page(session=session, owner_user_id=owner, page_id=send.page_id, trashed=True)
+    carried = _carried_notes(session=session, send_id=send_id)
+    _resolve_again(carried=carried, notes=notes, head_version=page.head_version)
+    stale = [link.note_id for link, _ in carried if link.resolved_version < page.head_version]
+    if not stale:
+        return None
+    withdraw_reopen(session=session, send=send)
+    return_send(send=send, reason="stale_passage", at=datetime.now(UTC))
+    session.add(send)
+    session.flush()
+    append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
+    return TrayStale(note_ids=stale)
+
+
+def reopen_send_in_transaction(*, session: Session, send: LibraryTraySendRow, replay: bool) -> TraySendAnswer:
     """The answer of the Proposed ``send`` whose go a reopen of its hosted writer just used
     (``tray_reopen.claim_reopen_go``), in that reopen's write. The writer takes the message as its relaunch's
     prompt, Claude Code after ``--`` and Codex as ``codex resume``'s prompt, so the send stays ``proposed`` until
     that prompt reads it (``tray_joins._read``). A resumed Codex runs no hook before its first prompt, so its row
     never reads as taking input until then, and a send queued for it would never type."""
+    if not replay:
+        page = _owned_page(session=session, owner_user_id=send.owner_user_id, page_id=send.page_id, trashed=True)
+        _type_again(session=session, send=send, page=page, carried=_carried_notes(session=session, send_id=send.send_id),
+                    now=datetime.now(UTC), proposed=True)
+        session.flush()
+        append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
+    submit_check(send=send, since=datetime.now(UTC))
+    session.add(send)
     return TraySendAnswer(
         send_id=send.send_id, session_id=send.session_id, agent_name=send.agent_name, harness=send.harness,
         delivered="proposed", reason=None, parts=_stored_parts(send=send), inline=send.inline,
@@ -1143,15 +1235,23 @@ def _send_rows(*, session: Session, sends: Sequence[tuple[LibraryTraySendRow, bo
     threads = dict(session.exec(select(LibraryThreadReplyRow.send_id, LibraryThreadReplyRow.thread_id).where(
         col(LibraryThreadReplyRow.send_id).in_(send_ids),
     )).all()) if send_ids else {}
+    composers = {send.send_id: send.page_id for send, _ in sends
+                 if _waits_on_reopen(send=send) and send.harness in ("codex_engine", "anton")}
+    pages = {page.page_id: page for page in session.exec(select(LibraryPageRow).where(
+        col(LibraryPageRow.page_id).in_(set(composers.values())),
+    ))} if composers else {}
     return [
-        _send_row(send=send, closed=closed, carried=carried[send.send_id], reopen=reopen_of(session=session, send=send),
-                  thread_id=threads.get(send.send_id))
+        _send_row(
+            send=send, closed=closed, carried=carried[send.send_id], reopen=reopen_of(session=session, send=send),
+            thread_id=threads.get(send.send_id), composer_page=pages.get(send.page_id) if send.send_id in composers else None,
+        )
         for send, closed in sends
     ]
 
 
 def _send_row(
-    *, send: LibraryTraySendRow, closed: bool, carried: Sequence[_Carried], reopen: TrayReopen | None, thread_id: str | None,
+    *, send: LibraryTraySendRow, closed: bool, carried: Sequence[_Carried], reopen: TrayReopen | None,
+    thread_id: str | None, composer_page: LibraryPageRow | None,
 ) -> TraySendRow:
     """The send as the Sent tab lists it, with the notes it still carries
     (``carried``): each with the words the send carried, which are its
@@ -1172,6 +1272,9 @@ def _send_row(
         sent_notes=sent_notes,
         sent_message=_message_text(send=send) if len(sent_notes) < send.note_count else None,
         reopen=reopen,
+        reopen_message="".join(part.text for part in _carried_message(
+            send=send, page=composer_page, carried=carried,
+        ).parts) if composer_page is not None and reopen is not None else None,
     )
 
 
@@ -1596,6 +1699,8 @@ def _replayed_handoff(
     *, session: Session, send: LibraryTraySendRow, attempt_id: str, to_coordinator: bool,
 ) -> TraySendAnswer | None:
     """Recover the window's original handoff until its recipient claims it. Code dispatches server-side."""
+    if _waits_on_reopen(send=send) and not to_coordinator:
+        return None
     if send.transfer_attempt_id == attempt_id:
         if not to_coordinator or send.recipient_kind != "coordinator" or send.release_attempt_id != attempt_id:
             return _handoff_replayed(send=send)
@@ -1621,6 +1726,37 @@ def _replayed_handoff(
         )
     reads = typing_reads(session=session, launch=latest[0]) if send.state == "sending" else NO_TYPING_READS
     return _released(send=send, reads=reads)
+
+
+@contextmanager
+def _retry_write(
+    *, db_uri: str, owner: str, writer_id: str, send_id: str, reopen: bool,
+) -> Iterator[tuple[Session, str | None]]:
+    """Keep a native writer's snapshot stable from the pin through commit or refusal cleanup.
+
+    Acquire the writer lock only after branch take-back and release it before giving the branch back.
+    The skill read stays outside the SQL write.
+    """
+    if not reopen:
+        with write_transaction(db_uri=db_uri) as session:
+            yield session, None
+        return
+    with writer_lock(db_uri=db_uri):
+        try:
+            digest = pin_reopen_skills(db_uri=db_uri, owner=owner, session_id=writer_id, send_id=send_id)
+        except ReopenRefused as refused:
+            raise TrayError(code=refused.code) from None
+        try:
+            with write_transaction(db_uri=db_uri) as session:
+                yield session, digest
+        except TrayError as error:
+            if error.code == "go_used":
+                digest = None
+            raise
+        finally:
+            if digest is not None:
+                # A committed launch keeps its snapshot. A stale return commits without a launch.
+                drop_unused_reopen_skills(db_uri=db_uri, owner=owner, session_id=writer_id)
 
 
 def retry_send(
@@ -1651,6 +1787,9 @@ def retry_send(
     a writer that has ended answers ``proposed`` with a new go to reopen it,
     as a new send to it does.
 
+    Send to the coordinator takes a Proposed send only until a reopen uses its go.
+    A composer reopen that cannot pin its skills leaves the go unused.
+
     With ``reopen``, it uses the go the user's Reopen recorded for a Proposed
     send (``tray_reopen``). For an ended Codex · MindsHub or Anton writer it is
     the user's Send from the Chat composer that holds the send's notes: the
@@ -1662,113 +1801,160 @@ def retry_send(
     desktop main instead (``relaunch.reopen``), so its send is refused here
     with ``reopen_unavailable``, as is a send that isn't Proposed. A used go
     is refused with ``go_used``, and folders that can't come back with
-    ``branch_not_held``. A stale passage returns the send to the tray, as at
-    Retry, and leaves the writer Ended."""
+    ``branch_not_held``. A send whose Reopen turned off after its go was
+    recorded is refused as ``tray_reopen.reopen_off_refusal`` names it. A
+    stale passage returns the send to the tray, as at Retry, and leaves the
+    writer Ended. A reopen that records no launch, refused or stale, gives
+    back the branch folders its writer took back
+    (``tray_reopen.give_branch_back``), and Send to the coordinator of a
+    Proposed send gives back those a reopen on its go may have left with
+    its Ended writer (``_leave_proposed``)."""
     with read_transaction(db_uri=db_uri) as session:
         saved = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
         replay = _replayed_handoff(session=session, send=saved, attempt_id=retry.attempt_id, to_coordinator=to_coordinator)
         if replay is not None:
             return replay
         page_id, writer_id = saved.page_id, saved.session_id
-    _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
-    skill_bundle_digest = None
     if reopen:
-        try:
-            take_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=writer_id)
-        except ReopenRefused as refused:
-            raise _reopen_refusal(refused) from None
-        skill_bundle_digest = pin_reopen_skills(db_uri=db_uri, owner=owner_user_id, session_id=writer_id)
-    stale: list[str] = []
-    native = False
-    with write_transaction(db_uri=db_uri) as session:
-        send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
-        replay = _replayed_handoff(session=session, send=send, attempt_id=retry.attempt_id, to_coordinator=to_coordinator)
-        if replay is not None:
-            return replay
-        if to_coordinator and send.recipient_kind == "coordinator":
-            raise TrayError(code="request_conflict")
-        if not to_coordinator and _repeats_attempt(send=send, attempt_id=retry.attempt_id):
-            latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
-            if latest is None or (latest[0].user_id, latest[0].project_id) != (send.owner_user_id, send.project_id):
-                return _released(send=send, reads=NO_TYPING_READS)
-            return _released(send=send, reads=typing_reads(session=session, launch=latest[0]))
-        if reopen and not _waits_on_reopen(send=send):
-            raise TrayError(code="reopen_unavailable")
-        # Send to the coordinator also takes a send that waits for the go to reopen its ended writer.
-        if send.state not in TRAY_RETRY_STATES and not ((to_coordinator or reopen) and send.state == "proposed"):
-            raise TrayError(code="send_not_retryable")
-        if send.state == "proposed" and not reopen:
-            withdraw_reopen(session=session, send=send)
-        page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=send.page_id)
-        carried = _carried_notes(session=session, send_id=send.send_id)
-        _resolve_again(carried=carried, notes=retry.notes, head_version=page.head_version)
-        now = datetime.now(UTC)
-        stale = [link.note_id for link, _ in carried if link.resolved_version < page.head_version]
-        reads = NO_TYPING_READS
-        if stale:
-            return_send(send=send, reason="stale_passage", at=now)
-        else:
-            to = "coordinator" if to_coordinator else send.recipient_kind
-            if reopen:
-                writer_ended = _recipient(session=session, page=page, to=to, screen=retry.screen).ended
-                if writer_ended and send.harness not in ("codex_engine", "anton"):
-                    raise TrayError(code="reopen_unavailable")
-                try:
-                    claim_reopen_go(session=session, owner=owner_user_id, send_id=send.send_id,
-                                    session_id=send.session_id, replay=False)
-                except ReopenRefused as refused:
-                    raise _reopen_refusal(refused) from None
-                if writer_ended:
-                    record_reopen_launch_in_transaction(session=session, send=send, skill_bundle_digest=skill_bundle_digest)
-            recipient = _recipient(
-                session=session, page=page, to=to, screen=retry.screen,
-                selected_session_id=send.session_id if to == "coordinator" and not to_coordinator else None,
-            )
-            if to_coordinator and recipient.session_id == send.session_id:
+        check_reopen_send(db_uri=db_uri, owner_user_id=owner_user_id, session_id=writer_id,
+                          send_id=send_id, notes=retry.notes)
+    else:
+        _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
+    # The writer whose branch folders this retry gives back at its end, while that writer stays Ended: the folders
+    # its reopen took back, or, once a Proposed send with its go recorded left for the coordinator, the folders an
+    # earlier reopen on that go may have taken back and launched nothing with.
+    give_back: str | None = None
+    try:
+        if reopen:
+            try:
+                if take_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=writer_id, send_id=send_id):
+                    give_back = writer_id
+            except ReopenRefused as refused:
+                raise TrayError(code=refused.code) from None
+        stale: list[str] = []
+        native = False
+        reopened = False
+        left_writer: str | None = None
+        with _retry_write(db_uri=db_uri, owner=owner_user_id, writer_id=writer_id, send_id=send_id,
+                          reopen=reopen) as (session, skill_bundle_digest):
+            send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
+            replay = _replayed_handoff(session=session, send=send, attempt_id=retry.attempt_id,
+                                       to_coordinator=to_coordinator)
+            if replay is not None:
+                return replay
+            if to_coordinator and send.recipient_kind == "coordinator":
                 raise TrayError(code="request_conflict")
-            outcome = queue_outcome(answer=recipient.answer, send_now=False)
-            send.session_id = recipient.session_id
-            send.agent_name = recipient.agent_name
-            send.harness = recipient.launch.harness
-            if to_coordinator:
-                send.recipient_kind = "coordinator"
-                send.recipient_reason = "moved_to_coordinator"
-                send.transfer_attempt_id = retry.attempt_id
-                send.engine_instruction_id = None
-            # A Retry to a writer that has ended, as after a reopen that ended before it read the notes, waits
-            # Proposed on a new go to reopen it, as a new send to it does.
-            proposed = not to_coordinator and to == "writer" and recipient.ended
-            if outcome.delivered == "held" and not proposed:
-                return_send(send=send, reason="tab_gone", at=now)
-            elif proposed:
-                _type_again(session=session, send=send, page=page, carried=carried, now=now)
-                send.state, send.reason, send.writer_state = "proposed", None, None
-                send.release_attempt_id = retry.attempt_id
+            if not to_coordinator and _repeats_attempt(send=send, attempt_id=retry.attempt_id):
+                latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
+                if latest is None or (latest[0].user_id, latest[0].project_id) != (send.owner_user_id, send.project_id):
+                    return _released(send=send, reads=NO_TYPING_READS)
+                return _released(send=send, reads=typing_reads(session=session, launch=latest[0]))
+            if (not to_coordinator and not reopen and _waits_on_reopen(send=send)
+                    and send.release_attempt_id == retry.attempt_id):
+                return _released(send=send, reads=NO_TYPING_READS).model_copy(update={
+                    "delivered": "proposed", "reason": None, "parts": [], "reopen": reopen_of(session=session, send=send),
+                })
+            if reopen:
+                if not _waits_on_reopen(send=send) or send.session_id != writer_id:
+                    raise TrayError(code="reopen_unavailable")
+                if reopen_go_used(session=session, send=send):
+                    raise TrayError(code="go_used")
+                if not reopen_go_recorded(session=session, owner=owner_user_id, session_id=writer_id, send_id=send_id):
+                    raise TrayError(code="reopen_unavailable")
+            # A coordinator transfer must not duplicate a prompt the writer already took.
+            if send.state not in TRAY_RETRY_STATES and not ((to_coordinator or reopen) and send.state == "proposed"):
+                raise TrayError(code="send_not_retryable")
+            if to_coordinator and send.state == "proposed" and reopen_go_used(session=session, send=send):
+                raise TrayError(code="send_not_retryable")
+            if send.state == "proposed" and not reopen:
+                left_writer = _leave_proposed(session=session, send=send)
+            page = _owned_page(session=session, owner_user_id=owner_user_id, page_id=send.page_id,
+                               trashed=send.state == "proposed")
+            carried = _carried_notes(session=session, send_id=send.send_id)
+            _resolve_again(carried=carried, notes=retry.notes, head_version=page.head_version)
+            now = datetime.now(UTC)
+            stale = [link.note_id for link, _ in carried if link.resolved_version < page.head_version]
+            reads = NO_TYPING_READS
+            if stale:
+                return_send(send=send, reason="stale_passage", at=now)
             else:
-                _type_again(session=session, send=send, page=page, carried=carried, now=now)
-                send.state = "sending" if outcome.delivered == "to_type" else "queued"
-                send.reason = outcome.reason
-                send.writer_state = outcome.writer_state
-                send.release_attempt_id = retry.attempt_id
-                native = send.harness in ("codex_engine", "anton")
-                queue_check(send=send, now=now)
-                if send.harness == "anton":
-                    queue_anton_handoff(db=session, send=send, now=now, attempt_id=retry.attempt_id)
-                if outcome.delivered == "to_type" and not native:
-                    reads = typing_reads(session=session, launch=recipient.launch)
-        session.add(send)
-        session.flush()
-        append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
-        answer = _released(send=send, reads=reads)
-        if send.state == "proposed":
-            open_reopen_ask(session=session, send=send, at=now)
+                to = "coordinator" if to_coordinator else send.recipient_kind
+                if reopen:
+                    # The go reopens the send's own writer, even one a later coordinator took over from, which the go's
+                    # claim then refuses.
+                    writer_ended = _recipient(session=session, page=page, to=to, screen=retry.screen,
+                                              selected_session_id=send.session_id).ended
+                    if writer_ended and send.harness not in ("codex_engine", "anton"):
+                        raise TrayError(code="reopen_unavailable")
+                    try:
+                        claim_reopen_go(session=session, owner=owner_user_id, send_id=send.send_id,
+                                        session_id=send.session_id, replay=False)
+                    except ReopenRefused as refused:
+                        raise TrayError(code=refused.code) from None
+                    if writer_ended:
+                        if skill_bundle_digest is None:
+                            raise TrayError(code="skill_unavailable")
+                        record_reopen_launch_in_transaction(session=session, send=send,
+                                                            skill_bundle_digest=skill_bundle_digest)
+                        reopened = True
+                recipient = _recipient(
+                    session=session, page=page, to=to, screen=retry.screen,
+                    selected_session_id=send.session_id if to == "coordinator" and not to_coordinator else None,
+                )
+                if to_coordinator and recipient.session_id == send.session_id:
+                    raise TrayError(code="request_conflict")
+                outcome = queue_outcome(answer=recipient.answer, send_now=False)
+                send.session_id = recipient.session_id
+                send.agent_name = recipient.agent_name
+                send.harness = recipient.launch.harness
+                if to_coordinator:
+                    send.recipient_kind = "coordinator"
+                    send.recipient_reason = "moved_to_coordinator"
+                    send.transfer_attempt_id = retry.attempt_id
+                    send.engine_instruction_id = None
+                # A Retry to a writer that has ended, as after a reopen that ended before it read the notes, waits
+                # Proposed on a new go to reopen it, as a new send to it does.
+                proposed = not to_coordinator and to == "writer" and recipient.ended
+                if outcome.delivered == "held" and not proposed:
+                    return_send(send=send, reason="tab_gone", at=now)
+                elif proposed:
+                    _type_again(session=session, send=send, page=page, carried=carried, now=now, proposed=True)
+                    send.state, send.reason, send.writer_state = "proposed", None, None
+                    send.release_attempt_id = retry.attempt_id
+                else:
+                    _type_again(session=session, send=send, page=page, carried=carried, now=now)
+                    send.state = "sending" if outcome.delivered == "to_type" else "queued"
+                    send.reason = outcome.reason
+                    send.writer_state = outcome.writer_state
+                    send.release_attempt_id = retry.attempt_id
+                    native = send.harness in ("codex_engine", "anton")
+                    queue_check(send=send, now=now)
+                    if send.harness == "anton":
+                        queue_anton_handoff(db=session, send=send, now=now, attempt_id=retry.attempt_id)
+                    if outcome.delivered == "to_type" and not native:
+                        reads = typing_reads(session=session, launch=recipient.launch)
             session.add(send)
-            answer = answer.model_copy(update={
-                "delivered": "proposed", "reason": None, "parts": [], "reopen": reopen_of(session=session, send=send),
-            })
-    notifier_for(db_uri=db_uri).publish()
-    if stale:
-        raise TrayStale(note_ids=stale)
+            session.flush()
+            append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
+            answer = _released(send=send, reads=reads)
+            if send.state == "proposed":
+                open_reopen_ask(session=session, send=send, at=now)
+                session.add(send)
+                answer = answer.model_copy(update={
+                    "delivered": "proposed", "reason": None, "parts": [],
+                    "reopen": reopen_of(session=session, send=send),
+                })
+        if reopened:
+            # The committed launch keeps the folders, and the answer never waits on the branch's lock to check.
+            give_back = None
+        if left_writer is not None:
+            give_back = left_writer
+        notifier_for(db_uri=db_uri).publish()
+        if stale:
+            raise TrayStale(note_ids=stale)
+    finally:
+        if give_back is not None:
+            give_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=give_back)
     if native:
         delivered = _deliver_native(db_uri=db_uri, send_id=send_id, harness=send.harness)
         return answer.model_copy(update={
@@ -1781,18 +1967,20 @@ def retry_send(
     return answer
 
 
-def _reopen_refusal(refused: ReopenRefused) -> TrayError:
-    """The tray's refusal for a reopen whose go or branch the sidecar refused."""
-    if refused.code == "go_used":
-        return TrayError(code="go_used")
-    if refused.code == "branch_not_held":
-        return TrayError(code="branch_not_held")
-    return TrayError(code="reopen_unavailable")
-
-
 def _waits_on_reopen(*, send: LibraryTraySendRow) -> bool:
     """Whether ``send`` waits, Proposed, on the go to reopen its writer."""
     return send.state == "proposed" and send.recipient_kind == "writer"
+
+
+def _leave_proposed(*, session: Session, send: LibraryTraySendRow) -> str | None:
+    """Withdraw the reopen ask of ``send``, a Proposed send that leaves ``proposed`` by a way other than its go, in
+    the caller's write (``withdraw_reopen``). Answers its writer when the send's go is recorded and unused, since a
+    reopen on that go may have taken the writer's branch folders back and launched nothing, so the caller gives them
+    back once its write commits (``tray_reopen.give_branch_back``), and None otherwise."""
+    recorded = reopen_go_recorded(session=session, owner=send.owner_user_id, session_id=send.session_id,
+                                  send_id=send.send_id)
+    withdraw_reopen(session=session, send=send)
+    return send.session_id if recorded else None
 
 
 def _resolve_again(
@@ -1812,17 +2000,24 @@ def _resolve_again(
         links[note.note_id].line = note.line
 
 
-def _rebuild_message(
-    *, send: LibraryTraySendRow, page: LibraryPageRow, carried: Sequence[_Carried],
-) -> None:
+def _carried_message(
+    *, send: LibraryTraySendRow, page: LibraryPageRow, carried: Sequence[_Carried], proposed: bool = False,
+) -> TrayMessage:
     notes = [
         TrayMessageNote(
             anchor=Anchor.model_validate(row.anchor), note=link.note, line=link.line, number=_number(link=link),
         ) for link, row in carried
     ]
-    message = _message(
+    return _message(
         send_id=send.send_id, page=page, harness=send.harness, summary=send.summary, intent=send.intent, notes=notes,
+        prompt_max_bytes=TRAY_CODEX_TAB_PROMPT_MAX_BYTES if proposed and send.harness == "codex_tab" else None,
     )
+
+
+def _rebuild_message(
+    *, send: LibraryTraySendRow, page: LibraryPageRow, carried: Sequence[_Carried], proposed: bool = False,
+) -> None:
+    message = _carried_message(send=send, page=page, carried=carried, proposed=proposed)
     _check_size(message=message, harness=send.harness)
     send.parts = [part.model_dump() for part in message.parts]
     send.spans = [span.model_dump() for span in message.spans]
@@ -1831,14 +2026,14 @@ def _rebuild_message(
 
 def _type_again(
     *, session: Session, send: LibraryTraySendRow, page: LibraryPageRow,
-    carried: Sequence[_Carried], now: datetime,
+    carried: Sequence[_Carried], now: datetime, proposed: bool = False,
 ) -> None:
     """Make ``send`` a new typing of its ``carried`` notes at ``now``: its
     message built again from the words the send carried, on the lines the
     reader resolved and with their tray numbers, and everything its earlier
     typing, reading, answer and take-back left cleared, so its next reports
     and prompts count as the first."""
-    _rebuild_message(send=send, page=page, carried=carried)
+    _rebuild_message(send=send, page=page, carried=carried, proposed=proposed)
     send.updated_at = now
     clear_typing(send=send)
     send.engine_instruction_id = None
@@ -2137,9 +2332,10 @@ def resolve_wait(*, send: LibraryTraySendRow) -> Literal["sending", "queued"] | 
     return None
 
 
-def resolve_in_transaction(*, session: Session, send: LibraryTraySendRow) -> bool:
+def resolve_in_transaction(*, session: Session, send: LibraryTraySendRow) -> tuple[bool, str | None]:
+    """Report the change and any ended writer whose branch must be released after commit."""
     if send.state == "resolved":
-        return False
+        return False, None
     wait = resolve_wait(send=send)
     if wait == "queued":
         raise TrayError(code="send_queued")
@@ -2149,18 +2345,27 @@ def resolve_in_transaction(*, session: Session, send: LibraryTraySendRow) -> boo
         # Preserve the returned text, reason and history. A later submit of the recalled input
         # still runs a normal turn but can no longer reopen this delivery.
         send.closed_at = datetime.now(UTC)
-        return True
+        return True, None
     if send.state not in TRAY_OPEN_STATES:
         raise TrayError(code="send_not_open")
-    if send.state == "proposed":
-        withdraw_reopen(session=session, send=send)
+    give_back = _leave_proposed(session=session, send=send) if send.state == "proposed" else None
     send.state = "resolved"
     send.resolved_at = datetime.now(UTC)
-    return True
+    return True, give_back
 
 
 def resolve_send(*, db_uri: str, owner_user_id: str, send_id: str) -> TraySendRow:
-    return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=resolve_in_transaction)
+    give_back: str | None = None
+
+    def resolve(*, session: Session, send: LibraryTraySendRow) -> bool:
+        nonlocal give_back
+        changed, give_back = resolve_in_transaction(session=session, send=send)
+        return changed
+
+    row = _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=resolve)
+    if give_back is not None:
+        give_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=give_back)
+    return row
 
 
 def take_back_send(*, db_uri: str, owner_user_id: str, send_id: str) -> TraySendRow:
@@ -2175,9 +2380,13 @@ def take_back_send(*, db_uri: str, owner_user_id: str, send_id: str) -> TraySend
     prompt still ends that turn (``_end_closed_send_turn``), and the Sent tab
     lists it while its notes are in the tray (``list_sends``). An answered
     send keeps its reply, ``answered_at`` and ``answered_version``: it never
-    reads again, and the writer's answer still stands."""
+    reads again, and the writer's answer still stands. A Proposed send
+    gives back the branch folders a reopen on its go may have left with its
+    Ended writer, as Resolve does."""
+    give_back: str | None = None
 
     def take_back(*, session: Session, send: LibraryTraySendRow) -> bool:
+        nonlocal give_back
         if (send.state, send.reason) == ("returned", "taken_back_by_user"):
             return False
         if send.state == "queued":
@@ -2187,12 +2396,15 @@ def take_back_send(*, db_uri: str, owner_user_id: str, send_id: str) -> TraySend
         if send.state not in TRAY_OPEN_STATES:
             raise TrayError(code="send_not_open")
         if send.state == "proposed":
-            withdraw_reopen(session=session, send=send)
+            give_back = _leave_proposed(session=session, send=send)
         send.state = "returned"
         send.reason = "taken_back_by_user"
         return True
 
-    return _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=take_back)
+    row = _change(db_uri=db_uri, owner_user_id=owner_user_id, send_id=send_id, change=take_back)
+    if give_back is not None:
+        give_branch_back(db_uri=db_uri, owner=owner_user_id, session_id=give_back)
+    return row
 
 
 def _watched() -> ColumnElement[bool]:

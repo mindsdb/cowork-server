@@ -32,7 +32,6 @@ from cowork.factory.contract import (
     ERROR_SKILL_HEADER,
     ERROR_SKILL_LAYER_HEADER,
     FACTORY_WORK_ITEMS_PATH,
-    GO_CHECK_BUDGET_SECONDS,
     HOSTED_TAB_EXIT_PATH,
     HOSTED_TAB_PATH,
     HOSTED_TAB_RELAUNCH_PATH,
@@ -691,14 +690,14 @@ async def test_a_relaunch_past_its_budget_answers_503_and_writes_nothing(store, 
         (recovery,) = [ask for ask in asks_of(store=store, session_id=agent.session_id) if ask.state == "open"]
         before = [event.seq for event in events_after(db_uri=store.db_uri, after=0)]
 
-        monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
-        late = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
+        with monkeypatch.context() as patch:
+            patch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
+            late = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
         assert (late.status_code, late.json()) == (503, {"detail": "relaunch_late"})
         assert [event.seq for event in events_after(db_uri=store.db_uri, after=0)] == before
         assert [ask.state for ask in asks_of(store=store, session_id=agent.session_id)
                 if ask.ask_id == recovery.ask_id] == ["open"]
 
-        monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", GO_CHECK_BUDGET_SECONDS)
         resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
         assert resumed.status_code == 200, resumed.text
     assert len(launches_of(store)) == 2
@@ -713,6 +712,26 @@ async def test_a_cancelled_launch_is_never_relaunched(store):
         refused = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
     assert (refused.status_code, refused.json()) == (409, {"detail": "launch_cancelled"})
     assert len(launches_of(store)) == 1
+
+
+async def test_an_ended_agent_a_later_one_continues_is_not_reopened(store):
+    """The resume preview refuses such an agent too (``session_resume._target``), so the reopen agrees with it."""
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        ended = await client.post(SESSION_END_PATH.format(session_id=agent.session_id), headers=DESKTOP)
+        assert ended.status_code == 204
+        await exited(client=client, agent=agent, quitting=False, exit_code=None)
+        append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
+            user_id=OWNER, project_id=store.project_id, session_id=str(uuid4()), work_item_id=store.work_item_id,
+            harness="claude_code", source="launcher", data=ev.SessionLaunchingData(
+                name="start-continued", flow_agent="start_work", mode="manual", launch_mode="own_login",
+                continues=agent.session_id,
+            ),
+        ))
+        before = len(launches_of(store))
+        refused = await relaunch(client=client, session_id=agent.session_id, intent="reopen", seq=agent.launch_seq)
+    assert (refused.status_code, refused.json()) == (409, {"detail": "not_reopenable"})
+    assert len(launches_of(store)) == before
 
 
 async def test_a_launch_still_open_is_not_reopened(store):
@@ -909,13 +928,13 @@ async def test_a_relaunch_that_rolls_back_removes_only_a_snapshot_it_resolved(st
             _legacy_launch_without_receipt(store, agent)
             shutil.rmtree(snapshot)
         await exited(client=client, agent=agent, quitting=True)
-        monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
-        late = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+        with monkeypatch.context() as patch:
+            patch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
+            late = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
         assert (late.status_code, late.json()) == (503, {"detail": "relaunch_late"})
         assert snapshot.exists() is snapshot_kept
         document = folder / "SKILL.md"
         document.write_text(document.read_text(encoding="utf-8").replace("My way", "My newer way"), encoding="utf-8")
-        monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", GO_CHECK_BUDGET_SECONDS)
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
     assert response.status_code == 200, response.text
     markdown = response.json()["plugin_skills"][0]["markdown"]

@@ -44,10 +44,8 @@ def current_instruction(*, db_uri: str, session_id: str, submission: EngineSubmi
 
 
 def reopening_send(*, db_uri: str, session_id: str, submission: EngineSubmission) -> bool:
-    """Whether ``submission`` delivers the send whose go reopened the ended engine writer ``session_id``, on the
-    reopen's own launch (``tray.retry_send`` with ``reopen``). End agent cancelled the writer's task, and Code refuses
-    a Library send to a cancelled task until the user resumes it; the user's Reopen and Send are that resume."""
-    from cowork.factory.tray_reopen import reopen_go_used
+    """Allow delivery on the engine reopen launch the user approved, even after an earlier delivery failed."""
+    from cowork.factory.tray_reopen import writer_reopen_go_used
 
     with read_transaction(db_uri=db_uri) as db:
         send = db.get(LibraryTraySendRow, submission.tray_send_id)
@@ -56,7 +54,9 @@ def reopening_send(*, db_uri: str, session_id: str, submission: EngineSubmission
             send is not None and launch is not None and launch.seq == submission.launch_seq
             and launch.harness == "codex_engine" and send.session_id == session_id
             and SessionLaunchingData.model_validate(launch.data).relaunch == "reopen"
-            and reopen_go_used(session=db, send=send)
+            and send.owner_user_id == launch.user_id and send.project_id == launch.project_id
+            and send.harness == launch.harness
+            and writer_reopen_go_used(session=db, owner=launch.user_id, session_id=session_id)
         )
 
 

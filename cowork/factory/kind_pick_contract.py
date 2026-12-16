@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, 
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import ModelId
 from cowork.factory.events import Effort, HarnessPick, LaunchMode, PrefillSource
-from cowork.factory.work_item_contracts import WorkKind
+from cowork.factory.work_item_contracts import WorkItemMode, WorkKind
 
 # Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_KIND_OF_WORK_PATH = "/api/v1/factory/kind-of-work"
@@ -48,7 +48,7 @@ class UserDefaultPick(DefaultPickWrite):
 class KindPickWrite(DefaultPickWrite):
     harness: Harness
     launch_mode: LaunchMode | None = None
-    mode: Literal["manual", "auto"]
+    mode: WorkItemMode
 
     @model_validator(mode="after")
     def _check_harness(self) -> Self:
