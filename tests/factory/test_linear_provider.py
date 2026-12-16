@@ -9,7 +9,7 @@ import pytest
 from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject, ProjectConnection
 from cowork.factory import linear_provider
-from cowork.factory.linear_contracts import LinearRefusal, LinearUpdateInput
+from cowork.factory.linear_contracts import LinearRefusal, LinearTextChange, LinearUpdateInput
 from cowork.factory.work_item_contracts import SourceLink
 
 
@@ -25,6 +25,10 @@ class LinearService:
         self.posts = []
         self.refuse = None
         self.error_status = 200
+        #: The GraphQL error that a refused operation answers.
+        self.error = {"message": "The issue could not be saved"}
+        #: An operation and the data it answers in place of its own.
+        self.malformed = None
 
     def issue(self, number, *, team="ENG", uid=None, parent=None):
         uid = uid or str(uuid4())
@@ -44,16 +48,21 @@ class LinearService:
         op = body["query"].split()[1].split("(")[0]
         args = body["variables"]
         if op == self.refuse:
-            return httpx.Response(self.error_status, json={"errors": [{"message": "The issue could not be saved"}]})
+            return httpx.Response(self.error_status, json={"errors": [self.error]})
+        if self.malformed is not None and op == self.malformed[0]:
+            return httpx.Response(200, json={"data": self.malformed[1]})
         if op == "FactoryLinearIssues":
             match = args["filter"]
-            team = match["team"]["key"]["eq"]
+            team = match["team"]["key"]["eq"] if "team" in match else None
             if "number" in match:
                 ref = f"{team}-{match['number']['eq']}"
                 nodes = [issue for issue in self.issues.values() if issue["identifier"] == ref]
             else:
                 nodes = [issue for issue in self.issues.values()
-                         if issue["team"]["key"] == team and issue["id"] == match["id"]["eq"]]
+                         if team in (None, issue["team"]["key"]) and issue["id"] == match["id"]["eq"]]
+            if "includeArchived: true" not in body["query"]:
+                # Linear leaves archived and deleted issues out unless the query asks for them.
+                nodes = [issue for issue in nodes if not (issue["archivedAt"] or issue["trashed"])]
             data = {"issues": {"nodes": nodes}}
         elif op == "FactoryLinearTeam":
             data = {"teams": {"nodes": [{"id": "team-ENG", "key": "ENG", "name": "Engineering"}]}}
@@ -156,9 +165,10 @@ def test_an_issue_the_person_archived_asks_for_another_id(provider_for, gone):
     provider, remote = provider_for({"api_key": "key"}, "key")
     args = dict(id=str(uuid4()), title="Draft", description="Text", priority=0, parent=None)
     created = provider.create(**args)
-    assert provider.reserved(args["id"]) == created
+    assert provider.reserved(args["id"]) == linear_provider.ReservedIssue(source=created, team="ENG", archived=False)
     remote.issues[args["id"]].update(gone)
-    assert provider.reserved(args["id"]) is None
+    # Linear lists an archived or deleted issue only when the query asks for those too.
+    assert provider.reserved(args["id"]) == linear_provider.ReservedIssue(source=created, team="ENG", archived=True)
     with pytest.raises(linear_provider.ReservedIssueArchived):
         provider.create(**args)
     assert len(remote.posts) == 1
@@ -206,13 +216,17 @@ def test_a_description_patch_goes_through_after_linear_rewrote_the_bullets(provi
     assert len(remote.links) == 1
 
 
-def test_a_reserved_issue_is_found_only_in_the_team_it_was_created_in(provider_for):
+def test_a_reserved_issue_is_found_in_whatever_team_it_is_now(provider_for):
+    """A person may move the issue to another team, which keeps its UUID and gives it that team's identifier."""
     provider, remote = provider_for({"api_key": "key-test"}, "key-test")
     left = remote.issue(7)
-    assert provider.reserved(left["id"]).ref == "ENG-7"
+    found = provider.reserved(left["id"])
+    assert (found.source.ref, found.team) == ("ENG-7", "ENG")
     assert provider.reserved(str(uuid4())) is None
-    provider.team = "OPS"
-    assert provider.reserved(left["id"]) is None
+    left.update(identifier="OPS-4", url="https://linear.app/example/issue/OPS-4", team={"id": "team-OPS", "key": "OPS"})
+    moved = provider.reserved(left["id"])
+    assert (moved.source.ref, moved.team, moved.archived) == ("OPS-4", "OPS", False)
+    assert remote.posts == []
 
 
 def test_edited_fields_and_relations_retry_after_partial_success(provider_for):
@@ -314,3 +328,38 @@ def test_removing_a_symmetric_link_stored_on_the_other_endpoint(provider_for):
         ("remove", "related", "ENG-1", "ENG-2")]
     assert provider.update(args, preview.changes, preview.description_digest).ref == "ENG-1"
     assert remote.posts == [("FactoryLinearRemoveRelation", {"id": "original"})]
+
+
+@pytest.mark.parametrize("data", [{}, {"issues": None}, {"issues": {"nodes": [{"id": "only-an-id"}]}}],
+                         ids=["no-issues", "null-issues", "partial-issue"])
+def test_a_reply_this_module_cannot_read_is_a_refusal(provider_for, data):
+    """It reaches the agent as linear_failed, never as a server error."""
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    remote.issue(1)
+    remote.malformed = ("FactoryLinearIssues", data)
+    args = LinearUpdateInput(issue="ENG-1", status="Done")
+    calls = {
+        "create": lambda: provider.create(id=str(uuid4()), title="Draft", description="Text", priority=0, parent=None),
+        "reserved": lambda: provider.reserved(str(uuid4())),
+        "preview": lambda: provider.preview(args),
+        "update": lambda: provider.update(args, [LinearTextChange(label="status", before="Todo", after="Done")], None),
+    }
+    for name, write in calls.items():
+        with pytest.raises(LinearRefusal) as refused:
+            write()
+        assert str(refused.value) == "linear_failed: Linear returned an unexpected reply", name
+    assert remote.posts == []
+
+
+@pytest.mark.parametrize(("error", "reason"), [
+    ({"message": "Argument Validation Error", "extensions": {"userPresentableMessage": "Title is too long"}},
+     "Title is too long"),
+    ({"message": "Argument Validation Error", "extensions": {"code": "INVALID_INPUT"}}, "Argument Validation Error"),
+], ids=["readable", "generic"])
+def test_a_refusal_carries_linears_readable_reason(provider_for, error, reason):
+    """Linear writes a reason a person can read beside a generic message, and only the generic one is always there."""
+    provider, remote = provider_for({"api_key": "key"}, "key")
+    remote.refuse, remote.error_status, remote.error = "FactoryLinearCreate", 400, error
+    with pytest.raises(LinearRefusal) as refused:
+        provider.create(id=str(uuid4()), title="Draft", description="Text", priority=0, parent=None)
+    assert str(refused.value) == f"linear_failed: {reason}"

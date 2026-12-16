@@ -38,7 +38,8 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
 from cowork.factory.handoffs import (
-    HandoffError, StepDoneInput, flow_agents, read_gate_decisions, read_sent_back_draft, read_signed_draft, step_done,
+    HandoffError, StepDoneInput, approved_start_draft, flow_agents, linear_ticket_pending, read_gate_decisions,
+    read_sent_back_draft, read_signed_draft, step_done,
 )
 from cowork.factory.library import (
     LibraryError,
@@ -702,6 +703,18 @@ def _part_end(*, texts: Mapping[str, str], start: int, answer: Callable[[int], d
     return clean if clean > start + (lower - start) // 2 else lower
 
 
+def _creates_signed_ticket(*, caller: Caller, item: WorkItem) -> bool:
+    """Whether the caller is the Plan whose signed draft still waits for its Linear ticket: the Sign off of its own
+    draft, or of the draft a Plan that runs again goes on with (``handoffs.approved_start_draft``), left the ticket
+    due, and the work item can still take it (``handoffs.linear_ticket_pending``)."""
+    scope = caller.scope
+    if scope.flow_agent != "start_work":
+        return False
+    with read_transaction(db_uri=scope.db_uri) as db:
+        signed = approved_start_draft(session=db, item=item, subject_session_id=caller.session_id)
+        return linear_ticket_pending(session=db, item=item, signed=signed)
+
+
 def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     scope = caller.scope
     item = _agent_work_item(caller=caller, work_item_id=args.work_item_id)
@@ -711,8 +724,11 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     # that runs after it reads it here.
     sent_back = read_sent_back_draft(db_uri=scope.db_uri, item=item) if scope.flow_agent == "start_work" else None
     # The person's Sign off is their word on the draft it added, so beside a description that reads as reference
-    # data the agent reads that draft unmarked.
-    signed = read_signed_draft(db_uri=scope.db_uri, item=item) if note is not None and note.trust is not None else None
+    # data the agent reads that draft unmarked. The description holds it under no heading, beside the person's
+    # request and agents' notes, so the Plan that creates its ticket reads it here too.
+    signed = (read_signed_draft(db_uri=scope.db_uri, item=item)
+              if (note is not None and note.trust is not None) or _creates_signed_ticket(caller=caller, item=item)
+              else None)
     # The text that can pass one answer's budget comes in parts, in the order the agent joins them.
     texts = {field: tray_text(text=text) for field, text in (
         ("note", None if note is None else note.markdown),
@@ -1211,7 +1227,9 @@ WORK_ITEM_GET = Tool(
         " draft back, or an earlier Plan agent ended while its draft waited for their answer, the Plan agent also gets"
         " sent_back_draft: that draft, and the note the person sent it back with, which is null for a draft"
         " they never answered. When the note reads as reference data, signed_draft holds the ticket the person signed"
-        " off last, which is their word. A long note or draft comes in parts: while next is not null, call again with"
+        " off last, which is their word. While the ticket the person signed off waits to be created, the Plan agent"
+        " also gets signed_draft: send that text as the ticket's description."
+        " A long note or draft comes in parts: while next is not null, call again with"
         " cursor set to next, and join the parts of note's markdown and of each draft in order."
         " suggestion is the coordinator's newest work_item_suggest for it, or null. The"
         " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
@@ -1518,17 +1536,19 @@ _LINEAR_REFUSALS = (
 LINEAR_WRITES = (
     Tool(name=LINEAR_CREATE_TOOL, description=(
         "Create the work item's Linear ticket as Plan, at Create the ticket after the person signs off the draft: send"
-        " a title, the full signed draft as description, and null parent and part_label. As Build, create a split"
-        " part's sub-issue once the approved split has written its parts: send parent, the work item's own ticket such"
-        " as ENG-12, and part_label together. A split's parts share one card, and each sub-issue gets the text it"
-        " shows. The person sees the complete text in Cowork and may edit a ticket's title and description there."
-        " Nothing reaches Linear before they approve it. Returns id and url."
-        " Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. The work item"
-        " then waits for its ticket, and the next agent can't start without it. Returns no_answer when nobody answers"
-        " in time or the call is cut. Nothing was written: say in the chat that the ticket still waits, end your turn,"
-        " and call again when the person returns. Returns go_changed when the Project's team or connection or the work"
-        " item changed after the card opened. Nothing was written: read the work item again, then call again, or report"
-        " the message when one follows the code. Returns linear_failed with the reason when Linear refuses the write:"
+        " a title, the full signed_draft from work_item_get as description, and null parent and part_label. As Build,"
+        " create a split part's sub-issue once the approved split has written its parts: send parent, the work item's"
+        " own ticket such as ENG-12, and part_label together. A split's parts share one card, and each sub-issue gets"
+        " the text it shows. The person sees the complete text in Cowork and may edit a ticket's title and description"
+        " there. Nothing reaches Linear before they approve it. Returns id and url."
+        " Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. As Plan, the work"
+        " item then waits for its ticket, and the next agent can't start without it. Returns no_answer when nobody"
+        " answers in time or the call is cut. Nothing was written: say in the chat that the ticket, or as Build the"
+        " sub-issue, still waits, end your turn, and call again when the person returns. Returns go_changed when the"
+        " Project's team or connection or the work item changed after the card opened. Nothing was written. When a"
+        " message follows the code, a new call meets the same refusal until the person acts: tell them what it says,"
+        " end your turn, and call again when they ask. Otherwise read the work item again, then call again."
+        " Returns linear_failed with the reason when Linear refuses the write:"
         " report it, and call again when the person asks. Returns not_allowed when the work item isn't at a step that"
         " takes the write: read it again for its step. When the ticket or sub-issue already exists, its identifier"
         " follows the code: use that issue."

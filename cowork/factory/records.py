@@ -980,16 +980,25 @@ def _waits_on_an_ask(*, session: Session, session_id: str, at: datetime) -> bool
     """Whether the session waited on an ask at ``at``. An ask it waits on
     moves it from Working to Needs you. An Enter then answers the
     ask's menu, and the answer counts on its own. An ask the agent doesn't
-    wait on, such as a rule proposal, the sub-issues' card or a question on its Library page,
-    leaves it Working, and so does an ask whose answer the window delivered."""
-    query = select(AskRow.kind, AskRow.source).where(
+    wait on, such as a rule proposal or a question on its Library page,
+    leaves it Working, and so does an ask whose answer the window delivered. The sub-issues' card, which Cowork opens
+    ahead of Build's calls, holds Build only once a part's hook or call waits on it, which its ``ask.returned`` says,
+    as in ``session_state``."""
+    query = select(AskRow.ask_id, AskRow.kind, AskRow.source).where(
         AskRow.session_id == session_id,
         col(AskRow.kind).not_in(NONBLOCKING_ASK_KINDS), col(AskRow.page_id).is_(None),
         AskRow.opened_at <= at,
         or_(AskRow.state == "open", col(AskRow.answered_at) > at),
         or_(col(AskRow.sent_at).is_(None), col(AskRow.sent_at) > at),
     )
-    return any(not opened_ahead(kind=kind, source=source) for kind, source in session.exec(query).all())
+    rows = session.exec(query).all()
+    ahead = [ask_id for ask_id, kind, source in rows if opened_ahead(kind=kind, source=source)]
+    if len(ahead) < len(rows):
+        return True
+    return bool(ahead) and session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "ask.returned", FactoryEventRow.at <= at,
+        func.json_extract(FactoryEventRow.data, "$.ask_id").in_(ahead),
+    ).limit(1)).first() is not None
 
 
 def _already_stopped(*, session: Session, session_id: str, turn_index: int) -> bool:
