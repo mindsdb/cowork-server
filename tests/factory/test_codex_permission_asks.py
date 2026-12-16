@@ -19,7 +19,7 @@ import pytest
 from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.factory import codex_permission_asks, events, hosted_tabs
-from cowork.factory.ask_answers import PermissionAnswer, remember_rule
+from cowork.factory.ask_answers import PermissionAnswer
 from cowork.factory.ask_broker import AskError, get_ask_broker
 from cowork.factory.ask_records import Ask, AskQuestion, Handoff, HookMatch, ask_from_row
 from cowork.factory.claude_permission_asks import id_digest
@@ -99,9 +99,9 @@ class Tab:
         assert self.row(self.ask_id(request_id)).state == "answered"
         return text
 
-    async def answer(self, ask_id: str, decision: str) -> None:
+    async def answer(self, ask_id: str, decision: str, **fields) -> None:
         broker = get_ask_broker(db_uri=self.scope.db_uri)
-        await asyncio.to_thread(broker.answer, ask_id=ask_id, body={"decision": decision})
+        await asyncio.to_thread(broker.answer, ask_id=ask_id, body={"decision": decision, **fields})
 
 
 def launch(home, *, harness_version: str | None = CODEX_TAB_INBOX_ANSWERS_VERSION, trust_step: bool = False) -> int:
@@ -176,10 +176,39 @@ async def test_the_inbox_answer_goes_back_as_codexs_hook_output_and_the_receipt_
     assert (answered.state, answered.answered_in, answered.decision) == ("answered", "inbox", decision)
 
 
-def test_the_deny_names_cowork():
+def test_the_deny_names_cowork_or_says_the_note():
     assert DENIED_MESSAGE == "Denied in Cowork"
     assert codex_permission_asks.codex_decision(answer=PermissionAnswer(decision="deny")) == DENY
     assert codex_permission_asks.codex_decision(answer=PermissionAnswer(decision="allow_once")) == ALLOW
+    noted = PermissionAnswer(decision="deny", note="Run the unit tests only.")
+    assert codex_permission_asks.codex_decision(answer=noted) == decision_text(
+        {"behavior": "deny", "message": "Run the unit tests only."})
+
+
+@pytest.mark.parametrize("decision", ["allow_rule", "allow_session", "allow_auto"])
+async def test_a_codex_card_refuses_a_lasting_choice_and_sends_a_denys_note(tab, decision):
+    call = recorded_calls("shell")[0]
+    pending = asyncio.create_task(tab.call(call))
+    ask_id = tab.ask_id(3)
+    await tab.opened(ask_id)
+    with pytest.raises(AskError) as refused:
+        await tab.answer(ask_id, decision)
+    assert refused.value.status_code == 422 and tab.row(ask_id).sent_at is None
+    await tab.answer(ask_id, "deny", note="Run the unit tests only.")
+    assert await tab.decided(3, await pending) == decision_text({"behavior": "deny", "message": "Run the unit tests only."})
+
+
+@pytest.mark.parametrize("decision", ["allow_rule", "allow_session", "allow_reads", "allow_folder", "allow_edits",
+                                      "allow_edits_folder", "allow_auto"])
+def test_a_codex_hold_itself_refuses_every_lasting_choice(decision):
+    """Codex keeps nothing from a hook's allow, so its hold refuses a lasting choice even past a card that offered one."""
+    hold = codex_permission_asks.CodexPermissionHold(ask_id="ask", expires_at=datetime.now(UTC) + timedelta(minutes=1),
+                                                     on_release=lambda: None, on_unconfirmed=lambda: None)
+    hold.check(answer=PermissionAnswer(decision="allow_once"))
+    hold.check(answer=PermissionAnswer(decision="deny", note="Run the unit tests only."))
+    with pytest.raises(AskError) as refused:
+        hold.check(answer=PermissionAnswer(decision=decision))
+    assert refused.value.status_code == 422
 
 
 def test_the_route_reads_and_answers_the_bridges_one_tool():
@@ -198,8 +227,8 @@ async def test_a_bash_card_states_the_command_never_codexs_description(tab):
     row = await tab.opened(tab.ask_id(3))
     assert (row.summary, row.grant["type"], row.grant["command"]) == ("Bash", "command", "git checkout -b part-1")
     assert "elevated access" not in json.dumps([row.summary, row.grant])
-    # Codex keeps no rule from a hook's allow, so the card offers no rule to remember.
-    assert remember_rule(ask=ask_from_row(row=row)) is None
+    # Codex keeps nothing from a hook's allow, so the card offers only Allow once and Deny.
+    assert ask_from_row(row=row).grant.choices == []
     assert HookMatch.model_validate(row.hook_match) == HookMatch(
         launch=tab.scope.launch_seq, conversation=id_digest(arguments["session_id"]),
         input=permission_match_key(tool_name="Bash", tool_input=arguments["tool_input"]),
@@ -353,25 +382,43 @@ async def test_from_the_floor_on_the_inbox_answers_and_below_it_the_card_is_for_
     assert await tab.decided(3, await pending) == DENY
 
 
-async def test_an_mcp_tool_whose_input_the_card_cant_state_goes_to_the_tab_at_once(tab):
+async def test_an_mcp_tools_card_shows_every_argument_and_the_inbox_answers_it(tab):
     for request_id, call in zip((3, 4), recorded_calls("mcp_tools"), strict=True):
-        assert result(await tab.call(call)) == NO_DECISION
-        row = tab.row(tab.ask_id(request_id))
-        assert (row.answerable_in, row.summary, row.grant) == (["tab"], call["params"]["arguments"]["tool_name"], None)
+        arguments = call["params"]["arguments"]
+        pending = asyncio.create_task(tab.call(call))
+        row = await tab.opened(tab.ask_id(request_id))
+        assert (row.answerable_in, row.summary, row.grant["type"]) == (["inbox"], arguments["tool_name"], "mcp_tool")
+        assert row.grant["arguments"] == [{"name": name, "value": value} for name, value in arguments["tool_input"].items()]
+        await tab.answer(tab.ask_id(request_id), "allow_once")
+        assert await tab.decided(request_id, await pending) == ALLOW
 
 
 @pytest.mark.parametrize("patch", [
     "*** Begin Patch\n*** Update File: notes.md\n@@\n-old\n+new\n*** End Patch\n",
     "*** Begin Patch\n*** Update File: notes.md\n@@\n+# don't hold this\n*** End Patch\n",
 ], ids=["balanced-quotes", "unbalanced-quote"])
-async def test_an_apply_patch_ask_goes_to_the_tab_at_once_whatever_its_quotes(tab, patch):
-    """Codex 0.173.0 asks to apply a patch with the whole patch as the call's ``command``. Codex's own prompt shows
-    the patch's diff, which no card can, so the ask opens for the tab, as one whose quotes don't balance does."""
+async def test_an_apply_patch_card_shows_its_files_and_the_whole_patch(tab, patch):
+    """Codex 0.178.0 asks to apply a patch with the whole patch as the call's ``command``, and its own prompt shows
+    the diff. The card shows the files and the whole patch, whatever its quotes, and the Inbox answers it."""
     call = recorded_calls("shell")[0]
+    call["params"]["arguments"].update(tool_name="apply_patch", tool_input={"command": patch})
+    pending = asyncio.create_task(tab.call(call))
+    row = await tab.opened(tab.ask_id(3))
+    assert (row.answerable_in, row.summary) == (["inbox"], "apply_patch")
+    assert (row.grant["type"], row.grant["paths"], row.grant["patch"], row.grant["choices"]) == (
+        "file_write", ["notes.md"], patch, [])
+    await tab.answer(tab.ask_id(3), "allow_once")
+    assert await tab.decided(3, await pending) == ALLOW
+
+
+async def test_an_apply_patch_that_may_hold_a_credential_goes_to_the_tab(tab):
+    call = recorded_calls("shell")[0]
+    patch = "*** Begin Patch\n*** Add File: .env\n+API_TOKEN=fixture-value-0123456789\n*** End Patch\n"
     call["params"]["arguments"].update(tool_name="apply_patch", tool_input={"command": patch})
     assert result(await asyncio.wait_for(tab.call(call), 5)) == NO_DECISION
     row = tab.row(tab.ask_id(3))
-    assert (row.answerable_in, row.summary, row.grant, row.expires_at) == (["tab"], "apply_patch", None, None)
+    assert (row.answerable_in, row.grant["withheld"], row.grant["patch"], row.grant["paths"]) == (
+        ["tab"], "credential", None, [])
 
 
 @pytest.mark.parametrize(("description", "held"), [

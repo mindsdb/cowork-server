@@ -5,13 +5,14 @@ from pydantic import ValidationError
 from sqlmodel import col, select
 
 from cowork.factory.ask_records import (
-    Ask, AskOpenedData, AskQuestion, Proposal, ask_from_row, ask_row, harness_offers,
+    Ask, AskOpenedData, AskQuestion, Grant, Proposal, ask_from_row, ask_row, harness_offers,
 )
 from cowork.factory.ask_broker import finish_in_transaction
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import AskOpened, SessionLaunching, SessionLaunchingData
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import AskRow, FactoryEventRow
+from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.snapshot import (
     _newest_restart_withdrawals, _open_asks, _recent_restarted_asks, read_factory_state,
 )
@@ -19,7 +20,8 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 
 @pytest.mark.parametrize(("kind", "fields"), [
-    ("permission", {"grant": {"type": "command", "command": "git status", "remember": "git status"}}),
+    ("permission", {"grant": {"type": "command", "command": "git status", "choices": [
+        {"decision": "allow_rule", "keeps": ["git status *"], "warning": None}, {"decision": "allow_auto"}]}}),
     ("question", {"questions": [{"text": "Which files?", "options": [{"label": "main.py", "description": "The entry point"}], "multi_select": True}],
                   "files": ["main.py"], "question_id": "broker-2"}),
     ("plan_review", {"plan": "Fix the parser.", "parts": [{
@@ -342,3 +344,11 @@ def test_a_codex_engine_offers_any_level_of_the_reasoning_effort_shape(harness, 
     """The Codex engine takes the levels its model advertises, which its task's creation checks; every other
     harness keeps its own set."""
     assert harness_offers(harness=harness, effort=effort) is offered
+
+
+def test_a_grant_offers_each_lasting_choice_once():
+    """One answer names one choice, so two rules under one choice would leave the agent's answer unclear."""
+    with pytest.raises(ValidationError, match="an answer names one choice"):
+        Grant(type="command", command="npm run build", choices=[
+            PermissionChoice(decision="allow_rule", keeps=["npm run *"]), PermissionChoice(decision="allow_rule", keeps=["npm *"]),
+        ])

@@ -61,6 +61,7 @@ from tests.factory.test_launch_go import (
 )
 from tests.factory.test_start_box import PICK as CLAUDE_START_PICK
 from tests.factory.test_start_box import START
+from tests.factory.test_codex_permission_asks import ALLOW
 from tests.factory.test_session_end import interventions_of
 
 store = test_launch_go.store
@@ -1441,8 +1442,9 @@ def mcp_capability(store: Store, *, session_id: str, seq: int) -> str:
 
 
 async def test_with_a_session_folder_the_installed_shim_relays_a_permission_request(store):
-    """Codex 0.173.0's calls for an MCP tool whose input the card can't state each open a card for the tab, and
-    each returns no decision at once, so Codex asks in its tab (``codex_0_173_permission_mcp_tools.jsonl``)."""
+    """Codex 0.173.0's calls for an MCP tool each open a card that states the tool's every argument, so each call
+    waits for the Inbox alone, since Codex shows no prompt then, and the Inbox's Allow once comes back through the
+    shim (``codex_0_173_permission_mcp_tools.jsonl``)."""
     async with _client() as client:
         session_id, seq = await codex_launched(client, store)
     folder = store.home / "factory" / "sessions" / session_id
@@ -1462,6 +1464,11 @@ async def test_with_a_session_folder_the_installed_shim_relays_a_permission_requ
         # Codex keeps stdin open while its session runs. Closing it would abandon a call still in flight.
         process.stdin.write((PERMISSION_FIXTURES / "codex_0_173_permission_mcp_tools.jsonl").read_bytes())
         await process.stdin.drain()
+        async with asyncio.timeout(10):
+            while len(opened := [ask_id for ask_id, state in _ask_states(store, session_id) if state == "open"]) < 2:
+                await asyncio.sleep(0.05)
+        for ask_id in opened:
+            get_ask_broker(db_uri=store.db_uri).answer(ask_id=ask_id, body={"decision": "allow_once"})
         while not {3, 4} <= replies.keys():
             line = await asyncio.wait_for(process.stdout.readline(), timeout=10)
             assert line, "the bridge exited before it answered both calls"
@@ -1475,14 +1482,16 @@ async def test_with_a_session_folder_the_installed_shim_relays_a_permission_requ
             process.kill()
             await process.wait()
         await listener.stop()
-    assert [replies[request_id]["result"] for request_id in (3, 4)] == [mcp_bridge.NO_DECISION] * 2
-    assert asks_of(store, session_id) == [
-        ("permission", "open", "mcp__linear__get_issue"), ("permission", "open", "mcp__linear__save_issue"),
-    ]
+    assert [replies[request_id]["result"]["content"][0]["text"] for request_id in (3, 4)] == [ALLOW] * 2
     with read_transaction(db_uri=store.db_uri) as db:
         assert {tuple(row.answerable_in) for row in db.exec(select(AskRow).where(AskRow.session_id == session_id))} == {
-            ("tab",),
+            ("inbox",),
         }
+
+
+def _ask_states(store: Store, session_id: str) -> list[tuple[str, str]]:
+    with read_transaction(db_uri=store.db_uri) as db:
+        return [(row.ask_id, row.state) for row in db.exec(select(AskRow).where(AskRow.session_id == session_id))]
 
 
 @pytest.mark.parametrize("harness", [harness for harness in get_args(Harness) if harness != "codex_tab"])

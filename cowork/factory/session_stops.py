@@ -11,6 +11,7 @@ from cowork.factory.contract import COWORK_MCP_SERVER, StopHow
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.linear_contracts import APPROVED_LINEAR_DECISIONS
 from cowork.factory.models import FactoryEventRow
+from cowork.factory.permission_choices import ALLOWS
 
 if TYPE_CHECKING:
     from cowork.factory.session_state import SessionProjection
@@ -68,7 +69,7 @@ _PREVIOUS_PHASE = {
 _GAP_LINES = {"no_row": "stop_no_row", "dialog": "stop_dialog", "unconfirmed": "stop_unconfirmed"}
 #: The decisions that let the asking agent's tool run, so a Stop now that waited on the ask waits for that tool too.
 #: A Linear card names what it approved as its decision, and its write to Linear is still under way.
-_ALLOWING_DECISIONS = frozenset({"allow", "allow_once", "allow_rule"}) | APPROVED_LINEAR_DECISIONS
+_ALLOWING_DECISIONS = frozenset({"allow", *ALLOWS}) | APPROVED_LINEAR_DECISIONS
 #: The prefix a Claude Code tab gives each Cowork MCP tool's name. A Codex engine's ``tool.used`` names the tool
 #: without it, so an ask's grant and the tool's use can spell the same tool two ways.
 _COWORK_TOOL_PREFIX = f"mcp__{COWORK_MCP_SERVER}__"

@@ -205,6 +205,13 @@ def test_a_deny_changes_nothing_and_an_allow_carries_no_message():
     with pytest.raises(ValidationError):
         PermissionDecision(behavior="allow", message="no")
     with pytest.raises(ValidationError):
+        PermissionDecision(behavior="allow", interrupt=True)
+    # Claude Code drops a stopping deny's message, so a deny either stops the agent or tells it what to do.
+    with pytest.raises(ValidationError):
+        PermissionDecision(behavior="deny", message="Use pnpm.", interrupt=True)
+    assert PermissionDecision(behavior="deny", interrupt=True).interrupt
+    assert PermissionDecision(behavior="deny", message="Use pnpm.").message == "Use pnpm."
+    with pytest.raises(ValidationError):
         SetMode(mode="bypassPermissions")
     with pytest.raises(ValidationError):
         SetMode(mode="plan")
