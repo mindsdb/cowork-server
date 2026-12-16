@@ -15,7 +15,7 @@ from sqlmodel.sql.expression import SelectOfScalar
 from cowork.capability_tokens import SessionScope
 from cowork.factory.contract import LaunchMode
 from cowork.factory.coordinator_successors import visible_coordinator
-from cowork.factory.events import END_AGENT_REASON, Harness, SessionLaunchingData
+from cowork.factory.events import USER_END_REASONS, Harness, SessionLaunchingData
 from cowork.factory.library_listing import listed
 from cowork.factory.models import (
     FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow,
@@ -244,13 +244,14 @@ def after_launch(*, launch: FactoryEventRow) -> SelectOfScalar[FactoryEventRow]:
 
 
 def ended_by_user_in_transaction(*, session: Session, launch: FactoryEventRow) -> bool:
-    """Whether End agent ended this launch: a launcher ``session.ended`` with
-    reason ``end_agent`` after it (``after_launch``), whatever ends came later.
-    A hook can send any reason, so its end never counts. A relaunch is a new
-    launch, which the user hasn't ended."""
+    """Whether End agent, or the close of its work item, ended this launch: a
+    launcher ``session.ended`` with a reason of ``USER_END_REASONS`` after it
+    (``after_launch``), whatever ends came later. A hook can send any reason,
+    so its end never counts. A relaunch is a new launch, which the user hasn't
+    ended."""
     return session.exec(after_launch(launch=launch).where(
         FactoryEventRow.kind == "session.ended", FactoryEventRow.source == "launcher",
-        col(FactoryEventRow.data)["reason"].as_string() == END_AGENT_REASON,
+        col(FactoryEventRow.data)["reason"].as_string().in_(USER_END_REASONS),
     ).limit(1)).first() is not None
 
 

@@ -8,7 +8,7 @@ from uuid import uuid4
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 
-from cowork.factory import session_wrap_up, work_item_cleanup_stops
+from cowork.factory import session_wrap_up, work_item_cleanup_stops, work_item_close_ends
 from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -114,6 +114,11 @@ class StopBatch(BaseModel):
     cleanup_holders: list[work_item_cleanup_stops.CleanupHolder] = Field(
         default_factory=list, exclude_if=lambda holders: not holders,
     )
+    #: Closed work items' agents whose end is due: desktop main ends each one through End agent's path
+    #: (``work_item_close_ends``).
+    ending_agents: list[work_item_close_ends.ClosingAgent] = Field(
+        default_factory=list, exclude_if=lambda agents: not agents,
+    )
 
 
 class NoSuchAgent(Exception):
@@ -187,7 +192,9 @@ def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_o
                     force_offered=attempt.phase == "force_offered",
                 ))
     holders, retiring = work_item_cleanup_stops.stopped_holders(session, owner)
-    return StopBatch(commands=commands, pending=pending or retiring, watches=watches, cleanup_holders=holders)
+    ending, ends_later = work_item_close_ends.ending_agents(session=session, owner=owner, at=datetime.now(UTC))
+    return StopBatch(commands=commands, pending=pending or retiring or bool(ending) or ends_later, watches=watches,
+                     cleanup_holders=holders, ending_agents=ending)
 
 
 def _append(session: Session, record: FactorySessionRow, data: StopRequestedData | StopUpdatedData | StoppedData,

@@ -152,6 +152,11 @@ class SnapshotWorkItem(WorkItem):
     #: The Sign off that counts for the item's current Plan (``StartSignOff``), or None while the item is in progress
     #: at Plan and its Plan isn't signed off, and on every other item.
     start_sign_off: StartSignOff | None
+    #: Whether a hand-off on the open item is on its way to an agent: a Start whose launch hasn't used its go yet
+    #: (``handoffs.starts_on_their_way``), or a Sign off whose line hasn't started the agent's next turn yet
+    #: (``sign_off_line.lines_on_their_way``). The Inbox keeps such an item In progress through the hand-off, when no
+    #: agent of it runs and no ask of it is open. cowork mirrors it as ``InboxWorkItem.handoff_under_way``.
+    handoff_under_way: bool = False
 
 
 class LatestPage(BaseModel):

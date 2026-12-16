@@ -426,6 +426,37 @@ def _hosted_line_on_its_way(*, db: Session, session_id: str, answered_at: dateti
     ).limit(1)).first() is not None
 
 
+def lines_on_their_way(*, db: Session, owner: str) -> set[str]:
+    """The work items of ``owner``'s agents whose due line (_due_line) is on its way to them now, read in the
+    caller's transaction: the Sign off was answered, or its line claimed, under ``SUBMIT_CHECK`` ago, or a hosted
+    tab's line waits in desktop main's queue or was typed that recently (_hosted_line_on_its_way). The agent's next
+    turn ends the wait, and a line that never arrives stops counting once those times pass, when Continue carries it.
+    """
+    recent = datetime.now(UTC) - SUBMIT_CHECK
+    record = FactorySendRecordRow
+    held = select(record.session_id).where(
+        record.owner_user_id == owner, record.box == "sign_off_delivery",
+        or_(col(record.state) == "queued", and_(col(record.state) == "written", col(record.written_at) >= recent)),
+    )
+    candidates = db.exec(select(AskRow.session_id).where(
+        AskRow.user_id == owner, *_line_asks(),
+        or_(col(AskRow.answered_at) >= recent, col(AskRow.go_used_at) >= recent, col(AskRow.session_id).in_(held)),
+    ).distinct()).all()
+    items: set[str] = set()
+    for session_id in candidates:
+        assert session_id is not None
+        try:
+            row = _due_line(db=db, owner=owner, session_id=session_id)
+        except UnknownSession:
+            continue
+        if row is None or row.work_item_id is None:
+            continue
+        claimed_lately = any(at is not None and at >= recent for at in (row.answered_at, row.go_used_at))
+        if claimed_lately or _hosted_line_on_its_way(db=db, session_id=session_id, answered_at=row.answered_at):
+            items.add(row.work_item_id)
+    return items
+
+
 def send_continue_line(*, db_uri: str, owner: str, session_id: str) -> SessionContinueSent:
     """Carry the person's Continue to ``owner``'s agent in ``session_id`` once its line is due at the click
     (_due_line).

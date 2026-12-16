@@ -1723,3 +1723,53 @@ async def test_only_the_first_agent_of_a_start_that_names_a_page_updates_it(stor
     assert refused == "not_your_page"
     assert denials(factory_home, second) == [("library_write", "not_your_page")]
     assert kept_versions(factory_home, page_id) == versions_before
+
+
+def handoff_under_way(store: Store) -> bool:
+    """The snapshot's ``SnapshotWorkItem.handoff_under_way`` for the store's work item."""
+    item, = (row for row in read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).work_items
+             if row.id == store.work_item_id)
+    return item.handoff_under_way
+
+
+async def test_a_start_is_under_way_from_its_go_until_its_launch_uses_it(store):
+    """Between the person's Start and the launch that uses its go, no agent of the work item runs and no ask of it is
+    open, so the snapshot says a hand-off is under way. The launch's own row takes over from there."""
+    open_next_agent(store)
+    assert not handoff_under_way(store)
+    record_go(db_uri=store.db_uri, ask_id=ASK, pick=PICK, start_line=START_LINE, go_by="click")
+    assert handoff_under_way(store)
+    async with _client() as client:
+        assert (await check(client, session_id=_session())).status_code == 200
+    assert stored_ask(store).go_used_at is not None
+    assert not handoff_under_way(store)
+
+
+async def test_a_failed_launch_ends_the_start_under_way(store):
+    """A failed launch opens the ask again and clears its go, so the work item waits on the person instead."""
+    recorded_go(store)
+    session = _session()
+    async with _client() as client:
+        assert (await check(client, session_id=session)).status_code == 200
+        failed = await client.post(LAUNCH_FAILED_PATH.format(session_id=session), headers=DESKTOP,
+                                   json={"reason": "spawn_failed"})
+        assert failed.status_code == 204
+    assert stored_ask(store).state == "open"
+    assert not handoff_under_way(store)
+
+
+async def test_a_cancelled_launch_holds_no_start_under_way(store):
+    """A go whose launch attempt a cancellation took can no longer start that launch."""
+    recorded_go(store)
+    session = _session()
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get_one(AskRow, ASK).launch_session_id = session
+        db.add(FactoryLaunchCancellation(session_id=session, ask_id=ASK))
+    assert not handoff_under_way(store)
+
+
+async def test_a_closed_work_item_holds_no_start_under_way(store):
+    recorded_go(store)
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get_one(FactoryWorkItemRow, store.work_item_id).state = "dropped"
+    assert not handoff_under_way(store)

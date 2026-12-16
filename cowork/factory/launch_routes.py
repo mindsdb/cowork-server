@@ -93,7 +93,7 @@ from cowork.factory.launches import (
 )
 from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, reopen, restorable_tabs
 from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest
-from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_session
+from cowork.factory.session_end import CloseCheckChanged, CloseEndNotDue, SessionNotFound, end_session
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore, require_registration_store
 from cowork.factory.work_items import WorkItemNotFound
@@ -349,7 +349,8 @@ def repair_mcp_shim(db_uri: RegistrationStore, helper: Literal["cowork-mcp", "co
 @router.post(factory_route(SESSION_END_PATH), status_code=204, responses={
     404: {"description": "session_not_found: no agent with this session id"},
     409: {"description": (
-        "close_check_changed: the asks the end would withdraw differ from the body's ask_ids; nothing was written"
+        "close_check_changed: the asks the end would withdraw differ from the body's ask_ids; "
+        "close_end_not_due: the body's close owes this launch no end now; nothing was written"
     )},
 })
 def end_agent(session_id: SessionIdText, db_uri: RegistrationStore, body: SessionEndRequest | None = None) -> Response:
@@ -360,11 +361,14 @@ def end_agent(session_id: SessionIdText, db_uri: RegistrationStore, body: Sessio
     appends ``session.ended``, and ``cowork.factory.event_stream._append``
     marks a MindsHub-served agent's total due when the session enters ``done``."""
     try:
-        end_session(db_uri=db_uri, session_id=_cleanup_session_key(session_id), ask_ids=body.ask_ids if body is not None else None)
+        end_session(db_uri=db_uri, session_id=_cleanup_session_key(session_id), ask_ids=body.ask_ids if body is not None else None,
+                    close=body.close if body is not None else None)
     except SessionNotFound:
         raise HTTPException(status_code=404, detail="session_not_found") from None
     except CloseCheckChanged:
         raise HTTPException(status_code=409, detail="close_check_changed") from None
+    except CloseEndNotDue:
+        raise HTTPException(status_code=409, detail="close_end_not_due") from None
     return Response(status_code=204)
 
 
