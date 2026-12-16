@@ -31,7 +31,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_answers import hook_plan
-from cowork.factory.auto_mode import auto_answer
+from cowork.factory.auto_mode import auto_offer
 from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.plan_picks import held_approvals_in_transaction, holds_launch, plan_picks, suggests_picks
 from cowork.factory.ask_broker import (
@@ -39,7 +39,7 @@ from cowork.factory.ask_broker import (
     queues_inbox_answers,
 )
 from cowork.factory.ask_records import (
-    NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
+    NONBLOCKING_ASK_KINDS, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
 )
 from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
@@ -48,6 +48,7 @@ from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.inbox_new import marked_seqs, read_unread
+from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, LibraryPageRow
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
@@ -60,7 +61,7 @@ from cowork.factory.schemas import (
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
 from cowork.factory.session_rows import agents_row_name, read_session_rows
 from cowork.factory.session_state import SessionRow
-from cowork.factory.work_item_contracts import PR_FIX, FlowAgent
+from cowork.factory.work_item_contracts import PR_FIX, FlowAgent, WorkKind
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
@@ -311,6 +312,7 @@ class _AskSettings:
         self._modes: dict[str, PermissionMode | None] = {}
         self._folders = AgentFolders(session)
         self._claude_skips: dict[str, bool | None] = {}
+        self._personal_kind_rows: dict[tuple[str, str, WorkKind], bool] = {}
         #: Whether this snapshot read Anton's write approval yet, and what it read: None for a read that failed.
         self._write_approval_read = False
         self._write_approval: AntonWriteApproval | None = None
@@ -327,6 +329,22 @@ class _AskSettings:
         if project_id not in self._claude_skips:
             self._claude_skips[project_id] = claude_mindshub_skips_asks(project_id=project_id)
         return self._claude_skips[project_id]
+
+    def personal_hold_row(self, *, row: AskRow, kind: WorkKind) -> bool:
+        recorded = row.start_opening["prefill"].get("personal_row_behind_override")
+        if isinstance(recorded, bool):
+            return recorded
+        # Older asks record the pick without its Settings scope.
+        key = (row.user_id, row.project_id, kind)
+        if key not in self._personal_kind_rows:
+            try:
+                self._personal_kind_rows[key] = personal_kind_behind_override(
+                    session=self._session, owner=row.user_id, project_id=row.project_id, work_kind=kind,
+                )
+            except (ValidationError, OSError) as error:
+                logger.warning("Cannot read the effective kind row for the held start", extra={"error_type": type(error).__name__})
+                self._personal_kind_rows[key] = False
+        return self._personal_kind_rows[key]
 
     def anton_write_approval(self) -> AntonWriteApproval | None:
         """Anton's write approval (``anton_write_approval``), read once per snapshot for the next-agent cards' mark
@@ -478,6 +496,11 @@ def _open_asks(
         ):
             permission = settings.permission(row=row, flow_agent=proposal.flow_agent)
             agent_folder = settings.agent_folder(row=row, proposal=proposal)
+        # Share the settings reads between the card and Auto's decision.
+        offer = auto_offer(
+            session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
+            suggest_picks=settings.suggest_picks, write_approval=settings.anton_write_approval,
+        )
         result.append(OpenAsk(
             **(row.model_dump() | {"proposal": proposal, "handoff": handoff}),
             terminal_reason=terminal_reason(row=row), agent_name=name,
@@ -500,11 +523,12 @@ def _open_asks(
                 plan_picks(session=session, row=row, suggest=settings.suggest_picks(session=session) is True)
                 if hook_plan(row=row) and "inbox" in row.answerable_in else None
             ),
-            # One read of a Project's hosted Claude settings, and one of Anton's write approval, serves the card's
-            # mark above and Auto's answer, and one read of the person's "Suggest each agent's picks" serves the
-            # plan's rows and Auto's answer.
-            auto=auto_answer(session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
-                             suggest_picks=settings.suggest_picks, write_approval=settings.anton_write_approval),
+            auto=offer if isinstance(offer, AutoAnswer) else None,
+            auto_start_hold=offer if isinstance(offer, str) else None,
+            auto_start_hold_personal_row=(
+                isinstance(offer, str) and proposal is not None and proposal.work_kind is not None
+                and settings.personal_hold_row(row=row, kind=proposal.work_kind)
+            ),
         ))
         # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
         if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):
