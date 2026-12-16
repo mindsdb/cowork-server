@@ -120,12 +120,19 @@ def _previous(*, session: Session, row: FactoryEventRow, work_item_id: str, sett
 
 
 def _holds_hand_off(*, session: Session, session_id: str | None) -> bool:
-    """Whether the agent holds an open Next agent or Sign off ask, whose line says more than a wait after it."""
-    return session_id is not None and session.exec(
-        select(AskRow.ask_id).where(
-            AskRow.state == "open", AskRow.session_id == session_id, col(AskRow.kind).in_(("next_agent", "sign_off")),
-        ).limit(1)
-    ).first() is not None
+    """Whether the agent holds an open Next agent or Sign off ask, or has written its closing note, whose line says
+    more than a wait after it. A closing note closes as it opens (``handoffs.finish_final_handoff``), and the agent
+    it ends waits with nothing left to do."""
+    if session_id is None:
+        return False
+    if session.exec(select(AskRow.ask_id).where(
+        AskRow.state == "open", AskRow.session_id == session_id, col(AskRow.kind).in_(("next_agent", "sign_off")),
+    ).limit(1)).first() is not None:
+        return True
+    newest = session.exec(select(AskRow.handoff).where(
+        AskRow.session_id == session_id, col(AskRow.handoff).is_not(None),
+    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+    return newest is not None and newest.get("kind") == "final"
 
 
 def _linear_line(*, agent: FlowAgent | None, write: dict | str) -> NewLine:
