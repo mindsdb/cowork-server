@@ -201,11 +201,10 @@ class SnapshotSessionRow(SessionRow):
     #: ``launch_seq`` names (``plan_picks.holds_launch``): the newest plan ask
     #: the agent opened since that launch closed as answered with a held
     #: approval. The window ends that process and starts the agent again when it
-    #: reads true here, and the relaunch answers ``held_plan_go``, or
-    #: ``untyped_plan_go`` in its place for Auto's approval on the person's own
-    #: sign-in. False once a later launch is on record, so no process that
-    #: carries the go is ended for it, when the hold was discarded or the
-    #: terminal's answer won, and on every other row. False too once that launch
+    #: reads true here, and the relaunch answers ``held_plan_go``. False once a
+    #: later launch is on record, so no process that carries the go is ended
+    #: for it, when the hold was discarded or the terminal's answer won, and on
+    #: every other row. False too once that launch
     #: closed, as after End agent or its process's own exit; a quit leaves it
     #: open. A start again that failed leaves the row false while the agent's
     #: next relaunch still answers ``held_plan_go``

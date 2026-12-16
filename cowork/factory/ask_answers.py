@@ -76,9 +76,10 @@ class PlanAnswer(_Body):
     note's length, and the note itself only on an approval that holds the agent, in the ask's private mark
     (``HookMatch.held_note``), for the start again to carry.
 
-    ``restart`` is the Effort and Ultracode the build runs at, which the window sends with an approval only when
-    one of them differs from what the agent's process runs at. An approval that carries it holds the agent in
-    plan mode, and the window starts its process again with them once the agent has the approval."""
+    ``restart`` is the Effort and Ultracode the build runs at, which the window sends with a click's approval only
+    when one of them differs from what the agent's process runs at. An approval that carries it holds the agent in
+    plan mode, and the window starts its process again with them once the agent has the approval. Auto approves a
+    plan as shown and never restarts the agent, so a body marked ``by_auto`` carries no ``restart``."""
 
     decision: Literal["plan_accepted", "send_back"]
     note: AskNoteText | None = None
@@ -90,6 +91,8 @@ class PlanAnswer(_Body):
     def _only_an_approval_restarts(self) -> "PlanAnswer":
         if self.decision != "plan_accepted" and (self.restart is not None or self.by_auto):
             raise ValueError("only an approval restarts the agent, and Auto only approves")
+        if self.by_auto and self.restart is not None:
+            raise ValueError("Auto approves a plan as shown and never restarts the agent")
         return self
 
 

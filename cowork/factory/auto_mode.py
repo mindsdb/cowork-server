@@ -11,11 +11,9 @@
   person ended waits. An ask the person's own change of the work item's repositories or kind of work opened
   again is still Auto's;
 - Build's, Debug's and Review's own Claude Code plan (``plan_picks.plan_writer_launch``), a split Build plan and
-  a Codex · MindsHub writer's plan: the approval, as written, with the effort and Ultracode the plan suggested.
-  Auto restarts an agent for its plan's suggestion once, and approves each later plan of that agent for the
-  process as it runs. While an approval holds the agent for a start again that has not happened yet, a plan it
-  opens waits on the user. The start again carries the go only into a process on MindsHub
-  (``plan_picks.held_plan_go``);
+  a Codex · MindsHub writer's plan: the approval, as written, on the effort and Ultracode the agent runs at. Auto
+  never applies the plan's suggestion, so it never restarts an agent. While a click's approval holds the agent
+  for a start again that has not happened yet, a plan it opens waits on the user;
 - Build's, Debug's and Review's Your sign-off: Sign off;
 - an ``ask_user`` question that names a suggested option: that option. An Anton agent asks with Anton's own
   ``ask_user`` instead, and only its chat's answer route answers that question or an Anton approval card
@@ -56,10 +54,7 @@ from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.permission_contracts import AntonWriteApproval, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
 from cowork.factory.kind_pick_contract import StartPrefill
-from cowork.factory.plan_picks import (
-    PlanPicksRead, SuggestPicksRead, plan_go_held, plan_picks, plan_writer_launch, suggests_picks,
-    suggested_restart,
-)
+from cowork.factory.plan_picks import plan_go_held, plan_picks, plan_writer_launch
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.suggested_picks import AntonPayerRead, read_anton_on_mindshub, runs_on_mindshub
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
@@ -287,32 +282,19 @@ def _held_plans(*, session: Session, row: AskRow) -> list[AskRow]:
     return [plan for plan in others if plan_go_held(row=plan)]
 
 
-def _plan(
-    *, session: Session, row: AskRow, handoff: Handoff | None, suggest_picks: SuggestPicksRead,
-    plan_picks_read: PlanPicksRead,
-) -> AutoAnswer | None:
+def _plan(*, session: Session, row: AskRow, handoff: Handoff | None) -> AutoAnswer | None:
     if hook_plan(row=row):
         # The plan of Build, Debug or Review itself, not its subagent's dialog and not another agent's plan mode.
         launch = plan_writer_launch(session=session, row=row)
         if launch is None or row.hook_match is None or HookMatch.model_validate(row.hook_match).agent:
             return None
-        held = _held_plans(session=session, row=row)
         # A plan opened since this launch holds the agent for a start again that has not happened: a start
         # again records a newer launch. The agent was told to wait, so a plan it opens meanwhile is the
         # user's, or an approval here would send it on to its build step in the process the restart was to replace.
-        if any(plan.opened_seq > launch.seq for plan in held):
+        if any(plan.opened_seq > launch.seq for plan in _held_plans(session=session, row=row)):
             return None
-        suggest = suggest_picks(session=session)
-        # The setting decides whether the plan's suggestion restarts the agent, so a plan whose setting can't be
-        # read waits on the user.
-        if suggest is None:
-            return None
-        picks = plan_picks_read(session=session, row=row, suggest=suggest)
-        restart = suggested_restart(picks=picks) if picks is not None else None
-        # One restart per agent: a plan that names another effort each time would otherwise restart it without end.
-        if restart is not None and held:
-            restart = None
-        return AutoAnswer(decision="plan_accepted", restart=restart)
+        # Auto approves the plan as shown, on the effort and Ultracode the process runs at, whatever it suggests.
+        return AutoAnswer(decision="plan_accepted")
     if handoff is None or handoff.kind != "plan" or row.source != "sidecar":
         return None
     if row.harness == "codex_engine":
@@ -368,16 +350,14 @@ def _auto_item(*, session: Session, row: AskRow, anton_payer: AntonPayerRead) ->
 
 def auto_offer(
     *, session: Session, row: AskRow, claude_skips_asks: SkipsAsksRead = claude_mindshub_skips_asks,
-    suggest_picks: SuggestPicksRead = suggests_picks, write_approval: WriteApprovalRead = anton_write_approval,
-    anton_payer: AntonPayerRead = read_anton_on_mindshub, plan_picks_read: PlanPicksRead = plan_picks,
+    write_approval: WriteApprovalRead = anton_write_approval, anton_payer: AntonPayerRead = read_anton_on_mindshub,
 ) -> AutoAnswer | AutoStartHold | None:
     """The answer Auto gives ``row``, the kind row holding a start, or None.
     Each read comes two ways: the setting itself for an answer's write, and a snapshot's one read of it,
     which the card shows too. ``claude_skips_asks`` reads a Project's hosted Claude settings, for the card's own mark
     of them, and ``write_approval`` reads Anton's write approval, for the card's ``anton_write_approval``.
-    ``suggest_picks`` reads the person's "Suggest each agent's picks", and ``anton_payer`` whether the person's
-    Anton runs on MindsHub. ``plan_picks_read`` reads an open plan's rows, for the card's ``plan_picks``. A read
-    that fails answers None, and the ask then waits on the user."""
+    ``anton_payer`` reads whether the person's Anton runs on MindsHub. A read that fails answers None, and the ask
+    then waits on the user."""
     context = _auto_item(session=session, row=row, anton_payer=anton_payer)
     if context is None:
         return None
@@ -393,8 +373,7 @@ def auto_offer(
     if row.kind == "sign_off":
         return _sign_off(row=row, handoff=handoff)
     if row.kind == "plan_review":
-        return _plan(session=session, row=row, handoff=handoff, suggest_picks=suggest_picks,
-                     plan_picks_read=plan_picks_read)
+        return _plan(session=session, row=row, handoff=handoff)
     if row.kind == "question":
         return _question(row=row)
     return None
@@ -417,12 +396,10 @@ class _Build(BaseModel):
     ultracode: bool | None = None
 
 
-def _approved_build(*, session: Session, row: AskRow, answer: AutoAnswer) -> _Build:
-    """What the plan Auto approved with ``answer`` builds at: the rows of a restart, else what the agent runs at.
-    For a Claude Code writer's own plan that is its process's running effort and Ultracode (``plan_picks``), and
-    for any other plan, or one whose rows can't be read, its newest launch's picks."""
-    if answer.restart is not None:
-        return _Build(effort=answer.restart.effort, ultracode=answer.restart.ultracode)
+def _approved_build(*, session: Session, row: AskRow) -> _Build:
+    """What a plan Auto approved builds at: what the agent runs at, since Auto never restarts it. For a Claude Code
+    writer's own plan that is its process's running effort and Ultracode (``plan_picks``), and for any other plan,
+    or one whose rows can't be read, its newest launch's picks."""
     picks = plan_picks(session=session, row=row, suggest=False) if hook_plan(row=row) else None
     if picks is not None:
         return _Build(effort=picks.running_effort, ultracode=picks.running_ultracode)
@@ -470,9 +447,10 @@ def _decision_line(*, row: AskRow, asker: str, answer: AutoAnswer, build: _Build
 
 def claimed_answer(*, body: PlanAnswer | QuestionAnswer | WindowAnswer) -> AutoAnswer | None:
     """The answer a plan's or a question's body marked ``by_auto`` claims to be, or None for a body Auto never
-    sends: an approval with a note, a typed answer, or more than one option."""
+    sends: an approval with a note or with rows, a typed answer, or more than one option. ``PlanAnswer`` refuses
+    an approval marked ``by_auto`` that carries rows before this reads it."""
     if isinstance(body, PlanAnswer):
-        return AutoAnswer(decision="plan_accepted", restart=body.restart) if body.note is None else None
+        return AutoAnswer(decision="plan_accepted") if body.note is None and body.restart is None else None
     if not isinstance(body, QuestionAnswer) or len(body.answers) != 1:
         return None
     item, = body.answers
@@ -527,7 +505,7 @@ def log_auto_answer_in_transaction(*, session: Session, row: AskRow, answer: Aut
     no line, which fails the caller's write."""
     item = _row_item(session=session, row=row)
     asker = _asker_label(session=session, row=row, item=item)
-    build = _approved_build(session=session, row=row, answer=answer) if row.kind == "plan_review" else None
+    build = _approved_build(session=session, row=row) if row.kind == "plan_review" else None
     try:
         return _append_log_line(
             session=session, item=item,

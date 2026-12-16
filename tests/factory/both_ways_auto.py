@@ -34,9 +34,10 @@ The openers, and what each cell runs through:
 - Plans. ``claude_plan_hook``, ``review_plan_hook``, ``debug_plan_hook``, ``start_work_plan_hook``,
   ``answer_plan_hook`` and ``pr_review_plan_hook``: the ExitPlanMode PermissionRequest of that Claude Code agent
   through the hook store. ``subagent_plan_hook``: one a subagent of Build reports (its hooks carry ``agent_id``).
-  ``restart_plan_hook``: Build's plan, in a hosted tab, suggesting another effort than Build runs at, so Auto's
-  approval restarts it. ``second_plan_hook``: Build's next plan, suggesting another effort again, while a click's
-  approval of its first is held for a restart. ``split_build_plan``: Build's ``step_done`` plan with parts.
+  ``restart_plan_hook``: Build's plan, in a hosted tab, suggesting another effort than Build runs at, which Auto's
+  approval restarted Build for at the base and approves as shown at the head. ``second_plan_hook``: Build's next
+  plan, suggesting another effort again, while a click's approval of its first is held for a restart.
+  ``split_build_plan``: Build's ``step_done`` plan with parts.
   ``codex_writer_plan``, ``debug_codex_plan`` and ``review_codex_plan``: a Codex Build's, Debug's and Review's unsplit
   plan (``plan``, ``plan_fix`` and ``fix_plan``).
 - Questions. ``ask_user_suggested``, ``ask_user_plain`` and ``ask_user_secret``: ``ask_user`` through the MCP
@@ -285,7 +286,7 @@ Setting = Literal[
 ]
 #: What the cell changes beyond its opener. A wrong answer marked ``by_auto`` on an ask Auto answers: a Start on the
 #: person's own sign-in, with Ultracode flipped, at another effort, or with another start line; a question's other
-#: option; a plan approval with a restart Auto didn't offer, or with a note; a sign-off sent back. Or a history:
+#: option; a plan approval with rows, which Auto never sends, or with a note; a sign-off sent back. Or a history:
 #: the asking agent relaunched on the person's own sign-in once its ask opened, another agent of the work item
 #: started after the asker, or the work item back in Manual between Auto's Start and its launch. Or the ask's own
 #: history: an older ask of its agent still open, which holds its answers in the Inbox; the person's change of the
@@ -1221,7 +1222,7 @@ SUGGESTING_PLAN = f"{PLAN}\n\nSuggested for the build: effort max, Ultracode off
 
 
 def _plan_answer(cell: AutoCell) -> Callable[[AskRow, bool], Send]:
-    """Approve plan. ``restart`` sends Auto's approval with a restart it didn't offer, ``note`` with a note."""
+    """Approve plan. ``restart`` sends Auto's approval with rows, which Auto never sends, ``note`` with a note."""
     wrong = {"restart": {"restart": {"effort": "max", "ultracode": True}}, "note": {"note": NOTE}}
     return _body({"decision": "plan_accepted"}, auto_body={"decision": "plan_accepted", **wrong.get(cell.variant, {})})
 
@@ -1728,7 +1729,8 @@ async def _run_cell(bench: Bench, cell: AutoCell) -> AutoOutcome:
         offered = offer.model_dump(mode="json") if offer is not None else None
         send = _wrong(cell, second.answer(_row(bench, second.ask_id), True))
         if offered and offered.get("restart") and cell.variant == "none" and send.body is not None:
-            # Auto sends the restart it was offered.
+            # Auto sends the restart it was offered, as the base offered one for a plan's suggestion. The head
+            # offers none, since Auto approves a plan as shown.
             send = Send(send.path, {**send.body, "restart": offered["restart"]}, send.branch)
         auto = await _send(bench, second.ask_id, send, second.wait)
         launch = None

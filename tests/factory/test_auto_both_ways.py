@@ -12,11 +12,12 @@ The bar, per cell:
   field to move. A reason that turns an answer into a wait, or a wait into an answer, may change all of Auto's
   side, and bar (c) or (d) holds the head's side of its cell as it holds every other cell's.
 - (c) At the head, in exactly the cells ``auto_answers`` names, the snapshot serves the card and offers Auto's
-  whole answer (its decision, its restart and its option), the send marked ``by_auto`` is accepted, the ask records
+  whole answer (its decision and its option), the send marked ``by_auto`` is accepted, the ask records
   Auto's decision with ``answered_in`` ``auto`` (and ``go_by`` ``auto`` for a start) in the state a click leaves it
   (a hook's or ``ask_user``'s ask stays open until its agent takes the answer), and the work item's Auto decision
   log holds exactly the line ``auto_answers`` gives. A start records its go with the engine mode its card showed.
-  A plan approval with no restart lets the agent go on in the mode it started in, never ``acceptEdits``.
+  A plan approval lets the agent go on in the mode it started in, never ``acceptEdits``: Auto approves a plan as
+  shown and never restarts the agent.
 - (d) In every other cell the snapshot serves the card and offers nothing, the ask stays open as it was (no answer
   sent, no go recorded), the log holds no line, no branch is made, and the send is refused with the status and code
   its opener pins (``OpenerSpec.declined``). That is 409 ``auto_declined`` where the answer's body takes the
@@ -26,7 +27,8 @@ The bar, per cell:
   refusal.
 - (e) A wrong answer marked ``by_auto`` on an ask Auto answers, or Auto's Start sent from a coordinator's card that
   routes onto the hand-off: the snapshot offers Auto's own answer, and the send is refused 409 ``auto_declined``,
-  the ask stays open as it was, and the log holds no new line.
+  or 422 for a plan approval with rows, whose body ``PlanAnswer`` refuses before Auto's check. The ask stays open
+  as it was, and the log holds no new line.
 - (f) A go Auto recorded, once the work item is back in Manual: the launch's go check refuses it and the ask opens
   again for the person's Start.
 
@@ -49,6 +51,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from cowork.db import session as db_session
+from cowork.factory.ask_answers import invalid_answer
 from cowork.factory.ask_records import AskKind, Harness
 from cowork.factory.auto_mode import auto_answer
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH
@@ -161,8 +164,12 @@ CLAUDE_HOLDS: set[Setting] = {"claude_skips", "claude_dont_ask", "claude_unreada
 ENGINE_HOLDS: set[Setting] = {"engine_skips", "engine_workspace"}
 #: The agents that write no code, which the Codex engine always runs read only.
 READ_ONLY: set[FlowAgent] = {"start_work", "answer", "pr_review", "coordinator"}
-#: The restart ``restart_plan_hook``'s plan suggests: effort max, Ultracode off, against Build's running effort.
-SUGGESTED_RESTART = {"effort": "max", "ultracode": False}
+#: The effort a hosted Build's process runs at, as its spawn reports it (``test_hosted_tab_relaunch.spawn_body``):
+#: ``restart_plan_hook``'s Build launches at high effort, and its tab's running effort is the spawn's.
+HOSTED_RUNNING_EFFORT = "xhigh"
+#: The refusal of Auto's plan approval with rows (the ``restart`` variant): ``PlanAnswer`` refuses the body, so the
+#: route answers its invalid-answer 422 before Auto's check.
+ROWS_REFUSED = (422, invalid_answer().body["detail"])
 #: The words each next agent's path takes in Auto's line: its harness, and Claude's model, which the log shows as a
 #: code span, as it shows each value an agent or the person wrote.
 START_LABELS: dict[StartPath, str] = {
@@ -179,7 +186,6 @@ class Expected(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     decision: str
-    restart: dict | None = None
     option: str | None = None
     line: str
     #: For a start on the Codex engine, the engine mode the go records.
@@ -223,7 +229,7 @@ def _start(cell: AutoCell) -> Expected | None:
 
 
 def _plan_line(cell: AutoCell, agent: str) -> str:
-    """Auto's line for a plan it approved with no restart, naming the effort the build goes on at, the high effort
+    """Auto's line for a plan it approved, naming the effort the build goes on at, the high effort
     every asker runs at, and on Claude Code, the one harness that takes Ultracode, its Ultracode, off."""
     assert cell.asker is not None
     ultracode = " with Ultracode off" if HARNESS_OF[cell.asker][0] == "claude_code" else ""
@@ -247,11 +253,11 @@ def auto_answers(cell: AutoCell) -> Expected | None:
     if cell.opener in AUTO_SIGN_OFFS:
         return Expected(decision="sign_off", line=f"Signed off {_label(AUTO_SIGN_OFFS[cell.opener])}'s work.")
     if cell.opener in OWN_HOOK_PLANS:
+        # Auto approves the plan as shown, on what the process runs at, whatever the plan suggests.
         agent = _label(OWN_HOOK_PLANS[cell.opener])
         if cell.opener == "restart_plan_hook":
-            # Auto restarts an agent for its plan's suggestion once.
-            return Expected(decision="plan_accepted", restart=SUGGESTED_RESTART,
-                            line=f"Approved {agent}'s plan, for a build at max effort with Ultracode off.")
+            return Expected(decision="plan_accepted", line=(
+                f"Approved {agent}'s plan, for a build at {HOSTED_RUNNING_EFFORT} effort with Ultracode off."))
         return Expected(decision="plan_accepted", line=_plan_line(cell, agent))
     if cell.opener in CODEX_PLANS:
         # A Codex · MindsHub writer's plan waits when its go runs the task in a mode that skips asks.
@@ -309,7 +315,18 @@ ASKED_AGAIN = Reason(may_change=AUTO_SIDE, why=(
     "A question asked again after Cowork restarted is Auto's only when the question first opened in Auto. The base "
     "answered the retry of a question that was open when the person switched to Auto."
 ))
-REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN)
+PLAN_AS_SHOWN = Reason(may_change={"offered", "auto", "log"}, why=(
+    "Auto approves a writer's plan as shown, on the effort and Ultracode its process runs at, and never restarts "
+    "the agent. So for a plan that suggests other picks it offers and sends a plain approval, the hook lets the "
+    "agent go on in default mode, and the log names the running effort. The base offered the plan's suggestion as "
+    "a restart, the hook held the agent with its restart deny, and the log named the suggested effort."
+))
+AUTO_TAKES_NO_ROWS = Reason(may_change={"auto"}, why=(
+    "A plan approval marked by_auto that carries rows is refused 422 by its body, since Auto never restarts an "
+    "agent. The base read the body and refused it 409 auto_declined, as an answer that wasn't Auto's."
+))
+REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN,
+           AUTO_TAKES_NO_ROWS)
 
 
 def _base_started_anton(cell: AutoCell) -> bool:
@@ -332,11 +349,17 @@ def why_changed(cell: AutoCell) -> Reason | None:
     if _base_started_anton(cell):
         return ANY_ANTON_AGENT
     expected = auto_answers(cell)
-    if expected is None or _wrong_send(cell):
+    if expected is None:
+        return None
+    if cell.variant == "restart":
+        return AUTO_TAKES_NO_ROWS
+    if _wrong_send(cell):
         return None
     if (expected.decision == "start" and cell.next_path == "claude_mindshub") or expected.decision == "answer":
         return CODE_SPANS
-    if expected.decision in ("plan_accepted", "approve_review_edits") and expected.restart is None:
+    if cell.opener == "restart_plan_hook":
+        return PLAN_AS_SHOWN
+    if expected.decision in ("plan_accepted", "approve_review_edits"):
         return PLAN_BUILD
     return None
 
@@ -361,14 +384,14 @@ def _accepted(status: int | None) -> bool:
 
 
 def _offer(offered: dict | None) -> dict | None:
-    return None if offered is None else {name: offered.get(name) for name in ("decision", "restart", "option")}
+    return None if offered is None else {name: offered.get(name) for name in ("decision", "option")}
 
 
 def _answered(head: AutoOutcome, expected: Expected) -> list[str]:
     """Bar (c)."""
     misses: list[str] = []
     assert head.click is not None and head.click.ask is not None and head.auto is not None
-    offer = {"decision": expected.decision, "restart": expected.restart, "option": expected.option}
+    offer = {"decision": expected.decision, "option": expected.option}
     if not head.carded or _offer(head.offered) != offer:
         misses.append(f"(c) carded {head.carded}, offered {head.offered}, not {offer}")
     # A question records the option it answers with as its decision.
@@ -384,7 +407,7 @@ def _answered(head: AutoOutcome, expected: Expected) -> list[str]:
         misses.append(f"(c) by_auto {head.auto}, log {head.log}, not {recorded} and {log}")
     if expected.decision == "start" and (head.go_pick or {}).get("engine_permission_mode") != expected.engine_mode:
         misses.append(f"(c) go {head.go_pick}, not engine mode {expected.engine_mode}")
-    if expected.decision == "plan_accepted" and expected.restart is None and head.auto.delivered is not None:
+    if expected.decision == "plan_accepted" and head.auto.delivered is not None:
         given = json.dumps(head.auto.delivered)
         if "acceptEdits" in given or head.auto.delivered.get("behavior") != "allow":
             misses.append(f"(c) the hook gave the agent {head.auto.delivered}")
@@ -438,10 +461,11 @@ def _misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
     misses += _explained(head, base)
     expected = auto_answers(head.cell)
     if _wrong_send(head.cell) and expected is not None:
-        offer = {"decision": expected.decision, "restart": expected.restart, "option": expected.option}
+        offer = {"decision": expected.decision, "option": expected.option}
         if not head.carded or _offer(head.offered) != offer:
             misses.append(f"(e) carded {head.carded}, offered {head.offered}, not {offer}")
-        return misses + _left_open(head, (409, "auto_declined"), "e")
+        refusal = ROWS_REFUSED if head.cell.variant == "restart" else (409, "auto_declined")
+        return misses + _left_open(head, refusal, "e")
     if expected is not None:
         misses += _answered(head, expected)
         if head.cell.variant == "manual_before_launch":

@@ -38,7 +38,7 @@ from cowork.factory.ask_broker import (
     queues_inbox_answers,
 )
 from cowork.factory.ask_records import (
-    NONBLOCKING_ASK_KINDS, NOT_IN_INBOX, AutoAnswer, Handoff, OpenAsk, PlanPicks, Proposal, WorkItemChange,
+    NONBLOCKING_ASK_KINDS, NOT_IN_INBOX, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange,
     opened_ahead, proposal_of, terminal_reason,
 )
 from cowork.factory.change_decisions import current_work_items, undo_available
@@ -309,9 +309,8 @@ class _AskSettings:
     sidecar may not search, such as a checkout under a folder it can't open, gives only the ask whose agent
     would work there a None folder. Each logs one warning per Project and snapshot; the go check reads the
     Project again strictly. It also reads the person's "Suggest each agent's picks" once for the open plans
-    (``suggest_picks``), each open plan's rows once (``plan_picks``), and Anton's write approval and whether the
-    person's Anton runs on MindsHub once for the asks Auto may answer (``anton_write_approval``,
-    ``anton_on_mindshub``)."""
+    (``suggest_picks``), and Anton's write approval and whether the person's Anton runs on MindsHub once for the
+    asks Auto may answer (``anton_write_approval``, ``anton_on_mindshub``)."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -330,8 +329,6 @@ class _AskSettings:
         #: failed.
         self._anton_on_mindshub_read = False
         self._anton_on_mindshub: bool | None = None
-        #: Each open plan's rows this snapshot read, by ask id and whether they show the suggestion.
-        self._plan_picks: dict[tuple[str, bool], PlanPicks | None] = {}
         #: The Projects this snapshot couldn't read, each logged once.
         self._unreadable: set[str] = set()
         #: The Projects with a folder this snapshot couldn't search, each logged once.
@@ -369,8 +366,7 @@ class _AskSettings:
     def suggest_picks(self, *, session: Session) -> bool | None:
         """The person's "Suggest each agent's picks", read once per snapshot when a plan's card needs it, or None
         when the app's settings can't be read (``suggests_picks``, which logs the failure). The snapshot then
-        shows each plan with no suggestion and no answer from Auto. An answer's route reads the setting again and
-        refuses when it fails."""
+        shows each plan with no suggestion."""
         if not self._suggest_picks_read:
             self._suggest_picks_read = True
             self._suggest_picks = suggests_picks(session=session)
@@ -384,14 +380,6 @@ class _AskSettings:
             self._anton_on_mindshub_read = True
             self._anton_on_mindshub = read_anton_on_mindshub(session=session)
         return self._anton_on_mindshub
-
-    def plan_picks(self, *, session: Session, row: AskRow, suggest: bool) -> PlanPicks | None:
-        """The rows of ``row``, an open plan (``plan_picks``), read once per snapshot for its card and Auto's
-        answer."""
-        key = (row.ask_id, suggest)
-        if key not in self._plan_picks:
-            self._plan_picks[key] = plan_picks(session=session, row=row, suggest=suggest)
-        return self._plan_picks[key]
 
     def permission(self, *, row: AskRow, flow_agent: FlowAgent) -> EnginePermission | None:
         """The agent's setting on the Codex engine, from its Code Project's mode."""
@@ -524,8 +512,7 @@ def _open_asks(
         # The broker takes only the head of the queue. Share the card's reads with Auto once the ask reaches it.
         offer = None if queue_blocked else auto_offer(
             session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
-            suggest_picks=settings.suggest_picks, write_approval=settings.anton_write_approval,
-            anton_payer=settings.anton_on_mindshub, plan_picks_read=settings.plan_picks,
+            write_approval=settings.anton_write_approval, anton_payer=settings.anton_on_mindshub,
         )
         result.append(OpenAsk(
             **(row.model_dump() | {"proposal": proposal, "handoff": handoff}),
@@ -546,7 +533,7 @@ def _open_asks(
             anton_write_approval=settings.anton_write_approval() if row.kind == "next_agent" else None,
             # A setting the snapshot can't read shows the plan with no suggestion.
             plan_picks=(
-                settings.plan_picks(session=session, row=row, suggest=settings.suggest_picks(session=session) is True)
+                plan_picks(session=session, row=row, suggest=settings.suggest_picks(session=session) is True)
                 if hook_plan(row=row) and "inbox" in row.answerable_in else None
             ),
             auto=offer if isinstance(offer, AutoAnswer) else None,

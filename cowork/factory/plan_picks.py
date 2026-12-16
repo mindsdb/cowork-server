@@ -26,15 +26,14 @@ agent's picks stay as they were.
 The held approval's go belongs to the plan ask and not to a launch (``held_approvals_in_transaction``). Every
 start of the agent on the plan's conversation carries it (``held_plan_go``) until a prompt starts a turn in a
 launch recorded after the ask opened, so a start again that failed, or whose process ended before the go's
-line was typed, leaves the go for the next start. Auto approves a plan only for an agent on MindsHub, so a start
-on the person's own sign-in carries no go of Auto's approval: that agent waits on the person.
+line was typed, leaves the go for the next start. Only a click's approval sends rows: Auto approves a plan as
+shown (``cowork.factory.auto_mode``), so it never holds an agent.
 """
 
 import logging
 import re
 
 from collections.abc import Collection
-from typing import Protocol
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import func
@@ -44,7 +43,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import HookMatch, PlanPicks, PlanRestart
-from cowork.factory.contract import ClaudeStartEffort, GoMode, HeldPlanGo, LaunchMode
+from cowork.factory.contract import ClaudeStartEffort, GoMode, HeldPlanGo
 from cowork.factory.engine_plan_go import build_line
 from cowork.factory.event_stream import UnknownSession
 from cowork.factory.events import SessionLaunchingData
@@ -74,16 +73,6 @@ _MARKS = re.compile(r"[*_`]")
 _LEAD = re.compile(r"^\s*(?:[>\-+]\s+)*")
 
 
-def suggested_restart(*, picks: PlanPicks) -> PlanRestart | None:
-    """The rows an approval as suggested sends: the plan's suggestion, or None when the plan suggests nothing
-    or suggests what the process already runs at."""
-    if picks.suggested_effort is None or picks.suggested_ultracode is None:
-        return None
-    if (picks.suggested_effort, picks.suggested_ultracode) == (picks.running_effort, picks.running_ultracode):
-        return None
-    return PlanRestart(effort=picks.suggested_effort, ultracode=picks.suggested_ultracode)
-
-
 def suggested_in_plan(*, plan: str | None) -> PlanRestart | None:
     """The suggestion ``plan``'s last line makes, or None when that line isn't the suggestion in full."""
     lines = [line for line in (plan or "").splitlines() if line.strip()]
@@ -100,23 +89,14 @@ def suggested_in_plan(*, plan: str | None) -> PlanRestart | None:
     return PlanRestart(effort=effort, ultracode=found["ultracode"].lower() == "on")
 
 
-class SuggestPicksRead(Protocol):
-    """A read of the person's "Suggest each agent's picks" in the caller's transaction, as ``suggests_picks``
-    answers it, or None when the setting can't be read."""
-
-    def __call__(self, *, session: Session) -> bool | None: ...
-
-
 def suggests_picks(*, session: Session) -> bool | None:
-    """The person's setting, or None when it can't be read. The plan's card then shows no suggestion,
-    and Auto answers none of the open plans, since the setting decides whether a suggestion restarts the agent.
-    It logs the failure."""
+    """The person's setting, or None when it can't be read. The plan's card then shows no suggestion. It logs
+    the failure."""
     try:
         return work_settings_in_transaction(session=session).suggest_picks
     except (ValidationError, SQLAlchemyError) as error:
         logger.warning(
-            "The person's Factory work settings can't be read, so the open plans show no suggestion and Auto "
-            "answers none of them",
+            "The person's Factory work settings can't be read, so the open plans show no suggestion",
             extra={"error_type": type(error).__name__},
         )
         return None
@@ -138,12 +118,6 @@ def plan_writer_launch(*, session: Session, row: AskRow) -> FactoryEventRow | No
     except ValidationError:
         return None
     return launch if flow_agent in WRITER_PLANS else None
-
-
-class PlanPicksRead(Protocol):
-    """A read of an open plan ask's rows, as ``plan_picks`` answers it."""
-
-    def __call__(self, *, session: Session, row: AskRow, suggest: bool) -> PlanPicks | None: ...
 
 
 def plan_picks(*, session: Session, row: AskRow, suggest: bool) -> PlanPicks | None:
@@ -269,8 +243,7 @@ def holds_launch(*, session: Session, held: AskRow | None, launch_seq: int | Non
 
 
 def held_plan_go(
-    *, session: Session, session_id: str, conversation: str | None, flow_agent: FlowAgent,
-    launch_mode: LaunchMode | None, go_mode: GoMode,
+    *, session: Session, session_id: str, conversation: str | None, flow_agent: FlowAgent, go_mode: GoMode,
 ) -> HeldPlanGo | None:
     """The held approval a start of the agent carries out, with the note the user wrote on it, or None
     (``held_approvals_in_transaction``). Every start carries it until a turn starts in a launch after the
@@ -279,33 +252,17 @@ def held_plan_go(
     ``conversation`` is the digest of the conversation the start resumes, as an ask's mark keeps it
     (``claude_permission_asks.id_digest``). The go's line goes only into the conversation that holds the plan,
     so a start that resumes another one carries none. ``flow_agent`` is the agent's own, whose build step the
-    line names. ``launch_mode`` is the payer the start runs on: Auto's approval goes only to an agent on
-    MindsHub, so a start on the person's own sign-in carries none of Auto's, and the agent waits on the person.
-    ``go_mode`` is the mode Approve plan sets for this agent (``cowork.factory.claude_permission_asks.go_mode``)."""
+    line names. ``go_mode`` is the mode Approve plan sets for this agent
+    (``cowork.factory.claude_permission_asks.go_mode``)."""
     held = _held_writer_approval(
         session=session, session_id=session_id, conversation=conversation, flow_agent=flow_agent,
     )
-    if held is None or _auto_off_mindshub(held=held, launch_mode=launch_mode):
+    if held is None:
         return None
     return HeldPlanGo(
-        permission_mode="default" if held.answered_in == "auto" else go_mode, line=build_line(flow_agent),
+        permission_mode=go_mode, line=build_line(flow_agent),
         note=HookMatch.model_validate(held.hook_match).held_note,
     )
-
-
-def untyped_plan_go(
-    *, session: Session, session_id: str, conversation: str | None, flow_agent: FlowAgent,
-    launch_mode: LaunchMode | None,
-) -> str | None:
-    """The go line of Auto's held approval that a start on the person's own sign-in doesn't type, or None.
-    The agent resumes in plan mode, and the agent's page shows the line with Copy, so the person sees the plan
-    is approved and gives the go themselves (``held_plan_go``)."""
-    held = _held_writer_approval(
-        session=session, session_id=session_id, conversation=conversation, flow_agent=flow_agent,
-    )
-    if held is None or not _auto_off_mindshub(held=held, launch_mode=launch_mode):
-        return None
-    return build_line(flow_agent)
 
 
 def _held_writer_approval(
@@ -317,8 +274,3 @@ def _held_writer_approval(
         return None
     # An approval held before only a writer's plan took one names no build step to go on to.
     return held if flow_agent in WRITER_PLANS else None
-
-
-def _auto_off_mindshub(*, held: AskRow, launch_mode: LaunchMode | None) -> bool:
-    """Auto's approval goes only into a process on MindsHub: hard-no item 5, no driving a person's session."""
-    return held.answered_in == "auto" and launch_mode != "mindshub"

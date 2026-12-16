@@ -1140,15 +1140,14 @@ def test_the_relaunch_bodies():
         "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
-    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go, and the go
-    # line it leaves untyped on the person's own sign-in.
-    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go", "untyped_plan_go"]
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go. Auto
+    # approves a plan as shown and holds no agent, so no answer carries a go Auto left untyped.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
     assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
-    assert contract.ClaudeRelaunchAnswer.model_fields["untyped_plan_go"].annotation == str | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
@@ -1317,7 +1316,7 @@ def test_the_start_pick_and_engine_permission():
     """A Start pick, and a next-agent ask's engine permission setting and agent folder, as cowork's
     src/shared/factory-contract.ts and its Inbox ask types mirror them. A pick sends ask_first and
     engine_permission_mode only when set."""
-    from cowork.factory.ask_records import OpenAsk
+    from cowork.factory.ask_records import AutoAnswer, OpenAsk
     from cowork.factory.first_start import FactoryStartPick
     from cowork.factory.permission_contracts import AgentFolder, EnginePermission
 
@@ -1334,6 +1333,10 @@ def test_the_start_pick_and_engine_permission():
         "permission", "agent_folder", "claude_mindshub_skips_asks", "anton_write_approval", "plan_picks", "auto",
         "auto_start_hold", "auto_start_hold_personal_row",
     ]
+    # Auto approves a plan as shown and never restarts the agent, so its answer carries no rows.
+    assert list(AutoAnswer.model_fields) == ["decision", "option"]
+    with pytest.raises(ValidationError):
+        AutoAnswer.model_validate({"decision": "plan_accepted", "restart": {"effort": "high", "ultracode": True}})
     legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
     own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")
     assert legacy.model_dump() == own.model_dump()

@@ -591,11 +591,9 @@ class AutoAnswer(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    #: ``start`` starts the next agent on the pick and start line the ask's proposal opened on.
+    #: ``start`` starts the next agent on the pick and start line the ask's proposal opened on. ``plan_accepted``
+    #: approves the plan for the process as it runs: Auto never restarts an agent.
     decision: Literal["start", "sign_off", "plan_accepted", "approve_review_edits", "answer"]
-    #: ``plan_accepted`` only: the effort and Ultracode the plan suggested, when the agent's process runs at
-    #: another. None approves the plan for the process as it runs.
-    restart: PlanRestart | None = Field(default=None, exclude_if=lambda value: value is None)
     #: ``answer`` only: the option the agent suggested.
     option: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
