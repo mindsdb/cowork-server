@@ -13,7 +13,7 @@ from cowork.coding.project_models import CodeProject
 from cowork.coding.work_discovery import ProjectSourceOutOfScope, linear_issue_link
 from cowork.coding.workspace import WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory.connector_reads import _team_issue
+from cowork.factory.connector_reads import linear_issue_team, linear_team_refusal
 from cowork.factory.linear_contracts import LinearChange, LinearRefusal, LinearUpdateInput, RelationEdit
 from cowork.factory.work_item_contracts import SourceLink
 
@@ -109,7 +109,10 @@ class LinearProvider:
             raise LinearRefusal(f"linear_failed: {exc}") from None
 
     def _find(self, ref: str) -> _Issue | None:
-        if _team_issue(identifier=ref, team=self.team):
+        issue_team = linear_issue_team(ref)
+        if issue_team is not None:
+            if issue_team != self.team:
+                raise LinearRefusal(linear_team_refusal(self.team))
             match = {"number": {"eq": int(ref.rsplit("-", 1)[1])}}
         else:
             try:

@@ -7,10 +7,13 @@ from uuid import UUID
 import pytest
 from sqlmodel import select
 
+from cowork import capability_tokens
 from cowork.factory import linear_provider, linear_writes
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
-from cowork.factory.contract import LINEAR_CREATE_TOOL
+from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING
+from cowork.factory.contract import LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.linear_contracts import LinearChange, LinearCreateInput, LinearRefusal, LinearUpdateInput
 from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import AskRow, FactoryProjectLinearTeam, FactoryWorkItemRow, LinearWriteReceipt
@@ -20,6 +23,7 @@ from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from tests.factory import test_factory_mcp as mcp
+from tests.factory.draft_pr_world import BRIDGE
 from tests.factory.test_handoffs import asks, running
 
 caller = mcp.caller
@@ -103,6 +107,42 @@ async def wait_for_ask(scope, task):
 def call(scope, sid, args, n=1):
     return asyncio.create_task(linear_writes.write_issue(session_id=sid, scope=scope,
         request=QuestionRequest(client="window", request_id=n, retry=False), args=args))
+
+
+@pytest.mark.parametrize("accounts,team,issue,refusal", [
+    ([], None, None, LINEAR_CONNECTION_MISSING),
+    ([], None, "ENG-1", LINEAR_CONNECTION_MISSING),
+    (["team"], None, None, "out_of_scope"),
+    (["team"], None, "ENG-1", "out_of_scope"),
+    (["team", "other"], None, None, "connection_ambiguous"),
+    (["team", "other"], None, "ENG-1", "connection_ambiguous"),
+    (["team"], "ENG", "OPS-1", "out_of_scope: This project's Linear team is ENG."),
+])
+async def test_mcp_linear_write_refusals_precede_approval_and_provider_calls(
+    caller, factory_work_item_project, monkeypatch, accounts, team, issue, refusal,
+):
+    item, scope, sid = await signed(caller, factory_work_item_project)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        project = db.get(Project, UUID(scope.project_id))
+        project.code_connections = [{"provider": "linear", "name": name} for name in accounts]
+        if team is None:
+            db.delete(db.get(FactoryProjectLinearTeam, project.id))
+        if issue:
+            db.get(FactoryWorkItemRow, item.id).sources = [FakeLinear.issue(issue).model_dump(mode="json")]
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("A refused Linear write contacted the provider")
+
+    monkeypatch.setattr(linear_provider.LinearProvider, "_query", unexpected_request)
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, scope.user_id)
+    token = capability_tokens.mint(purpose="mcp", session_id=sid, scope=scope)
+    client = caller[2]
+    client.headers["X-Cowork-MCP-Client"] = BRIDGE
+    tool = LINEAR_UPDATE_TOOL if issue else LINEAR_CREATE_TOOL
+    arguments = {"issue": issue, "status": "Done"} if issue else CREATE.model_dump()
+    before = [row.ask_id for row in asks(scope)]
+    reply = await asyncio.wait_for(mcp.rpc(client, token, "tools/call", name=tool, arguments=arguments), timeout=5)
+    assert reply["result"] == {"isError": True, "content": [{"type": "text", "text": refusal}]}
+    assert [row.ask_id for row in asks(scope)] == before
 
 
 async def test_only_window_approval_posts_edited_text_once(caller, factory_work_item_project, provider, monkeypatch):

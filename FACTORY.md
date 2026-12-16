@@ -740,6 +740,8 @@ The result contains the file's `markdown` and its latest recorded `version`. An 
 
 Plan's Sign off records its draft locally. When the kind calls for a new ticket in a configured Linear team, the same Plan agent continues and calls `linear_issue_create`. Its card shows the team, priority and editable title and description. **Create the ticket** sends the text currently on the card. The sidecar records Linear’s identifier and URL in the work item’s sources before offering the next agent. **Not now** leaves the draft signed and the ticket pending. With a linked ticket, or on General, the local sign-off can offer the next agent directly.
 
+If a project has no Linear connection selected, create and update return the same `linear_connection_missing` guidance as a read, before opening an approval or contacting Linear. A project with one selected connection and a missing team key gets `out_of_scope`. Multiple selected accounts get `connection_ambiguous`.
+
 For an approved split, Build’s calls share one card with every proposed sub-issue. The sidecar tracks successful writes by part so a retry can recover a partially completed group. An agent assigned to the work item can call `linear_issue_update` for its ticket or a recorded sub-issue. The card shows the current and proposed status, description or relations. Both ends of a relation must belong to the configured Linear team. Each write requires a decision in Cowork’s window, including in Auto.
 
 ### Draft PRs

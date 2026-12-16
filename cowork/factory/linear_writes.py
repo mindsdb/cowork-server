@@ -16,6 +16,7 @@ from cowork.coding.redaction import redact_text
 from cowork.factory.ask_answers import ReachesPeopleAnswer, invalid_answer
 from cowork.factory.ask_broker import record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import Ask, Grant, ask_from_row
+from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING
 from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL
 from cowork.factory.handoffs import approved_start_draft, current_flow_session, latest_writer_plan
 from cowork.factory.linear_contracts import (
@@ -91,7 +92,9 @@ def _target(*, db: Session, scope: SessionScope, session_id: str) -> _Target:
     names = {conn.name for conn in project.connections if conn.provider == "linear"}
     if len(names) > 1:
         raise LinearRefusal("connection_ambiguous")
-    if not team or not names:
+    if not names:
+        raise LinearRefusal(LINEAR_CONNECTION_MISSING)
+    if not team:
         raise LinearRefusal("out_of_scope")
     return _Target(item, project, names.pop(), team)
 

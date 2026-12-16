@@ -78,7 +78,7 @@ def project_github_repository(*, row: RepositoryResource) -> ProjectRepository |
     return ProjectRepository(repo=name, origin=f"https://{host.lower()}", connection_name=row.connector_name)
 
 
-def _issue_team(identifier: str) -> str | None:
+def linear_issue_team(identifier: str) -> str | None:
     match = re.fullmatch(r"([A-Z][A-Z0-9_]*)-([1-9][0-9]{0,15})", identifier)
     # Linear compares issue numbers as GraphQL Float. Preserve the exact integer.
     if match and int(match[2]) <= 2**53 - 1:
@@ -86,8 +86,12 @@ def _issue_team(identifier: str) -> str | None:
     return None
 
 
+def linear_team_refusal(team: str) -> str:
+    return f"out_of_scope: This project's Linear team is {team}."
+
+
 def _team_issue(*, identifier: str, team: str | None) -> bool:
-    return team is not None and _issue_team(identifier) == team
+    return team is not None and linear_issue_team(identifier) == team
 
 
 def _issue_text(item: SourceContext, body_field: str) -> dict:
@@ -210,11 +214,11 @@ class FactoryConnectorReader:
         if not self.linear_names:
             raise FactoryConnectorRefusal(LINEAR_CONNECTION_MISSING)
 
-        issue_team = _issue_team(identifier)
+        issue_team = linear_issue_team(identifier)
         if len(self.linear_names) != 1 or not self.team or not issue_team:
             raise FactoryConnectorRefusal("out_of_scope")
         if issue_team != self.team:
-            raise FactoryConnectorRefusal(f"out_of_scope: This project's Linear team is {self.team}.")
+            raise FactoryConnectorRefusal(linear_team_refusal(self.team))
         item = self.integrations.read(self.project, SourceContextRequest(
             provider="linear", kind="issue", url=identifier, connection_name=next(iter(self.linear_names)),
         ), linear_team=self.team)
