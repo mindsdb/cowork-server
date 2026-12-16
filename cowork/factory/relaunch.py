@@ -732,16 +732,17 @@ def reopen(
     launch after desktop main stopped waiting for it."""
     started = time.monotonic()
     try:
-        check_reopen_send(db_uri=db_uri, owner_user_id=owner, session_id=session_id,
-                          send_id=request.send_id, notes=request.notes)
-        took = take_branch_back(db_uri=db_uri, owner=owner, session_id=session_id, send_id=request.send_id)
+        writer_id = check_reopen_send(
+            db_uri=db_uri, owner_user_id=owner, session_id=session_id, send_id=request.send_id, notes=request.notes,
+        )
+        took = take_branch_back(db_uri=db_uri, owner=owner, session_id=writer_id, send_id=request.send_id)
     except TrayError as error:
         raise _tray_refusal(error) from None
     except ReopenRefused as refused:
         raise RelaunchRefused(status_code=409, detail=refused.code) from None
     try:
         relaunched = _relaunch(
-            db_uri=db_uri, owner=owner, session_id=session_id, expected_seq=expected_seq, after_response=after_response,
+            db_uri=db_uri, owner=owner, session_id=writer_id, expected_seq=expected_seq, after_response=after_response,
             request=RelaunchRequest(
                 intent="reopen", harness_version=request.harness_version, telemetry=request.telemetry,
                 shell_effort_override=request.shell_effort_override, skill_paging=skill_paging,
@@ -752,7 +753,7 @@ def reopen(
         if took:
             # A refusal records no launch, so it gives back the folders the take-back took. A relaunch that
             # recorded its launch keeps them, and its answer never waits on the branch's lock to check.
-            give_branch_back(db_uri=db_uri, owner=owner, session_id=session_id)
+            give_branch_back(db_uri=db_uri, owner=owner, session_id=writer_id)
         if isinstance(error, TrayError):
             raise _tray_refusal(error) from None
         raise

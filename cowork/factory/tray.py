@@ -957,23 +957,28 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
 
 def check_reopen_send(
     *, db_uri: str, owner_user_id: str, session_id: str, send_id: str, notes: Sequence[TrayRetryNote],
-) -> None:
-    """Check the writer before checking its page. Commit a stale return before answering the window."""
+) -> str:
+    """Return the stored writer ID after checking the requested writer and its page.
+
+    Commit a stale return before answering the window. A replay uses the same stored writer.
+    """
     with read_transaction(db_uri=db_uri) as session:
         send = _owned_send(session=session, owner_user_id=owner_user_id, send_id=send_id)
         if send.session_id != session_id:
             raise TrayError(code="reopen_unavailable")
+        writer_id = send.session_id
         if not _waits_on_reopen(send=send) or reopen_go_used(session=session, send=send):
-            return
+            return writer_id
         page_id = send.page_id
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     with write_transaction(db_uri=db_uri) as session:
         stale = check_reopen_in_transaction(
-            session=session, owner=owner_user_id, session_id=session_id, send_id=send_id, notes=notes,
+            session=session, owner=owner_user_id, session_id=writer_id, send_id=send_id, notes=notes,
         )
     if stale:
         notifier_for(db_uri=db_uri).publish()
         raise stale
+    return writer_id
 
 
 def check_reopen_in_transaction(
