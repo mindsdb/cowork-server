@@ -419,7 +419,7 @@ def is_child_name(name: str) -> bool:
 
 
 def dir_unlink(d: PinnedDir, name: str) -> None:
-    name = _direct_child(d, name, "Unlink path must be a direct-child name")
+    name = direct_child_name(d, name, "Unlink path must be a direct-child name")
     if d.fd is not None:
         os.unlink(name, dir_fd=d.fd)
     else:
@@ -484,7 +484,7 @@ def dir_mkdir(d: PinnedDir, name: str, mode: int = 0o777) -> None:
         os.mkdir(d.path / name, mode)
 
 
-def _direct_child(d: PinnedDir, name: str, refusal: str) -> str:
+def direct_child_name(d: PinnedDir, name: str, refusal: str) -> str:
     """``name`` once checked to name one entry directly in ``d``: a direct-child
     name (is_child_name), and, normalized against ``d``'s path, still one level
     under it. The second check is the containment form CodeQL recognizes."""
@@ -498,7 +498,7 @@ def _direct_child(d: PinnedDir, name: str, refusal: str) -> str:
 
 
 def dir_rmdir(d: PinnedDir, name: str) -> None:
-    name = _direct_child(d, name, "Directory removal path must be a direct-child name")
+    name = direct_child_name(d, name, "Directory removal path must be a direct-child name")
     if d.fd is not None:
         os.rmdir(name, dir_fd=d.fd)
     else:
@@ -506,7 +506,7 @@ def dir_rmdir(d: PinnedDir, name: str) -> None:
 
 
 def dir_rmtree(d: PinnedDir, name: str) -> None:
-    name = _direct_child(d, name, "Removal path must be a direct-child name")
+    name = direct_child_name(d, name, "Removal path must be a direct-child name")
     if d.fd is not None:
         shutil.rmtree(name, dir_fd=d.fd)
     else:

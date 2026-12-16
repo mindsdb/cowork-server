@@ -52,7 +52,8 @@ from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, S
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_atomic_write, dir_lstat, dir_open, dir_rename, dir_rmdir,
-    dir_scandir, dir_unlink, is_child_name, open_pinned_child, pinned_dir, retry_while_file_is_held, safe_join,
+    dir_scandir, dir_unlink, direct_child_name, is_child_name, open_pinned_child, pinned_dir, retry_while_file_is_held,
+    safe_join,
 )
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
@@ -301,6 +302,8 @@ def remove_skill_snapshot(*, coding_root: Path, session_id: str, factory_only: b
         raise ValueError("A skill snapshot must name one direct child")
     with suppress(FileNotFoundError), pinned_dir(coding_root, nofollow_base=True) as store:
         with _snapshot_subdir(store, SKILL_LIBRARY_FOLDER) as library, _snapshot_subdir(library, SNAPSHOTS_FOLDER) as snapshots:
+            # The check above, in the containment form path analysis recognizes, beside the lstat and removal it guards.
+            name = direct_child_name(snapshots, name, "A skill snapshot must name one direct child")
             _remove_pinned_snapshot(snapshots, name, factory_only=factory_only)
 
 
