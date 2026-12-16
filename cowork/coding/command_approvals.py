@@ -44,6 +44,15 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _EDITABLE_SCRIPTS = re.compile(
     r"(?:npm|pnpm|yarn|make|gmake|just|rake|gradle|gradlew|mvn|mvnw|cargo|go|tox|nox|task)(?:\.exe)?", re.IGNORECASE,
 )
+#: Their subcommands that only read and run no script, so a rule such as ``npm view *`` warns of nothing. A rule
+#: with any other subcommand, a flag before it, or none keeps the warning.
+_READS_ONLY = {
+    "npm": frozenset({"view", "info", "show", "ls", "list", "outdated", "search", "help", "whoami", "ping", "explain", "why"}),
+    "pnpm": frozenset({"view", "info", "ls", "list", "outdated", "help", "why"}),
+    "yarn": frozenset({"info", "list", "outdated", "help", "why"}),
+    "cargo": frozenset({"tree", "metadata", "search", "help", "pkgid", "locate-project", "version"}),
+    "go": frozenset({"version", "env", "doc", "help"}),
+}
 
 
 def command_warning(prefix: str) -> CommandWarning | None:
@@ -54,7 +63,10 @@ def command_warning(prefix: str) -> CommandWarning | None:
     program = posixpath.basename(words[0]) if words else ""
     if _ANY_CODE.fullmatch(program):
         return "any_code"
-    return "editable_scripts" if _EDITABLE_SCRIPTS.fullmatch(program) else None
+    if not _EDITABLE_SCRIPTS.fullmatch(program):
+        return None
+    reads_only = _READS_ONLY.get(program.lower().removesuffix(".exe"), frozenset())
+    return None if len(words) > 1 and words[1] in reads_only else "editable_scripts"
 
 
 class ShellArgv(NamedTuple):

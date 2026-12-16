@@ -183,6 +183,27 @@ def test_a_rules_warning_names_its_program_past_any_assignments(prefix, warning)
     assert command_warning(prefix) == warning
 
 
+@pytest.mark.parametrize(
+    ("prefix", "warning"),
+    [
+        ("npm view *", None),
+        ("npm view left-pad version", None),
+        ("NODE_ENV=x pnpm ls", None),
+        ("cargo tree *", None),
+        ("go version", None),
+        ("npm run *", "editable_scripts"),
+        ("npm install *", "editable_scripts"),
+        ("npm *", "editable_scripts"),
+        ("npm --prefix x view", "editable_scripts"),
+        ("go list *", "editable_scripts"),
+        ("cargo build", "editable_scripts"),
+        ("make help", "editable_scripts"),
+    ],
+)
+def test_a_rule_for_a_subcommand_that_runs_no_script_warns_of_none(prefix, warning) -> None:
+    assert command_warning(prefix) == warning
+
+
 def test_cancel_and_wrong_session_fail_closed() -> None:
     opened = []
     broker = ApprovalBroker(lambda _session, pending: opened.append(pending), lambda *_args: None, lambda _: [])
