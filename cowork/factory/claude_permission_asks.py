@@ -16,7 +16,6 @@ from threading import Event, Lock
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
-from weakref import WeakValueDictionary
 
 from pydantic import JsonValue
 from sqlalchemy import or_
@@ -40,15 +39,15 @@ from cowork.factory.claude_permission_grants import permission_grant
 from cowork.factory.claude_transcript import (
     TranscriptCalls, TranscriptUnreadable, read_transcript_calls, subagent_transcript, transcript_conversation,
 )
-from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
-from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr
+from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr, hook_refusal
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
 from cowork.factory.hook_inputs import (
     ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit, tool_key,
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
-from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait
+from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait, shows_linear_prompt
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.plan_picks import plan_go_held
@@ -88,8 +87,6 @@ class ClaudePermissions:
         #: A subagent's asks share the main thread's conversation, so several can wait at once.
         self._sent: dict[tuple[int, str], set[str]] = {}
         self._lock = Lock()
-        # A native reminder for the same prompt should reuse its Linear card while this HTTP call waits.
-        self.linear_prompts: WeakValueDictionary[tuple[int, str, str], LinearHookWait] = WeakValueDictionary()
 
     def sent_answer(self, key: tuple[int, str], ask_id: str) -> None:
         with self._lock:
@@ -127,6 +124,8 @@ class PermissionChanges:
     opened: bool = False
     enriched: bool = False
     wait: HookWait | LinearHookWait | None = None
+    #: The hook's answer when it needs no ask.
+    settled: SettledHook | None = None
 
     def after_commit(self, db_uri: str, *, observed: bool) -> None:
         """Publish only changes that survived the transaction, under the writer lock."""
@@ -201,6 +200,23 @@ class HookWait(AskHold):
 
     async def disconnect(self) -> None:
         await asyncio.to_thread(self.broker.release, ask_id=self.ask_id, hold=self)
+
+
+class SettledHook:
+    """A PermissionRequest that Cowork answers at once, with no ask for the user."""
+
+    def __init__(self, *, answer: HookAnswer) -> None:
+        self.answer = answer
+
+    async def wait(self) -> HookAnswer:
+        return self.answer
+
+    async def disconnect(self) -> None:
+        """Nothing is held, so there is nothing to release."""
+
+
+#: What the hook's HTTP call waits on for the JSON it prints.
+HookReply = HookWait | LinearHookWait | SettledHook
 
 
 class PermissionWait(HookWait):
@@ -828,9 +844,7 @@ def _observe_hook(
                                       reason="The Linear approval shows this request")
                 changes.closed.append(placeholder.ask_id)
             changes.wait = LinearHookWait(scope=scope, session_id=session_id, tool_name=LINEAR_HOOK_TOOLS[tool],
-                                          arguments=payload.tool_input, request_id=str(uuid4()),
-                                          timeout_seconds=ASK_USER_TIMEOUT_SECONDS)
-            observer.linear_prompts[scope.launch_seq, payload.session_id, payload.prompt_id] = changes.wait
+                                          arguments=payload.tool_input, request_id=str(uuid4()))
             return
         elif tool == DRAFT_PR_HOOK_TOOL:
             # The draft PR ask in place of a permission card. The call reuses it, and the tool runs its own checks.
@@ -841,6 +855,10 @@ def _observe_hook(
                 summary = ask_summary(draft=draft_pr)
             # Input the card can't show leaves draft_pr None, and prepare_opening keeps that ask in the tab.
             actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))
+            refused = hook_refusal(session_id=session_id, scope=scope, fields=payload.tool_input) if actionable else None
+            if refused is not None:
+                changes.settled = SettledHook(answer=refused)
+                return
         else:
             grant = permission_grant(payload)
             offered = offered_choices(payload)
@@ -867,7 +885,7 @@ def _observe_hook(
         matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
         if not matching and origin == "permission_prompt" and payload.agent_id is None:
             # Claude can send a reminder while its Linear hook waits. The Linear card is already the prompt.
-            if (scope.launch_seq, payload.session_id, payload.prompt_id) in observer.linear_prompts:
+            if shows_linear_prompt(db=db, db_uri=scope.db_uri, session_id=session_id):
                 return
             # Claude Code reminds the user of an in-process teammate's dialog
             # about 6 s after it opens, with no agent ID and the lead's prompt

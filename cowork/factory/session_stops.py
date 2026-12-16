@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict
 from cowork.factory import session_wrap_up
 from cowork.factory.contract import COWORK_MCP_SERVER, StopHow
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
+from cowork.factory.linear_contracts import APPROVED_LINEAR_DECISIONS
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.permission_choices import ALLOWS
 
@@ -66,6 +67,9 @@ _PREVIOUS_PHASE = {
     "force_claimed": "force_offered", "force_authorized": "force_claimed", "forced": "force_authorized",
 }
 _GAP_LINES = {"no_row": "stop_no_row", "dialog": "stop_dialog", "unconfirmed": "stop_unconfirmed"}
+#: The decisions that let the asking agent's tool run, so a Stop now that waited on the ask waits for that tool too.
+#: A Linear card names what it approved as its decision, and its write to Linear is still under way.
+_ALLOWING_DECISIONS = frozenset({"allow", *ALLOWS}) | APPROVED_LINEAR_DECISIONS
 #: The prefix a Claude Code tab gives each Cowork MCP tool's name. A Codex engine's ``tool.used`` names the tool
 #: without it, so an ask's grant and the tool's use can spell the same tool two ways.
 _COWORK_TOOL_PREFIX = f"mcp__{COWORK_MCP_SERVER}__"
@@ -328,7 +332,7 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
         reduced = reduced.model_copy(update={"stop_attempt": attempt})
     # An Anton approval card names its option as the decision, so its answer says whether it approved.
     allowed = (event.kind in {"ask.sent", "ask.answered"}
-               and (event.data.get("decision") in {"allow", *ALLOWS} or event.data.get("approved") is True)
+               and (event.data.get("decision") in _ALLOWING_DECISIONS or event.data.get("approved") is True)
                and current.blocking_asks.keys() != reduced.blocking_asks.keys())
     if attempt.phase in _DELIVERED or attempt.phase == "authorized":
         if allowed:

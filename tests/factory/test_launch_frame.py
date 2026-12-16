@@ -37,9 +37,9 @@ NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 TITLE = "Add retries to the upload client"
 ITEM_ID = "3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f"
 HARNESSES: tuple[FrameHarness, ...] = get_args(FrameHarness)
-#: The harnesses whose stops and hand-off all go through Cowork's tools. Cowork starts no Anton turn at a go or a Sign
-#: off, so an Anton agent asks for its plan go with its own ask_user, and only its sign-off whose Sign off offers the
-#: next agent goes through step_done.
+#: The harnesses whose stops and hand-off all go through Cowork's tools. Cowork starts no Anton turn at a go, and at a
+#: Sign off only for Plan's due Linear ticket, so an Anton agent asks for its plan go with its own ask_user, and only
+#: its sign-off whose Sign off offers the next agent or that ticket goes through step_done.
 TOOL_HARNESSES: tuple[FrameHarness, ...] = tuple(harness for harness in HARNESSES if harness != "anton")
 #: A frame names a tool in backticks, and names it only when the sidecar serves it to the agent on its harness.
 TOOL_NAME = re.compile(r"`([a-z_]+)`")
@@ -83,7 +83,7 @@ ANTON_STEP_DONE_RUNS: list[tuple[FlowAgent, WorkKind | None]] = [
 STOP_LINE = re.compile(r"^- (?P<name>.+?) \((?P<step>[a-z_]+)\): ")
 #: How Build and Debug after Sign off, and Review at Push fixes, push when the sidecar serves them pr_create_draft.
 DRAFT_PR_CALL = ("call `pr_create_draft` once per changed repository and wait for each answer; never push with git or "
-                 "gh.")
+                 "gh unless its refusal says you may.")
 
 
 def work_item(*, kind: WorkKind | None, title: str = TITLE) -> WorkItem:
@@ -339,6 +339,23 @@ def test_start_work_with_no_kind_picks_one_with_its_sign_off(harness):
     assert "send it as work_kind with the sign-off summary" in line
     assert "wait for the ticket before Cowork offers the next agent" in line
     assert "Start Build" not in line and "next set to" not in line
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize("kind", ["feature", "debug", None])
+def test_start_work_learns_that_its_ticket_stop_needs_a_linear_team_and_a_title_it_writes(kind, harness):
+    """The frame doesn't know the Project's Linear team, and the signed draft holds no title. So the stop and the
+    hand-off say when the ticket is due, what comes without it, and who writes the title."""
+    frame = agent_frame(item=work_item(kind=kind), flow_agent="start_work", harness=harness)
+
+    stop = stop_line(frame, "create_ticket")
+    assert ("This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
+            "Linear ticket.") in stop
+    assert "call `linear_issue_create` with a short title you write for it, the full draft as description" in stop
+    assert ("Otherwise, as in a Project with no Linear team, Cowork offers the next agent at Sign off."
+            ) in line_starting(frame, "To hand off:")
+    # A frame puts each tool it names in backticks, which is how the contract test finds the ones it names.
+    assert frame.count("`linear_issue_create`") == frame.count("linear_issue_create") == 2
 
 
 @pytest.mark.parametrize("harness", TOOL_HARNESSES)
@@ -689,6 +706,6 @@ def test_a_writer_offered_a_draft_pr_reads_its_sign_off_first_whatever_starts_it
     assert line.startswith(
         "To hand off: On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
         "turn, read sign_off with `work_item_get` first. Only after Sign off, call `pr_create_draft` once per changed "
-        "repository and wait for each answer; never push with git or gh. Then "
+        "repository and wait for each answer; never push with git or gh unless its refusal says you may. Then "
     )
     assert line.startswith(f"To hand off: {AFTER_DRAFT_PR_SIGN_OFF_TEXT}")

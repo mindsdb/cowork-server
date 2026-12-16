@@ -150,6 +150,7 @@ REFUSAL_STATUS: dict[TrayRefusal | TraySendRefusal, int] = {
     "send_not_queued": 409,
     "send_not_retryable": 409,
     "reopen_unavailable": 409,
+    "checkout_unavailable": 409,
     "go_used": 409,
     "skill_unavailable": 409,
     "team_sources_unreadable": 409,

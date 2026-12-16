@@ -94,6 +94,7 @@ from cowork.factory.schemas import FactoryState, FactoryVersion, SessionPicks, S
 from cowork.factory.session_end_routes import router as session_end_router
 from cowork.factory.session_picks import EffortRequired, PicksLocked, save_session_picks
 from cowork.factory.session_resume_routes import router as session_resume_router
+from cowork.factory.shared_context_routes import router as shared_context_router
 from cowork.factory.sign_off_line import (
     ContinueNotDue,
     ContinueOnItsWay,
@@ -134,6 +135,7 @@ router.include_router(library_router)
 router.include_router(library_thread_router)
 router.include_router(library_preferences_router)
 router.include_router(library_folder_router)
+router.include_router(shared_context_router)
 router.include_router(agents_preferences_router)
 router.include_router(notifier_cursor_router)
 router.include_router(note_continuation_router)

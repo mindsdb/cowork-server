@@ -2,20 +2,57 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel
 
-from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.coding.integrations import DeveloperConnectionUnusable, DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject
 from cowork.coding.work_discovery import ProjectSourceOutOfScope, linear_issue_link
 from cowork.coding.workspace import WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory.connector_reads import _team_issue
-from cowork.factory.linear_contracts import LinearChange, LinearRefusal, LinearUpdateInput, RelationEdit
+from cowork.factory.connector_reads import (
+    _PROVIDER_ERRORS, LINEAR_CONNECTION_UNUSABLE, linear_issue_team, linear_team_refusal,
+)
+from cowork.factory.linear_contracts import (
+    LinearChange, LinearRefusal, LinearRelationChange, LinearTextChange, LinearUpdateInput, RelationEdit, canonical_ref,
+)
 from cowork.factory.work_item_contracts import SourceLink
+
+_UNEXPECTED = "linear_failed: Linear returned an unexpected reply"
+#: Linear rewrites a list's bullets and trims line ends when it saves Markdown.
+_BULLET = re.compile(r"^([ \t]*)[*+](?=[ \t])", re.MULTILINE)
+
+
+class ReservedIssueArchived(Exception):
+    """The issue at the reserved UUID was archived or deleted in Linear, so its ticket needs another UUID."""
+
+
+def _refuses_unexpected_replies[**P, R](call: Callable[P, R]) -> Callable[P, R]:
+    """Answer a reply this module can't read as a refusal, so it never reaches the agent as a server error."""
+    @wraps(call)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return call(*args, **kwargs)
+        except _PROVIDER_ERRORS:
+            raise LinearRefusal(_UNEXPECTED) from None
+    return wrapped
+
+
+def _normalized(text: str) -> str:
+    """``text`` without the differences Linear itself makes when it saves Markdown."""
+    lines = _BULLET.sub(r"\1-", text.replace("\r\n", "\n")).split("\n")
+    return "\n".join(line.rstrip() for line in lines).strip("\n")
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(_normalized(text).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 class _Named(BaseModel):
@@ -26,6 +63,7 @@ class _Named(BaseModel):
 class _Team(BaseModel):
     id: str
     key: str
+    name: str | None = None
 
 
 class _Issue(BaseModel):
@@ -38,6 +76,12 @@ class _Issue(BaseModel):
     description: str | None
     state: _Named
     parent: dict[str, str] | None
+    archivedAt: str | None = None
+    trashed: bool | None = None
+
+    @property
+    def archived(self) -> bool:
+        return self.archivedAt is not None or bool(self.trashed)
 
     def source(self) -> SourceLink:
         if not linear_issue_link(self.url, self.identifier):
@@ -45,10 +89,13 @@ class _Issue(BaseModel):
         return SourceLink(provider="linear", ref=self.identifier, url=self.url)
 
 
-_ISSUE_FIELDS = "id identifier url title priority description state { id name } team { id key } parent { id }"
+_ISSUE_FIELDS = (
+    "id identifier url title priority description archivedAt trashed state { id name } team { id key } "
+    "parent { id }"
+)
 _ISSUES = """
 query FactoryLinearIssues($filter: IssueFilter!) {
-  issues(filter: $filter, first: 1) { nodes { %s } }
+  issues(filter: $filter, first: 1, includeArchived: true) { nodes { %s } }
 }
 """ % _ISSUE_FIELDS
 _CREATE = """
@@ -83,6 +130,34 @@ class _Relation:
         verb = "blocks" if self.kind == "blocks" else "relates to"
         return f"{self.left.identifier} {verb} {self.right.identifier}"
 
+    @property
+    def ends(self) -> tuple[str, frozenset[str] | tuple[str, str]]:
+        """What makes two edits the same link: a related link has no direction."""
+        pair = (self.left.id, self.right.id)
+        return self.kind, frozenset(pair) if self.kind == "related" else pair
+
+
+@dataclass(frozen=True)
+class ReservedIssue:
+    """The issue a create left at its reserved UUID, as Linear holds it now. A person may have moved it to another
+    team, which keeps its UUID and gives it that team's identifier, or archived it."""
+
+    source: SourceLink
+    team: str
+    archived: bool
+
+
+@dataclass(frozen=True)
+class UpdatePreview:
+    """The changes an update would make now, and the digest of the description its patch was read against."""
+
+    changes: list[LinearChange]
+    description_digest: str | None
+
+
+class LinearConnectionUnusable(LinearRefusal):
+    """The Project's Linear account is gone from Cowork or needs reconnecting."""
+
 
 class LinearProvider:
     def __init__(self, project: CodeProject, connection: str, team: str, sources: list[SourceLink]):
@@ -105,11 +180,17 @@ class LinearProvider:
             )
         except ProjectSourceOutOfScope:
             raise LinearRefusal("out_of_scope") from None
+        except DeveloperConnectionUnusable:
+            raise LinearConnectionUnusable(LINEAR_CONNECTION_UNUSABLE) from None
         except (WorkspaceError, ValueError) as exc:
             raise LinearRefusal(f"linear_failed: {exc}") from None
 
     def _find(self, ref: str) -> _Issue | None:
-        if _team_issue(identifier=ref, team=self.team):
+        ref = canonical_ref(ref)
+        issue_team = linear_issue_team(identifier=ref)
+        if issue_team is not None:
+            if issue_team != self.team:
+                raise LinearRefusal(linear_team_refusal(team=self.team))
             match = {"number": {"eq": int(ref.rsplit("-", 1)[1])}}
         else:
             try:
@@ -155,28 +236,62 @@ class LinearProvider:
             raise LinearRefusal("linear_failed: Linear did not confirm the write")
         return answer
 
-    def reserved(self, id: str) -> SourceLink | None:
-        """The issue that a create at the reserved UUID ``id`` left in this team, or None."""
-        issue = self._find(id)
-        return issue.source() if issue is not None else None
+    def _team(self) -> _Team:
+        teams = self._query(
+            "query FactoryLinearTeam($key: String!) { "
+            "teams(first: 1, filter: {key: {eq: $key}}) { nodes { id key name } } }",
+            key=self.team,
+        )["teams"]["nodes"]
+        if len(teams) != 1 or teams[0]["key"] != self.team:
+            raise LinearRefusal("out_of_scope")
+        return _Team.model_validate(teams[0])
 
+    def team_name(self) -> str | None:
+        """The team's name for the card, or None when Linear doesn't give it, since the key names the team too."""
+        try:
+            return self._team().name
+        except LinearConnectionUnusable:
+            # The card would open on an account that can't make the write.
+            raise
+        except (LinearRefusal, *_PROVIDER_ERRORS):
+            return None
+
+    @_refuses_unexpected_replies
+    def reserved(self, id: str) -> ReservedIssue | None:
+        """The issue that a create at the reserved UUID ``id`` left, in whatever team it is now, or None. Only the
+        work item that reserved ``id`` creates there, so the issue is its own wherever a person moved it."""
+        nodes = self._query(_ISSUES, filter={"id": {"eq": id}})["issues"]["nodes"]
+        if not nodes:
+            return None
+        issue = _Issue.model_validate(nodes[0])
+        if issue.id != id:
+            raise LinearRefusal("out_of_scope")
+        return ReservedIssue(source=issue.source(), team=issue.team.key, archived=issue.archived)
+
+    @_refuses_unexpected_replies
     def create(self, *, id: str, title: str, description: str, priority: int, parent: str | None) -> SourceLink:
-        """Reuse a reserved issue UUID if the response or local receipt was lost after creation."""
+        """Create the issue at its reserved UUID, or take over the one an earlier approval already left there.
+
+        Only this work item reserves ``id``, so an issue there is its own, whatever text Linear made of it. It gets the
+        text this approval published. Raises ``ReservedIssueArchived`` when the person archived or deleted it since."""
         parent_id = self._linked_issue(parent).id if parent else None
         existing = self._find(id)
         if existing is not None:
             if (existing.parent or {}).get("id") != parent_id:
                 raise LinearRefusal("out_of_scope")
-            if (existing.title, existing.description or "", existing.priority) != (title, description, priority):
-                raise LinearRefusal("go_changed")
+            if existing.archived:
+                raise ReservedIssueArchived
+            changed: dict[str, Any] = {}
+            if existing.title != title:
+                changed["title"] = title
+            if _normalized(existing.description or "") != _normalized(description):
+                changed["description"] = description
+            if existing.priority != priority:
+                changed["priority"] = priority
+            if changed:
+                self._mutate(_UPDATE, "issueUpdate", id=existing.id, input=changed)
             return existing.source()
-        teams = self._query(
-            "query FactoryLinearTeam($key: String!) { teams(first: 1, filter: {key: {eq: $key}}) { nodes { id key } } }",
-            key=self.team,
-        )["teams"]["nodes"]
-        if len(teams) != 1 or teams[0]["key"] != self.team:
-            raise LinearRefusal("out_of_scope")
-        fields = {"id": id, "teamId": teams[0]["id"], "title": title, "description": description, "priority": priority}
+        fields = {"id": id, "teamId": self._team().id, "title": title, "description": description, "priority": priority}
         if parent_id:
             fields["parentId"] = parent_id
         result = self._mutate(_CREATE, "issueCreate", input=fields)
@@ -189,9 +304,10 @@ class LinearProvider:
         query = """query FactoryLinearState($filter: WorkflowStateFilter!) {
           workflowStates(first: 2, filter: $filter) { nodes { id name team { key } } }
         }"""
-        rows = self._query(query, filter={"team": {"key": {"eq": self.team}}, "name": {"eq": name}})["workflowStates"]["nodes"]
+        match = {"team": {"key": {"eq": self.team}}, "name": {"eq": name}}
+        rows = self._query(query, filter=match)["workflowStates"]["nodes"]
         if len(rows) != 1 or rows[0]["name"] != name or rows[0]["team"]["key"] != self.team:
-            raise LinearRefusal("invalid_argument")
+            raise LinearRefusal("invalid_argument: the team has no status with that exact name")
         return rows[0]["id"]
 
     def _relation_id(self, left: _Issue, right: _Issue, kind: str) -> str | None:
@@ -225,63 +341,87 @@ class LinearProvider:
     def _relation(self, issue: _Issue, edit: RelationEdit) -> _Relation:
         peer = self._issue(edit.issue)
         if issue.id == peer.id:
-            raise LinearRefusal("invalid_argument")
+            raise LinearRefusal("invalid_argument: an issue can't relate to itself")
         left, right = (peer, issue) if edit.type == "blocked_by" else (issue, peer)
         kind = "related" if edit.type == "related" else "blocks"
         return _Relation(left, right, kind, self._relation_id(left, right, kind))
 
-    def preview(self, args: LinearUpdateInput) -> list[LinearChange]:
+    @_refuses_unexpected_replies
+    def preview(self, args: LinearUpdateInput) -> UpdatePreview:
+        """The changes to show, without the ones Linear already holds."""
         item = self._linked_issue(args.issue)
-        changes = []
+        changes: list[LinearChange] = []
+        digest = None
         if args.status is not None:
             self._state(args.status)
-            changes.append(LinearChange(label="status", before=item.state.name, after=args.status))
+            if args.status != item.state.name:
+                changes.append(LinearTextChange(label="status", before=item.state.name, after=args.status))
         if patch := args.description_patch:
-            old = item.description or ""
-            if not patch.old or old.count(patch.old) != 1:
-                raise LinearRefusal("invalid_argument")
-            changes.append(LinearChange(label="description", before=old, after=old.replace(patch.old, patch.new, 1)))
+            current = item.description or ""
+            if current.count(patch.old) != 1:
+                raise LinearRefusal(
+                    "invalid_argument: description_patch.old must occur exactly once in the description")
+            if patch.old != patch.new:
+                changes.append(LinearTextChange(label="description", before=patch.old, after=patch.new))
+                digest = _digest(current)
+        named = set()
         for edit in args.relations:
             relation = self._relation(item, edit)
-            changes.append(LinearChange(label="relation", before=relation.text if relation.existing_id else "",
-                                        after=relation.text if edit.action == "add" else ""))
-        if not changes or all(change.before == change.after for change in changes):
-            raise LinearRefusal("invalid_argument")
-        return changes
+            if relation.ends in named:
+                raise LinearRefusal("invalid_argument: name each relation once")
+            named.add(relation.ends)
+            if (relation.existing_id is None) == (edit.action == "add"):
+                changes.append(LinearRelationChange(action=edit.action, type=relation.kind,
+                                                    left=relation.left.identifier, right=relation.right.identifier))
+        if not changes:
+            raise LinearRefusal("invalid_argument: the issue already has every change")
+        return UpdatePreview(changes, digest)
 
-    def update(self, args: LinearUpdateInput, changes: list[LinearChange]) -> SourceLink:
-        """Check every approved field first. A retry skips each effect Linear already applied."""
+    @_refuses_unexpected_replies
+    def update(
+        self, args: LinearUpdateInput, changes: list[LinearChange], description_digest: str | None,
+    ) -> SourceLink:
+        """Apply exactly the approved changes. Every one is checked before the first write, and a failure after that
+        names what Linear already took, since the agent can't repeat those."""
         item = self._linked_issue(args.issue)
-        fields = {}
-        relations = []
-        edits = iter(args.relations)
+        fields: dict[str, str] = {}
+        relations: list[_Relation] = []
         for change in changes:
-            if change.label == "relation":
-                edit = next(edits)
-                relation = self._relation(item, edit)
-                current = relation.text if relation.existing_id else ""
-                if current == change.after:
+            if isinstance(change, LinearRelationChange):
+                left, right = self._issue(change.left), self._issue(change.right)
+                relation = _Relation(left, right, change.type, self._relation_id(left, right, change.type))
+                if (relation.existing_id is None) == (change.action == "add"):
+                    relations.append(relation)
+            elif change.label == "status":
+                if item.state.name == change.after:
                     continue
-                if current != change.before or (relation.text if edit.action == "add" else "") != change.after:
+                if item.state.name != change.before:
                     raise LinearRefusal("go_changed")
-                relations.append(relation)
+                fields["stateId"] = self._state(change.after)
             else:
-                current = item.state.name if change.label == "status" else item.description or ""
-                if current == change.after:
-                    continue
-                if current != change.before:
+                current = item.description or ""
+                # The card shows only the passage, so any other edit to the description since then asks again.
+                if _digest(current) != description_digest or current.count(change.before) != 1:
                     raise LinearRefusal("go_changed")
-                if change.label == "status":
-                    fields["stateId"] = self._state(change.after)
+                fields["description"] = current.replace(change.before, change.after, 1)
+        applied: list[str] = []
+        try:
+            if fields:
+                self._mutate(_UPDATE, "issueUpdate", id=item.id, input=fields)
+                names = {"stateId": "status", "description": "description"}
+                applied += [name for field, name in names.items() if field in fields]
+            for relation in relations:
+                if relation.existing_id:
+                    self._mutate(_REMOVE_RELATION, "issueRelationDelete", id=relation.existing_id)
+                    applied.append(f"removed {relation.text}")
                 else:
-                    fields["description"] = change.after
-        if fields:
-            self._mutate(_UPDATE, "issueUpdate", id=item.id, input=fields)
-        for relation in relations:
-            if relation.existing_id:
-                self._mutate(_REMOVE_RELATION, "issueRelationDelete", id=relation.existing_id)
-            else:
-                self._mutate(_ADD_RELATION, "issueRelationCreate", input={
-                    "issueId": relation.left.id, "relatedIssueId": relation.right.id, "type": relation.kind,
-                })
+                    self._mutate(_ADD_RELATION, "issueRelationCreate", input={
+                        "issueId": relation.left.id, "relatedIssueId": relation.right.id, "type": relation.kind,
+                    })
+                    applied.append(f"added {relation.text}")
+        except (LinearRefusal, *_PROVIDER_ERRORS) as error:
+            if not applied:
+                raise
+            reason = str(error) if isinstance(error, LinearRefusal) else _UNEXPECTED
+            raise LinearRefusal(f"{reason.removesuffix('.')}. Already applied: {', '.join(applied)}.") from None
         return item.source()

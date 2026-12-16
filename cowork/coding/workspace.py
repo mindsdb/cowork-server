@@ -31,6 +31,7 @@ from cowork.coding.contracts import (
 from cowork.coding.git_transport import ALLOWED_GIT_PROTOCOLS
 from cowork.coding.local_copy import LocalCopyError, LocalCopyManager, force_remove
 from cowork.coding.pending_removals import PendingRemovals
+from cowork.coding.processes import terminate_descendants
 from cowork.coding.workspace_key import managed_key
 from cowork.common.paths import O_NOFOLLOW, open_fd
 from cowork.common.settings.app_settings import get_app_settings
@@ -395,7 +396,9 @@ class GitRunner:
 
         ``started``, when given, receives Git's process as soon as it starts,
         so another thread can kill it. That run starts Git with the same
-        arguments and environment, and a timeout ends it the same way.
+        arguments and environment. Its timeout also ends the helpers Git
+        started, such as ``git-remote-https``, which a run without
+        ``started`` can't reach.
         """
         if _org_mode():
             raise WorkspaceError("Local coding workspaces are not available on this deployment")
@@ -496,9 +499,15 @@ class GitRunner:
                             started(process)
                             stdout, stderr = process.communicate(input_text, timeout=timeout)
                         except subprocess.TimeoutExpired:
-                            # As subprocess.run ends a run past its timeout. On
-                            # POSIX the wait reaps Git without waiting for a
-                            # helper that still holds its output pipes.
+                            # A helper Git started, such as git-remote-https,
+                            # holds Git's output pipes, so the Windows read
+                            # below would wait for it, and on POSIX it would
+                            # keep running. The helpers end first, while Git
+                            # still parents them. Git then ends as
+                            # subprocess.run ends a run past its timeout, and
+                            # on POSIX the wait reaps Git without reading the
+                            # pipes.
+                            terminate_descendants(process.pid)
                             process.kill()
                             if sys.platform == "win32":
                                 process.communicate()

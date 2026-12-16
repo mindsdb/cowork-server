@@ -2,27 +2,37 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 
 import pytest
+from sqlmodel import select
 
-from cowork.factory import ask_broker as broker_module
+from cowork.factory import ask_broker as broker_module, linear_writes
 from cowork.factory.ask_answers import claude_dialog, hook_question_texts
-from cowork.factory.ask_broker import AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker
+from cowork.factory.ask_broker import (
+    AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker, settle_in_transaction,
+)
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, Handoff
 from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import (
-    Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded, SessionLaunching, SessionLaunchingData,
-    SessionStarted, SessionStartedData,
+    END_AGENT_REASON, Failed, FailedData, Interrupted, InterruptedData, ReasonData, SessionEnded, SessionLaunching,
+    SessionLaunchingData, SessionStarted, SessionStartedData,
     TurnEnded, TurnEndedData, TurnStarted, TurnStartedData,
 )
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow
+from cowork.factory.linear_contracts import (
+    LinearBinding, LinearCard, LinearCreateInput, LinearPart, LinearPartsCard, LinearTextChange, LinearUpdateCard,
+)
+from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory import test_factory_mcp as mcp
 from tests.factory._findings_pages import store_findings_page
+from tests.factory.test_handoffs import asks
+from tests.factory.test_linear_writes import PARTS, ask_answer, call, caller, provider, world  # noqa: F401
 
 SCOPE = {"user_id": "user", "project_id": "project"}
 START = datetime.now(UTC) - timedelta(minutes=2)
@@ -730,6 +740,147 @@ def test_writer_owned_library_question_opens_and_settles_without_a_harness(broke
     assert opening.data["session_id"] == "writer"
     assert [event.kind for event in (opening, closing)] == ["ask.opened", "ask.answered"]
     assert all(event.session_id is None and event.harness is None for event in (opening, closing))
+
+
+#: The sub-issues' card, which Cowork opens at the split's approval, and the card of an update the agent called for.
+SUB_ISSUES = LinearPartsCard(team="ENG", priority=2, parent="ENG-12",
+                             parts=[LinearPart(label="a", title="Retry the sync job", description="Part a of ENG-12.")])
+UPDATE = LinearUpdateCard(team="ENG", issue="ENG-12",
+                          changes=[LinearTextChange(label="status", before="Todo", after="Done")])
+
+
+def _open_linear(*, broker, card: LinearCard, source, harness="claude_code", opened_at=START):
+    """Open a Linear ask as ``linear_writes`` does: its card, then the private record its answer needs."""
+    _open(broker=broker, source=source, ask=_ask(
+        ask_id="linear", kind="reaches_people", harness=harness, opened_at=opened_at, summary="Write to Linear",
+        grant=Grant(type="mcp_tool", tool_name="mcp__cowork__linear_issue_create"), linear_write=card,
+    ))
+    with write_transaction(db_uri=broker.db_uri) as db:
+        db.get(AskRow, "linear").linear_binding = LinearBinding(
+            fingerprint="request", connection="tracker", team="ENG", launch=1, hook=False, priority=2,
+        ).model_dump(mode="json")
+
+
+@pytest.mark.parametrize(("card", "source", "queued"), [(SUB_ISSUES, "sidecar", False), (UPDATE, "mcp", True)],
+                         ids=["sub-issues-card", "tool-call-card"])
+def test_only_a_linear_card_that_holds_its_agent_queues_the_agents_later_permission(broker, card, source, queued):
+    """Build works on beside the sub-issues' card, so the Inbox answers a permission it asks for meanwhile at once."""
+    _open_linear(broker=broker, card=card, source=source)
+    hold = Hold()
+    _open(broker=broker, ask=_ask(ask_id="later", opened_at=START + timedelta(seconds=1)), hold=hold)
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    assert [(ask.ask_id, ask.queue_blocked) for ask in snapshot.open_asks] == [("linear", False), ("later", queued)]
+    if queued:
+        with pytest.raises(AskError) as blocked:
+            broker.answer(ask_id="later", body={"decision": "allow_once"})
+        assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
+        assert not hold.deliveries
+        return
+    assert broker.answer(ask_id="later", body={"decision": "allow_once"}).sent_at is not None
+    assert [answer.decision for answer in hold.deliveries] == ["allow_once"]
+
+
+@pytest.mark.parametrize(("card", "source", "queued"), [(SUB_ISSUES, "sidecar", False), (UPDATE, "mcp", True)],
+                         ids=["sub-issues-card", "tool-call-card"])
+def test_a_linear_card_a_tool_call_holds_waits_behind_the_agents_older_ask(broker, card, source, queued):
+    _open(broker=broker, hold=Hold())
+    _open_linear(broker=broker, card=card, source=source, opened_at=START + timedelta(seconds=1))
+    snapshot = read_factory_state(db_uri=broker.db_uri)
+    assert [(ask.ask_id, ask.queue_blocked) for ask in snapshot.open_asks] == [("ask", False), ("linear", queued)]
+    if queued:
+        for decision in ("allow_once", "deny"):
+            with pytest.raises(AskError) as blocked:
+                broker.answer(ask_id="linear", body={"decision": decision}, owner_for_mcp=lambda: "user")
+            assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
+        assert _stored(broker=broker, ask_id="linear").state == "open"
+        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+    answered = broker.answer(ask_id="linear", body={"decision": "deny"}, owner_for_mcp=lambda: "user")
+    assert (answered.state, answered.decision) == ("answered", "not_now")
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_engine"])
+@pytest.mark.parametrize("stop", ["relaunch", "interruption", "restart"])
+def test_the_sub_issues_card_outlives_the_turn_and_the_process_it_opened_beside(broker, harness, stop):
+    """Only the split's approval opens the card, and the agent's next turn or process asks for the same parts."""
+    scope = dict(**SCOPE, session_id="start", harness=harness, work_item_id="item")
+    source = "engine" if harness == "codex_engine" else "hook"
+
+    def launch():
+        append_event(db_uri=broker.db_uri, event=SessionLaunching(
+            **scope, source="launcher", at=START,
+            data=SessionLaunchingData(name="Build", flow_agent="build", mode="manual"),
+        ))
+
+    launch()
+    append_event(db_uri=broker.db_uri, event=SessionStarted(
+        **scope, source=source, harness_session_id="build", at=START, data=SessionStartedData(cwd="/repo")))
+    append_event(db_uri=broker.db_uri, event=TurnStarted(
+        **scope, source=source, harness_session_id="build", at=START,
+        data=TurnStartedData(turn_index=0, opened_by="user")))
+    _open_linear(broker=broker, card=SUB_ISSUES, source="sidecar", harness=harness)
+    assert _open(broker=broker, source=source, hold=Hold(), ask=_ask(
+        ask_id="held", harness=harness, opened_at=START + timedelta(seconds=1)))
+    if stop == "relaunch":
+        launch()
+    elif stop == "interruption":
+        append_event(db_uri=broker.db_uri, event=Interrupted(
+            **scope, source="engine" if harness == "codex_engine" else "launcher", harness_session_id="build",
+            data=InterruptedData()))
+    else:
+        broker.recover()
+    held = _stored(broker=broker, ask_id="held")
+    if stop == "restart" and harness == "claude_code":
+        assert (held.state, held.answerable_in) == ("open", ["tab"])
+    else:
+        assert held.state == "withdrawn"
+    card = _stored(broker=broker, ask_id="linear")
+    assert (card.state, card.answerable_in) == ("open", ["inbox", "tab"])
+
+
+@pytest.mark.parametrize(("source", "reason"), [
+    ("launcher", END_AGENT_REASON), ("launcher", "process_exit"), ("hook", "prompt_input_exit"),
+])
+def test_an_agents_end_withdraws_its_sub_issues_card(broker, source, reason):
+    _open_linear(broker=broker, card=SUB_ISSUES, source="sidecar")
+    append_event(db_uri=broker.db_uri, event=SessionEnded(
+        **SCOPE, session_id="start", harness="claude_code", source=source, data=ReasonData(reason=reason)))
+    assert _stored(broker=broker, ask_id="linear").state == "withdrawn"
+
+
+def test_a_process_that_ran_no_agent_leaves_the_sub_issues_card_until_the_user_ends_the_agent(broker):
+    _open_linear(broker=broker, card=SUB_ISSUES, source="sidecar", harness="codex_tab")
+
+    def withdrawn_by(reason):
+        with write_transaction(db_uri=broker.db_uri) as db:
+            return broker_module.withdraw_for_session_event(session=db, ran_no_agent=True, event=SessionEnded(
+                **SCOPE, session_id="start", harness="codex_tab", source="launcher", data=ReasonData(reason=reason)))
+
+    assert withdrawn_by("process_exit") == []
+    assert _stored(broker=broker, ask_id="linear").state == "open"
+    assert withdrawn_by(END_AGENT_REASON) == ["linear"]
+
+
+async def test_a_relaunched_build_creates_its_sub_issues_from_the_card_it_left_open(
+    caller, factory_work_item_project, provider,  # noqa: F811
+):
+    item, scope, session_id, token, client = world(caller, factory_work_item_project, agent="build")
+    await mcp.library_call(client, token, "step_done", agent_step="plan", summary="Build both", parts=PARTS)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        plan = db.exec(select(AskRow).where(AskRow.session_id == session_id, AskRow.kind == "plan_review")).one()
+        settle_in_transaction(session=db, row=plan, decision="approve_review_edits", source="window",
+                              answered_in="inbox")
+        row = db.get(FactoryWorkItemRow, item.id)
+        row.sources = [provider.issue("ENG-12").model_dump()]
+        row.parts = [{**part, "state": "proposed"} for part in PARTS]
+        linear_writes.open_linear_parts(db=db, scope=scope, session_id=session_id)
+
+    # The launcher records the same session's next launch, as a restore after Cowork quits does.
+    scope = replace(scope, launch_seq=mcp.launch(scope, session_id, session_id).row.seq)
+    card, = (row for row in asks(scope) if row.linear_write and row.state == "open")
+    ask_answer(scope, card.ask_id, decision="allow_once")
+    part = LinearCreateInput(parent="ENG-12", part_label="a", title="Agent text", description="Ignored")
+    assert (await call(scope, session_id, part))["id"]
+    assert [created["title"] for created in provider.created] == ["Build a"]
 
 
 def test_ended_session_keeps_its_sidecar_handoff(broker):

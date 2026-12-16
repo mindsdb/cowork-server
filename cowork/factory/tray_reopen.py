@@ -13,12 +13,12 @@ reopen, and that send's next go turns it on again (``mark_reopens_transcript_mis
 MindsHub or Anton writer reopens at the user's Send in its Chat composer, which holds the notes (``tray.retry_send``
 with ``reopen``): its new launch moves its row out of Ended, and the send goes as a send to a running writer does,
 through the engine or the window's chat queue. A failure to pin its skills leaves the go unused.
-Closing the work item leaves its go on the Sent row with Reopen off. Undo enables it again.
+Closing the work item keeps the send on the Sent row. A supported writer can answer on its own Done work item.
 """
 
 import logging
 from datetime import UTC, datetime
-from typing import Literal, cast, get_args
+from typing import Literal, NamedTuple, cast, get_args
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -33,12 +33,14 @@ from cowork.factory.ask_records import Ask, ask_from_row
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.measurement_contracts import EventSource
-from cowork.factory.models import AskRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow, LibraryTraySendRow
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow, FactoryWorktree, LibraryTraySendRow,
+)
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_contracts import TrayReopen, TrayReopenGo, TrayReopenGoAnswer, TrayReopenOff
-from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, WRITERS
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -51,7 +53,7 @@ REOPEN_DECISION = "reopen"
 
 #: Why a reopen's go can't launch, as the reopen route answers it (``RelaunchRefusal``).
 ReopenRefusal = Literal[
-    "reopen_unavailable", "go_used", "branch_not_held", "skill_unavailable", "team_sources_unreadable",
+    "reopen_unavailable", "go_used", "branch_not_held", "skill_unavailable", "team_sources_unreadable", "checkout_unavailable",
 ]
 
 #: The Ended lines of a writer whose Code task or Anton chat was deleted, which no reopen brings back.
@@ -115,11 +117,98 @@ def gone_line(*, session: Session, owner: str, project_id: str, session_id: str)
     return _gone(_owned_projection(session=session, owner=owner, project_id=project_id, session_id=session_id))
 
 
-def _closed_item(*, session: Session, send: LibraryTraySendRow) -> bool:
-    if send.work_item_id is None:
-        return False
-    item = session.get(FactoryWorkItemRow, send.work_item_id)
-    return item is not None and item.owner_user_id == send.owner_user_id and item.state in CLOSED_WORK_ITEM_STATES
+def _writer_item(*, session: Session, launch: FactoryEventRow) -> FactoryWorkItemRow | None:
+    item = session.get(FactoryWorkItemRow, launch.work_item_id) if launch.work_item_id else None
+    if item is None or (item.owner_user_id, item.project_id) != (launch.user_id, launch.project_id):
+        return None
+    return item
+
+
+def closed_writer_item_state(*, session: Session, launch: FactoryEventRow, projection: SessionProjection | None) -> str | None:
+    """The supported writer's own terminal work item state, including states that disable Reopen."""
+    if (projection is None or projection.state not in {"stopped", "done"}
+            or launch.harness not in {"claude_code", "codex_engine", "anton"}
+            or (projection.session_id, projection.project_id, projection.work_item_id, projection.harness)
+            != (launch.session_id, launch.project_id, launch.work_item_id, launch.harness)):
+        return None
+    item = _writer_item(session=session, launch=launch)
+    return item.state if item is not None and item.state in CLOSED_WORK_ITEM_STATES else None
+
+
+def closed_writer_followup(*, session: Session, launch: FactoryEventRow, projection: SessionProjection | None) -> bool:
+    return closed_writer_item_state(session=session, launch=launch, projection=projection) == "done"
+
+
+def _reader_folders(send: LibraryTraySendRow, launch: FactoryEventRow):
+    return select(FactoryWorktree).where(
+        FactoryWorktree.owner_user_id == send.owner_user_id, FactoryWorktree.session_id == send.session_id,
+        FactoryWorktree.work_item_id == launch.work_item_id,
+    )
+
+
+def retain_followup_skills(*, session: Session, launch: FactoryEventRow) -> None:
+    """A pending Close may remove only the skill snapshots that existed before this follow-up."""
+    if launch.work_item_id is None:
+        return
+    item = session.get(FactoryWorkItemRow, launch.work_item_id)
+    if (item is None or (item.owner_user_id, item.project_id) != (launch.user_id, launch.project_id)
+            or item.state != "done" or item.cleanup_consent is None):
+        return
+    receipt = item.lifecycle_receipt or {}
+    kept = receipt.get("retained_skills", [])
+    if launch.session_id not in kept:
+        item.lifecycle_receipt = {**receipt, "retained_skills": [*kept, launch.session_id]}
+
+
+def _matching_launch(*, session: Session, send: LibraryTraySendRow) -> FactoryEventRow | None:
+    latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
+    if latest and (latest[0].user_id, latest[0].project_id, latest[0].harness) == (
+        send.owner_user_id, send.project_id, send.harness,
+    ):
+        return latest[0]
+    return None
+
+
+def check_followup_checkout(*, db_uri: str, owner: str, ask_id: str, opened_seq: int | None = None) -> None:
+    """Check the reader's actual folders at a click. Listing its send reads only stored facts."""
+    from cowork.factory.tray_joins import send_changed
+    from cowork.factory.worktrees import followup_folder_available
+
+    with read_transaction(db_uri=db_uri) as db:
+        send = db.exec(_reopen_send_query(owner=owner, ask_id=ask_id)).first()
+        if send is None or send.state != "proposed":
+            return
+        ask = _reopen_ask(session=db, send=send)
+        if (ask is None or ask.go_used_at is not None or ask.state not in {"open", "answered"}
+                or (opened_seq is None and ask.go_recorded_at is None)
+                or (opened_seq is not None and ask.opened_seq != opened_seq)):
+            return
+        launch = _matching_launch(session=db, send=send)
+        projection = _owned_projection(session=db, owner=owner, project_id=send.project_id, session_id=send.session_id)
+        if (not launch or not closed_writer_followup(session=db, launch=launch, projection=projection)
+                or projection.flow_agent in WRITERS):
+            return
+        folders = db.exec(_reader_folders(send, launch)).all()
+        send_id, launch_seq = send.send_id, launch.seq
+    if all(followup_folder_available(row=row) for row in folders):
+        return
+    # A late disk read cannot revoke a different submission or a subsequent launch.
+    with write_transaction(db_uri=db_uri) as db:
+        send = db.get(LibraryTraySendRow, send_id)
+        if (send is None or send.reopen_ask_id != ask_id or send.state != "proposed"
+                or reopen_go_used(session=db, send=send)):
+            return
+        launch = _matching_launch(session=db, send=send)
+        if launch is None or launch.seq != launch_seq:
+            return
+        if send.reason != "checkout_unavailable":
+            send.reason = "checkout_unavailable"
+            send.updated_at = datetime.now(UTC)
+            db.add(send)
+            db.flush()
+            append_in_transaction(session=db, event=send_changed(session=db, send=send, source="sidecar"))
+    notifier_for(db_uri=db_uri).publish()
+    raise ReopenRefused("checkout_unavailable")
 
 
 def _unknown_conversation(*, session: Session, send: LibraryTraySendRow) -> bool:
@@ -130,7 +219,7 @@ def _unknown_conversation(*, session: Session, send: LibraryTraySendRow) -> bool
 def reopen_of(*, session: Session, send: LibraryTraySendRow) -> TrayReopen | None:
     """The reopen a ``proposed`` send offers, or None for a send in any other state, with why its Reopen is off,
     tested in ``TrayReopenOff``'s order so the first that applies names it. At any go state, Reopen is off when the
-    send's work item is closed, the writer's Code task or Anton chat was deleted, or a later coordinator took over
+    writer's work item forbids the launch, the writer's Code task or Anton chat was deleted, or a later coordinator took over
     from the writer. While the go is not used, it is off for a Codex tab writer that ended with no conversation
     recorded, and for an ended writer that a go approved and that released its branch folders, when one of them was
     removed or another agent holds them (``branch_worktrees.released_branch_block``), which ``held_by`` names. It is
@@ -169,13 +258,26 @@ def _off(*, session: Session, send: LibraryTraySendRow, projection: SessionProje
     # session_resume, which coordinator_lifecycle imports, reads tray_reopen's go, so it is imported here.
     from cowork.factory.coordinator_lifecycle import superseded_coordinator
 
-    if _closed_item(session=session, send=send):
+    launch = _matching_launch(session=session, send=send)
+    if launch is None or projection is None:
+        previous = session.get(FactoryWorkItemRow, send.work_item_id) if send.work_item_id else None
+        return ("work_item_closed" if previous is not None and previous.owner_user_id == send.owner_user_id
+                and previous.state in CLOSED_WORK_ITEM_STATES else None)
+    item = session.get(FactoryWorkItemRow, launch.work_item_id) if launch.work_item_id else None
+    if item and (item.owner_user_id != send.owner_user_id or item.project_id != send.project_id):
         return "work_item_closed"
+    if item is not None and item.state in CLOSED_WORK_ITEM_STATES:
+        if (item.state != "done" or send.harness not in {"codex_engine", "anton", "claude_code"}
+                or send.recipient_kind != "writer"
+                or projection.work_item_id != item.id or projection.flow_agent in WRITERS):
+            return "work_item_closed"
+        if send.reason == "checkout_unavailable" or session.exec(
+            _reader_folders(send, launch).where(col(FactoryWorktree.removed_at).is_not(None)).limit(1)
+        ).first() is not None:
+            return "checkout_unavailable"
     gone = _gone(projection)
     if gone is not None:
         return gone
-    if projection is None:
-        return None
     if projection.flow_agent == "coordinator" and superseded_coordinator(
         session=session, owner=send.owner_user_id, project_id=send.project_id, session_id=send.session_id,
     ):
@@ -194,6 +296,8 @@ def reopen_off_refusal(off: TrayReopenOff | None) -> ReopenRefusal | None:
     unknown Codex conversation, which the relaunch's own check answers with ``conversation_unknown``."""
     if off is None or off == "conversation_unknown":
         return None
+    if off == "checkout_unavailable":
+        return off
     if off in ("branch_held", "branch_folder_removed"):
         return "branch_not_held"
     return "reopen_unavailable"
@@ -253,7 +357,7 @@ def record_reopen_go(*, db_uri: str, owner: str, ask_id: str, body: object) -> A
     ended writer uses. A repeated Reopen on a go that is recorded and still unused answers the ask as it stands, so
     the window goes on to desktop main's reopen. Refuses a body that is no Reopen (422), an ask of another
     account's or kind (404), and with 409 ``moved_on`` an opening other than the one the Sent row showed, a send
-    that left ``proposed``, and a send whose Reopen is off (``reopen_of``): a closed work item, a deleted Code task
+    that left ``proposed``, and a send whose Reopen is off (``reopen_of``): a work item that forbids reopening, a deleted Code task
     or Anton chat, a replaced coordinator, an unknown Codex conversation, a branch another agent holds, or a
     removed branch folder. A repeated Reopen is refused the same way, since the send's Reopen can turn off after
     its go was recorded. It refuses an ask that is closed with 409 and its state (``ask_broker.window_conflict``),
@@ -265,6 +369,10 @@ def record_reopen_go(*, db_uri: str, owner: str, ask_id: str, body: object) -> A
     except ValidationError:
         raise invalid_answer() from None
     # A missing or old Anton would refuse the reopened turn, so the go is never recorded for it.
+    try:
+        check_followup_checkout(db_uri=db_uri, owner=owner, ask_id=ask_id, opened_seq=answer.opened_seq)
+    except ReopenRefused as refusal:
+        raise AskError(status_code=409, body={"detail": refusal.code}) from None
     _require_anton_for_go(db_uri=db_uri, owner=owner, ask_id=ask_id)
     with write_transaction(db_uri=db_uri) as session:
         ask = session.get(AskRow, ask_id)
@@ -298,8 +406,8 @@ def claim_reopen_go(*, session: Session, owner: str, send_id: str, session_id: s
     """Use the recorded go of the owner's Proposed send ``send_id`` for the launch that reopens its ended writer
     ``session_id``, in that launch's write, and answer the send. ``replay`` is a retry of the same send's reopen whose answer
     desktop main lost, which left its own launch open with no process: its go is already used, by that launch.
-    A go not yet used is refused while the send's Reopen is off (``reopen_off_refusal``), as after the go was
-    recorded its work item closed or another coordinator took over. Raises ``ReopenRefused``, having written
+    A go not yet used is refused while the send's Reopen is off (``reopen_off_refusal``), as when its work item was dropped
+    or another coordinator took over after approval. Raises ``ReopenRefused``, having written
     nothing."""
     send = session.get(LibraryTraySendRow, send_id)
     if send is None or send.owner_user_id != owner or send.session_id != session_id:
@@ -393,12 +501,18 @@ def give_branch_back(*, db_uri: str, owner: str, session_id: str) -> None:
         )
 
 
-def pin_reopen_skills(*, db_uri: str, owner: str, session_id: str, send_id: str) -> str | None:
+class PinnedReopenSkills(NamedTuple):
+    digest: str
+    # Only a newly written snapshot may be removed after a refused launch.
+    created_for_launch_seq: int | None
+
+
+def pin_reopen_skills(*, db_uri: str, owner: str, session_id: str, send_id: str) -> PinnedReopenSkills | None:
     """Pin the skills of the ended Codex · MindsHub or Anton writer ``session_id`` again, before the write that
     reopens it, while the go of its Proposed send ``send_id`` is recorded and unused. End removed the session's
     snapshot, which the engine's saved ``skill_roots`` and an Anton turn's pinned skills read, so the reopen pins
     the skills a launch of the same agent takes now, as the hosted reopen does (``launches.relaunch_plugin_skills``).
-    Answers the bundle's digest, which an Anton reopen's launch records, or None when nothing was pinned: for any
+    Answers the verified digest and whether this pin wrote the snapshot, or None for any
     other writer. Refuse the reopen if its skills cannot be pinned."""
     from cowork.coding.skill_runtime import SERVERS_OWN_ERRNOS
     from cowork.coding.skill_layers import SkillUnavailable, log_skill_unavailable, pinned_manifest
@@ -407,11 +521,26 @@ def pin_reopen_skills(*, db_uri: str, owner: str, session_id: str, send_id: str)
 
     with read_transaction(db_uri=db_uri) as db:
         latest = last_launch_state_in_transaction(session=db, session_id=session_id)
-        # A writer whose launch is still open runs with its skills, as after another send's reopen.
-        if (latest is None or latest[1] or latest[0].user_id != owner or latest[0].harness not in ("codex_engine", "anton")
+        # An approved older Stop can leave a native launch open through Close. A running writer keeps its skills.
+        if (latest is None or latest[0].user_id != owner or latest[0].harness not in ("codex_engine", "anton")
                 or not reopen_go_recorded(session=db, owner=owner, session_id=session_id, send_id=send_id)):
             return None
         launch = latest[0]
+        if latest[1]:
+            projection = _owned_projection(session=db, owner=owner, project_id=launch.project_id, session_id=session_id)
+            if not closed_writer_followup(session=db, launch=launch, projection=projection):
+                return None
+            # Older Close records leave the launch open. Keep its existing pin intact if another check refuses
+            # the follow-up. When Close already removed it, rebuild it as for an ended writer.
+            snapshot = hosted_skill_runtime().snapshots / session_id
+            if snapshot.exists():
+                try:
+                    _, digest = pinned_manifest(snapshot, expected=launch.skill_bundle_digest, verify_files=True)
+                except (ValueError, OSError) as error:
+                    if isinstance(error, OSError) and error.errno in SERVERS_OWN_ERRNOS:
+                        raise
+                    raise ReopenRefused("skill_unavailable") from error
+                return PinnedReopenSkills(digest, None)
         try:
             item = None if launch.work_item_id is None else get_work_item_in_transaction(
                 session=db, owner_user_id=owner, work_item_id=launch.work_item_id,
@@ -439,16 +568,16 @@ def pin_reopen_skills(*, db_uri: str, owner: str, session_id: str, send_id: str)
             raise ReopenRefused(
                 "team_sources_unreadable" if isinstance(error, TeamSourcesUnreadable) else "skill_unavailable"
             ) from error
-    return digest
+    return PinnedReopenSkills(digest, launch.seq)
 
 
-def drop_unused_reopen_skills(*, db_uri: str, owner: str, session_id: str) -> None:
-    """Drop a refused reopen's snapshot unless a launch now uses it."""
+def drop_unused_reopen_skills(*, db_uri: str, owner: str, session_id: str, launch_seq: int) -> None:
+    """Drop the snapshot a refused reopen created only while its original launch is still the latest."""
     from cowork.factory.launches import hosted_skill_runtime
 
     with read_transaction(db_uri=db_uri) as db:
         latest = last_launch_state_in_transaction(session=db, session_id=session_id)
-        if latest is not None and not latest[1] and latest[0].user_id == owner:
+        if latest is not None and latest[0].seq == launch_seq and latest[0].user_id == owner:
             hosted_skill_runtime().cleanup(session_id)
 
 
@@ -459,7 +588,13 @@ def record_reopen_launch_in_transaction(*, session: Session, send: LibraryTraySe
     which an Anton turn verifies. The new launch moves the writer's row out of Ended, opens the engine's next event
     window (``engine_events.record_engine_boundary``), and admits the send's delivery."""
     latest = last_launch_state_in_transaction(session=session, session_id=send.session_id)
-    assert latest is not None and not latest[1] and latest[0].harness in ("codex_engine", "anton")
+    if latest is None or latest[0].harness not in ("codex_engine", "anton"):
+        raise ReopenRefused("reopen_unavailable")
+    if latest[1]:
+        projection = _owned_projection(session=session, owner=send.owner_user_id, project_id=send.project_id,
+                                       session_id=send.session_id)
+        if not closed_writer_followup(session=session, launch=latest[0], projection=projection):
+            raise ReopenRefused("reopen_unavailable")
     launch = latest[0]
     data = SessionLaunchingData.model_validate(launch.data).model_copy(update={
         "relaunch": "reopen", "reopen_send_id": send.send_id,
@@ -470,6 +605,7 @@ def record_reopen_launch_in_transaction(*, session: Session, send: LibraryTraySe
         source="launcher", data=data,
     ))
     reopened.row.skill_bundle_digest = skill_bundle_digest
+    retain_followup_skills(session=session, launch=reopened.row)
 
 
 def _proposed_reopens(*, owner: str, session_id: str):

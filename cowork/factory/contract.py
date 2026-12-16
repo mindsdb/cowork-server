@@ -326,6 +326,11 @@ WorktreesFolderRefusal = Literal[
 FACTORY_PROJECT_LIBRARY_FOLDER_PATH = "/api/v1/factory/projects/{project_id}/library-folder"
 FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH + "/listing"
 
+#: A project's Shared context setting: GET reads it and PATCH saves it. The
+#: PATCH needs the window's proof and ``FACTORY_SIGNED_IN_HEADER``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_SHARED_CONTEXT_PATH = "/api/v1/factory/projects/{project_id}/shared-context"
+
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
 
@@ -444,6 +449,12 @@ START_DRAFT_SIGN_OFF_REFUSALS: frozenset[str] = frozenset({
     "page_file_not_text", "page_file_link", "page_file_too_large", "page_file_unreadable", "invalid_argument",
     "not_found",
 })
+
+#: Why the answer route refuses a Linear card, as the body's ``reason``. ``linear_changed``, with 409: the Project's
+#: team or connection, or the work item's priority, changed since the card opened. ``linear_text_refused``, with 422:
+#: the title or the description is blank, past its limit, or holds text Cowork hides as a credential. The card stays
+#: open after both. Mirrored in cowork's src/shared/factory-contract.ts.
+LINEAR_ANSWER_REFUSALS = ("linear_changed", "linear_text_refused")
 
 #: The most notes one send carries. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
@@ -1926,6 +1937,8 @@ RelaunchRefusal = Literal[
     # 409: a reopen returned the notes to the tray or could not check the page.
     "stale_passage",
     "page_check_failed",
+    # 409: a detached checkout required by the writer of a completed item is unavailable.
+    "checkout_unavailable",
 ]
 
 

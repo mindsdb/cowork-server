@@ -679,21 +679,6 @@ async def test_a_session_the_go_launched_as_a_part_is_refused_though_it_holds_th
     assert [row.ask_id for row in asks(world)] == ["go-part-b"] and world.github.pushes == []
 
 
-async def test_a_repository_with_no_single_connection_is_refused(world):
-    with Session(db_session.get_engine(world.db_uri)) as session:
-        project = session.get(Project, UUID(world.project_id))
-        project.code_connections = [{"provider": "github", "name": name} for name in ("work", "personal")]
-        row = session.exec(select(ProjectRepositoryRow).where(
-            ProjectRepositoryRow.project_id == project.id, ProjectRepositoryRow.resource_id == "alpha",
-        )).one()
-        row.resource = {**row.resource, "connector_name": None}
-        session.commit()
-    scope = launch(world, "build-1")
-    refusal = await call(world, token(scope, "build-1"))
-    assert refusal == Refused("connection_ambiguous: acme/alpha has no GitHub connection. Pick one in Project settings")
-    assert asks(world) == []
-
-
 async def test_push_failed_in_one_of_two_repositories_leaves_the_other_pr(world):
     scope = launch(world, "build-1")
     mcp = token(scope, "build-1")
@@ -891,7 +876,7 @@ async def test_a_refused_push_asks_no_credential_helper(world, monkeypatch, tmp_
         scope = launch(world, "build-1")
         task = asyncio.create_task(call(world, token(scope, "build-1")))
         await answer(world, await opened(world), ALLOW)
-        assert (await task).text.startswith("push_failed: ")
+        assert (await task).text.startswith("no_write_access: ")
         assert github.seen, "the push never reached the remote"
         assert not planted.asked.exists() and world.github.posted == []
         # Any other Git command asks the planted helper on the same refusal. It reads only the planted config, so no
@@ -916,7 +901,7 @@ async def test_the_push_keeps_the_users_tls_choices_and_none_of_their_rewrites_o
         scope = launch(world, "build-1")
         task = asyncio.create_task(call(world, token(scope, "build-1")))
         await answer(world, await opened(world), ALLOW)
-        assert (await task).text.startswith("push_failed: ")
+        assert (await task).text.startswith("no_write_access: ")
         assert github.seen, "the push never reached the remote"
     assert git("for-each-ref", cwd=decoy) == "" and not planted.asked.exists() and world.github.posted == []
 

@@ -33,8 +33,13 @@ from cowork.factory.inbox_view import in_view, report_in_view
 from cowork.factory.inbox_watch import emit_idle_waits, release_due_work_items, watch_inbox
 from cowork.factory.library_contracts import PAGE_SUMMARY_MAX_CHARS, summary_line
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.linear_contracts import (
+    LinearPart, LinearPartsCard, LinearTextChange, LinearTicketCard, LinearUpdateCard,
+)
 from cowork.factory.mail_wake import refresh_mail
-from cowork.factory.models import FactoryInboxReadState, FactorySessionRow, FactoryWorkItemRow, MailMessage
+from cowork.factory.models import (
+    FactoryEventRow, FactoryInboxReadState, FactorySessionRow, FactoryWorkItemRow, MailMessage,
+)
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, join_work_item, set_snooze
@@ -159,11 +164,46 @@ def test_a_permission_ask_names_its_agent_and_command(store):
      ("ask.draft_pr", {"agent": "build", "target": "build/retry-sync", "repo": "acme/alpha"})),
     # A Claude Code tab's draft PR ask whose input the card can't show keeps the tool's name as its summary.
     ("reaches_people", {"summary": DRAFT_PR_HOOK_TOOL, "grant": DRAFT_PR_GRANT}, ("ask.reaches_people", {"agent": "build"})),
+    ("reaches_people", {"summary": "Create the Linear ticket", "linear_write": LinearTicketCard(
+        team="ENG", priority=2, title="Retry the sync job", description="Retries it.")},
+     ("ask.linear_ticket", {"agent": "build"})),
+    ("reaches_people", {"summary": "Create the Linear sub-issues", "linear_write": LinearPartsCard(
+        team="ENG", priority=2, parent="ENG-12",
+        parts=[LinearPart(label="a", title="Retry the sync job", description="Retries it.")])},
+     ("ask.linear_sub_issues", {"agent": "build", "target": "ENG-12"})),
+    ("reaches_people", {"summary": "Update the Linear issue", "linear_write": LinearUpdateCard(
+        team="ENG", issue="ENG-13", changes=[LinearTextChange(label="status", before="Todo", after="Done")])},
+     ("ask.linear_update", {"agent": "build", "target": "ENG-13"})),
 ])
 def test_each_other_ask_kind_sets_its_own_line(store, kind, fields, line):
     store.ask(kind=kind, **fields)
 
     assert store.unread() == {store.item_id: line}
+
+
+def test_a_linear_cards_line_survives_a_description_longer_than_the_event_keeps(store):
+    seq = store.ask(kind="reaches_people", summary="Create the Linear ticket", linear_write=LinearTicketCard(
+        team="ENG", priority=2, title="Retry the sync job", description="Retries it. " * 5_000))
+
+    assert store.unread() == {store.item_id: ("ask.linear_ticket", {"agent": "build"})}
+    assert store.changed_seq() == seq
+
+
+@pytest.mark.parametrize(("write", "line"), [
+    ({"kind": "sub_issues"}, ("ask.linear_sub_issues", {"agent": "build"})),
+    ({"kind": "update"}, ("ask.linear_update", {"agent": "build"})),
+    # What an event's bounds leave of a card they cut whole, or cut before its kind.
+    ("[truncated]", ("ask.reaches_people", {"agent": "build"})),
+    ({}, ("ask.reaches_people", {"agent": "build"})),
+])
+def test_a_linear_card_cut_in_its_event_never_shows_the_sidecars_english_summary(store, write, line):
+    with read_transaction(db_uri=store.db_uri) as session:
+        shown = inbox_new.new_line(session=session, work_item_id=store.item_id, row=FactoryEventRow(
+            kind="ask.opened", source="mcp", session_id="s-build", work_item_id=store.item_id,
+            data={"kind": "reaches_people", "summary": "Create the Linear sub-issues", "linear_write": write}))
+
+    assert shown is not None
+    assert (shown.code, shown.params.model_dump(exclude_defaults=True)) == line
 
 
 def _proposal(store: Store, flow_agent: str) -> Proposal:

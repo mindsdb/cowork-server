@@ -25,7 +25,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 from sqlmodel import Session, col, func, or_, select
 
 from cowork.coding.git_transport import is_valid_branch_name
-from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
+from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness, opened_ahead
 from cowork.factory.events import (
     END_AGENT_REASON,
     ConversationOpener,
@@ -546,9 +546,10 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
             current = _current_conversation(
                 session=session, record=record, at=at, harness_session_id=event.harness_session_id,
             )
-            current.turns += 1
-            current.record_version += 1
-            session.add(current)
+            if not _joins_started_turn(session=session, row=row):
+                current.turns += 1
+                current.record_version += 1
+                session.add(current)
         case "turn.ended":
             record.last_activity_at = max(record.last_activity_at, at)
             # A turn interrupted at or after the session's end stopped as part
@@ -794,6 +795,19 @@ def latest_conversation_reseeded_in_transaction(*, session: Session, session_id:
     )
 
 
+def _joins_started_turn(*, session: Session, row: FactoryEventRow) -> bool:
+    """Whether the stored ``turn.started`` ``row`` is a further prompt of a turn the session already started: an
+    earlier start carries its turn index and its native prompt id, as for a Codex tab's message entered while a turn
+    runs, which joins that turn (``codex_hook_adapter``)."""
+    if row.prompt_id is None:
+        return False
+    return session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == row.session_id, FactoryEventRow.kind == "turn.started",
+        FactoryEventRow.prompt_id == row.prompt_id, FactoryEventRow.seq < row.seq,
+        col(FactoryEventRow.data)["turn_index"].as_integer() == row.data.get("turn_index"),
+    ).limit(1)).first() is not None
+
+
 def _current_conversation(
     *, session: Session, record: FactorySessionRecordRow, at: datetime, harness_session_id: str | None,
 ) -> FactoryConversationRecordRow:
@@ -980,16 +994,25 @@ def _waits_on_an_ask(*, session: Session, session_id: str, at: datetime) -> bool
     """Whether the session waited on an ask at ``at``. An ask it waits on
     moves it from Working to Needs you. An Enter then answers the
     ask's menu, and the answer counts on its own. An ask the agent doesn't
-    wait on, such as a rule proposal or a question on its Library page, leaves it Working,
-    and so does an ask whose answer the window delivered."""
-    query = select(AskRow.ask_id).where(
+    wait on, such as a rule proposal or a question on its Library page,
+    leaves it Working, and so does an ask whose answer the window delivered. The sub-issues' card, which Cowork opens
+    ahead of Build's calls, holds Build only once a part's hook or call waits on it, which its ``ask.returned`` says,
+    as in ``session_state``."""
+    query = select(AskRow.ask_id, AskRow.kind, AskRow.source).where(
         AskRow.session_id == session_id,
         col(AskRow.kind).not_in(NONBLOCKING_ASK_KINDS), col(AskRow.page_id).is_(None),
         AskRow.opened_at <= at,
         or_(AskRow.state == "open", col(AskRow.answered_at) > at),
         or_(col(AskRow.sent_at).is_(None), col(AskRow.sent_at) > at),
     )
-    return session.exec(query.limit(1)).first() is not None
+    rows = session.exec(query).all()
+    ahead = [ask_id for ask_id, kind, source in rows if opened_ahead(kind=kind, source=source)]
+    if len(ahead) < len(rows):
+        return True
+    return bool(ahead) and session.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "ask.returned", FactoryEventRow.at <= at,
+        func.json_extract(FactoryEventRow.data, "$.ask_id").in_(ahead),
+    ).limit(1)).first() is not None
 
 
 def _already_stopped(*, session: Session, session_id: str, turn_index: int) -> bool:

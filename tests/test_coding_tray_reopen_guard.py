@@ -70,7 +70,9 @@ def test_a_second_page_can_start_the_reopened_writers_turn_after_the_first_deliv
     monkeypatch.setattr(engine_plan_go, "desktop_code_service", lambda **_: service)
     monkeypatch.setattr(engine_wrap_up, "desktop_code_service", lambda **_: service)
     monkeypatch.setattr(engine_wrap_up, "desktop_credentials", lambda: CREDS)
-    monkeypatch.setattr(tray, "pin_reopen_skills", lambda **_: "a" * 64)
+    from cowork.factory.tray_reopen import PinnedReopenSkills
+
+    monkeypatch.setattr(tray, "pin_reopen_skills", lambda **_: PinnedReopenSkills("a" * 64, None))
     launch(db_uri=db_uri, session_id=writer, harness="codex_engine")
     first_page, second_page = [
         library.write_page(

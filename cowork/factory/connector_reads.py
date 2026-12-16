@@ -2,6 +2,7 @@
 
 import json
 import re
+import string
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ import httpx
 
 from cowork.coding.contracts import SourceContext
 from cowork.coding.git_transport import SCP_REMOTE, is_local_git_source
-from cowork.coding.integrations import DeveloperIntegrationService, ProjectSourceOutOfScope
+from cowork.coding.integrations import DeveloperConnectionUnusable, DeveloperIntegrationService, ProjectSourceOutOfScope
 from cowork.coding.project_models import (
     CodeProject, RepositoryResource, SourceContextRequest, WorkItemSummary, repository_identity,
 )
@@ -25,6 +26,31 @@ from cowork.factory.work_item_contracts import GITHUB_REPOSITORY_PATTERN, Source
 
 class FactoryConnectorRefusal(Exception):
     """Only safe, agent-facing text may leave the reader in this exception."""
+
+
+class GitHubConnectionMissing(FactoryConnectorRefusal):
+    """The Project holds the repository but settles on no GitHub account for it. The user picks one in Project
+    settings."""
+
+
+LINEAR_CONNECTION_MISSING = (
+    "linear_connection_missing: This project has no Linear connection. "
+    "Tell the user to connect Linear in Connect Apps and Data if needed, "
+    "then select the account and set the Linear team key in Project settings, under Connections. "
+    "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."
+)
+# The code stays out_of_scope, which a Project without a team has always answered.
+LINEAR_TEAM_MISSING = (
+    "out_of_scope: This project's Linear connection has no team key. "
+    "Tell the user to set the Linear team key in Project settings, under Connections. "
+    "Wait for the user to finish project setup before trying Linear again."
+)
+LINEAR_CONNECTION_UNUSABLE = (
+    "linear_connection_unusable: This project's Linear account is gone from Cowork or needs reconnecting. "
+    "Tell the user to reconnect Linear in Connect Apps and Data, "
+    "or to select another account in Project settings, under Connections. "
+    "Wait for the user to finish project setup before trying Linear again."
+)
 
 
 _PROVIDER_ERRORS = (WorkspaceError, httpx.HTTPError, OSError, ValueError, TypeError, KeyError, AttributeError)
@@ -71,11 +97,28 @@ def project_github_repository(*, row: RepositoryResource) -> ProjectRepository |
     return ProjectRepository(repo=name, origin=f"https://{host.lower()}", connection_name=row.connector_name)
 
 
-def _team_issue(*, identifier: str, team: str | None) -> bool:
-    if not team or not re.fullmatch(re.escape(team) + r"-[1-9][0-9]{0,15}", identifier):
-        return False
+_LINEAR_TEAM_KEY_CHARS = frozenset(string.ascii_uppercase + string.digits + "_")
+
+
+def linear_issue_team(*, identifier: str) -> str | None:
+    """The team key of a Linear issue identifier such as ``ENG-42``, or None.
+
+    Plain string checks rather than a regular expression, so a long identifier costs linear time."""
+    team, _, number = identifier.partition("-")
+    if not team or team[0] not in string.ascii_uppercase or not _LINEAR_TEAM_KEY_CHARS.issuperset(team):
+        return None
+    if not 1 <= len(number) <= 16 or number[0] == "0" or not (number.isascii() and number.isdigit()):
+        return None
     # Linear compares issue numbers as GraphQL Float. Preserve the exact integer.
-    return int(identifier.rsplit("-", 1)[1]) <= 2**53 - 1
+    return team if int(number) <= 2**53 - 1 else None
+
+
+def linear_team_refusal(*, team: str) -> str:
+    return f"out_of_scope: This project's Linear team is {team}."
+
+
+def team_issue(*, identifier: str, team: str | None) -> bool:
+    return team is not None and linear_issue_team(identifier=identifier) == team
 
 
 def _issue_text(item: SourceContext, body_field: str) -> dict:
@@ -117,10 +160,12 @@ class ProjectGitHubScope:
         elif len(self.names) == 1:
             return next(iter(self.names))
         elif len(self.names) > 1:
-            raise FactoryConnectorRefusal(
+            raise GitHubConnectionMissing(
                 f"connection_ambiguous: {target.repo} has no GitHub connection. Pick one in Project settings"
             )
-        raise FactoryConnectorRefusal("out_of_scope")
+        raise GitHubConnectionMissing(
+            f"connection_missing: {target.repo} has no GitHub connection. Pick one in Project settings"
+        )
 
     def binding(self, *, repo: str, origin: str | None = None) -> tuple[ProjectRepository, str]:
         targets = [
@@ -194,12 +239,31 @@ class FactoryConnectorReader:
             raise FactoryConnectorRefusal("out_of_scope")
         return {"repo": target.repo, "number": number, "state": state, "url": actual_url, **result}
 
+    def _linear_setup(self) -> str | None:
+        """What the user still has to set up before this Project can read Linear, or None when it can."""
+        if not self.linear_names:
+            return LINEAR_CONNECTION_MISSING
+        if len(self.linear_names) > 1:
+            return "connection_ambiguous"
+        if not self.team:
+            return LINEAR_TEAM_MISSING
+        return None
+
     def _linear_issue(self, *, identifier: str) -> dict:
-        if len(self.linear_names) != 1 or not _team_issue(identifier=identifier, team=self.team):
+        if setup := self._linear_setup():
+            raise FactoryConnectorRefusal(setup)
+        assert self.team is not None
+        issue_team = linear_issue_team(identifier=identifier)
+        if not issue_team:
             raise FactoryConnectorRefusal("out_of_scope")
-        item = self.integrations.read(self.project, SourceContextRequest(
-            provider="linear", kind="issue", url=identifier, connection_name=next(iter(self.linear_names)),
-        ), linear_team=self.team)
+        if issue_team != self.team:
+            raise FactoryConnectorRefusal(linear_team_refusal(team=self.team))
+        try:
+            item = self.integrations.read(self.project, SourceContextRequest(
+                provider="linear", kind="issue", url=identifier, connection_name=next(iter(self.linear_names)),
+            ), linear_team=self.team)
+        except DeveloperConnectionUnusable:
+            raise FactoryConnectorRefusal(LINEAR_CONNECTION_UNUSABLE) from None
         return {
             "id": item.external_id, "state": item.state, "url": item.url, **_issue_text(item, "description"),
         }
@@ -226,10 +290,11 @@ class FactoryConnectorReader:
             for (origin, connection), repos in groups.items()
         ]
         linear_links: dict[str, set[str]] = defaultdict(set)
-        if self.team and len(self.linear_names) == 1:
+        linear_setup = self._linear_setup()
+        if linear_setup is None:
             for source in self.sources:
                 identifier = source.ref.upper()
-                if source.provider == "linear" and _team_issue(identifier=identifier, team=self.team):
+                if source.provider == "linear" and team_issue(identifier=identifier, team=self.team):
                     if link := linear_issue_link(source.url, identifier):
                         linear_links[identifier].add(link)
             searches.append(("linear", partial(
@@ -262,4 +327,7 @@ class FactoryConnectorReader:
         result = {"items": sorted(items.values(), key=lambda item: not item["linked"])[:limit]}
         if unavailable:
             result["unavailable_providers"] = sorted(unavailable)
+        # A Project that selects no Linear account isn't using Linear, so only a started setup gets a note.
+        if linear_setup is not None and self.linear_names:
+            result["linear_setup"] = linear_setup
         return result

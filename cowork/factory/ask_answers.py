@@ -70,6 +70,14 @@ class ReachesPeopleAnswer(_Body):
     note: str | None = None
 
 
+class LinearTicketAnswer(ReachesPeopleAnswer):
+    """The go on a Linear ticket's card: the whole text the person read, with their edits. The limits are on
+    ``linear_contracts.LinearDraft``, so a text past them gets its own refusal (``linear_writes.answer_linear``)."""
+
+    title: str
+    description: str
+
+
 class PlanAnswer(_Body):
     """A person's answer to a Claude Code agent's plan (its ExitPlanMode): Approve plan, or Keep planning.
 
@@ -314,7 +322,7 @@ def validate_answer(*, row: AskRow, body: object) -> ValidAnswer:
             return ValidAnswer(permission, permission.decision,
                                len(permission.note) if permission.note is not None else None, None)
         if ask.kind == "reaches_people":
-            # Only a draft PR ask opens this kind so far, and it takes Allow once or Deny.
+            # A draft PR ask takes Allow once or Deny. A Linear ask has its own answers (linear_writes.answer_linear).
             go = ReachesPeopleAnswer.model_validate(body)
             if ask.draft_pr is None or ask.secret or go.decision == "send_back" or go.note is not None:
                 raise invalid_answer()

@@ -15,23 +15,25 @@ from sqlmodel import col, select
 
 from cowork.coding.skill_layers import SkillUnavailable, pinned_manifest
 from cowork.coding.store import CodingStore
-from cowork.factory import anton_launch, engine_plan_go, engine_wrap_up, events, launches as factory_launches, tray
-from cowork.factory.contract import ERROR_CODE_HEADER, FACTORY_TRAY_REOPEN_PATH, FACTORY_TRAY_SENDS_PATH
+from cowork.factory import anton_launch, library, engine_plan_go, engine_wrap_up, events, launches as factory_launches, tray
+from cowork.factory.contract import FACTORY_TRAY_NOTES_PATH, ERROR_CODE_HEADER, FACTORY_TRAY_REOPEN_PATH, FACTORY_TRAY_SENDS_PATH
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.event_stream import append_event
 from cowork.factory.input_contracts import EngineSubmission
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import (
-    AskRow, EngineAdapterWindow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, LibraryTraySendRow,
+    AskRow, EngineAdapterWindow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow, FactoryWorktree, LibraryTraySendRow,
 )
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_contracts import TrayRetry
 from cowork.factory.tray_native import reopening_send
 from cowork.factory.tray_reopen import ReopenRefused, record_reopen_launch_in_transaction
+from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_items import create_work_item, get_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_engine_events import launch as launch_engine, task as engine_task
 from tests.factory.test_engine_wrap_up import CREDENTIALS, FakeCode
-from tests.factory.tray_setup import MAIN, OWNER, PROJECT, WINDOW, WRITER, add_note, launch, send, spawn, write
+from tests.factory.tray_setup import FIRST, MAIN, OWNER, PROJECT, WINDOW, WRITER, add_note, launch, send, set_state, spawn, write
 
 
 @pytest.fixture
@@ -544,3 +546,120 @@ def test_an_ended_engine_never_records_a_launch_without_the_skill_pin(factory_ho
     assert (refused.status_code, refused.json()["detail"]) == (409, "skill_unavailable")
     assert_waiting_for_send(db_uri=db_uri, answer=answer)
     assert not code.turns
+
+
+def stopped_reader(factory_home, project, harness, flow_agent, *, exited=False):
+    db_uri = factory_home.db_uri
+    run_factory_migrations(db_uri=db_uri)
+    item = create_work_item(db_uri=db_uri, owner_user_id=OWNER, project_id=project,
+                            item=WorkItemCreate(title="Review the clock"))
+    with write_transaction(db_uri=db_uri) as db:
+        db.get(FactoryWorkItemRow, item.id).state = "in_progress"
+    join_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item.id, session_id=WRITER)
+    scope = dict(user_id=OWNER, project_id=project, work_item_id=item.id, session_id=WRITER, harness=harness)
+    append_event(db_uri=db_uri, event=events.SessionLaunching(
+        **scope, source="launcher", data=events.SessionLaunchingData(name="Writer", mode="manual", flow_agent=flow_agent),
+    ))
+    # A saved page can belong to a different item. Only its writer's lifecycle grants Reopen.
+    page = library.write_page(db_uri=db_uri, owner_user_id=OWNER, project_id=project, session_id=WRITER,
+                              harness=harness, flow_agent=flow_agent, work_item_id=None, kind="findings",
+                              title="Clock", markdown=FIRST).page_id
+    set_state(db_uri=db_uri, state="stopped")
+    if exited:
+        append_event(db_uri=db_uri, event=events.SessionEnded(
+            **scope, source="launcher", data=events.ReasonData(reason=events.END_AGENT_REASON),
+        ))
+    return item.id, page
+
+
+@pytest.mark.parametrize(("harness", "flow_agent"), [("anton", "answer"), ("codex_engine", "pr_review")])
+@pytest.mark.parametrize("exited", [False, True], ids=["stop-with-open-launch", "stop-after-exit"])
+def test_note_after_close_needs_go_and_uses_original_native_conversation(
+    factory_home, factory_work_item_project, library_api, handoff_held, code, anton_installed, harness, flow_agent, exited,
+):
+    db_uri = factory_home.db_uri
+    item_id, page = stopped_reader(factory_home, factory_work_item_project, harness, flow_agent, exited=exited)
+    closed = library_api.post(f"/api/v1/factory/work-items/{item_id}/done", headers=WINDOW)
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["closed"]
+    before = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+    listed = library_api.get(FACTORY_TRAY_NOTES_PATH, params={"page_id": page}).json()["writer"]
+    assert listed["closed_item_reopen"]
+    proposed_send = proposed(client=library_api, page=page, harness=harness)
+    send_id = proposed_send["send_id"]
+    assert proposed_send["reopen"]["off"] is None
+    assert composer_send(client=library_api, send_id=send_id).status_code == 409
+    assert len(launches(db_uri=db_uri)) == 1 and not code.turns
+    go = give_go(client=library_api, db_uri=db_uri, ask_id=proposed_send["reopen"]["ask_id"])
+    assert go.status_code == 200, go.text
+    assert len(launches(db_uri=db_uri)) == 1 and not code.turns
+    attempt = "ra_" + uuid4().hex
+    accepted = composer_send(client=library_api, send_id=send_id, attempt_id=attempt)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["delivered"] == ("queued" if harness == "anton" else "started")
+    assert accepted.json()["session_id"] == WRITER
+    assert composer_send(client=library_api, send_id=send_id, attempt_id=attempt).status_code == 200
+    first, reopened = launches(db_uri=db_uri)
+    assert reopened.work_item_id == first.work_item_id == item_id and reopened.data["reopen_send_id"] == send_id
+    assert row_state(db_uri=db_uri) != "stopped"
+    if harness == "anton":
+        from cowork.factory.tray_anton import ready_conversation
+        assert ready_conversation(db_uri=db_uri, owner=OWNER, send_id=send_id, attempt_id=attempt) == WRITER
+    else:
+        assert [turn[0] for turn in code.turns] == [WRITER]
+    after = get_work_item(db_uri=db_uri, owner_user_id=OWNER, work_item_id=item_id)
+    assert (after.state, after.outcome, after.finished_at) == ("done", before.outcome, before.finished_at)
+
+
+@pytest.mark.parametrize("item_state", ["in_progress", "dropped", "combined"])
+def test_a_stopped_anton_writer_without_a_done_item_never_dispatches_chat(
+    factory_home, factory_work_item_project, handoff_held, library_api, item_state,
+):
+    uri = factory_home.db_uri
+    item_id, page = stopped_reader(factory_home, factory_work_item_project, "anton", "answer")
+    with write_transaction(db_uri=uri) as db:
+        db.get(FactoryWorkItemRow, item_id).state = item_state
+    note = add_note(client=library_api, page_id=page)
+    response = send(client=library_api, page_id=page, notes=[note])
+    assert response.status_code == 200
+    answer = response.json()
+    assert not answer.get("anton_attempt_id") and not answer["parts"]
+    if item_state == "in_progress":
+        assert (answer["delivered"], answer["reason"]) == ("held", "stopped")
+    else:
+        assert (answer["delivered"], answer["reopen"]["off"]) == ("proposed", "work_item_closed")
+        assert give_go(client=library_api, db_uri=uri, ask_id=answer["reopen"]["ask_id"]).status_code == 409
+    assert row_state(db_uri=uri) == "stopped" and len(launches(db_uri=uri)) == 1
+
+
+@pytest.mark.parametrize("when", ["proposal", "go", "launch"])
+def test_unavailable_reader_checkout_keeps_the_notes_and_go_unused(
+    factory_home, factory_work_item_project, handoff_held, library_api, tmp_path, when, anton_installed,
+):
+    uri = factory_home.db_uri
+    item_id, page = stopped_reader(factory_home, factory_work_item_project, "anton", "answer")
+    assert library_api.post(f"/api/v1/factory/work-items/{item_id}/done", headers=WINDOW).json()["closed"]
+    folder = tmp_path / "project"
+    folder.mkdir()
+    now = datetime.now(UTC)
+    with write_transaction(db_uri=uri) as db:
+        db.add(FactoryWorktree(owner_user_id=OWNER, session_id=WRITER, work_item_id=item_id, position=0,
+                               kind="project_folder", path=str(folder), removed_at=now if when == "proposal" else None,
+                               created_at=now, prepared_at=now))
+    answer = proposed(client=library_api, page=page, harness="anton")
+    ask_id = answer["reopen"]["ask_id"]
+    if when == "proposal":
+        assert answer["reopen"]["off"] == "checkout_unavailable"
+    else:
+        assert answer["reopen"]["off"] is None
+        if when == "launch":
+            assert give_go(client=library_api, db_uri=uri, ask_id=ask_id).status_code == 200
+        folder.rename(tmp_path / "moved-project")
+        refused = (composer_send(client=library_api, send_id=answer["send_id"]) if when == "launch"
+                   else give_go(client=library_api, db_uri=uri, ask_id=ask_id))
+        assert (refused.status_code, refused.json()["detail"]) == (409, "checkout_unavailable")
+    row, = library_api.get(FACTORY_TRAY_SENDS_PATH, params={"page_id": page}, headers=WINDOW).json()["sends"]
+    assert row["state"] == "proposed" and row["reopen"]["off"] == "checkout_unavailable"
+    with read_transaction(db_uri=uri) as db:
+        assert db.get(AskRow, ask_id).go_used_at is None
+    assert len(launches(db_uri=uri)) == 1

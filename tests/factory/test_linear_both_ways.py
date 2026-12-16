@@ -1,14 +1,14 @@
-"""Replay 20 agent scenarios and compare the results to the recorded base and feature commits."""
+"""Replay 20 agent scenarios, and compare each with the recorded base and with what the Linear tools should do."""
 
 import json
 from pathlib import Path
 
 import pytest
 
-from tests.factory.both_ways_linear import CASES, FREE, caller, scenario  # noqa: F401
+from cowork.factory.connector_reads import LINEAR_TEAM_MISSING
+from tests.factory.both_ways_linear import CASES, CREATE, FREE, caller, scenario  # noqa: F401
 
 BASE_COMMIT = "926b330d046b78484c0ac231296b3f8a83ebe531"
-FEATURE_COMMIT = "2a13bf4f3479a8d9d10e0b81dbfb348fd36ef6c3"
 
 
 def recorded_cases(commit):
@@ -19,25 +19,26 @@ def recorded_cases(commit):
 
 
 BASE = recorded_cases(BASE_COMMIT)
-FEATURE = recorded_cases(FEATURE_COMMIT)
+TICKET = {"title": "Edited retry ticket", "description": CREATE["description"], "priority": 0, "parent": None}
+PART = {"title": "Retry with backoff", "description": "Part a of ENG-12. Repositories: .", "priority": 0, "parent": "ENG-12"}
 # The two native prompts previously fell back to the terminal. The third terminal case is an older version
 # intentionally taking its native prompt first; letting the tool run still leaves a Cowork approval unanswered.
 EXPECTED = {
-    "parent_allow": (["ok"], "answered", ["create Edited retry ticket"]),
+    "parent_allow": (["ok"], "answered", [TICKET]),
     "parent_deny": (["ask_denied"], "answered", []),
     "update_allow": (["ok"], "answered", ["status Done"]),
     "update_deny": (["ask_denied"], "answered", []),
-    "update_timeout": (["no_answer"], "withdrawn", []),
+    "update_timeout": (["no_answer"], "expired", []),
     "auto_cannot_approve": (["auto 422", "ask_denied"], "answered", []),
-    "native_allow": (["allow", "ok"], "answered", ["create Edited retry ticket"]),
+    "native_allow": (["allow", "ok"], "answered", [TICKET]),
     "native_deny": (["deny"], "answered", []),
-    "terminal_only": (["terminal", "no_answer"], "withdrawn", []),
-    "concurrent_create": (["not_allowed", "ok"], "answered", ["create Edited retry ticket"]),
+    "terminal_only": (["terminal", "no_answer"], "expired", []),
+    "concurrent_create": (["not_allowed", "ok"], "answered", [TICKET]),
     "foreign_update": (["not_allowed"], None, []),
-    "missing_team": (["out_of_scope"], None, []),
+    "missing_team": ([LINEAR_TEAM_MISSING], None, []),
     "ambiguous_account": (["connection_ambiguous"], None, []),
-    "split_group": (["ok"], "answered", ["create Retry with backoff"]),
-    "combined_part": (["invalid_argument"], "open", []),
+    "split_group": (["ok"], "answered", [PART]),
+    "combined_part": (["invalid_argument: part_label names no part of the approved split"], "open", []),
     "read_after_deny": (["ok", "ask_denied", "ok"], "answered", []),
 }
 
@@ -46,7 +47,6 @@ EXPECTED = {
 async def test_each_linear_gate_and_ordinary_read(case, caller, factory_work_item_project, monkeypatch):
     before = BASE[case]
     after = await scenario(case=case, caller=caller, project=factory_work_item_project, monkeypatch=monkeypatch)
-    assert after == FEATURE[case]
     if case in FREE and case != "read_after_deny":
         assert after == before == {"results": ["ok"], "cards": [], "writes": []}
         return

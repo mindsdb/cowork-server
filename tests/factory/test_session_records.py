@@ -18,6 +18,7 @@ from cowork.factory import records
 from cowork.factory.ask_broker import AskHold, get_ask_broker
 from cowork.factory.ask_records import Ask, Grant
 from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.linear_contracts import LinearPart, LinearPartsCard
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.contract import FACTORY_REDIRECTS_PATH
 from cowork.factory.records import (
@@ -747,6 +748,43 @@ def test_an_enter_while_the_session_waits_on_an_ask_answers_it_and_counts_no_red
     assert record_redirect(db_uri=store.db_uri, session_id="tab", at=datetime.now(UTC), source="window")
 
     assert [i.kind for i in read_interventions(db_uri=store.db_uri, session_id="tab")] == ["approval", "redirect"]
+
+
+@pytest.mark.parametrize(("source", "counted"), [("sidecar", True), ("mcp", False)])
+def test_an_enter_beside_a_linear_card_counts_a_redirect_only_when_the_card_holds_no_agent(store, project, source, counted):
+    """Cowork opens the sub-issues' card while Build works on, so an Enter then talks to Build. A card that a tool call
+    opened holds its agent, as any ask does."""
+    _working(store=store, project=project, session_id="tab")
+    get_ask_broker(db_uri=store.db_uri).open(
+        ask=Ask(ask_id="linear", summary="Write to Linear", kind="reaches_people", session_id="tab", harness="claude_code",
+                grant=Grant(type="mcp_tool", tool_name="mcp__cowork__linear_issue_create"),
+                answerable_in=["inbox", "tab"], linear_write=LinearPartsCard(
+                    team="ENG", priority=2, parent="ENG-12",
+                    parts=[LinearPart(label="a", title="Retry the sync job", description="Part a of ENG-12.")])),
+        user_id=OWNER, project_id=project, source=source, tool_name="mcp__cowork__linear_issue_create",
+    )
+    assert record_redirect(db_uri=store.db_uri, session_id="tab", at=datetime.now(UTC), source="window") is counted
+
+
+def test_an_enter_counts_no_redirect_once_a_part_waits_on_the_sub_issues_card(store, project):
+    """A part's hook or call waits on the card Cowork opened ahead of it, so Build waits there, and an Enter answers
+    the card's prompt rather than talking to Build."""
+    _working(store=store, project=project, session_id="tab")
+    get_ask_broker(db_uri=store.db_uri).open(
+        ask=Ask(ask_id="linear", summary="Write to Linear", kind="reaches_people", session_id="tab", harness="claude_code",
+                grant=Grant(type="mcp_tool", tool_name="mcp__cowork__linear_issue_create"),
+                answerable_in=["inbox", "tab"], linear_write=LinearPartsCard(
+                    team="ENG", priority=2, parent="ENG-12",
+                    parts=[LinearPart(label="a", title="Retry the sync job", description="Part a of ENG-12.")])),
+        user_id=OWNER, project_id=project, source="sidecar", tool_name="mcp__cowork__linear_issue_create",
+    )
+    waits = datetime.now(UTC)
+    assert record_redirect(db_uri=store.db_uri, session_id="tab", at=waits - timedelta(milliseconds=1), source="window")
+    _append(store=store, event=ev.AskReturned(
+        **_envelope(project=project, session_id="tab"), source="sidecar", at=waits,
+        data=ev.AskReturnedData(ask_id="linear", tool_name="mcp__cowork__linear_issue_create"),
+    ))
+    assert not record_redirect(db_uri=store.db_uri, session_id="tab", at=waits + timedelta(milliseconds=1), source="window")
 
 
 async def test_the_route_answers_not_recorded_while_the_session_waits_on_an_ask(sidecar, store, project):

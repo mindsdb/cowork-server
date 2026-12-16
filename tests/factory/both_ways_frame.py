@@ -26,15 +26,19 @@ def with_head_sign_off_and_ticket(fixture: str) -> str:
         (BASE_SIGN_OFF_STOP_TEXT, SIGN_OFF_STOP_TEXT),
         (
             "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits.",
-            "On the sign-off continuation, read the signed draft and call linear_issue_create with its title "
-            "and full description, parent and part_label null. Only the window's separate Create the ticket "
-            "decision publishes it. Reuse an existing Linear source.",
+            "This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
+            "Linear ticket. Read the signed draft in signed_draft from `work_item_get` and call `linear_issue_create` "
+            "with a short title you write for it, the full draft as description, and parent and part_label null. Only "
+            "the window's separate Create the ticket decision publishes it. Reuse an existing Linear source. When you "
+            "run again and `work_item_get` already shows your sign_off answered with decision sign_off, submit no new "
+            "draft: report this step and create the ticket from its signed_draft.",
         ),
         (
             "On Sign off, Cowork offers Start Build. The summary carries the draft and what remains.",
-            "When Create the ticket is due, Cowork returns you to the signed draft. Call linear_issue_create "
-            "and wait for the ticket before Cowork offers the next agent. Otherwise the hand-off is immediate. "
-            "The next agent is Build. The summary carries the draft and what remains.",
+            "When Create the ticket is due, Cowork returns you to the signed draft after Sign off. Call "
+            "`linear_issue_create` and wait for the ticket before Cowork offers the next agent. Otherwise, as in a "
+            "Project with no Linear team, Cowork offers the next agent at Sign off. The next agent is Build. The "
+            "summary carries the draft and what remains.",
         ),
     )
     for before, after in pairs:

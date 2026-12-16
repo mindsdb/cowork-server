@@ -842,6 +842,22 @@
     window.addEventListener('load', reapplyTheme);
   } catch (e) { /* no theme: the page keeps its own */ }
 
+  /* Print, for a slide deck's Export > PDF: the parent sends `print` and the
+     page opens the browser's print dialog on itself, which a deck styles
+     one slide per page. Only the parent window may ask, with its own tag;
+     a page can't print itself through here. The frame needs allow-modals,
+     or the browser ignores the call. */
+  try {
+    window.addEventListener('message', function (ev) {
+      try {
+        var data = ev.data;
+        if (IS_TOP || !ev.isTrusted || ev.source !== PARENT || !data || typeof data !== 'object') return;
+        if (data.source !== PARENT_TAG || data.type !== 'print') return;
+        window.print();
+      } catch (inner) { /* never break the page */ }
+    });
+  } catch (e) { /* no print listener: Export > PDF does nothing here */ }
+
   /* The page's own state, for a page shown inside a chat reply:
      a checklist the user ticks, then confirms. `window.anton` is the page's
      side of it:

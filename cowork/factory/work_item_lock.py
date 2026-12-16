@@ -1,4 +1,4 @@
-"""Serialize branch creation and window answers for one work item during Git I/O."""
+"""Serialize the slow outside work of one work item: Git for its branch, and each of its Linear writes."""
 
 import threading
 from collections.abc import Iterator
@@ -21,11 +21,7 @@ _locks: dict[str, _Lock] = {}
 
 
 @contextmanager
-def work_item_lock(work_item_id: str) -> Iterator[None]:
-    """Order branch creation and competing hand-off answers without holding a SQLite writer during Git."""
-    key = canonical_work_item_id(work_item_id=work_item_id)
-    if key is None:
-        raise WorkItemNotFound
+def _held(key: str) -> Iterator[None]:
     with _locks_guard:
         entry = _locks.setdefault(key, _Lock())
         entry.users += 1
@@ -37,3 +33,26 @@ def work_item_lock(work_item_id: str) -> Iterator[None]:
             entry.users -= 1
             if entry.users == 0:
                 del _locks[key]
+
+
+def _canonical(work_item_id: str) -> str:
+    key = canonical_work_item_id(work_item_id=work_item_id)
+    if key is None:
+        raise WorkItemNotFound
+    return key
+
+
+@contextmanager
+def work_item_lock(work_item_id: str) -> Iterator[None]:
+    """Order branch creation and competing hand-off answers without holding a SQLite writer during Git."""
+    with _held(_canonical(work_item_id)):
+        yield
+
+
+@contextmanager
+def linear_write_lock(*, work_item_id: str, target: str) -> Iterator[None]:
+    """Keep one Linear write at a time for each ``target`` while its requests are out: the ticket's receipt, a part's,
+    or every update of the work item (``linear_writes._complete``). The work item's own lock stays free, so the
+    person's clicks on it don't wait for Linear. A caller that also needs that lock takes it inside this one."""
+    with _held(f"{_canonical(work_item_id)}:linear:{target}"):
+        yield

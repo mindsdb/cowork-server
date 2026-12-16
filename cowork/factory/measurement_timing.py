@@ -8,7 +8,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory import measurement_intervals as intervals
 from cowork.factory import measurement_rollups as rollups
-from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS
+from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, opened_ahead
 from cowork.factory.events import FactoryEvent, ToolUsed, TurnEnded, TurnEndedData, TurnStarted, ran_late
 from cowork.factory.measurement_boundaries import boundary_event, latest_observation, observations, recorded_boundary
 from cowork.factory.measurement_contracts import TurnRecord
@@ -25,8 +25,10 @@ _TURN_SOURCES = {"hook": "hook", "engine": "engine", "anton_stream": "anton", "a
 # A delivered answer ends the agent's wait before the ask itself closes, unless its Terminal still asks.
 _ASK_EVENTS = {"ask.opened", "ask.sent", "ask.returned", "ask.answered", "ask.expired", "ask.withdrawn"}
 
-def _record_ask(session: Session, session_id: str, kind: str, ask_id: str, ask_kind: str | None, at: datetime) -> bool:
-    if kind == "ask.opened" and ask_kind in NONBLOCKING_ASK_KINDS:
+def _record_ask(
+    session: Session, session_id: str, kind: str, ask_id: str, ask_kind: str | None, source: str | None, at: datetime,
+) -> bool:
+    if kind == "ask.opened" and (ask_kind in NONBLOCKING_ASK_KINDS or opened_ahead(kind=ask_kind, source=source)):
         return False
     window = session.get(MeasurementAskWindow, (session_id, ask_id))
     if window is None:
@@ -35,6 +37,8 @@ def _record_ask(session: Session, session_id: str, kind: str, ask_id: str, ask_k
     if kind == "ask.opened":
         window.began_at = min(at, window.began_at or at)
     elif kind == "ask.returned":
+        # The sub-issues' card opens ahead of Build's calls, so its window begins when a part first waits on it.
+        window.began_at = window.began_at or at
         window.resolved_at = None
     else:
         window.resolved_at = min(at, window.resolved_at or at)
@@ -43,11 +47,15 @@ def _record_ask(session: Session, session_id: str, kind: str, ask_id: str, ask_k
 
 def _initial_asks(session: Session, session_id: str, at: datetime) -> list[str]:
     # An ask may have opened on a build which did not yet project measurement windows.
-    for ask_id, opened in session.exec(select(AskRow.ask_id, AskRow.opened_at).where(
-        AskRow.session_id == session_id, AskRow.state == "open", AskRow.opened_at <= at,
-        # A question on the agent's Library page waits on the user, never the agent.
-        col(AskRow.kind).not_in(NONBLOCKING_ASK_KINDS), col(AskRow.page_id).is_(None),
-    )):
+    for ask_id, kind, source, opened in session.exec(
+        select(AskRow.ask_id, AskRow.kind, AskRow.source, AskRow.opened_at).where(
+            AskRow.session_id == session_id, AskRow.state == "open", AskRow.opened_at <= at,
+            # A question on the agent's Library page waits on the user, never the agent.
+            col(AskRow.kind).not_in(NONBLOCKING_ASK_KINDS), col(AskRow.page_id).is_(None),
+        )
+    ):
+        if opened_ahead(kind=kind, source=source):
+            continue
         if session.get(MeasurementAskWindow, (session_id, ask_id)) is None:
             session.add(MeasurementAskWindow(session_id=session_id, ask_id=ask_id, began_at=opened))
     return list(session.exec(select(MeasurementAskWindow.ask_id).where(
@@ -182,7 +190,9 @@ def _recover_time(session: Session, clock: MeasurementClock, ended: datetime) ->
     for at, kind, ask_id, ask_kind, trigger in observations(session, clock.session_id, clock.turn_index, clock.began_at, ended):
         intervals.advance(session, clock, at)
         if kind in _ASK_EVENTS:
-            _record_ask(session, clock.session_id, kind, ask_id, ask_kind, at)
+            # The replay reads no event's source, so the ask's own row says whether Cowork opened it.
+            ask = session.get(AskRow, ask_id) if kind == "ask.opened" else None
+            _record_ask(session, clock.session_id, kind, ask_id, ask_kind, ask.source if ask is not None else None, at)
         elif kind == "compacted":
             _compact(clock, trigger)
     intervals.advance(session, clock, ended)
@@ -334,7 +344,8 @@ def observe_event(*, session: Session, event: FactoryEvent, at: datetime, close_
         start, end = event.data.gap
         intervals.record_gap(session=session, session_id=event.session_id, start=start, end=end)
     ask_changed = event.kind in _ASK_EVENTS and _record_ask(
-        session, event.session_id, event.kind, event.data.ask_id, event.data.kind if event.kind == "ask.opened" else None, at,
+        session, event.session_id, event.kind, event.data.ask_id, event.data.kind if event.kind == "ask.opened" else None,
+        event.source, at,
     )
     if ask_changed:
         # A delayed permission opening may predate the current turn; its wait still overlaps it.

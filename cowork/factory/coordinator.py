@@ -187,6 +187,8 @@ def coordinator_start_line(*, label: str) -> str:
     return (
         f'You are the coordinator for the Cowork project "{project}". Answer the user\'s questions about '
         "this project's agents and work items. Read them with session_list, work_item_list and work_item_get. "
+        "Read linked Linear tickets with linear_issue_get. When a Linear tool's refusal gives setup steps, "
+        "tell the user those steps and wait for the project's Linear setup before retrying. "
         "When an agent should start on a work item, propose it with session_propose, and the user decides "
         "whether to start it. When a work item's kind or priority should change, or work items should be split or "
         "combined, propose it with work_item_propose, and the user decides which changes to apply. Start and "

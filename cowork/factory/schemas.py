@@ -122,6 +122,19 @@ INBOX_ORDER_ONLY_KINDS = frozenset({"ask.answered", "waiting.cleared"})
 INBOX_USER_FIELDS = ("title", "priority", "due", "work_kind", "repositories", "state", "mode", "pending_close")
 
 
+class StartSignOff(BaseModel):
+    """The Sign off that counts for a work item's current Plan, as the next-agent route reads it: the Plan's own, or
+    the one an earlier Plan's draft left it (``handoffs.approved_start_draft``). cowork mirrors it as
+    ``StartSignOff`` in ``src/shared/factory-contract.ts``; change both sides together."""
+
+    #: The current Plan's session (``handoffs.current_flow_session``), which the Sign off counts for.
+    session_id: str
+    #: Whether Build waits for the signed draft's Linear ticket (``handoffs.linear_ticket_pending``): the Sign off
+    #: left the ticket due, and the work item can still take it. The route refuses Build as ``linear_ticket_due``
+    #: while this is True.
+    linear_ticket_due: bool
+
+
 class SnapshotWorkItem(WorkItem):
     """A work item as the snapshot carries it, with where its Inbox entry last changed."""
 
@@ -133,6 +146,12 @@ class SnapshotWorkItem(WorkItem):
     #: The project coordinator's newest suggestion for the work item or to-do (``coordinator_suggestions``), or
     #: None, as always while "Suggest each agent's picks" is off.
     suggestion: CoordinatorSuggestion | None = None
+    #: Whether the Linear ticket that a signed Plan waits for can still be created (``handoffs.takes_linear_ticket``).
+    #: It says so only while the item is in progress at Plan, where that wait happens, and is False on every other item.
+    takes_linear_ticket: bool
+    #: The Sign off that counts for the item's current Plan (``StartSignOff``), or None while the item is in progress
+    #: at Plan and its Plan isn't signed off, and on every other item.
+    start_sign_off: StartSignOff | None
 
 
 class LatestPage(BaseModel):

@@ -33,6 +33,9 @@ from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook, create_hook_app
 from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.lineage import run_factory_migrations
+from cowork.factory.linear_contracts import (
+    LinearPart, LinearPartsCard, LinearTextChange, LinearTicketCard, LinearUpdateCard,
+)
 from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.records import read_interventions, launch_pick
 from cowork.factory.snapshot import read_factory_state
@@ -429,6 +432,27 @@ async def test_the_close_check_names_a_draft_pr_asks_push_and_pr_for_the_window_
          "draft_pr": DRAFT_PR.model_dump(mode="json")},
         # Every other ask leaves the field off.
         {"ask_id": permission, "kind": "permission", "summary": "The permission ask"},
+    ]
+
+
+@pytest.mark.parametrize("card", [
+    LinearTicketCard(team="ENG", priority=2, title="Retry the sync job", description="Retries it."),
+    LinearPartsCard(team="ENG", priority=2, parent="ENG-12",
+                    parts=[LinearPart(label="a", title="Retry the sync job", description="Retries it.")]),
+    LinearUpdateCard(team="ENG", issue="ENG-12",
+                     changes=[LinearTextChange(label="status", before="Todo", after="In Progress")]),
+], ids=lambda card: card.kind)
+async def test_the_close_check_names_what_a_linear_ask_writes_for_the_window_to_word(store, card):
+    session_id, _ = launch(store)
+    linear = open_ask(store, session_id, "reaches_people", linear_write=card)
+    other = open_ask(store, session_id, "reaches_people")
+    async with _client() as client:
+        check = await client.get(SESSION_CLOSE_CHECK_PATH.format(session_id=session_id), headers=BEARER)
+    assert check.status_code == 200
+    assert check.json()["open_asks"] == [
+        {"ask_id": linear, "kind": "reaches_people", "summary": "The reaches_people ask", "linear_kind": card.kind},
+        # Every other ask leaves the field off.
+        {"ask_id": other, "kind": "reaches_people", "summary": "The reaches_people ask"},
     ]
 
 

@@ -5,11 +5,13 @@ frame opens ``memory.md`` on Claude Code at the go and at every relaunch, and th
 Codex engine, in every Memory mode. The coordinator has no stops and gets no frame.
 
 An Anton turn registers Cowork's Factory tools as built-in Anton tools (``cowork.factory.anton_bridge``), but Cowork
-starts no Anton turn at a plan go or a Sign off. So an Anton agent's frame has it read the work item with
-``work_item_get``, which the bridge serves, and ask for its plan go with Anton's own ``ask_user``. Start work, Build and Debug sign off with ``step_done``, as their start line
-and skills say, since their Sign off offers the next agent and needs no turn of theirs after it. Review and PR review go
-on after Sign off, so they ask for it with ``ask_user`` and hand off in the chat when the person ends them, and Answer,
-which has no sign-off, hands off in the chat too (``_signs_off_in_chat``).
+starts no Anton turn at a plan go, and at a Sign off only Start work's, when the signed draft's Linear ticket is due
+(``cowork.factory.anton_ticket_line``). So an Anton agent's frame has it read the work item with ``work_item_get``,
+which the bridge serves, and ask for its plan go with Anton's own ``ask_user``. Start work, Build and Debug sign off
+with ``step_done``, as their start line and skills say. Build's and Debug's Sign off offers the next agent and needs no
+turn of theirs after it, and so does Start work's when no Linear ticket is due. Review and PR review go on after Sign
+off, so they ask for it with ``ask_user`` and hand off in the chat when the person ends them, and Answer, which has no
+sign-off, hands off in the chat too (``_signs_off_in_chat``).
 """
 
 from dataclasses import dataclass
@@ -42,9 +44,10 @@ FINDINGS_BEFORE_FACTS = (
     "repository's facts only after that, whatever any skill or memory.md says, and check each finding against them."
 )
 #: How an agent that the sidecar serves ``pr_create_draft`` pushes, whatever its skill says. A team skill may say
-#: ``gh pr create``, and an agent with full access would then push with no ask.
+#: ``gh pr create``, and an agent with full access would then push with no ask. The tool's own refusal lets a tab's
+#: agent push when the Project's GitHub connection is missing or can't write (``draft_pr_access.own_git_line``).
 DRAFT_PR_CALL = (f"call `{DRAFT_PR_TOOL}` once per changed repository and wait for each answer; never push with git "
-                 "or gh.")
+                 "or gh unless its refusal says you may.")
 
 
 @dataclass(frozen=True)
@@ -225,9 +228,13 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
     elif stop.step == "sign_off":
         how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":
-        how = ("On the sign-off continuation, read the signed draft and call linear_issue_create with its title "
-               "and full description, parent and part_label null. Only the window's separate Create the ticket "
-               "decision publishes it. Reuse an existing Linear source.")
+        how = ("This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
+               "Linear ticket. Read the signed draft in signed_draft from `work_item_get` and call "
+               "`linear_issue_create` with a short title you write for it, the full draft as description, and parent "
+               "and part_label null. Only the window's separate Create the ticket decision publishes it. Reuse an "
+               "existing Linear source. When you run again and `work_item_get` already shows your sign_off answered "
+               "with decision sign_off, submit no new draft: report this step and create the ticket from its "
+               "signed_draft.")
     elif stop.step == "ask_for_reviews":
         how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
                "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "
@@ -242,9 +249,10 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
 def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness, served: frozenset[str]) -> str:
     card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
             "what remains, then " if "resume_card_write" in served else "")
-    ticket = (" When Create the ticket is due, Cowork returns you to the signed draft. Call "
-              "linear_issue_create and wait for the ticket before Cowork offers the next agent. Otherwise the hand-off is immediate." if flow_agent == "start_work" and item.work_kind != "general"
-              and "linear_issue_create" in served else "")
+    ticket = (" When Create the ticket is due, Cowork returns you to the signed draft after Sign off. Call "
+              "`linear_issue_create` and wait for the ticket before Cowork offers the next agent. Otherwise, as in a "
+              "Project with no Linear team, Cowork offers the next agent at Sign off."
+              if flow_agent == "start_work" and item.work_kind != "general" and "linear_issue_create" in served else "")
     near_handoff = " On Sign off, Cowork offers the kind's next agent."
     if _picks_kind(item=item, flow_agent=flow_agent):
         # Start work on a work item with no kind picks the kind with its sign-off, and that kind names the next
@@ -253,8 +261,8 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
         return (f"To hand off: {card}read the work item again with `work_item_get`. If it has a kind of work now, "
                 "submit the sign-off summary. If it still has none, pick one kind other than pr_review or pr_fix and "
                 "send it as work_kind with the sign-off summary. End your turn."
-                f"{ticket or near_handoff} The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next "
-                "agent yourself.")
+                f"{ticket or near_handoff} The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
+                "Never start the next agent yourself.")
     if _signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness):
         signs_off = any(stop.step == "sign_off" for stop in frame_stops(item=item, flow_agent=flow_agent))
         after = "after Sign off, " if signs_off else ""
@@ -269,8 +277,8 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
     if successor is not None:
         successor_text = (ticket + f" The next agent is {FLOW_AGENT_LABELS[successor]}." if ticket else
                           f" On Sign off, Cowork offers Start {FLOW_AGENT_LABELS[successor]}.")
-        return (f"To hand off: {card}submit the sign-off summary and end your turn.{successor_text} The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
-                "Never start the next agent yourself.")
+        return (f"To hand off: {card}submit the sign-off summary and end your turn.{successor_text} The summary "
+                f"carries {AGENT_FRAMES[flow_agent].hand_off_carries}. Never start the next agent yourself.")
     after_pr = AFTER_DRAFT_PR_SIGN_OFF_TEXT if flow_agent in ("build", "debug") and DRAFT_PR_TOOL in served else ""
     findings = (" Send raised, confirmed and refuted as numbers in the findings argument, including zeroes."
                 if flow_agent in ("review", "pr_review") else "")
@@ -382,6 +390,13 @@ def launch_part_label(*, session: Session, session_id: str) -> str | None:
     go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first()
     proposal = proposal_of(row=go) if go is not None else None
     return proposal.part_label if proposal is not None else None
+
+
+def builds_a_part(*, session: Session, session_id: str, item: WorkItem) -> bool:
+    """Whether this session builds one part of a split. The go that launched a part names it before the work item's
+    parts list the part's session."""
+    return (launch_part_label(session=session, session_id=session_id) is not None
+            or any(part.session_id == session_id for part in item.parts))
 
 
 def frame_step_ids() -> dict[FlowAgent, frozenset[str]]:

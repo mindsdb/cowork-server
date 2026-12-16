@@ -10,7 +10,7 @@ from sqlalchemy.exc import OperationalError
 
 from cowork import app_secret, capability_tokens
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.factory.ask_answers import PlanAnswer
+from cowork.factory.ask_answers import LinearTicketAnswer, PlanAnswer
 from cowork.factory.ask_broker import AskHold, get_ask_broker
 from cowork.factory.ask_records import Ask, AskQuestion, DraftPr, Grant
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, PLAN_NOTE_MAX_CHARS
@@ -213,12 +213,16 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     route = sidecar.openapi()["paths"]["/api/v1/factory/asks/{ask_id}/answer"]["post"]
     body = route["requestBody"]
     content = body["content"]["application/json"]
-    (permission, question, draft_pr, claude_plan, handoff, plan, first, not_now, proposal, rules, retry,
+    (permission, question, draft_pr, linear_ticket, claude_plan, handoff, plan, first, not_now, proposal, rules, retry,
      memory, changes) = content["schema"]["anyOf"]
     # A draft PR ask takes Allow once or Deny, with no note, though the body names the other decision its kind has.
     assert draft_pr["required"] == ["decision"] and set(draft_pr["properties"]) == {"decision", "note"}
     assert draft_pr["properties"]["decision"]["enum"] == ["allow_once", "deny", "send_back"]
     assert content["examples"]["draft_pr"]["value"] == {"decision": "allow_once"}
+    # A Linear ticket's go carries the text the person approved, edits included.
+    assert linear_ticket["required"] == ["decision", "title", "description"]
+    ticket = content["examples"]["linear_ticket"]["value"]
+    assert LinearTicketAnswer.model_validate(ticket).model_dump(exclude_unset=True) == ticket
     assert claude_plan["required"] == ["decision"]
     assert claude_plan["properties"]["decision"]["enum"] == ["plan_accepted", "send_back"]
     assert claude_plan["properties"]["note"]["anyOf"][0]["maxLength"] == 4_000
