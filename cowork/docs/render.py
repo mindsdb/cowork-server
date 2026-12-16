@@ -13,6 +13,7 @@ from typing import Any
 
 from collections.abc import Callable
 
+from .diagram import DIAGRAM_CSS, DIAGRAM_JS, has_diagram, is_diagram
 from .markdown import block_to_markdown
 from .highlight import code_css, highlight as highlight_code
 from .model import (
@@ -798,8 +799,10 @@ def _callout_html(tab: Tab, b: Block, rich: bool) -> str:
     return f"<div class='callout callout-{b['tone']}'><p>{title}{inline_html(b['text'])}</p></div>"
 
 
-def _code_html(b: Block, *, highlight: bool) -> str:
+def _code_html(b: Block, *, rich: bool, highlight: bool) -> str:
     code = b.get("code", "")
+    if rich and is_diagram(b):
+        return f"<figure class='diagram'><pre><code>{html.escape(code)}</code></pre></figure>"
     found = highlight_code(code, b.get("language")) if highlight else None
     if found is None:
         return f"<pre><code>{html.escape(code)}</code></pre>"
@@ -902,7 +905,7 @@ def blocks_html(
             continue
         if blocks[i]["type"] == "code":
             # Word gets no spans: each is a node in its converter's budget.
-            markup = _code_html(blocks[i], highlight=highlight)
+            markup = _code_html(blocks[i], rich=rich, highlight=highlight)
         elif blocks[i]["type"] == "image":
             markup = _image_html(tab, blocks[i], rich, images)
         else:
@@ -982,7 +985,8 @@ _TABS_TOP_CSS = ("@media screen{body.tabbed.tabs-top{display:block}"
 
 
 # The page a doc opens as in a browser and is shared as: the editor's look,
-# standalone (no external assets; a small script only for tabs), light and dark,
+# standalone (a small script only for tabs, and nothing from outside but Mermaid on
+# a page with a diagram: docs/diagram.py), light and dark,
 # and printable.
 # The editor (cowork, components/doc/doc.css) is the reference: the numbers
 # both share are pinned in tests/fixtures/docs_typography/rules.json.
@@ -1061,7 +1065,7 @@ vertical-align:baseline;background:var(--gray-bg);color:var(--gray);white-space:
 .tone-blue{background:var(--blue-bg);color:var(--blue)}.tone-green{background:var(--green-bg);color:var(--green)}
 .tone-yellow{background:var(--yellow-bg);color:var(--yellow)}.tone-red{background:var(--red-bg);color:var(--red)}
 .tone-purple{background:var(--purple-bg);color:var(--purple)}.tone-gray{background:var(--gray-bg);color:var(--gray)}
-.tab>pre{margin:8px 0;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);overflow:hidden}
+.tab>pre,figure.diagram>pre{margin:8px 0;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);overflow:hidden}
 pre code{display:block;padding:12px 14px;font-size:12.5px;line-height:1.6;tab-size:2;background:none;border-radius:0;
 white-space:pre;overflow-x:auto}
 .tab>figure.image{margin:10px 0}
@@ -1092,7 +1096,7 @@ body.tabbed{display:block}.doc-tabs,.js.tabs-hidden .doc-tabs__show{display:none
 .doc-tabs,.doc-tabstrip,.js.tabs-hidden .doc-tabs__show{display:none}
 .js section.tab:not(.is-active),.js .tab-title{display:block}
 .js section.tab+section.tab{margin-top:48px;padding-top:28px;border-top:1px solid var(--line)}}
-""" + code_css("light") + "@media (prefers-color-scheme:dark){" + code_css("dark") + "}" + _TABS_RIGHT_CSS + _TABS_TOP_CSS
+""" + DIAGRAM_CSS + code_css("light") + "@media (prefers-color-scheme:dark){" + code_css("dark") + "}" + _TABS_RIGHT_CSS + _TABS_TOP_CSS
 
 # The tabs as the editor shows them, one at a time. Without the script every
 # tab stays on the page and the links scroll to it. The rail's folded state is
@@ -1208,8 +1212,9 @@ def doc_html(doc: Doc) -> str:
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
             f"<title>{html.escape(doc['title'])}</title><style>{PAGE_CSS}</style>"
             + (f"<style>{extra}</style>" if extra else ""))
+    draw = DIAGRAM_JS if has_diagram(doc) else ""
     if not multi:
-        return head + f"</head><body>{main}</body></html>"
+        return head + f"</head><body>{main}{draw}</body></html>"
     tabs = (theme or {}).get("tabs", "left")
     hide_icon, show_icon = (_PANEL_RIGHT_CLOSE, _PANEL_RIGHT_OPEN) if tabs == "right" else (
         _PANEL_LEFT_CLOSE, _PANEL_LEFT_OPEN)
@@ -1222,4 +1227,4 @@ def doc_html(doc: Doc) -> str:
             f"{_icon(show_icon)}</button>")
     strip = f"<nav class='doc-tabstrip' aria-label='Tabs'>{links}</nav>"
     return (head + _TABS_EARLY_JS + f"</head><body class='{body_class}'>" + rail
-            + f"<div class='doc-content'>{show}{strip}{main}</div>" + _TABS_JS + "</body></html>")
+            + f"<div class='doc-content'>{show}{strip}{main}</div>" + _TABS_JS + draw + "</body></html>")
