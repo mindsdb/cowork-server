@@ -19,7 +19,8 @@ from cowork.factory.ask_records import (
     CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, SuggestedPicks, ask_from_row, proposal_of,
 )
 from cowork.factory.contract import (
-    DRAFT_PR_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason, ModelId, StartHarness,
+    DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
+    ModelId, StartHarness,
 )
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, SessionEnded
 from cowork.factory.findings_section import page_lines
@@ -50,7 +51,7 @@ from cowork.factory.work_items import (
     WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, report_agent_step, set_agent_kind_pick,
 )
 from cowork.factory.work_settings import work_settings_in_transaction
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 
 
 class HandoffError(ValueError):
@@ -174,6 +175,10 @@ AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
     "pr_review": frozenset({"read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"}),
     "answer": frozenset({"answer"}),
 }
+
+#: The last step of each agent that can end its kind's flow. Its closing note moves the work item's step there
+#: (``finish_final_handoff``), since a weaker model can skip the step report before it.
+LAST_STEPS: dict[FlowAgent, str] = {"review": "ask_for_reviews", "pr_review": "post", "answer": "answer"}
 
 
 @dataclass(frozen=True)
@@ -868,6 +873,68 @@ def _notify_handoff(
     )
 
 
+def finish_final_handoff(*, session: Session, item: WorkItem, row: AskRow) -> WorkItem:
+    """Close ``row``, the closing note of the last agent of ``item``'s flow, in the caller's write, and return the
+    work item as the rest of the write reads it.
+
+    No agent follows, so nothing is left to answer: the note closes as ``withdrawn`` with ``FINAL_HANDOFF_WITHDRAWAL``
+    and stays in History, so the work item leaves Needs you. Every reader of a final hand-off reads it whatever its
+    state (``hand_off_due_after_sign_off``, ``carried_start_draft``, and the window's ``externalWriteDue``). The step
+    moves to the agent's last step (``LAST_STEPS``) when the agent has no Sign-off step or its newest sign-off was
+    answered Sign off, so a Review that skipped its Ask for reviews report no longer reads Sign-off."""
+    finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
+    handoff = Handoff.model_validate(row.handoff)
+    last = LAST_STEPS.get(handoff.flow_agent)
+    if last is None or item.agent_step == last or item.flow_step != handoff.flow_agent:
+        return item
+    if handoff.flow_agent in _SIGN_OFF_AGENTS:
+        assert row.session_id is not None
+        signed = latest_sign_off(session=session, item=item, subject_session_id=row.session_id)
+        if signed is None or signed.state != "answered" or signed.decision != "sign_off":
+            return item
+    return report_agent_step(session=session, item=item, agent_step=last)
+
+
+def close_waiting_final_handoffs_at_start(*, db_uri: str) -> None:
+    """At start: close each closing note an earlier sidecar left waiting (``close_waiting_final_handoffs``)."""
+    with startup_sessions(db_uri=db_uri) as (_, writer):
+        with writer.begin():
+            close_waiting_final_handoffs(session=writer)
+
+
+def close_waiting_final_handoffs(*, session: Session) -> list[str]:
+    """Close each closing note that still waits, in the caller's write, and return the ids it closed. A note an
+    earlier sidecar opened before ``finish_final_handoff`` existed stays open with nothing to answer it. A final
+    hand-off the person opened from the window with no note yet keeps waiting for the agent's note."""
+    rows = session.exec(select(AskRow).where(
+        AskRow.kind == "next_agent", AskRow.state == "open", col(AskRow.work_item_id).is_not(None),
+        col(AskRow.handoff)["kind"].as_string() == "final", AskRow.summary != "",
+    ).order_by(col(AskRow.opened_seq))).all()
+    closed = []
+    for row in rows:
+        assert row.work_item_id is not None
+        try:
+            item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+        except WorkItemNotFound:
+            continue
+        finish_final_handoff(session=session, item=item, row=row)
+        closed.append(row.ask_id)
+    return closed
+
+
+def _check_final_note(*, session: Session, item: WorkItem, session_id: str) -> None:
+    """Refuse the closing note of an agent with a Sign-off step that the person hasn't signed off. The note closes as
+    it opens (``finish_final_handoff``), so nothing else would show that the person never signed the work off."""
+    if item.flow_step not in _SIGN_OFF_AGENTS:
+        return
+    signed = latest_sign_off(session=session, item=item, subject_session_id=session_id)
+    if signed is None or signed.state != "answered" or signed.decision != "sign_off":
+        raise HandoffError("sign_off_required", hint=(
+            'Open Sign-off with step_done(agent_step="sign_off", summary=...), omitting next, and wait for the '
+            "person to sign off. Then write your closing note."
+        ))
+
+
 def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) -> WorkItem:
     """Apply Start work's pick of the kind, sent with its sign-off, and return the work item as the rest of the call
     reads it. The first kind to arrive stays: a pick on a work item that has a kind changes nothing. A sign-off on a
@@ -1005,6 +1072,9 @@ def _submit(
                 handoff = handoff.model_copy(update={"suggested": kept})
             existing.handoff = handoff.model_dump(mode="json")
             _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
+            if kind == "final":
+                finish_final_handoff(session=session, item=item, row=existing)
+                return {"gate_ask_id": existing.ask_id}, "event"
             return {"gate_ask_id": existing.ask_id}, "refresh"
         if kind == "sign_off" and item.flow_step == "start_work" and existing.summary != args.summary:
             raise HandoffError("gate_open", hint="The person is still deciding on the earlier draft shown for sign-off.")
@@ -1020,11 +1090,21 @@ def _submit(
             ).limit(1)).first()
             if successor:
                 return {"gate_ask_id": successor.ask_id}, None
+    if kind == "final":
+        _check_final_note(session=session, item=item, session_id=session_id)
+        noted = session.exec(_subject_asks(item=item, subject_session_id=session_id).limit(1)).first()
+        if noted is not None and noted.handoff["kind"] == "final" and noted.summary == args.summary:
+            # A retry of the same closing note returns the note already on record.
+            return {"gate_ask_id": noted.ask_id}, None
     if kind == "sign_off":
         report_agent_step(session=session, item=item, agent_step="sign_off")
     opened = _open(session=session, item=item, subject_session_id=session_id, kind=kind, next_agent=target,
                    summary=args.summary, report_digest=sign_off_digest, suggested=suggested)
     _notify_handoff(session=session, item=item, launch_name=launch_name, kind=kind, next_agent=target)
+    if kind == "final":
+        row = session.get(AskRow, opened.ask_id)
+        assert row is not None
+        finish_final_handoff(session=session, item=item, row=row)
     return {"gate_ask_id": opened.ask_id}, "event"
 
 
@@ -1272,8 +1352,9 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
             return
         if gate.kind == "sign_off":
             saw_sign_off = True
-        if gate.kind == "next_agent" and not saw_sign_off and gate.state != "withdrawn":
-            # A later revised report supersedes a prior proposal, even one the user declined.
+        if gate.kind == "next_agent" and not saw_sign_off and (gate.state != "withdrawn" or gate.handoff["kind"] == "final"):
+            # A later revised report supersedes a prior proposal, even one the user declined. A closing note
+            # closes as it opens (``finish_final_handoff``) and is still the agent's hand-off.
             # An empty window proposal was never submitted by the agent. A declined
             # manual opening must not conceal the agent's subsequent exit.
             if gate.source != "window" or gate.summary or gate.decision == "start" or gate.handoff.get("redo_of"):
