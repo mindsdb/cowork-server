@@ -544,18 +544,21 @@ class _Recommended(TypedDict):
 
 def _recommended(*, proposal: Proposal | None) -> _Recommended:
     """What the start's proposal recommended, for the launch's ``LaunchPick``: the picks an agent's hand-off
-    suggested (``Proposal.suggested_by``), or a coordinator's ``session_propose`` suggestion. None of each when
-    the proposal holds no suggestion, as it does while "Suggest each agent's picks" is off. A ``session_propose`` card
-    starts on Claude Code alone and never applies its suggested harness, so that harness doesn't decide ``took``."""
-    if proposal is None or all(value is None for value in (
-        proposal.recommended_harness, proposal.recommended_model, proposal.recommended_effort,
-        proposal.recommended_ultracode,
-    )):
+    suggested, which its card showed beside the agent's name (``Proposal.suggested_by``), or the coordinator's
+    suggestion that the Start box or Plan's card opened on, which the Start box's own proposal keeps at the click
+    (``start_box._record_suggestion``). None of each when the proposal holds no suggestion, as for a hand-off or a
+    Start while "Suggest each agent's picks" is off. A coordinator's ``session_propose`` stores its ``recommended_*``
+    fields with no ``suggested_by``, and its card shows none of them, so its start records no recommendation."""
+    if proposal is None or (proposal.suggested_by is None and proposal.proposed_by_session_id is not None) or all(
+        value is None for value in (
+            proposal.recommended_harness, proposal.recommended_model, proposal.recommended_effort,
+            proposal.recommended_ultracode,
+        )
+    ):
         return _Recommended(recommended=None, recommended_ultracode=None, recommended_harness=None, agent_suggested=False)
     return _Recommended(
         recommended=SuggestedModelEffort(model=proposal.recommended_model, effort=proposal.recommended_effort),
-        recommended_ultracode=proposal.recommended_ultracode,
-        recommended_harness=proposal.recommended_harness if proposal.proposed_by_session_id is None else None,
+        recommended_ultracode=proposal.recommended_ultracode, recommended_harness=proposal.recommended_harness,
         agent_suggested=proposal.suggested_by is not None,
     )
 
@@ -734,11 +737,12 @@ def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> N
     """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
     then: a go whose Code Project's permission mode changed, a go Auto recorded for a work item that went back to
     Manual, and a go Auto recorded whose agent would no longer run on MindsHub or would no longer ask before it
-    writes. Each is read again here, in the write."""
+    writes. A go whose work item is gone or closed (``go_item_closed``) gets no card, as in ``fail_launch``, since
+    no go on that work item can start. Each is read again here, in the write."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
-                or row.go_pick is None or row.launch_session_id is not None):
+                or row.go_pick is None or row.launch_session_id is not None or go_item_closed(session=db, row=row)):
             return
         pick = GoPick.model_validate(row.go_pick)
         if _auto_go_left_auto(session=db, row=row):
@@ -793,6 +797,10 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # record_go refuses such a go; this refuses any other way one was stored.
     if row.go_by not in ("click", "auto"):
         raise GoRefused(status_code=409, detail="go_invalid_origin")
+    # Auto's go on a work item that closed starts nothing, whatever else changed since Auto recorded it, so it
+    # closes with its ask (``drop_closed_auto_go``) before the rechecks below can open its card again.
+    if row.go_by == "auto" and go_item_closed(session=session, row=row):
+        raise GoWorkItemClosed(row.opened_seq)
     # record_go refuses Auto's go on the user's own sign-in. Anton's provider and write approval are settings that
     # can change after the go, so Auto's go is read again here. One whose harness now runs on the person's own
     # sign-in or key, or whose agent would now write without asking, opens its card again

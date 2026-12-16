@@ -257,8 +257,11 @@ def _record_start(
     try:
         ask = record_go_in_transaction(db=session, ask_id=row.ask_id, pick=pick, start_line=start_line,
                                        memory_level=answer.memory_level, go_by="auto" if auto else "click")
-    except (GoPermissionChanged, AutoGoNeedsClick):
+    except GoPermissionChanged:
         raise AskError(status_code=409, body={"reason": "go_changed"}) from None
+    except AutoGoNeedsClick:
+        # Auto's own answer gets the reason Auto's gate names, as when the gate refuses it.
+        raise AskError(status_code=409, body={"reason": AUTO_DECLINED if auto is not None else "go_changed"}) from None
     if auto is not None:
         log_auto_answer_in_transaction(session=session, row=row, answer=auto)
     if routed is not None:

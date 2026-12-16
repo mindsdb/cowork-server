@@ -570,8 +570,13 @@ def test_sign_off_suggests_the_next_agents_picks(name):
 def test_plan_steps_end_with_the_suggested_build_line(name):
     body = prose(name)
     assert "exitplanmode" in body
-    in_order(body, "plan for approval" if name == "kickoff-ticket" else "with exitplanmode", PLAN_LINE, "low, medium, high, xhigh or max",
-             "the user can change them before approving")
+    if name == "kickoff-ticket":
+        in_order(body, "plan for approval", PLAN_LINE, "low, medium, high, xhigh or max",
+                 "the user can change them before approving")
+    else:
+        # Debug and Review end the plan with the line before they present it with ExitPlanMode.
+        in_order(body, PLAN_LINE, "low, medium, high, xhigh or max", "the user can change them before approving",
+                 "plan with exitplanmode and wait for the answer")
 
 
 def test_a_skill_with_no_next_agent_after_its_sign_off_suggests_no_picks():

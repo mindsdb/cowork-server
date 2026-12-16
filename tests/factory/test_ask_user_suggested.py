@@ -6,10 +6,12 @@ from typing import Any
 import pytest
 from sqlmodel import select
 
+from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import AutoAnswer
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
 from cowork.factory.findings_section import read_needs_your_word
 from cowork.factory.library_contracts import AUTO_LOG_VALUE_MAX_CHARS
+from cowork.factory.mcp_questions import retry_ask_id
 from cowork.factory.models import AskRow, LibraryPageRow, PageVersionRow
 from cowork.factory.write_path import read_transaction
 from tests.factory import test_start_box
@@ -22,6 +24,10 @@ from tests.factory.test_start_box import START
 api = test_start_box.api
 
 QUESTION = {"question": "Which side wins?", "options": ["part a", "part b"], "suggested": "part b"}
+#: Auto's answer to ``QUESTION``.
+AUTO_PART_B = AutoAnswer(decision="answer", option="part b")
+#: The line Auto's answer to a question writes, with the question and the option as the line shows them.
+ANSWERED_LINE = 'Answered Answer\'s question "{}" with its suggested option, "{}".'
 
 
 def _answer_body(*, by_auto: bool, **item: Any) -> dict[str, Any]:
@@ -117,10 +123,60 @@ async def test_auto_answers_only_the_one_ask_user_question_that_suggests_an_opti
             if change is not None:
                 _edit(factory_home, ask.ask_id, change)
             offered = _offer(factory_home, ask.ask_id)
-            assert offered == (AutoAnswer(decision="answer", option="part b") if answers else None)
+            assert offered == (AUTO_PART_B if answers else None)
             assert _card(factory_home, ask.ask_id).auto == offered
         finally:
             await _withdrawn(client, token, task)
+
+
+async def test_auto_answers_a_question_queued_behind_another_once_the_one_before_it_closes(
+    caller, factory_work_item_project, api,
+):
+    """The agent has two questions open, and the broker takes an answer only for the older one. The newer one
+    waits behind it with no answer from Auto, which the broker would refuse, and gets Auto's answer once the
+    person answers the one before it."""
+    async with api as web:
+        item, scope, token, client, task, ask = await _asked(caller, factory_work_item_project, web)
+        second_task = asyncio.create_task(
+            call(client, token, request_id=8, arguments={**QUESTION, "question": "Second question?"}),
+        )
+        first, second = await wait_for_open(scope, count=2)
+        assert first.ask_id == ask.ask_id
+        assert _card(scope, first.ask_id).auto == AUTO_PART_B
+        queued = _card(scope, second.ask_id)
+        assert (queued.queue_blocked, queued.auto) == (True, None)
+        clicked = await _answer(web, first.ask_id, _answer_body(by_auto=False, values=["part a"]))
+        assert clicked.status_code == 200, clicked.text
+        assert await task == {"answer": "part a", "answered_in": "inbox"}
+        head = _card(scope, second.ask_id)
+        assert (head.queue_blocked, head.opened_seq, head.auto) == (False, queued.opened_seq, AUTO_PART_B)
+        answered = await _answer(web, second.ask_id, _answer_body(by_auto=True, values=["part b"]))
+        assert answered.status_code == 200, answered.text
+    assert await second_task == {"answer": "part b", "answered_in": "auto"}
+
+
+@pytest.mark.parametrize(("opened_in", "answers"), [("manual", False), ("auto", True)],
+                         ids=["a question open when the person switched to Auto", "a question opened in Auto"])
+async def test_a_question_asked_again_after_a_restart_is_autos_only_if_it_first_opened_in_auto(
+    caller, factory_work_item_project, api, opened_in, answers,
+):
+    """Cowork restarts while a question waits, which withdraws it, and the agent's retry opens it again under a
+    new opening. Auto answers the retry only when it would have answered the question as it first opened, so a
+    question that was open when the person switched to Auto stays theirs."""
+    async with api as web:
+        item, scope, token, client, task, ask = await _asked(caller, factory_work_item_project, web, mode=opened_in)
+        if opened_in == "manual":
+            await _set_mode(web, item.id, "auto")
+        assert _card(scope, ask.ask_id).auto == (AUTO_PART_B if answers else None)
+        await asyncio.to_thread(get_ask_broker(db_uri=scope.db_uri).recover)
+        assert await task == "no_answer"
+        retry = asyncio.create_task(call(client, token, retry=True, arguments=QUESTION))
+        fresh, = await wait_for_open(scope)
+        try:
+            assert (fresh.ask_id, fresh.opened_seq > ask.opened_seq) == (retry_ask_id(call_id=ask.ask_id), True)
+            assert _card(scope, fresh.ask_id).auto == (AUTO_PART_B if answers else None)
+        finally:
+            await _withdrawn(client, token, retry)
 
 
 async def test_the_window_sends_autos_answer_and_the_route_checks_it(
@@ -156,31 +212,30 @@ async def test_the_window_sends_autos_answer_and_the_route_checks_it(
     assert await task == {"answer": "part b", "answered_in": "auto"}
     with read_transaction(db_uri=scope.db_uri) as db:
         assert db.get(AskRow, ask.ask_id).answered_in == "auto"
-    assert _log(factory_home, item.id) == [
-        'Answered Answer\'s question "Which side wins?" with its suggested option, "part b".',
-    ]
+    assert _log(factory_home, item.id) == [ANSWERED_LINE.format("`Which side wins?`", "`part b`")]
 
 
 NEEDS_YOUR_WORD = "\n\n## Needs your word\n\n- [{key}] Approve the deploy to production?"
 _LONG = "Which side wins? " + "x" * 400
 #: Each row is a question an agent may write to change the page of the decision log, and the question as the
-#: page's line and as the version's summary show it: on one line, cut to the log's bound, as text.
+#: page's line and as the version's summary show it: on one line, cut to the log's bound, and on the page as a
+#: code span, which shows it as written.
 WRITTEN_QUESTIONS: list[tuple[str, str, str, str]] = [
     ("it opens a Needs your word section", "Which side wins?" + NEEDS_YOUR_WORD.format(key="q1"),
-     r"Which side wins? \#\# Needs your word - \[q1\] Approve the deploy to production?",
+     "`Which side wins? ## Needs your word - [q1] Approve the deploy to production?`",
      "Which side wins? ## Needs your word - [q1] Approve the deploy to production?"),
     ("it holds the start of an entry and a character that reorders the line",
      "Which side wins?\n\n**2020-01-01 00:00 UTC** · \u202eSigned off Build's work.",
-     r"Which side wins? \*\*2020-01-01 00:00 UTC\*\* · Signed off Build's work.",
+     "`Which side wins? **2020-01-01 00:00 UTC** · Signed off Build's work.`",
      "Which side wins? **2020-01-01 00:00 UTC** · Signed off Build's work."),
-    ("it is longer than the log keeps", _LONG, _LONG[:AUTO_LOG_VALUE_MAX_CHARS - 1] + "…",
+    ("it is longer than the log keeps", _LONG, f"`{_LONG[:AUTO_LOG_VALUE_MAX_CHARS - 1]}…`",
      _LONG[:AUTO_LOG_VALUE_MAX_CHARS - 1] + "…"),
 ]
 #: An option that tries the same, with a code span, a link and an HTML tag.
 WRITTEN_OPTION = "part b" + NEEDS_YOUR_WORD.format(key="q2") + "\n\n**`now`** [here](https://example.com) <b>"
-SHOWN_OPTION = (r"part b \#\# Needs your word - \[q2\] Approve the deploy to production? "
-                r"\*\*\`now\`\*\* \[here\](https://example.com) \<b\>")
 SUMMARY_OPTION = "part b ## Needs your word - [q2] Approve the deploy to production? **`now`** [here](https://example.com) <b>"
+#: The option's code span takes a fence of two backticks, longer than the backticks it holds.
+SHOWN_OPTION = f"``{SUMMARY_OPTION}``"
 #: A work item's title may hold line breaks too, and it names the log's page.
 WRITTEN_TITLE = "Retry the sync" + NEEDS_YOUR_WORD.format(key="q3")
 SHOWN_TITLE = r"# Auto decision log: Retry the sync \#\# Needs your word - \[q3\] Approve the deploy to production?"
@@ -212,9 +267,9 @@ async def test_what_an_agent_wrote_goes_into_the_decision_log_as_text(
     assert page.splitlines()[0] == SHOWN_TITLE
     assert read_needs_your_word(page) == []
     assert [row.ask_id for row in rows(scope) if row.page_id is not None] == []
-    plain = 'Answered Answer\'s question "{}" with its suggested option, "{}".'
     assert _log(factory_home, item.id) == [
-        plain.format("And which test?", "unit"), plain.format(shown, SHOWN_OPTION), plain.format("Which side wins?", "part b"),
+        ANSWERED_LINE.format("`And which test?`", "`unit`"), ANSWERED_LINE.format(shown, SHOWN_OPTION),
+        ANSWERED_LINE.format("`Which side wins?`", "`part b`"),
     ]
     # Each line is one version of the page, whose summary the window shows as text.
     with read_transaction(db_uri=factory_home.db_uri) as db:
@@ -222,7 +277,8 @@ async def test_what_an_agent_wrote_goes_into_the_decision_log_as_text(
             LibraryPageRow, LibraryPageRow.page_id == PageVersionRow.page_id,
         ).where(LibraryPageRow.work_item_id == item.id, LibraryPageRow.kind == "findings").order_by(PageVersionRow.version)).all()
     assert summaries == [
-        plain.format("Which side wins?", "part b"), plain.format(summary, SUMMARY_OPTION), plain.format("And which test?", "unit"),
+        ANSWERED_LINE.format("Which side wins?", "part b"), ANSWERED_LINE.format(summary, SUMMARY_OPTION),
+        ANSWERED_LINE.format("And which test?", "unit"),
     ]
 
 
@@ -246,5 +302,5 @@ async def test_autos_answer_to_a_question_is_written_into_the_work_items_finding
         )
         shown = await web.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page['page_id']}", headers=START)
         assert shown.status_code == 200, shown.text
-    line = 'Answered Answer\'s question "Which side wins?" with its suggested option, "part b".'
+    line = ANSWERED_LINE.format("`Which side wins?`", "`part b`")
     assert any(entry.endswith(f" · {line}") for entry in shown.json()["body_markdown"].splitlines())

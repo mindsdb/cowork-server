@@ -33,7 +33,7 @@ from uuid import UUID
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
-from cowork.factory.work_item_contracts import WRITERS, FlowAgent
+from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemMode
 
 # The Factory MCP question hold and the Codex engine's cowork tool timeout.
 ASK_USER_TIMEOUT_SECONDS = 600
@@ -1631,7 +1631,7 @@ class GoCheckAnswer(BaseModel):
     model: str | None
     effort: str | None
     ultracode: bool
-    mode: Literal["manual", "auto"]
+    mode: WorkItemMode
     #: None keeps the user's own Claude Code setting: no flag. Always None on Codex.
     permission_mode: PermissionModeFlag | None
     #: The user's "Ask in the Inbox for this agent". On a Codex tab, desktop
@@ -2006,6 +2006,10 @@ class RelaunchAnswerFields(BaseModel):
 #: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
 PLAN_GO_LINE = "Your plan is approved. Go on to Code."
 
+#: The modes Approve plan sets. Claude Code ignores a ``setMode`` of ``bypassPermissions`` unless the launch
+#: allowed it, and ``plan`` would keep the agent planning, so only these two are ever sent.
+GoMode = Literal["default", "acceptEdits"]
+
 
 class HeldPlanGo(BaseModel):
     """What a start again of a Claude Code writer takes after an approval of its plan that changed the plan
@@ -2016,7 +2020,7 @@ class HeldPlanGo(BaseModel):
 
     #: The ``--permission-mode`` the process starts in, in place of the plan mode it was held in: the mode
     #: Approve plan would have set, and ``default`` for Auto's approval.
-    permission_mode: Literal["default", "acceptEdits"]
+    permission_mode: GoMode
     #: The first prompt the window types once the process is ready.
     line: str
     #: The note the user wrote on the approval, which the window types after ``line`` and a blank line, in the
@@ -2058,6 +2062,10 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     #: plan's conversation carries it until a prompt starts a turn in a launch after the plan's: a Resume
     #: after a start again that failed carries it too. Left out otherwise.
     held_plan_go: HeldPlanGo | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set when the plan's held approval is Auto's and this start runs on the person's own sign-in, where Auto
+    #: types nothing: the go line, which the agent's page shows with Copy while the launch runs. The process
+    #: starts in plan mode, as with no held approval. Left out otherwise, and never set with ``held_plan_go``.
+    untyped_plan_go: str | None = Field(default=None, exclude_if=lambda value: value is None)
     start_line: None = None
     trust_step: Literal[False] = False
     #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.

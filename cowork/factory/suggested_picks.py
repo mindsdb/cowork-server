@@ -8,13 +8,21 @@ proposal's ``recommended_*`` fields beside ``suggested_by``, while the ask's ``s
 card would open on without a suggestion. With the setting off, the suggestion is dropped where it arrives.
 """
 
+import logging
+from typing import Protocol
+
+from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
+from cowork.common.encryption import KeyFileError, UnopenableSettingError
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_records import SuggestedPicks, harness_offers
 from cowork.factory.contract import LaunchMode
 from cowork.factory.events import HarnessPick
 from cowork.services.settings import SettingService
+
+logger = logging.getLogger(__name__)
 
 
 class SuggestionRefused(ValueError):
@@ -28,12 +36,36 @@ def anton_on_mindshub(*, session: Session) -> bool:
     return SettingService(session, LOCAL_SCOPE).load().anton_on_mindshub
 
 
-def runs_on_mindshub(*, session: Session, harness: str, launch_mode: LaunchMode | None) -> bool:
-    """Whether an agent on this harness and Claude path runs on MindsHub, not on the person's own sign-in or key:
-    Claude · MindsHub, Codex · MindsHub, and Anton while the person's settings run it on MindsHub
-    (``anton_on_mindshub``, read in the caller's transaction only for Anton)."""
-    if harness == "anton":
+class AntonPayerRead(Protocol):
+    """A read of whether the person's Anton agents run on MindsHub, in the caller's transaction, as
+    ``anton_on_mindshub`` answers it, or None when the person's settings can't be read."""
+
+    def __call__(self, *, session: Session) -> bool | None: ...
+
+
+def read_anton_on_mindshub(*, session: Session) -> bool | None:
+    """``anton_on_mindshub``, or None when the person's settings can't be read: a stored value they refuse, a
+    secret the server's key doesn't open, or a read the database fails. Auto reads it this way, so such a failure
+    leaves each Anton ask to the person. It logs the failure."""
+    try:
         return anton_on_mindshub(session=session)
+    except (ValidationError, SQLAlchemyError, UnopenableSettingError, KeyFileError) as error:
+        logger.warning(
+            "The person's settings can't be read, so Auto takes their Anton agents as off MindsHub",
+            extra={"error_type": type(error).__name__},
+        )
+        return None
+
+
+def runs_on_mindshub(
+    *, session: Session, harness: str, launch_mode: LaunchMode | None, anton_payer: AntonPayerRead = anton_on_mindshub,
+) -> bool:
+    """Whether an agent on this harness and Claude path runs on MindsHub, not on the person's own sign-in or key:
+    Claude · MindsHub, Codex · MindsHub, and Anton while the person's settings run it on MindsHub. ``anton_payer``
+    reads those settings in the caller's transaction, only for Anton: by default ``anton_on_mindshub``, whose
+    failure raises, and for Auto a read that answers None on a failure, which counts as off MindsHub."""
+    if harness == "anton":
+        return anton_payer(session=session) is True
     return harness == "codex_engine" or (harness == "claude_code" and launch_mode == "mindshub")
 
 
