@@ -574,6 +574,20 @@ def _rename_in_charts(tab: dict[str, Any], table_id: str, before: str, after: st
             ctx.mark(tab, b)
 
 
+def _takes_namesake(was: Block, now: Block, src: dict[str, Any]) -> bool:
+    """Whether a column the chart drew is gone from the table and ``src``'s name for it now finds another.
+
+    Columns are found by name and two can share one (the editor names each new
+    one "Column"). A column with a new id counts as the same one written again.
+    """
+    def ids(table: Block) -> set[str]:
+        x, ys = chart_columns(table, src)
+        return {c["id"] for c in [x, *ys] if c is not None}
+
+    drew = ids(was)
+    return not drew <= {c["id"] for c in now["columns"]} and bool((ids(now) - drew) & {c["id"] for c in was["columns"]})
+
+
 def _repair_chart_sources(ctx: _Ctx, before: Doc) -> list[str]:
     """After a call, no chart has lost the data it drew in ``before``.
 
@@ -598,11 +612,13 @@ def _repair_chart_sources(ctx: _Ctx, before: Doc) -> list[str]:
             if not src:
                 continue
             table = tables.get(src["table"])
-            if table is not None and all(chart_columns(table, src)):
-                continue
             old = was.get(b["id"])
             # A source an op wrote is the caller's own choice, whatever it draws.
             kept = old and (old.get("source") == src or b["id"] not in ctx.charted)
+            if table is not None and all(chart_columns(table, src)):
+                was_table = was.get(table["id"]) if kept else None
+                if was_table is None or not _takes_namesake(was_table, table, src):
+                    continue
             drew_from = chart_source_table(was_tab, old) if kept else None
             if drew_from is not None and not all(chart_columns(drew_from, old["source"])):
                 drew_from = None

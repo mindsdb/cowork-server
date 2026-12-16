@@ -298,8 +298,8 @@ def _edit_report(before: Doc, doc: Doc, result: dict[str, Any], ops: list[Any]) 
                 for t in doc["tabs"] for b in t["blocks"] if b["id"] in result["unlinked"]]
     if unlinked:
         lines.append("Chart(s) whose table or columns this edit removed, now keeping a copy of the last numbers: "
-                     + ", ".join(unlinked) + ". If another table holds these numbers now, point each chart at it: "
-                     "update with set {source:{table, x, y:[…]}}.")
+                     + ", ".join(unlinked) + ". If a table in the doc (the same one, with its columns renamed, included) holds a "
+                     "chart's data now, point the chart at it: update with set {source:{table, x, y:[…]}}.")
     taken_out = _taken_out(before, doc, result, ops, pending_before)
     if taken_out:
         lines.append("Words this edit took out: " + "; ".join(f"“{render.clip(s, 160)}”" for s in taken_out)

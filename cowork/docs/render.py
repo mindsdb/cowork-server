@@ -414,8 +414,8 @@ _INLINE_TAG = re.compile(r"<[^>]*>")
 
 
 def inline_plain(text: str) -> str:
-    """Inline Markdown as the words it shows, as the editor's inlineToPlain reads it."""
-    return html.unescape(_INLINE_TAG.sub("", inline_html(text)))
+    """Inline Markdown as the words it shows, on one line."""
+    return html.unescape(_INLINE_TAG.sub("", inline_html(text.replace("\n", " "))))
 
 
 def chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:

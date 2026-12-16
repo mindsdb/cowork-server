@@ -69,6 +69,8 @@ An edit that passes `if_rev` is refused as `stale` when a block it touches moved
 
 The person's ops (`by: "user"`) are taken as sent: an empty text empties a block. The agent's are sifted for the blanks models fill into every field they are offered. A chart the agent writes with its own copy of a table's numbers is pointed at that table (`ops.link_inline_charts`), so the numbers live in one place.
 
+No write takes a chart's data away. When a write deletes the table a chart draws from, its label column or all its value columns, the chart keeps what it last drew as its own `x` and `series` and loses its `source` (`ops._repair_chart_sources`); undo links it back. It moves to another table with the same columns instead when that table is new in the write or holds the same data, and, for the agent's writes, whatever it holds.
+
 `undo.undo_ops` gives the ops that put back what one write changed, from the doc just before and after it, and nothing else: another writer's change in between is never part of them. An undo is a write like any other, so its own undo is the redo.
 
 ## Storage
@@ -108,7 +110,7 @@ Everything is under `/api/v1/docs` and addressed like the artifact workspace rou
 | --- | --- | --- |
 | POST | `/` | Create a doc the person starts: `{projectId, title, markdown?}` |
 | GET | `/{project}/{artifact}` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only. `capabilities.themes` says this server keeps a doc's theme. |
-| POST | `/{project}/{artifact}/ops` | `{ops, tab?, ifRev?, clientId?}` → `{doc, rev, results, touched, removed, undo}`; 409 for `stale`. The editor's Cmd+Z sends `undo` back. |
+| POST | `/{project}/{artifact}/ops` | `{ops, tab?, ifRev?, clientId?}` → `{doc, rev, results, touched, removed, unlinked, undo}`; 409 for `stale`. `unlinked` lists the charts that kept their data without their table. The editor's Cmd+Z sends `undo` back. |
 | POST | `/{project}/{artifact}/images` | An image's bytes (PNG, JPEG, GIF or WebP, 10 MB at most), kept beside the doc as `images/<hash>.<ext>` → `{src}`, for the editor's next insert |
 | GET | `/{project}/{artifact}/events` | SSE `doc.updated` with the doc. Hears other replicas' writes through the relay, and catches writes no hub announced by watching the file. |
 | GET | `/{project}/{artifact}/export?format=md\|html\|docx\|pdf` | Download. Word and PDF are made as an artifact's export makes them (the fetch-free inliner, the Word writer, and for PDF the render service a deployment configures); the read's `capabilities.exportFormats` says which this deployment offers. They carry images beside the doc; a web image is left out, never fetched. |
