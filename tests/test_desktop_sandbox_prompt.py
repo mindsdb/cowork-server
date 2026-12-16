@@ -108,7 +108,7 @@ async def test_a_desktop_turn_with_the_sandbox_on_tells_the_agent(monkeypatch, t
     folder.mkdir()
 
     async def working_folders(*_args, **_kwargs):
-        return harness._TurnFolders(paths=[str(folder)], project_folders=[])
+        return harness._TurnFolders(paths=[str(folder)], project_folders={})
 
     monkeypatch.setattr(harness, "_desktop_sandbox_platform", lambda: platform)
     monkeypatch.setattr(harness, "_working_folder_paths", working_folders)

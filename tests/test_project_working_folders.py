@@ -48,8 +48,9 @@ def cowork(tmp_path, monkeypatch) -> SimpleNamespace:
 
 @pytest.fixture()
 def mac_sandbox_on(monkeypatch):
+    """A Mac whose desktop sandbox is on and whose anton can grant another project's folder."""
     monkeypatch.setattr(conversation_folders.sys, "platform", "darwin")
-    monkeypatch.setattr(conversation_folders, "desktop_sandbox_on", lambda: True)
+    monkeypatch.setattr(conversation_folders, "takes_project_grants", lambda: True, raising=False)
 
 
 def _paths(*folders: Path) -> list[str]:
@@ -123,12 +124,21 @@ def test_projects_are_compared_without_letter_case(cowork, mac_sandbox_on):
 
 
 def test_without_the_sandbox_or_on_windows_another_project_stays_refused(cowork, monkeypatch):
+    """Off, on Windows, or with an anton that can't grant it, the folder rule is today's."""
+    from cowork import desktop_sandbox
+
     projects = _paths(cowork.a, cowork.b)
-    monkeypatch.setattr(conversation_folders, "desktop_sandbox_on", lambda: False)
+    monkeypatch.setattr(desktop_sandbox, "desktop_sandbox_on", lambda: False)
     assert folder_refusal(str(cowork.b), str(cowork.a), projects) == APP_DATA
-    monkeypatch.setattr(conversation_folders, "desktop_sandbox_on", lambda: True)
-    monkeypatch.setattr(conversation_folders.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_sandbox, "desktop_sandbox_on", lambda: True)
+    monkeypatch.setattr(desktop_sandbox.sys, "platform", "win32")
     assert folder_refusal(str(cowork.b), str(cowork.a), projects) == APP_DATA
+
+
+def test_on_a_mac_with_an_anton_that_cannot_grant_it_another_project_stays_refused(cowork, mac_sandbox_on, monkeypatch):
+    """Otherwise the folder is offered and every read in it is refused."""
+    monkeypatch.setattr(conversation_folders, "takes_project_grants", lambda: False, raising=False)
+    assert folder_refusal(str(cowork.b), str(cowork.a), _paths(cowork.a, cowork.b)) == APP_DATA
 
 
 def _chat(session: Session, cowork) -> tuple[ConversationFolderService, object]:
@@ -165,7 +175,7 @@ def test_a_folder_in_coworks_data_that_is_no_project_is_refused_through_the_serv
 
 
 def test_without_the_sandbox_no_project_is_read(cowork, monkeypatch):
-    monkeypatch.setattr(conversation_folders, "desktop_sandbox_on", lambda: False)
+    monkeypatch.setattr(conversation_folders, "takes_project_grants", lambda: False, raising=False)
     with _session() as session:
         service, conversation = _chat(session, cowork)
         assert service.project_paths() == []

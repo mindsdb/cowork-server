@@ -68,7 +68,7 @@ def test_the_mac_rule_tells_how_to_reach_another_projects_file():
 @pytest.fixture()
 def mac_sandbox_on(monkeypatch):
     monkeypatch.setattr(conversation_folders.sys, "platform", "darwin")
-    monkeypatch.setattr(conversation_folders, "desktop_sandbox_on", lambda: True)
+    monkeypatch.setattr(conversation_folders, "takes_project_grants", lambda: True, raising=False)
 
 
 @pytest.fixture()
@@ -89,16 +89,26 @@ def folders(tmp_path, monkeypatch):
 def test_only_another_projects_folder_is_a_project_folder(folders, mac_sandbox_on):
     a, b, _documents, plain = folders
     turn = _usable_folders([str(b), str(plain)], str(a), [str(a), str(b)])
-    assert turn == _TurnFolders(paths=[str(b), str(plain)], project_folders=[str(b)])
+    assert turn == _TurnFolders(paths=[str(b), str(plain)], project_folders={str(b): str(b.resolve())})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows follows links")
+def test_a_project_folder_is_granted_by_the_path_that_was_checked(folders, mac_sandbox_on, tmp_path):
+    """A link swapped between the check and the sandbox build must not move the grant."""
+    a, b, _documents, _plain = folders
+    link = tmp_path / "b-link"
+    link.symlink_to(b)
+    turn = _usable_folders([str(link)], str(a), [str(a), str(b)])
+    assert turn.project_folders == {str(link): str(b.resolve())}
 
 
 def test_a_project_folder_that_came_to_hold_a_project_is_dropped_on_the_next_turn(folders, mac_sandbox_on, caplog):
     a, _b, documents, _plain = folders
-    assert _usable_folders([str(documents)], str(a), [str(a), str(documents)]).project_folders == [str(documents)]
+    assert list(_usable_folders([str(documents)], str(a), [str(a), str(documents)]).project_folders) == [str(documents)]
     # Campaign, inside it, was adopted as a project after Documents was added.
     with caplog.at_level(logging.INFO, logger=harness.logger.name):
         turn = _usable_folders([str(documents)], str(a), [str(a), str(documents), str(documents / "Campaign")])
-    assert turn == _TurnFolders(paths=[], project_folders=[])
+    assert turn == _TurnFolders(paths=[], project_folders={})
     assert f"Working folder {documents} is not offered this turn" in caplog.text
 
 
@@ -129,7 +139,7 @@ async def test_the_sandbox_holds_exactly_the_chats_project_folders(monkeypatch, 
     project_b, plain = tmp_path / "scratch" / "B", tmp_path / "scratch" / "plain"
     for folder in (project_b, plain):
         folder.mkdir(parents=True)
-    turn = _TurnFolders(paths=[str(plain), str(project_b)], project_folders=[str(project_b)])
+    turn = _TurnFolders(paths=[str(plain), str(project_b)], project_folders={str(project_b): str(project_b)})
     sandbox, suffix = await _built(monkeypatch, tmp_path, turn)
     assert sandbox.project_grants == (Path(os.path.realpath(project_b)),)
     assert _working_folders_context(turn.paths, platform="darwin", project_folders=[str(project_b)]) in suffix
@@ -143,9 +153,29 @@ async def test_a_grant_the_sandbox_refuses_is_dropped_and_the_turn_runs(monkeypa
     project_b = tmp_path / "scratch" / "B"
     project_b.mkdir(parents=True)
     holds_home = cowork_home().parent
-    turn = _TurnFolders(paths=[str(holds_home), str(project_b)], project_folders=[str(holds_home), str(project_b)])
+    turn = _TurnFolders(
+        paths=[str(holds_home), str(project_b)],
+        project_folders={str(holds_home): str(holds_home), str(project_b): str(project_b)},
+    )
     with caplog.at_level(logging.WARNING, logger="cowork.desktop_sandbox"):
         sandbox, suffix = await _built(monkeypatch, tmp_path, turn)
     assert sandbox.project_grants == (Path(os.path.realpath(project_b)),)
     assert f"Working folder {holds_home} is not granted to the sandbox this turn" in caplog.text
-    assert _working_folders_context(turn.paths, platform="darwin", project_folders=[str(project_b)]) in suffix
+    # Not offered as readable either: under Cowork's home its reads would all be refused.
+    assert _working_folders_context([str(project_b)], platform="darwin", project_folders=[str(project_b)]) in suffix
+    assert f"  - {holds_home}\n" not in suffix
+
+
+@darwin
+def test_a_grant_that_resolves_elsewhere_when_the_sandbox_is_built_is_not_given(tmp_path, desktop_sandbox, caplog):
+    from cowork.desktop_sandbox import build_seatbelt_sandbox
+
+    project, target = tmp_path / "a", tmp_path / "scratch" / "B"
+    for folder in (project, target):
+        folder.mkdir(parents=True)
+    link = tmp_path / "scratch" / "now-a-link"
+    link.symlink_to(target)
+    with caplog.at_level(logging.WARNING, logger="cowork.desktop_sandbox"):
+        sandbox = build_seatbelt_sandbox(project_dir=project, project_grants=[str(link), str(target.resolve())])
+    assert sandbox.project_grants == ()
+    assert "resolve elsewhere than checked" in caplog.text

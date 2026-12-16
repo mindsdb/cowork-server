@@ -183,8 +183,10 @@ def build_seatbelt_sandbox(
     project, or a probe's own folder. ``read_only_dirs`` are the turn's
     skills; ``attachment_dirs`` the folders of its attachments, the only grant
     anton's tools may take a file in from (``admits_attachment``).
-    ``project_grants`` are other projects' folders, already passed through
-    ``usable_project_grants``; given to the sandbox only when there are some.
+    ``project_grants`` are other projects' folders as the folder rules
+    resolved them, already passed through ``usable_project_grants``; given to
+    the sandbox only when there are some, and only when each still resolves to
+    itself.
     Raises ValueError when a grant would hold a denied root, such as a project
     at the home folder itself.
     """
@@ -206,7 +208,7 @@ def build_seatbelt_sandbox(
     read_only += _runtime_dirs()
     attachments = [Path(path) for path in attachment_dirs if Path(path).is_dir()]
     grants = tuple(Path(path) for path in project_grants)
-    return Sandbox(
+    sandbox = Sandbox(
         project_dir=project_dir,
         private_dir=private,
         denied_roots=tuple(denied),
@@ -214,6 +216,12 @@ def build_seatbelt_sandbox(
         attachment_dirs=tuple(attachments),
         **({"project_grants": grants} if grants else {}),
     )
+    # The grants were checked as resolved paths; one that resolves elsewhere
+    # now (a link swapped in since) was never checked, so none is given.
+    if grants and sandbox.project_grants != grants:
+        logger.warning("Project folders resolve elsewhere than checked; none is granted this turn: %s", grants)
+        sandbox = dataclasses.replace(sandbox, project_grants=())
+    return sandbox
 
 
 def check_startup() -> None:

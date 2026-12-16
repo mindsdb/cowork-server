@@ -62,7 +62,7 @@ from cowork.harnesses.anton_harness.scratchpad_cell_replay import SCRATCHPAD_REP
 from cowork.harnesses.anton_harness.settings import AntonHarnessSettings
 from cowork.services.connectors.connections import service
 from cowork.services.connectors.notion_pages import describe_project_pages
-from cowork.services.conversation_folders import ConversationFolderService, folder_refusal, is_project_folder
+from cowork.services.conversation_folders import ConversationFolderService, folder_refusal, project_folder
 from cowork.services.conversations import read_earlier_answers
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.user_progress import desktop_plan, user_progress
@@ -1260,13 +1260,14 @@ _FOLDER_CHECK_TIMEOUT_S = 5.0
 
 @dataclass(frozen=True)
 class _TurnFolders:
-    """A turn's usable working folders, and those of them that are other projects' folders."""
+    """A turn's usable working folders, and those of them that are other projects'
+    folders, each with the resolved path the folder rules checked."""
 
     paths: list[str]
-    project_folders: list[str]
+    project_folders: dict[str, str]
 
 
-_NO_FOLDERS = _TurnFolders(paths=[], project_folders=[])
+_NO_FOLDERS = _TurnFolders(paths=[], project_folders={})
 
 
 def _usable_folders(paths: list[str], project_path: str | None, project_paths: Iterable[str] = ()) -> _TurnFolders:
@@ -1283,7 +1284,11 @@ def _usable_folders(paths: list[str], project_path: str | None, project_paths: I
             usable.append(path)
         else:
             logger.info("Working folder %s is not offered this turn: %s", path, reason)
-    project_folders = [path for path in usable if is_project_folder(path, project_path, project_paths)]
+    project_folders = {}
+    for path in usable:
+        resolved = project_folder(path, project_path, project_paths)
+        if resolved is not None:
+            project_folders[path] = str(resolved)
     return _TurnFolders(paths=usable, project_folders=project_folders)
 
 
@@ -2306,11 +2311,16 @@ class AntonHarness:
         ordered_messages = history.messages
         # Landlock grants agent code no working folder, so a sandboxed turn offers none.
         turn_folders = _NO_FOLDERS if sandboxed else await _working_folder_paths(conversation, channel_context)
-        folder_paths = turn_folders.paths
-        # Other projects' folders the Mac sandbox grants this turn; empty elsewhere.
+        # Other projects' folders the Mac sandbox grants this turn, as checked; empty elsewhere.
         project_grants = await asyncio.to_thread(
-            usable_project_grants, project_dir=base, grants=turn_folders.project_folders,
+            usable_project_grants, project_dir=base, grants=list(turn_folders.project_folders.values()),
         )
+        granted_folders = [path for path, real in turn_folders.project_folders.items() if real in project_grants]
+        # A project folder the sandbox refused is left out: its reads would be refused too.
+        folder_paths = [
+            path for path in turn_folders.paths
+            if path not in turn_folders.project_folders or path in granted_folders
+        ]
 
         # App backends are refused under the code sandbox (`sandboxed`), so
         # the agent is never told to build one, unless live apps run them in
@@ -2372,7 +2382,7 @@ class AntonHarness:
                 else ""
             )
             + attachment_context
-            + _working_folders_context(folder_paths, platform=desktop_platform, project_folders=project_grants)
+            + _working_folders_context(folder_paths, platform=desktop_platform, project_folders=granted_folders)
         )
         output_context = (
             # Artifacts live under `<base>/.anton/artifacts/<slug>/`, one

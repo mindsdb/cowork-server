@@ -26,7 +26,7 @@ from cowork.common.paths import cowork_home
 from cowork.common.private_stores import private_stores
 from cowork.common.settings.app_settings import TurnQueueSettings, get_app_settings
 from cowork.db.scoped import ScopedSession
-from cowork.desktop_sandbox import desktop_sandbox_on
+from cowork.desktop_sandbox import takes_project_grants
 from cowork.models.conversation import Conversation
 from cowork.models.conversation_folder import ConversationFolder
 from cowork.models.project import Project
@@ -96,8 +96,9 @@ _WITHHELD_NAMES = frozenset({".anton", "conversations", "skills"})
 
 
 def project_folders_open() -> bool:
-    """Whether another project's folder can be a working folder: a Mac with the desktop sandbox on."""
-    return sys.platform == "darwin" and desktop_sandbox_on()
+    """Whether another project's folder can be a working folder: a Mac whose desktop
+    sandbox is on and whose anton can grant it, else every read in it would be refused."""
+    return takes_project_grants()
 
 
 def _other_project(candidate: Path, own: Path | None, projects: list[Path]) -> Path | None:
@@ -114,9 +115,9 @@ def _other_project(candidate: Path, own: Path | None, projects: list[Path]) -> P
 def _project_folder_refusal(candidate: Path, project: Path, own: Path | None, projects: list[Path]) -> str | None:
     """Why `candidate`, at or inside another `project`'s folder, can't be a working folder, or None.
 
-    Refused: a folder at or below a withheld name, one in or holding the
-    chat's own project or holding another project, and one that is or holds a
-    folder of Cowork's own data.
+    Refused: a folder in the chat's own project, one at or below a withheld
+    name, one holding another project (the chat's own included), and one that
+    is or holds a folder of Cowork's own data.
     """
     if own is not None and (candidate == own or own in candidate.parents):
         return _IN_PROJECT
@@ -158,17 +159,19 @@ def resolve_folder(raw_path: str, project_path: str | None, project_paths: Itera
     return _resolve(raw_path, project_path, project_paths)[0]
 
 
-def is_project_folder(raw_path: str, project_path: str | None, project_paths: Iterable[str] = ()) -> bool:
-    """Whether `raw_path` is accepted as another project's folder, or one inside it.
+def project_folder(raw_path: str, project_path: str | None, project_paths: Iterable[str] = ()) -> Path | None:
+    """The resolved folder when `raw_path` is accepted as another project's folder, or one inside it.
 
-    The desktop sandbox grants such a folder read and write; any other working
-    folder stays as the platform's sandbox leaves it. Same inputs as
-    `resolve_folder`; False for a refused folder.
+    The desktop sandbox grants that resolved path, the one these rules
+    checked, read and write; any other working folder stays as the platform's
+    sandbox leaves it. Same inputs as `resolve_folder`; None for an ordinary
+    or a refused folder.
     """
     try:
-        return _resolve(raw_path, project_path, project_paths)[1]
+        resolved, is_project = _resolve(raw_path, project_path, project_paths)
     except FolderRefused:
-        return False
+        return None
+    return resolved if is_project else None
 
 
 def _resolve(raw_path: str, project_path: str | None, project_paths: Iterable[str]) -> tuple[Path, bool]:
