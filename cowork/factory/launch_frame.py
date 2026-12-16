@@ -23,6 +23,7 @@ from cowork.factory.ask_records import proposal_of
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
+from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent, WorkItem, short_work_item_id
 
@@ -144,8 +145,12 @@ def frame_stops(*, item: WorkItem, flow_agent: FlowAgent) -> tuple[Stop, ...]:
 def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> str:
     if harness == "anton":
         parts = ", including its parts if the Build is split" if flow_agent == "build" else ""
-        return (f"Before you edit a file, present the plan{parts}. Use `ask_user` to ask the person to approve "
-                "it. Wait for the person's approval before continuing.")
+        approval = "Use `ask_user` to ask the person to approve the plan."
+        if flow_agent in ("build", "debug"):
+            approval = (f'Save the estimate with `estimate_set`. {approval} Give the approval option the value '
+                        f'"{ANTON_PLAN_APPROVAL}" only on this question.')
+        return (f"Before you edit a file, present the plan{parts}. {approval} "
+                "Wait for the person's approval before continuing.")
     if harness == "codex_engine":
         parts = ", and its parts for a split," if flow_agent == "build" else ""
         return (f"Before you edit a file, call `step_done` with agent_step \"{step}\" and the plan summary{parts} "

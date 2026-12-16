@@ -506,7 +506,9 @@ def test_an_anton_plan_go_asks_the_person_and_only_review_asks_for_its_sign_off(
     which Cowork carries to no Anton agent, so it asks for it in the chat."""
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness="anton")
 
-    assert "Use `ask_user` to ask the person to approve it." in stop_line(frame, step)
+    assert "Use `ask_user` to ask the person to approve the plan." in stop_line(frame, step)
+    assert ('"approve_plan"' in stop_line(frame, step)) == (flow_agent in ("build", "debug"))
+    assert ("`estimate_set`" in stop_line(frame, step)) == (flow_agent in ("build", "debug"))
     sign_off = stop_line(frame, "sign_off")
     hand_off = line_starting(frame, "To hand off:")
     if flow_agent == "review":

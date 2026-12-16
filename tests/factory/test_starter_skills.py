@@ -25,7 +25,7 @@ STEPS = {
     "start-work": ("Draft", "Ticket draft", "Sign-off", "Create the ticket"),
     "kickoff-ticket": ("Build plan", "Code", "Sign-off"),
     "review-own-pr": ("Verify", "Fix plan", "Push fixes", "Sign-off", "Ask for reviews"),
-    "find-and-fix": ("Reproduce", "Find the cause", "Plan the fix", "Fix", "Sign-off"),
+    "find-and-fix": ("Reproduce", "Find the cause", "Fix plan", "Fix", "Sign-off"),
     "answer-question": ("Answer",),
     "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
 }
@@ -34,8 +34,10 @@ SHARED = {"findings-format", "cowork-review", "anton-git-pr"}
 PICKS = {"recommended_harness", "recommended_model", "recommended_effort", "recommended_mode"}
 STEP_IDS = {
     "Create the ticket": "create_ticket", "Sign-off": "sign_off", "Build plan": "plan", "Find the cause": "find_cause",
-    "Plan the fix": "plan_fix", "Read the ask": "read_ask",
+    "Read the ask": "read_ask",
 }
+#: A step two skills show under one name with different ids: Debug's Fix plan is plan_fix, and Review's is fix_plan.
+SKILL_STEP_IDS = {("find-and-fix", "Fix plan"): "plan_fix"}
 #: The tools the coordinator's skill may name, each one the sidecar serves the coordinator.
 COORDINATOR_TOOLS = {
     "library_read", "library_write", "session_list", "work_item_list", "work_item_get", "session_propose",
@@ -217,7 +219,7 @@ def test_each_agent_reports_all_its_steps(name, steps):
     reported = re.findall(step_line, lines, re.IGNORECASE | re.MULTILINE)
     assert [step for step, _ in reported] == list(steps)
     for step, details in reported:
-        step_id = STEP_IDS.get(step, step.lower().replace(" ", "_"))
+        step_id = SKILL_STEP_IDS.get((name, step)) or STEP_IDS.get(step, step.lower().replace(" ", "_"))
         assert re.search(rf"(?<!\w){step_id}(?!\w)", details), step_id
     assert "step_done" in body and "agent_step" in body
 
@@ -467,7 +469,8 @@ def test_answer_pr_review_coordinator_and_anton_follow_their_distinct_endings():
     review = prose("pr-review")
     in_order(review, "independent findings", "existing review threads", "credit an existing discussion",
              "new evidence", "omit duplicate comments")
-    in_order(review, "draft comments", "sign-off", "post.", "reaches other people", "approved comments")
+    in_order(review, "draft comments", "sign-off", "post.", "reaches other people",
+             "post only the comments the person approves")
     coordinator = prose("coordinator")
     assert "session_propose" in coordinator and "resume_card_write" in coordinator
     assert "step_done" not in coordinator
