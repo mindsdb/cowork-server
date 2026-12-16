@@ -254,7 +254,7 @@
   },
   "findings-format": {
     "current": "4381a2786baad0e358d76a64d44f51cca0cedc200bf9f5d545e234af8f540787",
-    "introduced": 7,
+    "introduced": 25,
     "shipped": [
       "01e7a3227d23995408e74766bd37174e2b9c77e110f940ecaff7ebd4d8d25568",
       "278ca9e6aa8ade6a444cd7c4e4db90fc060c631588bec96c11ea96e201ca6a74",

@@ -6,14 +6,16 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from time import sleep
+from uuid import UUID
 
 import pytest
 from sqlmodel import select
 
 from cowork import capability_tokens
-from cowork.factory import codex_permission_asks, linear_permission_hooks, linear_writes, mcp_tools
+from cowork.factory import codex_permission_asks, linear_permission_hooks, linear_provider, linear_writes, mcp_tools
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import settle_in_transaction
+from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_TEAM_MISSING
 from cowork.factory.contract import (
     CLAUDE_CODE_INBOX_ANSWERS_VERSION, CODEX_TAB_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS,
 )
@@ -21,9 +23,12 @@ from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH, MCP_HOOKS_
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import TurnEnded, TurnEndedData, TurnStarted, TurnStartedData
 from cowork.factory.mcp_bridge import QUESTION_DISCONNECTED
-from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.models import (
+    AskRow, FactoryEventRow, FactoryProjectLinearTeam, FactorySessionRow, FactoryWorkItemRow,
+)
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.models.project import Project
 from tests.factory import test_factory_mcp as mcp
 from tests.factory.draft_pr_world import RECORDED
 from tests.factory.test_codex_permission_asks import recorded_calls
@@ -105,6 +110,27 @@ async def test_one_card_answers_the_hook_and_the_call_consumes_its_exact_draft(
         assert output["message"] == "ask_denied"
         assert not provider.created
     assert [ask.ask_id for ask in asks(scope) if ask.linear_write] == [row.ask_id]
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+@pytest.mark.parametrize("accounts,refusal", [([], LINEAR_CONNECTION_MISSING), (["team"], LINEAR_TEAM_MISSING)])
+async def test_a_hook_without_linear_setup_denies_with_its_steps_and_opens_no_card(
+    caller, factory_work_item_project, provider, monkeypatch, harness, accounts, refusal,
+):
+    client, scope, sid = await _launch(caller, factory_work_item_project, harness)
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        project = db.get(Project, UUID(scope.project_id))
+        project.code_connections = [{"provider": "linear", "name": name} for name in accounts]
+        db.delete(db.get(FactoryProjectLinearTeam, project.id))
+    monkeypatch.setattr(linear_provider, "LinearProvider",
+                        lambda **_: pytest.fail("A hook without Linear setup opened the provider"))
+    before = [row.ask_id for row in asks(scope)]
+    reply = await _native(client, scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
+    decision = reply["hookSpecificOutput"]["decision"]
+    assert (decision["behavior"], decision["message"]) == ("deny", refusal)
+    assert [row.ask_id for row in asks(scope)] == before
+    assert not provider.created
 
 
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
