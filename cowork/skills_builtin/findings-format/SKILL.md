@@ -1,14 +1,16 @@
 ---
 name: findings-format
-description: Use in every Cowork Factory session. Before the turn that answers your start line ends, save your findings as a Library page with library_write, kind findings. Sets the page's sections, the user's open questions under Needs your word, and answers to the user's notes under Replies to your notes.
+description: Use for Cowork Factory findings. Plan submits its ticket draft for sign-off. Other agents save their findings as a Library page with library_write, kind findings. Sets the page's sections, the user's open questions under Needs your word, and answers to the user's notes under Replies to your notes.
 metadata:
-  version: "5"
+  version: "6"
   cowork.builtin: "findings-format"
 ---
 
 # Save your findings
 
-Before ending the turn that answers your start line, write your report to the Library with `library_write`. Use kind `findings` and a short, specific title. Cowork records the writer, work item, and project from your session.
+Plan's report is its ticket draft, which its sign-off shows. Plan writes a findings page only for its replies to the user's notes, as the last part says.
+
+Every other agent writes its report to the Library with `library_write` before ending the turn that answers its start line. Use kind `findings` and a short, specific title. Cowork records the writer, work item, and project from your session.
 
 ## The page
 

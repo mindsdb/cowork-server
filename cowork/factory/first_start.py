@@ -140,7 +140,12 @@ def update_page_instruction(page_id: str) -> str:
 
 def _first_start_line(*, item: WorkItem, agent: FirstAgent, harness: StartHarness, update_page_id: str | None) -> str:
     # A Start that names a Library page has its agent update that page, not write a new one.
-    then = update_page_instruction(update_page_id) if update_page_id else "save your findings with library_write."
+    if update_page_id:
+        then = update_page_instruction(update_page_id)
+    elif agent == "start_work":
+        then = "prepare the ticket draft."
+    else:
+        then = "save your findings with library_write."
     skills = skills_instruction(item.work_kind, agent, harness=harness)
     read = f"Read it with work_item_get for {item.id}" + (f", {skills}" if skills else "")
     short_id = short_work_item_id(work_item_id=item.id)

@@ -63,7 +63,7 @@ from tests.factory.test_coordinator import _row, _set_state
 TOOL_FIELDS = {
     "session_get": {"name"},
     "session_list": set(),
-    "work_item_get": {"work_item_id"},
+    "work_item_get": {"work_item_id", "cursor"},
     # The four recommended_ fields are the picks an agent suggests for the next agent; the mode is not an agent's
     # to suggest, so no field names it.
     "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness",
@@ -445,13 +445,16 @@ async def test_work_item_reads_follow_membership_and_the_coordinators_project(
 
     member = credential("member", work_item_id=item.id)
     coordinator = credential("coord", flow_agent="coordinator", work_item_id=None)
+    # work_item_get hands the description over as the tray hands text to an agent, so its CR LF reads as a line feed.
+    # The whole description fits one answer, so next is null.
+    shown = " Find the login flake $(id) \"quoted\" 'single'\n" + source.url + "\n"
     expected = {
         "id": item.id, "item_type": "work_item", "title": item.title, "state": "draft", "flow_step": "start_work",
-        "agent_step": None, "work_kind": "tests", "mode": "manual", "note": {"version": 1, "markdown": original},
+        "agent_step": None, "work_kind": "tests", "mode": "manual", "note": {"version": 1, "markdown": shown},
         "gates": {"start_work": "ask_me", "build": "ask_me", "review": "ask_me"},
         "sources": [source.model_dump()], "branch": None, "parts": [], "prs": [],
         "repositories": [{"resource_id": "remote", "repo": "example/repository", "base_branch": "staging"}],
-        "combined_from": [], "suggestion": None,
+        "combined_from": [], "suggestion": None, "next": None,
     }
     assert await read(member, item.id) == (False, expected)
     # The coordinator also reads each kind's row, which its suggestion leaves out where it matches, and the model menu,

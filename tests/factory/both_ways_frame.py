@@ -6,7 +6,7 @@ here, never written into the fixture. Each substitution first asserts that the b
 
 import json
 
-from cowork.factory.launch_frame import SIGN_OFF_STOP_TEXT
+from cowork.factory.launch_frame import SIGN_OFF_STOP_TEXT, note_append_text
 
 #: Review's and PR review's sign-off stop as the base's frame wrote it, before Sign off sent its agent a line.
 BASE_SIGN_OFF_STOP_TEXT = (
@@ -44,33 +44,51 @@ def with_head_sign_off_and_ticket(fixture: str) -> str:
     return fixture
 
 
-#: The two places a frame names the work item note's append, each as the base's frame wrote it while the sidecar
-#: served no ``work_item_note_append``, and then as the head's frame writes it now that every work item's agent gets
-#: the tool: a sentence that sends conclusions and evidence to the note, and the note as a skill's status line.
-NOTE_APPEND_WORDS = (
-    (
-        "of investigation within each approved step. Report each step you reach",
-        "of investigation within each approved step. Append your conclusions and evidence with "
-        "`work_item_note_append`. Report each step you reach",
-    ),
-    ("a status line is a `step_done` progress report,", "a status line is `work_item_note_append`,"),
-)
+#: The words of the base's frame that the head's frame puts its one sentence on the work item note's append between,
+#: as the base wrote them while the sidecar served no ``work_item_note_append``.
+NOTE_APPEND_BETWEEN = ("of investigation within each approved step.", " Report each step you reach")
+#: Claude Code's plan mode line, as the base's frame wrote it and as the head's frame writes it now that it names
+#: appends beside step reports and saves.
+PLAN_MODE_WORDS = ("make your step reports and saves after", "make your step reports, saves and appends after")
 #: The start of a frame's line that reads the work item, which a launch's text holds only when it holds a frame.
 FRAME_LINE = "Read the work item, its description and its gates"
 
 
 def with_head_note_append(text: str, *, agent: str) -> str:
-    """``text``, a launch's text from a base, with each mention of the note's append as the head's frame writes it
-    for ``agent``. A text that holds no frame, such as a Codex tab's, stays as it is. So does Start work's frame:
-    Start work's draft enters the description only at the person's Sign off, so the head's frame names no append
-    there and keeps the base's words."""
+    """``text``, a launch's text from a base, with the note's append as the head's frame writes it for ``agent``:
+    its one sentence on a few lines of what changed, before the agent's sign-off or, for Answer, which has none,
+    before its hand-off (``note_append_text``), and Claude Code's plan mode line, which names appends. A text that
+    holds no frame, such as a Codex tab's, stays as it is. Start work's draft enters the description only at the
+    person's Sign off, so the head's Start work frame gains no sentence on the append, and only its plan mode line
+    changes. A skill's status line stays a progress report, as the base's frame wrote it."""
     if FRAME_LINE not in text:
         return text
-    for base, head in NOTE_APPEND_WORDS:
-        assert text.count(base) == 1, f"the base's frame no longer holds the words this substitution replaces: {base}"
-        if agent != "start_work":
-            text = text.replace(base, head)
-    return text
+    before, after = NOTE_APPEND_BETWEEN
+    base = before + after
+    assert text.count(base) == 1, f"the base's frame no longer holds the words this substitution replaces: {base}"
+    if agent != "start_work":
+        text = text.replace(base, f"{before} {note_append_text(signs_off=agent != 'answer')}{after}")
+    plan_base, plan_head = PLAN_MODE_WORDS
+    assert text.count(plan_base) <= 1, f"the base's frame holds the plan mode line more than once: {plan_base}"
+    return text.replace(plan_base, plan_head)
+
+
+#: What Start work's hand-off summary carries, as the base's frame wrote it and as the head's frame writes it now that
+#: its hand-off remarks go on its resume card and its draft alone becomes the ticket.
+PLAN_HAND_OFF_WORDS = (
+    "The summary carries the draft and what remains. Never start the next agent yourself.",
+    ("The summary carries the ticket draft only. Never start the next agent yourself.\n"
+     "Your ticket draft is your report. Submit it only for sign-off, without a separate findings page."),
+)
+
+
+def with_head_plan_hand_off(fixture: str) -> str:
+    """``fixture``, a base's JSON, with Start work's hand-off summary in the words the head's frame writes."""
+    base, head = (_json_text(words) for words in PLAN_HAND_OFF_WORDS)
+    assert base in fixture, "the base no longer holds Start work's hand-off summary this substitution replaces"
+    return fixture.replace(base, head)
+
+
 #: The names the head gives the first agent, the sign-off stop and an approval, as (base words, head
 #: words). The base called the first agent Start work, the sign-off stop Your sign-off and an approval a go.
 HEAD_NAMES: tuple[tuple[str, str], ...] = (

@@ -198,8 +198,8 @@ def _plan_opening(*, ask: Ask) -> bool:
 
 
 #: The hand-offs of Start work whose ask shows its draft as the summary: the sign-off the draft is submitted for,
-#: and the next-agent or final ask Cowork opens with that draft once the person answers the sign-off.
-_START_DRAFT_HANDOFFS = frozenset({"sign_off", "next", "final"})
+#: and the next agent's ask Cowork opens with that draft once the person answers the sign-off.
+_START_DRAFT_HANDOFFS = frozenset({"sign_off", "next"})
 
 
 def shows_start_draft(*, ask: Ask) -> bool:
