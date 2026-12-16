@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Literal
 from uuid import UUID
 
 from sqlmodel import Session, col, delete, func, select
@@ -34,6 +33,7 @@ from cowork.factory.work_item_contracts import (
     SavedPrompt,
     WorkItem,
     WorkItemCreate,
+    WorkItemMode,
     WorkItemPatch,
     WorkItemRepository,
     WorkItemState,
@@ -210,7 +210,7 @@ def _add_repositories(
 def create_work_item_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, require_checkout: bool = False,
     branch: str | None = None, item_type: ItemType = "work_item", flow_step: FlowAgent | None = "start_work",
-    origin: Origin | None = None, mode: Literal["manual", "auto"] = "manual",
+    origin: Origin | None = None, mode: WorkItemMode = "manual",
 ) -> WorkItem:
     """``branch`` names an existing branch the work item takes at its first writer's start, as Fix my PR's PR head.
     A Fix my PR item needs it, and its kind is fixed from the start. A to-do is a Draft with no flow step, which
@@ -247,7 +247,7 @@ def create_work_item_in_transaction(
 
 def start_todo_in_transaction(
     *, session: Session, owner_user_id: str, work_item_id: str, project_id: str, item: WorkItemCreate,
-    require_checkout: bool = False, branch: str | None = None, mode: Literal["manual", "auto"] = "manual",
+    require_checkout: bool = False, branch: str | None = None, mode: WorkItemMode = "manual",
 ) -> WorkItem:
     """Make the owner's Draft to-do in ``project_id`` the work item ``item`` describes, in place: the kind of work,
     the repositories, the branch and the mode a new work item takes, and Start work as its flow step. The to-do keeps

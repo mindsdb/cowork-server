@@ -951,13 +951,15 @@ def test_the_relaunch_bodies():
         "plugin_skills_next", "tab_open", "ports", "sideload_locked", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
-    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go.
-    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go, and the go
+    # line it leaves untyped on the person's own sign-in.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go", "untyped_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
     assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
+    assert contract.ClaudeRelaunchAnswer.model_fields["untyped_plan_go"].annotation == str | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,

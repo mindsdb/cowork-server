@@ -4,7 +4,7 @@ import logging
 import re
 from collections.abc import Sequence
 from functools import cached_property
-from typing import Literal, get_args
+from typing import get_args
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -20,8 +20,8 @@ from cowork.factory.contract import MODEL_ID_PATTERN, ClaudeStartEffort, CodexEf
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, StartPrefill
 from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
-from cowork.factory.work_item_contracts import WorkKind
-from cowork.factory.work_settings import WorkItemMode, work_settings_in_transaction
+from cowork.factory.work_item_contracts import WorkItemMode, WorkKind
+from cowork.factory.work_settings import work_settings_in_transaction
 from cowork.factory.write_path import write_transaction
 from cowork.services.projects import ProjectService
 from cowork.services.providers import cached_minds_models
@@ -141,7 +141,7 @@ def list_kind_of_work(
 
 def starting_mode(
     *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind | None,
-) -> Literal["manual", "auto"]:
+) -> WorkItemMode:
     """The mode a new work item starts in: its kind's row's, the project's row over the user's. A work item with no
     kind, or a kind whose row the user removed, starts in the person's mode for new work items."""
     rows = [] if work_kind is None else list_kind_of_work(

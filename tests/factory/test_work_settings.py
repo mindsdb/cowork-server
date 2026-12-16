@@ -7,8 +7,10 @@ from sqlmodel import SQLModel
 from cowork import app_secret
 from cowork.db import session as db_session
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH as PATH
+from cowork.factory.work_settings import NEW_WORK_ITEM_MODE_SETTING
 from cowork.models.setting import Setting
 from cowork.server import create_app
+from cowork.services.settings import SettingService
 from tests._launch_handoff import PROOF
 from tests.factory.test_branch_prefix import client  # noqa: F401 - the settings store's HTTP fixture.
 
@@ -58,6 +60,28 @@ def test_setting_them_takes_the_windows_proof(client, factory_home):
 def test_a_bad_body_is_refused_and_stores_nothing(client, factory_home, body):
     assert client.put(PATH, headers=WINDOW, json=body).status_code == 422
     assert stored(factory_home) == {}
+
+
+class _ModeWriteFailed(Exception):
+    """The store failed to write the mode's row."""
+
+
+def test_a_write_that_fails_on_one_setting_stores_neither(client, factory_home, monkeypatch):
+    """Both rows commit together, so a store that fails to write "Mode for new work items" leaves "Suggest each
+    agent's picks" as it was too."""
+    write_row = SettingService._write_row
+
+    def failing(self, key: str, store_val: str) -> None:
+        if key == NEW_WORK_ITEM_MODE_SETTING:
+            raise _ModeWriteFailed
+        write_row(self, key, store_val)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SettingService, "_write_row", failing)
+        with pytest.raises(_ModeWriteFailed):
+            client.put(PATH, headers=WINDOW, json={"suggest_picks": False, "new_work_item_mode": "auto"})
+    assert stored(factory_home) == {}
+    assert client.get(PATH).json() == DEFAULTS
 
 
 def _restarted(client: TestClient) -> TestClient:

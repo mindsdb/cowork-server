@@ -13,10 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, m
 
 from cowork.factory.ask_answers import PlanAnswer, QuestionAnswer
 from cowork.factory.ask_records import AskOption, AskQuestion
-
-#: The modes Approve plan sets. Claude Code ignores a ``setMode`` of ``bypassPermissions`` unless the launch
-#: allowed it, and ``plan`` would keep the agent planning, so only these two are ever sent.
-GoMode = Literal["default", "acceptEdits"]
+from cowork.factory.contract import GoMode
 
 #: What Keep planning tells the agent when the person added no input.
 KEEP_PLANNING = "Keep planning: the user did not approve this plan."

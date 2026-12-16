@@ -209,8 +209,9 @@ async def answer_ask(
             broker = get_ask_broker(db_uri=db_uri)
             ask = await asyncio.to_thread(broker.answer, ask_id=target, body=body, owner_for_mcp=partial(start_owner, request=request))
             continue_line = False
-            # The broker took the body as a plan's approval, so its ``restart`` is the rows it held the agent for.
-            restart = ask.kind == "plan_review" and isinstance(body, dict) and body.get("restart") is not None
+            # The broker took the body of a plan's answer as a ``PlanAnswer`` (``ask_answers.validate_answer``), so
+            # its ``restart`` is the rows it held the agent for.
+            restart = ask.kind == "plan_review" and PlanAnswer.model_validate(body).restart is not None
     except AskError as error:
         return JSONResponse(error.body, status_code=error.status_code)
     return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=continue_line,

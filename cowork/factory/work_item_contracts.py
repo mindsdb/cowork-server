@@ -146,6 +146,9 @@ class SavedPrompt(WorkItemFields):
 
 #: A to-do is the person's own note of work: a Draft no agent works on until Start makes it a work item.
 ItemType = Literal["work_item", "todo"]
+#: A work item's mode: Manual waits on the person for every ask, and Auto answers what it may
+#: (``cowork.factory.auto_mode``).
+WorkItemMode = Literal["manual", "auto"]
 
 
 class WorkItem(WorkItemFields):
@@ -173,7 +176,7 @@ class WorkItem(WorkItemFields):
     priority: Priority = 0
     due: CalendarDate | None = None
     notes_page_id: str | None = None
-    mode: Literal["manual", "auto"] = "manual"
+    mode: WorkItemMode = "manual"
     prompts: list[SavedPrompt] = Field(default_factory=list)
     combined_into: str | None = None
     combined_from: list[str] = Field(default_factory=list)
@@ -341,7 +344,7 @@ class WorkItemPatch(WorkItemFields):
     due: CalendarDate | None = None
     #: The switch on the work item's page: Manual or Auto from the agent's next ask on. Auto answers only an ask
     #: that opens after the switch (``cowork.factory.auto_mode``).
-    mode: Literal["manual", "auto"] | None = None
+    mode: WorkItemMode | None = None
 
     @field_validator("title", "repositories", "priority", "mode", mode="before")
     @classmethod

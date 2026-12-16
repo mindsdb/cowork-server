@@ -13,7 +13,7 @@ from cowork.factory.contract import (
 from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission
-from cowork.factory.work_item_contracts import FlowAgent, WorkItemRepository, WorkKind
+from cowork.factory.work_item_contracts import FlowAgent, WorkItemMode, WorkItemRepository, WorkKind
 from cowork.harnesses.memory.registry import StandardSlot
 
 Harness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
@@ -126,14 +126,18 @@ class Proposal(BaseModel):
     working_folder: str
     recommendation: str | None = None
     checks: list[str] = Field(default_factory=list)
-    #: The proposer's suggested picks, stored with the proposal. No card shows
-    #: them yet, and the card opens on ``harness``, ``model`` and ``effort``,
-    #: never on these.
+    #: The proposer's suggested picks, stored with the proposal. An agent's
+    #: hand-off stores its suggestion in ``recommended_harness`` through
+    #: ``recommended_ultracode``, with ``suggested_by``: the card shows it, the
+    #: proposal opens on it, and the launch records it as its recommendation
+    #: (``launches._recommended``). A coordinator's ``session_propose`` stores
+    #: these with no ``suggested_by``, so no card shows them and no launch
+    #: records them.
     recommended_harness: Harness | None = None
     recommended_model: ModelId | None = None
     recommended_effort: ClaudeStartEffort | CodexEffort | None = None
     recommended_ultracode: bool | None = None
-    recommended_mode: Literal["manual", "auto"] | None = None
+    recommended_mode: WorkItemMode | None = None
     parts_requested: int | None = Field(default=None, ge=1)
     part_label: str | None = None
     #: The coordinator session whose ``session_propose`` opened the ask, and
@@ -547,7 +551,7 @@ class OpenAsk(Ask):
     #: Whether the project's hosted Claude settings skip asks. None if unreadable or unrelated to this ask.
     claude_mindshub_skips_asks: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A next-agent ask only: how Anton's write approval holds an Anton agent's writes for the person
-    #: (``anton_harness.settings.anton_write_approval``). Auto starts an Anton writer only while it holds every
+    #: (``anton_harness.settings.anton_write_approval``). Auto starts any Anton agent only while it holds every
     #: write. None if unreadable or unrelated to this ask.
     anton_write_approval: AntonWriteApproval | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A Claude Code writer's own open plan ask only: its Effort and Ultracode rows.

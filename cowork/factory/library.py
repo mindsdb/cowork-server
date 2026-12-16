@@ -4,6 +4,7 @@ import errno
 import hashlib
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -988,16 +989,33 @@ def _auto_log_page(*, session: Session, owner_user_id: str, work_item_id: str) -
     ).order_by(col(LibraryPageRow.created_at), LibraryPageRow.page_id)).first()
 
 
+def _code_span(*, value: str) -> str:
+    """``value``, one line, as a CommonMark code span, whose text the page shows as written: no emphasis, link,
+    autolink or HTML inside it reads as Markdown. Its fence is one backtick longer than the longest run of
+    backticks in ``value``, so no run inside closes it, and a value that starts or ends with a backtick is padded
+    with a space on each side, which the span drops. An empty value is no span."""
+    if not value:
+        return ""
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", value)), default=0) + 1)
+    pad = " " if value.startswith("`") or value.endswith("`") else ""
+    return f"{fence}{pad}{value}{pad}{fence}"
+
+
 def auto_log_value(*, text: str, markdown: bool) -> str:
     """What an agent or the user wrote, such as a question, as it goes into a line of an Auto decision log: on
     one line with hidden characters dropped (``one_line_summary``), within ``AUTO_LOG_VALUE_MAX_CHARS`` code
-    points. With ``markdown`` it goes on the page, so the punctuation Markdown reads is kept literal
-    (``inline_text``) and the page shows the words as text. Without, it goes into the version's summary, which
-    the window shows as text already."""
+    points. With ``markdown`` it goes on the page as a code span (``_code_span``), so the page shows the words as
+    written, and a link, a URL or an email address in them is no link. Without, it goes into the version's
+    summary, which the window shows as text already."""
     value = one_line_summary(text=text) or ""
     if len(value) > AUTO_LOG_VALUE_MAX_CHARS:
         value = value[:AUTO_LOG_VALUE_MAX_CHARS - 1] + "…"
-    return inline_text(value) if markdown else value
+    return _code_span(value=value) if markdown else value
+
+
+def _auto_log_heading(*, title: str) -> str:
+    """The first line of an Auto decision log named ``title``: the title as one line of text."""
+    return f"# {inline_text(one_line_summary(text=title) or '')}"
 
 
 def append_auto_decision(
@@ -1006,9 +1024,11 @@ def append_auto_decision(
 ) -> str:
     """Add one dated line to the work item's Auto decision log, newest first, in the caller's write, and answer
     the page's id. The first decision makes the page: a Findings page with no writer, named ``title``, which
-    never holds a "Needs your word" section. Each line is one version by Auto, whose summary is ``summary``,
-    the line as text. The page waits behind its pending marker until the caller publishes it once the write
-    commits (``publish_pending_page``).
+    never holds a "Needs your word" section. A later line under another ``title``, after the work item was
+    renamed, renames the page, and its heading too while the heading is the one the log wrote. Each line is one
+    version by Auto, whose summary is ``summary``, the line as text, stamped with ``at`` in the local time the
+    project's Log dates its entries in. The page waits behind its pending marker until the caller publishes it
+    once the write commits (``publish_pending_page``).
 
     ``line`` is Markdown: the caller passes each thing an agent or the user wrote through ``auto_log_value``.
     The line and the title each go onto the page as one line, and the entries go under ``AUTO_LOG_INTRO``, a
@@ -1020,12 +1040,18 @@ def append_auto_decision(
     if page is None:
         page = _new_page(owner_user_id=owner_user_id, project_id=project_id, work_item_id=work_item_id,
                          title=title, kind="findings", at=at)
-        base, head = None, f"# {inline_text(one_line_summary(text=title) or '')}\n\n{AUTO_LOG_INTRO}\n"
+        base, head = None, f"{_auto_log_heading(title=title)}\n\n{AUTO_LOG_INTRO}\n"
     else:
         _keep_outside_edit_before_save(session=session, page=page, at=at)
         base, head = page.head_version, _markdown(body=_head_body(session=session, page=page))
+        if page.title != title:
+            # The work item was renamed since the log's last line. A heading someone edited stays as they wrote it.
+            heading, newline, rest = head.partition("\n")
+            if heading == _auto_log_heading(title=page.title):
+                head = _auto_log_heading(title=title) + newline + rest
+            page.title = title
     markdown = _with_log_entry(
-        body=head, entry=" ".join(line.split()), stamp=f"{at.strftime('%Y-%m-%d %H:%M')} UTC", under=AUTO_LOG_INTRO,
+        body=head, entry=" ".join(line.split()), stamp=at.astimezone().strftime("%Y-%m-%d %H:%M"), under=AUTO_LOG_INTRO,
     )
     _save_version(session=session, page=page, body=_body_bytes(markdown=markdown), actor=PageActor(kind="auto", id=None),
                   base_version=base, at=at, summary=" ".join(summary.split()))

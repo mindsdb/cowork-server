@@ -7,23 +7,21 @@ the picks the agent that hands off suggests, and a plan ask on the effort and Ul
 "Mode for new work items" is Manual until the person picks Auto. A work item started with no kind of work starts
 in it (``cowork.factory.kind_of_work.starting_mode``).
 
-Both are set only from the window (``cowork.factory.work_settings_routes``), so an agent that holds the bearer
-token can turn neither on.
+Each is set only from the window: the Work routes (``cowork.factory.work_settings_routes``) and the settings
+routes that write any user setting (``cowork.api.v1.endpoints.settings``) both take the window's proof, so an
+agent that holds the bearer token can turn neither on.
 """
-
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 from sqlmodel import Session
 
 from cowork.common.settings.user_settings import UserSettings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory.work_item_contracts import WorkItemMode
 from cowork.services.settings import unit_setting_service
 
 SUGGEST_PICKS_SETTING = "factory_suggest_picks"
 NEW_WORK_ITEM_MODE_SETTING = "factory_new_work_item_mode"
-
-WorkItemMode = Literal["manual", "auto"]
 
 
 class FactoryWorkSettings(BaseModel):
@@ -48,9 +46,11 @@ def read_work_settings(session: ScopedSession) -> FactoryWorkSettings:
 
 
 def write_work_settings(session: ScopedSession, *, settings: FactoryWorkSettings) -> FactoryWorkSettings:
-    service = unit_setting_service(session)
-    service.upsert_setting(SUGGEST_PICKS_SETTING, str(settings.suggest_picks))
-    service.upsert_setting(NEW_WORK_ITEM_MODE_SETTING, settings.new_work_item_mode)
+    """Write both settings in one commit (``SettingService.save_all``), so a write that fails leaves both as they
+    were."""
+    unit_setting_service(session).save_all({
+        SUGGEST_PICKS_SETTING: str(settings.suggest_picks), NEW_WORK_ITEM_MODE_SETTING: settings.new_work_item_mode,
+    })
     return read_work_settings(session)
 
 

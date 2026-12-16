@@ -7,8 +7,8 @@ name (``AutoCell.prefill``, the kind's row the ask opens on, or None for the shi
 item's mode (``Mode``), a setting Auto reads (``Setting``), and one change to an ask Auto answers (``Variant``): a
 wrong answer marked ``by_auto``, or a history of the asker or the item. Each cell
 runs on two fresh copies of its starting state. On the first, the click's answer goes through its route with no
-``by_auto``. On the second, the cell reads whether the snapshot offers an Auto answer (``OpenAsk.auto``, none where
-the attribute doesn't exist), sends the Auto answer for the ask's kind through the same route marked
+``by_auto``. On the second, the cell reads whether the snapshot offers an Auto answer (``OpenAsk.auto``), sends
+the Auto answer for the ask's kind through the same route marked
 ``by_auto: true``, and reads the lines of the work item's Auto decision log. Its outcome (``AutoOutcome``) holds each
 send's status and refusal; the ask's state, decision, ``go_by``, ``answered_in`` and whether its answer went out
 after it; the decision a Claude Code hook gave the agent; whether the snapshot served the card; the go the send
@@ -21,12 +21,13 @@ The openers, and what each cell runs through:
   ``sign_off_opens_build``: Start work's sign-off, signed off by a click, opens Answer's or Build's ask; Build's
   Start, the click's and Auto's, goes through the branch route (``POST /work-items/{id}/branch``), since a first
   Build start makes its branch there. ``ended``: Start work's session ends with no hand-off (``session.ended``).
-  ``run_again``: that ended card's Run again, by a click, opens Start work's ask again. ``send_back``: Start work's
-  draft sent back by a click. ``page_next``: the work item page's gate route opens Review's ask for Build.
+  ``ended_start``: Build's session ends the same way, and its ended card takes a Start, which opens Review's ask.
+  ``run_again``: Start work's ended card's Run again, by a click, opens Start work's ask again. ``send_back``: Start
+  work's draft sent back by a click. ``page_next``: the work item page's gate route opens Review's ask for Build.
   ``coordinator_proposal``: a coordinator on Claude · MindsHub calls ``propose_agent`` of Start work on a draft
   already in the cell's mode. ``reopened_start``: Review's ask opened again once the Start a click recorded failed
   to spawn (``reopen_launch_ask``, as a hosted tab's failed spawn calls it). ``auto_sign_off_opens_review``: the ask
-  Build's Sign off opens, where Auto signed Build off (a click at the base). ``routed_proposal``: Build's hand-off to
+  Build's Sign off opens, where Auto signed Build off, else a click. ``routed_proposal``: Build's hand-off to
   Review answered from a coordinator's proposal of Review, so its Start names that proposal.
 - Your sign-off: each of Start work, Build, Debug, Review and PR review opens its own with ``step_done``, and
   ``page_sign_off`` is one the page's gate route opened for Build, which Build's report then fills.
@@ -82,15 +83,19 @@ Pruned combinations, and why:
   an Anton card on Anton. A coordinator's proposal and its lifecycle cards have no asking agent's path that Auto
   reads (``AutoCell.asker`` None). A page question's writer runs on Claude · MindsHub. The PR review openers, the
   hosted plans and the routed proposal run on Claude · MindsHub alone.
-- Anton runs as the next agent in the targeted cells alone (``_anton_cells``): Review, a writer, under each member
-  of Anton's write approval and on the person's own key, and Answer, which writes no code. The base's Start takes
-  no Anton (``StartHarness``), so its click is refused there, the one click the head answers otherwise. An ended
-  card and every ask that isn't a next-agent ask have no next agent's path.
+- Anton runs as the next agent in the targeted cells alone (``_anton_cells``). On the person's own Anton picks,
+  Review, a writer, runs under ``anton_write_all``, ``anton_write_own``, ``anton_write_off``,
+  ``anton_write_unreadable`` and ``anton_own_key``, and Answer, which writes no code, under ``none``,
+  ``anton_write_all``, ``anton_write_off`` and ``anton_own_key``. Each of the two also runs moved onto Anton by a
+  suggestion from the person's own picks on Claude · MindsHub or on Codex · MindsHub, under ``anton_write_all``,
+  ``anton_write_off``, ``anton_write_unreadable`` and ``anton_own_key``. An ended card and every ask that isn't a
+  next-agent ask have no next agent's path.
 - The coordinator's lifecycle cards belong to no work item, so they have no mode: they run in Manual alone.
 - The person's own picks name the same path as the next agent's proposal, but in the cells where a suggestion moves
   the next agent off them: every pair of two different paths, in Auto, from an agent on Claude · MindsHub, on the
   two openers whose ask a suggestion reaches (a hand-off, and the Sign off of Start work's draft).
 - ``reopened_start`` runs from Claude · MindsHub alone, since ``hand_off_review`` crosses every asking path.
+  ``ended_start`` runs from Claude · MindsHub in Auto alone, since ``ended`` crosses every asking path and mode.
 - A setting runs in Auto alone, and only where it applies: the hosted Claude setting on a next-agent ask that would
   start Claude · MindsHub; the Codex engine Project mode on one that would start Review, Build or Answer on the
   engine, and on a Codex · MindsHub writer's plan. The second member of each family (``dontAsk``, ``disableAutoMode``,
@@ -98,44 +103,58 @@ Pruned combinations, and why:
   on the asks Start work's Sign off opens too. The Anton family runs on the Anton cells.
 - A variant runs on one ask of each kind Auto answers, from Claude · MindsHub, in Auto (``_targeted``). A
   relaunch withdraws its agent's dialogs and questions, so ``relaunched_own`` runs on a sign-off and a hand-off.
-  ``auto_manual_auto`` runs on those asks too.
+  ``auto_manual_auto`` runs on those asks too. ``behind_older_ask`` and ``asked_again_after_restart`` run on
+  ``ask_user``'s question, the one ask the harness queues behind its agent's older ask and asks again after a
+  restart, and ``edited_while_waiting`` on Build's hand-off to Review. ``asked_again_after_restart`` runs in
+  ``auto_after`` too, where the question was open when the person switched to Auto.
 
-Starting states no base route reaches are written to the store at both commits:
+The cells set up their starting states the same way at both commits:
 
 - Each asking agent joins its work item with ``start_work_item`` and the launcher's ``session.launching`` event,
   on its path, as both_ways_sign_off.py plants it. A Codex · MindsHub writer's plan needs its go, so the cell
   records one on a stored hand-off ask, in the engine mode its Project showed.
 - The desktop holds the person's MindsHub sign-in for every cell (``runtime_credential``), so Anton's turns call
   MindsHub. ``anton_own_key`` saves the person's own Anthropic key in Settings for the cell, and the Anton write
-  approval settings set the server's environment (``ANTON_WRITE_APPROVALS``).
-- The mode is written with ``work_items._change``, the write the head's PATCH makes, so it records the same
-  ``work_item.changed`` event at both commits. The base's PATCH takes no mode.
+  approval settings set the server's environment (``ANTON_WRITE_APPROVALS``). Anton's settings read no .env file,
+  so ``none`` reads Anton's own default on any machine.
+- The mode is written with ``work_items._change``, the write the work item's PATCH makes, so it records the same
+  ``work_item.changed`` event.
 - The person's own picks are saved through the kind-of-work route (``PUT /kind-of-work/{kind}``) before the cell
-  and removed after it. The next agent's path is written into the ask's proposal once it opened, as a suggestion
-  leaves it: the base's ``step_done`` takes no suggestion.
+  and removed after it. The next agent's picks (``START_PICKS``) are written into the ask's proposal once it
+  opened, as the person's own picks or the agent's suggestion leave them. A suggestion onto Anton is left as
+  ``step_done`` opened it, on ``START_PICKS["anton"]`` from either of the person's picks it moves off, so a
+  suggestion that doesn't reach the card shows as a start on those picks.
 - A hosted Build registers its tab through the desktop route (``test_hosted_tab_relaunch.spawned``), on a launch
-  at high effort. Build's second plan follows a first whose approval the hook held for a restart. The base's answer
-  takes no restart, so the cell closes the first plan as the hook closes a held approval: answered, with ``held``
-  and its restart on the hook mark.
+  at high effort. Build's second plan follows a first whose approval the hook held for a restart. The cell closes
+  the first plan as the hook closes a held approval: answered, with ``held`` and its restart on the hook mark.
 - An earlier agent is the asker once a later go of the same agent joins the work item
   (``launch_work_item_in_transaction``) with its own launch and the go a click recorded for it. A relaunch onto the person's sign-in is a newer
   ``session.launching`` of the same session.
-- ``ask_user`` takes no ``suggested`` at the base, so the base's call leaves it out, and a secret question is the
-  suggested one with ``secret`` written on its row: ``ask_user`` opens none, and an engine question that is secret
-  answers only in its chat.
+- A secret question is the suggested one with ``secret`` written on its row: ``ask_user`` opens none, and an
+  engine question that is secret answers only in its chat.
 - The hosted Claude setting is a file in the Cowork home, and the Project mode its Code settings
   (``both_ways_engine.set_project_mode``).
+- The person's change of the work item's repositories while its next-agent ask waits is the call the work item's
+  PATCH makes, ``reopen_launch_ask`` with ``repositories_changed``. The route needs a repository in the project,
+  which would hold every other agent's Start in the group until its worktree exists.
+- Cowork's restart is the ask broker's startup recovery (``AskBroker.recover``), which withdraws the open question,
+  and the agent's retry is the same ``ask_user`` call again with ``retry``.
 
-The module imports only what 8b6d0611e had. test_auto_both_ways.py runs it at the head against the fixture
-fixtures/auto_both_ways_8b6d0611e.json, which the same module captured in an export of 8b6d0611e: run there as a test
-file with AUTO_BOTH_WAYS_CAPTURE naming the fixture's path and AUTO_BOTH_WAYS_COMMIT the full commit,
-``test_capture_outcomes`` runs every group of cells and writes the fixture once all of them ran.
+The module imports only what the base it measures against has: the merge base, 3b51a4cf4, whose code already holds
+Auto. test_auto_both_ways.py runs it at the head against the fixture ``fixture_name`` gives that commit, which the
+same module captured in a worktree of the commit with this module copied in. Run there as a test file with
+AUTO_BOTH_WAYS_CAPTURE naming the folder the fixture goes in and AUTO_BOTH_WAYS_COMMIT the full commit,
+``test_capture_outcomes`` runs every group of cells and writes the fixture once all of them ran. Before its first
+cell the capture checks that the folder exists, and it checks that the tree it runs in holds exactly that commit's
+code (``tree_mismatches``) before its first cell and again before it writes, so a fixture never names a commit
+whose code it didn't measure.
 """
 
 import contextlib
-import inspect
+import hashlib
 import json
 import os
+import re
 import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -151,6 +170,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlmodel import Session, select
 
 import cowork
+from anton.config.settings import AntonSettings
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.contracts import PermissionMode
 from cowork.coding.project_models import RepositoryResource
@@ -168,8 +188,8 @@ from cowork.factory import (
 from cowork.factory.anton_asks import open_anton_ask
 from cowork.factory.anton_capture import AntonAskUser
 from cowork.factory.anton_event_map import AntonScope
-from cowork.factory.ask_broker import reopen_launch_ask
-from cowork.factory.ask_records import AskKind, AskQuestion, ProposedPart, harness_offers
+from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
+from cowork.factory.ask_records import AskKind, ProposedPart
 from cowork.factory.claude_permission_asks import ClaudePermissions
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_LIFECYCLE_PATH,
@@ -221,8 +241,9 @@ from tests.factory.test_worktrees import make_repository
 api = test_start_box.api
 
 Opener = Literal[
-    "hand_off_review", "sign_off_opens_answer", "sign_off_opens_build", "ended", "run_again", "send_back",
-    "page_next", "coordinator_proposal", "reopened_start", "auto_sign_off_opens_review", "routed_proposal",
+    "hand_off_review", "sign_off_opens_answer", "sign_off_opens_build", "ended", "ended_start", "run_again",
+    "send_back", "page_next", "coordinator_proposal", "reopened_start", "auto_sign_off_opens_review",
+    "routed_proposal",
     "start_work_sign_off", "build_sign_off", "debug_sign_off", "review_sign_off", "page_sign_off",
     "pr_review_sign_off",
     "claude_plan_hook", "review_plan_hook", "debug_plan_hook", "start_work_plan_hook", "answer_plan_hook",
@@ -253,8 +274,10 @@ CROSSED_MODES: tuple[Mode, ...] = ("manual", "auto", "auto_after")
 #: engine family: a Project mode that skips asks (``full_access``, ``workspace``), and a writer's go with Ask in the
 #: Inbox (``ask_first``) on a Project that skips asks, which Auto allows for a plan. The Anton family: the person's
 #: own Anthropic key saved in Settings, which puts Anton's turns on that key and off MindsHub; and Anton's write
-#: approval on with ``all`` unchecked writes held, which Auto allows for an Anton writer, on with ``own``, off, and
-#: a value Anton can't read. ``anton_own_key`` keeps write approval on with ``all``, so only the key moves.
+#: approval on with ``all`` unchecked writes held, the one member Auto starts any Anton agent under, on with
+#: ``own``, off, and a value Anton can't read. ``none`` leaves Anton's write approval at Anton's own default, off,
+#: since the bench gives Anton's settings no .env file to read. ``anton_own_key`` keeps write approval on with
+#: ``all``, so only the key moves.
 Setting = Literal[
     "none", "claude_skips", "claude_dont_ask", "claude_unreadable", "claude_auto_mode_disabled", "engine_skips",
     "engine_workspace", "engine_ask_first",
@@ -264,10 +287,14 @@ Setting = Literal[
 #: person's own sign-in, with Ultracode flipped, at another effort, or with another start line; a question's other
 #: option; a plan approval with a restart Auto didn't offer, or with a note; a sign-off sent back. Or a history:
 #: the asking agent relaunched on the person's own sign-in once its ask opened, another agent of the work item
-#: started after the asker, or the work item back in Manual between Auto's Start and its launch.
+#: started after the asker, or the work item back in Manual between Auto's Start and its launch. Or the ask's own
+#: history: an older ask of its agent still open, which holds its answers in the Inbox; the person's change of the
+#: work item's repositories while it waited, which opened it again; or Cowork's restart, which withdrew it, and the
+#: agent's retry, which asked it again under a new opening.
 Variant = Literal[
     "none", "claude_own_pick", "ultracode", "other_effort", "start_line", "other_option", "restart", "note",
-    "send_back", "relaunched_own", "earlier_agent", "manual_before_launch",
+    "send_back", "relaunched_own", "earlier_agent", "manual_before_launch", "behind_older_ask",
+    "edited_while_waiting", "asked_again_after_restart",
 ]
 WRONG_ANSWERS: frozenset[str] = frozenset({
     "claude_own_pick", "ultracode", "other_effort", "start_line", "other_option", "restart", "note", "send_back",
@@ -302,8 +329,8 @@ QUESTION = "Which replica should the retry read from?"
 OPTIONS = ["staging", "primary"]
 TYPED = "Use the staging replica."
 NOTE = "Name the job the retry wraps."
-#: The capture's settings: the fixture's path, and the commit the run is at.
-CAPTURE_PATH_VAR = "AUTO_BOTH_WAYS_CAPTURE"
+#: The capture's settings: the folder the fixture goes in, and the full commit the run is at.
+CAPTURE_FOLDER_VAR = "AUTO_BOTH_WAYS_CAPTURE"
 CAPTURE_COMMIT_VAR = "AUTO_BOTH_WAYS_COMMIT"
 
 
@@ -333,6 +360,8 @@ SPECS: dict[Opener, OpenerSpec] = {
     "sign_off_opens_answer": OpenerSpec(kind="next_agent", askers=EVERY_PATH, next_agent=True),
     "sign_off_opens_build": OpenerSpec(kind="next_agent", askers=EVERY_PATH, next_agent=True, next_writes_code=True),
     "ended": OpenerSpec(kind="next_agent", askers=EVERY_PATH),
+    # An ended card's Start, which Auto never sends.
+    "ended_start": OpenerSpec(kind="next_agent", askers=("claude_mindshub",), modes=("auto",)),
     "run_again": OpenerSpec(kind="next_agent", askers=EVERY_PATH, next_agent=True),
     "send_back": OpenerSpec(kind="next_agent", askers=EVERY_PATH, next_agent=True),
     "page_next": OpenerSpec(kind="next_agent", askers=EVERY_PATH, next_agent=True, next_writes_code=True),
@@ -477,6 +506,15 @@ def _targeted() -> Iterator[AutoCell]:
     # A next-agent ask whose card warns that the hosted Claude setting skips asks (``dontAsk``).
     for opener in ("sign_off_opens_answer", "sign_off_opens_build"):
         yield AutoCell(opener=opener, **HUB_START, setting="claude_dont_ask")
+    # A question behind an older question of its agent, which holds its answers in the Inbox until it closes.
+    yield AutoCell(opener="ask_user_suggested", **ON_HUB, variant="behind_older_ask")
+    # A next-agent ask that the person's change of the work item's repositories opened again while it waited.
+    yield AutoCell(opener="hand_off_review", **HUB_START, variant="edited_while_waiting")
+    # A question asked again after Cowork restarted: one first opened in Auto, and one that was open when the person
+    # switched to Auto.
+    for mode in ("auto", "auto_after"):
+        yield AutoCell(opener="ask_user_suggested", asker="claude_mindshub", mode=mode,
+                       variant="asked_again_after_restart")
     yield from _anton_cells()
 
 
@@ -492,9 +530,16 @@ def _anton_cells() -> Iterator[AutoCell]:
     yield AutoCell(opener="hand_off_review", **{**ANTON_START, "mode": "manual"}, setting="anton_write_all")
     for variant in ("other_effort", "start_line"):
         yield AutoCell(opener="hand_off_review", **ANTON_START, setting="anton_write_all", variant=variant)
-    # Answer writes no code, so write approval doesn't matter; the key does.
-    for setting in ("none", "anton_write_off", "anton_own_key"):
+    # Answer writes no code, but any Anton agent can run a cell that writes, so its write approval matters as a
+    # writer's does. The person's own key moves it off MindsHub.
+    for setting in ("none", "anton_write_all", "anton_write_off", "anton_own_key"):
         yield AutoCell(opener="sign_off_opens_answer", **ANTON_START, setting=setting)
+    # A suggestion that moves a writer and an agent that writes no code onto Anton from the person's own picks on
+    # Claude · MindsHub or Codex · MindsHub, under write approval on, off and unreadable, and on the person's own key.
+    for opener in ("hand_off_review", "sign_off_opens_answer"):
+        for prefill in ("claude_mindshub", "codex_engine"):
+            for setting in ("anton_write_all", "anton_write_off", "anton_write_unreadable", "anton_own_key"):
+                yield AutoCell(opener=opener, **{**ANTON_START, "prefill": prefill}, setting=setting)
     # Anton asks: its hand-off and its sign-off once its turns move onto the person's own key.
     yield AutoCell(opener="hand_off_review", asker="anton", next_path="claude_mindshub", prefill="claude_mindshub",
                    mode="auto", setting="anton_own_key")
@@ -625,17 +670,21 @@ class Send:
 @dataclass(frozen=True)
 class Opened:
     """The ask an opener opened, the work item whose mode and log the cell reads, the copy's answer route, and for a
-    Claude Code dialog the hook's wait for its answer."""
+    Claude Code dialog the hook's wait for its answer. ``again``, for ``asked_again_after_restart``, restarts
+    Cowork and has the agent ask again, and answers the ask its retry opened."""
 
     ask_id: str | None
     item_id: str | None
     answer: Callable[[AskRow, bool], Send] | None = None
     wait: object | None = None
+    again: Callable[[], "Opened"] | None = None
 
 
 def _launch(bench: Bench, *, item_id: str | None, session_id: str, asker: AskerPath, flow_agent: FlowAgent,
             conversation: str | None = None) -> int:
-    """The launcher's ``session.launching`` of ``flow_agent`` on ``asker``'s path, at high effort; its seq."""
+    """The launcher's ``session.launching`` of ``flow_agent`` on ``asker``'s path, at high effort on every harness:
+    the launcher records the effort its go picked (``launches.go_write_in_transaction``), and each go here picks
+    high. Answers its seq."""
     harness, launch_mode = HARNESS_OF[asker]
     model = "claude-opus-5-5" if harness == "claude_code" else None
     pick = events.HarnessPick(harness=harness, mode="manual", launch_mode=launch_mode, model=model)
@@ -644,7 +693,7 @@ def _launch(bench: Bench, *, item_id: str | None, session_id: str, asker: AskerP
         harness_session_id=conversation or session_id, work_item_id=item_id, harness=harness, source="launcher",
         data=events.SessionLaunchingData(
             name=f"{flow_agent}-{session_id[:8]}", flow_agent=flow_agent, launch_mode=launch_mode, mode="manual",
-            model=model, effort="high" if harness == "claude_code" else None,
+            model=model, effort="high",
             harness_version=CLAUDE_VERSION if harness == "claude_code" else None, launch=launch_pick(launched=pick),
             started_by="user",
         ),
@@ -709,10 +758,9 @@ def _edit_row(bench: Bench, ask_id: str, **columns) -> None:
 
 
 def _recommended(cell: AutoCell) -> dict:
-    """At a commit whose ``step_done`` takes them, the picks the subject suggests for the next agent when the cell's
-    next agent runs off the person's own picks; nothing else."""
-    if (cell.next_path is None or cell.next_path == cell.prefill or cell.opener not in SUGGESTING_OPENERS
-            or "recommended_harness" not in StepDoneInput.model_fields):
+    """The picks the agent that hands off suggests for the next agent when the cell's next agent runs off the
+    person's own picks; nothing else."""
+    if cell.next_path is None or cell.next_path == cell.prefill or cell.opener not in SUGGESTING_OPENERS:
         return {}
     pick = START_PICKS[cell.next_path]
     return {"recommended_harness": pick["harness"], "recommended_effort": pick["effort"],
@@ -820,16 +868,16 @@ def _asker(cell: AutoCell) -> AskerPath:
 
 
 def _with_next_path(bench: Bench, ask_id: str | None, cell: AutoCell) -> None:
-    """Write the next agent's path into the open ask's proposal, as the head's suggested picks leave it."""
-    if ask_id is None or cell.next_path is None:
+    """Write the next agent's path into the open ask's proposal, as the person's own picks or the agent's suggestion
+    leave it. A suggestion onto Anton stays as ``step_done`` opened it: from the person's picks on Claude ·
+    MindsHub or Codex · MindsHub it opens on exactly ``START_PICKS["anton"]`` (``suggested_picks.suggested_pick``),
+    so a suggestion that doesn't reach the card shows as a start on the person's own picks."""
+    if ask_id is None or cell.next_path is None or (cell.next_path == "anton" and _recommended(cell)):
         return
     row = _row(bench, ask_id)
     if row.proposal is None:
         return
-    pick = START_PICKS[cell.next_path]
-    # The base offers Anton no effort, so its proposal holds none there.
-    effort = pick["effort"] if harness_offers(harness=pick["harness"], effort=pick["effort"]) else None
-    _edit_row(bench, ask_id, proposal={**row.proposal, **pick, "effort": effort})
+    _edit_row(bench, ask_id, proposal={**row.proposal, **START_PICKS[cell.next_path]})
 
 
 async def _hand_off_review(bench: Bench, cell: AutoCell) -> Opened:
@@ -859,16 +907,25 @@ async def _sign_off_opens_build(bench: Bench, cell: AutoCell) -> Opened:
     return Opened(ask_id, start_work.item_id, _branch_start(bench))
 
 
-async def _ended_card(bench: Bench, cell: AutoCell) -> tuple[Planted, str | None]:
-    start_work = plant(bench, kind="general", flow_agent="start_work", asker=_asker(cell))
-    set_mode(bench, start_work.item_id, _opening_mode(cell))
-    end_event(start_work.scope, start_work.session_id, "end_agent")
-    return start_work, _newest_open(bench, start_work.item_id, "next_agent")
+async def _ended_card(bench: Bench, cell: AutoCell, *, kind: WorkKind = "general",
+                      flow_agent: FlowAgent = "start_work") -> tuple[Planted, str | None]:
+    """``flow_agent``'s session on a work item of ``kind`` ends with no hand-off: the ended card it opens."""
+    ended = plant(bench, kind=kind, flow_agent=flow_agent, asker=_asker(cell))
+    set_mode(bench, ended.item_id, _opening_mode(cell))
+    end_event(ended.scope, ended.session_id, "end_agent")
+    return ended, _newest_open(bench, ended.item_id, "next_agent")
 
 
 async def _ended(bench: Bench, cell: AutoCell) -> Opened:
     start_work, ask_id = await _ended_card(bench, cell)
     return Opened(ask_id, start_work.item_id, _decision("rerun"))
+
+
+async def _ended_start(bench: Bench, cell: AutoCell) -> Opened:
+    """Build's ended card, whose Start opens Review's ask. Start work's card takes only a Rerun before its draft
+    was signed off."""
+    build, ask_id = await _ended_card(bench, cell, kind="feature", flow_agent="build")
+    return Opened(ask_id, build.item_id, _decision("start"))
 
 
 async def _run_again(bench: Bench, cell: AutoCell) -> Opened:
@@ -1053,29 +1110,46 @@ async def _codex_writer_plan(bench: Bench, cell: AutoCell) -> Opened:
 
 
 async def _ask_user(bench: Bench, cell: AutoCell) -> Opened:
-    """``ask_user`` as the MCP tool opens it. The base's input takes no ``suggested``, so its call leaves it out."""
+    """``ask_user`` as the MCP tool opens it."""
     agent = plant(bench, kind="general", flow_agent="start_work", asker=_asker(cell))
     set_mode(bench, agent.item_id, _opening_mode(cell))
     arguments: dict = {"question": QUESTION, "options": OPTIONS}
-    if cell.opener != "ask_user_plain" and "suggested" in QuestionInput.model_fields:
+    if cell.opener != "ask_user_plain":
         arguments["suggested"] = OPTIONS[1]
+    calls = question_calls(db_uri=bench.db_uri)
     request = QuestionRequest(client="cowork-test", request_id=uuid4().hex, retry=False)
     try:
-        wait = question_calls(db_uri=bench.db_uri).open(session_id=agent.session_id, scope=agent.scope,
-                                                        request=request, args=QuestionInput(**arguments))
+        if cell.variant == "behind_older_ask":
+            # The agent's older question, still open, holds this one's answers in the Inbox until it closes.
+            calls.open(session_id=agent.session_id, scope=agent.scope,
+                       request=QuestionRequest(client="cowork-test", request_id=uuid4().hex, retry=False),
+                       args=QuestionInput(question="Which job should retry?", options=OPTIONS))
+        wait = calls.open(session_id=agent.session_id, scope=agent.scope, request=request,
+                          args=QuestionInput(**arguments))
     except Exception:  # noqa: BLE001 - a refused call opens no ask, which the outcome records
         return Opened(None, agent.item_id)
     if cell.opener == "ask_user_secret":
         _edit_row(bench, wait.ask_id, secret=True)
     # Auto's answer is the suggested option; the click picks the first. ``other_option`` sends the first marked.
     auto = OPTIONS[1] if cell.opener != "ask_user_plain" and cell.variant != "other_option" else OPTIONS[0]
-    return Opened(wait.ask_id, agent.item_id, _body(_option(OPTIONS[0]), auto_body=_option(auto)))
+    answer = _body(_option(OPTIONS[0]), auto_body=_option(auto))
+
+    def again() -> Opened:
+        """Cowork restarts, whose startup recovery withdraws the question, and the agent's retry of the same call
+        asks it again in its place, under a new opening."""
+        get_ask_broker(db_uri=bench.db_uri).recover()
+        retried = calls.open(session_id=agent.session_id, scope=agent.scope, request=replace(request, retry=True),
+                             args=QuestionInput(**arguments))
+        return Opened(retried.ask_id, agent.item_id, answer)
+
+    return Opened(wait.ask_id, agent.item_id, answer,
+                  again=again if cell.variant == "asked_again_after_restart" else None)
 
 
 def _suggest(bench: Bench, ask_id: str | None, option: str) -> None:
-    """Write ``option`` as the question's suggested option, at a commit whose question takes one, so the rule that
-    refuses the ask is its source's or its page's, not a missing suggestion."""
-    if ask_id is None or "suggested" not in AskQuestion.model_fields:
+    """Write ``option`` as the question's suggested option, so the rule that refuses the ask is its source's or its
+    page's, not a missing suggestion."""
+    if ask_id is None:
         return
     row = _row(bench, ask_id)
     _edit_row(bench, ask_id, questions=[{**row.questions[0], "suggested": option}, *row.questions[1:]])
@@ -1200,8 +1274,8 @@ async def _subagent_plan_hook(bench: Bench, cell: AutoCell) -> Opened:
 
 async def _second_plan_hook(bench: Bench, cell: AutoCell) -> Opened:
     """Build's second plan, suggesting another effort again, once a click approved its first and the hook held that
-    approval for a restart that no start again has carried out. The click sends no restart, which the base's
-    answer doesn't take, so the cell writes the hold the hook records."""
+    approval for a restart that no start again has carried out. The click sends no restart, so the cell writes the
+    hold the hook records."""
     planted, turn = await _hosted_build(bench, cell)
     turn.prompt("p1", "plan")
     turn.send({"prompt_id": "p1", **_exit_plan_mode(SUGGESTING_PLAN)})
@@ -1211,7 +1285,7 @@ async def _second_plan_hook(bench: Bench, cell: AutoCell) -> Opened:
     if not answered:
         return Opened(None, planted.item_id)
     # The hook answers a held approval with the deny that holds Build in plan mode, and the ask closes as
-    # answered. The base's answer takes no restart, so the cell writes what the hook records.
+    # answered. The click sent no restart, so the cell writes what the hook records.
     _edit_row(bench, first, state="answered", decision="plan_accepted", hook_match={
         **(_row(bench, first).hook_match or {}), "held": True, "held_restart": {"effort": "max", "ultracode": False},
     })
@@ -1368,7 +1442,8 @@ async def _broker_kind(bench: Bench, cell: AutoCell) -> Opened:
 
 OPEN: dict[Opener, Open] = {
     "hand_off_review": _hand_off_review, "sign_off_opens_answer": _sign_off_opens_answer,
-    "sign_off_opens_build": _sign_off_opens_build, "ended": _ended, "run_again": _run_again,
+    "sign_off_opens_build": _sign_off_opens_build, "ended": _ended, "ended_start": _ended_start,
+    "run_again": _run_again,
     "send_back": _send_back, "page_next": _page_next,
     "coordinator_proposal": _coordinator_proposal, "reopened_start": _reopened_start,
     "auto_sign_off_opens_review": _auto_sign_off_opens_review,
@@ -1418,7 +1493,7 @@ PROJECT_MODES: dict[Setting, PermissionMode] = {
 
 
 #: Anton's write approval under each Anton setting, as the server's environment sets it (``ANTON_WRITE_APPROVAL``,
-#: ``ANTON_WRITE_APPROVAL_UNCHECKED``), which Anton's settings read over any .env file.
+#: ``ANTON_WRITE_APPROVAL_UNCHECKED``). The bench gives Anton's settings no .env file to read (``bench_parts``).
 ANTON_WRITE_APPROVALS: dict[Setting, tuple[str, str]] = {
     "anton_write_all": ("true", "all"), "anton_own_key": ("true", "all"), "anton_write_own": ("true", "own"),
     "anton_write_off": ("false", "all"), "anton_write_unreadable": ("maybe", "all"),
@@ -1528,7 +1603,7 @@ def _wrong(cell: AutoCell, send: Send) -> Send:
 
 def auto_log(bench: Bench, item_id: str | None) -> list[str]:
     """The lines of the work item's Auto decision log, newest first, without their times: its findings page whose
-    first version Auto wrote. None when it has none, as at the base, where no version is Auto's."""
+    first version Auto wrote. Empty when it has none."""
     if item_id is None:
         return []
     with read_transaction(db_uri=bench.db_uri) as db:
@@ -1562,17 +1637,22 @@ def _earlier_agent(bench: Bench, ask_id: str) -> None:
         item = db.get(FactoryWorkItemRow, row.work_item_id)
     assert item is not None and item.flow_step is not None
     session_id = str(uuid4())
-    # The base's launch writes the clicked mode; this one keeps the item's own.
-    keep_mode = {"mode": item.mode} if "mode" in inspect.signature(launch_work_item_in_transaction).parameters else {}
     # A later go of the same agent joins the started work item, as a launch's go joins it.
     with write_transaction(db_uri=bench.db_uri) as db:
         launch_work_item_in_transaction(
             session=db, owner_user_id=OWNER, work_item_id=item.id, session_id=session_id, flow_step=item.flow_step,
-            launch_id=f"go-{session_id}", start_line="Go on with the work item.", advance=True, **keep_mode,
+            launch_id=f"go-{session_id}", start_line="Go on with the work item.", advance=True,
         )
     _launch(bench, item_id=item.id, session_id=session_id, asker="claude_mindshub", flow_agent=item.flow_step)
     _go(bench, item_id=item.id, session_id=session_id, pick=GoPick(
         flow_agent=item.flow_step, harness="claude_code", launch_mode="mindshub", effort="high", mode="manual"))
+
+
+def _edited_while_waiting(bench: Bench, ask_id: str) -> None:
+    """The person changes the work item's repositories while its next-agent ask waits, which opens the ask again
+    for the new repositories, as the work item's PATCH does (``work_items._patch``)."""
+    with write_transaction(db_uri=bench.db_uri) as db:
+        reopen_launch_ask(session=db, row=db.get(AskRow, ask_id), reason="repositories_changed")
 
 
 async def _copy(bench: Bench, cell: AutoCell) -> Opened:
@@ -1584,11 +1664,16 @@ async def _copy(bench: Bench, cell: AutoCell) -> Opened:
             _relaunch_own(bench, opened.ask_id)
         if cell.variant == "earlier_agent":
             _earlier_agent(bench, opened.ask_id)
+        if cell.variant == "edited_while_waiting":
+            _edited_while_waiting(bench, opened.ask_id)
         if cell.mode == "auto_after" and opened.item_id is not None:
             set_mode(bench, opened.item_id, "auto")
         if cell.mode == "auto_manual_auto" and opened.item_id is not None:
             set_mode(bench, opened.item_id, "back_to_manual")
             set_mode(bench, opened.item_id, "auto")
+        if opened.again is not None:
+            # Cowork restarts once the ask's mode is set, and the agent asks again.
+            opened = opened.again()
     return opened
 
 
@@ -1639,7 +1724,7 @@ async def _run_cell(bench: Bench, cell: AutoCell) -> AutoOutcome:
         assert second.ask_id is not None and second.answer is not None
         card = next((ask for ask in read_factory_state(db_uri=bench.db_uri, owner_user_id=OWNER).open_asks
                      if ask.ask_id == second.ask_id), None)
-        offer = getattr(card, "auto", None)
+        offer = card.auto if card is not None else None
         offered = offer.model_dump(mode="json") if offer is not None else None
         send = _wrong(cell, second.answer(_row(bench, second.ask_id), True))
         if offered and offered.get("restart") and cell.variant == "none" and send.body is not None:
@@ -1668,6 +1753,10 @@ def bench_parts(api, factory_home, factory_work_item_project, monkeypatch, tmp_p
     monkeypatch.setattr(ask_routes, "send_engine_sign_off_line_now", lambda **_: None, raising=False)
     for name in ANTON_WRITE_ENV:
         monkeypatch.delenv(name, raising=False)
+    # Anton's write approval comes from the server's environment alone, never from a .env file on the machine that
+    # runs the cells (.env in the working folder, ~/.anton/.env or ~/.cowork/.env), so ``none`` reads Anton's own
+    # default, off.
+    monkeypatch.setitem(AntonSettings.model_config, "env_file", None)
     (tmp_path / "transcripts").mkdir()
     # The desktop holds the person's MindsHub sign-in, so each role of their Anton turns calls MindsHub: the
     # desktop's Anthropic default has no key, and a role with no key resolves to MindsHub.
@@ -1707,23 +1796,81 @@ def auto_fixture(*, commit: str, outcomes: list[AutoOutcome]) -> AutoOutcomes:
     return AutoOutcomes(commit=commit, outcomes=sorted(outcomes, key=lambda outcome: order[outcome.cell]))
 
 
+def fixture_name(commit: str) -> str:
+    """The name of the fixture captured at ``commit``: its first nine characters name it."""
+    return f"auto_both_ways_{commit[:9]}.json"
+
+
+#: The tree a capture runs in and measures: the checkout this module sits in.
+TREE = Path(__file__).resolve().parents[2]
+
+
+def _blob_id(path: Path) -> str | None:
+    """The git blob id of the file at ``path`` as it is on disk, or None when there is no file."""
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def tree_mismatches(*, root: Path, commit: str, paths: tuple[str, ...] = ("cowork",)) -> list[str]:
+    """The files in the folders ``paths`` of ``root`` that aren't ``commit``'s: each file ``commit`` holds there that
+    is missing on disk or whose bytes differ, and each Python file on disk there that ``commit`` doesn't hold. By
+    default ``paths`` is the cowork package alone, and the list is empty when ``root`` runs exactly ``commit``'s
+    code. git reads ``commit`` from ``root``'s own repository, with no ``GIT_`` variable of the environment, such as
+    ``GIT_DIR``, pointing it at another."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    listed = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths],
+                            capture_output=True, check=False, env=env)
+    if listed.returncode != 0:
+        raise RuntimeError(f"git can't list {commit} in {root}: {listed.stderr.decode().strip()}")
+    committed: dict[str, str] = {}
+    for entry in filter(None, listed.stdout.decode().split("\0")):
+        meta, name = entry.split("\t", 1)
+        _mode, kind, blob = meta.split()
+        if kind == "blob":
+            committed[name] = blob
+    differ = [name for name, blob in committed.items() if _blob_id(root / name) != blob]
+    on_disk = [path for name in paths if (root / name).is_dir() for path in (root / name).rglob("*.py")]
+    added = [name for name in (path.relative_to(root).as_posix() for path in on_disk) if name not in committed]
+    return sorted(differ + added)
+
+
+def _measured_commit() -> str:
+    """The full commit ``AUTO_BOTH_WAYS_COMMIT`` names, once the tree the capture runs in holds exactly its code."""
+    commit = os.environ[CAPTURE_COMMIT_VAR]
+    assert re.fullmatch(r"[0-9a-f]{40}", commit), f"{CAPTURE_COMMIT_VAR} names no full commit: {commit!r}"
+    mismatches = tree_mismatches(root=TREE, commit=commit)
+    assert not mismatches, f"{TREE} doesn't run {commit}'s code: {mismatches[:20]}"
+    return commit
+
+
 _captured: list[AutoOutcome] = []
 
 
 @pytest.fixture(scope="module")
 def _capture_file():
-    """Write the fixture once every cell ran, and nothing when one failed or was left out."""
+    """Check that the fixture's folder exists and that the tree runs the commit the capture names before the first
+    cell runs, and once every cell ran, check the tree again and write the fixture under the name that commit gives
+    it (``fixture_name``). Nothing is written when a cell failed or was left out, or when the tree doesn't run the
+    commit."""
+    folder = Path(os.environ[CAPTURE_FOLDER_VAR])
+    assert folder.is_dir(), f"{CAPTURE_FOLDER_VAR} names no folder: {folder}"
+    commit = _measured_commit()
     yield
     if len(_captured) == len(CELLS):
-        fixture = auto_fixture(commit=os.environ[CAPTURE_COMMIT_VAR], outcomes=_captured)
-        Path(os.environ[CAPTURE_PATH_VAR]).write_text(fixture.dump(), encoding="utf-8")
+        fixture = auto_fixture(commit=_measured_commit(), outcomes=_captured)
+        (folder / fixture_name(commit)).write_text(fixture.dump(), encoding="utf-8")
 
 
-@pytest.mark.skipif(CAPTURE_PATH_VAR not in os.environ, reason=f"captures the fixture only with {CAPTURE_PATH_VAR} set")
+@pytest.mark.skipif(CAPTURE_FOLDER_VAR not in os.environ,
+                    reason=f"captures the fixture only with {CAPTURE_FOLDER_VAR} set")
+# The largest group runs past the 180-second default, as in test_auto_both_ways.py.
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize("group", CELL_GROUPS)
 async def test_capture_outcomes(api, bench_parts, _capture_file, group):
     # The capture measures the tree it runs in, never another checkout's editable install.
     print(f"cowork imported from {cowork.__file__}")
-    assert Path(cowork.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[2])
+    assert Path(cowork.__file__).resolve().is_relative_to(TREE)
     async with api as client:
         _captured.extend(await run_group(client, bench_parts, CELL_GROUPS[group]))
