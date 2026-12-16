@@ -221,6 +221,15 @@ class ReasonData(EventData):
 #: any reason, so every reader that counts this reason as the user's click also
 #: requires ``source == "launcher"``.
 END_AGENT_REASON = "end_agent"
+#: The ``session.ended`` reason of the end a work item's close carries out once
+#: the agent's note is in, or its wait is over (``work_item_close_ends``).
+#: ``cowork.factory.session_end.end_session`` stores it with source ``launcher``
+#: when desktop main ends the agent's process for the close.
+CLOSE_END_REASON = "work_item_closed"
+#: The launcher ends that the user's own action asked for: End agent's confirm,
+#: and a work item's close. Each ends the launch for good, as End agent does.
+#: Only End agent's is a click on the agent itself, which Records counts.
+USER_END_REASONS = frozenset({END_AGENT_REASON, CLOSE_END_REASON})
 #: The ``session.ended`` reason the Anton adapter stores, with source
 #: ``anton_stream``, when an Anton agent's chat was deleted
 #: (``cowork.factory.anton_event_map.chat_deleted``).

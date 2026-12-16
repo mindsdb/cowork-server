@@ -21,11 +21,11 @@ from cowork.factory.ask_records import opened_ahead
 from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState, StopHow
 from cowork.factory.events import (
     CHAT_DELETED_REASON,
-    END_AGENT_REASON,
     ENGINE_INTERRUPTION_REASONS,
     PERMISSION_MODE_PATTERN,
     STREAM_SOURCES,
     TRUST_STEP_REASON,
+    USER_END_REASONS,
     HarnessPick,
     MailWakeReason,
     SessionLaunchingData,
@@ -999,9 +999,10 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         clean_exit_after_turn_failure = row.state == "failed" and row.failed_in_hook and (
             source == "hook" or (source == "launcher" and reason == "process_exit")
         )
-        # The user's End agent is a launcher event (``session_end.end_session``). A hook
-        # that copies its reason ends a Failed or Interrupted row no more than any hook end.
-        users_end = source == "launcher" and reason == END_AGENT_REASON
+        # The user's End agent, and the end a work item's close carries out, are launcher events
+        # (``session_end.end_session``). A hook that copies either reason ends a Failed or
+        # Interrupted row no more than any hook end.
+        users_end = source == "launcher" and reason in USER_END_REASONS
         if row.state in {"failed", "interrupted"} and not users_end and not clean_exit_after_turn_failure:
             return row
         line: LineCode = "ended_by_user" if codex_tab and users_end else "done"
