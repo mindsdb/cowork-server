@@ -81,6 +81,12 @@ EngineWithdrawal = Literal[
     "Superseded by a newer request",
 ]
 
+#: The reason the sidecar closes a flow's last hand-off with, in the write that
+#: records it (``handoffs.finish_final_handoff``): the agent's closing note is
+#: on record and in History, and it waits on no one. Mirrored in cowork's
+#: src/shared/factory-contract.ts as FINAL_HANDOFF_WITHDRAWAL.
+FINAL_HANDOFF_WITHDRAWAL = "Work done"
+
 #: The backup sits beside the database as its file name plus this suffix, so
 #: ``cowork.db`` backs up to ``cowork.db.factory-backup``.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
