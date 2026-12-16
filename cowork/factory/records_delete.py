@@ -121,6 +121,7 @@ from cowork.db.session import sqlite_database_file
 from cowork.factory import measurement_rollup_tables as rollups
 from cowork.factory.backup import backup_path, backup_temp_path, flush_file, write_snapshot
 from cowork.factory.contract import (
+    HOSTED_HARNESSES,
     ORGS_FOLDER,
     PENDING_RECORDS_DELETE_MARKER,
     QUARANTINE_PREFIX,
@@ -487,10 +488,9 @@ class SessionDeletion(BaseModel):
         return bool(self.deleted_rows or self.deleted_events)
 
     def skill_snapshot_now(self, *, other_store: OtherStore | None) -> bool:
-        """A Claude Code agent's skill snapshot goes after the commit once no relaunch can use it: when the
-        delete took its closed launch, so the agent keeps none, or in a store no process serves again."""
+        """Release a hosted or Anton snapshot when its launch is gone or its store is permanently offline."""
         never_served = other_store is not None and other_store.never_served
-        return self.harness == "claude_code" and (not self.live or never_served)
+        return (self.harness in HOSTED_HARNESSES or self.harness == "anton") and (not self.live or never_served)
 
     def engine_files_now(self, *, other_store: OtherStore | None) -> bool:
         """A Codex · MindsHub agent loses its Code task after the commit when nothing uses it: when it is

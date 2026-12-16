@@ -19,7 +19,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.skill_layers import (
-    EXHAUSTED_ERRNOS, SkillUnavailable, log_skill_unavailable, pinned_manifest, verified_plugin_page,
+    EXHAUSTED_ERRNOS, SkillUnavailable, log_skill_unavailable, pinned_manifest,
 )
 from cowork.coding.workspace import WorkspaceError
 from cowork.desktop_sandbox import desktop_sandbox_on
@@ -37,7 +37,7 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.go_records import GO_DECISION, GoPick
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launches import (
-    ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, checked_skill_graph, dependency_layers, fail_launch,
+    ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
 )
 from cowork.factory.library import publish_pending_page
@@ -271,8 +271,7 @@ def verified_anton_skills(conversation_id: str, digest: str | None) -> tuple[tup
         return None
     snapshot = hosted_skill_runtime().snapshots / str(UUID(conversation_id))
     try:
-        manifest, _ = pinned_manifest(snapshot, digest)
-        verified_plugin_page(snapshot=snapshot, bundle=manifest, offset=0, limit=0, namespace_requires=False, verify_all=True)
+        manifest, _ = pinned_manifest(snapshot, digest, verify_files=True)
     except (ValueError, OSError) as error:
         if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
             raise
@@ -523,6 +522,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             try:
                 graph = checked_skill_graph(work_kind=item.work_kind, flow_agent=pick.flow_agent, harness="anton",
                                             layers=dependency_layers(session=db, project_id=item.project_id))
+                check_skill_warnings(graph, request.skill_warning_revision)
                 runtime.resolve(session_id, None, factory_graph=graph)
                 rollback.callback(runtime.cleanup, session_id)
                 manifest, digest = pinned_manifest(runtime.snapshots / session_id)

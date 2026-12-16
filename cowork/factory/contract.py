@@ -21,12 +21,14 @@ cowork's ``src/main/update-logic.ts``), so the other lines here reach the dev
 without a mirror.
 """
 
+import os
 import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import PurePath
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
+from uuid import UUID
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
@@ -145,6 +147,9 @@ FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
 #: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
 PROJECT_SKILLS_OFF_HEADER = "X-Cowork-Project-Skills-Off"
 LAUNCH_SEQ_HEADER = "X-Cowork-Launch-Seq"
+
+#: A desktop that can read subsequent pages of a skill bundle sends this header with value 1.
+SKILL_PAGING_HEADER = "X-Cowork-Skill-Paging"
 #: Desktop sends the JSON exit receipt with a registration when it already observed that process exit.
 KNOWN_EXIT_HEADER = "X-Cowork-Known-Exit"
 
@@ -1217,8 +1222,11 @@ GoRefusal = Literal[
     # ``ERROR_SKILL_HEADER``, ``ERROR_SKILL_LAYER_HEADER`` and, for a team
     # skill, ``ERROR_SKILL_SOURCE_HEADER`` name it.
     "skill_unavailable",
+    "skill_warnings_changed",
     "skill_missing",
     "skill_cycle",
+    "skill_files_unsupported",
+    "skill_paging_required",
     # 409: the catalog of team Git skill sources that Code's Skills Library
     # keeps can't be read, so the team layer of a Project that switches one on
     # can't be resolved.
@@ -1384,6 +1392,19 @@ ModelId = Annotated[str, StringConstraints(pattern=MODEL_ID_PATTERN)]
 SESSION_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 SessionIdText = Annotated[str, StringConstraints(pattern=SESSION_ID_PATTERN)]
 
+
+def session_key(value: str | None) -> str | None:
+    """Rebuild a Factory session key from its UUID before using it for cleanup."""
+    if value is None:
+        return None
+    try:
+        identity = UUID(os.path.basename(value))
+    except ValueError:
+        return None
+    key = str(identity)
+    return key if identity.version == 4 and key == value else None
+
+
 #: A Codex conversation id, which ``codex resume <id>`` takes: a lowercase
 #: UUID of any version, so it never reads as a flag. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
@@ -1479,6 +1500,8 @@ class GoCheckRequest(BaseModel):
     #: The version desktop main read before the check, for the session record;
     #: None when it couldn't read one, which doesn't stop the launch.
     harness_version: HarnessVersionText | None
+    skill_warning_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    skill_paging: bool = Field(default=False, strict=True)
     #: The exact proposal opening approved by this caller, when supplied.
     expected_opened_seq: int | None = Field(default=None, strict=True, gt=0)
     harness: StartHarness = "claude_code"
@@ -1646,6 +1669,10 @@ class GoCheckAnswer(BaseModel):
     #: ``--plugin-dir`` and ``--mcp-config``
     #: (``cowork.factory.otlp_store.sideload_locked``).
     sideload_locked: bool
+    #: A Claude start with no delivered skills uses these alternatives. Each omitted field keeps
+    #: its ordinary value, including the full start line when the user wrote the opening.
+    start_line_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    memory_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
     factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
@@ -1854,6 +1881,8 @@ RelaunchRefusal = Literal[
     "skill_unavailable",
     "skill_missing",
     "skill_cycle",
+    "skill_files_unsupported",
+    "skill_paging_required",
     # 409: as the go check's, for a relaunch that resolves the agent's skills.
     "team_sources_unreadable",
     # 409: a reopen with a tray send's notes (``HOSTED_TAB_REOPEN_PATH``) whose send no longer waits for the
@@ -1913,6 +1942,7 @@ class RelaunchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     intent: RelaunchIntent
+    skill_paging: bool = Field(default=False, strict=True)
     #: A recovery click explicitly selects its payer and requires the window proof.
     launch_mode: LaunchMode | None = None
     #: As ``GoCheckRequest`` takes them, for the new ``session.launching``.
@@ -1961,6 +1991,9 @@ class RelaunchAnswerFields(BaseModel):
     ports: dict[str, int] = Field(default_factory=dict)
     #: As ``GoCheckAnswer.sideload_locked``, read when the relaunch writes.
     sideload_locked: bool
+    #: Claude's instructions when desktop cannot deliver the plugin or its worktree copy.
+    #: When omitted, memory_md already applies to this launch.
+    memory_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
     factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 

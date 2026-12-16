@@ -1113,7 +1113,7 @@ def _agent_done(home, session_id: str, **args) -> AskRow:
 def _created_engine_task(*, body, factory_workspace) -> None:
     """Code mode's task creation, which binds the go before its engine starts and confirms the writer's checkout as
     the task takes it. No engine runs in this test."""
-    factory_workspace.before_start()
+    factory_workspace.before_start("0" * 64)
     with write_transaction(db_uri=factory_workspace.db_uri) as db:
         launch = active_launch_in_transaction(session=db, session_id=factory_workspace.session_id)
         branch_worktrees.confirm(session=db, session_id=factory_workspace.session_id, owner=launch.user_id,

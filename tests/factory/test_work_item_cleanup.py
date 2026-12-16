@@ -73,7 +73,7 @@ def make_folder(args, repo, *, branch="factory-test", holder=None):
 
 
 def test_confirmed_close_removes_only_its_released_codex_copies_from_the_retained_folder(
-    make_item, factory_work_item_project,
+    make_item, factory_work_item_project, tmp_path, monkeypatch,
 ):
     from cowork.factory.lifecycle_contracts import Confirmation
     from cowork.factory.work_item_lifecycle import retry_cleanup, transition
@@ -89,6 +89,14 @@ def test_confirmed_close_removes_only_its_released_codex_copies_from_the_retaine
     # A records delete keeps the work-item membership while its record of the harness goes.
     former = str(uuid4())
     join_work_item(db_uri=db_uri, owner_user_id=args["owner"], work_item_id=item_id, session_id=former)
+    from cowork.factory import work_item_lifecycle
+    monkeypatch.setattr(work_item_lifecycle, "desktop_coding_root", lambda: tmp_path / "coding")
+    snapshots = tmp_path / "coding" / "skill-library" / "snapshots"
+    unrelated = str(uuid4())
+    join_work_item(db_uri=db_uri, owner_user_id=args["owner"], work_item_id=item_id, session_id=unrelated)
+    for sid, file in ((member, "bundle.json"), (former, "bundle.json"), (unrelated, "ordinary.txt")):
+        (snapshots / sid).mkdir(parents=True)
+        (snapshots / sid / file).write_text("private instructions")
     row_id, folder = make_folder(args, repos["api"], holder=member)
     skills = folder / ".agents" / "skills"
     owned = f"cowork-{member}-build-2"
@@ -115,10 +123,106 @@ def test_confirmed_close_removes_only_its_released_codex_copies_from_the_retaine
         db.get(FactoryBranchWorktree, row_id).holder_session_id = None
     retry_cleanup(**args)
 
+    assert not (snapshots / member).exists() and not (snapshots / former).exists()
+    assert (snapshots / unrelated / "ordinary.txt").read_text() == "private instructions"
     retained = legacy_root() / "retained-worktrees" / item_id
     saved, = retained.glob("*/*/files/.agents/skills")
     assert {path.name for path in saved.iterdir()} == remaining
     assert all((saved / name / "SKILL.md").read_text() == name for name in remaining)
+
+
+@pytest.mark.parametrize("operation", ["end", "release", "exit", "spawn_after_exit"])
+def test_cold_codex_cleanup_removes_only_the_former_holders_copies(make_item, api, operation, monkeypatch):
+    from cowork import app_secret
+    from cowork.factory.contract import HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, LAUNCH_SEQ_HEADER, SESSION_END_PATH
+    from cowork.factory.models import FactoryBranchLease
+    from tests._launch_handoff import SECRET
+    from tests.factory.test_session_end import Store, launch
+
+    args, repos = make_item("api")
+    store = Store(args["db_uri"], api.project_id, args["work_item_id"])
+    former, seq = launch(store, harness="codex_tab")
+    holder = str(uuid4())
+    row_id, folder = make_folder(args, repos["api"], holder=holder)
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.add(FactoryBranchLease(session_id=former, worktree_id=row_id, ask_id="approved", opened_seq=seq,
+                                  position=0, acquired_at=datetime.now(UTC), confirmed=True))
+        worktree = db.get(FactoryWorktree, row_id).public_id
+    headers = {app_secret.HEADER: SECRET, LAUNCH_SEQ_HEADER: str(seq)}
+    tab_path = HOSTED_TAB_PATH.format(session_id=former)
+    exit_path = HOSTED_TAB_EXIT_PATH.format(session_id=former)
+    spawn = dict(harness_session_id=former, pid=42, cwd=str(folder), worktree=worktree, extra_dirs=[],
+                 resume_effort=None, permission_pick=None, cowork_tools="flags")
+    exited = dict(quitting=False, exit_code=0, pid=42)
+    skills = folder / ".agents" / "skills"
+    owned, tracked, unmarked, other = (f"cowork-{sid}-{slug}" for sid, slug in (
+        (former, "build"), (former, "tracked"), (former, "notes"), (holder, "build"),
+    ))
+    for name in (owned, tracked, unmarked, other):
+        skill = skills / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(name)
+        (skill / ".gitignore").write_bytes(b"logs" if name == unmarked else b"*\n")
+    git(folder, "add", "-f", f".agents/skills/{tracked}/SKILL.md")
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    if operation == "spawn_after_exit":
+        # A queued exit has no registered checkout until the delayed spawn supplies it.
+        assert api.http.post(exit_path, headers=headers, json=exited).status_code == 204
+        assert (skills / owned / "SKILL.md").is_file()
+    else:
+        assert api.http.put(tab_path, headers=headers, json=spawn).status_code == 204
+    for _ in range(2):
+        if operation == "end":
+            assert api.http.post(SESSION_END_PATH.format(session_id=former), headers=headers).status_code == 204
+        elif operation == "exit":
+            assert api.http.post(exit_path, headers=headers, json=exited).status_code == 204
+        elif operation == "spawn_after_exit":
+            assert api.http.put(tab_path, headers=headers, json=spawn).status_code == 204
+        else:
+            worktrees.release_worktrees(db_uri=store.db_uri, owner_user_id=args["owner"], session_id=former,
+                                        expected_seq=seq)
+        assert {path.name for path in skills.iterdir()} == {tracked, unmarked, other}
+        with read_transaction(db_uri=store.db_uri) as db:
+            assert db.get(FactoryBranchWorktree, row_id).holder_session_id == holder
+
+
+@pytest.mark.parametrize("registration", ["absolute", "relative", "sibling"])
+def test_cold_codex_cleanup_uses_only_the_index_registered_to_its_checkout(make_item, registration, monkeypatch):
+    args, repos = make_item("api")
+    source = repos["api"].checkout
+    _, folder = make_folder(args, repos["api"])
+    session_id = str(uuid4())
+    skill = folder / ".agents" / "skills" / f"cowork-{session_id}-build"
+    skill.mkdir(parents=True)
+    (skill / ".gitignore").write_bytes(b"*\n")
+    (skill / "SKILL.md").write_text("Keep staged instructions")
+    git(folder, "add", "-f", "--", str(skill / "SKILL.md"))
+    admin = Path(git(folder, "rev-parse", "--absolute-git-dir"))
+    if registration == "relative":
+        (admin / "gitdir").write_text(os.path.relpath(folder / ".git", admin) + "\n")
+    elif registration == "sibling":
+        sibling = folder.parent / "former-checkout"
+        sibling.mkdir()
+        (admin / "gitdir").write_text(str(sibling / ".git") + "\n")
+
+    queries = []
+    run_git = cleanup._git
+
+    def record_query(cwd, *argv):
+        if "ls-files" in argv:
+            queries.append(argv)
+        return run_git(cwd, *argv)
+
+    monkeypatch.setattr(cleanup, "_git", record_query)
+    with cleanup.pinned_dir(folder, nofollow_base=True) as checkout:
+        if registration == "sibling":
+            with pytest.raises(WorkspaceError, match="registration belongs to another checkout"):
+                cleanup._remove_codex_skills(checkout, frozenset({session_id}), source=source)
+            assert queries == []
+        else:
+            cleanup._remove_codex_skills(checkout, frozenset({session_id}), source=source)
+            assert queries == [(f"--git-dir={admin}", f"--work-tree={folder}", "ls-files", "-z", "--", ":(icase).agents/skills")]
+    assert (skill / "SKILL.md").read_text() == "Keep staged instructions"
 
 
 def test_same_path_and_staged_bytes_and_moves_require_fresh_consent(make_item):
