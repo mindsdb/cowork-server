@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from cowork.coding.control_errors import StaleProjectSettings
 from cowork.coding.git_transport import validate_git_source
@@ -63,6 +63,10 @@ _UNSAFE_FOLDER_NAME = re.compile(r'[\x00-\x1f\x7f<>:"|?*\ud800-\udfff]')
 # The longest display name a repository row takes; its path keeps the whole name.
 _ROW_NAME_MAX_LENGTH = 120
 
+# The message of every log line that says a reused checkout was not updated.
+# Its ``reason`` says why.
+_KEPT_CHECKOUT = "Kept a reused checkout as it was"
+
 
 def clone_folder_name(*, source_url: str) -> str:
     """The folder name ``git clone`` gives a repository: the last part of the
@@ -86,6 +90,14 @@ def clone_folder_name(*, source_url: str) -> str:
     ):
         raise WorkspaceError("Cowork can't name a folder after this repository URL")
     return name
+
+
+class _ExistingCheckout(NamedTuple):
+    """A checkout of the requested repository already at the clone's target:
+    its row, and the inspection the row came from."""
+
+    row: RepositoryResource
+    inspection: WorkspaceInspection
 
 
 class _CloneProcess(Protocol):
@@ -343,8 +355,8 @@ class CodeProjectService:
             if existing is None:
                 raise WorkspaceError(f"{target} already exists. Choose another folder")
             if request.update_existing:
-                self._update_checkout(target=target, credentials=credentials)
-            return existing
+                self._update_checkout(target=target, inspection=existing.inspection, credentials=credentials)
+            return existing.row
         with _CLONES_LOCK:
             if request.id in _RUNNING_CLONES:
                 raise WorkspaceError(f"Cowork is already cloning {name}.")
@@ -401,10 +413,10 @@ class CodeProjectService:
 
     def _existing_checkout(
         self, *, clone_id: str, target: Path, sources: tuple[str, ...],
-    ) -> ProjectResource | None:
-        """The row of the checkout at ``target`` when ``target`` is a Git
-        checkout's own folder and its ``origin`` names one of ``sources``;
-        None for any other folder."""
+    ) -> _ExistingCheckout | None:
+        """The row and inspection of the checkout at ``target`` when
+        ``target`` is a Git checkout's own folder and its ``origin`` names one
+        of ``sources``; None for any other folder."""
         if target.is_symlink() or not target.is_dir():
             return None
         try:
@@ -419,30 +431,47 @@ class CodeProjectService:
         if not isinstance(row, RepositoryResource) or not row.source_url:
             return None
         if any(same_repository(first=row.source_url, second=source) for source in sources):
-            return row
+            return _ExistingCheckout(row=row, inspection=inspection)
         return None
 
-    def _update_checkout(self, *, target: Path, credentials: GitPushCredentials | None) -> None:
+    def _update_checkout(
+        self, *, target: Path, inspection: WorkspaceInspection, credentials: GitPushCredentials | None,
+    ) -> None:
         """Fast-forward the checkout's default branch to its ``origin``.
 
-        It changes only a checkout that has that branch checked out, no local
-        changes, and no commit of its own. Any other one stays as it is, and
-        so does one whose ``origin`` can't be reached, so a reused checkout
-        still answers offline.
+        ``inspection`` is the checkout as ``_existing_checkout`` read it. A
+        checkout with local changes, a detached HEAD, another branch checked
+        out or no ``origin/HEAD`` stays as it is. On the default branch, a
+        fetch first moves ``refs/remotes/origin/<branch>``. The merge then
+        moves the branch and its files only when the branch has no commit of
+        its own and no file Git ignores is in the way. Otherwise the branch
+        and its files stay as they are, but the remote branch has still moved.
+        A checkout whose ``origin`` can't be reached within
+        UPDATE_TIMEOUT_SECONDS also stays as it is, so a reused checkout still
+        answers offline.
         """
         git = self.workspaces.git
         try:
-            inspection = self.workspaces.inspect(str(target))
             head = git.run(target, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", check=False).stdout.strip()
-            if inspection.dirty or head != f"refs/remotes/origin/{inspection.branch}":
+            if inspection.dirty or inspection.branch is None or head != f"refs/remotes/origin/{inspection.branch}":
+                logger.info(_KEPT_CHECKOUT, extra={
+                    "event": "coding_checkout_update_kept", "reason": "not_on_clean_default_branch",
+                })
                 return
             git.run(
                 target, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{inspection.branch}:{head}",
                 environment=credentials.environment if credentials else None, timeout=UPDATE_TIMEOUT_SECONDS,
+                # A run that hands out its process also ends the helpers Git
+                # started, such as git-remote-https, when it times out.
+                started=lambda _process: None,
             )
-            git.run(target, "merge", "--quiet", "--ff-only", head)
+            git.run(target, "merge", "--quiet", "--ff-only", "--no-overwrite-ignore", head)
         except WorkspaceError as exc:
-            logger.warning("Kept the checkout %s as it was: %s", target.name, exc)
+            logger.warning(_KEPT_CHECKOUT, extra={
+                "event": "coding_checkout_update_kept",
+                "reason": "timed_out" if git_timed_out(error=exc) else "git_failed",
+                "error_type": type(exc).__name__,
+            })
 
     def _checkout_row(self, *, clone_id: str, target: Path, inspection: WorkspaceInspection) -> ProjectResource:
         """The repository row of the checkout at ``target``, on the branch its
