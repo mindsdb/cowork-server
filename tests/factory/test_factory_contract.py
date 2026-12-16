@@ -304,7 +304,12 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TrayNotesEdit.model_fields) == ["notes"]
     assert sorted(tray_contracts.TrayNoteEdit.model_fields) == ["note", "note_id"]
     assert sorted(tray_contracts.TraySendRowNote.model_fields) == ["anchor", "line", "note", "note_id"]
-    assert sorted(tray_contracts.TraySendRequest.model_fields) == ["intent", "notes", "page_id", "screen", "summary", "to"]
+    assert sorted(tray_contracts.TraySendRequest.model_fields) == [
+        "intent", "notes", "page_id", "screen", "summary", "thread_reply", "to",
+    ]
+    assert sorted(tray_contracts.TrayThreadReply.model_fields) == [
+        "line", "request_id", "revision", "text", "thread_id", "to", "version",
+    ]
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["coordinator", "notes", "returned", "writer"]
     assert sorted(tray_contracts.TrayWriter.model_fields) == ["agent_name", "harness", "session_id", "state"]

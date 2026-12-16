@@ -430,6 +430,24 @@ class TrayScreenRead(BaseModel):
     turn: TrayScreenTurn
 
 
+class TrayThreadReply(BaseModel):
+    """Reply to a thread on the displayed revision and page version.
+
+    The reader resolves the line. The sidecar supplies the stored passage.
+    Mirrored by TrayThreadReply in cowork's src/shared/factory-contract.ts.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    thread_id: str = Field(min_length=1)
+    revision: int = Field(strict=True, ge=1)
+    version: int = Field(strict=True, ge=1)
+    line: int = Field(strict=True, ge=1, le=TRAY_LINE_MAX)
+    text: str = Field(min_length=1, max_length=TRAY_NOTE_MAX_CHARS)
+    to: TrayRecipient
+    request_id: UUID
+
+
 class TraySendRequest(BaseModel):
     """Desktop main's body for a send. The sidecar resolves the recipient from
     the page record, never from a session the caller names."""
@@ -441,7 +459,8 @@ class TraySendRequest(BaseModel):
     summary: str | None = None
     intent: TrayIntent = "discuss"
 
-    notes: list[TraySendNote] = Field(min_length=1, max_length=TRAY_SEND_MAX_NOTES)
+    notes: list[TraySendNote] = Field(max_length=TRAY_SEND_MAX_NOTES)
+    thread_reply: TrayThreadReply | None = None
     #: The writer's screen just before the send; None when the screen can't
     #: tell, as with no mirror, an unrecognized screen or a Codex tab.
     screen: TrayScreenRead | None = None
@@ -453,6 +472,16 @@ class TraySendRequest(BaseModel):
         if isinstance(value, dict) and "session" in value:
             return {key: item for key, item in value.items() if key != "session"}
         return value
+
+    @model_validator(mode="after")
+    def _one_source(self) -> Self:
+        reply = self.thread_reply
+        if reply is None:
+            if not self.notes:
+                raise ValueError("a tray send needs notes")
+        elif self.notes or self.to != reply.to or self.intent != "discuss" or self.summary is not None:
+            raise ValueError("a thread reply carries only its passage to the selected recipient")
+        return self
 
 
 class TrayPreview(BaseModel):

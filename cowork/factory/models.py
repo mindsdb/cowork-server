@@ -1679,6 +1679,52 @@ class LibraryTraySendNoteRow(FactoryModel, table=True):
     note: str | None = None
 
 
+class LibraryThreadRow(FactoryModel, table=True):
+    """A page's own margin conversation. A tray send uses its send id as its thread id.
+    Its row is needed only when the conversation changes independently of the send."""
+
+    __tablename__ = "library_threads"
+    __table_args__ = (
+        sa.Index("ix_library_threads_page", "page_id", "created_at"),
+        sa.UniqueConstraint("owner_user_id", "request_id", name="uq_library_thread_request"),
+        sa.CheckConstraint("state IN ('open', 'orphaned', 'resolved')", name="ck_library_thread_state"),
+    )
+
+    thread_id: str = Field(primary_key=True)
+    page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE")
+    owner_user_id: str
+    anchor: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    state: str
+    revision: int
+    #: An explicit Reopen leaves old deliveries resolved. A later resolution in Sent may close the thread again.
+    resolved_at_reopen: int = 0
+    created_at: datetime = Field(sa_type=UTCDateTime)
+    #: Only standalone comments have these fields. Keep creation idempotent across a later re-anchor.
+    comment: str | None = None
+    request_id: str | None = None
+    original_anchor: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON(none_as_null=True))
+
+
+class LibraryThreadReplyRow(FactoryModel, table=True):
+    """One Reply click. The linked send owns delivery, its current recipient and the agent's answer."""
+
+    __tablename__ = "library_thread_replies"
+    __table_args__ = (
+        sa.UniqueConstraint("owner_user_id", "request_id", name="uq_library_thread_reply_request"),
+        sa.UniqueConstraint("thread_id", "revision", name="uq_library_thread_reply_revision"),
+    )
+
+    send_id: str = Field(primary_key=True, foreign_key="library_tray_sends.send_id", ondelete="CASCADE")
+    thread_id: str = Field(foreign_key="library_threads.thread_id", ondelete="CASCADE")
+    owner_user_id: str
+    request_id: str
+    #: What this click sent, before a possible queue edit or a transfer to the coordinator.
+    text: str
+    recipient: str
+    revision: int
+    version: int
+
+
 class FactorySendRecordRow(FactoryModel, table=True):
     """One text send, the user's text from Chat or the coordinator's panel
     that desktop main keeps in a hosted tab's queue, and what became of it
