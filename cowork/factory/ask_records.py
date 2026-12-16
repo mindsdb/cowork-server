@@ -6,6 +6,7 @@ from typing import Literal, Self, get_args
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
+from cowork.factory.linear_contracts import LinearCard
 from cowork.factory.contract import (
     ClaudeStartEffort, CodexEffort, EngineWithdrawal, ModelId, StartHarness, WorkItemChangeOutcome,
     WorkItemChangeRefusal,
@@ -212,6 +213,8 @@ class Handoff(BaseModel):
     #: after it, on a harness Cowork has a sender for: Cowork sends the agent ``SIGN_OFF_LINE`` as the person's input
     #: (``cowork.factory.sign_off_line``).
     continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: The signed local draft still needs its own approved Linear issue before Plan can hand off.
+    linear_ticket_due: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The note the user typed with Send back, which Send back stores when it answers a sign-off, so the answered
     #: sign-off shows what the agent was asked to redo. It is never part of an opening.
     note: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -375,6 +378,7 @@ class AskOpening(BaseModel):
     changes: list[WorkItemChange] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
     #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
+    linear_write: LinearCard | None = Field(default=None, exclude_if=lambda value: value is None)
     draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
     answerable_in: list[Literal["inbox", "tab"]]
     opened_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))

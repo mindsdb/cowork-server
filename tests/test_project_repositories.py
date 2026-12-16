@@ -211,11 +211,31 @@ def test_a_project_with_rows_and_settings_builds_a_code_project(db):
     assert built is not None
     assert built.id == str(project.id)
     assert built.name == "Alpha"
+    assert built.max_project_resources == MAX_PROJECT_RESOURCES
     assert built.resources == [remote, folder]
     assert [folder.id for folder in built.folders] == ["remote", "notes"]
     assert built.default_engine_id == "claude"
     assert built.permission_mode is PermissionMode.workspace
     assert built.default_model == "gpt"
+
+
+def test_imported_branch_remote_survives_older_settings_saves_and_clears_on_manual_edit(db):
+    project = _project_row(db)
+    service = _service(db)
+    imported = RepositoryResource(**_remote(), default_branch="release", default_branch_remote="upstream")
+    service.add_resource(project, imported)
+    old_client = RepositoryResource.model_validate(imported.model_dump(exclude={"default_branch_remote"}))
+    service.stage_resources(project, [old_client.model_copy(update={"name": "renamed"})])
+    service.session.flush()
+    [kept] = service.list_resources(project)
+    assert kept.default_branch_remote == "upstream"
+    changed = apply_patch(kept, ProjectResourcePatch(default_branch="develop"))
+    assert changed.default_branch_remote is None
+
+    service.stage_resources(project, [kept.model_copy(update={"default_branch": "develop"})])
+    service.session.flush()
+    [changed] = service.list_resources(project)
+    assert changed.default_branch_remote is None
 
 
 def test_the_code_project_preserves_the_full_display_name(db):
@@ -424,14 +444,14 @@ def test_a_repeated_id_is_refused_and_adds_nothing(local_api):
     assert len(_repositories(local_api, project["id"])) == 1
 
 
-def test_the_twenty_fifth_row_is_refused_and_adds_nothing(local_api):
+def test_one_past_the_project_resource_limit_is_refused_and_adds_nothing(local_api):
     project = _create_project(local_api, "beta")
     url = f"/api/v1/projects/{project['id']}/repositories"
     for index in range(MAX_PROJECT_RESOURCES):
         response = local_api.post(url, json=_remote(f"r{index}", f"https://github.com/example/r{index}"))
         assert response.status_code == 201, response.text
 
-    extra = local_api.post(url, json=_remote("r24", "https://github.com/example/r24"))
+    extra = local_api.post(url, json=_remote("overflow", "https://github.com/example/overflow"))
 
     assert extra.status_code == 422, extra.text
     assert len(_repositories(local_api, project["id"])) == MAX_PROJECT_RESOURCES

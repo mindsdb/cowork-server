@@ -300,6 +300,11 @@ def approved_start_draft(*, session: Session, item: WorkItem, subject_session_id
     return None
 
 
+def linear_ticket_pending(*, item: WorkItem, signed: AskRow | None) -> bool:
+    return bool(signed and signed.handoff and signed.handoff.get("linear_ticket_due")
+                and not any(source.provider == "linear" for source in item.sources))
+
+
 def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
     if item.flow_step != "start_work":
         return None
@@ -308,6 +313,8 @@ def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id
         raise HandoffError("sign_off_required", hint=(
             'Open the draft with step_done(agent_step="sign_off", summary=...) and wait for the person to sign off.'
         ))
+    if linear_ticket_pending(item=item, signed=signed):
+        raise HandoffError("linear_ticket_due", hint="Create the signed ticket through its own approval before handing off.")
     return signed
 
 
@@ -1190,9 +1197,9 @@ def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) 
             finish_in_transaction(session=session, row=gate, state="withdrawn", reason="Agent ended", source="sidecar")
     next_agent = (following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
                   if item.work_kind and item.flow_step in flow_agents(item.work_kind) else None)
-    if item.flow_step == "start_work" and not approved_start_draft(
-        session=session, item=item, subject_session_id=event.session_id,
-    ):
-        next_agent = None
+    if item.flow_step == "start_work":
+        signed = approved_start_draft(session=session, item=item, subject_session_id=event.session_id)
+        if signed is None or linear_ticket_pending(item=item, signed=signed):
+            next_agent = None
     _open(session=session, item=item, subject_session_id=event.session_id, kind="ended", next_agent=next_agent,
           summary=f"{FLOW_AGENT_LABELS[item.flow_step]} ended without a hand-off.")

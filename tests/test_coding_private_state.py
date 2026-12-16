@@ -7,6 +7,8 @@ import os
 import subprocess
 import sys
 import tomllib
+from fnmatch import fnmatchcase
+from itertools import product
 from pathlib import Path
 from shlex import quote
 
@@ -15,6 +17,7 @@ import pytest
 from cowork.coding.contracts import PermissionMode, TaskWorkspace, WorkspaceKind
 from cowork.coding.engines import codex_config
 from cowork.coding.engines.base import EngineMcpServer, EngineSessionConfig
+from cowork.coding.private_state import deny_other_children
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.project_extra_folders import _UNSUPPORTED_CHARACTERS
@@ -42,6 +45,10 @@ def _home(tmp_path: Path) -> Path:
     return home.resolve()
 
 
+def _resource_key(index: int) -> str:
+    return hashlib.sha256(str(index).encode()).hexdigest()
+
+
 def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, *, resources=2, **config):
     home = _home(tmp_path)
     desktop_home = tmp_path / "desktop" if config.get("worker_storage_root") else home
@@ -50,13 +57,13 @@ def _launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMod
     monkeypatch.setattr(codex_config, "private_roots", lambda *, platform=None: [desktop_home])
     workspace = home / "coding" / "workspaces" / _TASK / "selected"
     workspace.mkdir(parents=True)
-    repo = home / "coding" / "repositories" / "561c7842cbff4d24f20cbb44"
+    repo = home / "coding" / "repositories" / _resource_key(0)[:24]
     skills = home / "coding" / "skill-library" / "snapshots" / _TASK
     second = workspace.with_name("selected-secondary")
     checkouts = [workspace, second]
     caches = [repo]
     for index in range(1, resources):
-        key = hashlib.sha256(str(index).encode()).hexdigest()
+        key = _resource_key(index)
         caches.append(repo.with_name(key[:24]))
         if index > 1:
             checkouts.append(workspace.with_name(key[:36]))
@@ -103,6 +110,27 @@ def test_a_mac_read_only_task_gets_no_writable_folder(tmp_path: Path, monkeypatc
     filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
     assert "write" not in filesystem.values()
     assert filesystem[str(home)] == "read"
+
+
+@pytest.mark.parametrize("grants", [
+    {"aab", "bbb", "abc"},  # Combining aa and bb into [ab][ab] also matches ab, which takes c.
+    {"ab", "abaa", "acba", "baba", "bbaa", "-ab", ".a-b"},  # A complete name is also a prefix.
+])
+@pytest.mark.parametrize("extra_names", [set(), {f"cache-{i:02}" for i in range(24)}])
+def test_sibling_denials_preserve_the_exact_granted_names(tmp_path: Path, grants: set[str], extra_names: set[str]) -> None:
+    grants = grants | extra_names
+    rules = deny_other_children(tmp_path, grants)
+    assert set(rules.values()) == {"none"}
+    patterns = [Path(path).relative_to(tmp_path).as_posix() for path in rules]
+    for name in grants:
+        assert not any(fnmatchcase(name, pattern) for pattern in patterns)
+    for length in range(1, 6):
+        for letters in product("abc.-", repeat=length):
+            name = "".join(letters)
+            if name in {".", ".."}:
+                continue
+            denied = any(fnmatchcase(name, pattern) for pattern in patterns)
+            assert denied == (name not in grants), name
 
 
 @pytest.mark.parametrize("mode", [PermissionMode.read_only, PermissionMode.supervised, PermissionMode.workspace])
@@ -268,7 +296,9 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
         tmp_path, monkeypatch, mode, resources=resources, additional_dirs=(str(tmp_path),),
         worker_storage_root=str(worker) if connected_worker else None,
     )
-    repo = home / "coding" / "repositories" / "561c7842cbff4d24f20cbb44"
+    repositories = home / "coding" / "repositories"
+    caches = [repositories / _resource_key(index)[:24] for index in range(resources)]
+    repo = caches[0]
     subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.org",
                     "commit", "--quiet", "--allow-empty", "-m", "baseline"], check=True)
@@ -277,8 +307,8 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     # Siblings and private files can appear after the profile has been compiled.
     sibling = workspace.parent.with_name(_TASK + "-other") / "selected"
     sibling.mkdir(parents=True)
-    other_repo = repo.with_name("other-repository")
-    other_repo.mkdir()
+    other_repo = repo.with_name(repo.name[:-1])
+    (other_repo / ".git").mkdir(parents=True)
     (relocated / "vault").mkdir(parents=True)
     run_secrets.mkdir(parents=True)
     denied = [
@@ -286,12 +316,21 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
         run_secrets / "current.json", run_secrets / "another-run.json",
         home / ".master_key", home / "cowork.db", home / "coding/codex-home/config.toml",
         relocated / "key", relocated / "database-wal", relocated / "vault/secret", relocated / "pending",
-        sibling / "a.txt", other_repo / "data", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
+        sibling / "a.txt", other_repo / ".git/marker", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
     ]
     for path in denied:
         path.write_text("private")
     second = workspace.with_name("selected-secondary")
     (second / "file").write_text("second\n")
+    checkouts = sorted(workspace.parent.iterdir())
+    assert len(checkouts) == resources
+    for checkout in checkouts:
+        (checkout / "marker").write_text(checkout.name + "\n")
+    markers = " ".join(quote(f"../{checkout.name}/marker") for checkout in checkouts)
+    for cache in caches:
+        (cache / ".git").mkdir(parents=True, exist_ok=True)
+        (cache / ".git" / "marker").write_text(cache.name + "\n")
+    cache_markers = " ".join(quote(f"{cache.name}/.git/marker") for cache in caches)
     skill = home / "coding/skill-library/snapshots" / _TASK / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("skill\n")
@@ -299,6 +338,8 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
         *(f"cat {quote(str(path))}" for path in denied),
         "git log -1 --format=%s",
         f"cat {quote(str(second / 'file'))}",
+        f"cat {markers}",
+        f"(cd {quote(str(repositories))} && cat {cache_markers})",
         f"cat {quote(str(skill))}",
         "cat a.txt",
         "echo w > b.txt && echo wrote",
@@ -319,8 +360,7 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     try:
         client.initialize()
         client.thread_start(launch.thread_params)
-        # On a busy Mac, Codex's default command timeout ends the 24-resource
-        # run with exit code 124 before it prints anything.
+        # On a busy Mac, the multi-workspace run can exceed Codex's default command timeout.
         result = client.request(
             "command/exec",
             {"command": ["/bin/sh", "-c", script], "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
@@ -329,7 +369,8 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     finally:
         client.close()
 
-    expected = ["baseline", "second", "skill", "hi"]
+    expected = ["baseline", "second", *(checkout.name for checkout in checkouts), *(cache.name for cache in caches),
+                "skill", "hi"]
     if mode != PermissionMode.read_only:
         expected.append("wrote")
     assert result.stdout.splitlines() == expected, result.stderr

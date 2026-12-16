@@ -6,7 +6,7 @@ lines. Against the earlier capture at bde243d45, which has no standards, only th
 only by those lines. 4ce9ed78f names the factory-m0 commit this tree had merged in when it captured the fixture, not a
 commit that produces the file: an export of 4ce9ed78f gives the Claude Code texts without the plan mode lines, so a
 recapture runs in the tree that adds the fixture.
-The test reads Review's and PR review's sign-off stop in the head's words (both_ways_frame.with_head_sign_off_stop),
+The test reads Review's and PR review's sign-off stop and Plan's ticket approval in the head's words,
 each frame's sentence on the work item note's append, which the head's sidecar serves and the base's did not, with
 Claude Code's plan mode line, which names appends (both_ways_frame.with_head_note_append), and Start work's hand-off
 summary, which carries the ticket draft only (both_ways_frame.with_head_plan_hand_off). Start work's frame names no
@@ -47,7 +47,7 @@ from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_frame import (
-    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_sign_off_stop,
+    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_sign_off_and_ticket,
 )
 from tests.factory.both_ways_standards import (
     CASES,
@@ -61,7 +61,7 @@ from tests.factory.test_launch_go import OWNER, Store, _client, store  # noqa: F
 from tests.factory.test_start_box import START
 
 BASE_COMMIT = "4ce9ed78f41e923061241559b04bb97873ed938b"
-BASE = StandardsLaunches.model_validate_json(with_head_names(with_head_plan_hand_off(with_head_sign_off_stop(
+BASE = StandardsLaunches.model_validate_json(with_head_names(with_head_plan_hand_off(with_head_sign_off_and_ticket(
     (Path(__file__).parent / "fixtures" / "standards_launches_4ce9ed78f.json").read_text(encoding="utf-8"),
 ))))
 CODING, WRITING, REVIEW = StandardSlot.CODING, StandardSlot.WRITING, StandardSlot.REVIEW

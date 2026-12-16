@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 # A clone of a large repository on a slow link takes minutes. The window waits
 # on the request, so the bound stays finite.
 CLONE_TIMEOUT_SECONDS = 900
+# How long an existing checkout's update may wait for its remote. The user waits
+# on it, and the checkout works without it.
+UPDATE_TIMEOUT_SECONDS = 30
 
 # A temporary clone dated earlier than this belongs to no running clone, since
 # Git's timeout ends every clone sooner. The margin covers the clone's own
@@ -309,8 +312,9 @@ class CodeProjectService:
         and return its row with the checkout's path and branch.
 
         The new folder is ``<parent>/<repository name>``. When that folder is
-        already a checkout of the same repository, its row is the answer. Any
-        other folder there is refused, so a clone never writes into the user's
+        already a checkout of the same repository, its row is the answer, and
+        ``update_existing`` first brings its default branch up to date
+        (``_update_checkout``). Any other folder there is refused, so a clone never writes into the user's
         files. Git writes into a hidden sibling first, and only a finished
         checkout is renamed into place, so a failed or stopped clone removes
         what it wrote. A clone that a quit or a crash interrupted leaves its
@@ -338,6 +342,8 @@ class CodeProjectService:
             )
             if existing is None:
                 raise WorkspaceError(f"{target} already exists. Choose another folder")
+            if request.update_existing:
+                self._update_checkout(target=target, credentials=credentials)
             return existing
         with _CLONES_LOCK:
             if request.id in _RUNNING_CLONES:
@@ -415,6 +421,28 @@ class CodeProjectService:
         if any(same_repository(first=row.source_url, second=source) for source in sources):
             return row
         return None
+
+    def _update_checkout(self, *, target: Path, credentials: GitPushCredentials | None) -> None:
+        """Fast-forward the checkout's default branch to its ``origin``.
+
+        It changes only a checkout that has that branch checked out, no local
+        changes, and no commit of its own. Any other one stays as it is, and
+        so does one whose ``origin`` can't be reached, so a reused checkout
+        still answers offline.
+        """
+        git = self.workspaces.git
+        try:
+            inspection = self.workspaces.inspect(str(target))
+            head = git.run(target, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", check=False).stdout.strip()
+            if inspection.dirty or head != f"refs/remotes/origin/{inspection.branch}":
+                return
+            git.run(
+                target, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{inspection.branch}:{head}",
+                environment=credentials.environment if credentials else None, timeout=UPDATE_TIMEOUT_SECONDS,
+            )
+            git.run(target, "merge", "--quiet", "--ff-only", head)
+        except WorkspaceError as exc:
+            logger.warning("Kept the checkout %s as it was: %s", target.name, exc)
 
     def _checkout_row(self, *, clone_id: str, target: Path, inspection: WorkspaceInspection) -> ProjectResource:
         """The repository row of the checkout at ``target``, on the branch its

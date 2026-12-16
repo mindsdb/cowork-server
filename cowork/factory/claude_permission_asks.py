@@ -16,6 +16,7 @@ from threading import Event, Lock
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from pydantic import JsonValue
 from sqlalchemy import or_
@@ -36,7 +37,7 @@ from cowork.factory.claude_hook_decisions import (
 )
 from cowork.factory.claude_permission_grants import hook_decision, permission_grant
 from cowork.factory.claude_transcript import TranscriptCalls, TranscriptUnreadable, read_transcript_calls, transcript_conversation
-from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
+from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS, CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr, hook_refusal
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
 from cowork.factory.hook_inputs import (
@@ -44,6 +45,7 @@ from cowork.factory.hook_inputs import (
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit, tool_key,
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
+from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.plan_picks import plan_go_held
@@ -83,6 +85,8 @@ class ClaudePermissions:
         #: A subagent's asks share the main thread's conversation, so several can wait at once.
         self._sent: dict[tuple[int, str], set[str]] = {}
         self._lock = Lock()
+        # A native reminder for the same prompt should reuse its Linear card while this HTTP call waits.
+        self.linear_prompts: WeakValueDictionary[tuple[int, str, str], LinearHookWait] = WeakValueDictionary()
 
     def sent_answer(self, key: tuple[int, str], ask_id: str) -> None:
         with self._lock:
@@ -119,7 +123,7 @@ class PermissionChanges:
     closed: list[str] = field(default_factory=list)
     opened: bool = False
     enriched: bool = False
-    wait: HookWait | None = None
+    wait: HookWait | LinearHookWait | None = None
     #: The hook's answer when it needs no ask.
     settled: SettledHook | None = None
 
@@ -127,7 +131,7 @@ class PermissionChanges:
         """Publish only changes that survived the transaction, under the writer lock."""
         if self.closed:
             get_ask_broker(db_uri=db_uri).release_closed(ask_ids=self.closed)
-        if self.wait is not None:
+        if isinstance(self.wait, HookWait):
             self.wait.broker.attach_hold(self.wait.ask_id, self.wait)
         if self.enriched:
             notifier_for(db_uri=db_uri).publish_state_change()
@@ -212,7 +216,7 @@ class SettledHook:
 
 
 #: What the hook's HTTP call waits on for the JSON it prints.
-HookReply = HookWait | SettledHook
+HookReply = HookWait | LinearHookWait | SettledHook
 
 
 class PermissionWait(HookWait):
@@ -802,6 +806,23 @@ def _observe_hook(
             kind = "plan_review"
             plan = plan_text(payload.tool_input)
             actionable = dialog_answers and plan is not None
+        elif tool in LINEAR_HOOK_TOOLS:
+            if not dialog_answers:
+                # Older or unbound hooks defer to the tab. A native allow only lets the call reach its tool.
+                return
+            placeholder = _placeholder(rows, payload) or _agent_list_card(
+                db=db, session_id=session_id, payload=payload, began=hook.relay_started_at() or hook.received_at,
+                changes=changes,
+            )
+            if placeholder is not None:
+                finish_in_transaction(session=db, row=placeholder, state="withdrawn", source="sidecar",
+                                      reason="The Linear approval shows this request")
+                changes.closed.append(placeholder.ask_id)
+            changes.wait = LinearHookWait(scope=scope, session_id=session_id, tool_name=LINEAR_HOOK_TOOLS[tool],
+                                          arguments=payload.tool_input, request_id=str(uuid4()),
+                                          timeout_seconds=ASK_USER_TIMEOUT_SECONDS)
+            observer.linear_prompts[scope.launch_seq, payload.session_id, payload.prompt_id] = changes.wait
+            return
         elif tool == DRAFT_PR_HOOK_TOOL:
             # The draft PR ask in place of a permission card. The call reuses it, and the tool runs its own checks.
             kind = "reaches_people"
@@ -837,6 +858,9 @@ def _observe_hook(
             origins = {"permission_prompt", "PermissionRequest"}
         matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
         if not matching and origin == "permission_prompt" and payload.agent_id is None:
+            # Claude can send a reminder while its Linear hook waits. The Linear card is already the prompt.
+            if (scope.launch_seq, payload.session_id, payload.prompt_id) in observer.linear_prompts:
+                return
             # Claude Code reminds the user of an in-process teammate's dialog
             # about 6 s after it opens, with no agent ID and the lead's prompt
             # ID of the reminder's own time. Desktop main reads a reminder

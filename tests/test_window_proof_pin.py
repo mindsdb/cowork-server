@@ -257,6 +257,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/connections", ("PATCH",)): (
         "change which GitHub credentials and Linear team the Project's agents can read"
     ),
+    ("/api/v1/factory/projects/{project_id}/repository-import/preview", ("POST",)): (
+        "enumerate repositories and remotes inside a folder on the user's computer"
+    ),
+    ("/api/v1/factory/projects/{project_id}/repository-import/add", ("POST",)): (
+        "register local checkouts as folders for the Project's future worktrees"
+    ),
     ("/api/v1/factory/projects/{project_id}/extra-folders", ("PUT",)): (
         "change which folders outside the Project every agent of the Project can read and write"
     ),

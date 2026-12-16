@@ -301,6 +301,18 @@ class ClaudeHookReceipt(FactoryModel, table=True):
     source_id: str = Field(primary_key=True, max_length=64)
 
 
+class LinearWriteReceipt(FactoryModel, table=True):
+    """Reserve a logical issue or an approved update across cancellation, retry and restart."""
+
+    __tablename__ = "factory_linear_writes"
+
+    work_item_id: str = Field(primary_key=True)
+    target: str = Field(primary_key=True)
+    ask_id: str
+    provider_id: str
+    source: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+
+
 class AskRow(FactoryModel, table=True):
     """The broker's record of one wait, scoped to its producer's store.
 
@@ -348,6 +360,9 @@ class AskRow(FactoryModel, table=True):
     rules: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     messages_unchecked: bool
     memory_change: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
+    linear_write: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    # Private binding and approved text; the event contains only the proposed public card.
+    linear_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     proposal: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
     handoff: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))

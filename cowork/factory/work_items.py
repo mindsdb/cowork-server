@@ -32,6 +32,7 @@ from cowork.factory.work_item_contracts import (
     ItemType,
     Origin,
     SavedPrompt,
+    SourceLink,
     WorkItem,
     WorkItemCreate,
     WorkItemMode,
@@ -404,6 +405,17 @@ def _change_in_transaction(*, session: Session, owner_user_id: str, work_item_id
     if event is not None:
         append_in_transaction(session=session, event=event)
     return record
+
+
+def add_linear_source_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, source: SourceLink,
+) -> WorkItem:
+    """Attach the created ticket and record the change in the provider receipt's write."""
+    def attach(db: Session, row: FactoryWorkItemRow) -> None:
+        if not any(link["provider"] == "linear" and link["ref"] == source.ref for link in row.sources):
+            row.sources = [*row.sources, source.model_dump(mode="json")]
+
+    return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=attach)
 
 
 def _snooze(until: datetime | None) -> Apply:

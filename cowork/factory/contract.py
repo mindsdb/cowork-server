@@ -606,6 +606,8 @@ NextAgentRefusalCode = Literal[
     # (``handoffs.sign_off_successor``) and hasn't handed off since, so the
     # agent after it waits for that hand-off.
     "draft_pr_due",
+    # Plan signed off locally and awaits the separate Linear ticket approval.
+    "linear_ticket_due",
 ]
 
 #: The coordinator's panel: POST starts the Cowork project's coordinator from
@@ -1174,6 +1176,9 @@ COWORK_MCP_SERVER = "cowork"
 #: ``mcp_bridge`` keeps its own literal, since it runs on the standard library
 #: alone, and a test pins it to this one.
 DRAFT_PR_TOOL = "pr_create_draft"
+LINEAR_CREATE_TOOL = "linear_issue_create"
+LINEAR_UPDATE_TOOL = "linear_issue_update"
+LINEAR_WRITE_TOOLS = (LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL)
 
 #: Cowork's MCP tools that write outside Cowork, to GitHub or Linear. Each opens
 #: its own Reaches other people ask. A hosted session's settings also ask before
@@ -1186,7 +1191,7 @@ DRAFT_PR_TOOL = "pr_create_draft"
 #: ``pr_create_draft`` is left off Anton (``mcp_tools.PR_CREATE_DRAFT``), since
 #: its ask holds the call's MCP request.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, "linear_issue_create")
+COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, *LINEAR_WRITE_TOOLS)
 
 #: Where a hosted session's OTLP exporter sends, which adds ``/v1/logs`` and
 #: ``/v1/metrics``. Mirrored in cowork's src/shared/factory-contract.ts.
