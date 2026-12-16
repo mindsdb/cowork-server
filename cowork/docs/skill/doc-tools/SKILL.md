@@ -26,7 +26,11 @@ Doc Markdown, used in `create_doc`, `insert` and `replace`:
   - Inline data holds up to 8 series.
   - Prefer drawing a chart from its table, so the numbers live in one place and the user's edits flow through.
 - Diagrams are a fenced `mermaid` block holding Mermaid source, drawn as a picture: a flowchart, a sequence, a state, an ER or a gantt diagram. For example, `flowchart LR` on the first line, then `A["Order (new)"] --> B{Paid?}` and `B -->|Yes| C[Ship]`.
-  - In a flowchart, put a node's or a link's label in double quotes when it holds brackets, parentheses, a colon or a semicolon. In other diagrams leave the quotes out, and keep semicolons out of messages and colons out of a gantt task's name.
+  - Flowchart: put every label that is more than plain words in double quotes: `A["/api/x (v2)"]`, `B -->|"Yes: paid"| C`. Inside a label, quote with single quotes. Don't use `end` as a node's id.
+  - ER diagram: put a relation's label, an entity's name or an attribute's comment in double quotes when it has more than one word: `A ||--o{ B : "places many"`.
+  - State diagram: name a state of more than one word with `state "In review" as R`, then use `R`.
+  - No quotes in a sequence diagram's messages, a state's transition labels or a gantt task's name. Keep semicolons out of messages and colons out of a task's name.
+  - A gantt diagram's axis shows month and day. When it runs for more than a year, add the line `axisFormat %Y-%m`.
   - Keep it to about 30 nodes, so it stays readable in the page's column. Split a bigger one.
   - The app sets the colours and fonts. Leave out `%%{init}%%`, front matter, HTML, `click` and image shapes.
   - You can't see whether it drew. Keep the syntax simple, and fix it if the user says it doesn't show.

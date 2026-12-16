@@ -26,7 +26,7 @@ from cowork.docs.render import PAGE_CSS, doc_html
 # Shared with cowork (components/markdown/drawMermaid.js); see its README. The
 # same digest is pinned in cowork's components/markdown/drawMermaid.test.js.
 _CONTRACT_BYTES = (Path(__file__).parent / "fixtures" / "docs_diagram" / "contract.json").read_bytes()
-_CONTRACT_SHA256 = "f5078aa3060b1c55bf36805b14cb28b8e962bc084f8a3537fcc002b94cbdba0c"
+_CONTRACT_SHA256 = "94e899e431a72bca69e70a86cb6662a0947781aef5c590a0225b874d2436d992"
 _CONTRACT = json.loads(_CONTRACT_BYTES)
 
 SOURCE = "flowchart LR\n  A[Start] --> B[End]"
@@ -87,6 +87,11 @@ def test_the_script_is_pinned_and_waits_for_the_page():
     assert "<script src" not in DIAGRAM_JS and DIAGRAM_JS.count("</script>") == 1
 
 
+def test_the_picture_reads_as_its_source():
+    # The page has no other way to the source once the picture takes its place.
+    assert "img.alt='Diagram: '+source" in DIAGRAM_JS
+
+
 def test_a_hostile_source_stays_text():
     page = doc_html(_doc([_diagram("flowchart LR\n A[\"</code></script><img src=x onerror='alert(1)'>\"]")]))
     assert "<img src=x" not in page
@@ -113,6 +118,9 @@ def test_a_fence_comes_back_as_it_was_written():
 def test_the_agent_is_told_about_diagrams():
     assert "tables, charts, diagrams and tasks" in DOC_PROMPT
     assert "fenced `mermaid` block" in DOC_SKILL_MD
+    # Mermaid fails on these without the quotes, and the agent can't see that it did.
+    assert '`A ||--o{ B : "places many"`' in DOC_SKILL_MD
+    assert '`state "In review" as R`' in DOC_SKILL_MD
 
 
 def test_the_fixture_is_the_copy_cowork_pins():
