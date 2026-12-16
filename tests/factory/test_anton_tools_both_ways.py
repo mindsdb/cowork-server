@@ -20,7 +20,8 @@ At the head, each Anton chat against its Claude Code twin in the same run:
   Both coordinators work in one project and the Anton one launches last, so its Claude Code twin gets
   ``not_your_page`` for all three. The Anton coordinator's Context save makes the project's pages and lands on version
   2, its Log save adds an entry, and its State save, which sends no ``base_version`` for the page that save made,
-  answers ``base_version_required``.
+  answers ``base_version_required``. The current coordinator reads another writer's findings in the project.
+  Its older Claude Code twin gets ``not_found`` for both the original report and the one the updater revised.
 - The composer chat lists no tool and adds no line, and a real composer turn lists no Factory tool and holds no
   Library line.
 - The ended Anton agent's next turn lists no tool and adds no line, and each call from the list its turn held answers
@@ -204,8 +205,18 @@ def test_an_anton_chat_reads_every_answer_its_twin_reads_and_leaves_what_it_leav
     refusals = {call: text for call, text in NAMED_REFUSALS.items() if call not in apart}
 
     assert anton.writer == f"<session:{chat}>"
-    assert {call: _answer(anton.calls[call], chat) for call in calls} == {
-        call: _answer(claude_code.calls[call], twin) for call in calls}
+    anton_answers = {call: _answer(anton.calls[call], chat) for call in calls}
+    twin_answers = {call: _answer(claude_code.calls[call], twin) for call in calls}
+    if chat == "anton_coordinator":
+        for call, page_id in (("read_other_writer", "<seeded>"), ("read_granted", "<granted:claude_code_updater>")):
+            page = next(page for page in BASE.pages if page.page == page_id)
+            text, is_error = anton_answers.pop(call)
+            assert not is_error
+            assert json.loads(text) == {
+                "page_id": page_id, "version": page.head_version, "title": page.title, "markdown": page.markdown,
+            }
+            assert twin_answers.pop(call) == ("not_found", True)
+    assert anton_answers == twin_answers
     assert {call: anton.calls[call].text for call in refusals} == refusals
     assert _left_by(run, chat) == _left_by(run, twin)
     # Each write held apart is a refusal, with its denial, for the twin alone.

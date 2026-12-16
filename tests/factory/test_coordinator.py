@@ -130,7 +130,8 @@ async def test_the_start_card_launches_one_coordinator_on_no_work_item(api, fact
         for tool in ("session_list", "work_item_list", "work_item_get", "session_propose"):
             assert tool in answer["start_line"]
         # A Codex tab coordinator loads no skill, so its start line carries the project pages' rules.
-        for words in ("library_read as project:state, project:log and project:context",
+        for words in ("latest_findings_page_id from session_list with library_read",
+                      "library_read as project:state, project:log and project:context",
                       "Add one Log entry with library_write and kind log for each close, drop, reopen or hand-off",
                       "check work_item_list's done and dropped work items against the Log",
                       "Keep Context's Repositories section equal to work_item_list's project.repositories",
