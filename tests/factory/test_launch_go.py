@@ -297,7 +297,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
         # The agent's frame opens memory.md, before every memory slot.
         assert memory.startswith(start_work_frame(store) + "\n\n")
         order = [
-            "You are Start work on work item", "Sam, staff engineer", "Always run the tests before a commit.", "# Project Memory",
+            "You are the Plan agent on work item", "Sam, staff engineer", "Always run the tests before a commit.", "# Project Memory",
             "Never touch the vendored folder.", "The sync job retries three times.",
         ]
         assert [memory.index(line) for line in order] == sorted(memory.index(line) for line in order)

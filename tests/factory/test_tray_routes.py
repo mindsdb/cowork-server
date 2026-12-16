@@ -34,7 +34,9 @@ from cowork.factory.contract import (
 )
 from cowork.factory.hosted_tabs import set_visibility
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactorySessionRow, LibraryPageRow, LibraryTrayNoteRow, LibraryTraySendRow
+from cowork.factory.models import (
+    FactoryHostedTab, FactorySessionRow, LibraryPageRow, LibraryTrayNoteRow, LibraryTraySendRow,
+)
 from cowork.factory.session_state import SessionProjection, SessionState
 from cowork.factory.tray_checks import settle_due_sends
 from cowork.factory.tray_contracts import TrayReason, TrayRefusal, TrayWriterHarness
@@ -944,12 +946,41 @@ def test_preview_measures_the_complete_message_and_send_rechecks_the_limit(*, fa
     assert sends(client=library_api, page_id=page) == []
 
 
-def test_a_writer_whose_terminal_exited_holds_the_send_as_tab_gone(*, factory_home, library_api, page, writer):
-    """Exit 0 is the agent's end."""
+def test_a_writer_whose_terminal_exited_on_its_end_takes_the_send_proposed(*, factory_home, library_api, page, writer):
+    """Exit 0 is the agent's end, so the send waits for the user's go to reopen it (``test_tray_reopen``)."""
     exit_writer(db_uri=factory_home.db_uri, seq=writer, exit_code=0)
     note = add_note(client=library_api, page_id=page)
     answer = send(client=library_api, page_id=page, notes=[note]).json()
-    assert (answer["delivered"], answer["reason"]) == ("held", "tab_gone")
+    assert (answer["delivered"], answer["reason"], answer["reopen"]["go"]) == ("proposed", None, "open")
+    assert tray_notes(client=library_api, page_id=page) == []
+
+
+@pytest.mark.parametrize("harness", ["codex_tab", "codex_engine", "anton"])
+def test_an_ended_writer_of_every_harness_takes_the_send_proposed(*, factory_home, library_api, page, harness):
+    db_uri = factory_home.db_uri
+    seq = launch(db_uri=db_uri, harness=harness)
+    if harness == "codex_tab":
+        spawn(db_uri=db_uri, expected_seq=seq)
+        with write_transaction(db_uri=db_uri) as session:
+            # End agent closed the tab, so its launch is no longer open.
+            tab = session.get(FactoryHostedTab, WRITER)
+            tab.pid, tab.closed_at = None, datetime.now(UTC)
+            session.add(tab)
+    set_state(db_uri=db_uri, state="done")
+    note = add_note(client=library_api, page_id=page)
+    answer = send(client=library_api, page_id=page, notes=[note]).json()
+    assert (answer["delivered"], answer["harness"], answer["reopen"]["go"]) == ("proposed", harness, "open")
+    assert tray_notes(client=library_api, page_id=page) == []
+    (row,) = sends(client=library_api, page_id=page)
+    assert (row["state"], row["reopen"]) == ("proposed", answer["reopen"])
+
+
+def test_an_ended_row_whose_terminal_still_runs_still_holds_the_send(*, factory_home, library_api, page, writer):
+    """The row reads Ended before the terminal's exit reaches Cowork, so the send waits in desktop main's queue."""
+    set_state(db_uri=factory_home.db_uri, state="done")
+    note = add_note(client=library_api, page_id=page)
+    answer = send(client=library_api, page_id=page, notes=[note]).json()
+    assert (answer["delivered"], answer["reason"], answer.get("reopen")) == ("queued", "no_input_state", None)
 
 
 @pytest.mark.parametrize("exit_code", [1, None])

@@ -26,6 +26,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from cowork.factory.work_item_contracts import PR_FIX, WorkKind
+from tests.factory.both_ways_frame import with_head_names
 from tests.factory.both_ways_kind_gates import (  # noqa: F401 - caller and api are the run's fixtures
     CELLS,
     GATES,
@@ -99,8 +100,10 @@ def _in_head_words(line: str | None) -> str | None:
     return line
 
 
-#: The base's outcome for each cell, by the cell's id, with Start work's draft sentence in the head's words.
-BASE_OUTCOMES = {cell: with_head_draft_line(outcome) for cell, outcome in BASE.by_cell().items()}
+#: The base's outcome for each cell, by the cell's id, with its hints and start lines in the head's names.
+NAMED_OUTCOMES = KindGatesColumn.model_validate_json(with_head_names(FIXTURE.read_text(encoding="utf-8"))).by_cell()
+#: Those outcomes with Start work's draft sentence in the head's words.
+BASE_OUTCOMES = {cell: with_head_draft_line(outcome) for cell, outcome in NAMED_OUTCOMES.items()}
 
 #: The agents with a sign-off step, and the agents whose hand-off cells also run on Codex · MindsHub.
 SIGNS_OFF = ("start_work", "build", "review", "debug", "pr_review")
@@ -404,7 +407,7 @@ def test_the_fixture_is_as_the_capture_wrote_it():
 
 
 def test_only_start_works_draft_sentence_is_read_in_the_heads_words():
-    captured = BASE.by_cell()
+    captured = NAMED_OUTCOMES
     reworded = {cell for cell, outcome in captured.items() if BASE_OUTCOMES[cell] != outcome}
     for base, head in DRAFT_LINES.items():
         # The base holds each sentence the substitution replaces, once in a line, and no sentence of the head's.

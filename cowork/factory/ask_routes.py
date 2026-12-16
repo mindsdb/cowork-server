@@ -17,6 +17,7 @@ from cowork.factory.ask_answers import (
     AnswerItem, AskError, PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer,
 )
 from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, hook_plan_ask, refuse_chat_answers
+from cowork.factory.tray_reopen import record_reopen_go, writer_reopen_ask
 from cowork.factory.ask_hunks import QuestionHunks, read_question_hunks
 from cowork.factory.ask_ids import decode_ask_id
 from cowork.factory.change_decisions import ChangeAnswer, ChangeChoice
@@ -191,6 +192,11 @@ async def answer_ask(
     try:
         # An Anton question takes its answer in the chat's own route, so neither branch below may write for it.
         await asyncio.to_thread(refuse_chat_answers, db_uri=db_uri, ask_id=target)
+        if await asyncio.to_thread(writer_reopen_ask, db_uri=db_uri, ask_id=target):
+            # A tray send's Reopen records its go, which desktop main's reopen of the ended writer then uses.
+            ask = await asyncio.to_thread(record_reopen_go, db_uri=db_uri, owner=start_owner(request=request),
+                                          ask_id=target, body=body)
+            return AnswerReceipt(ask_id=ask.ask_id, state=ask.state, sent_at=ask.sent_at, continue_line=False)
         # ``send_back`` also names a Claude Code agent's Keep planning, which the ask of its own plan takes through
         # the broker. Every other hand-off decision, and ``send_back`` on any other ask, reaches the hand-off gate,
         # which refuses it on a Claude Code agent's own dialog.

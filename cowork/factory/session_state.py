@@ -903,6 +903,11 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
             and row.state != "done"):
         return _transition(row.model_copy(update={"blocking_asks": {}, "interrupted_step_at": None}),
                            "done", "transcript_missing", event.at, action="resume")
+    if (kind == "session.ended" and claude and source == "launcher" and data.get("reason") == "transcript_missing"
+            and row.state == "done" and row.line_code != "transcript_missing"):
+        # The tray's Reopen of an ended agent found its transcript gone. The row stays Ended, says why, and offers
+        # nothing (``session_resume.mark_missing_transcript_in_transaction``).
+        return _transition(row, "done", "transcript_missing", event.at)
     if row.state == "done" and (row.line_code in {"ended_by_user", "transcript_missing"} or not hosted_process_result):
         return row
     if codex_tab and kind == "adapter.degraded" and source == "sidecar" and data.get("reason") == "sidecar_restarted":

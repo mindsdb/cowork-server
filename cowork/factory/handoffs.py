@@ -837,7 +837,7 @@ def _submit(
     if "next" in args.model_fields_set:
         if args.agent_step is not None:
             if args.agent_step == "sign_off" and item.flow_step in _SIGN_OFF_AGENTS:
-                opening = 'Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
+                opening = 'Open Sign-off with step_done(agent_step="sign_off", summary=...), omitting next.'
                 if item.work_kind is None:
                     # The sign-off carries Start work's pick, and the kind names the agent Cowork offers next.
                     raise HandoffError("invalid_argument", hint=f"{opening} {KIND_REQUIRED_HINT}")
