@@ -38,7 +38,7 @@ def test_child_connection_forks_source_and_discards_only_its_new_thread(tmp_path
     client.request.return_value = SimpleNamespace(data=[])
     client.thread_fork.return_value.thread.id = "new-child"
     client.next_notification.side_effect = OSError("end of test stream")
-    monkeypatch.setattr("openai_codex.client.CodexClient", lambda **_: client)
+    monkeypatch.setattr("cowork.coding.engines.codex_client.PatchFilesCodexClient", lambda **_: client)
     monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
     child = codex_module.CodexEngineSession(
         cowork_root=tmp_path, workspace=tmp_path,
@@ -76,7 +76,7 @@ def test_only_codes_own_plan_task_sends_codex_plan_mode(tmp_path, monkeypatch, t
     client.request.return_value = SimpleNamespace(data=[])
     client.thread_start.return_value.thread.id = "thread"
     client.next_notification.side_effect = OSError("end of test stream")
-    monkeypatch.setattr("openai_codex.client.CodexClient", lambda **_: client)
+    monkeypatch.setattr("cowork.coding.engines.codex_client.PatchFilesCodexClient", lambda **_: client)
     monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
     # The Mock client resolves no config layers for the Factory server check to read.
     monkeypatch.setattr(codex_module.CodexEngineSession, "_check_factory_mcp", lambda *_: None)
@@ -95,6 +95,8 @@ def test_only_codes_own_plan_task_sends_codex_plan_mode(tmp_path, monkeypatch, t
         params = client.turn_start.call_args.kwargs["params"]
         assert params["collaborationMode"]["mode"] == collaboration
         assert params["approvalPolicy"] == ("never" if task_mode == "plan" else "on-request")
+        # Only a thread that can ask sends the raw items that name a patch's files on its approval.
+        assert client.thread_start.call_args.args[0]["experimentalRawEvents"] is (task_mode != "plan")
     finally:
         session.close()
 

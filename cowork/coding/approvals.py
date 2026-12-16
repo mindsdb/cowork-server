@@ -16,6 +16,7 @@ from cowork.coding.command_approvals import APPROVAL_DETAIL_CHARS, command_rule,
 from cowork.coding.contracts import (
     ApprovalDecision,
     ApprovalGrant,
+    ChangedFile,
     CodingEvent,
     EventType,
     GrantedPath,
@@ -30,10 +31,14 @@ logger = logging.getLogger(__name__)
 MCP_ELICITATION_METHOD = "mcpServer/elicitation/request"
 #: How Codex asks to widen its sandbox. Its reply grants a permission profile, not a decision.
 PERMISSIONS_METHOD = "item/permissions/requestApproval"
+FILE_CHANGE_METHOD = "item/fileChange/requestApproval"
+#: Cowork's own key on a file change's request: the files of the patch it asks to apply. Codex's request names no
+#: files, so the client adds them from the model's ``apply_patch`` call (``codex_client.PatchFilesCodexClient``).
+PATCH_FILES = "coworkPatchFiles"
 #: "cancelled" is Stop's own deny: the engine gets a decline, and Code records it as a deny tagged as no one's answer.
 ApprovalOutcome = ApprovalDecision | Literal["expired", "withdrawn", "failed", "cancelled"]
 _TRUNCATED = " [truncated]"
-#: The most paths one card lists. The rest show under ``ApprovalGrant.other`` as Codex sent them.
+#: The most paths, or files, one card lists. The rest show under ``ApprovalGrant.other``.
 GRANT_PATHS = 100
 ApprovalRequest = InputRequest[dict[str, str]]
 
@@ -197,7 +202,6 @@ class ApprovalBroker:
         risk = "This action requires access beyond the task's normal workspace policy."
         detail = "Codex requested elevated access."
         cwd = ApprovalBroker._string(params.get("cwd") or params.get("workingDirectory"))
-        item_id = ApprovalBroker._string(params.get("itemId"))[:256] or None
         session_rule = None
         command_only = False
 
@@ -250,7 +254,6 @@ class ApprovalBroker:
             cwd=shown_cwd,
             risk=risk,
             scope="This task only",
-            item_id=item_id,
             grant=approval_grant(method, params),
             allow_session=session_rule is not None,
             session_rule=session_rule,
@@ -282,13 +285,26 @@ def is_mcp_tool_approval(params: dict | None) -> bool:
 
 
 def approval_grant(method: str, params: dict) -> ApprovalGrant | None:
-    """What a click on the card grants beyond the request's own command or file change, from the request's
-    structured fields: the folder a file change asks to write under, and the paths and network an access request
+    """What a click on the card grants beyond the request's own command, from the request's structured fields: the
+    files a file change writes and the folder it asks to write under, and the paths and network an access request
     asks for. Accepting an access request grants its whole ``permissions`` (``engine_reply``), so a field the card
     can't name shows under ``other`` as Codex sent it."""
     if "fileChange" in method:
         root = params.get("grantRoot")
-        return ApprovalGrant(write_root=_shown_path(root)) if isinstance(root, str) and root else None
+        write_root = _shown_path(root) if isinstance(root, str) and root else None
+        files = [
+            ChangedFile(path=_shown_path(change["path"]), kind=change["kind"])
+            for change in params.get(PATCH_FILES) or []
+            if isinstance(change, dict) and isinstance(change.get("path"), str)
+            and change.get("kind") in ("add", "update", "delete")
+        ]
+        more = {"moreFiles": [file.model_dump() for file in files[GRANT_PATHS:]]} if len(files) > GRANT_PATHS else None
+        if not files and write_root is None:
+            return None
+        return ApprovalGrant(
+            files=files[:GRANT_PATHS], write_root=write_root,
+            other=ApprovalBroker._fit(json.dumps(more, ensure_ascii=False)) if more else None,
+        )
     permissions = params.get("permissions")
     if method != PERMISSIONS_METHOD or not isinstance(permissions, dict):
         return None

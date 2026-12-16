@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from cowork.coding.approvals import PATCH_FILES
+from cowork.coding.contracts import ChangedFile
 from cowork.coding.control_models import RunStatus, RuntimeEvent, TaskRun
 from cowork.coding.remote_execution import RemoteExecutionCoordinator
 
@@ -137,7 +139,11 @@ def test_a_remote_tool_or_sandbox_ask_names_what_an_approval_allows() -> None:
     assert grant.grant is not None and grant.grant.network
 
     change, _ = RemoteExecutionCoordinator._coding_event(_failed_run(), _approval_event(
-        "item/fileChange/requestApproval", {"itemId": "call-9", "reason": "Edit the docs", "grantRoot": "/repo/docs"},
+        "item/fileChange/requestApproval", {
+            "itemId": "call-9", "reason": "Edit the docs", "grantRoot": "/repo/docs",
+            PATCH_FILES: [{"path": "/repo/docs/a.md", "kind": "add"}],
+        },
     ))
-    assert (change.kind, change.item_id, change.detail) == ("file_change", "call-9", "Edit the docs")
+    assert (change.kind, change.detail) == ("file_change", "Edit the docs")
     assert change.grant is not None and change.grant.write_root == "/repo/docs"
+    assert change.grant.files == [ChangedFile(path="/repo/docs/a.md", kind="add")]

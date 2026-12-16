@@ -281,9 +281,18 @@ class GrantedPath(BaseModel):
     access: Literal["read", "write", "deny"]
 
 
+class ChangedFile(BaseModel):
+    """A file a patch writes, and how. A move deletes its source and creates its destination."""
+
+    path: str
+    kind: Literal["add", "update", "delete"]
+
+
 class ApprovalGrant(BaseModel):
     """What a click on the card grants, from the request's structured fields (``approval_grant``)."""
 
+    #: The files a file change writes, from the patch the model sent before Codex asked (``PATCH_FILES``).
+    files: list[ChangedFile] = Field(default_factory=list)
     paths: list[GrantedPath] = Field(default_factory=list)
     network: bool = False
     #: The folder a file change asks to write under for the rest of the task (Codex's ``grantRoot``).
@@ -302,9 +311,6 @@ class PendingApproval(BaseModel):
     cwd: str | None = None
     risk: str
     scope: str
-    #: Codex's item the approval is for. A file change's item, sent before the approval, lists the files it writes,
-    #: and the card shows them.
-    item_id: str | None = None
     grant: ApprovalGrant | None = None
     allow_session: bool = False
     #: What Always allow keeps allowing for the rest of the task: commands that start with these words, run in

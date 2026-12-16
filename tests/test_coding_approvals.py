@@ -7,9 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from cowork.coding.approvals import GRANT_PATHS, ApprovalBroker
+from cowork.coding import approvals
+from cowork.coding.approvals import GRANT_PATHS, PATCH_FILES, ApprovalBroker
 from cowork.coding.command_approvals import command_warning
-from cowork.coding.contracts import ApprovalDecision, ApprovalGrant, GrantedPath
+from cowork.coding.contracts import ApprovalDecision, ApprovalGrant, ChangedFile, GrantedPath
 
 
 def request_in_thread(broker: ApprovalBroker, method: str, params: dict):
@@ -116,7 +117,7 @@ def test_an_access_card_lists_each_path_and_the_network_its_click_grants() -> No
             ],
         }},
     })
-    assert (pending.item_id, pending.detail) == ("call-1", "Run the integration suite")
+    assert pending.detail == "Run the integration suite"
     assert pending.grant == ApprovalGrant(network=True, paths=[
         GrantedPath(path="/etc/hosts", access="read"), GrantedPath(path="/repo/out", access="write"),
         GrantedPath(path="/", access="read"), GrantedPath(path="/repo/build", access="write"),
@@ -156,13 +157,30 @@ def test_a_grant_shows_a_credential_in_a_path_or_in_what_it_cant_name_redacted()
     assert change == ApprovalGrant(write_root="/mnt/postgres://u:[redacted]@h/db")
 
 
-def test_a_file_change_card_names_its_item_and_the_folder_it_asks_to_write_under() -> None:
-    pending = ApprovalBroker.describe(
-        "item/fileChange/requestApproval", {"itemId": "call-9", "reason": "Edit the docs", "grantRoot": "/repo/docs"},
+def test_a_file_change_card_names_its_patchs_files_and_the_folder_it_asks_to_write_under() -> None:
+    pending = ApprovalBroker.describe("item/fileChange/requestApproval", {
+        "itemId": "call-9", "reason": "Edit the docs", "grantRoot": "/repo/docs",
+        PATCH_FILES: [{"path": "/repo/docs/a.md", "kind": "update"}, {"path": "/out/b.md", "kind": "add"},
+                      {"path": "/out/c.md", "kind": "rename"}, {"kind": "delete"}],
+    })
+    assert (pending.kind, pending.detail) == ("file_change", "Edit the docs")
+    assert pending.grant == ApprovalGrant(
+        files=[ChangedFile(path="/repo/docs/a.md", kind="update"), ChangedFile(path="/out/b.md", kind="add")],
+        write_root="/repo/docs",
     )
-    assert (pending.kind, pending.item_id, pending.detail) == ("file_change", "call-9", "Edit the docs")
-    assert pending.grant == ApprovalGrant(write_root="/repo/docs")
+    files_only = ApprovalBroker.describe(
+        "item/fileChange/requestApproval", {PATCH_FILES: [{"path": "/out/b.md", "kind": "delete"}]},
+    )
+    assert files_only.grant == ApprovalGrant(files=[ChangedFile(path="/out/b.md", kind="delete")])
     assert ApprovalBroker.describe("item/fileChange/requestApproval", {"itemId": "call-9"}).grant is None
+
+
+def test_a_patch_past_the_cards_limit_lists_its_other_files_under_other(monkeypatch) -> None:
+    monkeypatch.setattr(approvals, "GRANT_PATHS", 2)
+    files = [{"path": f"/out/{index}.md", "kind": "add"} for index in range(3)]
+    grant = ApprovalBroker.describe("item/fileChange/requestApproval", {PATCH_FILES: files}).grant
+    assert grant is not None and [file.path for file in grant.files] == ["/out/0.md", "/out/1.md"]
+    assert grant.other == '{"moreFiles": [{"path": "/out/2.md", "kind": "add"}]}'
 
 
 @pytest.mark.parametrize(
