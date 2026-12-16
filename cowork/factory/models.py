@@ -1476,10 +1476,15 @@ class PageVersionRow(FactoryModel, table=True):
     summary: str | None = None
     restored_from: int | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)
-    #: The id the window gave a save from its editor or a restore, so the
-    #: same save or restore sent again answers with this version
-    #: (``save_page_version``, ``restore_page_version``). None for every other
-    #: version.
+    #: The id of the person's own write of the page's text in the window
+    #: (``_save_as_user`` in ``cowork/factory/library.py``): the id the window
+    #: gave a save from its editor or a restore, so the same save or restore
+    #: sent again answers with this version (``save_page_version``,
+    #: ``restore_page_version``); the Start's request id for a description
+    #: its Start box edited; and a new id for a resume confirm's edit of a
+    #: resume card. None for every version Cowork or an outside writer wrote
+    #: on its own, an Inbox answer included, so a version with one holds the
+    #: person's own word on its text (``outside_edit_in_own_folder``).
     save_id: str | None = None
 
 

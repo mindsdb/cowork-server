@@ -541,9 +541,10 @@ def _reads_as_reference_data(*, db_uri: str, page: PageDetail) -> bool:
     a page of any kind there whose text holds an edit of its file that
     Cowork kept (``outside_edit_in_own_folder``), whoever first made the
     file: a work item's description, a findings page or a resume card as
-    much as a project page. It stays so until the person saves the page in
-    the window, since an agent's own save carries the text it read
-    forward."""
+    much as a project page. It stays so until the person gives their own
+    word on the page's text in the window, such as a save or a restore,
+    since every version Cowork writes on its own carries the text below it
+    forward: an agent's save, and an Inbox answer written under its item."""
     return page.kind == "source" or page.file_origin == "folder" or outside_edit_in_own_folder(
         db_uri=db_uri, page_id=page.page_id, version=page.version,
     )

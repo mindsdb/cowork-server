@@ -249,12 +249,13 @@ def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: st
 
 
 def save_note_text_in_transaction(
-    *, session: Session, owner_user_id: str, page_id: str, markdown: str, base_version: int | None,
+    *, session: Session, owner_user_id: str, page_id: str, markdown: str, base_version: int | None, save_id: str,
 ) -> int | None:
     """Save ``markdown`` as the owner's work item note's new head, by the user, in the caller's write, as a save
-    from the window's editor writes it (``_save_as_user``). ``base_version`` is the note version the text was read
-    at, and None bases it on the head. A base older than the head lands on top of the newer version and keeps its
-    base, as a window save with that base does, so the newer edit stays in the note's versions.
+    from the window's editor writes it (``_save_as_user``), with ``save_id``, the id the window gave the Start.
+    ``base_version`` is the note version the text was read at, and None bases it on the head. A base older than the
+    head lands on top of the newer version and keeps its base, as a window save with that base does, so the newer
+    edit stays in the note's versions.
 
     Returns the new version, or None when the text is the head's or, with an older base, that base's own, since
     the person then changed nothing. The caller publishes the pending version after its commit. Raises
@@ -268,7 +269,7 @@ def save_note_text_in_transaction(
     if 1 <= base < page.head_version and body == _version_body(session=session, page_id=page.page_id, version=base):
         return None
     return _save_as_user(
-        session=session, owner_user_id=owner_user_id, page=page, body=body, base_version=base,
+        session=session, owner_user_id=owner_user_id, page=page, body=body, base_version=base, save_id=save_id,
     ).version
 
 
@@ -1923,31 +1924,49 @@ def get_project_page(
 
 def outside_edit_in_own_folder(*, db_uri: str, page_id: str, version: int) -> bool:
     """Whether the text of ``version`` of the page may hold the words of an
-    outside writer of its project's own Library folder: an edit of its file
-    that Cowork kept (``external``), from the person's editor, a teammate's
-    commit, a sync or a command an agent ran, that the person hasn't saved
-    over in the window since. That is whether the page's project has its
-    own Library folder and the newest version up to ``version`` that no
-    session wrote is ``external``. A session's save carries the text it read
-    forward: a Log entry goes on top of the version it lands on
-    (``_write_project_page``), and the coordinator keeps the person's
-    sections of Context and State and applies its change to what the page
-    holds. So only the person's own save or restore in the window (``user``)
-    ends it. The store's Library folder sits in Cowork's own data folder,
-    which no teammate's commit or sync writes, so an outside edit of a page
-    there, such as the person's own clarification of a work item's
-    description in their editor, reads as it did."""
-    query = select(PageVersionRow.actor).where(
-        PageVersionRow.page_id == page_id, PageVersionRow.version <= version,
-        col(PageVersionRow.actor)["kind"].as_string() != "session",
-    )
+    outside writer of its project's own Library folder that the person never
+    took as theirs in the window (``_outside_edit_in_own_folder_in_transaction``)."""
     with read_transaction(db_uri=db_uri) as session:
         page = session.get(LibraryPageRow, page_id)
-        roots = library_roots(session=session, db_uri=db_uri)
-        if page is None or _own_library_folder(roots=roots, project_id=page.project_id) is None:
-            return False
-        actor = session.exec(query.order_by(col(PageVersionRow.version).desc()).limit(1)).first()
-    return actor is not None and PageActor.model_validate(actor).kind == "external"
+        return page is not None and _outside_edit_in_own_folder_in_transaction(
+            session=session, page=page, version=version,
+        )
+
+
+def _outside_edit_in_own_folder_in_transaction(*, session: Session, page: LibraryPageRow, version: int) -> bool:
+    """Whether the text of ``version`` of the page may hold the words of an
+    outside writer of its project's own Library folder: an edit of its file
+    that Cowork kept (``external``), from the person's editor, a teammate's
+    commit, a sync or a command an agent ran, that the person hasn't given
+    their own word on in the window since. That is whether the page's project
+    has its own Library folder and, of the versions up to ``version`` that
+    are an outside edit or the person's word, the newest is an outside edit.
+
+    The person's word is a version with a ``save_id``: their save or restore
+    in the window, and their Start's or resume confirm's edit of the text the
+    window showed (``_save_as_user``). Every other version Cowork writes
+    carries the text below it forward, so it neither starts nor ends the
+    marking: an agent's or the coordinator's save, since a Log entry goes on
+    top of the version it lands on (``_write_project_page``) and the
+    coordinator keeps the person's sections of Context and State; an Inbox
+    answer written under its item (``answer_page_question_in_transaction``),
+    since the person saw only the item's question there and never the rest
+    of the page, though a teammate's commit can add that item itself; and an
+    answer that a save dropped, written back (``_save_version``).
+
+    The store's Library folder sits in Cowork's own data folder, which no
+    teammate's commit or sync writes, so an outside edit of a page there,
+    such as the person's own clarification of a work item's description in
+    their editor, reads as it did."""
+    roots = library_roots(session=session, db_uri=str(session.get_bind().url))
+    if _own_library_folder(roots=roots, project_id=page.project_id) is None:
+        return False
+    newest = session.exec(select(PageVersionRow.version, PageVersionRow.save_id).where(
+        PageVersionRow.page_id == page.page_id, PageVersionRow.version <= version,
+        or_(col(PageVersionRow.save_id).is_not(None), col(PageVersionRow.actor)["kind"].as_string() == "external"),
+    ).order_by(col(PageVersionRow.version).desc()).limit(1)).first()
+    # An outside edit Cowork kept never has a save_id.
+    return newest is not None and newest.save_id is None
 
 
 #: What each outcome of the outside-change check tells the window about the file.
@@ -2111,12 +2130,18 @@ def list_page_versions(*, db_uri: str, owner_user_id: str, page_id: str) -> list
 
 
 def _save_as_user(
-    *, session: Session, owner_user_id: str, page: LibraryPageRow, body: bytes, base_version: int,
-    restored_from: int | None = None, summary: str | None = None, save_id: str | None = None,
+    *, session: Session, owner_user_id: str, page: LibraryPageRow, body: bytes, base_version: int, save_id: str,
+    restored_from: int | None = None, summary: str | None = None,
 ) -> PageWriteResult:
     """Save ``body`` as the owner's page's new head with the actor ``user``,
-    in the caller's write transaction. A restore and a save from the window's
-    editor both write through here.
+    in the caller's write transaction. Each of the person's own writes of a
+    page's text in the window goes through here: a save from its editor, a
+    restore, and the text they edited in the Start box or a resume confirm.
+
+    ``save_id`` is the id of that action, which the version keeps, so the
+    version holds the person's own word on its text: a page whose text holds
+    an outside edit reads as the person's from it on
+    (``_outside_edit_in_own_folder_in_transaction``).
 
     ``base_version`` is the head the window showed, and one the page doesn't
     have refuses with ``invalid_argument``. An edit made to the page's file

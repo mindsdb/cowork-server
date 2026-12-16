@@ -4,6 +4,7 @@ import hashlib
 import os
 from datetime import UTC, datetime
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlmodel import Session, col, select
@@ -432,8 +433,8 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
             page = library.owned_page(session=session, owner_user_id=owner, page_id=target.note.page_id)
             body = library._body_bytes(markdown=edit.markdown)
             library._refuse_a_file_the_save_cannot_write(session=session, page=page, size=len(body))
-            saved = library._save_as_user(session=session, owner_user_id=owner, page=page,
-                                          body=body, base_version=target.note.version)
+            saved = library._save_as_user(session=session, owner_user_id=owner, page=page, body=body,
+                                          base_version=target.note.version, save_id=str(uuid4()))
             if saved.concurrent_with is not None:
                 raise ResumeError("resume_changed")
             edited.append(page.page_id)

@@ -472,7 +472,7 @@ def _start_todo(
     try:
         save_note_text_in_transaction(
             session=session, owner_user_id=owner, page_id=item.notes_page_id, markdown=request.text,
-            base_version=request.note_base_version,
+            base_version=request.note_base_version, save_id=str(request.request_id),
         )
     except LibraryError as error:
         raise AskError(status_code=409, body={"reason": error.code}) from None
