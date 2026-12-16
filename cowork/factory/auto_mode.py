@@ -40,7 +40,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import PermissionMode
 from cowork.factory import handoffs
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, WindowAnswer, hook_plan
-from cowork.factory.ask_records import AskQuestion, AutoAnswer, Handoff, HookMatch, proposal_of
+from cowork.factory.ask_records import AskQuestion, AutoAnswer, AutoStartHold, Handoff, HookMatch, proposal_of
 from cowork.factory.contract import LaunchFailedReason, StartHarness
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import GoPick, engine_task_mode
@@ -171,33 +171,42 @@ def _asker_label(*, session: Session, row: AskRow, item: WorkItem) -> str:
 def _start_pick(
     *, session: Session, row: AskRow, item: WorkItem, handoff: Handoff | None, claude_skips_asks: SkipsAsksRead,
     write_approval: WriteApprovalRead,
-) -> FactoryStartPick | None:
-    """The pick Auto starts a next-agent ask's agent on, the one its proposal opened on, or None for an ask
-    whose Start waits on the user. ``claude_skips_asks`` reads the hosted Claude settings of the ask's Project, and
-    ``write_approval`` reads Anton's write approval."""
+) -> FactoryStartPick | AutoStartHold | None:
+    """The pick Auto starts on, a display reason for a personal kind row, or None for other holds.
+    ``claude_skips_asks`` reads the hosted Claude settings of the ask's Project, and ``write_approval``
+    reads Anton's write approval."""
     proposal = proposal_of(row=row)
     # An agent's own hand-off, or the sign-off before it, opened the ask. The window opens the ask of the
     # work item page's Start and of an agent that ended without a hand-off, and a send back opens a run again.
     if (handoff is None or handoff.kind != "next" or handoff.redo_of is not None or row.source != "sidecar"
-            or proposal is None or proposal.proposed_by_session_id is not None
-            or proposal.harness not in _HARNESS_LABELS
-            or not runs_on_mindshub(session=session, harness=proposal.harness, launch_mode=proposal.launch_mode)):
+            or proposal is None or proposal.proposed_by_session_id is not None):
         return None
     # A start that failed, or that the person ended while it started, opens its ask again. Starting it again
     # is theirs to click, or a launch that keeps failing would start without end.
     if row.launch_failure_reason is not None:
         return None
-    # The picks the ask would open on with no suggestion are the person's own. An agent's suggestion may change
-    # the model, the effort and the harness, and never whether the next agent runs on MindsHub.
-    try:
-        own = StartPrefill.model_validate(row.start_opening).prefill
-    except ValidationError:
-        return None
-    if not runs_on_mindshub(session=session, harness=own.harness, launch_mode=own.launch_mode):
-        return None
     assert row.session_id is not None
     if (item.flow_step == "start_work" and proposal.flow_agent != "start_work"
             and handoffs.approved_start_draft(session=session, item=item, subject_session_id=row.session_id) is None):
+        return None
+    # The picks the ask would open on with no suggestion are the person's own. An agent's suggestion may change
+    # the model, the effort and the harness, and never whether the next agent runs on MindsHub.
+    try:
+        opening = StartPrefill.model_validate(row.start_opening)
+    except ValidationError:
+        return None
+    own = opening.prefill
+    if not runs_on_mindshub(session=session, harness=own.harness, launch_mode=own.launch_mode):
+        if (
+            opening.prefill_source == "kind_of_work_table" and item.work_kind is not None
+            and proposal.work_kind == item.work_kind
+        ):
+            return "kind_own_key" if own.harness == "anton" else "kind_own_login"
+        return None
+    if (
+        not _asker_on_mindshub(session=session, row=row) or proposal.harness not in _HARNESS_LABELS
+        or not runs_on_mindshub(session=session, harness=proposal.harness, launch_mode=proposal.launch_mode)
+    ):
         return None
     # The pick is the one the card's Start sends for the ask as it opened. Only a Codex engine pick names the
     # permission mode its card showed. An Anton card shows none and sends none.
@@ -301,7 +310,7 @@ def _question(*, row: AskRow) -> AutoAnswer | None:
 
 
 def _auto_item(*, session: Session, row: AskRow) -> WorkItem | None:
-    """The work item of ``row`` when Auto may answer an ask of this standing at all, or None."""
+    """The work item of an open ask created while the item was in Auto, or None."""
     if (row.state != "open" or row.sent_at is not None or row.work_item_id is None or row.session_id is None
             or row.secret or row.page_id is not None or "inbox" not in row.answerable_in):
         return None
@@ -314,17 +323,15 @@ def _auto_item(*, session: Session, row: AskRow) -> WorkItem | None:
     # An ask that was open when the user switched to Auto keeps waiting on them.
     if row.opened_seq <= _mode_set_at(session=session, item=item):
         return None
-    if not _asker_on_mindshub(session=session, row=row):
-        return None
     return item
 
 
-def auto_answer(
+def auto_offer(
     *, session: Session, row: AskRow, claude_skips_asks: SkipsAsksRead = claude_mindshub_skips_asks,
     suggest_picks: SuggestPicksRead = suggests_picks, write_approval: WriteApprovalRead = anton_write_approval,
-) -> AutoAnswer | None:
-    """The answer Auto gives ``row`` as it stands in the caller's transaction, or None for an ask that waits on
-    the user. ``claude_skips_asks`` reads a Project's hosted Claude settings: the file itself for an answer's
+) -> AutoAnswer | AutoStartHold | None:
+    """The answer Auto gives the ask, or the display reason for a start held by its kind row.
+    ``claude_skips_asks`` reads a Project's hosted Claude settings: the file itself for an answer's
     write, and a snapshot's one read of it, which the card's own mark of those settings shows too.
     ``write_approval`` reads Anton's write approval the same two ways, for the card's ``anton_write_approval``.
     ``suggest_picks`` reads the person's "Suggest each agent's picks": the setting itself for an answer's write,
@@ -336,9 +343,9 @@ def auto_answer(
     if row.kind == "next_agent":
         pick = _start_pick(session=session, row=row, item=item, handoff=handoff, claude_skips_asks=claude_skips_asks,
                            write_approval=write_approval)
-        return AutoAnswer(decision="start") if pick is not None else None
+        return AutoAnswer(decision="start") if isinstance(pick, FactoryStartPick) else pick
     # An ask an earlier agent of the work item left open is not the current agent's, so it waits on the user.
-    if not _asker_is_current(session=session, row=row, item=item):
+    if not _asker_on_mindshub(session=session, row=row) or not _asker_is_current(session=session, row=row, item=item):
         return None
     if row.kind == "sign_off":
         return _sign_off(row=row, handoff=handoff)
@@ -347,6 +354,12 @@ def auto_answer(
     if row.kind == "question":
         return _question(row=row)
     return None
+
+
+def auto_answer(*, session: Session, row: AskRow) -> AutoAnswer | None:
+    """The answer Auto may send through the window for this ask."""
+    offer = auto_offer(session=session, row=row)
+    return offer if isinstance(offer, AutoAnswer) else None
 
 
 def _decision_line(*, row: AskRow, asker: str, answer: AutoAnswer, markdown: bool) -> str:

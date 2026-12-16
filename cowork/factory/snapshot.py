@@ -31,7 +31,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_answers import hook_plan
-from cowork.factory.auto_mode import auto_answer
+from cowork.factory.auto_mode import auto_offer
 from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.plan_picks import held_approvals_in_transaction, holds_launch, plan_picks, suggests_picks
 from cowork.factory.ask_broker import (
@@ -39,7 +39,7 @@ from cowork.factory.ask_broker import (
     queues_inbox_answers,
 )
 from cowork.factory.ask_records import (
-    NONBLOCKING_ASK_KINDS, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
+    NONBLOCKING_ASK_KINDS, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
 )
 from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
@@ -477,6 +477,11 @@ def _open_asks(
         ):
             permission = settings.permission(row=row, flow_agent=proposal.flow_agent)
             agent_folder = settings.agent_folder(row=row, proposal=proposal)
+        # Share the settings reads between the card and Auto's decision.
+        offer = auto_offer(
+            session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
+            suggest_picks=settings.suggest_picks, write_approval=settings.anton_write_approval,
+        )
         result.append(OpenAsk(
             **(row.model_dump() | {"proposal": proposal, "handoff": handoff}),
             terminal_reason=terminal_reason(row=row), agent_name=name,
@@ -499,11 +504,8 @@ def _open_asks(
                 plan_picks(session=session, row=row, suggest=settings.suggest_picks(session=session) is True)
                 if hook_plan(row=row) and "inbox" in row.answerable_in else None
             ),
-            # One read of a Project's hosted Claude settings, and one of Anton's write approval, serves the card's
-            # mark above and Auto's answer, and one read of the person's "Suggest each agent's picks" serves the
-            # plan's rows and Auto's answer.
-            auto=auto_answer(session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
-                             suggest_picks=settings.suggest_picks, write_approval=settings.anton_write_approval),
+            auto=offer if isinstance(offer, AutoAnswer) else None,
+            auto_start_hold=offer if isinstance(offer, str) else None,
         ))
         # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
         if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):

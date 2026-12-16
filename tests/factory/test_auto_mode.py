@@ -241,6 +241,7 @@ async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, bo
         item_id, ask_id = await _auto_next_ask(client, body, factory_home)
         card = _card(factory_home, ask_id)
         assert card.auto == AutoAnswer(decision="start")
+        assert "auto_start_hold" not in card.model_dump()
         opened = _opened_on(card)
         assert (opened["harness"], opened["launch_mode"]) == ("claude_code", "mindshub")
 
@@ -260,6 +261,17 @@ async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, bo
         assert _log(factory_home, item_id) == ["Started Answer on Claude · MindsHub, high effort, as Plan suggested."]
         launched = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
         assert launched.status_code == 200, launched.text
+
+
+async def test_auto_explains_the_kind_row_when_both_agents_use_their_own_sign_in(api, body, factory_home):
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, pick=PICK, own=OWN_SIGN_IN)
+        card = _card(factory_home, ask_id)
+        assert card.proposal.work_kind == "general"
+        assert card.auto is None
+        assert card.model_dump()["auto_start_hold"] == "kind_own_login"
+        declined = await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
 
 
 #: Each row is one way the ask of ``_auto_next_ask`` could stand instead, and whether Auto still starts it.
@@ -312,6 +324,7 @@ async def test_no_suggestion_moves_an_auto_start_onto_mindshub(api, body, factor
         opened = _opened_on(card)
         assert (opened["harness"], opened["launch_mode"], card.proposal.suggested_by) == ("claude_code", opens_on, "start_work")
         assert card.auto is None
+        assert card.model_dump()["auto_start_hold"] == "kind_own_login"
         declined = await _answer(client, card, "start", by_auto=True, pick=opened)
         assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
         # The person's own click starts it where they choose.
@@ -678,6 +691,7 @@ async def test_auto_starts_a_writer_on_codex_mindshub_only_while_its_writes_ask(
         card = _card(factory_home, ask_id)
         assert (card.proposal.flow_agent, card.proposal.harness) == ("build", "codex_engine")
         assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=not starts)
+        assert "auto_start_hold" not in card.model_dump()
         assert (card.auto == AutoAnswer(decision="start")) is starts
         pick = {**_opened_on(card), "engine_permission_mode": project_mode.value}
         answered = await _branch_start(client, card, pick=pick, by_auto=True)
@@ -941,6 +955,8 @@ async def test_auto_starts_at_an_anton_hand_off_only_while_the_persons_anton_run
         opened = _opened_on(card)
         assert opened["harness"] == ("anton" if anton_agent == ANTON_AGENTS[0] else "claude_code")
         assert (card.auto == AutoAnswer(decision="start")) is not on_own_key
+        expected_hold = "kind_own_key" if on_own_key and anton_agent == ANTON_AGENTS[0] else None
+        assert card.auto_start_hold == expected_hold
         answered = await _answer(client, card, "start", by_auto=True, pick=opened)
         if not on_own_key:
             assert answered.status_code == 200, answered.text
@@ -1272,6 +1288,7 @@ async def test_a_hand_off_that_suggests_build_on_codex_mindshub_warns_and_waits_
             "build", "codex_engine", "start_work",
         )
         assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=not starts)
+        assert "auto_start_hold" not in card.model_dump()
         assert (card.auto == AutoAnswer(decision="start")) is starts
         pick = {**_opened_on(card), "engine_permission_mode": project_mode.value}
         answered = await _branch_start(client, card, pick=pick, by_auto=True)
