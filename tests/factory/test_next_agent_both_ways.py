@@ -210,6 +210,18 @@ REDO_AFTER_END = (
     f"(handoffs.agent_ended), so nothing could run the agent again at {BASE_SHORT}. The head's run again opens one "
     "redo ask that names the ended session in redo_of, as the card's Rerun would."
 )
+NOTE_CLOSED_STILL_RUNS = (
+    "Review's closing note closes as it opens (handoffs.finish_final_handoff), so no ask holds the hand-off. "
+    "The agent still runs, so its run again answers agent_running and opens nothing beside it."
+)
+NOTE_CLOSED_SIGNED_OFF = (
+    "Review's closing note closes as it opens, so no ask is open for the gate to name. The user already signed "
+    "Review off, so the head's gate refuses signed_off (handoffs.open_manual_gate_in_transaction) and opens nothing."
+)
+NOTE_CLOSED_NO_PROOF = (
+    "Both refuse window_proof_required. The cell's asks differ only because Review's closing note closes as it "
+    "opens, so it reads withdrawn with 'Work done' and not open."
+)
 SIGNED_OFF = (
     f"The user already signed this agent off, and its next-agent ask got Not now. {BASE_SHORT}'s gate opened a "
     "second sign-off for work the user had accepted. The head's gate refuses signed_off "
@@ -289,7 +301,11 @@ EXPLAINED: dict[Change, str] = {
     **_each(groups=WITH_FOLLOWING, actions=("run_again",), situation=HELD,
             base=NOT_FOUND, head="409 ask_open held next", reason=HELD_OTHER),
     **_each(groups=("review",), actions=("run_again",), situation=HELD,
-            base=NOT_FOUND, head="409 ask_open held final", reason=HELD_OTHER),
+            base=NOT_FOUND, head="409 agent_running", reason=NOTE_CLOSED_STILL_RUNS),
+    **_each(groups=("review",), actions=("sign_off",), situation=HELD,
+            base="409 gate_open", head="409 signed_off", reason=NOTE_CLOSED_SIGNED_OFF),
+    **_each(groups=("review",), actions=("sign_off",), situation=NO_PROOF,
+            base="403 window_proof_required", head="403 window_proof_required", reason=NOTE_CLOSED_NO_PROOF),
     **_each(groups=("start_work", "build", "review"), actions=START_ACTIONS, situation=HELD,
             base=NOT_FOUND, head="409 ask_open held sign_off", reason=HELD_OTHER),
     **_each(groups=("build", "review"), actions=START_ACTIONS, situation=HELD,

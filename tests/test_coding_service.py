@@ -3511,6 +3511,33 @@ def test_approved_engine_picks_preserve_clears_and_code_clients_keep_inheriting(
         wait_for_status(service, task.id, SessionStatus.completed, timeout=30)
 
 
+def test_a_task_never_runs_on_a_router_model(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="Router",
+        folders=[ProjectFolder(id="repo", name="Repo", path=str(repo))],
+        default_engine_id="fake",
+        default_model="auto",
+    ))
+
+    # Picked for the task, inherited from the project, or the settings default: all refused.
+    for request, default in (
+        (SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Pick it", model="auto"), "fake-model"),
+        (SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Inherit it"), "fake-model"),
+        (SessionCreateRequest(path=str(repo), prompt="Default"), "auto"),
+    ):
+        with pytest.raises(ValueError, match="Code can't run on it"):
+            service.create_session(request, CREDS, "fake", default, routers=frozenset({"auto"}))
+    assert service.list_sessions(False).items == []
+
+    fixed = service.create_session(
+        SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Fixed", model="fake-model"),
+        CREDS, "fake", "fake-model", routers=frozenset({"auto"}),
+    )
+    wait_for_status(service, fixed.id, SessionStatus.completed)
+
+
 def test_failed_fork_preparation_does_not_leave_control_records(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

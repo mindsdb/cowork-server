@@ -761,7 +761,7 @@ async def test_a_pick_on_an_agent_stopped_with_stop_reaches_its_resume(store):
 
 async def test_a_pick_on_an_agent_a_quit_interrupted_reaches_its_restore(store):
     """A quit in the middle of a turn interrupts the agent, and the next start restores it with the pick. The
-    restored agent stays Interrupted until its next turn and takes a pick for the resume after."""
+    restored agent reads Idle, offering Continue until its next turn, and takes a pick for the resume after."""
     agent = launched(store)
     stop(agent, "high")
     send(capability=agent.capability, kind="UserPromptSubmit", conversation=agent.conversation, prompt="go on")
@@ -777,7 +777,7 @@ async def test_a_pick_on_an_agent_a_quit_interrupted_reaches_its_restore(store):
     )
     assert (restore.resume_model, restore.resume_effort) == (SONNET, "max")
     resumed = respawned(store, agent, restore)
-    assert state_of(store, agent.session_id) == "interrupted"
+    assert state_of(store, agent.session_id) == "idle"
     await picked(store=store, agent=resumed, model=SONNET, effort="xhigh", ultracode=False)
     stop(resumed, "max")
     answer, _ = restored(store, resumed)

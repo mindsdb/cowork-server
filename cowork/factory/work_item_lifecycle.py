@@ -37,6 +37,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
+from cowork.factory.work_item_close_ends import close_ends
 from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import _change_in_transaction, _owned_row, _read, get_work_item
@@ -211,6 +212,10 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                                if check.inventory else [],
                     "launches": {a.session_id: a.launch_seq for a in check.agents},
                     "stop_capabilities": {a.session_id: lifecycle_stop_capability(a) for a in check.agents},
+                    # The agents whose process the close ends, and when it closed (``work_item_close_ends``).
+                    "closed_at": when.isoformat(),
+                    "ends": close_ends(session=session, owner=row.owner_user_id, project_id=row.project_id,
+                                       session_ids=list(check.item.session_ids)) if row.item_type == "work_item" else {},
                 }
         row.pending_close = None
         row.merge_check_due = False

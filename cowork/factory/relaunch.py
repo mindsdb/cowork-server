@@ -132,6 +132,7 @@ from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest, T
 from cowork.factory.tray_reopen import (
     ReopenRefused, claim_reopen_go, closed_writer_followup, give_branch_back, retain_followup_skills, take_branch_back,
 )
+from cowork.factory.work_item_close_ends import owed_end
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -393,6 +394,12 @@ def restorable_tabs(*, db_uri: str, owner: str, include_stopped: bool = False) -
                 continue
             tab, projection = newest.tab, newest.projection
             if tab is None or projection is None:
+                continue
+            owed = owed_end(session=db, owner=owner, work_item_id=launch.work_item_id, session_id=launch.session_id,
+                            launch_seq=launch.seq)
+            if owed is not None and owed.due_at is not None:
+                # Its work item's close ends it (``work_item_close_ends``), so a quit before the end brings it
+                # back no more. One the user kept running comes back as any other.
                 continue
             inspect_only = include_stopped and projection.state == "stopped"
             if _refusal(intent="resume" if inspect_only else "restore", newest=newest) is not None:

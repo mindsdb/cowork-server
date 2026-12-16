@@ -30,6 +30,12 @@ from tests.factory.both_ways_final_note import (  # noqa: F401 - api and caller 
 BASE_COMMIT = "2b9e9f3492a83b8927edf7a8c7061dc244d1ac3a"
 FIXTURE = Path(__file__).parent / "fixtures" / f"final_note_both_ways_{BASE_COMMIT[:9]}.json"
 BASE = CellOutcomes.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
+#: The head column, captured at the pushed commit after the last change to the rule. A later change to the rule
+#: captures a new one beside it.
+HEAD_COMMIT = "b7f890ab94d02adda81b71c517dead6b25deae71"
+HEAD = CellOutcomes.model_validate_json(
+    (Path(__file__).parent / "fixtures" / f"final_note_both_ways_{HEAD_COMMIT[:9]}.json").read_text(encoding="utf-8"),
+)
 
 CLEARS = "the closing note closes as it opens, so nothing waits in Needs you"
 STEP = "the closing note after Sign off moves Review to its last step, Ask for reviews"
@@ -73,6 +79,7 @@ async def test_the_head_against_the_base(caller, factory_work_item_project, api)
     head = await run_cells(caller, factory_work_item_project, api)
     base = {outcome.cell: outcome for outcome in BASE.outcomes}
     assert [outcome.cell for outcome in head] == list(base)
+    assert head == HEAD.outcomes, "the rule changed since the recorded head column: capture it again at the new commit"
     changed = {outcome.cell for outcome in head if outcome != base[outcome.cell]}
     assert changed == set(EXPLAINED)
     for outcome in head:

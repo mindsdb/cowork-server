@@ -18,6 +18,7 @@ from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_factory_mcp as mcp, test_start_box
+from tests.factory.test_final_handoff import sign_off
 from tests.factory.test_handoff_answers import _answer
 from tests.factory.test_next_agent_http import ENGINE_PICK, _card, _engine_go, _next
 
@@ -81,6 +82,8 @@ async def test_only_an_accepted_review_handoff_contributes_once(caller, factory_
     assert await mcp.library_call(client, token, "step_done", findings=COUNTS) == "invalid_argument"
     wrong_target = await mcp.library_call(client, token, "step_done", next="build", summary="Rejected", findings=COUNTS)
     assert wrong_target == "invalid_argument"
+    # Review's closing note comes after the person's Sign off (``handoffs._check_final_note``).
+    await sign_off(scope, client, token)
     missing = await mcp.library_call(client, token, "step_done", next=None, summary="Reviewed")
     assert missing == "invalid_argument: Include findings with raised, confirmed and refuted counts, even when zero."
     for malformed in ({"raised": True}, {"confirmed": "1"}, {"refuted": 1.0}, {"raised": -1}):
@@ -106,6 +109,7 @@ async def test_older_receipt_accepts_one_missing_report(caller, factory_work_ite
     scope, _, client = caller
     item, token = start_agent(caller=caller, project=factory_work_item_project, role=role, session_id="writer")
     args = {"summary": "All checked", "next": None}
+    await sign_off(scope, client, token)
     receipt = await mcp.library_call(client, token, "step_done", **args, findings=ZERO)
     assert "gate_ask_id" in receipt
     # Older sidecars could commit the receipt before the agent supplied its counts.
@@ -128,6 +132,8 @@ async def test_zero_counts_and_non_review_handoffs(caller, factory_work_item_pro
     assert await mcp.library_call(client, token, "step_done", agent_step=step, findings=COUNTS) == "invalid_argument"
     assert await mcp.library_call(client, token, "step_done", agent_step=step) == {"agent_step": step}
     assert read_session_record(db_uri=scope.db_uri, session_id="writer").findings is None
+    if next_agent is None:
+        await sign_off(scope, client, token)
     assert "gate_ask_id" in await mcp.library_call(client, token, "step_done", summary="Ready", next=next_agent,
                                                   findings=ZERO)
     with read_transaction(db_uri=scope.db_uri) as db:

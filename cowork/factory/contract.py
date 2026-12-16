@@ -1773,6 +1773,15 @@ class LaunchFailedRequest(BaseModel):
 AskIdText = Annotated[str, StringConstraints(min_length=1, max_length=ASK_ID_MAX_CHARS)]
 
 
+class SessionCloseEnd(BaseModel):
+    """The close a ``SessionEndRequest`` carries out. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    work_item_id: str = Field(min_length=1, max_length=128)
+    launch_seq: int = Field(strict=True, gt=0)
+
+
 class SessionEndRequest(BaseModel):
     """The optional body of a POST to ``SESSION_END_PATH``, which desktop
     main's ``endSession`` sends (cowork's src/main/factory/launch-client.ts).
@@ -1785,6 +1794,17 @@ class SessionEndRequest(BaseModel):
     #: would withdraw, and writes nothing when they differ. None ends without
     #: comparing: the window sends it when its close check failed.
     ask_ids: list[AskIdText] | None = None
+    #: The closed work item and the launch whose end its close owes, when
+    #: desktop main ends the agent for a close rather than for End agent's
+    #: confirm (``work_item_close_ends``). The end checks that the end is due,
+    #: and writes nothing when it isn't.
+    close: SessionCloseEnd | None = None
+
+    @model_validator(mode="after")
+    def _close_compares_no_asks(self) -> Self:
+        if self.close is not None and self.ask_ids is not None:
+            raise ValueError("a close's end compares no asks")
+        return self
 
 
 class SideloadAnswer(BaseModel):
