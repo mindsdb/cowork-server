@@ -177,10 +177,12 @@ def test_changed_description_refuses_before_any_mutation(provider_for):
 def test_other_team_and_ambiguous_patch_never_write(provider_for):
     provider, remote = provider_for({"api_key": "key"}, "key")
     item, peer = remote.issue(1), remote.issue(2, team="OPS")
-    for ref in ("OPS-2", peer["id"]):
+    # The foreign identifier names its team. A UUID missing from the scoped query reveals nothing about its team.
+    for ref, refusal in [("OPS-2", "out_of_scope: This project's Linear team is ENG."), (peer["id"], "out_of_scope")]:
         args = LinearUpdateInput(issue="ENG-1", relations=[{"action": "add", "type": "related", "issue": ref}])
-        with pytest.raises(LinearRefusal, match="out_of_scope"):
+        with pytest.raises(LinearRefusal) as error:
             provider.preview(args)
+        assert str(error.value) == refusal
     item["description"] = "One. One."
     with pytest.raises(LinearRefusal, match="invalid_argument"):
         provider.preview(LinearUpdateInput(issue="ENG-1", description_patch={"old": "One", "new": "Two"}))

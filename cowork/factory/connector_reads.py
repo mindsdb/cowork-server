@@ -32,6 +32,14 @@ class GitHubConnectionMissing(FactoryConnectorRefusal):
     settings."""
 
 
+LINEAR_CONNECTION_MISSING = (
+    "linear_connection_missing: This project has no Linear connection. "
+    "Tell the user to connect Linear in Connect Apps and Data if needed, "
+    "then select the account in the project's connections and set the Linear team key. "
+    "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."
+)
+
+
 _PROVIDER_ERRORS = (WorkspaceError, httpx.HTTPError, OSError, ValueError, TypeError, KeyError, AttributeError)
 _MAX_ISSUE_RESPONSE_BYTES = 4 * 1024 * 1024
 
@@ -76,11 +84,20 @@ def project_github_repository(*, row: RepositoryResource) -> ProjectRepository |
     return ProjectRepository(repo=name, origin=f"https://{host.lower()}", connection_name=row.connector_name)
 
 
-def _team_issue(*, identifier: str, team: str | None) -> bool:
-    if not team or not re.fullmatch(re.escape(team) + r"-[1-9][0-9]{0,15}", identifier):
-        return False
+def linear_issue_team(identifier: str) -> str | None:
+    match = re.fullmatch(r"([A-Z][A-Z0-9_]*)-([1-9][0-9]{0,15})", identifier)
     # Linear compares issue numbers as GraphQL Float. Preserve the exact integer.
-    return int(identifier.rsplit("-", 1)[1]) <= 2**53 - 1
+    if match and int(match[2]) <= 2**53 - 1:
+        return match[1]
+    return None
+
+
+def linear_team_refusal(team: str) -> str:
+    return f"out_of_scope: This project's Linear team is {team}."
+
+
+def _team_issue(*, identifier: str, team: str | None) -> bool:
+    return team is not None and linear_issue_team(identifier) == team
 
 
 def _issue_text(item: SourceContext, body_field: str) -> dict:
@@ -202,8 +219,14 @@ class FactoryConnectorReader:
         return {"repo": target.repo, "number": number, "state": state, "url": actual_url, **result}
 
     def _linear_issue(self, *, identifier: str) -> dict:
-        if len(self.linear_names) != 1 or not _team_issue(identifier=identifier, team=self.team):
+        if not self.linear_names:
+            raise FactoryConnectorRefusal(LINEAR_CONNECTION_MISSING)
+
+        issue_team = linear_issue_team(identifier)
+        if len(self.linear_names) != 1 or not self.team or not issue_team:
             raise FactoryConnectorRefusal("out_of_scope")
+        if issue_team != self.team:
+            raise FactoryConnectorRefusal(linear_team_refusal(self.team))
         item = self.integrations.read(self.project, SourceContextRequest(
             provider="linear", kind="issue", url=identifier, connection_name=next(iter(self.linear_names)),
         ), linear_team=self.team)

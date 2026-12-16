@@ -399,11 +399,21 @@ async def test_connector_read_uses_the_launch_project_and_named_account(
                        patch=ProjectConnectionsPatch(repository_connections={"repo": None}))
     before = list(requests)
     for name, arguments, refusal in [
-        ("linear_issue_get", {"id": "OPS-8"}, "out_of_scope"),
+        ("linear_issue_get", {"id": "OPS-8"}, "out_of_scope: This project's Linear team is ENG."),
         ("github_pr_status", {"repo": "sample/other", "number": 5}, "out_of_scope"),
         ("github_pr_status", {"repo": repo, "number": 5}, f"connection_ambiguous: {repo} has no GitHub connection. Pick one in Project settings"),
     ]:
         assert await bridge(name, **arguments) == {"isError": True, "content": [{"type": "text", "text": refusal}]}
+    # The account still exists in Cowork, but this project no longer selects it.
+    update_connections(db_uri=scope.db_uri, project_id=UUID(scope.project_id), patch=ProjectConnectionsPatch(
+        connections=[SelectedConnection(provider="github", name="work")], expected_linear_connection="tracker",
+    ))
+    missing = await bridge("linear_issue_get", id="ENG-8")
+    assert missing["isError"] is True
+    guidance = missing["content"][0]["text"]
+    assert guidance.startswith("linear_connection_missing:")
+    assert "Connect Apps and Data" in guidance
+    assert "select the account in the project's connections" in guidance
     assert requests == before
     with monkeypatch.context() as switched_account:
         switched_account.setenv(FACTORY_OWNER_USER_ID_VAR, "other-owner")

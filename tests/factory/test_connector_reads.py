@@ -139,7 +139,6 @@ def test_pr_status_reads_summary_and_threads_at_the_selected_origin(reader_for, 
     ("ENG", "ENG-9007199254740992", None, None, False),
     ("ENG", "ENG-4", "SUP", "SUP-4", False),
     ("ENG", "ENG-4", "ENG", "ENG-9", False),
-    ("ENG", "SUP-4", None, None, False),
     (None, "ENG-4", None, None, False),
 ])
 def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_for, team, id, actual_team, actual_id, allow):
@@ -161,6 +160,24 @@ def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_f
     else:
         with pytest.raises(FactoryConnectorRefusal, match="^out_of_scope$"):
             reader.call(name="linear_issue_get", arguments={"id": id})
+
+
+@pytest.mark.parametrize("accounts,team,identifier,refusal", [
+    ((), None, "ENG-4",
+     "linear_connection_missing: This project has no Linear connection. "
+     "Tell the user to connect Linear in Connect Apps and Data if needed, "
+     "then select the account in the project's connections and set the Linear team key. "
+     "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."),
+    (("tracker", "other"), None, "ENG-4", "out_of_scope"),
+    (("tracker", "other"), "ENG", "ENG-4", "out_of_scope"),
+    (("tracker",), "OPS", "ENG-4", "out_of_scope: This project's Linear team is OPS."),
+    (("tracker",), "OPS", "NOT A TEAM-4", "out_of_scope"),
+])
+def test_linear_setup_and_team_refusals_precede_provider_access(reader_for, accounts, team, identifier, refusal):
+    reader = reader_for(handler=no_request, linear=accounts, team=team)
+    with pytest.raises(FactoryConnectorRefusal) as error:
+        reader.call(name="linear_issue_get", arguments={"id": identifier})
+    assert str(error.value) == refusal
 
 
 def test_search_limits_scope_at_both_providers_and_promotes_only_authorized_links(reader_for):
