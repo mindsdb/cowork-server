@@ -1082,6 +1082,26 @@ async def test_a_blocked_stop_continues_the_turn_and_its_second_stop_ends_it(sid
     assert projection(factory_home)["state"] == "idle"
 
 
+async def test_a_message_entered_while_a_turn_runs_joins_that_turn(sidecar, factory_home):
+    """Codex fires UserPromptSubmit under the running turn's id for a message entered while the turn runs. The
+    relay's mark tells that prompt from a retry of the first, and the prompt keeps the running turn's index."""
+    launch(factory_home)
+    first, steer, stop = (datetime(2026, 12, 11, 9, 0, second, tzinfo=UTC).isoformat() for second in (1, 5, 9))
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="go", started_at=first)
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="also check the tests", started_at=steer)
+        # Must stay free: a retry of the same invocation stores nothing new.
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="also check the tests", started_at=steer)
+        assert (projection(factory_home)["state"], projection(factory_home)["turn_index"]) == ("working", 1)
+        await hook(server, "Stop", turn_id=TURN, last_assistant_message="done", started_at=stop)
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="again")
+    turns = [(kind, data["turn_index"]) for kind, _, data in recorded(factory_home)
+             if kind in ("turn.started", "turn.ended")]
+    assert turns == [("turn.started", 1), ("turn.started", 1), ("turn.ended", 1), ("turn.started", 2)]
+
+
 async def test_a_subagents_prompt_and_compaction_open_no_writer_turn(sidecar, factory_home):
     launch(factory_home)
     async with sidecar() as server:
