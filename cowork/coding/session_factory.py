@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +28,14 @@ from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.playbooks import PlaybookService
 from cowork.coding.integrations import code_provider_mcp_url
-from cowork.coding.project_models import CodeProject, LocalFolderResource, ProjectCommand, ProjectConnection, canonical_model_id
+from cowork.coding.project_models import (
+    CodeProject,
+    LocalFolderResource,
+    ProjectCommand,
+    ProjectConnection,
+    canonical_model_id,
+    refuse_router_model,
+)
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.project_workspaces import CommandResult, ProjectWorkspaceManager
 from cowork.coding.repository_setup import task_project
@@ -296,6 +303,7 @@ class CodingSessionFactory:
         model_levels: ModelLevels | None = None,
         folder_busy: Callable[[set[Path]], bool] | None = None,
         factory_workspace: FactoryTaskWorkspace | None = None,
+        routers: Collection[str] = (),
     ) -> CodingSession | PendingLocalSession:
         """Validate a new task and record it before any slow workspace work.
 
@@ -351,6 +359,7 @@ class CodingSessionFactory:
         supplied = request.model_fields_set
         model_default = project.default_model if project and "model" not in supplied else default_model
         model = canonical_model_id(request.model or model_default)
+        refuse_router_model(model, routers)
         reasoning_effort = resolve_reasoning_effort(
             model,
             request.reasoning_effort,

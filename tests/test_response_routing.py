@@ -3376,7 +3376,7 @@ async def test_a_jev_direct_answer_revokes_the_key_the_gate_minted(monkeypatch, 
     handler._answer_binding = lambda **_kwargs: SimpleNamespace(model="opus-5-5")
 
     async def complete(_binding, **_kwargs):
-        return "The answer."
+        return responses.direct_answer.CompletedAnswer(text="The answer.")
 
     monkeypatch.setattr(responses.direct_answer, "complete_answer", complete)
 

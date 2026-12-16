@@ -42,7 +42,7 @@ from cowork.handlers.turn_errors import (
 from cowork.coding.reasoning import advertised_levels
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills, turn_skills_wire
 from cowork.services.user_progress import user_progress
-from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url
+from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url, router_model_ids
 from cowork.db.scoped import TenantScope, scope_for_identity
 from cowork.db.units import run_db
 from cowork.services import decisions_proxy, product_permissions
@@ -315,7 +315,7 @@ def turn_coding_model(
         resolved = user_settings.resolved_coding_model
         if resolved and resolved not in blocked:
             return resolved
-    enabled = {m: en for m, en in user_settings._minds_enabled_map().items() if m not in blocked}
+    enabled = {m: en for m, en in user_settings._minds_fallback_map().items() if m not in blocked}
     return _first_available_model(enabled, blocked)
 
 
@@ -1340,6 +1340,11 @@ def step_stream_events(data: dict) -> list:
             values=tuple(v for v in data.get("values") or [] if isinstance(v, str)),
             text=str(data.get("text") or ""),
         ))]
+    if step == "served_models":
+        from cowork.harnesses.anton_harness.served_models import ServedModels, calls_from_wire
+
+        calls = calls_from_wire(data.get("calls"))
+        return [ServedModels(calls=calls)] if calls else []
     if step == "turn_ended":
         ended_by = data.get("ended_by")
         return [StreamTurnEnded(ended_by=ended_by)] if isinstance(ended_by, str) and ended_by else []
@@ -1370,7 +1375,9 @@ def _turn_effort(model: str, picked: str | None, user_settings, *, org_id: str |
     saved planning effort (``_saved_planning_effort``) when the model offers
     that, else None for the model's default. The order the composer's pill
     names (resolveEffort), so a stale pick left on a task falls to the saved
-    effort, not past it."""
+    effort, not past it. A router (``auto``) takes no effort."""
+    if model in router_model_ids(user_settings, org_id=org_id, user_id=user_id):
+        return None
     return (
         _offered_effort(model, picked, org_id=org_id, user_id=user_id)
         or _offered_effort(model, _saved_planning_effort(user_settings, model), org_id=org_id, user_id=user_id)

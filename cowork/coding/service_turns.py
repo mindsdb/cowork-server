@@ -4,7 +4,7 @@ import dataclasses
 import logging
 import threading
 import uuid
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import NamedTuple
@@ -94,6 +94,7 @@ class CodingTurnOperations:
         model_levels: ModelLevels | None = None,
         *,
         factory_workspace: FactoryTaskWorkspace | None = None,
+        routers: Collection[str] = (),
     ) -> CodingSession:
         """Record a task and return it; a local task prepares in the background."""
 
@@ -117,6 +118,7 @@ class CodingTurnOperations:
                 model_levels=model_levels,
                 folder_busy=folder_busy,
                 factory_workspace=factory_workspace,
+                routers=routers,
             )
         if isinstance(begun, CodingSession):
             intent = self._validated_command_intent(begun, request.prompt, request.attachments)

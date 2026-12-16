@@ -1355,12 +1355,12 @@ class ResponsesHandler:
                         metadata={**trace_metadata, **({"correlation_id": cid} if (cid := (turn_llm or {}).get("correlation_id")) else {})},
                     ))
                     try:
-                        text = await direct_answer.complete_answer(
+                        completed = await direct_answer.complete_answer(
                             answer_binding, history=answer_history, needs_search=route.needs_search,
                         )
                     finally:
                         reset_trace_context(token)
-                    if text is not None:
+                    if completed is not None:
                         try:
                             return await self._handle_direct_response(
                                 request=request,
@@ -1368,7 +1368,10 @@ class ResponsesHandler:
                                 turn_id=start.turn_id,
                                 original_content=original_content,
                                 question=prompt_text(start.harness_input),
-                                route=replace(route, text=text, model=answer_binding.model),
+                                route=replace(
+                                    route, text=completed.text, model=answer_binding.model,
+                                    served_model=completed.served_model,
+                                ),
                                 picks=start.picks,
                             )
                         finally:
@@ -2166,6 +2169,30 @@ class ResponsesHandler:
 
         return ask
 
+    async def _direct_served_events(
+        self, model: str | None, served: str | None, **fields,
+    ) -> list[dict]:
+        """A direct answer's ``response.served_models`` event, when a router wrote it."""
+        from cowork.harnesses.anton_harness.served_models import served_models_event, served_models_payload
+
+        if not model or not served:
+            return []
+        payload = served_models_payload((("planning", model, served),), await self._router_ids())
+        return [] if payload is None else [served_models_event(payload, **fields)]
+
+    async def _router_ids(self, *, bound_scope: bool = False) -> frozenset[str]:
+        """The router ids (`auto`) whose replies get a served-model label (ENG-5543).
+
+        ``bound_scope`` reads the scope the remote producer binds, so its turn snapshot answers.
+        """
+        try:
+            # A thread: outside a turn's snapshot this reads the database.
+            settings = await asyncio.to_thread(get_user_settings, None if bound_scope else self.scope)
+            return settings._minds_router_ids()
+        except Exception:
+            logger.info("Could not read the router ids; no served-model label", exc_info=True)
+            return frozenset()
+
     def _answer_binding(
         self, *, model: str | None, reasoning_effort: str | None = None, turn_llm: dict | None,
         web: bool = True, zdr_on: bool = False,
@@ -2285,10 +2312,12 @@ class ResponsesHandler:
                 "delta": text,
                 "response_route": route.route,
                 "response_route_reason": route.reason,
-            }, _DIRECT_MEMORY_READ.payload(), *([] if sources is None else [{
-                "type": "response.figure_sources",
-                **sources.model_dump(mode="json"),
-            }]), {"type": "response.completed"}]
+            }, _DIRECT_MEMORY_READ.payload(), *await self._direct_served_events(route.model, route.served_model), *(
+                [] if sources is None else [{
+                    "type": "response.figure_sources",
+                    **sources.model_dump(mode="json"),
+                }]
+            ), {"type": "response.completed"}]
 
             def save_turn(session: ScopedSession) -> UUID:
                 service = ConversationService(session)
@@ -2719,9 +2748,12 @@ class ResponsesHandler:
             text = "".join(parts)
             sources = await self._direct_figure_sources(conversation_id=conv_id, answer=text, question=question)
             memory_frame = _DIRECT_MEMORY_READ.payload(sequence_number=sequence + 1)
+            served_frames = await self._direct_served_events(
+                binding.model, answer.served_model, sequence_number=sequence + 2, item_id=item_id,
+            )
             sources_frame = None if sources is None else {
                 "type": "response.figure_sources",
-                "sequence_number": sequence + 2,
+                "sequence_number": sequence + 2 + len(served_frames),
                 "item_id": item_id,
                 **sources.model_dump(mode="json"),
             }
@@ -2730,6 +2762,7 @@ class ResponsesHandler:
             saved_events = [
                 text_delta(text, sequence_number=2),
                 memory_frame,
+                *served_frames,
                 *([] if sources_frame is None else [sources_frame]),
                 {"type": "response.completed"},
             ]
@@ -2743,11 +2776,13 @@ class ResponsesHandler:
                     await buffer.close("error")
                     return
                 await buffer.append("sse", {"sse": sse_frame("response.memory_read", memory_frame)})
+                for served_frame in served_frames:
+                    await buffer.append("sse", {"sse": sse_frame("response.served_models", served_frame)})
                 if sources_frame is not None:
                     await buffer.append("sse", {"sse": sse_frame("response.figure_sources", sources_frame)})
                 completed_frame = {
                     "type": "response.completed",
-                    "sequence_number": sequence + (3 if sources_frame is not None else 2),
+                    "sequence_number": sequence + (3 if sources_frame is not None else 2) + len(served_frames),
                     "response": Response(
                         id=response.id,
                         created_at=response.created_at,
@@ -4252,7 +4287,7 @@ class ResponsesHandler:
             first = True
             completed_frame: str | None = None
             async for sse in format_responses_stream(
-                replies_as_stream_events(), model or "", event_sink,
+                replies_as_stream_events(), model or "", event_sink, routers=await self._router_ids(bound_scope=True),
             ):
                 event_type = self._sse_event_type(sse)
                 if first_take is not None and first_take_clears(event_type, sse):
@@ -4614,7 +4649,9 @@ class ResponsesHandler:
             # The ticker stops before finish() or any branch below closes the
             # buffer, so it can never write after the terminal record.
             async with model_wait.running(buffer=buffer):
-                async for sse_string in harness.formatter(stream, model, event_sink, form_blocks=True):
+                async for sse_string in harness.formatter(
+                    stream, model, event_sink, form_blocks=True, routers=await self._router_ids(),
+                ):
                     if lifecycle.discarded:
                         # A frame sent after a turn delete's cancel landed, such
                         # as the turn's memory record: the delete removed this
@@ -5017,7 +5054,8 @@ class ResponsesHandler:
                 figure_sources = FigureSources.model_validate(data)
 
         try:
-            async for frame in self._get_harness().formatter(stream, model, event_sink):
+            routers = await self._router_ids()
+            async for frame in self._get_harness().formatter(stream, model, event_sink, routers=routers):
                 if observation is not None:
                     frame = self._inject_created(frame, conversation_id, observation.context.harness,
                                                  run_id=observation.context.run_id)
