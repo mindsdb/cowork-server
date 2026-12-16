@@ -1413,6 +1413,36 @@ def test_a_message_typed_into_a_running_codex_turn_is_read_in_that_turn(factory_
     assert [conversation.turns for conversation in read_conversations(db_uri=uri, session_id=WRITER)] == [2]
 
 
+def test_a_message_typed_into_a_running_codex_turn_reads_at_its_own_prompt(factory_home, library_api, page):
+    """A Codex turn that took a message while it ran holds two prompts under one index and one id. The send's
+    reading prompt, which places its take-back and its put-back turn end, is the prompt that names the send, not the
+    turn's first prompt."""
+    from cowork.factory.tray_joins import reading_prompt
+
+    uri = factory_home.db_uri
+    seq = _recorded_codex_writer(db_uri=uri)
+    capability = _codex_capability(db_uri=uri, seq=seq)
+    start = datetime.now(UTC)
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-turn",
+                       prompt="Fix the drift.", started_at=start.isoformat())
+    sent = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)],
+                screen_turn="working").json()
+    library_api.post(_delivery(send_id=sent["send_id"]), headers=MAIN, json=written()).raise_for_status()
+    message = "".join(part["text"] for part in sent["parts"])
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-turn",
+                       prompt=message, started_at=(start + timedelta(seconds=5)).isoformat())
+
+    with read_transaction(db_uri=uri) as session:
+        starts = session.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == WRITER, FactoryEventRow.kind == "turn.started",
+        ).order_by(FactoryEventRow.seq)).all()
+        stored = session.get(LibraryTraySendRow, sent["send_id"])
+        reading = reading_prompt(session=session, send=stored)
+    assert (stored.state, stored.reading_turn_index) == ("read", 1)
+    assert len(starts) == 2
+    assert reading is not None and reading.place.seq == starts[1]
+
+
 def test_a_writers_row_in_another_project_is_not_its_state(*, factory_home, library_api, page, writer):
     from cowork.factory.write_path import write_transaction
 
