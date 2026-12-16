@@ -548,6 +548,29 @@ def test_a_restored_codex_tab_reads_idle_at_its_telemetry_start_with_no_hooks_di
     assert (hooked.state, hooked.watch_level, hooked.watch_cause, hooked.conversation_count) == (state, "full", None, 1)
 
 
+@pytest.mark.parametrize("open_at_quit", ["turn", "question"])
+def test_a_restored_codex_tab_whose_quit_cut_its_step_reads_idle_and_its_idle_screen_takes_a_send(open_at_quit):
+    """``codex resume`` sends only its telemetry start before the user's first prompt, so that start brings a cut
+    step back Idle with Continue offered, as a Claude Code SessionStart does. The tab's idle screen then answers
+    the send, and the user's own turn ends the offer."""
+    from cowork.factory.tray import writer_answer
+
+    agent = codex_turn()
+    if open_at_quit == "question":
+        assert plan_question(agent, ask_id="card") and agent.row.state == "needs_you"
+    assert agent.apply("interrupted", "launcher", harness_id=THREAD).state == "interrupted"
+    relaunch = agent.apply("session.launching", "launcher", name="Build", flow_agent="build", mode="manual",
+                           relaunch="restore")
+    assert (relaunch.state, relaunch.interrupted_step_at is not None) == ("starting", True)
+    row = agent.apply("session.started", "otel", harness_id=THREAD)
+    assert (row.state, row.line_code, row.action_code, row.blocking_asks, row.awaits_continue) == (
+        "idle", "interrupted_step", "resume", {}, True,
+    )
+    assert writer_answer(projection=row, terminal_running=True, screen="idle") == "idle"
+    row = agent.apply("turn.started", harness_id=THREAD, turn_index=2, opened_by="user")
+    assert (row.state, row.interrupted_step_at, row.awaits_continue) == ("working", None, False)
+
+
 def test_a_compact_before_a_restored_codex_tabs_first_prompt_opens_no_work():
     """A restored tab reads Starting until its first hook, and a ``/compact`` typed there before any prompt sends
     PreCompact and its compaction requests on the conversation's own thread, and no Stop after them, as the a06
