@@ -5,14 +5,14 @@ route's path and its two bodies, the Library size limits, both
 Library creation paths, End agent's close check and keep paths, the worktree
 file route's path and its 404 detail, the session
 events route's path, page limits and kinds, the session picks route's path
-and its two refusals, the work item events route's path and page limits, the
-work item page's Start path and its refusal codes, the tray's routes and
-limits, the records routes with their refusals' statuses, their cleanup
-failure's detail and their marker, the store layout's folder names, the
-quarantine bucket's prefix, the variable that names the process's own bucket,
-and a change card's outcomes, refusals and ``card_changed`` are mirrored, under
-the same names, in cowork's
-``src/shared/factory-contract.ts``.
+and its two refusals, the session continue route's path, its two answers,
+its delivery values and its two refusals, the work item events route's path
+and page limits, the work item page's Start path and its refusal codes, the
+tray's routes and limits, the records routes with their refusals' statuses,
+their cleanup failure's detail and their marker, the store layout's folder
+names, the quarantine bucket's prefix, the variable that names the process's
+own bucket, and a change card's outcomes, refusals and ``card_changed`` are
+mirrored, under the same names, in cowork's ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
 Change both sides together. Desktop main shows the last stderr line that starts
 with ``SERVER_REFUSAL_PREFIX`` after a failed start (``serverStartRefusal`` in
@@ -142,6 +142,7 @@ class RestoreMarker(BaseModel):
 FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
 
 #: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
+PROJECT_SKILLS_OFF_HEADER = "X-Cowork-Project-Skills-Off"
 LAUNCH_SEQ_HEADER = "X-Cowork-Launch-Seq"
 #: Desktop sends the JSON exit receipt with a registration when it already observed that process exit.
 KNOWN_EXIT_HEADER = "X-Cowork-Known-Exit"
@@ -171,12 +172,11 @@ LIBRARY_MAX_BODY_BYTES = 2 * 1024 * 1024
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_MAX_FILE_BYTES = 10 * 1024 * 1024
 
-#: The most UTF-8 bytes of one guidance document an agent gets: each of the
-#: user's standards (``cowork.factory.standards``), whose save over it is
-#: refused, and each team guidance document a Code session reads
-#: (``cowork.coding.skill_runtime``). Mirrored in cowork's
-#: src/shared/factory-contract.ts as ``STANDARD_MAX_BYTES``.
+#: The most UTF-8 bytes a Code session reads from one team guidance document.
 GUIDANCE_MAX_BYTES = 48_000
+
+#: The most UTF-8 bytes per Factory standard, mirrored in cowork's src/shared/factory-contract.ts.
+STANDARD_MAX_BYTES = 96_000
 
 #: Maximum direct entries in one watched page folder before that folder's watch
 #: stops for the rest of the run. Every other folder stays watched.
@@ -580,10 +580,14 @@ FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 #: src/shared/factory-contract.ts.
 FACTORY_NEW_WORK_COORDINATOR_PATH = "/api/v1/factory/new-work-coordinator"
 
+#: The person's "Suggest each agent's picks" and "Mode for new work items": GET reads them and PUT stores both.
+#: Mirrored in cowork src/shared/factory-contract.ts.
+FACTORY_WORK_SETTINGS_PATH = "/api/v1/factory/work-settings"
+
 #: Harnesses the Start box in this build can launch: Claude Code and Codex
 #: (``codex_tab``) in a hosted tab on the user's own sign-in, and a Codex
 #: engine session, or an Anton conversation.
-StartHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
+StartHarness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
 LaunchMode = Literal["own_login", "mindshub"]
 
 #: The harnesses desktop main runs in a hosted tab, which the spawn, exit,
@@ -726,6 +730,69 @@ SESSION_PICKS_LOCKED = "picks_locked"
 #: Ultracode the agent never gets. The window asks the user to pick an effort.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_PICKS_EFFORT_REQUIRED = "effort_required"
+
+#: Continue on an agent's page, which carries a person's Sign off to the agent
+#: again when its line never reached it (``cowork.factory.sign_off_line``). A
+#: ``GET`` answers ``SessionContinue``: whether the line is due, and the
+#: sign-off it names. A ``POST``, behind the window proof, checks again and
+#: answers ``SessionContinueSent``. For a hosted tab it re-arms the line's
+#: claim, and the window then queues the line as a ``sign_off_delivery`` send
+#: record (``delivery`` is ``window``). For a Codex engine agent the sidecar
+#: gives the line itself (``delivery`` is ``sent``). Both answer 401
+#: ``signed_in_account_required`` without a signed-in account and 404
+#: ``session_not_found`` for a session that isn't one of the signed-in
+#: account's agents, and the ``POST`` answers 403 ``WindowProof.REFUSAL``
+#: without the window proof. The ``POST``'s own refusals carry their code both
+#: as the ``detail`` and in ``ERROR_CODE_HEADER``: 409 ``CONTINUE_NOT_DUE``,
+#: 409 ``CONTINUE_ON_ITS_WAY``, 409 ``EngineRecordsDeleted.code`` (``cowork.coding.control_errors``) for a
+#: Codex engine agent whose task Code deleted, and 503
+#: ``CONTINUE_UNAVAILABLE``. Mirrored in cowork's src/shared/factory-contract.ts.
+SESSION_CONTINUE_PATH = "/api/v1/factory/sessions/{session_id}/continue"
+
+#: The 409 of ``SESSION_CONTINUE_PATH``'s ``POST`` when the line is no longer
+#: due: a turn started after the answer, a newer sign-off replaced it, or a
+#: Codex engine agent runs a turn, ended, or a Stop is stopping or stopped it.
+#: The window hides Continue. Mirrored in cowork's src/shared/factory-contract.ts.
+CONTINUE_NOT_DUE = "continue_not_due"
+
+#: The 409 of ``SESSION_CONTINUE_PATH``'s ``POST`` when a hosted tab's line is
+#: still on its way: a ``sign_off_delivery`` send record of the agent's newest
+#: launch waits in desktop main's queue, or Cowork's Enter typed one less than
+#: ``TRAY_SUBMIT_CHECK_SECONDS`` ago and the hook hasn't reported its turn. The
+#: line's claim stays, and the window offers Continue again, since a line that
+#: started no turn by then never reached the agent. Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+CONTINUE_ON_ITS_WAY = "continue_on_its_way"
+
+#: The 503 of ``SESSION_CONTINUE_PATH``'s ``POST`` when the sidecar can't give a
+#: Codex engine agent its line now: this process runs no Code service for the
+#: desktop's store, the desktop pushed no MindsHub key, or Code refused the
+#: turn. The line's claim stays as it was, and the window offers Continue
+#: again. Mirrored in cowork's src/shared/factory-contract.ts.
+CONTINUE_UNAVAILABLE = "continue_unavailable"
+
+#: Who sends the line after a ``POST`` to ``SESSION_CONTINUE_PATH``: the
+#: window, through desktop main's send queue (``window``), or the sidecar,
+#: which already gave it to Code (``sent``). Mirrored in cowork's
+#: src/shared/factory-contract.ts.
+ContinueDelivery = Literal["window", "sent"]
+
+
+class SessionContinue(BaseModel):
+    """The ``GET`` answer of ``SESSION_CONTINUE_PATH``: whether Continue's line is due, and the answered sign-off it
+    carries, None when it isn't due. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    due: bool
+    ask_id: str | None
+
+
+class SessionContinueSent(BaseModel):
+    """The ``POST`` answer of ``SESSION_CONTINUE_PATH``: who sends the line, and the answered sign-off it carries.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    delivery: ContinueDelivery
+    ask_id: str
+
 
 #: More time on an Anton question's card: Anton waits five more minutes, and
 #: the ask's ``expires_at`` moves with it. Answers the new deadline, or 409
@@ -1087,9 +1154,11 @@ GoRefusal = Literal[
     "go_not_found",
     # 409: the go already started a launch.
     "go_used",
-    # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's.
+    # 409: Auto recorded the go with no click on a pick on the user's own sign-in, Claude's or Codex's, or on
+    # Anton while the person's settings run Anton on their own provider key.
     "go_auto_own_login",
-    # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings.
+    # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings; or, for an Anton
+    # writer, Anton's write approval is off or can't be read.
     "go_auto_skips_asks",
     # 409: the go's pick is a harness or launch mode this build can't launch.
     "go_unsupported",
@@ -1122,6 +1191,8 @@ GoRefusal = Literal[
     # ``ERROR_SKILL_HEADER``, ``ERROR_SKILL_LAYER_HEADER`` and, for a team
     # skill, ``ERROR_SKILL_SOURCE_HEADER`` name it.
     "skill_unavailable",
+    "skill_missing",
+    "skill_cycle",
     # 409: the catalog of team Git skill sources that Code's Skills Library
     # keeps can't be read, so the team layer of a Project that switches one on
     # can't be resolved.
@@ -1176,6 +1247,7 @@ ERROR_FOLDER_HEADER = "X-MindsHub-Error-Folder"
 #: ``ERROR_FOLDER_HEADER``'s is, so a source name outside Latin-1 survives.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 ERROR_SKILL_HEADER = "X-MindsHub-Error-Skill"
+ERROR_SKILL_CHAIN_HEADER = "X-MindsHub-Error-Skill-Chain"
 ERROR_SKILL_LAYER_HEADER = "X-MindsHub-Error-Skill-Layer"
 ERROR_SKILL_SOURCE_HEADER = "X-MindsHub-Error-Skill-Source"
 
@@ -1542,11 +1614,13 @@ class GoCheckAnswer(BaseModel):
     #: the team skill's other files under ``replaced/team/``
     #: (``cowork.coding.skill_layers``).
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
+    plugin_skills_next: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     #: True when the last managed settings the user received whole turn on
     #: Claude Code's ``disableSideloadFlags``, which makes it exit on
     #: ``--plugin-dir`` and ``--mcp-config``
     #: (``cowork.factory.otlp_store.sideload_locked``).
     sideload_locked: bool
+    factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _only_the_coordinator_has_no_work_item(self) -> Self:
@@ -1595,6 +1669,7 @@ class SideloadAnswer(BaseModel):
 
     #: As ``GoCheckAnswer.sideload_locked``, for the signed-in user.
     sideload_locked: bool
+    factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     #: True when the Project ``project_id`` names has no repository with a
     #: remote, so every agent started for it works in the Project's own folder
     #: and gets no worktree (``cowork.factory.worktrees.runs_in_project_folder``).
@@ -1748,6 +1823,8 @@ RelaunchRefusal = Literal[
     # the one the relaunch resolves: it is over the 8 MB limit per skill or
     # can't be read. The go check's headers name it.
     "skill_unavailable",
+    "skill_missing",
+    "skill_cycle",
     # 409: as the go check's, for a relaunch that resolves the agent's skills.
     "team_sources_unreadable",
 ]
@@ -1773,8 +1850,10 @@ class RestorableTab(BaseModel):
     state: SessionState
     #: A turn was still open at quit or crash and the window can offer to continue it.
     interrupted_step: bool
-    #: The stopped agent is listed only for a missing transcript check. It stays closed.
+    #: The stopped agent stays closed. Main can check its transcript or clean its own worktree copies on End.
     inspect_only: bool = False
+    cwd: str | None = None
+    worktree: str | None = None
     claude_config_dir: HostedConfigPath | None = None
     project_id: str
     launch_mode: LaunchMode | None
@@ -1841,12 +1920,35 @@ class RelaunchAnswerFields(BaseModel):
     #: As ``GoCheckAnswer.library_folders``, read when the relaunch writes.
     library_folders: list[str]
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
+    plugin_skills_next: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     tab_open: bool
     #: The ports the session reserved with its branch folders, by variable
     #: name, which the new process gets in its environment as the go's did.
     ports: dict[str, int] = Field(default_factory=dict)
     #: As ``GoCheckAnswer.sideload_locked``, read when the relaunch writes.
     sideload_locked: bool
+    factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+#: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
+PLAN_GO_LINE = "Your plan has the go. Go on to Code."
+
+
+class HeldPlanGo(BaseModel):
+    """What a start again of a Claude Code writer takes after an approval of its plan that changed the plan
+    ask's Effort or Ultracode row (``cowork.factory.plan_picks``). Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: The ``--permission-mode`` the process starts in, in place of the plan mode it was held in: the mode
+    #: Approve plan would have set, and ``default`` for Auto's approval.
+    permission_mode: Literal["default", "acceptEdits"]
+    #: The first prompt the window types once the process is ready.
+    line: str
+    #: The note the user wrote on the approval, which the window types after ``line`` and a blank line, in the
+    #: same prompt. None when the approval carried none.
+    note: str | None = None
 
 
 class ClaudeRelaunchAnswer(RelaunchAnswerFields):
@@ -1877,6 +1979,12 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     permission_pick: PermissionModeFlag | None
     #: The last mode a hook reported; None when it is not a ``--permission-mode`` value.
     permission_mode: PermissionModeFlag | None
+    #: Set when this start carries out a held approval of the agent's plan: the process starts in its
+    #: ``permission_mode``, whatever the two fields above say, and the window types its ``line``, then its
+    #: ``note``, once the process is ready. The go belongs to the plan ask, so every relaunch that resumes the
+    #: plan's conversation carries it until a prompt starts a turn in a launch after the plan's: a Resume
+    #: after a start again that failed carries it too. Left out otherwise.
+    held_plan_go: HeldPlanGo | None = Field(default=None, exclude_if=lambda value: value is None)
     start_line: None = None
     trust_step: Literal[False] = False
     #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.

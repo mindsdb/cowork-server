@@ -1015,7 +1015,7 @@ def _live_apps_rule(apps: TurnLiveApps | None) -> str:
     return rule
 
 
-def _factory_agent_scope() -> "SessionScope | None":
+def _factory_agent_scope(*, session_id: str) -> "SessionScope | None":
     """The scope of the Factory Anton agent whose turn runs in this context: the
     launch the turn's observer read once at the turn's start and pinned for its
     records (``anton_events.turn_launch``). The turn's tools and its records
@@ -1025,7 +1025,29 @@ def _factory_agent_scope() -> "SessionScope | None":
     from cowork.factory.anton_events import turn_launch
 
     launch = turn_launch()
-    return None if launch is None else launch.tool_scope
+    return launch.tool_scope if launch is not None and launch.scope.session_id == session_id else None
+
+
+def _factory_skill_dirs(session_id: str) -> dict[str, Path]:
+    """The skills pinned by this Factory launch. Older launches have no manifest."""
+    from cowork.coding.skill_layers import read_bundle
+    from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER
+    from cowork.common.paths import desktop_coding_root
+
+    from cowork.factory.anton_events import turn_launch
+    from cowork.factory.anton_launch import verified_anton_skills
+
+    launch = turn_launch()
+    if launch is not None and launch.scope.session_id == session_id:
+        pinned = verified_anton_skills(session_id, launch.skill_bundle_digest)
+        if pinned is not None:
+            return dict(pinned)
+    snapshot = desktop_coding_root() / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / session_id
+    try:
+        bundle = read_bundle(snapshot=snapshot)
+    except FileNotFoundError:
+        return {}
+    return {skill.name: snapshot / skill.name for skill in bundle.skills}
 
 
 async def _turn_zdr_state(user) -> ZdrState:
@@ -2237,7 +2259,7 @@ class AntonHarness:
         # A Factory Anton agent's chat gets Cowork's Factory tools and the
         # Library line (cowork.factory.anton_bridge); every other chat, and a
         # turn the agent's records don't follow, gets neither.
-        factory_scope = _factory_agent_scope() if interactive else None
+        factory_scope = _factory_agent_scope(session_id=str(conversation.id)) if interactive else None
 
         _apply_user_credentials(anton_settings, user)
 
@@ -2682,6 +2704,16 @@ class AntonHarness:
             # the whole turn: none of them is linked or followed by an
             # artifact build, whichever root holds it.
             off_for_me = await _turn_skills_off_for_me(current_settings_scope())
+            if factory_workspace is not None and factory_workspace.pinned_skills is not None:
+                pinned = dict(factory_workspace.pinned_skills)
+            else:
+                pinned = await asyncio.to_thread(_factory_skill_dirs, str(conversation.id)) if factory_scope else {}
+            if pinned:
+                if turn_scratch_dir is None:
+                    turn_scratch_dir = _new_turn_scratch_dir()
+                factory_skills_dir = turn_scratch_dir / "factory-skills"
+                sync_turn_skill_links(skills_dir=factory_skills_dir, wanted=pinned)
+                anton_settings.skills_extra_roots.append(factory_skills_dir)
             managed = managed_folder()
             managed_skill_dirs: dict[str, Path] = {}
             if managed is not None:
@@ -2712,7 +2744,7 @@ class AntonHarness:
             # read-only skill root, each linked skill's own folder (the
             # managed ones included, since Landlock checks where a link
             # resolves), and each attachment's folder.
-            read_only_dirs: list[Path] = list(managed_skill_dirs.values())
+            read_only_dirs: list[Path] = [*pinned.values(), *managed_skill_dirs.values()]
             if links_apply_to(turn_scope):
                 # The project's skills/ holds links into the one shared store.
                 read_only_dirs.append(Path(get_app_settings().skill.root_dir))
@@ -2744,10 +2776,12 @@ class AntonHarness:
                 if turn_skills_dir != project_skills_dir:
                     read_only_dirs.append(turn_skills_dir)
                 anton_settings.skills_root = turn_skills_dir
-            if anton_settings.skills_root == project_skills_dir:
+            if anton_settings.skills_root == project_skills_dir or pinned:
                 # Adopted folders can contain their own skills, outside the
-                # catalog. Give Anton an eligible view without changing those files.
-                ordinary_dirs = await asyncio.to_thread(ordinary_project_skill_dirs, project_skills_dir)
+                # catalog. Anton also ranks its writable root ahead of pins.
+                ordinary_dirs = await asyncio.to_thread(
+                    ordinary_project_skill_dirs, anton_settings.skills_root, excluded=frozenset(pinned),
+                )
                 if ordinary_dirs is not None:
                     if turn_scratch_dir is None:
                         turn_scratch_dir = _new_turn_scratch_dir()
@@ -2755,12 +2789,12 @@ class AntonHarness:
                     sync_turn_skill_links(skills_dir=view, wanted=ordinary_dirs)
                     anton_settings.skills_root = view
                     read_only_dirs.append(view)
-            if factory_workspace is not None and factory_workspace.flow_agent in WRITERS:
+            if factory_workspace is not None and factory_workspace.flow_agent in WRITERS and "anton-git-pr" not in pinned:
                 from cowork.services.skills import BUILTIN_SKILLS_DIR
 
                 if turn_scratch_dir is None:
                     turn_scratch_dir = _new_turn_scratch_dir()
-                root = turn_scratch_dir / "factory-skills"
+                root = turn_scratch_dir / "writer-skills"
                 shipped = BUILTIN_SKILLS_DIR / "anton-git-pr"
                 sync_turn_skill_links(skills_dir=root, wanted={"anton-git-pr": shipped})
                 anton_settings.skills_extra_roots.insert(0, root)

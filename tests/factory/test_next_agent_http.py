@@ -15,6 +15,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.event_stream import events_after
 from cowork.factory.handoffs import PLAN_STEPS, current_flow_session
+from cowork.factory.measurement_rollups import measurement_work_item_id
 from cowork.factory.models import AskRow, FactorySessionRecordRow, FactoryWorkItemRow
 from cowork.factory.records import read_session_record
 from cowork.factory.snapshot import read_factory_state
@@ -590,6 +591,8 @@ async def test_a_hand_started_go_records_the_user_and_keeps_its_kind_and_step(
         expected, harness, "general", "answer", 1,
     )
     assert _verified(db_uri, session_id) is (harness != "codex_engine")
+    with read_transaction(db_uri=db_uri) as db:
+        assert measurement_work_item_id(session=db, session_id=session_id) == item_id
     launched, = [event for event in events_after(db_uri=db_uri, after=0)
                  if event.kind == "session.launching" and event.session_id == session_id]
     assert launched.data["started_by"] == expected

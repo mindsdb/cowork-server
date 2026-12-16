@@ -14,6 +14,7 @@ cowork package. In the copy, ``Trace._engine_go`` drops ``library_folders`` from
 that export's function takes no such argument, and the cell would record the TypeError as its outcome.
 """
 
+import faulthandler
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -41,6 +42,17 @@ from tests.factory.both_ways_kind_gates import (  # noqa: F401 - caller and api 
     reach,
     run_gate,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_thread_dump_mid_gate():
+    """CI dumps every thread's stack once a test passes two minutes (faulthandler_timeout=120 in
+    scripts/test_shards.py). A gate here runs for minutes over many short-lived worker threads, and the dump walks
+    the threads without the GIL, so one exiting mid-dump can crash the xdist worker. The gate's own
+    pytest.mark.timeout(600) still fails a hung gate by name."""
+    faulthandler.cancel_dump_traceback_later()
+    yield
+
 
 BASE_COMMIT = "73dd01a8174d0f428babcd51ee730dac275b5c55"
 FIXTURE = Path(__file__).parent / "fixtures" / "kind_gates_73dd01a81.json"
@@ -200,7 +212,8 @@ GROUPS: list[ExpectedChange] = [
     # The kind PATCH.
     ExpectedChange(
         reason="New allow: the base refused a Start request with no kind; at the head the draft exists and takes the "
-               "PATCH, also once dropped, which Reopen returns to a Draft, and once dropped and reopened.",
+               "PATCH, a null kind that changes nothing too, also once dropped, which Reopen returns to a Draft, and "
+               "once dropped and reopened.",
         cells=[cell for state in ("draft_started", "closed_draft_started", "reopened_draft_started")
                for cell in _patch(state, [None], lambda kind: ("general", "pr_review", "title", "null"))],
     ),
@@ -355,7 +368,10 @@ async def test_the_head_changes_only_the_expected_cells(
 ):
     async with api as web:
         bench = Bench(caller=caller, project=factory_work_item_project, web=web, db_uri=factory_home.db_uri)
-        found = changes(BASE_OUTCOMES, await run_gate(bench, gate))
+        head = await run_gate(bench, gate)
+    # A cell that crashed ran no gate: its outcome is the bench's error, which would pass as an expected change.
+    assert [cell_id(record.cell) for record in head if any(step.step == "crash" for step in record.outcome.steps)] == []
+    found = changes(BASE_OUTCOMES, head)
     changed = {cell_id(change.cell) for change in found}
     expected = {cell for cell in EXPECTED if cell.startswith(f"{gate}:")}
     assert (sorted(changed - expected), sorted(expected - changed)) == ([], [])

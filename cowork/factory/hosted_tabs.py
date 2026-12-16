@@ -5,6 +5,8 @@ from datetime import UTC, datetime
 
 from sqlmodel import Session, col, or_, select
 
+from cowork.coding.skill_runtime import remove_skill_snapshot
+from cowork.common.paths import desktop_coding_root
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned
@@ -51,7 +53,17 @@ def _launch(*, db: Session, session_id: str, expected_seq: int | None) -> Factor
 
 
 def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, expected_seq: int | None = None,
-                   known_exit: HostedTabExit | None = None) -> str | None:
+                   known_exit: HostedTabExit | None = None, project_skills_off: bool = False) -> str | None:
+    """Retire the replaced coordinator's pin only after its successor's spawn commits."""
+    replaced = _record_spawned(db_uri=db_uri, session_id=session_id, spawned=spawned, expected_seq=expected_seq,
+                               known_exit=known_exit, project_skills_off=project_skills_off)
+    if replaced is not None and re.fullmatch(SESSION_ID_PATTERN, replaced):
+        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=replaced)
+    return replaced
+
+
+def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, expected_seq: int | None,
+                   known_exit: HostedTabExit | None = None, project_skills_off: bool = False) -> str | None:
     """Register a spawn once. A delayed PUT cannot reset an exited process or a hidden terminal.
 
     Only the session's first registration, which creates its row, leaves the
@@ -85,6 +97,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
                        expected_seq=expected_seq, pending_replacement_only=True):
             raise LaunchEnded(session_id)
     tab_fields = spawned.model_dump(exclude={"cowork_tools"})
+    tab_fields["project_skills_off"] = project_skills_off
     published_start = False
     released: list[str] = []
     with write_transaction(db_uri=db_uri) as db:
@@ -133,7 +146,7 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
             launch_work_item_in_transaction(
                 session=db, owner_user_id=go.user_id, work_item_id=item.id, session_id=session_id,
                 flow_step=go.go_pick["flow_agent"], launch_id=go.ask_id, start_line=go.go_start_line,
-                mode=go.go_pick["mode"], advance=True,
+                advance=True,
             )
             # The exit can arrive before the spawn receipt. Its projection ran
             # while the predecessor still owned the item; now it can open recovery.
@@ -444,10 +457,8 @@ def record_exit(*, db_uri: str, session_id: str, exited: HostedTabExit, expected
     notifier_for(db_uri=db_uri).publish()
     if released:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
-    if claim is not None and launch.harness == "claude_code":
-        from cowork.factory.launches import hosted_skill_runtime
-
-        hosted_skill_runtime().cleanup(session_id)
+    if claim is not None and re.fullmatch(SESSION_ID_PATTERN, session_id):
+        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)
     return claim is not None
 
 

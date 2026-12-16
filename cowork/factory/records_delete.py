@@ -15,7 +15,9 @@ line included. The tray's sends to the agent that may still change close for
 good (``tray_joins.close_sends_at_records_delete``), since the prompts and
 turns they wait on go: an answered one is resolved, and every other one
 returns its notes to the tray. It recounts each
-work item's rollup once, from the runs the item still has. A Codex ·
+work item's rollup once, from the runs the item still has. Settings'
+Delete all also removes the person's hook times (``factory_hook_timings``),
+which name the person and no agent. A Codex ·
 MindsHub agent's Code task goes too: its Codex thread, which Codex deletes
 itself, its folder, its control-plane records and its rollout files, and
 Codex's stores are rewritten without the freed bytes.
@@ -77,6 +79,7 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from datetime import UTC, datetime
@@ -149,11 +152,13 @@ from cowork.factory.models import (
     ClaudeHookWindow,
     FactoryChangeTurn,
     FactoryEventRow,
+    FactoryHookTimingRow,
     FactoryMindshubRead,
     FactoryPromptSubmission,
     FactoryRuleTurn,
     FactorySessionRecordRow,
     FactorySessionRow,
+    FactoryWorkItemMember,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_attribution import KeptBranchOwner, RecordBranchFacts
@@ -187,6 +192,14 @@ RecordsOperation = Literal["row", "all", "marker"]
 #: session a records delete removed records from. The server's own log
 #: rotates at each start, and this file doesn't.
 DELETIONS_LOG = "records-deletions.jsonl"
+
+#: Per store and account, the time through which this process's newest
+#: Settings' Delete all removed the account's hook times. The hook timing
+#: writer drops a queued sample received by then
+#: (``hook_timings.write_hook_timings``), so a hook received before the delete
+#: never lands after it. It lives in memory, as the writer's queue does.
+_hook_times_deleted: dict[tuple[str, str], datetime] = {}
+_hook_times_deleted_lock = threading.Lock()
 
 #: The most a ``PENDING_RECORDS_DELETE_MARKER`` body is read up to; desktop
 #: main writes about a hundred bytes.
@@ -236,6 +249,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_claude_unkeyed_tool_counts",
     "factory_measurement_tool_observations",
     "factory_turn_rollups",
+    "factory_plan_estimates",
     "factory_run_rollups",
     "factory_model_first_use",
     "factory_subagent_rollups",
@@ -319,7 +333,7 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
         "and an answered send keeps the writer's redacted reply"
     ),
     "factory_work_items": "the work item stays, with the agent that started it",
-    "factory_work_item_members": "the work item stays, with the agents that worked on it",
+    "factory_work_item_members": "the work item keeps its agents, whose pending plan wording goes with their records",
     "factory_work_item_prompts": "the work item's record of each start line",
     "factory_pull_requests": "pull requests stay and keep updating",
     "factory_worktrees": "working folders, which hold the work rather than records of it",
@@ -464,6 +478,8 @@ class SessionDeletion(BaseModel):
     #: The work items whose rollups the caller recounts once, after every
     #: session of its delete (``_delete_sessions``).
     work_item_ids: frozenset[str] = frozenset()
+    #: Only the run's attributed item can lose part of its Close snapshot.
+    deleted_run_item_id: str | None = None
 
     @property
     def deleted_anything(self) -> bool:
@@ -575,7 +591,8 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
             work_item_id=record.work_item_id, started_at=record.started_at, repo=record.repo, branch=record.branch,
             confirmed_worktrees=record.confirmed_worktrees,
         )
-    work_item_ids = {measurement_work_item_id(session=session, session_id=session_id)}
+    deleted_run_item_id = measurement_work_item_id(session=session, session_id=session_id)
+    work_item_ids = {deleted_run_item_id}
     if record is not None:
         work_item_ids.add(record.work_item_id)
     launch_state = last_launch_state_in_transaction(session=session, session_id=session_id)
@@ -630,7 +647,12 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
         table=slices, where=sa.and_(slices.c.scope.in_(("turn", "run")), slices.c.scope_id == session_id),
     ))
 
-    if kept_launch is not None and _only_the_seed_left(
+    # A live writer can submit a new estimate after a reseed, before it opens another ask or emits an event.
+    # Past asks retain their own wording. A future plan must use an estimate from the new record.
+    cleared_estimate = _execute(session=session, statement=sa.update(FactoryWorkItemMember).where(
+        FactoryWorkItemMember.session_id == session_id, col(FactoryWorkItemMember.estimate_text).is_not(None),
+    ).values(estimate_text=None))
+    if not cleared_estimate and kept_launch is not None and _only_the_seed_left(
         session=session, row=row, record_version=record.record_version if record is not None else None,
         launch_seq=kept_launch.seq, agent_events=agent_events, doomed=doomed,
     ):
@@ -713,6 +735,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
         deleted_rows=deleted, deleted_events=deleted_events,
         closed_launch_seq=closed_launch.seq if closed_launch is not None else None,
         work_item_ids=frozenset(work_item_ids - {None}),
+        deleted_run_item_id=deleted_run_item_id,
     )
 
 
@@ -744,6 +767,9 @@ def _only_the_seed_left(
         if rows.table.name == "factory_mindshub_reads":
             # A reseeded mark is empty. A new Claude proxy visit records its billing identity there.
             where = sa.and_(where, rows.table.c.claude_proxy_origin.is_not(None))
+        elif rows.table.name == "factory_run_rollups":
+            # A Close after a live reseed may have frozen a new contribution, even zero.
+            where = sa.and_(where, rows.table.c.work_item_close_seconds.is_not(None))
         elif rows.table.name in _SEEDED_TABLES:
             continue
         checks.append(sa.select(sa.literal(1)).select_from(rows.table).where(where))
@@ -1156,7 +1182,7 @@ def _delete_on_a_migrated_copy(*, store: Path, pending: PendingRecordsDelete) ->
             migrate_unserved_store(db_uri=copy_uri)
             with delete_transaction(db_uri=copy_uri) as session:
                 deletions = _delete_owner_sessions(
-                    session=session, user_id=pending.user_id, existing_at=pending.requested_at,
+                    session=session, db_uri=copy_uri, user_id=pending.user_id, existing_at=pending.requested_at,
                 )
                 _append_deletions_log(database=store / STORE_DATABASE, operation="marker", deletions=deletions)
             dispose_engines_for(db_uri=copy_uri)
@@ -1305,17 +1331,49 @@ def _delete_all(
     other_store: OtherStore | None = None,
 ) -> None:
     def delete(session: Session) -> list[SessionDeletion]:
-        return _delete_owner_sessions(session=session, user_id=user_id, existing_at=existing_at)
+        return _delete_owner_sessions(session=session, db_uri=db_uri, user_id=user_id, existing_at=existing_at)
 
     _delete_and_clean_up(db_uri=db_uri, operation=operation, served=served, other_store=other_store, delete=delete)
 
 
-def _delete_owner_sessions(*, session: Session, user_id: str, existing_at: datetime | None) -> list[SessionDeletion]:
-    """Delete the records of each of ``user_id``'s sessions (``_owner_sessions``) inside the caller's transaction."""
+def _delete_owner_sessions(
+    *, session: Session, db_uri: str, user_id: str, existing_at: datetime | None,
+) -> list[SessionDeletion]:
+    """Delete the records of each of ``user_id``'s sessions (``_owner_sessions``), and ``user_id``'s hook times,
+    inside the caller's transaction on ``db_uri``. With ``existing_at``, only the hook times the sidecar received at
+    or before that time go, as only the sessions the store had then do. Without it, as at Settings' Delete all, a
+    hook time the timing writer still holds goes too, at its write (``hook_times_deleted_through``)."""
+    hook_times = sa.delete(FactoryHookTimingRow).where(col(FactoryHookTimingRow.user_id) == user_id)
+    if existing_at is not None:
+        hook_times = hook_times.where(col(FactoryHookTimingRow.received_at) <= existing_at)
+    else:
+        _drop_held_hook_times(session=session, db_uri=db_uri, user_id=user_id, through=datetime.now(UTC))
+    session.execute(hook_times)
     return _delete_sessions(
         session=session, user_id=user_id,
         session_ids=_owner_sessions(session=session, user_id=user_id, existing_at=existing_at),
     )
+
+
+def _drop_held_hook_times(*, session: Session, db_uri: str, user_id: str, through: datetime) -> None:
+    """Once the caller's delete commits, have the timing writer drop ``user_id``'s samples received by ``through``.
+
+    The writer reads the time inside its own write, and the store's one writer runs that write before the delete,
+    which then removes its rows, or after this commit, so no sample received by then lands after the delete. A
+    delete that rolls back drops none."""
+
+    def deleted(_: Session) -> None:
+        with _hook_times_deleted_lock:
+            _hook_times_deleted[(db_uri, user_id)] = through
+
+    sa.event.listen(session, "after_commit", deleted, once=True)
+
+
+def hook_times_deleted_through(*, db_uri: str, user_id: str) -> datetime | None:
+    """The time through which this process's newest Settings' Delete all of ``user_id``'s records in
+    ``db_uri`` removed their hook times, or None when none committed."""
+    with _hook_times_deleted_lock:
+        return _hook_times_deleted.get((db_uri, user_id))
 
 
 def _delete_sessions(*, session: Session, user_id: str, session_ids: Sequence[str]) -> list[SessionDeletion]:
@@ -1330,8 +1388,9 @@ def _delete_sessions(*, session: Session, user_id: str, session_ids: Sequence[st
         deletion = delete_session_records(session=session, session_id=session_id, user_id=user_id)
         if deletion is not None:
             deletions.append(deletion)
+    deleted_run_items = {deletion.deleted_run_item_id for deletion in deletions}
     for work_item_id in sorted(set().union(*(deletion.work_item_ids for deletion in deletions))):
-        rebuild_work_item_rollup(session=session, work_item_id=work_item_id)
+        rebuild_work_item_rollup(session=session, work_item_id=work_item_id, deleted_run=work_item_id in deleted_run_items)
     return deletions
 
 

@@ -77,13 +77,22 @@ runs = sa.Table(
     _count("mindshub_truncated", sa.Boolean),
     sa.Column("findings", sa.JSON(none_as_null=True)),
     _json("interventions", "{}"),
-    _json("estimates", "[]"),
     sa.Column("took_hours", sa.Float),
+    sa.Column("work_item_close_seconds", sa.Float),
     _json("compactions", "{}"),
     _json("tool_calls", "{}"),
     sa.Column("tool_failures", sa.Integer),
 )
 sa.Index("ix_factory_run_rollups_work_item", runs.c.work_item_id)
+
+estimates = sa.Table(
+    "factory_plan_estimates",
+    FACTORY_METADATA,
+    _key("id", sa.Integer),
+    sa.Column("session_id", sa.String, nullable=False),
+    sa.Column("value", sa.JSON, nullable=False),
+)
+sa.Index("ix_factory_plan_estimates_session", estimates.c.session_id)
 
 model_first_use = sa.Table(
     "factory_model_first_use",

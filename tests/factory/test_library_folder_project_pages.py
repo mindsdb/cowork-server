@@ -25,7 +25,7 @@ from cowork.common.reference_data import UNTRUSTED_REFERENCE
 from cowork.factory import launches, library, start_box
 from cowork.factory.contract import GoCheckRequest
 from cowork.factory.first_start import FactoryStartPick
-from cowork.factory.library_contracts import PROJECT_NOTE_KINDS
+from cowork.factory.library_contracts import LOG_HEADING, PROJECT_NOTE_KINDS
 from cowork.factory.library_folder import list_project_library_folder, save_library_folder
 from cowork.factory.models import AskRow, LibraryPageRow
 from cowork.factory.todos import capture_todo
@@ -384,10 +384,11 @@ def test_where_a_log_entry_lands_in_a_persons_log(body, logged):
     the page, with nothing but blank lines and a leading front matter block above it; else right after a leading
     front matter block; else at the top. So a later ``# `` heading, such as a person's ``# Archive`` section, never
     takes the newest entry. A byte order mark stays first."""
-    day = datetime(2026, 12, 15, tzinfo=UTC).date()
     entry = "**2026-12-15** · Closed it."
 
-    assert library._with_log_entry(body=body, entry="Closed it.", day=day) == logged.replace("ENTRY", entry)
+    assert library._with_log_entry(body=body, entry="Closed it.", stamp="2026-12-15", under=LOG_HEADING) == (
+        logged.replace("ENTRY", entry)
+    )
 
 
 async def test_the_coordinator_reads_the_persons_file_as_reference_data_and_cowork_s_page_as_before(

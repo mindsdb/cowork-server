@@ -42,7 +42,7 @@ from cowork.coding.project_models import RepositoryResource
 from cowork.factory.contract import (
     FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, HOSTED_TAB_PATH, LAUNCH_SEQ_HEADER, SESSION_END_PATH,
 )
-from cowork.factory.handoffs import flow_agents, following_agent
+from cowork.factory.handoffs import StepDoneInput, flow_agents, following_agent
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemState, WorkKind
@@ -500,12 +500,14 @@ async def _waiting(*, desk: Desk, agent: FlowAgent, wait: Wait) -> Item:
     elif wait == "next_open" and agent == "review":
         # The kind's last agent hands off to the item's close: its final ask.
         await _signed_off(desk=desk, item=item)
-        await _step_done(desk=desk, item=item, summary=SUMMARIES[agent], next=None)
+        # The historical base's handoff schema predates findings.
+        report = {"findings": {"raised": 0, "confirmed": 0, "refuted": 0}} if "findings" in StepDoneInput.model_fields else {}
+        await _step_done(desk=desk, item=item, summary=SUMMARIES[agent], next=None, **report)
     elif wait == "go_pending" and agent == "review":
         # The last agent has no next-agent ask to start, so its pending go is its ended card's Rerun.
         await _end_agent(desk=desk, session_id=session_id)
         ended = _open_handoff(desk=desk, item_id=item.item_id, kind="ended")
-        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun")
+        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun", memory_level="warning")
         await _start(desk=desk, item=item, ask=_open_handoff(desk=desk, item_id=item.item_id, kind="next"))
     elif wait in ("next_open", "go_pending", "not_now", "not_now_ended"):
         # The user's Sign off leads to the following agent's ask.
@@ -513,7 +515,7 @@ async def _waiting(*, desk: Desk, agent: FlowAgent, wait: Wait) -> Item:
         if wait == "go_pending":
             await _start(desk=desk, item=item, ask=ask)
         elif wait != "next_open":
-            await _answer(desk=desk, ask_id=ask.ask_id, decision="not_now")
+            await _answer(desk=desk, ask_id=ask.ask_id, decision="not_now", memory_level="warning")
         if wait == "not_now_ended":
             await _end_agent(desk=desk, session_id=session_id)
     else:
@@ -551,7 +553,7 @@ async def _no_kind(*, desk: Desk, wait: Wait) -> Item:
     await _end_agent(desk=desk, session_id=item.agent.session_id)
     if wait == "go_pending":
         ended = _open_handoff(desk=desk, item_id=item.item_id, kind="ended")
-        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun")
+        await _answer(desk=desk, ask_id=ended.ask_id, decision="rerun", memory_level="warning")
         await _start(desk=desk, item=item, ask=_open_handoff(desk=desk, item_id=item.item_id, kind="next"))
     return item
 

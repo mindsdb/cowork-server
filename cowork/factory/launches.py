@@ -24,44 +24,53 @@ launch id. A failed coordinator launch withdraws its ask instead, since the
 coordinator's start card opens a fresh one on each Start.
 """
 
+import json
 import logging
 import sys
 import time
 from collections.abc import Collection
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypedDict
 from urllib.parse import quote
 
-from pydantic import ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.skill_layers import (
+    BUNDLE_FILE,
     EXHAUSTED_ERRNOS,
     ManagedLayer,
+    SkillBundle,
     SkillLayers,
     SkillUnavailable,
     TeamLayerSource,
     bundle_plugin_skills,
     log_skill_unavailable,
-    read_bundle,
+    pinned_manifest,
+    verified_plugin_page,
 )
 from cowork.coding.skill_library import SkillLibraryService
-from cowork.coding.skill_runtime import SkillRuntimeResolver
+from cowork.coding.skill_runtime import FactorySkillGraph, SkillRuntimeResolver, remove_skill_snapshot, resolve_factory_graph
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
-from cowork.factory.ask_records import Proposal, proposal_of
+from cowork.factory.ask_records import Harness, Proposal, proposal_of
+from cowork.factory.auto_mode import (
+    GO_MODE_CHANGED, GO_OWN_LOGIN_CHANGED, GO_WORK_ITEM_CLOSED, log_auto_not_started_in_transaction,
+)
 from cowork.factory.contract import (
     COORDINATOR_RUNNING,
+    ERROR_SKILL_CHAIN_HEADER,
     ERROR_SKILL_HEADER,
     ERROR_SKILL_LAYER_HEADER,
     ERROR_SKILL_SOURCE_HEADER,
     GO_CHECK_BUDGET_SECONDS,
     HOSTED_HARNESSES,
+    PLUGIN_SKILLS_MAX,
     GoCheckAnswer,
     GoCheckRequest,
     GoRefusal,
@@ -82,19 +91,22 @@ from cowork.factory.events import (
     SessionLaunching,
     SessionLaunchingData,
     StartedBy,
+    SuggestedModelEffort,
 )
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_agent, is_original_opening, reopen_for_kind
-from cowork.factory.go_records import GO_DECISION, GoPick, auto_claude_needs_click, auto_may_start, engine_go_holds
+from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, auto_needs_click, engine_go_holds
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
-from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
+from cowork.factory.library import (
+    AfterResponse, create_project_pages_in_transaction, publish_new_pages_after, publish_pending_page,
+)
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.notifier import notifier_for
-from cowork.factory.otlp_store import sideload_locked
+from cowork.factory.otlp_store import skill_switches
 from cowork.factory.project_extra_folders import go_extra_folders
 from cowork.factory.records import launch_pick
 from cowork.factory.session_launches import (
@@ -110,7 +122,7 @@ from cowork.factory.start_box import (
     go_item_closed,
     notify_proposer_in_transaction,
 )
-from cowork.factory.starter_skills import starter_skill_names
+from cowork.factory.starter_skills import AGENT_SKILLS, launch_skills_instruction
 from cowork.factory.work_item_contracts import FlowAgent, WorkItem, WorkKind, makes_branch, short_work_item_id
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, local_project_in_transaction
 from cowork.factory.work_items import (
@@ -305,15 +317,27 @@ def hosted_skill_runtime() -> SkillRuntimeResolver:
     return SkillRuntimeResolver(desktop_skill_library())
 
 
+def checked_skill_graph(*, work_kind: WorkKind | None, flow_agent: FlowAgent, layers: SkillLayers,
+                        harness: Harness) -> FactorySkillGraph:
+    graph = resolve_factory_graph(work_kind=work_kind, flow_agent=flow_agent, harness=harness, layers=layers)
+    refusal = graph.preview.refusal
+    if refusal is not None:
+        headers = {ERROR_SKILL_HEADER: quote(refusal.name, safe="")}
+        if refusal.chain:
+            headers[ERROR_SKILL_CHAIN_HEADER] = quote(json.dumps(refusal.chain, separators=(",", ":")), safe="")
+        raise GoRefused(status_code=409, detail=refusal.code, headers=headers)
+    return graph
+
+
 def resolve_plugin_skills(
     *, runtime: SkillRuntimeResolver, session_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
-    layers: SkillLayers,
+    layers: SkillLayers, harness: Harness = "claude_code", namespace_requires: bool = False,
 ) -> list[PluginSkill]:
-    """Resolve the agent's skills through ``layers`` into the session's snapshot under ``runtime``, and answer its
-    Claude Code plugin skills from that snapshot. Leaves no snapshot when it raises."""
-    runtime.resolve(session_id, None, factory_skill_names=starter_skill_names(work_kind, flow_agent), factory_layers=layers)
+    graph = checked_skill_graph(work_kind=work_kind, flow_agent=flow_agent, layers=layers, harness=harness)
+    runtime.resolve(session_id, None, factory_graph=graph)
     try:
-        return bundle_plugin_skills(snapshot=runtime.snapshots / session_id, bundle=runtime.factory_bundle(session_id))
+        return bundle_plugin_skills(snapshot=runtime.snapshots / session_id, bundle=runtime.factory_bundle(session_id),
+                                   namespace_requires=namespace_requires, limit=PLUGIN_SKILLS_MAX)
     except BaseException:
         runtime.cleanup(session_id)
         raise
@@ -321,60 +345,80 @@ def resolve_plugin_skills(
 
 def launch_plugin_skills(
     *, session: Session, session_id: str, project_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
+    harness: Harness = "claude_code", namespace_requires: bool = False,
 ) -> list[PluginSkill]:
-    """The hosted launch's plugin skills, resolved through the layers the work item's Project reads."""
     return resolve_plugin_skills(
         runtime=hosted_skill_runtime(), session_id=session_id, work_kind=work_kind, flow_agent=flow_agent,
-        layers=factory_skill_layers(session=session, project_id=project_id),
+        layers=dependency_layers(session=session, project_id=project_id), harness=harness,
+        namespace_requires=namespace_requires,
     )
+
+
+def dependency_layers(*, session: Session, project_id: str) -> SkillLayers:
+    layers = factory_skill_layers(session=session, project_id=project_id)
+    if tenant_scope_required() or layers.project_name is None:
+        return layers
+    try:
+        catalog = desktop_skill_library().list()
+    except (OSError, ValueError) as error:
+        if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
+            raise
+        raise TeamSourcesUnreadable("The team's skill sources could not be read") from error
+    disabled = frozenset(skill.name for skill in catalog.items if skill.kind == "skill"
+                         and project_id not in skill.enabled_project_ids)
+    return replace(layers, disabled_team_names=disabled)
 
 
 class RelaunchSkills(NamedTuple):
-    """A relaunch's plugin skills, and where they came from."""
-
     skills: list[PluginSkill]
-    #: True when the snapshot held no bundle to read back, so the layers resolved afresh into a snapshot of the
-    #: relaunch's own, which a relaunch that rolls back removes.
     resolved_afresh: bool
+    bundle: SkillBundle
+    digest: str
 
 
-def _launched_plugin_skills(*, snapshot: Path, session_id: str) -> list[PluginSkill] | None:
-    """The plugin skills ``snapshot``'s bundle holds. None when the snapshot holds no ``bundle.json``, as for a
-    session that launched before bundles, and when it holds one it can't read back, which only a change from
-    outside, such as a crash before the disk took the go's writes, leaves: a ``bundle.json`` that fails validation,
-    or a bundled skill whose ``SKILL.md`` is gone or isn't UTF-8, logged as ``factory_skill_bundle_unreadable``.
-    Any other read error raises."""
-    unreadable: Exception
-    try:
-        bundle = read_bundle(snapshot=snapshot)
-    except FileNotFoundError:
-        return None
-    except ValidationError as error:
-        unreadable = error
-    else:
-        try:
-            return bundle_plugin_skills(snapshot=snapshot, bundle=bundle)
-        except (FileNotFoundError, UnicodeDecodeError) as error:
-            unreadable = error
+def _log_unreadable_bundle(session_id: str, error: Exception) -> None:
     logger.warning(
-        "A relaunch's skill snapshot holds a bundle it can't read back, so its skills resolve again",
-        extra={"event": "factory_skill_bundle_unreadable", "session_id": session_id,
-               "error_class": type(unreadable).__name__},
+        "The session's pinned skill bundle could not be read",
+        extra={"event": "factory_skill_bundle_unreadable", "session_id": session_id, "error_class": type(error).__name__},
     )
-    return None
 
 
 def relaunch_plugin_skills(
     *, session: Session, session_id: str, project_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent,
-) -> RelaunchSkills:
-    """The plugin skills the agent launched with, from the session's snapshot, whatever changed in its layers since.
-    A session whose snapshot holds no bundle it can read back (``_launched_plugin_skills``) resolves its layers afresh."""
-    launched = _launched_plugin_skills(snapshot=hosted_skill_runtime().snapshots / session_id, session_id=session_id)
-    if launched is not None:
-        return RelaunchSkills(skills=launched, resolved_afresh=False)
-    return RelaunchSkills(skills=launch_plugin_skills(
+    harness: Harness = "claude_code", namespace_requires: bool = False, expected_digest: str | None = None,
+    reopen_ended: bool = False,
+) -> RelaunchSkills | None:
+    runtime = hosted_skill_runtime()
+    snapshot = runtime.snapshots / session_id
+    if not reopen_ended:
+        try:
+            bundle, digest = pinned_manifest(snapshot, expected_digest)
+            files = verified_plugin_page(
+                snapshot=snapshot, bundle=bundle, namespace_requires=namespace_requires, limit=PLUGIN_SKILLS_MAX,
+                offset=0, verify_all=True,
+            )
+            return RelaunchSkills(files, False, bundle, digest)
+        except (ValueError, OSError) as error:
+            if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
+                raise
+            _log_unreadable_bundle(session_id, error)
+            if expected_digest is not None:
+                raise GoRefused(status_code=409, detail="skill_unavailable") from error
+            if harness == "codex_tab":
+                # A historical Codex launch may have run without project skills.
+                if isinstance(error, FileNotFoundError) and not (snapshot / BUNDLE_FILE).exists():
+                    return None
+                raise GoRefused(status_code=409, detail="skill_unavailable") from error
+    files = launch_plugin_skills(
         session=session, session_id=session_id, project_id=project_id, work_kind=work_kind, flow_agent=flow_agent,
-    ), resolved_afresh=True)
+        harness=harness, namespace_requires=namespace_requires,
+    )
+    try:
+        bundle, digest = pinned_manifest(snapshot)
+    except BaseException:
+        runtime.cleanup(session_id)
+        raise
+    return RelaunchSkills(files, True, bundle, digest)
 
 
 def reinstall_mcp_shim_if_missing(*, helper: str | None = None) -> None:
@@ -423,12 +467,35 @@ def _session_has_launched(*, session: Session, session_id: str) -> bool:
     return launched is not None or used is not None
 
 
+class _Recommended(TypedDict):
+    recommended: SuggestedModelEffort | None
+    recommended_ultracode: bool | None
+    recommended_harness: Harness | None
+    agent_suggested: bool
+
+
+def _recommended(*, proposal: Proposal | None) -> _Recommended:
+    """What the start's proposal recommended, for the launch's ``LaunchPick``: the picks an agent's hand-off
+    suggested (``Proposal.suggested_by``), or a coordinator's ``session_propose`` suggestion. None of each when
+    the proposal holds no suggestion, as it does while "Suggest each agent's picks" is off."""
+    if proposal is None or all(value is None for value in (
+        proposal.recommended_harness, proposal.recommended_model, proposal.recommended_effort,
+        proposal.recommended_ultracode,
+    )):
+        return _Recommended(recommended=None, recommended_ultracode=None, recommended_harness=None, agent_suggested=False)
+    return _Recommended(
+        recommended=SuggestedModelEffort(model=proposal.recommended_model, effort=proposal.recommended_effort),
+        recommended_ultracode=proposal.recommended_ultracode, recommended_harness=proposal.recommended_harness,
+        agent_suggested=proposal.suggested_by is not None,
+    )
+
+
 def _join(*, session: Session, row: AskRow, work_item: WorkItem, pick: GoPick, session_id: str) -> None:
     """Join the session to the work item and save the start line once, under the go's ask id as its launch id."""
     try:
         launch_work_item_in_transaction(
             session=session, owner_user_id=row.user_id, work_item_id=work_item.id, session_id=session_id,
-            flow_step=pick.flow_agent, launch_id=row.ask_id, start_line=row.go_start_line, mode=pick.mode,
+            flow_step=pick.flow_agent, launch_id=row.ask_id, start_line=row.go_start_line,
             advance=row.handoff is not None,
         )
     except SessionAlreadyJoined:
@@ -449,7 +516,9 @@ def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
     if row.note_continuation is not None and flow_agent == "coordinator":
         return "user"
     if row.handoff is not None:
-        # Auto never launches a hand-off's go (``approved_launch``), and only a click is the user's.
+        # The go of an ask the window opened is the user's start only when a click recorded it. Auto records
+        # a go only on an ask an agent's hand-off opened, and that go launches while the work item stays in
+        # Auto and its agent runs on MindsHub (``approved_launch``), as the flow's own next step.
         return "user" if row.source == "window" and row.go_by == "click" else "flow_step"
     proposal = proposal_of(row=row)
     if proposal is not None and proposal.proposed_by_session_id is not None:
@@ -532,10 +601,20 @@ class CheckoutChanged(GoRefused):
 
 
 class PermissionChanged(GoRefused):
-    """An unused go needs a fresh card showing the current permissions."""
+    """An unused go needs a fresh card: one that shows the current permissions, or one that waits for the user's
+    own Start because Auto's go no longer stands (``reopen_changed_permission``)."""
 
     def __init__(self, opened_seq: int, *, detail: GoRefusal = "go_changed"):
         super().__init__(status_code=409, detail=detail)
+        self.opened_seq = opened_seq
+
+
+class GoWorkItemClosed(GoRefused):
+    """A hand-off's go whose work item is no longer in progress. A go Auto recorded then closes with its ask
+    (``drop_closed_auto_go``), and a click's go stays as it is."""
+
+    def __init__(self, opened_seq: int):
+        super().__init__(status_code=409, detail=GO_WORK_ITEM_CLOSED)
         self.opened_seq = opened_seq
 
 
@@ -544,6 +623,13 @@ def _checkouts_ready(proposal: Proposal, item: WorkItem) -> bool:
         item.branch and item.repositories and all(repo.branch_created_at for repo in item.repositories)
     )
     return bool(branch_ready) and proposal_matches_checkouts(proposal, item)
+
+
+def _publish_auto_log(*, db_uri: str, page_id: str | None) -> None:
+    """Publish the line a write that just committed added to a work item's Auto decision log: the start Auto
+    recorded did not happen (``reopen_launch_ask``)."""
+    if page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=page_id)
 
 
 def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
@@ -557,24 +643,68 @@ def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> No
         if _checkouts_ready(proposal, item):
             return
         proposal = proposal.model_copy(update={"repositories": item.repositories, "branch": item.branch})
-        reopen_launch_ask(session=db, row=row, reason="repositories_changed", proposal=proposal)
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason="repositories_changed", proposal=proposal)
     notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
+
+
+def _auto_go_left_auto(*, session: Session, row: AskRow) -> bool:
+    """Whether ``row``'s go is one Auto recorded for a work item that is no longer in Auto. The person took
+    the work item back, so the start is theirs to click."""
+    if row.go_by != "auto" or row.work_item_id is None:
+        return False
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        return False
+    return item.mode != "auto"
 
 
 def reopen_changed_permission(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
-    """Give an unused go whose Code Project's permission mode changed a fresh card, which shows the current
-    mode, so the user's next click binds that one."""
+    """Give an unused go that no longer stands a fresh card, so the user's next click binds what the card shows
+    then: a go whose Code Project's permission mode changed, a go Auto recorded for a work item that went back to
+    Manual, and a go Auto recorded whose agent would no longer run on MindsHub or would no longer ask before it
+    writes. Each is read again here, in the write."""
     with write_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, ask_id)
         if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
                 or row.go_pick is None or row.launch_session_id is not None):
             return
         pick = GoPick.model_validate(row.go_pick)
-        if (engine_go_holds(session=db, project_id=row.project_id, pick=pick)
-                and not (row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick))):
+        if _auto_go_left_auto(session=db, row=row):
+            reason = GO_MODE_CHANGED
+        elif row.go_by == "auto" and not auto_may_start(session=db, pick=pick):
+            reason = GO_OWN_LOGIN_CHANGED
+        elif engine_go_holds(session=db, project_id=row.project_id, pick=pick) and not (
+                row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick)):
             return
-        reopen_launch_ask(session=db, row=row, reason="permission_changed")
+        else:
+            reason = "permission_changed"
+        auto_log_page_id = reopen_launch_ask(session=db, row=row, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
+
+
+def drop_closed_auto_go(*, db_uri: str, ask_id: str, opened_seq: int) -> None:
+    """Close the ask of an unused go Auto recorded whose work item closed before the go launched, so no answered
+    ask keeps a go that can't launch, and add to the work item's Auto decision log that the agent did not start,
+    in the same write. A go a click recorded stays as it is, and its card says the work item closed. Each fact
+    is read again here, in the write."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        if (row is None or row.opened_seq != opened_seq or row.state != "answered" or row.decision != GO_DECISION
+                or row.go_by != "auto" or row.launch_session_id is not None or row.work_item_id is None):
+            return
+        try:
+            item = get_work_item_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+        except WorkItemNotFound:
+            return
+        if item.state == "in_progress":
+            return
+        auto_log_page_id = log_auto_not_started_in_transaction(session=db, row=row, reason=GO_WORK_ITEM_CLOSED)
+        withdraw_in_transaction(session=db, row=row, reason=GO_WORK_ITEM_CLOSED)
+    notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 
 
 def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLaunch:
@@ -593,9 +723,13 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # record_go refuses such a go; this refuses any other way one was stored.
     if row.go_by not in ("click", "auto"):
         raise GoRefused(status_code=409, detail="go_invalid_origin")
-    if row.go_by == "auto" and not auto_may_start(pick=pick):
-        raise GoRefused(status_code=409, detail="go_auto_own_login")
-    if row.go_by == "auto" and auto_claude_needs_click(project_id=row.project_id, pick=pick):
+    # record_go refuses Auto's go on the user's own sign-in. Anton's provider and write approval are settings that
+    # can change after the go, so Auto's go is read again here. One whose harness now runs on the person's own
+    # sign-in or key, or whose agent would now write without asking, opens its card again
+    # (``reopen_changed_permission``).
+    if row.go_by == "auto" and not auto_may_start(session=session, pick=pick):
+        raise PermissionChanged(row.opened_seq, detail="go_auto_own_login")
+    if row.go_by == "auto" and auto_needs_click(project_id=row.project_id, pick=pick):
         raise PermissionChanged(row.opened_seq, detail="go_auto_skips_asks")
     # The go's pick names the harness the request launches: Claude Code with
     # the user's own login, a Codex tab on the user's own Codex sign-in, or a
@@ -620,13 +754,16 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
             raise GoRefused(status_code=404, detail="work_item_not_found") from None
         if work_item.project_id != row.project_id:
             raise GoRefused(status_code=404, detail="work_item_not_found")
+    # Auto's go stands only while the work item is in Auto. Its card opens again for the user's own Start.
+    if _auto_go_left_auto(session=session, row=row):
+        raise PermissionChanged(row.opened_seq)
 
     if row.handoff is not None:
         from cowork.factory.handoffs import approved_start_draft, current_flow_session
 
         if work_item.state != "in_progress":
-            raise GoRefused(status_code=409, detail="go_work_item_closed")
-        if (row.handoff["kind"] != "next" or row.go_by != "click" or row.session_id is None
+            raise GoWorkItemClosed(row.opened_seq)
+        if (row.handoff["kind"] != "next" or row.session_id is None
                 or row.handoff.get("flow_agent") != work_item.flow_step
                 or current_flow_session(session=session, item=work_item) != row.session_id
                 or row.proposal is None or row.proposal.get("work_kind") != work_item.work_kind
@@ -666,6 +803,7 @@ class GoWrite(NamedTuple):
 def use_go_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
     library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
+    engine_start_line: str | None = None,
 ) -> GoCheckAnswer | CommittedRefusal:
     """The go check's write (``go_write_in_transaction``) for a caller that publishes no project pages: a Codex
     engine session's go or an Anton agent's, which ``approved_launch`` never lets launch the coordinator, so it creates
@@ -673,12 +811,14 @@ def use_go_in_transaction(
     return go_write_in_transaction(
         session=session, request=request, memory_md=memory_md, extra_folders=extra_folders,
         library_folders=library_folders, auto_memory_directory=auto_memory_directory, released_asks=released_asks,
+        engine_start_line=engine_start_line,
     ).answer
 
 
 def go_write_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
     library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
+    engine_start_line: str | None = None, rollback: ExitStack | None = None,
 ) -> GoWrite:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits.
@@ -750,6 +890,66 @@ def go_write_in_transaction(
         except (ResumeError, WorkItemNotFound, LibraryError):
             raise GoRefused(status_code=409, detail="go_changed") from None
 
+    deliver_skills = pick.harness in HOSTED_HARNESSES
+    if pick.harness == "codex_tab":
+        from cowork.factory.worktrees import coordinator_has_worktree
+
+        deliver_skills = bool(work_item.repositories) if work_item else coordinator_has_worktree(
+            session=session, project_id=row.project_id,
+        )
+        if not deliver_skills:
+            # A plain folder gets no Codex copies. A missing skill or cycle still refuses the go.
+            try:
+                checked_skill_graph(work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
+                                   layers=dependency_layers(session=session, project_id=row.project_id), harness=pick.harness)
+            except TeamSourcesUnreadable as error:
+                raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
+            except SkillUnavailable as error:
+                raise GoRefused(status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error)) from error
+    locked, plugin_enabled = skill_switches(session=session, user_id=row.user_id)
+    plugin_skills: list[PluginSkill] = []
+    if deliver_skills:
+        try:
+            plugin_skills = launch_plugin_skills(
+                session=session, session_id=request.session_id, project_id=row.project_id,
+                work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
+                harness=pick.harness, namespace_requires=pick.harness == "claude_code" and not locked,
+            )
+        except SkillUnavailable as error:
+            # Raised inside the write, so the go stays unused for a click once the skill is fixed.
+            log_skill_unavailable(error=error, session_id=request.session_id)
+            raise GoRefused(
+                status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error),
+            ) from error
+        except TeamSourcesUnreadable as error:
+            raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
+    role = AGENT_SKILLS[pick.flow_agent]
+    next_offset = None
+    start_line = engine_start_line or row.go_start_line
+    role_available = True
+    bundle_digest = ""
+    if deliver_skills:
+        if rollback is not None:
+            rollback.callback(hosted_skill_runtime().cleanup, request.session_id)
+        manifest, bundle_digest = pinned_manifest(hosted_skill_runtime().snapshots / request.session_id)
+        role = manifest.agent_skill or role
+        names = {entry.name for entry in manifest.skills}
+        if pick.harness == "claude_code" and plugin_enabled is False:
+            names.clear()
+        role_available = role in names
+        next_offset = PLUGIN_SKILLS_MAX if len(manifest.skills) > PLUGIN_SKILLS_MAX else None
+        generated_head = None
+        if proposal is not None:
+            generated_head = (proposal.start_line_heads or {}).get(pick.harness)
+            if pick.flow_agent == "coordinator":
+                generated_head = proposal.start_line
+        start_line = launch_skills_instruction(
+            line=start_line, role=role, work_kind=work_item.work_kind if work_item else None,
+            flow_agent=pick.flow_agent, harness=pick.harness, generated_head=generated_head,
+            namespace_skill=not locked, available_names=names,
+        )
+    row.go_start_line = start_line
+
     # The PTY still needs setup and a process. Reserve this exact click first,
     # leaving the predecessor in charge until the desktop confirms the spawn.
     # The coordinator joins no work item.
@@ -783,7 +983,7 @@ def go_write_in_transaction(
         effort=launched_pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         telemetry=request.telemetry if pick.harness in HOSTED_HARNESSES else None,
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
-                           by_auto=row.go_by == "auto"),
+                           by_auto=row.go_by == "auto", **_recommended(proposal=proposal)),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
         harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, replaces=replaces, trust_step=request.trust_step,
     )
@@ -792,6 +992,8 @@ def go_write_in_transaction(
         work_item_id=work_item.id if work_item else None, harness=pick.harness, source="launcher", data=data,
         harness_session_id=request.session_id if pick.harness == "anton" else None,
     ))
+    if pick.harness in HOSTED_HARNESSES:
+        launched.row.skill_bundle_digest = bundle_digest
     if continues is not None:
         from cowork.factory.session_resume import mark_resume_confirmed_in_transaction
 
@@ -801,6 +1003,7 @@ def go_write_in_transaction(
         # The engine reads its frame when its runtime opens. A Codex tab receives the memory slots on SessionStart.
         memory_md = with_frame(agent_frame(
             item=work_item, flow_agent=pick.flow_agent, harness="claude_code",
+            skill_slug=role, namespace_skill=not locked, skill_available=role_available,
             part_label=proposal.part_label if proposal is not None else None,
         ), memory_md)
     # A hosted tab's memory.md takes the standards here, where the pick names the agent. A Codex engine
@@ -809,35 +1012,18 @@ def go_write_in_transaction(
         with_standards(memory_md=memory_md, standards=launch_standards(session=session), flow_agent=pick.flow_agent)
         if pick.harness in HOSTED_HARNESSES else memory_md
     )
-    locked = sideload_locked(session=session, user_id=row.user_id)
-    # Only Claude Code loads the session's plugin, so a Codex tab gets no skills here. They resolve last, so a yes
-    # holds their snapshot by the time ``use_go`` can roll the write back.
-    plugin_skills: list[PluginSkill] = []
-    if pick.harness == "claude_code":
-        try:
-            plugin_skills = launch_plugin_skills(
-                session=session, session_id=request.session_id, project_id=row.project_id,
-                work_kind=work_item.work_kind if work_item else None, flow_agent=pick.flow_agent,
-            )
-        except SkillUnavailable as error:
-            # Raised inside the write, so the go stays unused for a click once the skill is fixed.
-            log_skill_unavailable(error=error, session_id=request.session_id)
-            raise GoRefused(
-                status_code=409, detail="skill_unavailable", headers=skill_refusal_headers(error=error),
-            ) from error
-        except TeamSourcesUnreadable as error:
-            raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
     return GoWrite(answer=GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         project_id=row.project_id if pick.launch_mode == "mindshub" else None,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
-        permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=row.go_start_line,
+        permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=start_line,
         memory_md=answer_memory,
         # Codex has no memory folder setting, so only Claude Code's answer names one.
         auto_memory_directory=auto_memory_directory if pick.harness == "claude_code" else None,
         extra_folders=extra_folders, library_folders=library_folders, plugin_skills=plugin_skills,
-        sideload_locked=locked,
+        plugin_skills_next=next_offset, sideload_locked=locked,
+        factory_plugin_enabled=plugin_enabled if pick.harness == "claude_code" else None,
     ), created_page_ids=created_page_ids)
 
 
@@ -848,8 +1034,9 @@ def read_sideload(*, db_uri: str, user_id: str, project_id: str | None) -> Sidel
     from cowork.factory.worktrees import runs_in_project_folder
 
     with read_transaction(db_uri=db_uri) as db:
+        locked, plugin_enabled = skill_switches(session=db, user_id=user_id)
         return SideloadAnswer(
-            sideload_locked=sideload_locked(session=db, user_id=user_id),
+            sideload_locked=locked, factory_plugin_enabled=plugin_enabled,
             project_folder=project_id is not None and runs_in_project_folder(session=db, project_id=project_id),
         )
 
@@ -894,30 +1081,25 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
 
     def consume() -> None:
         nonlocal written
-        with write_transaction(db_uri=db_uri) as db:
-            written = go_write_in_transaction(
-                session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
-                library_folders=library_folders, auto_memory_directory=auto_memory_directory,
-                released_asks=released_asks,
-            )
-            # Raised inside the write, so it rolls back, the project pages it created included.
-            if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
-                raise GoRefused(status_code=503, detail="go_check_late")
+        with ExitStack() as rollback:
+            with write_transaction(db_uri=db_uri) as db:
+                written = go_write_in_transaction(
+                    session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
+                    library_folders=library_folders, auto_memory_directory=auto_memory_directory,
+                    released_asks=released_asks, rollback=rollback,
+                )
+                if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
+                    raise GoRefused(status_code=503, detail="go_check_late")
+            rollback.pop_all()
 
-    try:
-        with writer_lock(db_uri=db_uri):
-            try:
-                consume()
-            except AbandonedReplacement as abandoned:
-                released_asks.clear()
-                fail_launch(db_uri=db_uri, session_id=abandoned.session_id, ask_id=abandoned.ask_id,
-                            reason="spawn_failed", abandoned_replacement=True)
-                consume()
-    except BaseException:
-        # The yes rolled back, so no launch holds the skill snapshot it resolved.
-        if written is not None and isinstance(written.answer, GoCheckAnswer):
-            hosted_skill_runtime().cleanup(request.session_id)
-        raise
+    with writer_lock(db_uri=db_uri):
+        try:
+            consume()
+        except AbandonedReplacement as abandoned:
+            released_asks.clear()
+            fail_launch(db_uri=db_uri, session_id=abandoned.session_id, ask_id=abandoned.ask_id,
+                        reason="spawn_failed", abandoned_replacement=True)
+            consume()
     if released_asks:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released_asks)
     notifier_for(db_uri=db_uri).publish()
@@ -935,7 +1117,7 @@ def fail_launch(
     """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
     for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A go whose
     work item is gone or closed (``go_item_closed``) keeps its answered ask, since no go on that item can start. A
-    Claude Code launch's skill snapshot goes once the cancellation commits, since every relaunch of a cancelled launch
+    hosted or Anton launch's skill snapshot goes once the cancellation commits, since every relaunch of a cancelled launch
     refuses (``relaunch._relaunch_in_transaction``).
 
     ``harnesses`` names the harnesses the caller launches: the launch-failed route's hosted tabs by default,
@@ -949,8 +1131,8 @@ def fail_launch(
             # This cancellation is already durable. A retry can finish disk cleanup
             # if the sidecar quit after committing the cancellation.
             latest = last_launch_state_in_transaction(session=db, session_id=session_id)
-            if latest and latest[0].harness == "claude_code" and "claude_code" in harnesses:
-                hosted_skill_runtime().cleanup(session_id)
+            if latest and latest[0].harness in (*HOSTED_HARNESSES, "anton") and latest[0].harness in harnesses:
+                remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)
             return
 
         go = db.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first()
@@ -973,9 +1155,8 @@ def fail_launch(
                 # A check that already committed owns the first turn. A lost HTTP answer
                 # must not turn that launch into a second chat or release its folders.
                 return
-            # Only a Claude Code go resolves a snapshot here (``use_go_in_transaction``); an engine agent's belongs
-            # to its Code task.
-            snapshot_owned = launch.harness == "claude_code"
+            # An engine snapshot belongs to its Code task.
+            snapshot_owned = launch.harness in (*HOSTED_HARNESSES, "anton")
             if go.handoff is not None:
                 from cowork.factory.handoffs import current_flow_session
 
@@ -1023,6 +1204,7 @@ def fail_launch(
         if abandoned_replacement and not reopen:
             withdraw_in_transaction(session=db, row=go, reason=reason)
             go.launch_session_id = None
+        auto_log_page_id = None
         if (reopen and go.state == "answered" and go.decision == GO_DECISION and go.launch_session_id in (None, session_id)
                 and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)
                 and not go_item_closed(session=db, row=go)):
@@ -1030,7 +1212,12 @@ def fail_launch(
             if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
-                reopen_launch_ask(session=db, row=go, reason=reason)
+                auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason)
+        elif go.launch_session_id == session_id:
+            # The go's own launch failed and its ask stays closed, as once its work item moved on. A go Auto
+            # recorded still gets the line that says its agent did not start.
+            auto_log_page_id = log_auto_not_started_in_transaction(session=db, row=go, reason=reason)
     notifier_for(db_uri=db_uri).publish()
+    _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
     if snapshot_owned:
-        hosted_skill_runtime().cleanup(session_id)
+        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)

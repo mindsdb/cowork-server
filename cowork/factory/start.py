@@ -56,6 +56,7 @@ from cowork.factory.lineage import (
     run_factory_migrations,
 )
 from cowork.factory.memory_versions import recover_pending_rule_slots
+from cowork.factory.measurement_rollups import recover_unassigned_runs
 from cowork.factory.migrated_copy import remove_cut_off_copy
 from cowork.factory.memory_watch import capture_outside_slots
 from cowork.factory.worktree_ports import recover_code_ports
@@ -430,6 +431,7 @@ def after_public_migrations(*, db_uri: str) -> None:
         _tell_desktop(line=factory_migration_failed_line(revision=failure.revision, error_class=failure.error_class))
         raise
     settle_stream_epoch(db_uri=db_uri)
+    recover_unassigned_runs(db_uri=db_uri)
     recover_source_attachments(db_uri=db_uri)
     recover_pending_pages(db_uri=db_uri)
     recover_pending_rule_slots(db_uri=db_uri)

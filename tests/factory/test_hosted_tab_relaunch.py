@@ -56,16 +56,16 @@ from cowork.factory.records import LibraryUpdateSessionRecord, launch_pick, read
 from cowork.factory.records_delete import RecordsDeleteCleanupFailed, delete_agent_records, delete_all_records
 from cowork.factory.session_launches import active_launch_named
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.skill_layer_contract import FACTORY_SESSION_SKILL_FILES_PATH
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.starter_skills import starter_skill_names
 from cowork.factory.work_item_contracts import short_work_item_id
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
-from cowork.services.skills import BUILTIN_SKILLS_DIR
 from tests.factory.test_factory_mcp import kept_versions, library_call
 from tests.factory.test_launch_go import (  # noqa: F401
     DESKTOP, HARNESS_VERSION, OWNER, PICK, REPOSITORY_FACTS_LINE, START_HEADERS, WINDOW, Store, _client, _start_request,
-    _your_start_work, check, launches_of, plant_memory, plant_repository_facts, recorded_go, refused_skill,
+    _your_start_work, assert_inline_builtin, check, launches_of, plant_memory, plant_repository_facts, recorded_go, refused_skill,
     start_work_frame, store,
 )
 
@@ -229,13 +229,13 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "auto_memory_directory": None,
             "extra_folders": [],
             "library_folders": [],
-            "plugin_skills": [{
-                "name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"),
-                "files": [],
-            } for name in ("start-work", "findings-format")],
+            "plugin_skills": answer["plugin_skills"],
             "tab_open": True, "ports": {}, "sideload_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
             "plan_approved": False, "pick_hint": None,
         }
+        assert [skill["name"] for skill in answer["plugin_skills"]] == ["start-work", "findings-format"]
+        for skill in answer["plugin_skills"]:
+            assert_inline_builtin(skill)
         assert "Never touch the vendored folder." in answer["memory_md"]
         # The relaunch opens memory.md with the same frame as the go.
         assert answer["memory_md"].startswith(start_work_frame(store) + "\n\n")
@@ -753,10 +753,17 @@ async def test_a_relaunch_copies_the_attempt_so_a_later_redo_counts_on(store):
     assert (second.data["effort"], response.json()["effort"]) == ("max", "high")
     # The skills follow the work item's kind and the agent's role, as at the go.
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
-    assert response.json()["plugin_skills"] == [
-        {"name": name, "markdown": (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8"), "files": []}
-        for name in starter_skill_names(item.work_kind, "build")
-    ]
+    skills = response.json()["plugin_skills"]
+    assert [skill["name"] for skill in skills] == list(starter_skill_names(item.work_kind, "build"))
+    for skill in skills:
+        assert_inline_builtin(skill)
+
+
+def _legacy_launch_without_receipt(store, agent):
+    with write_transaction(db_uri=store.db_uri) as db:
+        row = db.get(FactoryEventRow, agent.launch_seq)
+        assert row.skill_bundle_digest
+        row.skill_bundle_digest = None
 
 
 @pytest.mark.parametrize("snapshot_kept", [True, False])
@@ -771,6 +778,7 @@ async def test_a_relaunch_brings_back_the_skills_the_agent_launched_with(store, 
         document.write_text(document.read_text(encoding="utf-8").replace("My way", "My newer way"), encoding="utf-8")
         snapshot = hosted_skill_runtime().snapshots / agent.session_id
         if not snapshot_kept:
+            _legacy_launch_without_receipt(store, agent)
             shutil.rmtree(snapshot)
         await exited(client=client, agent=agent, quitting=True)
         response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
@@ -791,6 +799,7 @@ async def test_a_relaunch_that_resolves_afresh_refuses_a_skill_that_cant_go_in_a
     async with _client() as client:
         agent = await launched(client=client, store=store)
         snapshot = hosted_skill_runtime().snapshots / agent.session_id
+        _legacy_launch_without_receipt(store, agent)
         shutil.rmtree(snapshot)
         with (folder / "data.bin").open("wb") as stream:
             stream.truncate(8 * 1024 * 1024 + 1)
@@ -811,11 +820,8 @@ def _lost_bundled_skill_md(*, snapshot: Path) -> None:
     (snapshot / "start-work" / "SKILL.md").unlink()
 
 
-@pytest.mark.parametrize("breaks", [_empty_bundle_list, _lost_bundled_skill_md])
-async def test_a_snapshot_whose_bundle_cant_be_read_back_resolves_the_skills_again(store, caplog, breaks):
-    """Only a change from outside leaves such a snapshot, as a crash before the disk took the go's writes, so the
-    relaunch logs it and resolves the layers as for a session that launched before bundles, rather than answer an
-    unmapped 500 at every Resume."""
+@pytest.mark.parametrize("breaks", [_empty_bundle_list, _lost_bundled_skill_md, lambda *, snapshot: shutil.rmtree(snapshot)])
+async def test_a_confirmed_pin_that_cannot_be_read_refuses_the_relaunch(store, caplog, breaks):
     folder = _your_start_work()
     async with _client() as client:
         agent = await launched(client=client, store=store)
@@ -824,15 +830,36 @@ async def test_a_snapshot_whose_bundle_cant_be_read_back_resolves_the_skills_aga
         snapshot = hosted_skill_runtime().snapshots / agent.session_id
         breaks(snapshot=snapshot)
         await exited(client=client, agent=agent, quitting=True)
+        before = launches_of(store)
         with caplog.at_level(logging.WARNING):
             response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
-    assert response.status_code == 200, response.text
-    assert "My newer way to start." in response.json()["plugin_skills"][0]["markdown"]
-    assert read_bundle(snapshot=snapshot).skills[0].layer == "yours"
+    assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
+    assert launches_of(store) == before
     [logged] = [record for record in caplog.records if getattr(record, "event", None) == "factory_skill_bundle_unreadable"]
-    assert (logged.session_id, logged.error_class) == (
-        agent.session_id, "ValidationError" if breaks is _empty_bundle_list else "FileNotFoundError",
-    )
+    assert logged.session_id == agent.session_id
+
+
+async def test_a_missing_reference_on_the_last_page_refuses_restore_and_page_read(store, monkeypatch):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    names = [f"helper-{i:02d}" for i in range(32)]
+    folder = _your_start_work(metadata=f'  cowork.requires: "{", ".join(names)}"\n')
+    for name in names:
+        helper = folder.parent / name
+        helper.mkdir()
+        (helper / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Helper\n---\nOriginal\n")
+    (helper / "reference.md").write_text("Pinned reference")
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        await exited(client=client, agent=agent, quitting=True)
+        snapshot = hosted_skill_runtime().snapshots / agent.session_id
+        (snapshot / names[-1] / "reference.md").unlink()
+        before = launches_of(store)
+        url = FACTORY_SESSION_SKILL_FILES_PATH.format(session_id=agent.session_id)
+        page = await client.get(url, headers=DESKTOP, params={"offset": 32})
+        restore = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+        for response in (page, restore):
+            assert (response.status_code, response.json()) == (409, {"detail": "skill_unavailable"})
+        assert launches_of(store) == before
 
 
 @pytest.mark.parametrize("snapshot_kept", [True, False])
@@ -844,6 +871,7 @@ async def test_a_relaunch_that_rolls_back_removes_only_a_snapshot_it_resolved(st
         agent = await launched(client=client, store=store)
         snapshot = hosted_skill_runtime().snapshots / agent.session_id
         if not snapshot_kept:
+            _legacy_launch_without_receipt(store, agent)
             shutil.rmtree(snapshot)
         await exited(client=client, agent=agent, quitting=True)
         monkeypatch.setattr(relaunch_module, "GO_CHECK_BUDGET_SECONDS", -1.0)
@@ -1237,18 +1265,19 @@ async def test_a_relaunch_whose_name_another_open_agent_took_takes_a_fresh_one(s
     }
 
 
-async def test_an_agent_started_with_ask_in_the_inbox_is_relaunched_in_the_default_permission_mode(store):
-    """Ask in the Inbox starts Claude Code with ``--permission-mode default``.
-    Desktop main registers the go's mode as the row's ``permission_pick``, so
-    a relaunch passes it again."""
+@pytest.mark.parametrize("mode", ["manual", "auto"])
+async def test_an_agent_started_with_ask_in_the_inbox_is_relaunched_in_the_default_permission_mode(store, mode):
+    """Ask in the Inbox starts Claude Code with ``--permission-mode default``, whichever mode the work item is in,
+    which the go records beside it. Desktop main registers the go's permission mode as the row's
+    ``permission_pick``, so a relaunch passes it again."""
     recorded_go(store, pick=FactoryStartPick(
         model=PICK.model, effort=PICK.effort, ultracode=PICK.ultracode, ask_first=True,
-    ).go_pick(flow_agent="start_work"))
+    ).go_pick(flow_agent="start_work", mode=mode))
     async with _client() as client:
         session_id = str(uuid4())
         go = await check(client, session_id=session_id)
         assert go.status_code == 200, go.text
-        assert go.json()["permission_mode"] == "default"
+        assert (go.json()["permission_mode"], go.json()["mode"]) == ("default", mode)
         agent = Agent(session_id=session_id, launch_seq=go.json()["launch_seq"], conversation=str(uuid4()))
         put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=agent.launch_seq),
                                json={**spawn_body(agent=agent), "permission_pick": go.json()["permission_mode"]})

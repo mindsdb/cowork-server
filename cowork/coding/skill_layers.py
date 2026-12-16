@@ -3,8 +3,7 @@
 For each of an agent's skill names, the highest layer that holds the name wins, in ``SKILL_LAYERS``'s order: the
 operator's managed skills, the user's own skills in Cowork's Skills library, the team's Git skill sources switched on
 for the Project, at each source's applied revision, and the shipped built-in. A skill joins a layer above the built-in
-only from a folder named for the name whose ``cowork.builtin`` names it too, so a chat skill that merely shares the
-name stays out. A skill above the built-in that holds a name but can't be read refuses the launch
+for a packaged Factory slug only when its ``cowork.builtin`` names that slug. Other slugs select library helpers by name. A skill above the built-in that holds a name but can't be read refuses the launch
 (``SkillUnavailable``) rather than leaving the name to a lower layer. ``SkillRuntimeResolver``
 (``cowork.coding.skill_runtime``) copies each winner's whole folder into the session's snapshot, puts the built-in it
 replaced beside it as ``replaced/built-in.md`` and the team's skill it replaced as ``replaced/team.md`` with its other
@@ -15,8 +14,11 @@ list (``SkillBundle``) as ``bundle.json``.
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import logging
 import re
+import stat
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,6 +26,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, get_args
 
 import yaml
+from yaml.tokens import AliasToken, FlowMappingStartToken, ScalarToken
 from anton.core.tools.skill_format import SKILL_FILE, parse_skill_text
 from anton.core.utils.yaml_cache import safe_load_cached
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -33,7 +36,7 @@ from cowork.factory.contract import (
 )
 from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.factory.lineage import CheckoutUnreadable, checkout_head
-from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN
+from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
 from cowork.managed import ManagedSkills, readonly_skill_dirs
 from cowork.models.skill import Skill
 from cowork.services.skills import SkillService, reaches_project
@@ -48,6 +51,8 @@ LAYER_SOURCE_NAMES: Mapping[SkillLayer, str] = {"managed": "Managed", "yours": "
 
 #: The bundle's list, beside the skill folders in the session's snapshot.
 BUNDLE_FILE = "bundle.json"
+#: The winner, the packaged original and the replaced team folder can each use 8 MiB.
+BUNDLED_FOLDER_MAX_BYTES = 3 * 8 * 1024 * 1024
 #: The folder of a winner's bundled copy that holds the skills it replaced, which the bundle's files take over.
 REPLACED_FOLDER = "replaced"
 #: The shipped ``SKILL.md`` a winner above the built-in replaced, in the winner's bundled folder.
@@ -84,6 +89,7 @@ class TeamLayerSource(BaseModel):
     cache: Path
     #: The Project's switched-on paths in the source, such as ``skills/kickoff-ticket/SKILL.md``.
     enabled_paths: frozenset[str]
+    available_paths: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -117,6 +123,8 @@ class SkillLayers:
     #: The team's Git skill sources switched on for the Project. One Project switches on at most one team skill of
     #: a name across its sources (``SkillLibraryService``), so at most one of them holds a name.
     team: tuple[TeamLayerSource, ...] = ()
+    #: Helpers visible in the library whose team source is off for this Project.
+    disabled_team_names: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -135,6 +143,7 @@ class LayerCandidate:
     document: bytes
     #: The team source a team skill comes from; None in every other layer.
     team_source: TeamLayerSource | None = None
+    shared_with_user: bool = False
 
     def __post_init__(self) -> None:
         if (self.layer == "team") != (self.team_source is not None):
@@ -143,6 +152,8 @@ class LayerCandidate:
     @property
     def source_name(self) -> str:
         """The source the bundle's list names for the skill."""
+        if self.shared_with_user:
+            return "Shared with you"
         return self.team_source.name if self.team_source is not None else LAYER_SOURCE_NAMES[self.layer]
 
     def unavailable(self, *, name: str) -> SkillUnavailable:
@@ -178,8 +189,9 @@ class SkillBundle(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 1
     skills: list[BundledSkill]
+    agent_skill: PluginSkillName | None = None
 
 
 class SkillUnavailable(Exception):
@@ -206,8 +218,10 @@ def log_skill_unavailable(*, error: SkillUnavailable, session_id: str) -> None:
     )
 
 
-def _claims(*, metadata: Mapping[str, str], name: str) -> bool:
-    return metadata.get(FACTORY_BUILTIN_ORIGIN) == name
+def _holds_name(*, skill: Skill, name: str) -> bool:
+    if name in FACTORY_SKILL_SLUGS:
+        return skill.metadata.get(FACTORY_BUILTIN_ORIGIN) == name
+    return skill.name == name
 
 
 @contextmanager
@@ -256,15 +270,16 @@ def shipped_candidate(*, name: str, folder: Path) -> LayerCandidate:
     except (OSError, UnicodeError) as error:
         raise ValueError(f"Invalid packaged Factory skill: {name}") from error
     skill = parse_skill_text(_universal_newlines(text=text), folder.name)
-    if skill is None or skill.name != name or not skill.metadata.get("version") or not skill.description.strip():
+    if (skill is None or skill.name != name or not skill.description.strip()
+            or (name in FACTORY_SKILL_SLUGS and not skill.metadata.get("version"))):
         raise ValueError(f"Invalid packaged Factory skill: {name}")
     return LayerCandidate(
         layer="built_in", folder=folder, metadata=skill.metadata, description=skill.description,
-        version=skill.metadata["version"], document=content,
+        version=skill.metadata.get("version") or None, document=content,
     )
 
 
-def _managed_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
+def _managed_candidate(*, name: str, layers: SkillLayers, disabled: set[str]) -> LayerCandidate | None:
     managed = layers.managed
     if managed is None:
         return None
@@ -273,7 +288,10 @@ def _managed_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | No
         # (``server._refuse_unreadable_managed_stores``), so the layer fails closed.
         raise SkillUnavailable(name=name, layer="managed") from managed.skills.listing_error
     # A reserved name whose folder the listing couldn't read is read here, so its failure refuses with its cause.
-    if name not in managed.skills.reserved or name in managed.off:
+    if name not in managed.skills.reserved:
+        return None
+    if name in managed.off:
+        disabled.add(name)
         return None
     folder = managed.root / name
     with _refusing(name=name, layer="managed"):
@@ -281,7 +299,10 @@ def _managed_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | No
     if document is None:
         return None
     skill = document.skill
-    if not _claims(metadata=skill.metadata, name=name) or not skill.enabled:
+    if not _holds_name(skill=skill, name=name):
+        return None
+    if not skill.enabled:
+        disabled.add(name)
         return None
     return LayerCandidate(
         layer="managed", folder=folder, metadata=skill.metadata, description=skill.description,
@@ -289,7 +310,7 @@ def _managed_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | No
     )
 
 
-def _own_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
+def _own_candidate(*, name: str, layers: SkillLayers, disabled: set[str], packaged: bool) -> LayerCandidate | None:
     own = layers.own
     if own is None:
         return None
@@ -298,6 +319,7 @@ def _own_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
     if layers.managed is not None and name in layers.managed.skills.reserved:
         return None
     folder = own.root / name
+    shared = False
     with _refusing(name=name, layer="yours"):
         if folder.is_symlink():
             # Chat drops a linked skill folder too (``select_turn_skills``).
@@ -308,17 +330,28 @@ def _own_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
             return None
         document = _read_document(folder=folder)
         if document is None:
+            shared_folder = own.shared_with_owner().get(name)
+            if shared_folder is None or shared_folder.is_symlink():
+                return None
+            folder = shared_folder
+            document = _read_document(folder=folder)
+            shared = True
+        if document is None or not _holds_name(skill=document.skill, name=name):
             return None
         skill = document.skill
-        if not _claims(metadata=skill.metadata, name=name) or not skill.enabled:
+        if not shared and (not own.allows_skill(name) or not own.visible_to_viewer(skill)):
             return None
-        if not reaches_project(skill, project_name=layers.project_name):
+        if not skill.enabled or name in own.off_for_me() or not reaches_project(skill, project_name=layers.project_name):
+            disabled.add(name)
             return None
-        if own.is_shipped_copy(slug=name):
-            return None
+        if not shared and packaged:
+            seeded = own.is_shipped_copy(slug=name) if name in FACTORY_SKILL_SLUGS else own.is_packaged_skill(skill)
+            if seeded:
+                return None
     return LayerCandidate(
         layer="yours", folder=folder, metadata=skill.metadata, description=skill.description,
         version=skill.updated_at.isoformat() if skill.updated_at else None, document=document.content,
+        shared_with_user=shared,
     )
 
 
@@ -354,6 +387,22 @@ def _at_applied_revision(*, source: TeamLayerSource) -> bool:
     return False
 
 
+def confirm_team_revisions(candidates: Iterable[tuple[str, Sequence[LayerCandidate]]]) -> None:
+    """Fail the launch if a selected team checkout moved between selection and copying."""
+    checked: set[TeamLayerSource] = set()
+    for name, layers in candidates:
+        for layer in layers:
+            source = layer.team_source
+            if source is None or source in checked:
+                continue
+            try:
+                if not _at_applied_revision(source=source):
+                    raise layer.unavailable(name=name)
+            except CheckoutUnreadable as error:
+                raise layer.unavailable(name=name) from error
+            checked.add(source)
+
+
 def _team_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
     for source in layers.team:
         for path in sorted(source.enabled_paths):
@@ -375,7 +424,7 @@ def _team_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
                 if not at_revision:
                     break
                 document = _read_document(folder=folder)
-            if document is None or not _claims(metadata=document.skill.metadata, name=name):
+            if document is None or not _holds_name(skill=document.skill, name=name):
                 continue
             skill = document.skill
             return LayerCandidate(
@@ -385,12 +434,15 @@ def _team_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
     return None
 
 
-def layer_candidates(*, name: str, layers: SkillLayers, built_in: LayerCandidate) -> list[LayerCandidate]:
-    """Every layer that holds ``name``, highest first. The built-in is always last. Raises ``SkillUnavailable`` for
+def layer_candidates(
+    *, name: str, layers: SkillLayers, built_in: LayerCandidate | None, disabled: set[str] | None = None,
+) -> list[LayerCandidate]:
+    """Every layer that holds ``name``, highest first. A packaged built-in is always last. Raises ``SkillUnavailable`` for
     a layer whose skill of ``name`` can't be read, whichever layer wins."""
+    disabled = disabled if disabled is not None else set()
     found: dict[SkillLayer, LayerCandidate | None] = {
-        "managed": _managed_candidate(name=name, layers=layers),
-        "yours": _own_candidate(name=name, layers=layers),
+        "managed": _managed_candidate(name=name, layers=layers, disabled=disabled),
+        "yours": _own_candidate(name=name, layers=layers, disabled=disabled, packaged=built_in is not None),
         "team": _team_candidate(name=name, layers=layers),
         "built_in": built_in,
     }
@@ -410,13 +462,18 @@ def inherited_metadata(*, winner: Mapping[str, str], below: Sequence[Mapping[str
     return inherited
 
 
+def inherited_layers(*, winner: LayerCandidate, below: Sequence[LayerCandidate]) -> list[LayerCandidate]:
+    """A managed winner only inherits from the package. Other winners inherit from all layers below."""
+    return [layer for layer in below if winner.layer != "managed" or layer.layer == "built_in"]
+
+
 def bundled_skill_markdown(*, name: str, winner: LayerCandidate, below: Sequence[LayerCandidate]) -> str:
     """The bundle's ``SKILL.md`` for ``winner``, the skill of ``name`` that won over ``below``: the text its layer's
     reader read, adapted (``adapt_skill_markdown``). Its frontmatter ``name`` is ``name``, which Claude Code and
     Codex list the skill by. Each of ``CASCADED_KEYS`` and a description it leaves out come from the layers it
     inherits from: every layer below, except that the operator's managed skill takes them from the built-in alone,
     so no person's layer changes the operator's policy. Raises ``UnicodeError`` and ``SkillFrontmatterError``."""
-    sources = [layer for layer in below if winner.layer != "managed" or layer.layer == "built_in"]
+    sources = inherited_layers(winner=winner, below=below)
     return adapt_skill_markdown(
         text=winner.document.decode("utf-8"), name=name,
         inherit=inherited_metadata(winner=winner.metadata, below=[layer.metadata for layer in sources]),
@@ -593,14 +650,148 @@ def read_bundle(*, snapshot: Path) -> SkillBundle:
     return SkillBundle.model_validate_json((snapshot / BUNDLE_FILE).read_bytes())
 
 
-def bundle_plugin_skills(*, snapshot: Path, bundle: SkillBundle) -> list[PluginSkill]:
+def pinned_manifest(snapshot: Path, expected: str | None = None) -> tuple[SkillBundle, str]:
+    path = snapshot / BUNDLE_FILE
+    if snapshot.is_symlink() or snapshot.is_junction() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("The pinned skill manifest is no longer in the session folder")
+    content = path.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    if expected is not None and digest != expected:
+        raise ValueError("The pinned skill manifest changed")
+    return SkillBundle.model_validate_json(content), digest
+
+
+def hash_file_header(relative: str, *, size: int, executable: bool, version: int) -> bytes:
+    """V1 hashed each path immediately followed by its bytes. V2 also pins their boundaries and executable bit."""
+    path = relative.encode("utf-8")
+    if version == 1:
+        return path
+    return len(path).to_bytes(4, "big") + path + size.to_bytes(8, "big") + bytes([executable])
+
+
+def verified_plugin_page(*, snapshot: Path, bundle: SkillBundle, offset: int, limit: int,
+                         namespace_requires: bool, verify_all: bool = False) -> list[PluginSkill]:
+    """Check creation-time file hashes. A relaunch checks every page before committing the launch.
+    Only the returned page's files are decoded for the plugin, from the bytes already checked."""
+    result = []
+    for index, skill in enumerate(bundle.skills):
+        included = offset <= index < offset + limit
+        if not included and not verify_all:
+            continue
+        folder = snapshot / skill.name
+        if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+            raise FileNotFoundError("A pinned skill folder is unavailable")
+        digest = hashlib.sha256()
+        files: list[FolderFile] = []
+        markdown = None
+        size = 0
+        for path in sorted(folder.rglob("*")):
+            info = path.lstat()
+            if path.is_junction() or stat.S_ISLNK(info.st_mode):
+                raise ValueError("A pinned skill file was replaced by a link")
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode) or size + info.st_size > BUNDLED_FOLDER_MAX_BYTES:
+                raise ValueError("A pinned skill file is unavailable")
+            with path.open("rb") as stream:
+                content = stream.read(info.st_size + 1)
+            if len(content) != info.st_size:
+                raise ValueError("A pinned skill file changed during the read")
+            size += len(content)
+            relative = path.relative_to(folder).as_posix()
+            executable = bool(info.st_mode & 0o111)
+            digest.update(hash_file_header(relative, size=len(content), executable=executable, version=bundle.schema_version))
+            digest.update(content)
+            if included:
+                if relative == SKILL_FILE:
+                    markdown = content.decode("utf-8")
+                else:
+                    files.append(FolderFile(relative, content, executable))
+        if digest.hexdigest() != skill.content_hash:
+            raise ValueError("The pinned skill files changed")
+        if included:
+            if markdown is None:
+                raise FileNotFoundError("The pinned skill document is unavailable")
+            if namespace_requires:
+                markdown = _plugin_requirements(markdown, skill.name)
+            files.sort(key=lambda file: _plugin_rank(relative=file.relative))
+            result.append(PluginSkill(name=skill.name, markdown=markdown, files=select_plugin_files(found=files).files))
+    return result
+
+
+def _mapping_pair(node: yaml.Node | None, key: str) -> tuple[yaml.Node, yaml.Node] | None:
+    if isinstance(node, yaml.MappingNode):
+        return next(((k, v) for k, v in reversed(node.value) if isinstance(k, yaml.ScalarNode) and k.value == key), None)
+    return None
+
+
+def _plugin_requirements(markdown: str, name: str) -> str:
+    """Qualify the requirement names in the plugin's copy, retaining the surrounding YAML and body."""
+    parsed = parse_skill_text(_universal_newlines(text=markdown), name)
+    requires = parsed.metadata.get("cowork.requires", "") if parsed is not None else ""
+    names = [part.strip() for part in requires.split(",") if part.strip()]
+    if not names or all(part.startswith(FACTORY_PLUGIN_SKILL_PREFIX) for part in names):
+        return markdown
+    qualified = ", ".join(FACTORY_PLUGIN_SKILL_PREFIX + part.removeprefix(FACTORY_PLUGIN_SKILL_PREFIX) for part in names)
+    split = _split(text=markdown)
+    front = split.frontmatter
+    root = yaml.compose(front, Loader=yaml.SafeLoader)
+    metadata = _mapping_pair(root, "metadata")
+    nested = _mapping_pair(metadata[1], "cowork.requires") if metadata else None
+    effective_metadata = safe_load_cached(_universal_newlines(text=front)).get("metadata")
+    in_metadata = isinstance(effective_metadata, dict) and "cowork.requires" in effective_metadata
+    field = nested if in_metadata else _mapping_pair(root, "cowork.requires")
+    encoded = json.dumps(qualified, ensure_ascii=False)
+    tokens = yaml.scan(front)
+    # PyYAML's scalar token positions exclude comments and anchors. An alias points back to its
+    # defining node in the composed tree, so scope the edit to the value token after this key.
+    if field and (not nested or metadata[1].start_mark.index >= metadata[0].end_mark.index):
+        key, value = field
+        token = next(token for token in tokens
+                     if token.start_mark.index >= key.end_mark.index and isinstance(token, (ScalarToken, AliasToken)))
+        start, end = token.start_mark.index, token.end_mark.index
+        if isinstance(value, yaml.ScalarNode) and value.style in ("|", ">"):
+            encoded += front[start:end][len(front[start:end].rstrip("\r\n")):]
+        return split.opening + front[:start] + encoded + front[end:] + split.rest
+    # An aliased mapping needs a local override. Leave the anchor and its other users alone.
+    pair = f"cowork.requires: {encoded}"
+    if in_metadata and metadata and metadata[1].start_mark.index < metadata[0].end_mark.index:
+        alias = next(t for t in tokens if t.start_mark.index >= metadata[0].end_mark.index and isinstance(t, AliasToken))
+        start, end = alias.start_mark.index, alias.end_mark.index
+        return split.opening + front[:start] + "{<<: " + front[start:end] + ", " + pair + "}" + front[end:] + split.rest
+    # A YAML merge may supply the key without any local value. Insert an explicit override
+    # in the receiving mapping while retaining each existing character.
+    mapping = metadata[1] if in_metadata and metadata else root
+    if in_metadata and not metadata:
+        updated = effective_metadata | {"cowork.requires": qualified}
+        pair = "metadata: " + yaml.safe_dump(updated, default_flow_style=True, width=float("inf")).rstrip()
+    if mapping.flow_style:
+        token = next(t for t in tokens if t.start_mark.index >= mapping.start_mark.index and isinstance(t, FlowMappingStartToken))
+        position = token.end_mark.index
+        insertion = pair + ", "
+    else:
+        mark = mapping.value[0][0].start_mark
+        position = mark.index
+        insertion = pair + split.opening[len(split.opening.rstrip("\r\n")):] + " " * mark.column
+    return split.opening + front[:position] + insertion + front[position:] + split.rest
+
+
+def bundle_plugin_skills(
+    *, snapshot: Path, bundle: SkillBundle, namespace_requires: bool = False, offset: int = 0, limit: int | None = None,
+) -> list[PluginSkill]:
     """The Claude Code plugin skills of ``bundle`` in ``snapshot``, in the bundle's order: each winner's ``SKILL.md``
     and the files ``plugin_files`` keeps."""
     skills = []
-    for bundled in bundle.skills:
+    if offset < 0 or (limit is not None and limit < 0):
+        raise ValueError("A bundle page needs a non-negative offset and limit")
+    end = offset + limit if limit is not None else None
+    for bundled in bundle.skills[offset:end]:
         folder = snapshot / bundled.name
+        markdown = (folder / SKILL_FILE).read_bytes().decode("utf-8")
+        if namespace_requires:
+            markdown = _plugin_requirements(markdown, bundled.name)
         skills.append(PluginSkill(
-            name=bundled.name, markdown=(folder / SKILL_FILE).read_bytes().decode("utf-8"),
+            name=bundled.name, markdown=markdown,
             files=plugin_files(folder=folder).files,
         ))
     return skills

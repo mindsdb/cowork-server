@@ -232,6 +232,9 @@ class FactoryEventRow(FactoryModel, table=True):
     source_event_id: str | None = Field(default=None, max_length=512)
     prompt_id: str | None = Field(default=None, max_length=255)
     data: dict[str, Any] = Field(sa_type=sa.JSON)  # type: ignore[call-overload]
+    #: On hosted or Anton launcher events, the digest of bundle.json, or "" for an intentional launch without
+    #: project skills. Earlier events carry no receipt. This stays out of the public event data.
+    skill_bundle_digest: str | None = Field(default=None, max_length=64, exclude=True)
     #: Work item fields the stream could only preview, or the fields of a ``turn.started``, ``turn.ended`` or
     #: ``tool.used`` that a bound cut (``event_stream._CUT_FIELDS``). NULL predates the marker or belongs to
     #: another kind.
@@ -338,6 +341,7 @@ class AskRow(FactoryModel, table=True):
     grant: dict[str, Any] | None = Field(default=None, sa_type=sa.JSON)
     questions: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     plan: str | None = None
+    estimate_text: str | None = None
     parts: list[dict[str, Any]] = Field(sa_type=sa.JSON)
     draft_message: str | None = None
     secret: bool
@@ -506,6 +510,8 @@ class FactoryHostedTab(FactoryModel, table=True):
     bypass_available: bool | None = None
     #: Only the authenticated desktop spawn supplies the root for Claude's transcript.
     claude_config_dir: str | None = None
+    #: The last confirmed process started without its project skills.
+    project_skills_off: bool = Field(default=False, sa_column=sa.Column(sa.Boolean, nullable=False, server_default=sa.false()))
     #: The last permission mode a hook event reported.
     permission_mode: str | None = None
     #: The first permission mode a hook event reported, the mode the agent started in when the go passed no flag.
@@ -693,6 +699,8 @@ class FactoryWorkItemMember(FactoryModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", index=True)
     session_id: str = Field(unique=True)
+    #: Display wording for this writer's plan, kept apart from its numeric measurements.
+    estimate_text: str | None = None
 
 
 class FactoryWorkItemCommentRow(FactoryModel, table=True):
@@ -974,6 +982,8 @@ class FactoryConversationRecordRow(FactoryModel, table=True):
     unpriced_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     unattributed_requests: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     has_codex_measurements: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    # A native thread observed only through usage has no authority to switch the active tab.
+    codex_usage_only: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
 
 
 class MeasurementClock(FactoryModel, table=True):
@@ -1092,13 +1102,16 @@ class FactoryCodexTelemetryGap(FactoryModel, table=True):
 
     __tablename__ = "factory_codex_telemetry_gaps"
     __table_args__ = (
-        sa.Index("ix_factory_codex_gap_due", "due_at", sqlite_where=sa.text("due_at IS NOT NULL")),
+        sa.Index("ix_factory_codex_gap_due", "due_at", sqlite_where=sa.text("fired = 0")),
     )
 
     session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
     launch_seq: int
-    # NULL means the timer fired. A healthy match removes the row.
-    due_at: datetime | None = Field(sa_type=UTCDateTime)
+    #: When the launch's first request with no telemetry runs out of time. It stays once the timer fires, as the
+    #: moment the warning began, so a read at an earlier moment (``codex_health.gap_expired``) finds no warning.
+    due_at: datetime = Field(sa_type=UTCDateTime)
+    #: Whether the timer fired. A healthy match removes the row.
+    fired: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
 
 
 class FactoryCodexObservation(FactoryModel, table=True):
@@ -1118,6 +1131,8 @@ class FactoryCodexObservation(FactoryModel, table=True):
     thread_id: str
     counts_key: str | None = None
     at: datetime = Field(sa_type=UTCDateTime)
+    # Earliest possible completion of a model hook with a proven turn or request-start boundary in that turn.
+    match_from: datetime | None = Field(default=None, sa_type=UTCDateTime)
     due_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
     matched: bool = False
     payload: dict[str, Any] = Field(sa_type=sa.JSON)
@@ -1939,15 +1954,30 @@ class FactoryPromptSubmission(FactoryModel, table=True):
 
 
 class FactoryHookTimingRow(FactoryModel, table=True):
-    """How long the sidecar took to validate and queue one hook it handled
-    (``cowork.factory.hook_timings``). A row names the hook's event and none
-    of its session, user or text, so it outlives a records delete."""
+    """How long the sidecar took over one hook it handled
+    (``cowork.factory.hook_timings``). A row names the hook's owner, its
+    harness and its event, and none of its session or text. The owner's
+    Delete all records removes the owner's rows
+    (``records_delete._delete_owner_sessions``)."""
 
     __tablename__ = "factory_hook_timings"
-    __table_args__ = (sa.CheckConstraint("handling_ms >= 0", name="ck_factory_hook_timings_handling_ms"),)
+    __table_args__ = (
+        sa.CheckConstraint("handling_ms >= 0", name="ck_factory_hook_timings_handling_ms"),
+        # ``contract.HostedHarness``: the harnesses whose hooks reach the hook endpoint.
+        sa.CheckConstraint("harness IN ('claude_code', 'codex_tab')", name="ck_factory_hook_timings_harness"),
+        # The usage summary reads one owner's rows, and a records delete removes them.
+        sa.Index("ix_factory_hook_timings_user_received_at", "user_id", "received_at"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
-    received_at: datetime = Field(sa_type=UTCDateTime, index=True)  # type: ignore[call-overload]
+    received_at: datetime = Field(sa_type=UTCDateTime)
+    #: The hook's owner, its capability's ``SessionScope.user_id``: an id, never text.
+    user_id: str
+    #: ``claude_code`` or ``codex_tab``, the harness whose hook input the body was read as.
+    harness: str
     #: The hook's event name, such as ``PostToolUse``.
     kind: str
+    #: From the hook's receipt to its stored commit, including its wait behind
+    #: the session's earlier hooks and the store's lock, and before any wait for
+    #: a person. A Codex SessionStart's time also holds the build of its memory.
     handling_ms: float

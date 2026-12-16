@@ -6,11 +6,36 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from cowork.coding.skill_layers import SkillLayer
+from cowork.factory.contract import PLUGIN_SKILLS_MAX, PluginSkill
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 
 # Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_SKILL_LAYERS_PATH = "/api/v1/factory/skill-layers"
 FACTORY_SKILL_SOURCE_UPDATE_PATH = "/api/v1/factory/skill-sources/{source_id}/update"
+
+
+FACTORY_SKILL_DEPENDENCIES_PATH = "/api/v1/factory/skill-dependencies"
+FACTORY_SESSION_SKILLS_PATH = "/api/v1/factory/sessions/{session_id}/skills"
+FACTORY_SESSION_SKILL_FILES_PATH = "/api/v1/factory/sessions/{session_id}/skill-files"
+
+
+class FactoryPinnedSkill(BaseModel):
+    """The public metadata for one entry of the session's pinned manifest."""
+
+    name: str
+    layer: SkillLayer
+    source_name: str
+    version: str
+    replaced: list[SkillLayer]
+
+
+class FactorySessionSkills(BaseModel):
+    skills: list[FactoryPinnedSkill]
+
+
+class FactorySkillFilesPage(BaseModel):
+    skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
+    next: int | None
 
 
 class SkillLayerWinner(BaseModel):

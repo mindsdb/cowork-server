@@ -12,8 +12,15 @@ from cowork.factory import schemas
 from cowork.factory.events import SessionLaunchingData
 
 
-def test_the_mirrored_literals_and_path_hold_their_values():
+def _flat(annotation) -> tuple[str, ...]:
+    """A literal's values, or a union of literals' values in order."""
+    return tuple(value for part in get_args(annotation) for value in (get_args(part) or (part,)))
+
+
+def test_the_mirrored_literals_and_paths_hold_their_values():
     assert schemas.FACTORY_COVERAGE_PATH == "/coverage"
+    # cowork's src/renderer/cowork/factory/health/usageSummary.ts mirrors it under /factory.
+    assert schemas.FACTORY_USAGE_SUMMARY_PATH == "/usage-summary"
     assert get_args(schemas.TelemetryState) == (
         "on",
         "off_user_exporter",
@@ -33,6 +40,18 @@ def test_the_mirrored_literals_and_path_hold_their_values():
     assert get_args(schemas.EngineerHarness) == ("claude_code", "codex", "anton")
     assert schemas.EngineerCount.model_fields["harness"].annotation == schemas.EngineerHarness
     assert get_args(schemas.AntonPayer) == ("mindshub",)
+    assert _flat(schemas.CountedUnpricedReason) == (
+        "no_row",
+        "price_ambiguous",
+        "fast_tier",
+        "tier_unknown",
+        "served_unknown",
+        "not_proxied",
+        "unknown",
+    )
+    assert schemas.CoverageGroup.model_fields["unpriced_requests_by_reason"].annotation == dict[
+        schemas.CountedUnpricedReason, schemas.NonNegativeInt
+    ]
 
 
 def test_a_full_body_round_trips():

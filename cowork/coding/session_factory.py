@@ -35,7 +35,7 @@ from cowork.coding.repository_setup import task_project
 from cowork.coding.reasoning import ModelLevels, resolve_reasoning_effort
 from cowork.coding.skill_layers import SkillLayers
 from cowork.coding.skill_models import SkillResolution
-from cowork.coding.skill_runtime import SkillRuntimeResolver
+from cowork.coding.skill_runtime import FactorySkillGraph, SkillRuntimeResolver
 from cowork.coding.store import CodingStore
 from cowork.coding.workspace import (
     NO_REVIEW_WITHOUT_COMMITS,
@@ -105,6 +105,8 @@ class FactoryTaskWorkspace:
     writes_code: bool = False
     #: What each of ``skill_names`` resolves through above its built-in; the built-in alone by default.
     skill_layers: SkillLayers = SkillLayers()
+    skill_graph: FactorySkillGraph | None = None
+    skill_snapshot_failed: Callable[[], None] | None = None
 
     def uses_managed_folders(self) -> bool:
         from cowork.factory.worktrees import managed_engine_workspace_paths
@@ -141,6 +143,7 @@ class PendingLocalSession:
     control_snapshot: TaskControlSnapshot
     code_skills: CodeSkillService | None
     factory_workspace: FactoryTaskWorkspace | None = None
+    pinned_skills: SkillResolution | None = None
 
 
 # CodingSession fields that only workspace preparation and skill resolution
@@ -464,10 +467,19 @@ class CodingSessionFactory:
                     except (ValueError, WorkspaceError) as exc:
                         raise problem from exc
             validate_directories(request.additional_dirs)
+            pinned_skills = None
+            if factory_workspace is not None and factory_workspace.skill_graph is not None:
+                try:
+                    pinned_skills = self.skills.resolve(session_id, project, factory_graph=factory_workspace.skill_graph)
+                except Exception:
+                    # No go has been consumed. The opening can prepare its branch folders again after repair.
+                    if factory_workspace.skill_snapshot_failed is not None:
+                        factory_workspace.skill_snapshot_failed()
+                    raise
+
         except Exception:
             self._discard_unstarted_run(run_id=control_snapshot.run.id, factory_owned=factory_workspace is not None)
             raise
-        self.control.set_run_status(control_snapshot.run.id, RunStatus.preparing)
         pending = PendingLocalSession(
             session_id=session_id,
             request=request,
@@ -479,9 +491,10 @@ class CodingSessionFactory:
             workspace_mode=workspace_mode,
             control_snapshot=control_snapshot,
             code_skills=code_skills,
-            factory_workspace=factory_workspace,
+            factory_workspace=factory_workspace, pinned_skills=pinned_skills,
         )
         try:
+            self.control.set_run_status(control_snapshot.run.id, RunStatus.preparing)
             self.store.save_session(self._placeholder_session(pending))
             task = self.control.store.get_task(control_snapshot.task.id)
             task.source_contexts = list(request.source_contexts)
@@ -555,7 +568,7 @@ class CodingSessionFactory:
             if pending.factory_workspace is not None:
                 assert pending.project is not None
                 preparation = pending.factory_workspace.preparation(project=pending.project)
-                skill_resolution = self.skills.resolve(
+                skill_resolution = pending.pinned_skills or self.skills.resolve(
                     session_id, preparation.project, factory_skill_names=pending.factory_workspace.skill_names,
                     factory_layers=pending.factory_workspace.skill_layers,
                 )
@@ -623,6 +636,8 @@ class CodingSessionFactory:
 
     def abandon(self, pending: PendingLocalSession) -> None:
         """Remove a task that never started preparing its workspace."""
+        if pending.pinned_skills is not None:
+            self.skills.cleanup(pending.session_id)
         with suppress(FileNotFoundError):
             self.store.delete_session(pending.session_id)
         self._discard_unstarted_run(run_id=pending.control_snapshot.run.id, factory_owned=pending.factory_workspace is not None)

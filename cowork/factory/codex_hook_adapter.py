@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime
+from datetime import datetime
 from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
@@ -151,20 +151,8 @@ def _projection(*, db: Session, session_id: str) -> SessionProjection | None:
     return SessionProjection.model_validate(stored.projection) if stored is not None else None
 
 
-def store_conversation_start(*, capability: CapabilityRecord, conversation: str) -> None:
-    """Only the first telemetry ID can name the tab. A late batch cannot unwind a hook's /new."""
-    if capability.purpose != "telemetry" or capability.scope is None:
-        return
-    db_uri = capability.scope.db_uri
-    with write_transaction(db_uri=db_uri) as db:
-        launch = tab_launch(db=db, capability=capability)
-        if launch is None or events.SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
-            return
-        accept_conversation_start(db=db, launch=launch, conversation=conversation, now=datetime.now(UTC))
-    notifier_for(db_uri=db_uri).publish()
-
-
 def accept_conversation_start(*, db: Session, launch: FactoryEventRow, conversation: str, now: datetime) -> None:
+    """Only the first telemetry ID can name the tab. A late batch cannot unwind a hook's /new."""
     state = _receipt(db=db, launch=launch, at=now)
     if state.harness_session_id is not None:
         return

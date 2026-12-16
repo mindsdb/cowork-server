@@ -34,6 +34,7 @@ async def test_the_list_names_each_agent_as_its_row_shows_it(store):
             "flow_agent": "start_work", "work_item_id": store.work_item_id,
             "work_item_title": "Add retry to the sync job", "project_label": None, "state": "idle",
             "tab_open": True, "pid": PID, "harness_session_id": agent.conversation, "harness": "claude_code",
+            "cwd": "/work/wt", "worktree": "wt-1",
             "project_id": store.project_id, "launch_mode": "own_login", "conversation_empty": False,
             "interrupted_step": False, "inspect_only": False, "claude_config_dir": None,
         }]

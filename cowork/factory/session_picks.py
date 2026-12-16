@@ -28,6 +28,8 @@ process ran at when the pick was saved, which the ``effort.changed`` keeps as
 its ``running_effort``.
 """
 
+from typing import NamedTuple
+
 from sqlmodel import Session
 
 from cowork.factory.event_stream import UnknownSession, append_in_transaction
@@ -65,25 +67,54 @@ def save_session_picks(*, db_uri: str, owner: str, session_id: str, write: Sessi
     Ultracode with no level to ride on. Each refusal writes nothing.
     """
     with write_transaction(db_uri=db_uri) as db:
-        stored = db.get(FactorySessionRow, session_id)
-        if stored is None or stored.user_id != owner:
-            raise UnknownSession(session_id)
-        agent = SessionProjection.model_validate(stored.projection)
-        if agent.harness != "claude_code" or agent.state == "done":
-            raise PicksLocked(session_id)
-        tab = db.get(FactoryHostedTab, session_id)
-        newest = last_launch_state_in_transaction(session=db, session_id=session_id)
-        if tab is None or newest is None:
-            raise PicksLocked(session_id)
-        launch, launch_open = newest
-        if launch_open and (agent.flow_agent == "coordinator" or not registered_on(launch=launch, tab=tab)):
-            raise PicksLocked(session_id)
-        launch_seq = tab.launch_seq if tab.launch_seq is not None else launch.seq
-        published = _save(db=db, stored=stored, agent=agent, tab=tab, launch_seq=launch_seq, write=write)
-        saved = SessionProjection.model_validate(stored.projection).pick
+        published = save_picks_in_transaction(db=db, owner=owner, session_id=session_id, write=write)
+        saved = SessionProjection.model_validate(db.get(FactorySessionRow, session_id).projection).pick
     if published:
         notifier_for(db_uri=db_uri).publish()
     return SessionPicks(model=saved.model, effort=saved.effort, ultracode=saved.ultracode)
+
+
+def picks_take_a_save(*, db: Session, owner: str, session_id: str) -> bool:
+    """Whether the agent's picks take a save now, so a control that saves them shows only while they do."""
+    try:
+        _agent_taking_picks(db=db, owner=owner, session_id=session_id)
+    except (UnknownSession, PicksLocked):
+        return False
+    return True
+
+
+def save_picks_in_transaction(*, db: Session, owner: str, session_id: str, write: SessionPicksWrite) -> bool:
+    """``save_session_picks`` in the caller's write, with its refusals. Answers whether it stored an event,
+    which the caller publishes once its write commits."""
+    taking = _agent_taking_picks(db=db, owner=owner, session_id=session_id)
+    return _save(db=db, stored=taking.stored, agent=taking.agent, tab=taking.tab, launch_seq=taking.launch_seq, write=write)
+
+
+class _TakingPicks(NamedTuple):
+    stored: FactorySessionRow
+    agent: SessionProjection
+    tab: FactoryHostedTab
+    launch_seq: int
+
+
+def _agent_taking_picks(*, db: Session, owner: str, session_id: str) -> _TakingPicks:
+    """The agent whose picks take a save now, with its tab and the launch its process runs. Raises
+    ``UnknownSession`` and ``PicksLocked`` for every other agent."""
+    stored = db.get(FactorySessionRow, session_id)
+    if stored is None or stored.user_id != owner:
+        raise UnknownSession(session_id)
+    agent = SessionProjection.model_validate(stored.projection)
+    if agent.harness != "claude_code" or agent.state == "done":
+        raise PicksLocked(session_id)
+    tab = db.get(FactoryHostedTab, session_id)
+    newest = last_launch_state_in_transaction(session=db, session_id=session_id)
+    if tab is None or newest is None:
+        raise PicksLocked(session_id)
+    launch, launch_open = newest
+    if launch_open and (agent.flow_agent == "coordinator" or not registered_on(launch=launch, tab=tab)):
+        raise PicksLocked(session_id)
+    return _TakingPicks(stored=stored, agent=agent, tab=tab,
+                        launch_seq=tab.launch_seq if tab.launch_seq is not None else launch.seq)
 
 
 def _resume_effort(

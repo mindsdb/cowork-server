@@ -12,7 +12,9 @@ from cowork.factory.lineage import factory_alembic_config
 from cowork.factory.measurement_writer import _next_deadline, flush_due_requests
 from cowork.factory.write_path import dispose_engines
 from tests.factory.test_measurement_timing import when
-from tests.factory.test_otlp_store import boundary, launch, recorded, request, tab as telemetry_tab
+from tests.factory.test_otlp_store import boundary, launch, no_silence_checks, recorded, request, tab as telemetry_tab
+
+pytestmark = pytest.mark.usefixtures(no_silence_checks.__name__)
 
 tab = telemetry_tab
 

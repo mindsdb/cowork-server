@@ -97,6 +97,14 @@ class ModelEffort(EventData):
     effort: Effort | None = None
 
 
+class SuggestedModelEffort(EventData):
+    """The model and effort a start's proposal suggested for its agent. A suggestion may name an effort alone."""
+
+    #: None when the suggestion keeps the harness's own model.
+    model: str | None = None
+    effort: Effort | None = None
+
+
 class HarnessPick(EventData):
     """One complete pick of harness, model, effort and mode."""
 
@@ -119,7 +127,7 @@ class LaunchPick(EventData):
     prefill: HarnessPick
     prefill_source: PrefillSource
     #: The proposer's recommendation; None when it suggests none.
-    recommended: ModelEffort | None = None
+    recommended: SuggestedModelEffort | None = None
     recommended_ultracode: bool | None = None
     #: What launched, including the effective effort when the shell overrides it.
     launched: HarnessPick

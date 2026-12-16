@@ -13,9 +13,11 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlmodel import SQLModel
 
 from cowork import app_secret, capability_tokens
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db import session as db_session
 from cowork.factory import events
 from cowork.factory.contract import DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.credentials import HOOKS_PATH, HOOK_TOKEN_HEADER
@@ -26,6 +28,7 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryHostedTab
 from cowork.factory.records import launch_pick
 from cowork.factory.write_path import write_transaction
+from cowork.models.setting import Setting
 from cowork.server import create_app
 
 pytestmark = pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="Unix desktop socket")
@@ -66,6 +69,9 @@ def sidecar(factory_home, monkeypatch, loopback_server, request):
     monkeypatch.setattr(capability_tokens, "_records", {})
     get_app_settings.cache_clear()
     run_factory_migrations(db_uri=factory_home.db_uri)
+    # A sidecar's database holds the app's settings table beside the Factory's own. The snapshot reads the
+    # person's "Suggest each agent's picks" setting there for each open plan of a Claude Code agent.
+    SQLModel.metadata.create_all(db_session.get_engine(factory_home.db_uri), tables=[Setting.__table__])
     pick = events.HarnessPick(harness="claude_code", mode="manual", launch_mode="own_login")
     append_event(db_uri=factory_home.db_uri, event=events.SessionLaunching(
         user_id="owner", project_id="project", session_id=SESSION, work_item_id="item",
@@ -78,7 +84,8 @@ def sidecar(factory_home, monkeypatch, loopback_server, request):
     @asynccontextmanager
     async def running():
         app = create_app()
-        listener = await start_hook_listener(app)
+        # The lifespan starts the listener on its factory store, where the receiver keeps each hook's time.
+        listener = await start_hook_listener(app, factory_store=factory_home.db_uri)
         assert listener is not None
         try:
             # Discover the endpoint just as a helper does, including long home paths.
@@ -90,6 +97,7 @@ def sidecar(factory_home, monkeypatch, loopback_server, request):
                     yield Sidecar(api, hooks, app.state.hook_receiver, path)
         finally:
             await listener.stop()
+            await app.state.hook_receiver.stop_timings()
 
     return running
 
@@ -173,7 +181,12 @@ async def test_retries_body_limit_and_independent_permission_responses(sidecar, 
         assert factory_home.rows(sql="SELECT kind FROM factory_events WHERE source='hook' ORDER BY seq") == [
             ("tool.used",), *[("ask.opened",)] * 3, ("turn.ended",), *[("ask.answered",)] * 3,
         ]
-        assert [sample.kind for sample in server.receiver.timings].count("PermissionRequest") == 3
+        # Each PermissionRequest keeps its time, the two held ones' included.
+        await server.receiver.stop_timings()
+        assert factory_home.rows(
+            sql="SELECT user_id, harness, count(*) FROM factory_hook_timings WHERE kind = 'PermissionRequest'"
+                " GROUP BY user_id, harness",
+        ) == [("owner", "claude_code", 3)]
 
 
 async def test_restart_reclaims_a_stale_socket_and_requires_reregistration(sidecar, monkeypatch):

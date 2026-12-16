@@ -41,7 +41,7 @@ _PERMISSION_MODE = re.compile(r"[A-Za-z][A-Za-z_-]{0,39}")
 StateGroup = Literal["needs_you", "working", "idle", "stopped", "ended"]
 #: The harnesses a launch makes an agent row for: ``_launch`` refuses the rest,
 #: so the Agents list's harness filter covers every row.
-AgentHarness = Literal["claude_code", "codex_engine", "codex_tab", "anton"]
+AgentHarness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
 WatchLevel = Literal["full", "agent_list", "telemetry", "none"]
 WatchCause = Literal[
     "trust_declined", "sidecar_restarted", "managed_hooks_only", "all_hooks_off", "agent_view_disabled", "no_hooks",
@@ -163,7 +163,7 @@ class SessionRow(BaseModel):
     project_id: str
     work_item_id: str | None
     name: str
-    harness: Literal["claude_code", "codex_engine", "codex_tab", "anton"]
+    harness: AgentHarness
     flow_agent: FlowAgent
     pick: HarnessPick
     harness_session_id: str | None = None

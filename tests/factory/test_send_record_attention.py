@@ -266,21 +266,21 @@ def test_a_record_queued_behind_the_users_dialog_never_needs_attention_until_its
     assert stored.reason == "no_input_state" and before + QUEUED <= stored.check_due_at <= datetime.now(UTC) + QUEUED
 
 
-def test_the_reading_turns_reply_answers_a_chat_record_and_drops_its_text(*, factory_home, library_api, writer):
-    _read(library_api=library_api, capability=writer)
+@pytest.mark.parametrize("box", ["chat_view", "dock"])
+def test_the_reading_turns_reply_answers_a_record_and_drops_its_text(*, factory_home, library_api, writer, box):
+    """Chat and the coordinator's panel both show the turn's reply, so it answers a record from either box."""
+    _read(library_api=library_api, capability=writer, box=box)
     hook(capability=writer, kind="Stop", last_assistant_message="It passes now.", prompt_id="p-1")
     stored = _stored(factory_home=factory_home)
     assert (stored.state, stored.reason, stored.text, stored.answered_at is not None) == ("answered", None, None, True)
-    assert _events(factory_home=factory_home)[-1] == (RECORD, "chat_view", "answered", None, "sidecar")
+    assert _events(factory_home=factory_home)[-1] == (RECORD, box, "answered", None, "sidecar")
 
 
 @pytest.mark.parametrize("box", ["chat_view", "dock"])
 def test_a_stop_with_no_answer_leaves_the_record_finished_unanswered(*, factory_home, library_api, writer, box):
-    """A Chat record's Stop has no reply; a coordinator-panel record's writer sent the user no message, so even
-    a reply doesn't answer it."""
+    """The Stop has no reply, and a coordinator-panel record's writer sent the user no message."""
     _read(library_api=library_api, capability=writer, box=box)
-    hook(capability=writer, kind="Stop", last_assistant_message="   " if box == "chat_view" else "Looked into it.",
-         prompt_id="p-1")
+    hook(capability=writer, kind="Stop", last_assistant_message="   ", prompt_id="p-1")
     stored = _stored(factory_home=factory_home)
     assert (stored.state, stored.reason, stored.text) == ("finished_unanswered", None, TEXT)
     assert _events(factory_home=factory_home)[-1] == (RECORD, box, "finished_unanswered", None, "sidecar")

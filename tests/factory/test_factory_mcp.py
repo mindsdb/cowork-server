@@ -63,7 +63,10 @@ TOOL_FIELDS = {
     "session_get": {"name"},
     "session_list": set(),
     "work_item_get": {"work_item_id"},
-    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind"},
+    # The four recommended_ fields are the picks an agent suggests for the next agent; the mode is not an agent's
+    # to suggest, so no field names it.
+    "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness",
+                  "recommended_model", "recommended_effort", "recommended_ultracode"},
     "library_read": {"address"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
@@ -79,14 +82,15 @@ TOOL_FIELDS = {
     "mail_done": {"id"},
     "mail_who": set(),
     "mail_wait": {"timeout_seconds"},
-    "ask_user": {"question", "options", "files"},
+    # ``suggested`` names the option the agent would pick, which the card marks and Auto answers with.
+    "ask_user": {"question", "options", "files", "suggested"},
     "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
     "memory_read": {"scope", "slot", "repo"},
 }
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
 DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
 #: What the default caller, a Build agent, sees.
-BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS
+BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step and hands nothing off.
 NOT_THE_COORDINATORS = {"step_done"}
@@ -109,12 +113,16 @@ RESERVED_KINDS = ("answer", "resume", "context", "state", "log", "source", "read
 EXPECTED_PAGE_KINDS = (set(WRITABLE_KINDS) | set(RESERVED_KINDS)) - {"prompt"}
 
 
-def launch(scope, session_id, name, *, source="launcher"):
+def launch(scope, session_id, name, *, source="launcher", with_record=False):
+    record = {}
+    if with_record:
+        pick = events.HarnessPick(harness=scope.harness, mode="manual")
+        record = {"launch": launch_pick(launched=pick), "started_by": "user"}
     return append_event(db_uri=scope.db_uri, event=events.SessionLaunching(
         user_id=scope.user_id, project_id=scope.project_id, session_id=session_id,
         work_item_id=scope.work_item_id, harness=scope.harness, source=source,
         data=events.SessionLaunchingData(name=name, mode="manual", flow_agent=scope.flow_agent,
-                                         launch_mode=scope.launch_mode),
+                                         launch_mode=scope.launch_mode, **record),
     ))
 
 
@@ -166,9 +174,9 @@ async def library_call(client, token, tool, **arguments):
     return payload
 
 
-def agent_token(scope, session_id, **fields):
+def agent_token(scope, session_id, *, with_record=False, **fields):
     scope = replace(scope, **fields)
-    seq = launch(scope, session_id, session_id).row.seq
+    seq = launch(scope, session_id, session_id, with_record=with_record).row.seq
     return capability_tokens.mint(purpose="mcp", session_id=session_id, scope=replace(scope, launch_seq=seq))
 
 
@@ -186,7 +194,7 @@ async def test_handshake_and_typed_tool(caller):
             # The one tool that changes an outside system declares neither hint false, and asks for no interaction.
             assert tools[name]["annotations"] == {}
         elif name in {
-            "library_write", "resume_card_write", "session_close", "ask_user", "step_done", "memory_propose",
+            "library_write", "resume_card_write", "session_close", "ask_user", "step_done", "memory_propose", "estimate_set",
         } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
         elif name in {"mail_read", "mail_who", "mail_wait", "session_list"}:
@@ -1337,8 +1345,10 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
         if coordinator:
             assert tools.keys() == (TOOL_FIELDS.keys() - NOT_THE_COORDINATORS) | COORDINATOR_TOOL_FIELDS.keys()
-        elif agent in {"build", "debug", "review"}:
+        elif agent in {"build", "debug"}:
             assert tools.keys() == BUILD_TOOL_FIELDS.keys()
+        elif agent == "review":
+            assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys()
         else:
             assert tools.keys() == TOOL_FIELDS.keys()
         for name, arguments in calls.items():

@@ -184,6 +184,9 @@ class WorkItem(WorkItemFields):
     pending_close: Literal["merge", "cleanup"] | None = None
     outcome: Literal["open", "accepted", "abandoned", "merged", "combined"] = "open"
     finished_at: AwareDatetime | None = None
+    #: The Done row's measured time and first upper bound appear together at Close and clear on Reopen.
+    took_hours: float | None = Field(default=None, ge=0)
+    first_estimate_high_hours: float | None = Field(default=None, ge=0)
 
 
 class WorkItemSummary(WorkItemFields):
@@ -336,8 +339,11 @@ class WorkItemPatch(WorkItemFields):
     repositories: list[RepositorySelection] | None = None
     priority: Priority | None = None
     due: CalendarDate | None = None
+    #: The switch on the work item's page: Manual or Auto from the agent's next ask on. Auto answers only an ask
+    #: that opens after the switch (``cowork.factory.auto_mode``).
+    mode: Literal["manual", "auto"] | None = None
 
-    @field_validator("title", "repositories", "priority", mode="before")
+    @field_validator("title", "repositories", "priority", "mode", mode="before")
     @classmethod
     def require_value_when_present(cls, value: object) -> object:
         if value is None:
@@ -363,6 +369,14 @@ def canonical_work_item_id(*, work_item_id: str) -> str | None:
     if str(parsed) != work_item_id or parsed.version != 4:
         return None
     return work_item_id
+
+
+#: A work item's ID as ``new_work_item_id`` mints it and ``canonical_work_item_id`` accepts it, for a field
+#: that holds one.
+WORK_ITEM_ID_TEXT_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+#: A GitHub repository's ``owner/name``, the only repository a Project's GitHub reads name
+#: (``connector_reads.project_github_repository``).
+GITHUB_REPOSITORY_PATTERN = r"^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$"
 
 
 #: The characters of a work item's ID that people read. Mirrored as SHORT_WORK_ITEM_ID_CHARS, which

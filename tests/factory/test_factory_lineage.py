@@ -51,12 +51,13 @@ def _app_head() -> str:
 #: A project's own Library folder's revision, on a branch of its own above the resume preview's ``a6e9c78b1510``.
 LIBRARY_FOLDER_REVISION = "bd938e5909bb"
 #: FACTORY.md's rollback of a project's own Library folder alone: the branch that holds its revision
-#: ``bd938e5909bb``, the join ``12cfaa7852b2`` above it included, down to its parent, the resume preview's
+#: ``bd938e5909bb``, the join ``7777c38fc59a`` above it included, down to its parent, the resume preview's
 #: ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings too, and
 #: ``bd938e5909bb@-1`` is an ambiguous walk, since the join above it has two parents.
 LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
-#: The head that rollback leaves: the base's own, the join ``1eba17b9e5f5``, which the preceding sidecar starts on.
-LIBRARY_FOLDER_ROLLBACK_HEAD = "1eba17b9e5f5"
+#: The head that rollback leaves: the base's own, the usage summary records' ``9bf248d8e84c``, which the preceding
+#: sidecar starts on.
+LIBRARY_FOLDER_ROLLBACK_HEAD = "9bf248d8e84c"
 
 
 def _factory_heads() -> tuple[str, ...]:
@@ -867,6 +868,7 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
             # Only the seed uses current ORM mappings. Restore the original schema before testing
             # the upgrade and rollback with the rows that the published head could actually store.
             seed_columns = (("asks", "update_page_id", "VARCHAR"),
+                            ("factory_events", "skill_bundle_digest", "VARCHAR(64)"),
                             ("factory_mail", "manually_delivered_at", "DATETIME"),
                             ("factory_mail", "original_to_session", "VARCHAR"),
                             ("factory_mail", "prior_wake_session", "VARCHAR"),
@@ -1136,7 +1138,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                 head_tables - CODEX_MEASUREMENT_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                               "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
+                               "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id",
@@ -1511,7 +1513,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
         "factory_code_project_import_files", "factory_code_project_import_state",
         "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members",
-        "factory_work_item_repositories", "factory_work_item_prompts", "factory_work_item_comments", "factory_pull_requests", "asks",
+        "factory_work_item_repositories", "factory_work_item_prompts", "factory_plan_estimates", "factory_work_item_comments", "factory_pull_requests", "asks",
         "factory_project_linear_teams",
         "factory_project_worktree_folders", "factory_project_extra_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
@@ -1590,9 +1592,11 @@ def test_observed_tool_reports_upgrade_and_use_an_index_in_a_long_session(factor
         with write_transaction(db_uri=factory_home.db_uri) as db:
             ask = Ask(ask_id="previous", kind="permission", summary="Bash", state="answered_in_tab",
                       answerable_in=["tab"], session_id="session", work_item_id="item", harness="claude_code")
-            db.add(FactoryEventRow(seq=7, event_id="launch", schema_version=1, kind="session.launching",
-                                   at=ask.opened_at, received_at=ask.opened_at, user_id="user", project_id="project",
-                                   session_id="session", harness="claude_code", source="launcher", data={}))
+            launch = FactoryEventRow(seq=7, event_id="launch", schema_version=1, kind="session.launching",
+                                     at=ask.opened_at, received_at=ask.opened_at, user_id="user", project_id="project",
+                                     session_id="session", harness="claude_code", source="launcher", data={})
+            historical_events = Table("factory_events", MetaData(), autoload_with=db.connection())
+            db.connection().execute(historical_events.insert(), launch.model_dump(include=set(historical_events.c.keys())))
             row = ask_row(ask=ask, user_id="user", project_id="project", source="hook")
             row.hook_match = {"launch": 7, "conversation": "conversation", "reported_tool_id": "previous-tool"}
             historical_asks = Table("asks", MetaData(), autoload_with=db.connection())
@@ -2029,7 +2033,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             assert set(inspect(connection).get_table_names()) == head_tables - CODEX_MEASUREMENT_TABLES - {
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
-                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_work_item_comments",
+                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_plan_estimates", "factory_work_item_comments",
                 "factory_hook_timings",
             } - later_tables | {"factory_work_item_counters"}
 
@@ -2083,7 +2087,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - CODEX_MEASUREMENT_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                               "factory_work_item_comments", "factory_hook_timings"} - tray_tables
+                               "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -2167,7 +2171,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert set(inspect(connection).get_table_names()) == tables - CODEX_MEASUREMENT_TABLES - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
                 "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                "factory_work_item_comments", "factory_hook_timings",
+                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:
@@ -2404,3 +2408,95 @@ def test_migration_backfills_a_mixed_legacy_conversation(factory_home, factory_w
             assert not db.exec_driver_sql("PRAGMA foreign_key_check").all()
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("pending", ["request", "due_hook", "completion", "vendor", "compaction"])
+def test_codex_downgrade_preserves_unsettled_measurements(factory_home, factory_work_item_project, pending):
+    from cowork.factory.measurement_contracts import Tokens
+    from cowork.factory.measurement_timing import open_compaction_clock
+    from cowork.factory.models import FactoryCodexObservation
+    from cowork.factory.write_path import write_transaction
+    from tests.factory.test_measurement_usage import _at, _item, _launch, _submit
+
+    store = factory_home
+    lineage.run_factory_migrations(db_uri=store.db_uri)
+    item = _item(store=store, project=factory_work_item_project)
+    turn = _launch(store=store, item=item, session_id="tab", agent="build", harness="codex_tab", first=True)
+    if pending == "request":
+        _submit(store=store, turn=turn, request_id="queued", seconds=1, model="gpt-6.1-sol",
+                tokens=Tokens(input_uncached=10), route="codex_own_sign_in")
+    else:
+        with write_transaction(db_uri=store.db_uri) as db:
+            if pending == "compaction":
+                open_compaction_clock(db, session_id="tab", conversation="h-tab", conversation_index=1,
+                                      turn_index=1, at=_at(1))
+            else:
+                # Older completions that followed a hook could be left without a deadline.
+                db.add(FactoryCodexObservation(
+                    session_id="tab", launch_seq=1, observation_id="pending", thread_id="h-tab", at=_at(1),
+                    source="hook" if pending == "due_hook" else pending,
+                    due_at=_at(31) if pending == "due_hook" else None, payload={},
+                ))
+
+    engine = migration_engine(db_uri=store.db_uri)
+    try:
+        with engine.begin() as db:
+            config = lineage.factory_alembic_config()
+            config.attributes["connection"] = db
+            revision = lineage.factory_script().get_revision("14dc156a87b0")
+            with pytest.raises(RuntimeError, match="cannot settle pending Codex measurements"):
+                command.downgrade(config, revision.down_revision[0])
+            assert revision.revision in lineage.factory_heads(connection=db)
+            assert db.exec_driver_sql("SELECT count(*) FROM factory_request_records").scalar_one() == 0
+            assert db.exec_driver_sql("SELECT count(*) FROM factory_pending_requests").scalar_one() == int(pending == "request")
+            assert db.exec_driver_sql("SELECT count(*) FROM factory_codex_observations").scalar_one() == int(
+                pending in {"due_hook", "completion", "vendor"},
+            )
+            assert db.exec_driver_sql(
+                "SELECT count(*) FROM factory_turn_clocks WHERE opened_by='compaction' AND ended_at IS NULL"
+            ).scalar_one() == int(pending == "compaction")
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("revisions", [
+    pytest.param(("79ea341bc602",), id="plan-estimates"),
+    pytest.param(("4ccb5fc1da80",), id="tray-recipients"),
+    pytest.param(("1eba17b9e5f5",), id="codex-accounting"),
+    pytest.param(("6a83ec5d4192",), id="codex-reconciliation"),
+    pytest.param(("d6b9ae850cab",), id="hosted-skills"),
+    pytest.param(("6a83ec5d4192", "d6b9ae850cab"), id="both-heads"),
+])
+def test_start_joins_plan_estimates_and_accounting_from_published_revisions(factory_home, revisions):
+    join = lineage.factory_script().get_revision("8e2d9c5a714b")
+    assert set(join.down_revision) == {"79ea341bc602", "1eba17b9e5f5"}
+    assert set(_parents(script=lineage.factory_script(), revision="5aa32511ba41")) == {"6a83ec5d4192", "d6b9ae850cab"}
+    _upgrade_store(store=factory_home, revisions=revisions)
+    assert _stored_factory_heads(store=factory_home) == tuple(sorted(revisions))
+
+    if "79ea341bc602" in revisions:
+        seed = """INSERT INTO factory_plan_estimates(session_id, value) VALUES ('build', '{"high_hours":4}')"""
+        read = """SELECT json_extract(value, '$.high_hours') FROM factory_plan_estimates WHERE session_id='build'"""
+        expected = 4
+    else:
+        # The usage summary's revision 9bf248d8e84c, which follows the join 5aa32511ba41,
+        # deletes the hook times written before it, since they name no owner.
+        seed = "INSERT INTO factory_hook_timings(received_at, kind, handling_ms) VALUES ('2026-12-15', 'Stop', 3.5)"
+        read = "SELECT count(*) FROM factory_hook_timings WHERE kind='Stop'"
+        expected = 0
+    connection = factory_home.connect()
+    try:
+        connection.execute(seed)
+        connection.commit()
+    finally:
+        connection.close()
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+
+    assert _stored_factory_heads(store=factory_home) == _factory_heads()
+    assert factory_home.rows(sql=read) == [(expected,)]
+    tables = {name for (name,) in factory_home.rows(sql="SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"factory_plan_estimates", "factory_hook_timings"} | CODEX_MEASUREMENT_TABLES <= tables
+    assert "recipient_kind" in {row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_tray_sends)")}
+    assert "codex_usage_only" in {row[1] for row in factory_home.rows(sql="PRAGMA table_info(factory_conversation_records)")}
+    assert "project_skills_off" in {row[1] for row in factory_home.rows(sql="PRAGMA table_info(factory_hosted_tabs)")}
