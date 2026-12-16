@@ -165,7 +165,9 @@ def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_f
      "Tell the user to connect Linear in Connect Apps and Data if needed, "
      "then select the account in the project's connections and set the Linear team key."),
     (("tracker", "other"), None, "ENG-4", "out_of_scope"),
+    (("tracker", "other"), "ENG", "ENG-4", "out_of_scope"),
     (("tracker",), "OPS", "ENG-4", "out_of_scope: This project's Linear team is OPS."),
+    (("tracker",), "OPS", "NOT A TEAM-4", "out_of_scope"),
 ])
 def test_linear_setup_and_team_refusals_precede_provider_access(reader_for, accounts, team, identifier, refusal):
     reader = reader_for(handler=no_request, linear=accounts, team=team)
