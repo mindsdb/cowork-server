@@ -31,7 +31,7 @@ from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     AskAnswered, AskAnsweredData, AskExpired, AskExpiredData, AskOpened, AskReturned, AskReturnedData, AskSent,
     AskSentData, AskWithdrawn, AskWithdrawnData,
-    END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, EventSource, FactoryEvent, HarnessPick,
+    END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, USER_END_REASONS, EventSource, FactoryEvent, HarnessPick,
 )
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.notifier import notifier_for
@@ -647,9 +647,11 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_
     explicit_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason == END_AGENT_REASON
     ends_agent = explicit_end or (event.kind == "session.ended" and not ran_no_agent)
     kept = submitted_sign_off if event.kind == "session.launching" or ran_no_agent else pending_start_draft
-    # A kept card waits for the user while its agent comes and goes: only End agent and an end that leaves the
-    # agent Done close it. A trust step's exit and a crash that leaves the agent Failed keep it.
-    closes_kept_cards = explicit_end or (ends_agent and _session_done(session=session, session_id=event.session_id))
+    # A kept card waits for the user while its agent comes and goes: only the user's end (End agent, or the close
+    # of its work item) and an end that leaves the agent Done close it. A trust step's exit and a crash that leaves
+    # the agent Failed keep it.
+    user_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason in USER_END_REASONS
+    closes_kept_cards = user_end or (ends_agent and _session_done(session=session, session_id=event.session_id))
     closed = []
     for row in open_session_asks(
         session=session, user_id=event.user_id, project_id=event.project_id, session_id=event.session_id,

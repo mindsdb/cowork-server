@@ -642,6 +642,16 @@ async def test_end_agent_closes_a_kept_card(store):
         "withdrawn", ["Agent ended"])
 
 
+async def test_the_close_of_its_work_item_ending_the_agent_closes_a_kept_card(store):
+    async with _client() as client:
+        agent, _, card = await restored_with_kept_plan(client=client, store=store)
+    with write_transaction(db_uri=store.db_uri) as db:
+        end = ev.SessionEnded(**hook_scope(store=store, agent=agent, work_item_id=store.work_item_id) | {
+            "source": "launcher"}, data=ev.ReasonData(reason=ev.CLOSE_END_REASON))
+        assert card in withdraw_for_session_event(session=db, event=end)
+    assert row_of(store=store, ask_id=card).state == "withdrawn"
+
+
 async def test_an_exit_that_leaves_the_agent_done_closes_a_kept_card(store):
     async with _client() as client:
         agent, seq, card = await restored_with_kept_plan(client=client, store=store)
