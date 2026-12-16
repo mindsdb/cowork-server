@@ -15,6 +15,7 @@ The modules depend in one direction, each on those above it:
 | `undo` | What puts back one of the person's writes |
 | `changes` | What changed between two versions, in one line |
 | `render` | The agent's outline and full views, the page (`doc.html`) and export markup |
+| `diagram` | Which blocks are Mermaid diagrams, and the script that draws them on the page |
 | `store` | The doc file in its artifact folder: the lock, atomic writes, one kept version per editing session |
 | `hub` | In-process fan-out of changes to the editors and chats watching, and the hand-off to `relay` |
 | `relay` | Hub events between replicas over Redis pub/sub (`cowork:docs:<topic>`), only on the `redis` stream backend |
@@ -40,12 +41,13 @@ Block types:
 | Group | Types |
 | --- | --- |
 | Text | `paragraph`, `heading` (`level` 1–3), `bullet`, `numbered`, `task` (`done`), `quote`, `callout` (`tone`, `title`) |
-| Code | `code` |
+| Code | `code` (a Mermaid diagram when its `language` is `mermaid`) |
 | Data | `table`, `chart`, `metrics` |
 | Other | `image`, `divider`, `pending` |
 
 - `table`: columns of kind `text`, `number`, `status` or `date`, and rows whose cells are keyed by column id. A date column's cells are ISO (`YYYY-MM-DD`): a whole date written out ("November 4, 2026") is stored as ISO wherever it comes from (`model.to_iso_date`, the editor's `toIsoDate`), so the column sorts by date and the editor's date picker reads it.
 - `chart`: `bar`, `hbar`, `stacked`, `line`, `area` or `donut`, drawn from a table `source` or from inline `x`/`series`.
+- `code` in the `mermaid` language shows as a diagram. The app draws it itself; the page loads Mermaid from jsDelivr, pinned by version and hash, after its `load` event, and only when the doc has a diagram. Word, PDF and Markdown keep the source. The page and the app draw with the same settings (`cowork.docs.diagram` and cowork's `components/markdown/drawMermaid.js`); `tests/fixtures/docs_diagram/contract.json` pins both.
 - `image`: `src` is a web address, a `data:` image or a file beside the doc (`images/…`), never a path elsewhere on the machine.
 - `pending`: a placeholder the agent fills later.
 - Inline text is the Markdown subset the agent writes, plus the chips `{{date:YYYY-MM-DD}}` and `{{status:Label}}`.
@@ -130,7 +132,7 @@ A person's saved themes are under `/api/v1/doc-themes`, each person's own in eve
 
 - when to write a doc;
 - the outline-then-fill workflow with `{{pending: …}}` blocks;
-- the Markdown dialect: tables, `chart` and `metrics` fences, callouts and chips;
+- the Markdown dialect: tables, `chart`, `metrics` and `mermaid` fences, callouts and chips;
 - how to shape content;
 - how to edit safely with `if_rev` and the doc view context.
 
