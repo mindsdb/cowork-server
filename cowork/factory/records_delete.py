@@ -243,6 +243,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_turn_record_facts",
     "factory_turn_clocks",
     "factory_pending_requests",
+    "factory_anton_gateway_dispatches",
     "factory_unclaimed_work",
     "factory_measurement_ask_windows",
     "factory_measurement_gaps",
@@ -588,6 +589,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     record = session.exec(select(
         record_row.work_item_id, record_row.agent, record_row.user_id, record_row.project_id, record_row.started_at,
         record_row.repo, record_row.branch, record_row.confirmed_worktrees, record_row.record_version,
+        record_row.anton_mindshub_used,
     ).where(record_row.session_id == session_id)).first()
     harness = row.harness if row is not None else record.agent if record is not None else None
     branch_facts = kept_owner = None
@@ -664,6 +666,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     ).values(estimate_text=None))
     if not cleared_estimate and kept_launch is not None and _only_the_seed_left(
         session=session, row=row, record_version=record.record_version if record is not None else None,
+        anton_mindshub_used=record is not None and record.anton_mindshub_used,
         launch_seq=kept_launch.seq, agent_events=agent_events, doomed=doomed,
     ):
         return None
@@ -702,6 +705,9 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     if reseeded:
         ensure_session_rollups(session=session, session_id=session_id)
         work_item_ids.add(measurement_work_item_id(session=session, session_id=session_id))
+        if kept_launch.harness == "anton":
+            # The chat retains its gateway ID. A new observer records unique dispatch traces for this generation.
+            session.get(FactorySessionRecordRow, session_id).anton_usage_after = datetime.now(UTC)
         if deleted_mark_seq is not None:
             number_past_deleted_mark(session=session, session_id=session_id, deleted_mark_seq=deleted_mark_seq)
 
@@ -758,7 +764,7 @@ class _SessionRows(NamedTuple):
 
 def _only_the_seed_left(
     *, session: Session, row: SessionProjection | None, record_version: int | None, launch_seq: int,
-    agent_events: sa.ColumnElement[bool], doomed: Sequence[_SessionRows],
+    agent_events: sa.ColumnElement[bool], doomed: Sequence[_SessionRows], anton_mindshub_used: bool,
 ) -> bool:
     """Whether an earlier delete seeded the empty session record and run rollup of the open launch
     ``launch_seq`` (``SessionProjection.reseeded_launch_seq``), and the agent recorded nothing since.
@@ -769,7 +775,7 @@ def _only_the_seed_left(
     table the delete removes from, apart from the run rollup, the MindsHub
     read mark and the conversation the seed made (``_SEEDED_TABLES``).
     """
-    if row is None or row.reseeded_launch_seq != launch_seq or record_version != 1:
+    if row is None or row.reseeded_launch_seq != launch_seq or record_version != 1 or anton_mindshub_used:
         return False
     checks = [select(FactoryEventRow.seq).where(agent_events)]
     for rows in doomed:

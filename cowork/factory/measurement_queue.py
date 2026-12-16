@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import Select, or_, update
+from sqlalchemy import Select, func, or_, update
 from sqlmodel import Session, col, select
 
 from cowork.factory import measurement_intervals as intervals
@@ -31,10 +31,13 @@ class QueueResult:
     stored: int = 0
     earlier_deadline: bool = False
     error: Exception | None = None
+    admitted: bool = False
 
 
 def usage_event_id(request: RequestInput) -> str | None:
     """Make a producer's observation id unique for each genuine provider attempt."""
+    if request.anton_attempt_id is not None:
+        return f"anton-attempt:{request.anton_attempt_id}"
     if request.source_event_id is None:
         return None
     if request.attempt is None and not request.source_event_id.startswith("usage.request:"):
@@ -68,6 +71,31 @@ def _duplicate(session: Session, request: RequestInput) -> bool:
         col(PendingMeasurement.source_event_id).in_(ids),
     )).all()
     return identity[2] in attempts
+
+
+def _anton_attempt(session: Session, request: RequestInput) -> RequestInput | None:
+    """Deduplicate a dispatch, then assign its provider reply ID an unused slot under the writer lock."""
+    event_id = usage_event_id(request)
+    pending, event, recorded = PendingMeasurement, FactoryEventRow, FactoryRequestRecordRow
+    seen = select(pending.source_event_id).where(
+        pending.session_id == request.session_id, pending.source == request.event_source,
+        pending.source_event_id == event_id,
+    ).union_all(select(event.source_event_id).where(
+        event.session_id == request.session_id, event.source == request.event_source,
+        event.source_event_id == event_id,
+    )).limit(1)
+    if session.scalar(seen) is not None:
+        return None
+
+    # Keep the upstream ID in the record even across providers and turns. Both tables use
+    # (session_id, request_id, attempt_key) as their primary key and settlement moves the row atomically.
+    slots = select(pending.attempt_key).where(
+        pending.session_id == request.session_id, pending.request_id == request.request_id,
+    ).union_all(select(recorded.attempt_key).where(
+        recorded.session_id == request.session_id, recorded.request_id == request.request_id,
+    )).subquery()
+    last = session.scalar(select(func.max(slots.c.attempt_key)))
+    return request if last is None else request.model_copy(update={"attempt": last + 1})
 
 
 def resolve_conversation(session: Session, request: RequestInput, clock: MeasurementClock | None,
@@ -190,13 +218,19 @@ def _insert_held_boundary(session: Session, incoming: PendingMeasurement, follow
 def submit_request(*, session: Session, owner: FactorySessionRecordRow, request: RequestInput,
                    now: datetime, settle: Settle, completed_at: datetime | None = None) -> QueueResult:
     result = QueueResult()
-    if _duplicate(session, request):
+    if request.anton_attempt_id is not None:
+        attempt = _anton_attempt(session, request)
+        if attempt is None:
+            return result
+        request = attempt
+    elif _duplicate(session, request):
         return result
+    result.admitted = True
     if request.turn_index is None:
         # The Codex receiver has reconciled this observation through its deadline.
         # It identifies a conversation but cannot establish any foreground interval.
         settle(session, request, 0)
-        return QueueResult(stored=1)
+        return QueueResult(stored=1, admitted=True)
     clock = session.get(MeasurementClock, (request.session_id, request.turn_index))
     request = resolve_conversation(session, request, clock, owner)
     if clock is None:

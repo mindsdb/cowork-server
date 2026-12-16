@@ -112,6 +112,9 @@ def test_an_unknown_unpriced_reason_or_payer_is_refused():
         _group(turns=0, turns_with_requests=0, incomplete_turns=0, unpriced_requests_by_reason={"free": 1})
     with pytest.raises(ValidationError):
         _group(turns=0, turns_with_requests=0, incomplete_turns=0, anton_requests_by_payer={"own_key": 1})
+    for key in ("usage_unknown", "cost_out_of_range"):
+        with pytest.raises(ValidationError):
+            _group(turns=0, turns_with_requests=0, incomplete_turns=0, unpriced_requests_by_reason={key: 1})
 
 
 def test_an_empty_body_reads_as_no_groups():

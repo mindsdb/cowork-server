@@ -618,6 +618,8 @@ class FactoryPriceCatalog(FactoryModel, table=True):
     # None for a bundled snapshot, zero for a live read by an older build
     # that did not record Statsig's publication time, otherwise Unix milliseconds.
     publication_time: int | None = Field(default=None, sa_type=sa.BigInteger)
+    # Older parsers discarded image prices. Set once the same or a newer publication is read in full.
+    image_rates_loaded: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     active_price_ids: list[int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
     accepted_aliases: dict[str, list[str]] = Field(
         default_factory=dict, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'{}'")),
@@ -935,6 +937,11 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_session_records_user_activity", "user_id", "last_activity_at"),)
 
     verified_launch_item: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_mindshub_used: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_partial_history: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_uncorrelated_dispatch: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    # A live Anton chat retains its gateway ID when its Factory records are deleted.
+    anton_usage_after: datetime | None = Field(default=None, sa_type=UTCDateTime)
     session_id: str = Field(primary_key=True)
     schema_version: int
     record_version: int
@@ -1003,6 +1010,14 @@ class FactoryConversationRecordRow(FactoryModel, table=True):
     has_codex_measurements: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     # A native thread observed only through usage has no authority to switch the active tab.
     codex_usage_only: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+
+
+class FactoryAntonGatewayDispatch(FactoryModel, table=True):
+    """A trace ID the SDK minted for a paid dispatch in the retained generation of a chat."""
+
+    __tablename__ = "factory_anton_gateway_dispatches"
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    trace_id: str = Field(primary_key=True)
 
 
 class MeasurementClock(FactoryModel, table=True):
@@ -1748,6 +1763,10 @@ class FactoryRequestRecordRow(FactoryModel, table=True):
     model: str
     requested_model: str | None = Field(default=None)
     provider: str | None = Field(default=None)
+    payer: str | None = None
+    anton_role: str | None = None
+    gateway_session_id: str | None = None
+    usage_known: bool = Field(default=True, sa_column_kwargs={"server_default": "1"})
     effort: str | None = Field(default=None)
     speed: str | None = Field(default=None)
     began_at: datetime = Field(sa_type=UTCDateTime)

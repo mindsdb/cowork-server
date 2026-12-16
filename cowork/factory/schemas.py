@@ -16,8 +16,7 @@ from cowork.factory.event_stream import FactoryEventFrame
 from cowork.factory.go_records import GoPick
 from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
-from cowork.factory.measurement_contracts import Effort, Maker, TurnSource
-from cowork.factory.prices import UnpricedReason
+from cowork.factory.measurement_contracts import CoverageUnpricedReason, Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import CoordinatorSuggestion, WorkItem
 
@@ -462,14 +461,10 @@ FACTORY_COVERAGE_PATH = "/coverage"
 #: ``/factory/usage-summary``. Change both sides together.
 FACTORY_USAGE_SUMMARY_PATH = "/usage-summary"
 
-#: An unpriced request's reason as the coverage groups and the usage summary
-#: count it: a reason the pricing gives (``prices.UnpricedReason``), or
-#: ``unknown`` for a stored reason that is NULL or outside that set, such as a
-#: row that a rollback through ``c6835d42ea91`` left with none
-#: (``coverage.counted_unpriced_reason``). cowork's
-#: src/renderer/cowork/factory/health/coverage.ts mirrors these values as
-#: ``UNPRICED_REASONS``.
-CountedUnpricedReason = UnpricedReason | Literal["unknown"]
+#: Reasons supported by the desktop Health breakdown, plus its fallback for older
+#: missing or unrecognized reasons. The usage summary exports every recorded reason.
+#: cowork's src/renderer/cowork/factory/health/coverage.ts mirrors these values.
+CountedUnpricedReason = CoverageUnpricedReason | Literal["unknown"]
 
 #: Whether a session's telemetry reaches Cowork, read from its newest launch.
 #: ``off_user_exporter``: a Claude Code launch recorded ``telemetry``
@@ -491,9 +486,7 @@ LaunchPath = Literal["claude_own_login", "claude_mindshub", "codex_tab", "codex_
 #: as one harness.
 EngineerHarness = Literal["claude_code", "codex", "anton"]
 
-#: Who pays for an Anton request. An Anton launch records no MindsHub-or-key
-#: choice, so every Anton session's requests count under ``mindshub``; a
-#: per-request payer arrives with the call records of key-paid Anton calls.
+#: The shipping Health client displays only the MindsHub payer bucket.
 AntonPayer = Literal["mindshub"]
 
 
@@ -523,9 +516,7 @@ class CoverageGroup(BaseModel):
     requests_by_maker: dict[Maker, NonNegativeInt] = Field(default_factory=dict)
     #: Requests with a list price.
     priced_requests: NonNegativeInt = 0
-    #: Requests with no list price (``usd_list`` empty, as the rollups count
-    #: ``unpriced_requests``), by the ``unpriced_reason`` the pricing gave, or
-    #: ``unknown`` when the stored reason is none the pricing gives.
+    #: Unpriced requests with a reason in the desktop Health vocabulary.
     unpriced_requests_by_reason: dict[CountedUnpricedReason, NonNegativeInt] = Field(default_factory=dict)
     #: An Anton group's requests by payer; empty for every other harness.
     anton_requests_by_payer: dict[AntonPayer, NonNegativeInt] = Field(default_factory=dict)

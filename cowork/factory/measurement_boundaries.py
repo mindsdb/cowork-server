@@ -53,6 +53,23 @@ def recorded_boundary(
     return session.exec(query.order_by(FactoryEventRow.seq).limit(1)).first()
 
 
+def anton_turn_ask_ids(session: Session, clock: MeasurementClock) -> set[str]:
+    """The questions and approvals opened by this Anton response, including its write approvals."""
+    start_id = session.exec(select(FactoryEventRow.source_event_id).where(
+        *_key(clock.session_id, clock.turn_index, "turn.started"), FactoryEventRow.source == "anton_stream",
+    ).order_by(FactoryEventRow.seq).limit(1)).first()
+    if not start_id or not start_id.endswith(":turn"):
+        return set()
+    # The stream writes <run_id>:turn and <run_id>:ask:<digest>. A workflow signoff or a
+    # next-agent approval can remain open through unrelated responses on this same session.
+    prefix = start_id.removesuffix(":turn") + ":ask:"
+    return set(session.exec(select(col(FactoryEventRow.data)["ask_id"].as_string()).where(
+        FactoryEventRow.session_id == clock.session_id, FactoryEventRow.source == "anton_stream",
+        FactoryEventRow.kind == "ask.opened", FactoryEventRow.at >= clock.began_at,
+        FactoryEventRow.at <= clock.observed_at, col(FactoryEventRow.source_event_id).startswith(prefix, autoescape=True),
+    )))
+
+
 def open_turns_below(session: Session, session_id: str, *, after_seq: int, below: int) -> list[int]:
     """The turn indexes under ``below`` whose start was stored after ``after_seq`` and whose end no source stored."""
     ended = select(_TURN_INDEX).where(
