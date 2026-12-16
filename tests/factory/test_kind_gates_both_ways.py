@@ -7,8 +7,8 @@ Each gate's head column runs live and is diffed with the base. The cells that ch
 each with its reason, and no cell may newly refuse a work item that holds a kind in a state the base's routes reach.
 Every other cell, every flow of a work item with a kind from its Start among them, behaves as at the base.
 
-One sentence of Start work's start line is read in the head's words (``with_head_draft_line``). The base's line
-told Start work to save its draft on the item before the sign-off. The head's says that Cowork adds the draft to the
+Start work's draft instructions are read in the head's words (``with_head_draft_line``). The base's line
+told Start work to save its findings and its draft before the sign-off. The head's says that Cowork adds the draft to the
 work item's description when the person signs off. The fixture keeps the base's text, and a cell whose start line
 differs in any other word still counts as changed.
 
@@ -97,7 +97,10 @@ def _in_head_words(line: str | None) -> str | None:
     if line is None:
         return None
     for base, head in DRAFT_LINES.items():
-        line = line.replace(base, head)
+        if base in line:
+            before, after = line.split(base, 1)
+            before = before.replace("Then save your findings with library_write.", "Then prepare the ticket draft.")
+            return before + head + after
     return line
 
 
@@ -407,7 +410,7 @@ def test_the_fixture_is_as_the_capture_wrote_it():
     assert BASE.dump() == FIXTURE.read_text(encoding="utf-8")
 
 
-def test_only_start_works_draft_sentence_is_read_in_the_heads_words():
+def test_only_start_works_draft_instructions_are_read_in_the_heads_words():
     captured = NAMED_OUTCOMES
     reworded = {cell for cell, outcome in captured.items() if BASE_OUTCOMES[cell] != outcome}
     for base, head in DRAFT_LINES.items():
@@ -422,7 +425,7 @@ def test_only_start_works_draft_sentence_is_read_in_the_heads_words():
     }
     assert not any("Save the draft on the item" in (step.start_line or "")
                    for outcome in BASE_OUTCOMES.values() for step in outcome.steps)
-    # Every reworded cell is a go, and each differs from the capture by that sentence alone.
+    # Every reworded cell is a go, and each differs from the capture only in its draft instructions.
     assert reworded and all(cell.startswith("go:") for cell in reworded)
     for cell in reworded:
         for was, now in zip(captured[cell].steps, BASE_OUTCOMES[cell].steps, strict=True):
@@ -430,6 +433,8 @@ def test_only_start_works_draft_sentence_is_read_in_the_heads_words():
             if was.start_line != now.start_line:
                 (base, head), = [pair for pair in DRAFT_LINES.items() if pair[0] in was.start_line]
                 before, after = was.start_line.split(base)
+                if before.endswith("Then save your findings with library_write."):
+                    before = before.removesuffix("save your findings with library_write.") + "prepare the ticket draft."
                 assert now.start_line == before + head + after
     # A start line that holds no draft sentence, such as PR review's, reads as captured.
     assert any(step.start_line for cell, outcome in captured.items() if cell not in reworded for step in outcome.steps)

@@ -299,13 +299,18 @@ def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
     heading. Its version's actor is Start work's session, which wrote it, and its ``report.written`` carries the
     source ``window``, as the answer that causes it does. A description that can't take the draft refuses the
     Sign off with 409 and the ``LibraryError`` code as its reason, which ``contract.START_DRAFT_SIGN_OFF_REFUSALS``
-    lists, and the sign-off stays open."""
+    lists, and the sign-off stays open.
+
+    The description holds one ticket: when it still holds the draft the person signed off before this one, once and
+    as Cowork added it, this draft takes that draft's place in the same one version, which History can undo. A
+    description that holds the earlier draft edited, twice or not at all takes this draft at its end."""
     assert row.session_id is not None and row.harness is not None
+    earlier = handoffs.signed_draft_in_transaction(session=session, item=item, excluding=row.ask_id)
     try:
         return append_to_work_item_note(
             session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
             page_id=item.notes_page_id, markdown=row.summary, session_id=row.session_id, harness=row.harness,
-            source="window",
+            source="window", replacing=earlier.draft if earlier is not None else None,
         ).page_id
     except LibraryError as error:
         raise AskError(status_code=409, body={"reason": error.code}) from None

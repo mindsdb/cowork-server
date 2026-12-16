@@ -56,6 +56,26 @@ def _closes(line: str, marker: str) -> bool:
     return body == marker[0] * len(body)
 
 
+def unclosed_block_end(markdown: str) -> str | None:
+    """The line that closes the code fence or HTML comment ``markdown`` leaves open at its end, read line by line as
+    ``read_needs_your_word`` reads them: the fence's own marker, or ``-->``. None when each one it opens closes."""
+    fence: str | None = None
+    in_comment = False
+    for line in page_lines(markdown):
+        if fence is not None:
+            if _closes(line, fence):
+                fence = None
+        elif in_comment:
+            in_comment = _COMMENT_CLOSE not in line
+        elif (marker := _fence_marker(line)) is not None:
+            fence = marker
+        elif (comment := _COMMENT_OPEN.match(line)) is not None:
+            in_comment = line.find(_COMMENT_CLOSE, comment.end()) < 0
+    if fence is not None:
+        return fence
+    return _COMMENT_CLOSE if in_comment else None
+
+
 def read_needs_your_word(markdown: str) -> list[NeedsYourWordItem]:
     """The section's items in page order, each open or answered.
 

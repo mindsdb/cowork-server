@@ -65,7 +65,7 @@ from cowork.factory.library_contracts import (
     summary_line,
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
-from cowork.factory.findings_section import read_needs_your_word, with_answer
+from cowork.factory.findings_section import read_needs_your_word, unclosed_block_end, with_answer
 from cowork.factory.library_listing import listed
 from cowork.factory.library_update import granted_page, granted_read
 from cowork.factory.mail import write_notice_in_transaction
@@ -1391,23 +1391,80 @@ class NoteAppended(NamedTuple):
     version: int
 
 
+#: The blank lines a text starts with, each with its line end. The first line that holds text keeps its indent.
+_LEADING_BLANK_LINES = re.compile(r"\A(?:[ \t]*(?:\r\n|\r|\n))+")
+
+
+def _appended_text(*, markdown: str) -> str:
+    """``markdown`` as an append to a work item's note stores it: without the blank lines it starts with, and with
+    a code fence or an HTML comment it leaves open closed at its end, by a line of that fence's own marker or by
+    ``-->`` (``unclosed_block_end``). So a fence or a comment one append cut short never takes a later append, and
+    the note's other text is never touched."""
+    text = _LEADING_BLANK_LINES.sub("", markdown)
+    end = unclosed_block_end(text)
+    if end is None:
+        return text
+    return text + ("" if text.endswith(("\n", "\r")) else "\n") + end
+
+
+def _line_ends_before_an_append(*, head: str) -> str:
+    """The line ends that leave one blank line between ``head`` and an appended text: none after a head that ends
+    in a blank line, one after a head that ends in a line end, and two after any other head. A blank line is empty
+    or holds whitespace only."""
+    if not head.endswith(("\r", "\n")):
+        return "\n\n"
+    before = head[:-2] if head.endswith("\r\n") else head[:-1]
+    last_line = before[max(before.rfind("\n"), before.rfind("\r")) + 1:]
+    if not last_line.strip():
+        return ""
+    # A line feed after a lone carriage return would join it as a single CRLF.
+    return "\r" if head.endswith("\r") else "\n"
+
+
+def _replace_draft(*, head: str, earlier: str, added: str) -> str | None:
+    """Replace a unique draft between blank lines or at the page edges. A phrase inside an edited paragraph
+    belongs to the person. Keep any line ends after the draft, adding only those the old draft supplied."""
+    start = head.find(earlier)
+    if start < 0 or start != head.rfind(earlier):
+        return None
+    before, after = head[:start], head[start + len(earlier):]
+    if before and _line_ends_before_an_append(head=before):
+        return None
+    if not after:
+        return before + added
+    blanks = _LEADING_BLANK_LINES.match(after)
+    end = blanks.end() if blanks else 0
+    if _line_ends_before_an_append(head=earlier + after[:end]):
+        return None
+    missing = _line_ends_before_an_append(head=added + after[:end])
+    return before + added + after[:end] + missing + after[end:]
+
+
 def append_to_work_item_note(
     *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, page_id: str | None, markdown: str,
-    session_id: str, harness: Harness, source: EventSource,
+    session_id: str, harness: Harness, source: EventSource, replacing: str | None = None,
 ) -> NoteAppended:
     """Append ``markdown`` to the work item's note, its description, as one version in the caller's write, and
     answer the note's page and that version.
 
     ``page_id`` is the work item's ``notes_page_id``. Any other page, a page of another owner, project or work
     item, or no page, refuses with ``not_found``. An edit made to the note's file outside Cowork is kept first as
-    its own version, as before any save. The new body is the head's text, a line end when the head lacks one, one
-    blank line and ``markdown``, with no heading and no attribution; an empty head takes ``markdown`` alone. A
-    body past ``LIBRARY_MAX_BODY_BYTES`` refuses with ``invalid_argument``. Every refusal is a ``LibraryError``
-    raised before the save, so a caller that lets it end its write changes nothing.
+    its own version, as before any save. The text goes in as ``_appended_text`` stores it, with no heading and no
+    attribution. The new body is the head's own bytes, the line ends that leave one blank line after them
+    (``_line_ends_before_an_append``) and that text; an empty head takes the text alone. A body past
+    ``LIBRARY_MAX_BODY_BYTES`` refuses with ``invalid_argument``. Every refusal is a ``LibraryError`` raised before
+    the save, so a caller that lets it end its write changes nothing.
+
+    ``replacing`` is a text an earlier append added, which the new text replaces: when the head holds it as a separate block,
+    exactly once as ``_appended_text`` stored it, the new body is the head with that one place holding the new text
+    instead, and the rest of the head as it was. A head that holds it twice or not at all, as after the person
+    edited it, takes the new text at its end.
 
     The version's actor is the session ``session_id``, and the same write appends that session's
-    ``report.written`` with ``report_kind`` ``note`` and ``source``. The note waits behind its pending marker until
-    the caller publishes it once the write commits (``publish_pending_page``)."""
+    ``report.written`` with ``report_kind`` ``note``, ``source`` and the name of the session's launch. An agent's
+    append over MCP (``source`` ``mcp``) is its save of the description, so it answers each send on the description
+    whose reading turn is open, as a ``library_write`` save does (``answer_sends_with_version``). The note waits
+    behind its pending marker until the caller publishes it once the write commits (``publish_pending_page``)."""
     page = session.get(LibraryPageRow, page_id) if page_id is not None else None
     if page is None or (page.owner_user_id, page.project_id, page.work_item_id, page.kind) != (
         owner_user_id, project_id, work_item_id, "note",
@@ -1416,17 +1473,29 @@ def append_to_work_item_note(
     at = datetime.now(UTC)
     _keep_outside_edit_before_save(session=session, page=page, at=at)
     head = _markdown(body=_head_body(session=session, page=page))
-    if head:
-        markdown = head + ("" if head.endswith("\n") else "\n") + "\n" + markdown
+    added = _appended_text(markdown=markdown)
+    earlier = _appended_text(markdown=replacing) if replacing is not None else ""
+    body = _replace_draft(head=head, earlier=earlier, added=added) if earlier.strip() else None
+    if body is None:
+        body = head + _line_ends_before_an_append(head=head) + added if head else added
     saved = _save_version(
-        session=session, page=page, body=_body_bytes(markdown=markdown),
+        session=session, page=page, body=_body_bytes(markdown=body),
         actor=PageActor(kind="session", id=session_id), base_version=page.head_version, at=at,
     )
+    actor_name = session.exec(_launch_name(
+        user_id=owner_user_id, project_id=project_id, session_id=session_id, before=at,
+    )).first()
     append_in_transaction(session=session, event=ReportWritten(
         user_id=owner_user_id, project_id=project_id, session_id=session_id, harness=harness,
-        work_item_id=work_item_id, source=source,
-        data=ReportWrittenData(page_id=page.page_id, report_kind=page.kind, version=saved.version),
+        work_item_id=work_item_id, source=source, data=ReportWrittenData(
+            page_id=page.page_id, report_kind=page.kind, version=saved.version, actor_name=actor_name,
+        ),
     ))
+    if source == "mcp":
+        # A Sign off is the person's click, not a save in the agent's turn, so it answers no send.
+        answer_sends_with_version(
+            session=session, page=page, session_id=session_id, version=saved.version, markdown=body,
+        )
     return NoteAppended(page_id=page.page_id, version=saved.version)
 
 

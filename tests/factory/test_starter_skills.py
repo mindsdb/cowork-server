@@ -165,7 +165,7 @@ def test_the_coordinator_names_only_tools_the_sidecar_serves_it():
                for harness in ("claude_code", "codex_tab"))
     }
     assert COORDINATOR_TOOLS <= served
-    # The tool names the skill holds, counting the names the sidecar serves no agent, such as work_item_note_append.
+    # The tool names the skill holds, counting the names the sidecar serves no agent, such as linear_issue_create.
     named = set(re.findall(r"[a-z]+(?:_[a-z]+)+", prose("coordinator"))) & (set(TOOLS) | set(UNSERVED_TOOLS))
     assert {"library_read", "library_write", "session_list", "work_item_list"} <= named
     assert named <= COORDINATOR_TOOLS
@@ -255,14 +255,15 @@ def test_the_coordinator_skill_names_no_time_zone_or_organization():
 
 @pytest.mark.parametrize("name", STEPS)
 def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_frame(name):
-    # The launch frame carries the work item read, the messaging rules, the missing-tool rule and the hand-off.
+    # The launch frame carries the work item read, the messaging rules, the missing-tool rule and the hand-off. The
+    # note's append is no frame line: a Codex tab has no frame, so the skills that append name its tool themselves.
     body = prose(name)
     # The sentence about the suggested picks is the skill's own, and it ends in "for the next agent", words of the
     # launch frame's hand-off that the check below refuses. It comes out once, and only from the skills that
     # suggest picks, so every other use of those words still fails.
     assert body.count(HAND_OFF_TAKES_THE_PICKS) == (1 if name in SUGGESTERS else 0), name
     body = body.replace(HAND_OFF_TAKES_THE_PICKS, "")
-    for line in ("read the work item, its description and its gates", "work_item_note_append", "sendmessage",
+    for line in ("read the work item, its description and its gates", "sendmessage",
                  "peer message", "never grants the user's approval", "never substitute a shell command",
                  "for the next agent", "immediately before the final step_done", "never start that agent"):
         assert line not in body, (name, line)
@@ -296,19 +297,89 @@ def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it
     assert "ask_user" not in body
 
 
+#: The ticket's sections, as headings in the design's order, which Plan's draft holds and the tracker gets.
+TICKET_SECTIONS = ("Story", "Why this matters", "What happens today", "Scope", "Acceptance criteria", "How to test",
+                   "Definition of done", "Links")
+
+
 def test_start_work_drafts_the_whole_ticket_within_its_bound():
     body = prose("start-work")
-    in_order(body, "the whole ticket, not a short note", "the goal and who it is for", "why it matters",
-             "what happens today and what should happen", "in scope and out of scope",
-             "acceptance criteria as checks the work must pass", "how to test them",
-             "text that goes to the tracker", "text the next agents work from", "under 65,536 characters")
+    headings = ", ".join(TICKET_SECTIONS).lower()
+    in_order(body, f"the whole ticket, not a short note, under these headings in this order: {headings}.",
+             "story names the goal and who it is for", "what happens today also says what should happen",
+             "what is in scope and out of scope", "acceptance criteria are checks the work must pass",
+             "how to test says how to run them", "links lists the sources and any existing ticket",
+             "text that goes to the tracker", "text the next agents work from", "keep hand-off remarks out of it",
+             "under 65,536 characters")
+    # The step names the eight sections once, so no older list of what the ticket holds stays beside them.
+    assert "the goal and who it is for, why it matters" not in body
+
+
+def test_start_work_keeps_credential_shaped_text_out_of_the_draft_and_reads_the_refusal():
+    """Cowork refuses a draft that redaction changes, so Plan's skill says so where it sets the draft's bound, with a
+    How to test header line among its examples, and says the refusal's hint names the line to change."""
+    body = prose("start-work")
+    in_order(body, "2. ticket draft.", "under 65,536 characters", "leave credential-shaped name: value or name=value "
+             "text out of it", "token: …", "password=…", "authorization: bearer <token>", "even with a placeholder",
+             "cowork opens only a draft it can show in full", "name such a header or setting in words instead",
+             "draft_not_shown_in_full", "its hint names the first line to change", "3. sign-off.")
+
+
+def test_start_work_never_appends_its_draft_and_the_signed_draft_stands_as_the_ticket():
+    """Cowork adds Plan's draft to the description when the person signs off, so a draft Plan appended itself would
+    stand there twice after Sign off and stay after a Send back."""
+    body = prose("start-work")
+    in_order(body, "2. ticket draft.", "never append the draft to the description with work_item_note_append",
+             "cowork adds it when the person signs off", "append only what the person asks for in the chat",
+             "3. sign-off.")
+    in_order(body, "4. create the ticket.", "when ticket creation is unavailable, the signed-off draft that cowork "
+             "added to the description stands as the ticket")
+    assert "keep the draft in the work item's description" not in body
+
+
+def test_start_work_puts_its_hand_off_remarks_on_the_resume_card_not_in_the_draft():
+    body = prose("start-work")
+    in_order(body, "3. sign-off.", "resume_card_write", "save the resume card before submitting the draft, with your "
+             "hand-off remarks: what you checked and what remains", "keep those remarks out of the draft, which "
+             "becomes the ticket")
+    assert "include the hand-off facts in the draft" not in body
+
+
+def test_plans_report_is_its_draft_so_no_skill_asks_it_for_a_findings_page():
+    """The sign-off shows Plan's draft, and the window notes no missing report for it, so neither Plan's skill nor the
+    shared findings format asks Plan for a findings page beside the draft. Plan still replies to the user's notes on
+    its own findings page."""
+    body = prose("start-work")
+    assert "save a findings page" not in body
+    in_order(body, "1. draft.", "your ticket draft is your report, so it needs no findings page beside it",
+             "2. ticket draft.")
+    in_order(prose("findings-format"), "plan's report is its ticket draft", "plan writes a findings page only for its "
+             "replies to the user's notes")
 
 
 def test_no_skill_says_the_draft_is_saved_or_retained_before_the_sign_off():
     body = prose("start-work")
     for stale in ("saved draft", "draft retained", "retained on the work item", "on the item", "keep the draft on the work item"):
         assert stale not in body, stale
-    assert "adds nothing when they choose send back" in body
+    # The sentence names Send back once.
+    assert "when they choose send back, it adds nothing and offers a new plan attempt with their note." in body
+    assert body.count("when they choose send back") == 1
+
+
+def test_the_skills_readme_says_the_persons_sign_off_adds_plans_draft():
+    """Plan saves nothing: its sign-off carries the draft, and the person's Sign off adds it to the description."""
+    readme = " ".join((BUILTIN_SKILLS_DIR / "README.md").read_text(encoding="utf-8").split())
+    assert "Plan saves its draft" not in readme
+    assert ("Plan submits its draft with `step_done` and ends its turn. The person's Sign off adds the draft to the "
+            "work item's description and opens the next prompt") in readme
+
+
+def test_small_fix_drafts_the_whole_ticket_a_line_or_two_per_section():
+    """Plan drafts the whole ticket on every kind, so Small fix asks for each section in brief, not a short ticket."""
+    skill = packaged("small-fix")
+    assert "the whole ticket, a line or two per section" in prose("small-fix")
+    assert "the whole ticket, a line or two per section" in skill.description
+    assert "short ticket" not in prose("small-fix") and "short ticket" not in skill.description
 
 
 @pytest.mark.parametrize(("name", "what"), (
@@ -318,11 +389,17 @@ def test_no_skill_says_the_draft_is_saved_or_retained_before_the_sign_off():
 ))
 def test_build_debug_and_review_append_what_changed_before_their_sign_off(name, what):
     body = prose(name)
-    in_order(body, "before you open sign-off, append what changed to the work item's description",
-             "short heading of your own", what, "a few lines, not the diff", "sign-off operation",
-             'step_done(agent_step="sign_off", summary=...)')
-    # The launch frame names the tool, so no skill does.
-    assert "work_item_note_append" not in body and "note_append" not in body
+    # A Codex tab has no launch frame, so the skill names the tool. The agent appends once per attempt: it reads the
+    # description first, so a resumed agent that repeats its sign-off step adds no second section, and a redo after a
+    # Send back adds its own section below the earlier attempt's, which stays.
+    in_order(body, "before you open sign-off", "append what changed to the work item's description with "
+             "work_item_note_append", "short heading of your own", what, "a few lines, not the diff, once per "
+             "attempt", "read the description with work_item_get first", "skip the append when it already holds your "
+             "own section", "after a send back, the section an earlier attempt appended stays in the description",
+             "append your own below it", "sign-off operation", 'step_done(agent_step="sign_off", summary=...)')
+    # The resume card and the append share one sentence that opens the sign-off's preparations.
+    assert body.count("before you open sign-off") == 1
+    assert "before opening sign-off" not in body
 
 
 @pytest.mark.parametrize("kind", [kind for kind, roles in KINDS.items() if "start-work" in roles])

@@ -132,7 +132,8 @@ async def test_the_page_opens_the_next_agents_ask_once_and_names_the_ask_that_ho
         assert (again.status_code, again.json()) == (200, {"ask_id": ask_id})
         row, = _handoffs(db_uri, item_id)
         assert (row.ask_id, row.source, row.session_id, row.kind) == (ask_id, "window", first, "next_agent")
-        assert row.handoff == {"kind": "next", "flow_agent": "start_work", "report_written": False, "redo_of": None}
+        # Start work's signed draft is its report, so the card says a report was written.
+        assert row.handoff == {"kind": "next", "flow_agent": "start_work", "report_written": True, "redo_of": None}
         # Filled from the agent before it: Start work's signed draft, and the kind's picks.
         assert row.summary == "Answer the question in the ticket"
         assert row.proposal["flow_agent"] == "answer"

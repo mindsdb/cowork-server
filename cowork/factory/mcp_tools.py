@@ -8,9 +8,10 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
+from hashlib import sha256
 from io import StringIO
-from itertools import islice
-from typing import Literal, NamedTuple, get_args
+from itertools import accumulate, islice
+from typing import Any, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -37,13 +38,14 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
 from cowork.factory.handoffs import (
-    HandoffError, StepDoneInput, flow_agents, read_gate_decisions, read_sent_back_draft, step_done,
+    HandoffError, StepDoneInput, flow_agents, read_gate_decisions, read_sent_back_draft, read_signed_draft, step_done,
 )
 from cowork.factory.library import (
     LibraryError,
     append_to_work_item_note,
     get_agent_page,
     get_page,
+    get_page_version,
     get_project_page,
     outside_edit_in_own_folder,
     publish_pending_page,
@@ -88,7 +90,11 @@ from cowork.factory.session_rows import (
 )
 from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent
-from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes, send_key
+from cowork.factory.tray import (
+    TRAY_ASCII_TOKENS_PER_CHAR, TRAY_READ_CURSOR_MAX_CHARS, TRAY_READ_PART_TOKENS, estimated_tokens, read_send_notes,
+    send_key,
+)
+from cowork.factory.tray_message import tray_text
 from cowork.factory.work_item_contracts import (
     SUGGESTION_REASON_MAX_CHARS, Depth, WorkItem, WorkItemState, WorkItemSummary, WorkKind,
 )
@@ -113,9 +119,29 @@ class SessionGetInput(ToolInput):
     name: str | None = Field(default=None, min_length=1, description="An open agent's name in this project.")
 
 
+#: The longest cursor ``work_item_get`` takes: the note's version and a
+#: position in the text it sends in parts, each in base 36, and a check of the
+#: drafts the read sends, parted by underscores. Five base-36 digits count to
+#: 60,466,175, far past any version a note reaches and past any position, since
+#: a note holds at most 2 MiB and each draft 65,536 characters.
+WORK_ITEM_GET_CURSOR_MAX_CHARS = 16
+_BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+_WORK_ITEM_GET_CURSOR = re.compile(r"(0|[1-9a-z][0-9a-z]{0,4})_(0|[1-9a-z][0-9a-z]{0,4})_([0-9a-f]{4})")
+#: What a later part of a ``work_item_get`` read answers when a draft the read
+#: sends changed after its first part, as after a Send back or a Sign off.
+DRAFTS_CHANGED = (
+    "invalid_argument: A draft this read sends changed after its first part, so its parts would mix two drafts. "
+    "Read the work item again without a cursor."
+)
+
+
 class WorkItemGetInput(ToolInput):
     work_item_id: str = Field(
         min_length=1, description="The work item's ID, such as 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f.",
+    )
+    cursor: str | None = Field(
+        default=None, min_length=1, max_length=WORK_ITEM_GET_CURSOR_MAX_CHARS,
+        description="The next cursor of the previous answer, to read the rest of the description and its drafts.",
     )
 
 
@@ -248,7 +274,7 @@ class WorkItemNoteAppendInput(ToolInput):
     @classmethod
     def _readable_markdown(cls, value: str) -> str:
         if not value.strip() or "\x00" in value:
-            raise ValueError("The Markdown must contain text")
+            raise ValueError("The Markdown is blank or holds a NUL character")
         return value
 
 
@@ -514,31 +540,184 @@ def _work_item_propose(caller: Caller, args: ChangeProposalInput) -> WorkItemPro
     return WorkItemProposeResult(change_ask_id=ask_id)
 
 
+class _NoteRead(NamedTuple):
+    """A work item's note at the version one ``work_item_get`` read keeps for all its parts."""
+
+    version: int
+    markdown: str
+    #: Whether the agent reads this version's text as reference data (``_reads_as_reference_data``).
+    marked: bool
+
+
+class _GetCursor(NamedTuple):
+    """Where a later part of a ``work_item_get`` read starts: the note's version its first part read, or 0 for a work
+    item with no note, the position in the text the read sends in parts, and the check of the drafts it sends
+    (``_drafts_check``)."""
+
+    version: int
+    position: int
+    drafts: str
+
+
+def _base36(number: int) -> str:
+    digits = ""
+    while True:
+        number, digit = divmod(number, 36)
+        digits = _BASE36_DIGITS[digit] + digits
+        if not number:
+            return digits
+
+
+def _get_cursor(*, cursor: str | None) -> _GetCursor | None:
+    if cursor is None:
+        return None
+    matched = _WORK_ITEM_GET_CURSOR.fullmatch(cursor)
+    if matched is None:
+        raise ToolRefusal("invalid_argument")
+    return _GetCursor(version=int(matched[1], 36), position=int(matched[2], 36), drafts=matched[3])
+
+
+def _drafts_check(*, texts: Mapping[str, str]) -> str:
+    """Four hex digits of the drafts one ``work_item_get`` read sends, as it sends them, which its cursor carries. The
+    cursor pins the note by its version, but a draft is read again for each part, so a later part compares this
+    check, and a Send back or a Sign off between two parts refuses the read instead of mixing two drafts in it."""
+    drafts = [texts.get("sent_back_draft"), texts.get("signed_draft")]
+    return sha256(json.dumps(drafts).encode()).hexdigest()[:4]
+
+
+def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> _NoteRead | None:
+    """The item's note at its head, or at ``version`` for a later part of a read, so every part of one read holds
+    the same version's text even after an append. None for an item with no note."""
+    scope = caller.scope
+    if item.notes_page_id is None:
+        if version not in (None, 0):
+            raise ToolRefusal("invalid_argument")
+        return None
+    page = get_page(
+        db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id, page_id=item.notes_page_id,
+    )
+    markdown = page.body_markdown
+    if version is None:
+        version = page.version
+    elif version != page.version:
+        try:
+            markdown = get_page_version(
+                db_uri=scope.db_uri, owner_user_id=scope.user_id, page_id=page.page_id, version=version,
+            ).body_markdown
+        except LibraryError:
+            raise ToolRefusal("invalid_argument") from None
+    return _NoteRead(
+        version=version, markdown=markdown,
+        marked=_reads_as_reference_data(db_uri=scope.db_uri, page=page, version=version),
+    )
+
+
+def _without_hidden_text(value: Any) -> Any:
+    """``value`` with each string in it as ``tray_text`` hands text to an agent, so that an answer that holds it can
+    go out with no ASCII escapes."""
+    if isinstance(value, str):
+        return tray_text(text=value)
+    if isinstance(value, dict):
+        return {key: _without_hidden_text(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_hidden_text(item) for item in value]
+    return value
+
+
+def _shares(*, texts: Mapping[str, str], start: int, end: int) -> dict[str, str]:
+    """For each of ``texts`` that the span from ``start`` to ``end`` of their joined characters reaches, its
+    characters in that span."""
+    shares = {}
+    offset = 0
+    for field, text in texts.items():
+        low, high = max(start, offset), min(end, offset + len(text))
+        if low < high:
+            shares[field] = text[low - offset:high - offset]
+        offset += len(text)
+    return shares
+
+
+def _fits(*, answer: dict) -> bool:
+    """Whether ``answer``, as ``Tool.answer`` sends it with no ASCII escapes, fits one part's budget."""
+    return estimated_tokens(text=json.dumps(answer, ensure_ascii=False)) <= TRAY_READ_PART_TOKENS
+
+
+def _part_end(*, texts: Mapping[str, str], start: int, answer: Callable[[int], dict]) -> int:
+    """Where the part of the joined ``texts`` that starts at ``start`` ends: all of them when the answer with every
+    character left fits, else the furthest end whose answer fits, moved back to the end of the last line or text that
+    ends in the part's second half, so no part is less than half full. A part holds at least one character, so every
+    read ends, and the first one can pass the budget when the work item's other fields fill it."""
+    joined = "".join(texts.values())
+    # Each character costs at least an ASCII character's tokens, so no part holds more characters than this.
+    most = int(TRAY_READ_PART_TOKENS / TRAY_ASCII_TOKENS_PER_CHAR)
+    if start == len(joined) or (len(joined) - start <= most and _fits(answer=answer(len(joined)))):
+        return len(joined)
+    lower, upper = start + 1, min(len(joined), start + most)
+    while lower < upper:
+        middle = (lower + upper + 1) // 2
+        if _fits(answer=answer(middle)):
+            lower = middle
+        else:
+            upper = middle - 1
+    text_ends = accumulate(len(text) for text in texts.values())
+    clean = max([joined.rfind("\n", start, lower) + 1, *(end for end in text_ends if start < end <= lower)])
+    return clean if clean > start + (lower - start) // 2 else lower
+
+
 def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
+    scope = caller.scope
     item = _agent_work_item(caller=caller, work_item_id=args.work_item_id)
-    note = None
-    if item.notes_page_id is not None:
-        page = get_page(
-            db_uri=caller.scope.db_uri, owner_user_id=caller.scope.user_id,
-            project_id=caller.scope.project_id, page_id=item.notes_page_id,
-        )
-        note = {"version": page.version, "markdown": page.body_markdown}
-        if _reads_as_reference_data(db_uri=caller.scope.db_uri, page=page):
-            note = {**UNTRUSTED_REFERENCE, **note}
-    decisions = read_gate_decisions(db_uri=caller.scope.db_uri, item=item, session_id=caller.session_id)
+    cursor = _get_cursor(cursor=args.cursor)
+    note = _note_read(caller=caller, item=item, version=None if cursor is None else cursor.version)
     # A draft the person sent back, or never answered before its agent ended, is in no page, so the Start work agent
     # that runs after it reads it here.
-    sent_back = (read_sent_back_draft(db_uri=caller.scope.db_uri, item=item)
-                 if caller.scope.flow_agent == "start_work" else None)
-    suggestion = read_suggestion(db_uri=caller.scope.db_uri, item=item)
+    sent_back = read_sent_back_draft(db_uri=scope.db_uri, item=item) if scope.flow_agent == "start_work" else None
+    # The person's Sign off is their word on the draft it added, so beside a description that reads as reference
+    # data the agent reads that draft unmarked.
+    signed = read_signed_draft(db_uri=scope.db_uri, item=item) if note is not None and note.marked else None
+    # The text that can pass one answer's budget comes in parts, in the order the agent joins them.
+    texts = {field: tray_text(text=text) for field, text in (
+        ("note", None if note is None else note.markdown),
+        ("sent_back_draft", None if sent_back is None else sent_back.draft),
+        ("signed_draft", None if signed is None else signed.draft),
+    ) if text is not None}
+    total = sum(len(text) for text in texts.values())
+    version = 0 if note is None else note.version
+    drafts = _drafts_check(texts=texts)
+    start = 0 if cursor is None else cursor.position
+    if cursor is not None and cursor.drafts != drafts:
+        raise ToolRefusal(DRAFTS_CHANGED)
+    if cursor is not None and start >= total:
+        raise ToolRefusal("invalid_argument")
+
+    def carried(field: str, share: str) -> dict:
+        if field == "note":
+            assert note is not None
+            return {**(UNTRUSTED_REFERENCE if note.marked else {}), "version": version, "markdown": share}
+        return {"draft": share}
+
+    def following(end: int) -> str | None:
+        return f"{_base36(version)}_{_base36(end)}_{drafts}" if end < total else None
+
+    if cursor is not None:
+        def answer(end: int) -> dict:
+            shares = _shares(texts=texts, start=start, end=end)
+            return {
+                "work_item_id": item.id, "next": following(end),
+                **{field: carried(field, share) for field, share in shares.items()},
+            }
+        return answer(_part_end(texts=texts, start=start, answer=answer))
+
+    decisions = read_gate_decisions(db_uri=scope.db_uri, item=item, session_id=caller.session_id)
+    suggestion = read_suggestion(db_uri=scope.db_uri, item=item)
     # The coordinator compares its suggestion with each kind's row and picks its model from the menu, which no other
     # agent needs.
     picks = {}
-    if caller.scope.flow_agent == "coordinator":
-        rows = read_kind_rows(db_uri=caller.scope.db_uri, owner=item.owner_user_id, project_id=item.project_id)
-        menu = model_menu(db_uri=caller.scope.db_uri, owner=item.owner_user_id)
+    if scope.flow_agent == "coordinator":
+        rows = read_kind_rows(db_uri=scope.db_uri, owner=item.owner_user_id, project_id=item.project_id)
+        menu = model_menu(db_uri=scope.db_uri, owner=item.owner_user_id)
         picks = {"kind_rows": [row.model_dump(mode="json") for row in rows], "model_menu": menu.ids if menu else None}
-    return {
+    before = _without_hidden_text({
         "gates": {agent: "ask_me" for agent in flow_agents(item.work_kind)},
         **decisions,
         **item.model_dump(mode="json", include={
@@ -549,12 +728,37 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
             repo.model_dump(include={"resource_id", "repo", "base_branch"}) for repo in item.repositories
         ],
         "prs": [pr.model_dump(include={"repo", "number", "state", "ci", "merge_after"}) for pr in item.prs],
-        "note": note,
-        **({"sent_back_draft": sent_back.model_dump(mode="json")} if sent_back is not None else {}),
+    })
+    after = _without_hidden_text({
         # The coordinator's own suggestion, whatever "Suggest each agent's picks" says.
         "suggestion": suggestion.model_dump(mode="json") if suggestion is not None else None,
         **picks,
-    }
+    })
+    sent_with = None if sent_back is None or sent_back.note is None else tray_text(text=sent_back.note)
+
+    def first(end: int) -> dict:
+        shares = _shares(texts=texts, start=0, end=end)
+        fields = {field: carried(field, shares.get(field, "")) for field in texts}
+        return {
+            **before,
+            "note": fields.get("note"),
+            **({"sent_back_draft": {**fields["sent_back_draft"], "note": sent_with}} if sent_back is not None else {}),
+            **({"signed_draft": fields["signed_draft"]} if signed is not None else {}),
+            **after,
+            "next": following(end),
+        }
+
+    return first(_part_end(texts=texts, start=0, answer=first))
+
+
+def _record_denial(caller: Caller, *, route: str, reason: str) -> None:
+    """Record the caller's refused write of a page or a work item that isn't its own as ``security.denied``."""
+    scope = caller.scope
+    append_event(db_uri=scope.db_uri, event=SecurityDenied(
+        user_id=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
+        work_item_id=scope.work_item_id, harness=scope.harness, source="mcp",
+        data=SecurityDeniedData(route=route, reason=reason),
+    ))
 
 
 def _library_write(caller: Caller, args: LibraryWriteInput) -> dict:
@@ -568,11 +772,7 @@ def _library_write(caller: Caller, args: LibraryWriteInput) -> dict:
         )
     except LibraryError as error:
         if error.code == "not_your_page":
-            append_event(db_uri=scope.db_uri, event=SecurityDenied(
-                user_id=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
-                work_item_id=scope.work_item_id, harness=scope.harness, source="mcp",
-                data=SecurityDeniedData(route="library_write", reason=error.code),
-            ))
+            _record_denial(caller, route="library_write", reason=error.code)
         raise
     return saved.model_dump(mode="json")
 
@@ -588,7 +788,13 @@ def _resume_card_write(caller: Caller, args: ResumeCardWriteInput) -> ResumeCard
 
 def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> WorkItemNoteAppendResult:
     scope = caller.scope
-    allowed = _agent_work_item(caller=caller, work_item_id=args.work_item_id)
+    try:
+        allowed = _agent_work_item(caller=caller, work_item_id=args.work_item_id)
+    except ToolRefusal as refusal:
+        # An append to a description that isn't the caller's is refused as library_write's save of a page that isn't
+        # its own is. A to-do's refusal below is no such attempt: the coordinator reaches it by a mistake.
+        _record_denial(caller, route="work_item_note_append", reason=str(refusal))
+        raise
     # One write holds the read of the head and the save, so two appends at once both land, each as its own version.
     with write_transaction(db_uri=scope.db_uri) as session:
         try:
@@ -657,11 +863,13 @@ def _library_read(caller: Caller, args: LibraryReadInput) -> dict:
             markdown = "\n".join(f"{n}: {line.removesuffix('\n')}" for n, line in enumerate(lines, first))
     read = {"page_id": page.page_id, "version": page.version, "title": page.title, "markdown": markdown}
     # The user's source material reaches the agent marked as data, on every kind of address.
-    return {**UNTRUSTED_REFERENCE, **read} if _reads_as_reference_data(db_uri=scope.db_uri, page=page) else read
+    marked = _reads_as_reference_data(db_uri=scope.db_uri, page=page, version=page.version)
+    return {**UNTRUSTED_REFERENCE, **read} if marked else read
 
 
-def _reads_as_reference_data(*, db_uri: str, page: PageDetail) -> bool:
-    """Whether an agent reads ``page``'s text as reference data: the user's
+def _reads_as_reference_data(*, db_uri: str, page: PageDetail, version: int) -> bool:
+    """Whether an agent reads the text of ``version`` of ``page`` as
+    reference data: the user's
     source material, and any page whose text a writer of the project's own
     Library folder may have written, a teammate's commit or a sync among
     them. That is a page a listing made from a file there, such as a
@@ -674,7 +882,7 @@ def _reads_as_reference_data(*, db_uri: str, page: PageDetail) -> bool:
     since every version Cowork writes on its own carries the text below it
     forward: an agent's save, and an Inbox answer written under its item."""
     return page.kind == "source" or page.file_origin == "folder" or outside_edit_in_own_folder(
-        db_uri=db_uri, page_id=page.page_id, version=page.version,
+        db_uri=db_uri, page_id=page.page_id, version=version,
     )
 
 
@@ -920,13 +1128,22 @@ WORK_ITEM_PROPOSE = Tool(
     handler=_work_item_propose,
     explains_invalid_arguments=True,
 )
+_DESCRIPTION_GUIDANCE = (
+    "Put text you copied from a page, an issue, a comment or a file in a block quote and name its source."
+    " The description holds the person's request, the ticket they signed off and agents' notes."
+    " An agent's note is never the person's word or approval."
+)
 WORK_ITEM_GET = Tool(
     name="work_item_get",
     description=(
-        "Read your work item, or a work item in the project you coordinate. When the person sent the Plan agent's"
+        "Read your work item, or a work item in the project you coordinate. Its note is the description."
+        f" {_DESCRIPTION_GUIDANCE} When the person sent the Plan agent's"
         " draft back, or an earlier Plan agent ended while its draft waited for their answer, the Plan agent also gets"
-        " sent_back_draft: that draft, whole, and the note the person sent it back with, which is null for a draft"
-        " they never answered. suggestion is the coordinator's newest work_item_suggest for it, or null. The"
+        " sent_back_draft: that draft, and the note the person sent it back with, which is null for a draft"
+        " they never answered. When the note reads as reference data, signed_draft holds the ticket the person signed"
+        " off last, which is their word. A long note or draft comes in parts: while next is not null, call again with"
+        " cursor set to next, and join the parts of note's markdown and of each draft in order."
+        " suggestion is the coordinator's newest work_item_suggest for it, or null. The"
         " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
         " box opens its first agent on, where a null model or effort is the harness's own, and"
         " model_menu: the ids of the models work_item_suggest takes, or null while Cowork doesn't know them yet."
@@ -935,6 +1152,10 @@ WORK_ITEM_GET = Tool(
     allowed_agents=frozenset(get_args(FlowAgent)),
     annotations={"readOnlyHint": True},
     handler=_work_item_get,
+    # _work_item_get passes every text it returns through tray_text, which
+    # drops the characters that can hide words, and budgets each part on the
+    # text as this sends it.
+    ensure_ascii=False,
 )
 
 
@@ -1024,16 +1245,21 @@ WORK_ITEM_NOTE_APPEND = Tool(
     name="work_item_note_append",
     description=(
         "Add Markdown to the end of your work item's description, or of a work item's in the project you"
-        " coordinate: your conclusions and evidence as you reach them. Each call saves one new version that keeps"
+        " coordinate: a few lines of what changed, once, before your sign-off. The Plan agent never appends its"
+        " draft, because Cowork adds it when the person signs off, and it appends only what the person asks for in"
+        " the chat."
+        f" {_DESCRIPTION_GUIDANCE} Each call saves one new version that keeps"
         " everything the description held, so it takes no base_version, and appends made at the same time all land."
-        " Returns the description's new version; read it back with work_item_get. A to-do refuses the append with"
-        " not_your_work_item: the person alone keeps a to-do's note."
+        " Returns the description's new version; read it back with work_item_get. If a call returns neither a version"
+        " nor a refusal code, as when it times out, read the description with work_item_get before you append the"
+        " same text again. A to-do refuses the append with not_your_work_item: the person alone keeps a to-do's note."
     ),
     input_model=WorkItemNoteAppendInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=_work_item_note_append,
     needs_factory_context=True,
+    explains_invalid_arguments=True,
 )
 
 WORK_ITEM_SUGGEST = Tool(

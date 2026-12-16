@@ -381,9 +381,9 @@ async def test_text_hidden_in_a_run_of_joiners_never_reaches_the_agent(*, mcp_ca
 
 
 async def test_every_other_tool_keeps_its_ascii_escapes(*, mcp_caller):
-    """Only tray_read sends text outside ASCII as itself. library_read sends
-    a page's CJK and its variation selectors as escapes."""
-    assert {tool.name for tool in mcp_tools.TOOLS.values() if not tool.ensure_ascii} == {"tray_read"}
+    """Only tray_read and work_item_get send Unicode directly in their bounded parts.
+    library_read still sends a page's CJK and its variation selectors as escapes."""
+    assert {tool.name for tool in mcp_tools.TOOLS.values() if not tool.ensure_ascii} == {"tray_read", "work_item_get"}
     scope, _, client = mcp_caller
     token = _recipient_token(scope=scope)
     page = write(db_uri=scope.db_uri, session_id=RECIPIENT, owner=scope.user_id, project=scope.project_id,

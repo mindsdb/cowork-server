@@ -135,8 +135,8 @@ async def test_one_start_with_no_kind_starts_one_start_work_that_picks_the_kind(
     short_id = short_work_item_id(work_item_id=receipt["id"])
     assert launch.json()["start_line"] == (
         f"Plan on work item {short_id}. Read it with work_item_get for {receipt['id']}, load your Factory skills "
-        "start-work (in Claude Code, cowork-factory:start-work) and follow them. Then save your findings with "
-        "library_write. Pick its kind of work and send it as work_kind with your sign-off."
+        "start-work (in Claude Code, cowork-factory:start-work) and follow them. Then prepare the ticket draft. "
+        "Pick its kind of work and send it as work_kind with your sign-off."
         f"{start_box.APPROVAL_LINE['small_fix']}"
     )
     assert [skill["name"] for skill in launch.json()["plugin_skills"]] == ["start-work", "findings-format"]
@@ -174,8 +174,8 @@ async def test_a_start_with_no_kind_on_codex_mindshub_starts_start_work_alone(ap
     short_id = short_work_item_id(work_item_id=receipt["id"])
     line = (
         f"Plan on work item {short_id}. Read it with work_item_get for {receipt['id']}, load your Factory skills "
-        "start-work (in Claude Code, cowork-factory:start-work) and follow them. Then save your findings with "
-        "library_write. Pick its kind of work and send it as work_kind with your sign-off."
+        "start-work (in Claude Code, cowork-factory:start-work) and follow them. Then prepare the ticket draft. "
+        "Pick its kind of work and send it as work_kind with your sign-off."
         f"{start_box.APPROVAL_LINE['small_fix']}"
     )
     assert recovered.status_code == 200, recovered.text

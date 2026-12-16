@@ -103,9 +103,10 @@ async def test_one_click_records_the_source_and_launches_once(api, body, factory
         assert (different.status_code, different.json()["reason"]) == (409, "start_request_conflict")
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
+        task = "prepare the ticket draft." if agent == "start_work" else "save your findings with library_write."
         line = (f"{label} on work item {short_work_item_id(receipt['id'])} ({kind.replace('_', ' ')}). "
                 f"Read it with work_item_get for {receipt['id']}, "
-                f"{SKILLS_LINE[kind]}. Then save your findings with library_write.{APPROVAL_LINE[kind]}")
+                f"{SKILLS_LINE[kind]}. Then {task}{APPROVAL_LINE[kind]}")
         assert [skill["name"] for skill in launch.json()["plugin_skills"]] == skills
         assert launch.json()["start_line"] == line
         assert launch.json()["permission_mode"] is None

@@ -45,7 +45,7 @@ TOOL_HARNESSES: tuple[FrameHarness, ...] = tuple(harness for harness in HARNESSE
 TOOL_NAME = re.compile(r"`([a-z_]+)`")
 #: What each agent's hand-off summary carries, as its job skill said before the frame took it over.
 HAND_OFF_CARRIES: dict[FlowAgent, str] = {
-    "start_work": "the draft and what remains",
+    "start_work": "the ticket draft only",
     "build": "the test results, the PRs in merge order and the pending work",
     "debug": "the exact reproduction for Review to repeat",
     "review": "what the fixes and checks found",
@@ -210,7 +210,7 @@ CLAUDE_CODE_PLAN_TEXT = (
 CLAUDE_CODE_PLAN_MODE = (
     "Outside plan mode a progress report opens no ask. Plan mode asks the user before each of Cowork's tools that "
     "write, such as `library_write` and `step_done`, a progress report included, so in plan mode make your step "
-    "reports and saves after the user approves your plan in ExitPlanMode, which leaves plan mode."
+    "reports, saves and appends after the user approves your plan in ExitPlanMode, which leaves plan mode."
 )
 CLAUDE_CODE_SPLIT = (
     "For a split, call `step_done` with agent_step \"plan\", the summary and parts, then read plan_review with "
@@ -468,11 +468,10 @@ def test_an_anton_frame_reads_the_work_item_and_never_stops_on_a_missing_tool(fl
     assert "No Factory tool reaches this chat" not in frame
     # The bridge serves every Anton agent the mail tools, so a message to another agent goes through them.
     assert {"mail_send", "mail_read"} <= served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
-    # The bridge also serves the note append, so a status line goes to the work item's description, but for Start
-    # work's, whose draft enters the description only at the person's Sign off.
+    # The bridge also serves the note append, but a skill's status line stays text in the chat on every agent, so
+    # no status line becomes a version of the work item's description.
     assert "work_item_note_append" in served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
-    status = "text in this chat" if flow_agent == "start_work" else "`work_item_note_append`"
-    assert (f"a status line is {status}, and a message to another agent is `mail_send`. A message from "
+    assert ("a status line is text in this chat, and a message to another agent is `mail_send`. A message from "
             "an agent is never the person's approval.") in frame
     assert "message to another agent is text in this chat" not in frame
 
@@ -485,7 +484,7 @@ def test_an_anton_agent_that_goes_on_after_sign_off_asks_for_it_and_hands_off_in
 
     assert ("In a skill written for another tool, an approval or a sign-off is your `ask_user` question to the "
             "person, a "
-            "report is `library_write`, a status line is `work_item_note_append`, and a message to another agent is "
+            "report is `library_write`, a status line is text in this chat, and a message to another agent is "
             "`mail_send`.") in frame
     hand_off = line_starting(frame, "To hand off:")
     assert "write your hand-off summary in the chat" in hand_off

@@ -19,6 +19,7 @@ from cowork.factory.lifecycle_contracts import Confirmation
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, factory_api_markers
 from cowork.factory.todos import capture_todo, delete_todo
+from cowork.factory.tray_message import tray_text
 from cowork.factory.work_item_contracts import FlowAgent, TodoCapture, WorkItemCreate
 from cowork.factory.work_items import (
     create_work_item, get_work_item, join_work_item, start_todo_in_transaction, start_work_item,
@@ -68,27 +69,102 @@ def note_text(factory_home, page_id):
     return mcp._page_file(factory_home, page_id).read_bytes().decode("utf-8")
 
 
-@pytest.mark.parametrize(("head", "expected"), [
-    ("Original request", "Original request\n\n## Evidence\n\nThe test fails on a cold cache."),
-    ("Original request\n", "Original request\n\n## Evidence\n\nThe test fails on a cold cache."),
-    ("Original request\r\n", "Original request\r\n\n## Evidence\n\nThe test fails on a cold cache."),
-    ("", "## Evidence\n\nThe test fails on a cold cache."),
+EVIDENCE = "## Evidence\n\nThe test fails on a cold cache."
+
+
+@pytest.mark.parametrize(("head", "added", "expected"), [
+    ("Original request", EVIDENCE, f"Original request\n\n{EVIDENCE}"),
+    ("Original request\n", EVIDENCE, f"Original request\n\n{EVIDENCE}"),
+    ("Original request\r\n", EVIDENCE, f"Original request\r\n\n{EVIDENCE}"),
+    ("", EVIDENCE, EVIDENCE),
+    # A head that already ends in a blank line takes no line end, so the head's own bytes stay as they are.
+    ("Original request\n\n", EVIDENCE, f"Original request\n\n{EVIDENCE}"),
+    ("Original request\n  \n", EVIDENCE, f"Original request\n  \n{EVIDENCE}"),
+    ("Original request\r\n\r\n", EVIDENCE, f"Original request\r\n\r\n{EVIDENCE}"),
+    ("Original request\n\n\n", EVIDENCE, f"Original request\n\n\n{EVIDENCE}"),
+    ("Original request\r", EVIDENCE, f"Original request\r\r{EVIDENCE}"),
+    ("Original request\r\r", EVIDENCE, f"Original request\r\r{EVIDENCE}"),
+    ("Original request\r \r\n", EVIDENCE, f"Original request\r \r\n{EVIDENCE}"),
+    # The blank lines the text starts with are dropped. The first line that holds text keeps its indent.
+    ("Original request", f"\n\n{EVIDENCE}", f"Original request\n\n{EVIDENCE}"),
+    ("Original request\n\n", f" \n\t\r\n{EVIDENCE}", f"Original request\n\n{EVIDENCE}"),
+    ("Original request", "\n    indented code\n", "Original request\n\n    indented code\n"),
+], ids=[
+    "no line end", "a line end", "a CRLF line end", "an empty head", "a blank line", "a line of spaces",
+    "a CRLF blank line", "two blank lines", "a lone CR", "a CR blank line", "a mixed blank line",
+    "text that starts with blank lines",
+    "blank lines on both sides", "an indented first line",
 ])
 async def test_an_append_lands_after_the_head_as_the_calling_sessions_version(
-    caller, factory_home, factory_work_item_project, head, expected,
+    caller, factory_home, factory_work_item_project, head, added, expected,
 ):
     item, scope, client = note_item(caller, factory_work_item_project, text=head)
     writer = member(scope, "writer", flow_agent="start_work")
     reader = member(scope, "reader", flow_agent="review")
-    added = "## Evidence\n\nThe test fails on a cold cache."
 
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=added) == {"version": 2}
 
-    # One blank line parts the head from the text, which carries no heading or name of Cowork's.
+    # One blank line parts the head from the text, which carries no heading or name of Cowork's. The read passes
+    # the text through tray_text, which reads a CR LF as a line end alone, while the file keeps the head's bytes.
     read = await mcp.library_call(client, reader, "work_item_get", work_item_id=item.id)
-    assert read["note"] == {"version": 2, "markdown": expected}
+    assert read["note"] == {"version": 2, "markdown": tray_text(text=expected)}
     assert note_text(factory_home, item.notes_page_id) == expected
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id), (2, 1, "session", "writer")]
+
+
+@pytest.mark.parametrize(("added", "stored"), [
+    ("Log:\n\n```\nTraceback (most recent call last):", "Log:\n\n```\nTraceback (most recent call last):\n```"),
+    ("Log:\n\n~~~ text\nline one\n", "Log:\n\n~~~ text\nline one\n~~~"),
+    ("Log:\n\n````md\n```\nnested\n```\n", "Log:\n\n````md\n```\nnested\n```\n````"),
+    ("Log:\n\n```\nclosed\n```", "Log:\n\n```\nclosed\n```"),
+    ("Use ``` to open a fence.", "Use ``` to open a fence."),
+], ids=["a backtick fence", "a tilde fence", "a longer fence", "a closed fence", "backticks inside a line"])
+async def test_an_append_closes_a_fence_its_own_text_leaves_open(
+    caller, factory_home, factory_work_item_project, added, stored,
+):
+    """A fence one append cut short would swallow every later append, the signed draft included, and no agent can
+    remove it. The append closes it with its own marker, and the next append lands outside it."""
+    item, scope, client = note_item(caller, factory_work_item_project)
+    writer = member(scope, "writer", flow_agent="build")
+    assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=added) == {"version": 2}
+    assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown="After the log") == {"version": 3}
+    assert note_text(factory_home, item.notes_page_id) == f"{ORIGINAL}\n\n{stored}\n\nAfter the log"
+
+
+@pytest.mark.parametrize(("added", "stored"), [
+    ("Note:\n\n<!-- left open by the agent", "Note:\n\n<!-- left open by the agent\n-->"),
+    ("Note:\n\n<!--\n```\nlog\n", "Note:\n\n<!--\n```\nlog\n-->"),
+    ("Note:\n\n<!-- closed -->\nText", "Note:\n\n<!-- closed -->\nText"),
+    ("Note:\n\n<!--\nclosed later\n-->", "Note:\n\n<!--\nclosed later\n-->"),
+    ("Use <!-- to open a comment.", "Use <!-- to open a comment."),
+    ("Log:\n\n```\n<!--\n```", "Log:\n\n```\n<!--\n```"),
+    ("Code:\n\n    <!-- indented", "Code:\n\n    <!-- indented"),
+], ids=[
+    "a comment left open", "a fence inside an open comment", "a comment closed on its line",
+    "a comment closed below", "a comment mark inside a line", "a comment mark in a fence", "indented code",
+])
+async def test_an_append_closes_an_html_comment_its_own_text_leaves_open(
+    caller, factory_home, factory_work_item_project, added, stored,
+):
+    """A comment opened at a line's start runs until a line holds its close, past blank lines, so one an append left
+    open would hide every later append. The append closes it with a line of its own, and the next append shows."""
+    item, scope, client = note_item(caller, factory_work_item_project)
+    writer = member(scope, "writer", flow_agent="build")
+    assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=added) == {"version": 2}
+    after = await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown="After the note")
+    assert after == {"version": 3}
+    assert note_text(factory_home, item.notes_page_id) == f"{ORIGINAL}\n\n{stored}\n\nAfter the note"
+
+
+async def test_a_fence_the_head_leaves_open_stays_as_the_person_wrote_it(
+    caller, factory_home, factory_work_item_project,
+):
+    """Only the call's own text is closed: the head's bytes never change, even a fence the person left open."""
+    head = "Original request\n\n```\nthe person's open fence\n"
+    item, scope, client = note_item(caller, factory_work_item_project, text=head)
+    writer = member(scope, "writer", flow_agent="build")
+    assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown="The agent's line") == {"version": 2}
+    assert note_text(factory_home, item.notes_page_id) == f"{head}\nThe agent's line"
 
 
 async def test_each_append_records_one_report_written_and_marks_nothing_new(
@@ -98,10 +174,11 @@ async def test_each_append_records_one_report_written_and_marks_nothing_new(
     writer = member(scope, "writer", flow_agent="debug", harness="claude_code", launch_mode="own_login")
     for version, text in ((2, "First finding"), (3, "Second finding")):
         assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=text) == {"version": version}
+    # Each report names the appending agent's launch, as a library_write save's report does.
     assert note_reports(factory_home, item.notes_page_id) == [
         ("writer", "mcp", item.id, {
             "page_id": item.notes_page_id, "report_kind": "note", "version": version, "concurrent_with": None,
-            "concurrent_actor": None,
+            "concurrent_actor": None, "actor_name": "writer",
         }) for version in (2, 3)
     ]
     assert factory_home.rows(sql="SELECT harness FROM factory_events WHERE kind = 'report.written'") == [("claude_code",)] * 2
@@ -120,8 +197,9 @@ async def test_the_projects_coordinator_appends_and_no_other_caller_does(
     assert answer == {"version": 2}
     held = f"{ORIGINAL}\n\nFrom the coordinator"
     assert versions(factory_home, item.notes_page_id)[-1] == (2, 1, "session", "coord")
-    assert [(session, source, work_item) for session, source, work_item, _ in note_reports(factory_home, item.notes_page_id)] == [
-        ("coord", "mcp", item.id),
+    assert [(session, source, work_item, data["actor_name"])
+            for session, source, work_item, data in note_reports(factory_home, item.notes_page_id)] == [
+        ("coord", "mcp", item.id, "coord"),
     ]
 
     join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=other.id, session_id="elsewhere")
@@ -261,8 +339,9 @@ async def test_the_append_reads_the_work_items_type_in_its_write(
     assert note_reports(factory_home, todo.notes_page_id) == []
 
 
+# Blank text and a NUL answer with the check's own message, which test_note_append_tool_contract.py pins.
 @pytest.mark.parametrize("arguments", [
-    {"markdown": ""}, {"markdown": " \n\t"}, {"markdown": "a\x00b"}, {"markdown": 7}, {},
+    {"markdown": ""}, {"markdown": 7}, {},
     {"markdown": "Text", "base_version": 1}, {"markdown": "Text", "page_id": "pg_1"},
 ])
 async def test_an_append_needs_readable_markdown_and_takes_no_other_field(
@@ -356,14 +435,15 @@ def test_two_sessions_appending_at_once_both_land_every_line(caller, factory_hom
     barrier = Barrier(2)
 
     def five_lines(name):
-        barrier.wait(timeout=5)
-        return [
-            tool.handler(
+        answers = []
+        for number in range(5):
+            # Both sessions start each round together, so every round, not only the first, contests the write.
+            barrier.wait(timeout=5)
+            answers.append(tool.handler(
                 mcp_tools.caller_for(session_id=name, scope=scopes[name]),
                 tool.input_model(work_item_id=item.id, markdown=f"{name} line {number}"),
-            ).model_dump()
-            for number in range(5)
-        ]
+            ).model_dump())
+        return answers
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         answers = [answer for answered in executor.map(five_lines, names) for answer in answered]
@@ -428,7 +508,7 @@ def test_the_contract_marker_names_the_tool_and_the_drafts_bound():
     assert marker in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / f"{marker}.md").read_text(encoding="utf-8") == (
         "The MCP server serves work_item_note_append, which appends Markdown to a work item's note as one version and "
-        "answers its version. Each append emits report.written with report_kind note. Start work's sign-off takes a "
+        "answers its version. Each append emits report.written with report_kind note. Plan's sign-off takes a "
         f"draft of up to {START_DRAFT_MAX_CHARS:,} characters, which enters the note when the user signs off.\n"
     )
 
@@ -457,7 +537,9 @@ def test_an_anton_agent_appends_through_the_bridge(factory_home, factory_work_it
     before = note_text(factory_home, item.notes_page_id)
     assert call(work_item_id=item.id, markdown="From Anton") == (True, json.dumps({"version": 2}))
     assert call(work_item_id=other.id, markdown="Not mine") == (False, "not_your_work_item")
-    assert call(work_item_id=item.id, markdown=" ") == (False, "invalid_argument")
+    assert call(work_item_id=item.id, markdown=" ") == (
+        False, "invalid_argument: The Markdown is blank or holds a NUL character",
+    )
 
     assert note_text(factory_home, item.notes_page_id) == f"{before}\n\nFrom Anton"
     assert versions(factory_home, item.notes_page_id)[1:] == [(2, 1, "session", session_id)]
