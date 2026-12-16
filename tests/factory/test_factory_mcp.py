@@ -489,6 +489,64 @@ async def test_session_get_returns_the_writers_latest_findings_only(caller):
     assert (await session_get(client, peer, name="build-1"))["latest_findings_page_id"] == first["page_id"]
 
 
+async def test_current_coordinator_reads_the_findings_named_by_session_get(caller):
+    scope, writer, client = caller
+    coordinator = agent_token(scope, "coord", flow_agent="coordinator", work_item_id=None)
+    earlier = await library_call(client, writer, "library_write", kind="findings", title="Earlier", markdown="first")
+    report = {"kind": "findings", "title": "Hand-off", "markdown": "The reviewer still needs the fixture."}
+    latest = await library_call(client, writer, "library_write", **report)
+    page_id = (await session_get(client, coordinator, name="build-1"))["latest_findings_page_id"]
+    assert page_id == latest["page_id"]
+    assert await library_call(client, coordinator, "library_read", address=page_id) == {
+        "page_id": page_id, "version": 1, "title": report["title"], "markdown": report["markdown"],
+    }
+    prior = await library_call(client, coordinator, "library_read", address=f"library:{earlier['page_id']}")
+    assert prior["markdown"] == "first"
+    for kind in ("plan", "architecture", "security"):
+        page = await library_call(client, writer, "library_write", kind=kind, title=kind, markdown="working notes")
+        assert await library_call(client, coordinator, "library_read", address=page["page_id"]) == "not_found", kind
+    assert await library_call(client, coordinator, "library_write", **report, page_id=page_id, base_version=1) == "not_your_page"
+    library.trash_page(db_uri=scope.db_uri, owner_user_id=scope.user_id, page_id=page_id)
+    assert await library_call(client, coordinator, "library_read", address=page_id) == "not_found"
+
+
+async def test_earlier_and_foreign_coordinators_and_work_item_peer_cannot_read_findings(caller, factory_work_item_project):
+    scope, _, client = caller
+    scope = replace(scope, project_id=factory_work_item_project)
+    item = create_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
+                            item=WorkItemCreate(title="Check the fixture"))
+    scope = replace(scope, work_item_id=item.id)
+    writer = agent_token(scope, "writer")
+    peer = agent_token(scope, "reviewer", flow_agent="review")
+    for session_id in ("writer", "reviewer"):
+        join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id, session_id=session_id)
+    saved = await library_call(client, writer, "library_write", kind="findings", title="Report", markdown="result")
+    coord_scope = replace(scope, flow_agent="coordinator", work_item_id=None)
+    older = agent_token(coord_scope, "older")
+    current = agent_token(coord_scope, "current")
+    other_project = agent_token(coord_scope, "other-project-coord", project_id="other-project")
+    other_owner = agent_token(coord_scope, "other-owner-coord", user_id="other-owner")
+    for token in (peer, older, other_project, other_owner):
+        assert await library_call(client, token, "library_read", address=saved["page_id"]) == "not_found"
+    assert (await library_call(client, current, "library_read", address=saved["page_id"]))["markdown"] == "result"
+
+
+async def test_current_coordinator_reads_the_work_items_auto_findings(caller, factory_work_item_project):
+    scope, _, client = caller
+    scope = replace(scope, project_id=factory_work_item_project)
+    item = create_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
+                            item=WorkItemCreate(title="Check the fixture"))
+    with write_transaction(db_uri=scope.db_uri) as session:
+        page_id = library.append_auto_decision(
+            session=session, owner_user_id=scope.user_id, project_id=scope.project_id, work_item_id=item.id,
+            title="Auto decision log", line="Auto started Review.", summary="Review started", at=datetime.now(UTC),
+        )
+    library.publish_pending_page(db_uri=scope.db_uri, page_id=page_id)
+    coordinator = agent_token(scope, "coord", flow_agent="coordinator", work_item_id=None)
+    log = await library_call(client, coordinator, "library_read", address=page_id)
+    assert "Auto started Review." in log["markdown"]
+
+
 async def test_session_get_and_list_name_no_findings_page_in_the_trash(caller):
     scope, writer, client = caller
     peer = agent_token(scope, "peer")

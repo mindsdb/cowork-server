@@ -1986,7 +1986,7 @@ def get_agent_page(
     a source page for the project's agents to read; ``library_read`` marks its
     text as data. The project's coordinator also reads any work item's
     description in its project, and the project's current coordinator reads
-    the project's README, Context, State and Log."""
+    the project's README, Context, State, Log and listed findings pages."""
     note_item = select(FactoryWorkItemRow.id).where(
         FactoryWorkItemRow.owner_user_id == owner_user_id, FactoryWorkItemRow.project_id == project_id,
         FactoryWorkItemRow.notes_page_id == LibraryPageRow.page_id,
@@ -2007,7 +2007,7 @@ def get_agent_page(
                 session=session, owner_user_id=owner_user_id, project_id=project_id, session_id=session_id,
             )
         if current:
-            readable_pages.append(col(LibraryPageRow.kind).in_(PROJECT_NOTE_KINDS))
+            readable_pages.append(col(LibraryPageRow.kind).in_((*PROJECT_NOTE_KINDS, "findings")))
     readable = query.where(or_(*readable_pages))
     try:
         return _read_page(db_uri=db_uri, page_id=page_id, query=readable)

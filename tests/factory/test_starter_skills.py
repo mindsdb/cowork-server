@@ -39,7 +39,7 @@ STEP_IDS = {
 #: The tools the coordinator's skill may name, each one the sidecar serves the coordinator.
 COORDINATOR_TOOLS = {
     "library_read", "library_write", "session_list", "work_item_list", "work_item_get", "session_propose",
-    "mail_read", "mail_send", "resume_card_write",
+    "mail_read", "mail_send", "resume_card_write", "session_get",
 }
 #: The agent skills that run a repository's checks and read its facts first, the Review skills that read them only
 #: after their provisional findings, and the agent skills that run no checks.
@@ -166,6 +166,13 @@ def test_the_coordinator_names_only_tools_the_sidecar_serves_it():
     named = set(re.findall(r"[a-z]+(?:_[a-z]+)+", prose("coordinator"))) & (set(TOOLS) | set(UNSERVED_TOOLS))
     assert {"library_read", "library_write", "session_list", "work_item_list"} <= named
     assert named <= COORDINATOR_TOOLS
+
+
+def test_the_coordinator_reads_the_agents_report_before_logging_a_hand_off():
+    body = prose("coordinator")
+    in_order(body, "at a hand-off", "latest_findings_page_id", "session_list", "session_get",
+             "library_read", "before writing the log entry", "unavailable", "work item", "notes", "diff")
+    assert "library_read refuses it to you" not in body
 
 
 def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():

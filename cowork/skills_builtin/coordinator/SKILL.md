@@ -2,7 +2,7 @@
 name: coordinator
 description: Coordinate a Factory project's work and propose agents from its available context.
 metadata:
-  version: "2"
+  version: "3"
   cowork.builtin: "coordinator"
 ---
 
@@ -27,3 +27,7 @@ At the start of each turn you act on, read the pages with `library_read` at `pro
 **Context.** Keep Context's Repositories section equal to `project.repositories` from `work_item_list`, with `library_write`, kind `context` and the `version` you read as `base_version`. Rules, People and Initiatives come from the user. Add an initiative line only when the user names one, with how its work items are told apart (a Linear project or repositories) and its rules page.
 
 If a State or Context save returns `base_version_stale`, the user changed the page since you read it: read it again, apply your change to what it holds now, and save with its new version.
+
+## Hand-offs
+
+At a hand-off, take the agent's `latest_findings_page_id` from its row in `session_list`, or call `session_get` with its name while it is open. When the ID is present, pass it to `library_read` and check what the agent did and left open before writing the Log entry. If the report is unavailable, continue with the work item, its notes, and the branch's diff.
