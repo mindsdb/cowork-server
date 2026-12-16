@@ -311,11 +311,23 @@ def writer_answer(
     ask the writer waits on, answers ``needs_you``, and a writer waiting
     for Resume answers ``stopped``, whatever the row's watch level: the agent
     list alone opens the trust and approval states, and a sidecar restart
-    keeps the asks it found open. Otherwise a row whose hooks don't all
-    reach the sidecar can't be trusted to say the writer takes input,
-    except when the only unknown is a sidecar restart and the writer's own
-    screen, ``screen``, reads idle: the row then waits only for the
-    writer's next hook. A restart keeps an earlier cause of the row's
+    keeps the asks it found open.
+
+    A Codex tab's own screen, ``screen``, then decides the turn of a row that
+    reads idle or working. Codex writes its turn's state to its terminal,
+    which desktop main's mirror reads, while its hooks miss some turns: a
+    failed turn fires no Stop, so its row stays working while Codex waits
+    for input, and a tab that ``codex resume`` restored runs no hook before
+    the user's first prompt, so its row reads idle at watch level ``none``
+    with no cause. The screen decides at full watch, and below it while the
+    row's cause is that restore or a sidecar restart. Any other cause means
+    the tab's hooks don't reach the sidecar, so no UserPromptSubmit could
+    confirm the send, and the row holds it.
+
+    Otherwise a row whose hooks don't all reach the sidecar can't be trusted
+    to say the writer takes input, except when the only unknown is a sidecar
+    restart and the writer's screen reads idle: the row then waits only for
+    the writer's next hook. A restart keeps an earlier cause of the row's
     watch, such as hooks that never reach the sidecar (``session_state``),
     so its cause names the restart only when the restart alone made the
     state unknown."""
@@ -324,6 +336,9 @@ def writer_answer(
         return "needs_you"
     if answer == "stopped":
         return "stopped"
+    hooks_can_confirm = projection.watch_level == "full" or projection.watch_cause in (None, "sidecar_restarted")
+    if projection.harness == "codex_tab" and screen is not None and answer in ("idle", "working") and hooks_can_confirm:
+        return screen
     if projection.watch_level != "full":
         if projection.watch_cause == "sidecar_restarted" and screen == "idle" and answer in ("idle", "working"):
             return "idle"
