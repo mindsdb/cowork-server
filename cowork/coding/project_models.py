@@ -123,6 +123,9 @@ class RepositoryClone(BaseModel):
     source_url: str = Field(min_length=1, max_length=8_192)
     parent_path: str = Field(min_length=1, max_length=32_768)
     connector_name: str | None = Field(default=None, min_length=1, max_length=512)
+    # Brings an existing checkout's unchanged default branch up to date. Off,
+    # an existing checkout is answered as it is.
+    update_existing: bool = False
 
     @field_validator("source_url")
     @classmethod
