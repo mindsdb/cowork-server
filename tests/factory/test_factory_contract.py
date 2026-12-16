@@ -429,7 +429,7 @@ def test_the_send_record_literals_and_bodies():
         "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
     )
     assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
-    assert records.COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Start work"
+    assert records.COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Plan"
     assert records.COORDINATOR_SUGGEST_LINE == "Suggest a kind of work, a model and a depth for to-do {short_id}"
     assert get_args(records.SendRecordState) == (
         "queued", "written", "tab_gone", "removed", "read", "answered", "needs_attention", "finished_unanswered",

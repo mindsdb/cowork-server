@@ -78,10 +78,10 @@ def _items(store, project_id: str):
 def test_each_line_is_built_from_the_short_id():
     work_item_id = "3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f"
     assert coordinator_line(box="coordinator_prepare", work_item_id=work_item_id) == (
-        "Prepare work item 3f9a1c2e for Start work")
+        "Prepare work item 3f9a1c2e for Plan")
     assert coordinator_line(box="coordinator_suggest", work_item_id=work_item_id) == (
         "Suggest a kind of work, a model and a depth for to-do 3f9a1c2e")
-    assert COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Start work"
+    assert COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Plan"
     assert COORDINATOR_SUGGEST_LINE == "Suggest a kind of work, a model and a depth for to-do {short_id}"
 
 
@@ -266,7 +266,7 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
                   "never write the README."):
         assert words in line
     assert (
-        'When the user types "Prepare work item <short id> for Start work", the user just created that work item: '
+        'When the user types "Prepare work item <short id> for Plan", the user just created that work item: '
         "read it with work_item_get, add what you know about it to its description with work_item_note_append, and "
         "store your suggestion with work_item_suggest."
     ) in line
