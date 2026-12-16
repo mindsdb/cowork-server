@@ -224,13 +224,15 @@ LibraryFolderRefusal = Literal[
     "library_folder_link",
     # The picked folder is Cowork's data folder, a folder inside it, or a folder that holds it.
     "library_folder_data_folder",
-    # The picked folder is a folder a project's agents work in in place, a folder inside one, or a folder that
-    # holds one: the project's own folder, which its chats and agents may write, each folder it lists, and each
-    # checkout with no remote. A checkout with a remote is saved. The refusal names the project as
-    # ``project_name``.
+    # The picked folder is a folder a project's agents work in unasked, a folder inside one, or a folder that
+    # holds one: a project's own folder, which its chats and agents may write, each folder it lists, and each
+    # checkout with no remote, of this project or any other; and each extra folder another project lists, which
+    # its agents read and write. Every store of this build counts. A checkout with a remote is saved, and so is
+    # this project's own extra folder. The refusal names the project as ``project_name``.
     "library_folder_project_folder",
-    # Another project's Library folder is the picked folder, sits inside it or holds it. The refusal names
-    # that project as ``project_name``.
+    # Another project's Library folder, in this store or another store of this build, is the picked folder, sits
+    # inside it or holds it. The refusal names that project as ``project_name``, as its store's window shows it,
+    # or ``cowork.factory.other_stores.OTHER_STORE_PROJECT`` where that store holds no name.
     "library_folder_in_use",
     # The picked folder holds more than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files, counting the earlier
     # pages a Save copies into it. The refusal carries that limit as ``limit``.
@@ -245,7 +247,8 @@ LibraryFolderRefusal = Literal[
     # privacy protection of a folder such as ~/Documents until the user grants Cowork access. A Save or a
     # listing.
     "library_folder_unreadable",
-    # Cowork may not add a file to the picked folder: a read-only folder, or one on a read-only volume.
+    # Cowork may not add a file to the picked folder: a read-only folder, one on a read-only volume, or one on a
+    # volume that is full or over the user's quota, as the Save's write check or its copy finds it.
     "library_folder_unwritable",
     # A walk of the picked folder visited more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries of any kind,
     # however few Markdown files it holds. The refusal carries that limit as ``limit``.
@@ -256,11 +259,11 @@ LibraryFolderRefusal = Literal[
     "library_folder_page_file_unkept",
     # The picked folder is a folder Factory keeps worktrees in, a folder inside one, or a folder that holds
     # one: the original root, the ``_cowork-factory`` folder of each chosen worktrees folder, and each root a
-    # worktree recorded. A folder named ``_cowork-factory``, or one inside it, counts for any store.
+    # worktree not yet removed recorded. A folder named ``_cowork-factory``, or one inside it, counts for any store.
     "library_folder_worktrees_folder",
     # A Claude Code memory folder is the picked folder, sits inside it or holds it: the default or a project's
-    # own, of any project in any store on this desktop, or Claude Code's config folder, the sidecar's own or one
-    # a hosted tab of any store ran with, which holds each repository's own memory folder while none is
+    # own, of any project in any store of this build, or Claude Code's config folder, the sidecar's own or one
+    # a hosted tab of any store of this build ran with, which holds each repository's own memory folder while none is
     # stored. Claude Code writes any Markdown file there with no
     # permission ask, so a listing would add those files as source pages every agent in the project reads. The
     # memory folder's save refuses the same overlap from its side (``memory_folder_overlaps_library`` in
@@ -283,8 +286,8 @@ LibraryFolderRefusal = Literal[
     # socket rather than a folder.
     "library_folder_images_not_a_folder",
     # A pasted image's name in the picked folder's ``images/`` holds something other than that very image with one
-    # name: another image, a part-written copy, the image with a second name someone made, a link or a folder. The
-    # refusal names that path, ``images/<name>``, as ``path``.
+    # name: another image, a part-written copy, the image with a second name someone made, a link, a folder or a
+    # file the sidecar may not read. The refusal names that path, ``images/<name>``, as ``path``.
     "library_folder_image_exists",
     # A pasted image the Save copies, or a folder on the way to it, in Cowork's own data folder, where the paste
     # stored it, is one the sidecar may not read. The picked folder is fine, and another folder fails the same way.
@@ -1315,6 +1318,12 @@ class ExtraFolderRefusalCode(StrEnum):
     #: A Project's repository checkout or plain folder, or the Factory worktrees
     #: folder, a folder inside one, or one that holds one.
     overlaps_project_folder = "overlaps_project_folder"
+    #: Another Project's own Library folder, in this store or another store of
+    #: this build, a folder inside one, or one that holds one: a listing adds
+    #: each Markdown file this Project's agents write there as that Project's
+    #: page. The Project's own Library folder is accepted, as the person's grant
+    #: of write access to its own pages.
+    overlaps_library_folder = "overlaps_library_folder"
     #: The folder's resolved path holds ``*``, ``?``, ``[``, ``]`` or ``"``, which a Codex · MindsHub engine
     #: can't be given.
     unsupported_characters = "unsupported_characters"
@@ -1653,9 +1662,12 @@ class GoCheckAnswer(BaseModel):
     #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
     #: runtime reads the list itself when it opens.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
-    #: Every Project's own Library folder saved in any store on this desktop, as
+    #: Every Project's own Library folder saved in any store of this build, as
     #: saved, read before the go's write as Claude Code's memory folder's
     #: ``PUT`` reads them (``cowork.factory.standards.desktop_library_folders``).
+    #: A store whose database can't be read is left out on purpose, with a
+    #: warning (``cowork.factory.other_stores``), so the go still answers, and
+    #: the list then lacks that store's folders.
     #: A Library folder's Save refuses Claude Code's and the other agents' config
     #: folders as the sidecar's own environment names them, and a tab runs with
     #: the login shell's, which can move them, so the answer carries these for
@@ -1987,7 +1999,8 @@ class RelaunchAnswerFields(BaseModel):
     #: The Project's extra folders as the list stands now, as
     #: ``GoCheckAnswer.extra_folders`` carries them.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
-    #: As ``GoCheckAnswer.library_folders``, read when the relaunch writes.
+    #: As ``GoCheckAnswer.library_folders``, read when the relaunch writes. A
+    #: store whose database can't be read is left out on purpose, as there.
     library_folders: list[str]
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     plugin_skills_next: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)

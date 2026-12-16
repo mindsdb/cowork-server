@@ -718,8 +718,9 @@ class WorkItemChanges(RootModel[dict[str, WorkItemFieldChange]]):
 class LibraryWatcherStoppedData(EventData):
     project_id: str
     entries: int = Field(ge=0)
-    #: The stopped folder's path in the project's Library folder, such as
-    #: ``findings``, or ``reports/2026`` in a project's own folder.
+    #: The one stopped folder's path in the project's Library folder, such as
+    #: ``findings``, ``reports/2026`` in a project's own folder, or ``.`` for
+    #: the Library folder itself.
     largest_folder: str = Field(min_length=1)
 
 

@@ -275,14 +275,19 @@ def test_the_start_check_skips_a_page_in_the_trash_without_reading_its_file(fact
     _trash(library_api=library_api, page_id=clock_test)
     path = _file(factory_home=factory_home, page_id=clock_test)
     path.write_bytes(b"edited while in the Trash")
-    read = library._read_page_file
+    read, read_whole = library._read_page_file, library_purge._whole_file
     names = []
 
     def recorded(*, location):
         names.append(location.name)
         return read(location=location)
 
+    def recorded_whole(*, folder, name):
+        names.append(name)
+        return read_whole(folder=folder, name=name)
+
     monkeypatch.setattr(library, "_read_page_file", recorded)
+    monkeypatch.setattr(library_purge, "_whole_file", recorded_whole)
     capture_outside_edits(db_uri=factory_home.db_uri)
     assert path.name not in names
     assert _version_count(factory_home=factory_home, page_id=clock_test) == 3
@@ -290,15 +295,21 @@ def test_the_start_check_skips_a_page_in_the_trash_without_reading_its_file(fact
 
 @pytest.mark.usefixtures("handoff_held")
 def test_the_start_check_leaves_a_page_moved_to_the_trash_while_it_ran(factory_home, clock_test, monkeypatch):
-    _file(factory_home=factory_home, page_id=clock_test).write_bytes(b"edited outside Cowork")
-    read = library._read_page_file
+    path = _file(factory_home=factory_home, page_id=clock_test)
+    path.write_bytes(b"edited outside Cowork")
+    read = library_purge._whole_file
+    reads = []
 
-    def trashed_during_the_read(*, location):
-        _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(0))
-        return read(location=location)
+    def trashed_during_the_read(*, folder, name):
+        # The check's first read takes no lock, so the page can move to the Trash meanwhile.
+        if name == path.name:
+            reads.append(name)
+            _trashed_at(factory_home=factory_home, page_id=clock_test, at=_days_ago(0))
+        return read(folder=folder, name=name)
 
-    monkeypatch.setattr(library, "_read_page_file", trashed_during_the_read)
+    monkeypatch.setattr(library_purge, "_whole_file", trashed_during_the_read)
     capture_outside_edits(db_uri=factory_home.db_uri)
+    assert reads == [path.name]
     assert _version_count(factory_home=factory_home, page_id=clock_test) == 3
 
 
@@ -530,19 +541,27 @@ def test_the_delete_removes_the_temporary_copy_a_crashed_publish_left(
     def crash(*_):
         raise OSError("the process died before the rename")
 
-    # A publish that dies between its write and its rename leaves its temporary copy behind.
+    # A publish that dies between its write and its rename, a swap where the volume swaps, leaves its temporary
+    # copy behind.
     with monkeypatch.context() as patch:
         patch.setattr(paths, "dir_replace", crash)
+        patch.setattr(paths, "dir_swap", crash)
         patch.setattr(paths, "dir_unlink", lambda *_: None)
         write_report(markdown="four", page_id=clock_test, base_version=3)
     leftover, = (entry for entry in path.parent.iterdir() if entry.name.endswith(".tmp"))
     assert leftover.read_bytes() == b"four"
+    # An earlier build named its copy ``.<name>.<uuid4 hex>.tmp``. In the store's Library folder, Cowork's own, a
+    # crash there left one that goes too.
+    legacy = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    legacy.write_bytes(b"three")
     # Names that only look like a copy of this page's file belong to someone else: a copy of another file
     # beside it, and an editor's own temporary file.
     others = [
         path.parent / f"{paths._staged_copy_prefix(f'{path.name}x')}{'0' * 16}.tmp",
         path.parent / f"{paths._staged_copy_prefix(path.name)}draft.tmp",
-        path.parent / f".{path.name}.{'0' * 32}.tmp",
+        path.parent / f".{path.name}x.{'0' * 32}.tmp",
+        path.parent / f".{path.name}.{'0' * 31}.tmp",
+        path.parent / f".{path.name}.draft.tmp",
     ]
     for other in others:
         other.write_bytes(b"not this page's")
@@ -550,6 +569,7 @@ def test_the_delete_removes_the_temporary_copy_a_crashed_publish_left(
     assert _delete(library_api=library_api, page_id=clock_test).status_code == 204
     assert not path.exists()
     assert not leftover.exists()
+    assert not legacy.exists()
     assert all(other.read_bytes() == b"not this page's" for other in others)
 
 

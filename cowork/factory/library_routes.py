@@ -186,7 +186,7 @@ def read_library_page(page_id: str) -> WindowPageDetail:
     owner = library_owner()
     with _page_or_404():
         page = get_page(db_uri=db_uri, owner_user_id=owner, page_id=page_id)
-    stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=page.project_id)
+    stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=page.project_id, page_id=page.page_id)
     context = page_writer_context(db_uri=db_uri, owner=owner, page_id=page.page_id) if page.writer_session_id else None
     return WindowPageDetail(**page.model_dump(), watcher_stopped=stopped, writer_context=context)
 

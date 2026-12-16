@@ -30,7 +30,7 @@ from cowork.coding.skill_runtime import SkillRuntimeResolver
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import launches
+from cowork.factory import launches, relaunch
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
 from cowork.factory.ask_records import Ask, Grant, Proposal
 from cowork.factory.contract import (
@@ -39,6 +39,7 @@ from cowork.factory.contract import (
     ERROR_SKILL_SOURCE_HEADER,
     FACTORY_SIGNED_IN_HEADER,
     FACTORY_WORK_ITEMS_PATH,
+    GO_CHECK_BUDGET_SECONDS,
     GO_CHECK_PATH,
     HOSTED_TAB_EXIT_PATH,
     HOSTED_TAB_PATH,
@@ -87,6 +88,7 @@ from cowork.server import create_app
 from cowork.services.skill_user_settings import stage_enabled_for_me
 from cowork.services.skills import BUILTIN_SKILLS_DIR, SkillService
 from cowork.schemas.skills import FactorySkillFields
+from tests.factory.conftest import GO_CHECK_TEST_BUDGET_SECONDS
 
 HANDOFF = app_secret.LaunchHandoff(app_secret="a" * 64, auth_token="b" * 64, window_proof="c" * 64)
 BEARER = {"Authorization": "Bearer " + HANDOFF.auth_token}
@@ -839,6 +841,15 @@ async def test_a_go_check_past_its_budget_answers_503_and_leaves_the_go_unused(s
     assert get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id).state == "draft"
     # The yes rolled back, and so did the skill snapshot it resolved.
     assert not (launches.hosted_skill_runtime().snapshots / session).exists()
+
+
+def test_a_go_and_a_relaunch_in_these_tests_run_on_a_budget_a_loaded_runner_cannot_overrun(request):
+    """A go and a relaunch time their reads, the writer lock's wait and their write against the wall clock, and a CI
+    runner with four workers and coverage on can stall one past the contract's budget. So every test here gives them
+    a budget well above the contract's and still under pytest's timeout, and only a test of the late answer sets a
+    shorter one."""
+    assert launches.GO_CHECK_BUDGET_SECONDS == relaunch.GO_CHECK_BUDGET_SECONDS == GO_CHECK_TEST_BUDGET_SECONDS
+    assert GO_CHECK_BUDGET_SECONDS < GO_CHECK_TEST_BUDGET_SECONDS < float(request.config.getini("timeout"))
 
 
 def _your_start_work(*, metadata: str = "") -> Path:

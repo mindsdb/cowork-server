@@ -188,6 +188,116 @@ def _configured(*, home, monkeypatch, initial=()):
     return watcher
 
 
+def test_a_page_folder_gone_before_the_subscription_keeps_every_watch_and_rechecks_only_new_pages(
+    watched_home, monkeypatch,
+):
+    """A git switch can take a page folder away after the discovery finds it
+    and before the subscription opens it. The subscription skips the missing
+    path (``ignore_permission_denied``), so every other watch stays, the
+    memory tier's included. Only the pages that pass found are checked: one
+    beside a watched page at once, and the one in the folder that went away
+    once the audit finds that folder back."""
+    home = watched_home
+    page, path = _page(home=home)
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    watcher._configure()
+    try:
+        assert {path.parent, home.home / "memory"} <= watcher.roots
+        beside = write_page(db_uri=home.db_uri, owner_user_id="owner", project_id="alpha", session_id="start-12",
+                            flow_agent="start_work", harness="claude_code", work_item_id="wi_12", kind="findings",
+                            title="Clock test, beside", markdown="original").page_id
+        gone, gone_path = _page(home=home, kind="plan")
+        away = home.home / "plan-away"
+        real_watch = library_watcher.watch
+        checked = []
+        check = library_watcher.check_page_file
+
+        def observed_check(*, db_uri, page_id, notify):
+            checked.append(page_id)
+            return check(db_uri=db_uri, page_id=page_id, notify=notify)
+
+        def switch_then_watch(*paths, **options):
+            gone_path.parent.rename(away)
+            return real_watch(*paths, **options)
+
+        monkeypatch.setattr(library_watcher, "check_page_file", observed_check)
+        monkeypatch.setattr(library_watcher, "watch", switch_then_watch)
+        watcher._configure()
+
+        assert watcher.subscription is not None
+        assert {path.parent, home.home / "memory", gone_path.parent} <= watcher.roots
+        assert path.parent in watcher.entries and watcher.unavailable_roots == {gone_path.parent}
+        assert checked == [beside]
+        monkeypatch.setattr(library_watcher, "watch", real_watch)
+        away.rename(gone_path.parent)
+        watcher._audit(now=1)
+        assert watcher.replaced_roots == {gone_path.parent} and watcher.refresh.is_set()
+        watcher._configure()
+        assert gone_path.parent not in watcher.unavailable_roots
+        assert set(checked) == {beside, gone} and page not in checked
+    finally:
+        if watcher.subscription is not None:
+            watcher.subscription.close()
+
+
+def test_a_poll_watcher_that_refuses_a_page_folder_gone_since_the_discovery_keeps_the_previous_watches(
+    watched_home, monkeypatch,
+):
+    """A poll watcher, unlike the native ones, refuses a path that doesn't
+    exist. When it refuses a page folder that a git switch took away after
+    the discovery found it, the previous subscription and its watches stay,
+    the memory tier's included, a root marked replaced stays so, and the
+    watcher configures again. That pass leaves the folder out and rechecks
+    the page the refused pass registered, and only that page. With no
+    previous subscription to keep, the refusal goes to the run loop."""
+    home = watched_home
+    page, path = _page(home=home)
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    previous, roots, folders = watcher.subscription, watcher.roots, set(watcher.entries)
+    tier = home.home / "memory"
+    assert {path.parent, tier} <= roots
+    beside = write_page(db_uri=home.db_uri, owner_user_id="owner", project_id="alpha", session_id="start-12",
+                        flow_agent="start_work", harness="claude_code", work_item_id="wi_12", kind="findings",
+                        title="Clock test, beside", markdown="original").page_id
+    _, gone_path = _page(home=home, kind="plan")
+    checked = []
+    check = library_watcher.check_page_file
+
+    def observed_check(*, db_uri, page_id, notify):
+        checked.append(page_id)
+        return check(db_uri=db_uri, page_id=page_id, notify=notify)
+
+    def refused(*_, **__):
+        raise FileNotFoundError("No such file or directory")
+        yield set()
+
+    def subscribed(*_, **__):
+        while True:
+            yield set()
+
+    monkeypatch.setattr(library_watcher, "check_page_file", observed_check)
+    monkeypatch.setattr(library_watcher, "watch", refused)
+    watcher.replaced_roots = {tier}
+    watcher.refresh.clear()
+    watcher._configure()
+
+    assert (watcher.subscription, watcher.roots, set(watcher.entries)) == (previous, roots, folders)
+    assert watcher.replaced_roots == {tier} and watcher.refresh.is_set()
+    assert checked == []
+    gone_path.parent.rename(home.home / "plan-away")
+    monkeypatch.setattr(library_watcher, "watch", subscribed)
+    watcher._configure()
+    assert watcher.subscription is not previous and watcher.roots == roots
+    assert checked == [beside] and page not in checked
+    watcher.subscription.close()
+
+    monkeypatch.setattr(library_watcher, "watch", refused)
+    fresh = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    with pytest.raises(FileNotFoundError):
+        fresh._configure()
+    assert (fresh.subscription, fresh.roots) == (None, frozenset())
+
+
 @pytest.mark.parametrize("replacement", [False, True])
 def test_snapshot_and_older_events_never_stop_a_project_below_the_limit(watched_home, monkeypatch, replacement):
     home = watched_home
@@ -312,8 +422,10 @@ def test_registration_wakes_only_its_store_and_skips_stopped_folders(watched_hom
     home = watched_home
     _, path = _page(home=home)
     watcher = _configured(home=home, monkeypatch=monkeypatch)
+    folder = path.parent.stat()
     watcher.stops[path.parent] = library_watcher.StoppedFolder(
         project_id="alpha", status=library_watcher.WatcherStopStatus(entries=10_001, largest_folder="findings"),
+        identity=library_watcher.FolderIdentity(device=folder.st_dev, inode=folder.st_ino),
     )
     other = library_watcher.LibraryWatcher(db_uri="sqlite:///" + str(home.home / "other.db"))
     monkeypatch.setitem(library_watcher._active, home.db_uri, watcher)
@@ -408,20 +520,13 @@ def test_discovery_reads_each_pages_project_and_waits_for_a_page_folder_gone_fro
     watched_home, factory_work_item_project, tmp_path,
 ):
     import shutil
-    from datetime import UTC, datetime
-    from uuid import UUID
 
-    from cowork.factory.models import FactoryProjectLibraryFolder
-    from cowork.factory.write_path import write_transaction
+    from tests.factory.conftest import _set_folder
 
     home = watched_home
     own = tmp_path / "Team notes"
     own.mkdir()
-    with write_transaction(db_uri=home.db_uri) as session:
-        session.add(FactoryProjectLibraryFolder(
-            project_id=UUID(factory_work_item_project), owner_user_id="owner", folder=str(own),
-            saved_at=datetime.now(UTC),
-        ))
+    _set_folder(db_uri=home.db_uri, project_id=factory_work_item_project, folder=own)
     store_page, store_path = _page(home=home)
     own_page, _ = _page(home=home, project=factory_work_item_project)
     ((relative,),) = home.rows(sql="SELECT path FROM library_pages WHERE page_id=?", parameters=(own_page,))
@@ -434,7 +539,6 @@ def test_discovery_reads_each_pages_project_and_waits_for_a_page_folder_gone_fro
     page_folders, _ = watcher._discover()
 
     assert watcher.pages == {store_path: store_page, own_path: own_page}
-    assert watcher.page_projects == {store_path: "alpha", own_path: factory_work_item_project}
     assert page_folders == {store_path.parent}
     assert watcher.missing_page_folders == {own_path.parent}
     # The project with its own folder gets no kind folders in the store's Library folder.
@@ -451,20 +555,12 @@ def test_a_publish_into_a_projects_own_folder_wakes_the_watch_only_for_a_page_it
 ):
     """A publish into a folder the watch already watches, for a page it
     already registered, leaves the watch as it is."""
-    from datetime import UTC, datetime
-    from uuid import UUID
-
-    from cowork.factory.models import FactoryProjectLibraryFolder
-    from cowork.factory.write_path import write_transaction
+    from tests.factory.conftest import _set_folder
 
     home = watched_home
     own = tmp_path / "Team notes"
     own.mkdir()
-    with write_transaction(db_uri=home.db_uri) as session:
-        session.add(FactoryProjectLibraryFolder(
-            project_id=UUID(factory_work_item_project), owner_user_id="owner", folder=str(own),
-            saved_at=datetime.now(UTC),
-        ))
+    _set_folder(db_uri=home.db_uri, project_id=factory_work_item_project, folder=own)
     own_page, _ = _page(home=home, project=factory_work_item_project)
     ((relative,),) = home.rows(sql="SELECT path FROM library_pages WHERE page_id=?", parameters=(own_page,))
     watcher = _configured(home=home, monkeypatch=monkeypatch)

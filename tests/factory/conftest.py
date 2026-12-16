@@ -16,9 +16,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import itertools
+import os
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -33,7 +35,8 @@ from sqlmodel import Session, SQLModel
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import connection_rules, lineage, write_path
+from cowork.factory import connection_rules, launches, lineage, relaunch, write_path
+from cowork.factory.library_contracts import NameFolding
 from cowork.factory.models import FactoryWorkItemRow
 from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository
@@ -73,6 +76,20 @@ def loopback_server():
 @pytest.fixture(autouse=True)
 def rules_on(monkeypatch):
     monkeypatch.setattr(connection_rules, "rules_enabled", True)
+
+
+#: The go check's budget in these tests, in seconds, for a go (``launches.use_go``) and a relaunch
+#: (``relaunch.relaunch``). Each times its reads, the writer lock's wait and its write against the wall clock, and a
+#: CI runner with four workers and coverage on can stall one past the contract's 10 seconds. The budget stays under
+#: pytest's 180-second timeout. A test of the late answer sets its own budget below zero. An Anton or engine go
+#: through ``launch_routes`` keeps the contract's deadline.
+GO_CHECK_TEST_BUDGET_SECONDS = 120.0
+
+
+@pytest.fixture(autouse=True)
+def roomy_go_check_budget(monkeypatch):
+    monkeypatch.setattr(launches, "GO_CHECK_BUDGET_SECONDS", GO_CHECK_TEST_BUDGET_SECONDS)
+    monkeypatch.setattr(relaunch, "GO_CHECK_BUDGET_SECONDS", GO_CHECK_TEST_BUDGET_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -382,3 +399,44 @@ def library_api(factory_home, monkeypatch):
         yield client
     finally:
         client.close()
+
+
+def _git(repository: Path, *args: str) -> str:
+    """Run git in ``repository`` with no global or system config. Drop inherited Git variables so a hook
+    can't direct the fixture's writes to the developer's repository or index."""
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    return subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", *args],
+        cwd=repository, check=True, capture_output=True, text=True,
+        env={**environment, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+    ).stdout
+
+
+def _set_folder(
+    *, db_uri: str, project_id: str, folder: Path, owner: str = "owner", names: NameFolding = NameFolding(),
+) -> None:
+    """Save ``folder`` as the project's own Library folder row, as the Save's write does, with no copy and no
+    listing. ``names`` is the rule the Save would learn from the folder's volume, APFS's by default."""
+    from datetime import UTC, datetime
+
+    from cowork.factory.models import FactoryProjectLibraryFolder
+
+    with write_path.write_transaction(db_uri=db_uri) as session:
+        session.add(FactoryProjectLibraryFolder(
+            project_id=UUID(project_id), owner_user_id=owner, folder=str(folder), saved_at=datetime.now(UTC),
+            folds_case=names.case, folds_normalization=names.normalization,
+        ))
+
+
+def _tree(*, folder: Path) -> dict[str, bytes | None]:
+    """Every entry below ``folder``, following no link, with each regular
+    file's bytes and None for a folder or a link. The database's own files
+    change on every write, so they are left out."""
+    tree: dict[str, bytes | None] = {}
+    for parent, folders, files in os.walk(folder):
+        for name in (*folders, *files):
+            path = Path(parent) / name
+            if not name.startswith("cowork.db"):
+                regular = path.is_file() and not path.is_symlink()
+                tree[str(path.relative_to(folder))] = path.read_bytes() if regular else None
+    return tree

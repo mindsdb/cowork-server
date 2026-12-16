@@ -10,14 +10,15 @@ from uuid import UUID
 import pytest
 from pydantic import ValidationError
 
-from cowork.factory import launch_memory, launches, standards, write_path
+from cowork.factory import launch_memory, launches, other_stores, standards, write_path
 from cowork.factory import relaunch as relaunches
-from cowork.factory.contract import CodexRelaunchAnswer, GoCheckAnswer, GoCheckRequest
+from cowork.factory.contract import CodexRelaunchAnswer, ExtraFoldersWrite, GoCheckAnswer, GoCheckRequest
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.go_records import GoPick
 from cowork.factory.launch_memory import engine_memory_instructions
 from cowork.factory.launches import use_go_in_transaction
 from cowork.factory.memory_versions import save_standard
+from cowork.factory.project_extra_folders import save_extra_folders
 from cowork.factory.standards import STANDARDS_HEADING, set_memory_folder
 from cowork.factory.write_path import write_transaction, writer_lock
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
@@ -281,12 +282,12 @@ async def test_a_codex_tab_relaunch_answers_no_memory_folder(store):
         CodexRelaunchAnswer.model_validate({**answer, "auto_memory_directory": PROJECT_FOLDER})
 
 
-# Every saved Library folder on this desktop.
+# Every saved Library folder of this build's stores.
 
 
 def _library_folders_on_this_desktop(store: Store, other_store, tmp_path: Path) -> list[str]:
     """Save a Library folder for a second Project in this store and one for a Project in another organization's
-    store on this desktop, and answer both as saved, sorted."""
+    store of this build, and answer both as saved, sorted."""
     here, there = tmp_path / "notes", tmp_path / "Dropbox" / "Team notes"
     beta = _add_project(db_uri=store.db_uri, name="beta", path=tmp_path / "beta")
     _set_folder(db_uri=store.db_uri, project_id=beta, folder=here)
@@ -327,6 +328,67 @@ async def test_a_relaunch_answers_every_library_folder_saved_on_this_desktop_whe
         response = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)
     assert response.status_code == 200, response.text
     assert (response.json()["harness"], sorted(response.json()["library_folders"])) == (harness, folders)
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+async def test_a_go_answers_the_library_folders_it_could_read_when_another_store_cant_be_read(
+    store, other_store, tmp_path, caplog, harness,
+):
+    """The answer's list is advisory: desktop main's config-folder stop compares a tab's own config folders with it,
+    and the Save made the same check when it stored each folder. So the go still starts when another store's
+    database can't be read, leaves that store's folders out and logs a warning."""
+    folders = _library_folders_on_this_desktop(store, other_store, tmp_path)
+    broken = store.home / "orgs" / "broken"
+    broken.mkdir(parents=True)
+    (broken / "cowork.db").write_bytes(b"not a database\n" * 512)
+    _fit_kind(store, "build")
+    store_go_directly(store, pick=PICKS[harness].model_copy(update={"flow_agent": "build"}), go_by="click")
+    with caplog.at_level(logging.WARNING, logger=other_stores.__name__):
+        async with _client() as client:
+            response = await (check(client, session_id=_session()) if harness == "claude_code"
+                              else codex_check(client, session_id=_session()))
+    assert response.status_code == 200, response.text
+    assert sorted(response.json()["library_folders"]) == folders
+    unread = [(record.event, record.store_folder) for record in caplog.records if record.name == other_stores.__name__]
+    assert unread == [("factory_other_store_unread", "orgs/broken")]
+
+
+async def test_a_go_and_a_relaunch_with_a_stored_memory_folder_read_the_library_folders_once_each(
+    store, other_store, tmp_path, monkeypatch,
+):
+    """The memory folder's check, the extra folders' check and the answer use the same list, so a Library Save between
+    them can't split them, and each other store is opened once at the go and once at the relaunch."""
+    _choose_folders(store)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    write = ExtraFoldersWrite(folders=[str(shared)])
+    save_extra_folders(db_uri=store.db_uri, project_id=UUID(store.project_id), write=write)
+    others = [Path(other_store(store.home / "orgs" / name).removeprefix("sqlite:///")) for name in ("work", "team")]
+    read, opened = other_stores._read, []
+    library_read = standards.desktop_library_folders
+    library_reads: list[str] = []
+
+    def reading(*, database, queries):
+        opened.append(database)
+        return read(database=database, queries=queries)
+
+    def reading_library(**kwargs):
+        library_reads.append("read")
+        return library_read(**kwargs)
+
+    monkeypatch.setattr(other_stores, "_read", reading)
+    monkeypatch.setattr(standards, "desktop_library_folders", reading_library)
+    monkeypatch.setattr(launches, "desktop_library_folders", reading_library)
+    monkeypatch.setattr(relaunches, "desktop_library_folders", reading_library)
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        assert (len(library_reads), sorted(opened)) == (1, sorted(others))
+        await exited(client=client, agent=agent, quitting=True)
+        response = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert (answer["auto_memory_directory"], answer["extra_folders"]) == (PROJECT_FOLDER, [str(shared.resolve())])
+    assert (len(library_reads), sorted(opened)) == (2, sorted(others * 2))
 
 
 async def test_the_go_and_the_relaunch_read_the_library_folders_while_no_writer_lock_is_held(store, monkeypatch):

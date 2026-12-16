@@ -28,6 +28,8 @@ At the start of each turn you act on, read the pages with `library_read` at `pro
 
 If a State or Context save returns `base_version_stale`, the user changed the page since you read it: read it again, apply your change to what it holds now, and save with its new version.
 
+If a Context, State or Log save returns `page_file_unreadable`, the page's file isn't in the project's Library folder, as after the user removed it or while the folder's drive is away, or Cowork can't read it: tell the user, who can put the file back with Restore file or reconnect the drive. Don't retry that save in the same turn.
+
 ## Agents' questions
 
 - Agents ask you first when they are unsure what the user meant. They find your name with `mail_who` and write with `mail_send`.

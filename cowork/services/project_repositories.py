@@ -22,6 +22,7 @@ import json
 import ntpath
 import posixpath
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
@@ -51,10 +52,10 @@ from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository
 from cowork.schemas.project_repositories import ProjectResourcePatch
 from cowork.services.projects import (
+    LibraryFolderOwners,
     ProjectPathNotAllowedError,
     display_label,
     library_folder_overlap,
-    overlapping_library_folder_project,
 )
 
 _RESOURCE: TypeAdapter[ProjectResource] = TypeAdapter(ProjectResource)
@@ -207,8 +208,11 @@ def _refresh_factory_state() -> None:
 
 
 class ProjectRepositoryService:
-    def __init__(self, session: ScopedSession) -> None:
+    def __init__(self, session: ScopedSession, *, library_folders: LibraryFolderOwners | None = None) -> None:
+        """``library_folders`` is the caller's ``LibraryFolderOwners`` when it has read the other stores already, or
+        will check a folder of its own with it (``ProjectService.library_folders``)."""
         self.session = session
+        self.library_folders = library_folders or LibraryFolderOwners(session)
 
     def list_resources(self, project: Project) -> list[ProjectResource]:
         return [_RESOURCE.validate_python(row.resource) for row in self._rows(project)]
@@ -218,6 +222,7 @@ class ProjectRepositoryService:
         resource = with_machine_paths(resource)
         if isinstance(resource, RepositoryResource) and resource.resume_connector_for_clone:
             resource = resource.model_copy(update={"resume_connector_for_clone": False})
+        self.compare_library_folders([resource])
         locked, rows = self._lock(project)
         if len(rows) >= MAX_PROJECT_RESOURCES:
             raise ProjectResourceConflictError(
@@ -240,12 +245,14 @@ class ProjectRepositoryService:
         from_this_machine: bool,
     ) -> ProjectResource:
         refuse_local_data_on_shared_deployments(patch)
+        _, _, unlocked = self._updated(
+            self._rows(project), resource_id=resource_id, patch=patch, from_this_machine=from_this_machine,
+        )
+        self.compare_library_folders([unlocked])
         locked, rows = self._lock(project)
-        row = self._row(rows, resource_id)
-        current = _RESOURCE.validate_python(row.resource)
-        updated = apply_patch(current, patch)
-        refuse_local_data_off_this_machine(patch, updated, from_this_machine=from_this_machine)
-        updated = with_machine_paths(updated)
+        row, current, updated = self._updated(
+            rows, resource_id=resource_id, patch=patch, from_this_machine=from_this_machine,
+        )
         self._refuse_duplicates(updated, [other for other in rows if other is not row])
         self._refuse_a_library_folder(updated, before=current)
         row.resource = updated.model_dump(mode="json")
@@ -253,6 +260,35 @@ class ProjectRepositoryService:
         self.session.add(row)
         self._commit(locked)
         return updated
+
+    def _updated(
+        self, rows: list[ProjectRepository], *, resource_id: str, patch: ProjectResourcePatch, from_this_machine: bool,
+    ) -> tuple[ProjectRepository, ProjectResource, ProjectResource]:
+        """The row ``resource_id`` names among ``rows``, its resource as stored, and that resource with ``patch``
+        applied, once the change passes the checks of one resource on its own."""
+        row = self._row(rows, resource_id)
+        current = _RESOURCE.validate_python(row.resource)
+        updated = apply_patch(current, patch)
+        refuse_local_data_off_this_machine(patch, updated, from_this_machine=from_this_machine)
+        return row, current, with_machine_paths(updated)
+
+    def compare_library_folders(self, resources: Iterable[ProjectResource]) -> None:
+        """Compare the folder each of ``resources`` has agents work in in place with every saved Library folder, in
+        this store and the other stores of this build, before the caller takes this store's writer lock. The check
+        under the lock (``_refuse_a_library_folder``) then reads neither the other stores nor the disk, but for a
+        Library folder saved since (``LibraryFolderOwners``). A resource that a check of its own refuses, such as
+        local data on a shared deployment or a path that isn't absolute, is left to that check, which runs in its own
+        order, so nothing here reads the disk for it."""
+        from cowork.factory.work_item_repositories import in_place_folder
+
+        for resource in resources:
+            try:
+                refuse_local_data_on_shared_deployments(resource)
+                folder = in_place_folder(resource=with_machine_paths(resource))
+            except ValueError:
+                continue
+            if folder is not None:
+                self.library_folders.owner(path=Path(folder))
 
     def remove_resource(self, project: Project, *, resource_id: str) -> None:
         locked, rows = self._lock(project)
@@ -419,21 +455,31 @@ class ProjectRepositoryService:
 
     def _refuse_a_library_folder(self, resource: ProjectResource, *, before: ProjectResource | None = None) -> None:
         """Refuse a folder the project lists, or a checkout with no remote,
-        that equals, sits inside or holds a project's own Library folder
-        (``overlapping_library_folder_project``): Factory's agents work in it
-        in place, so the files they work on would list as the project's
-        pages, as a worktree's would. The refusal names the folder and that
-        project (``library_folder_overlap``). When ``before``, the row as
-        stored, was a checkout of the same folder with its remote, the change
-        only removes the remote, and the refusal says so. A checkout with a
-        remote is taken, since Factory's agents work in worktrees of it, so a
-        notes repository can be both."""
+        that equals, sits inside or holds a project's own Library folder, in
+        any store of this build (``LibraryFolderOwners``): Factory's agents
+        work in it in place, so the files they work on would list as the
+        project's pages, as a worktree's would. The refusal names the folder
+        and that project (``library_folder_overlap``). When ``before``, the
+        row as stored, was a checkout of the same folder with its remote, the
+        change only removes the remote, and the refusal says so. A checkout
+        with a remote is taken, since Factory's agents work in worktrees of
+        it, so a notes repository can be both.
+
+        Each pair of folders is compared once per service, and the other
+        stores are read once (``LibraryFolderOwners``). ``add_resource`` and
+        ``update_resource`` compare before they take the project's lock, and
+        so do ``ProjectService.create_project`` and the Code project store's
+        save, for the resources they stage (``compare_library_folders``). The
+        check under the lock then reads the disk only for a Library folder
+        saved since. The Code project store's ``update_many`` learns the
+        resources only from its change, under the lock, so it reads the other
+        stores before the lock and compares under it."""
         from cowork.factory.work_item_repositories import in_place_folder
 
         folder = in_place_folder(resource=resource)
         if folder is None:
             return
-        project_name = overlapping_library_folder_project(self.session, path=Path(folder))
+        project_name = self.library_folders.owner(path=Path(folder))
         if project_name is None:
             return
         removes_a_remote = (

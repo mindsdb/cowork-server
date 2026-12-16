@@ -1368,14 +1368,19 @@ class FactoryProjectLibraryFolder(FactoryModel, table=True):
     listed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: Whether the folder's volume opens a name in another case as the same
     #: file, as the Save found it (``cowork.factory.library_contracts.NameFolding``).
-    folds_case: bool = True
+    #: No default, so a writer that never measured the volume fails rather than claim a rule.
+    folds_case: bool
     #: Whether the folder's volume opens a name in NFC and in NFD as the same file, as the Save found it.
-    folds_normalization: bool = True
+    folds_normalization: bool
 
 
-#: Where a page's file came from. ``cowork``: Cowork wrote it. ``folder``: a
-#: listing found it in the project's own Library folder, and Cowork never
-#: deletes or moves it.
+#: Where a page's file came from. ``cowork``: Cowork wrote it. ``folder``: the
+#: file is the person's, and Cowork never deletes or moves it: a listing found
+#: it in the project's own Library folder
+#: (``cowork.factory.library.list_folder_file_in_transaction``), or the
+#: folder's Save found a file at the path of a page Cowork made before, which
+#: it may have brought up to the page's head
+#: (``cowork.factory.library.copy_pages_into_folder_in_transaction``).
 PageFileOrigin = Literal["cowork", "folder"]
 
 

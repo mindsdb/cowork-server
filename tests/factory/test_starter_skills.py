@@ -199,6 +199,9 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
              "linear project or repositories", "rules page")
     in_order(pages, "base_version_stale", "read it again", "apply your change to what it holds now",
              "save with its new version")
+    # The person's own file that isn't in the folder refuses the save, so the coordinator tells them and stops.
+    in_order(pages, "context, state or log save returns page_file_unreadable", "isn't in the project's library folder",
+             "tell the user", "restore file", "don't retry that save in the same turn")
 
 
 

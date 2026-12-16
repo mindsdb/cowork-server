@@ -237,9 +237,9 @@ def path_key(*, path: str) -> str:
     ``findings/x.md``, or a name in NFC and in NFD, share it. It folds more
     than any volume's page key (``NameFolding.key``), such as ß and ss, so
     it is never a page's key: its callers confirm a match against the
-    volume, as the watcher's alias check and the folder overlap checks do,
-    or match Cowork's own lowercase ASCII names, as the listing's check of
-    Cowork's file name pattern does."""
+    volume, as the watcher's folder and file name aliases and the folder
+    overlap checks do, or match Cowork's own lowercase ASCII names, as the
+    listing's check of Cowork's file name pattern does."""
     return "/".join(
         unicodedata.normalize("NFC", unicodedata.normalize("NFD", part).casefold()) for part in path.split("/")
     )
@@ -277,9 +277,11 @@ class LibraryPage(BaseModel):
     kind: PageKind
     title: str
     path: str
-    #: Whether Cowork wrote the page's file (``cowork``) or a listing found it
-    #: in the project's own Library folder (``folder``). The desktop shows a
-    #: page's path on its row only for ``folder``.
+    #: Whether Cowork wrote the page's file (``cowork``) or the file is the
+    #: person's (``folder``): one a listing found in the project's own Library
+    #: folder, or one the folder's Save found at the page's path
+    #: (``PageFileOrigin``). The desktop shows a page's path on its row only
+    #: for ``folder``.
     file_origin: PageFileOrigin
     writer_session_id: str | None
     writer_flow_agent: FlowAgent | None
@@ -462,11 +464,13 @@ class PageListItem(LibraryPage):
     file_missing: bool = False
     file_link: bool = False
     #: For an archived page: whether Delete for good leaves a file at its
-    #: path, so the Delete dialog says the file stays. True for a page listed
-    #: from a project's own Library folder, a page no Library folder places,
-    #: and a page Cowork made there whose file holds none of its versions, as
-    #: after an edit while it was archived. The window sends it back as the
-    #: delete's ``keep_file``. False for a listed page.
+    #: path, so the Delete dialog says the file stays. True for a page whose
+    #: file is the person's (``file_origin`` ``folder``), a page no Library
+    #: folder places, and a page Cowork made in a project's own Library
+    #: folder whose file holds none of its versions, as after an edit while
+    #: it was archived. The window sends it back as the delete's
+    #: ``keep_file``. False for a page that isn't archived, which the list
+    #: read never asks about.
     delete_keeps_file: bool = False
 
 
