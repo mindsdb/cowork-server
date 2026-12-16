@@ -1,9 +1,13 @@
 """The Library margin in the local store, on both standalone comments and tray sends."""
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from alembic import command
+
+from cowork.factory import engine_plan_go, engine_wrap_up, lineage
+from cowork.factory.connection_rules import migration_engine
 
 from cowork.factory.contract import (
     ERROR_CODE_HEADER,
@@ -12,17 +16,26 @@ from cowork.factory.contract import (
     FACTORY_LIBRARY_THREADS_PATH,
     FACTORY_SIGNED_IN_HEADER,
     FACTORY_TRAY_DELIVERY_PATH,
+    FACTORY_TRAY_COORDINATOR_PATH,
+    FACTORY_TRAY_NOTE_PATH,
     FACTORY_TRAY_RESOLVE_PATH,
+    FACTORY_TRAY_TAKE_BACK_PATH,
     FACTORY_TRAY_SEND_PATH,
     TRAY_NOTE_MAX_CHARS,
 )
-from cowork.factory.library_threads import link_reply, prepare_reply
+from cowork.factory.library_threads import link_reply, list_threads, prepare_reply
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow
+from cowork.factory.models import AskRow, LibraryTraySendRow
 from cowork.factory.records_delete import delete_all_records
 from cowork.factory.schemas import factory_api_markers
 from cowork.factory.tray import TrayError
 from cowork.factory.write_path import dispose_engines_for, read_transaction, write_transaction
+from cowork.factory.tray_native import wake_engine_sends
+from tests.factory.test_engine_wrap_up import CREDENTIALS, FakeCode
+from tests.factory.test_thread_dispatch import _body
+from tests.factory.test_tray_joins import _prompt, _send
+from tests.factory.test_tray_routes import _coordinator
+from tests.factory.test_tray_screen_evidence import _take_back
 from tests.factory.tray_setup import (
     FIRST,
     MAIN,
@@ -33,6 +46,7 @@ from tests.factory.tray_setup import (
     exit_writer,
     hook,
     hook_capability,
+    launch,
     note_body,
     ready_writer,
     send,
@@ -396,3 +410,161 @@ def test_archive_and_restore_keep_threads_and_page_deletion_removes_them(*, page
     assert library_api.post(f"{path}/delete", headers=WINDOW, json={"keep_file": False}).status_code == 204
     assert factory_home.rows(sql="SELECT * FROM library_threads") == []
     assert factory_home.rows(sql="SELECT * FROM library_thread_replies") == []
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["comment", "send"])
+def test_confirmed_match_moves_without_losing_the_historical_anchor(sent, page, factory_home, library_api):
+    if sent:
+        ready_writer(db_uri=factory_home.db_uri)
+        note = add_note(client=library_api, page_id=page)
+        send(client=library_api, page_id=page, notes=[note]).raise_for_status()
+    else:
+        _create(client=library_api, page=page)
+    [original] = _list(client=library_api, page=page)
+    assert (original["matched_version"], original["matched_line"]) == (1, 3)
+    write(db_uri=factory_home.db_uri, markdown="\n\n" + FIRST, base_version=1)
+    moved = _act(client=library_api, row=original, action="move", version=2, line=5)
+    assert moved["anchor"] == original["anchor"]
+    assert (moved["matched_version"], moved["matched_line"], moved["revision"]) == (2, 5, 1)
+    assert _act(client=library_api, row=original, action="move", version=2, line=5) == moved
+    _act(client=library_api, row=original, action="move", version=2, line=3, expect=409)
+    _act(client=library_api, row=original, action="move", version=1, line=3, expect=422)
+    assert _list(client=library_api, page=page) == [moved]
+
+
+def _downgrade(*, db_uri, revision):
+    config = lineage.factory_alembic_config()
+    engine = migration_engine(db_uri=db_uri)
+    try:
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, revision)
+    finally:
+        engine.dispose()
+
+
+def test_removing_returned_tray_note_preserves_the_conversations_opening(page, factory_home, library_api):
+    ready_writer(db_uri=factory_home.db_uri)
+    note = add_note(client=library_api, page_id=page, note="Opening question")
+    root = send(client=library_api, page_id=page, notes=[note]).json()["send_id"]
+    _typed(client=library_api, send_id=root)
+    [thread] = _list(client=library_api, page=page)
+    sent = _reply(client=library_api, row=thread, text="Follow up")
+    _typed(client=library_api, send_id=sent["send_id"])
+    rows = {row["send_id"]: row for row in sends(client=library_api, page_id=page)}
+    assert rows[root]["thread_id"] is None and rows[sent["send_id"]]["thread_id"] == root
+    response = library_api.post(FACTORY_TRAY_TAKE_BACK_PATH.format(send_id=root), headers=WINDOW)
+    response.raise_for_status()
+    [before] = _list(client=library_api, page=page)
+    library_api.delete(FACTORY_TRAY_NOTE_PATH.format(note_id=note["note_id"]), headers=WINDOW).raise_for_status()
+    [after] = _list(client=library_api, page=page)
+    assert before["entries"] == after["entries"]
+    assert [entry["text"] for entry in after["entries"]] == ["Opening question", "Follow up"]
+    # This store predates opening_text and the original note link has already gone.
+    _downgrade(db_uri=factory_home.db_uri, revision="c81f69db204a@5f6b3890b2ed")
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    assert _list(client=library_api, page=page) == [after]
+
+
+def test_resolving_recalled_delivery_closes_it_to_subsequent_terminal_prompts(page, factory_home, library_api):
+    seq = ready_writer(db_uri=factory_home.db_uri)
+    capability = hook_capability(db_uri=factory_home.db_uri, seq=seq)
+    hook(capability=capability, kind="SessionStart", source="startup")
+    hook(capability=capability, kind="UserPromptSubmit", prompt="Write a report", prompt_id="p-0")
+    hook(capability=capability, kind="Stop", last_assistant_message="Done")
+    set_state(db_uri=factory_home.db_uri, state="idle")
+    root = _create(client=library_api, page=page)
+    answer = _reply(client=library_api, row=root, text="Check this")
+    send_id = answer["send_id"]
+    at = datetime.now(UTC)
+    report = library_api.post(FACTORY_TRAY_DELIVERY_PATH.format(send_id=send_id), headers=MAIN, json=written(entered_at=at))
+    assert report.json()["state"] == "typed"
+    returned = _take_back(library_api=library_api, send_id=send_id, at=at + timedelta(milliseconds=50), evidence="fresh")
+    assert returned.json()["closed"] is False
+    [current] = _list(client=library_api, page=page)
+    closed = _act(client=library_api, row=current, action="resolve")
+    hook(capability=capability, kind="UserPromptSubmit", prompt=_prompt(answer=answer), prompt_id="p-1",
+         received_at=at + timedelta(seconds=4))
+    hook(capability=capability, kind="Stop", last_assistant_message="A new answer", prompt_id="p-1",
+         received_at=at + timedelta(seconds=6))
+    assert _send(factory_home=factory_home, send_id=send_id).closed_at is not None
+    assert _list(client=library_api, page=page) == [closed]
+
+
+def test_removed_thread_reply_stays_out_of_notes_across_downgrade_and_upgrade(page, factory_home, library_api):
+    ready_writer(db_uri=factory_home.db_uri, state="needs_you")
+    ordinary = add_note(client=library_api, page_id=page, note="ordinary")
+    root = _create(client=library_api, page=page)
+    sent = _reply(client=library_api, row=root, text="Remove this")
+    assert sent["delivered"] == "queued"
+    with pytest.raises(RuntimeError, match="outstanding Library thread replies"):
+        _downgrade(db_uri=factory_home.db_uri, revision="c81f69db204a@977e2f33a454")
+    library_api.post(FACTORY_TRAY_DELIVERY_PATH.format(send_id=sent["send_id"]), headers=MAIN,
+                     json={"result": "removed", "reason": "removed_by_user"}).raise_for_status()
+    _downgrade(db_uri=factory_home.db_uri, revision="c81f69db204a@977e2f33a454")
+    assert factory_home.rows(sql="SELECT note FROM library_tray_notes") == [("ordinary",)]
+    run_factory_migrations(db_uri=factory_home.db_uri)
+    assert tray_notes(client=library_api, page_id=page) == [ordinary["note_id"]]
+    assert _list(client=library_api, page=page) == []
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_send_origin_defaults_to_last_answer_unless_the_reader_explicitly_picked(page, factory_home, library_api, explicit):
+    uri = factory_home.db_uri
+    exit_writer(db_uri=uri, seq=ready_writer(db_uri=uri), exit_code=0)
+    _coordinator(db_uri=uri)
+    note = add_note(client=library_api, page_id=page)
+    root = send(client=library_api, page_id=page, notes=[note]).json()["send_id"]
+    [original] = list_threads(db_uri=uri, owner_user_id=OWNER, page_id=page)
+    body = _body(thread=original, to_explicit=explicit)
+    library_api.post(FACTORY_TRAY_SEND_PATH, headers=MAIN, json=body).raise_for_status()
+    moved = library_api.post(FACTORY_TRAY_COORDINATOR_PATH.format(send_id=root), headers=MAIN,
+                             json={"attempt_id": "ra_" + "a" * 32})
+    moved.raise_for_status()
+    with write_transaction(db_uri=uri) as db:
+        older = db.get(LibraryTraySendRow, root)
+        older.reply, older.answered_at, older.state = "My late answer.", datetime.now(UTC), "answered"
+        db.add(older)
+    [after] = _list(client=library_api, page=page)
+    assert after["to"] == ("writer" if explicit else "coordinator")
+    conflict = {**body, "thread_reply": {**body["thread_reply"], "to_explicit": not explicit}}
+    assert library_api.post(FACTORY_TRAY_SEND_PATH, headers=MAIN, json=conflict).status_code == 409
+
+
+@pytest.mark.parametrize("harness,remove", [("codex_engine", False), ("codex_engine", True), ("anton", True)])
+def test_native_reply_waits_for_actual_delivery_or_removal(page, factory_home, library_api, monkeypatch, harness, remove):
+    uri = factory_home.db_uri
+    launch(db_uri=uri, harness=harness)
+    set_state(db_uri=uri, state="working", blocking=True)
+    code = FakeCode()
+    code.turn_running = False
+    monkeypatch.setattr(engine_plan_go, "desktop_code_service", lambda **_: code)
+    monkeypatch.setattr(engine_wrap_up, "desktop_code_service", lambda **_: code)
+    monkeypatch.setattr(engine_wrap_up, "desktop_credentials", lambda: CREDENTIALS)
+    root = _create(client=library_api, page=page)
+    queued = _reply(client=library_api, row=root, text="Wait for the question")
+    assert queued["delivered"] == "queued"
+    [held] = _list(client=library_api, page=page)
+    assert held["resolve_wait"] == "queued"
+    assert _act(client=library_api, row=held, action="resolve", expect=409)["detail"] == "send_queued"
+    direct = library_api.post(FACTORY_TRAY_RESOLVE_PATH.format(send_id=queued["send_id"]), headers=WINDOW)
+    assert direct.status_code == 409 and direct.json()["detail"] == "send_queued"
+    if remove:
+        library_api.post(FACTORY_TRAY_TAKE_BACK_PATH.format(send_id=queued["send_id"]), headers=WINDOW).raise_for_status()
+    set_state(db_uri=uri, state="idle")
+    wake_engine_sends(db_uri=uri)
+    assert len(code.turns) == (0 if remove else 1)
+    [released] = _list(client=library_api, page=page)
+    assert released["resolve_wait"] is None
+    assert _act(client=library_api, row=released, action="resolve")["state"] == "resolved"
+
+
+def test_typed_hosted_followup_during_a_running_turn_can_resolve(page, factory_home, library_api):
+    ready_writer(db_uri=factory_home.db_uri, state="working")
+    root = _create(client=library_api, page=page)
+    sent = _reply(client=library_api, row=root, text="Follow up")
+    delivered = library_api.post(FACTORY_TRAY_DELIVERY_PATH.format(send_id=sent["send_id"]), headers=MAIN, json=written())
+    assert delivered.json()["state"] == "next_step"
+    [current] = _list(client=library_api, page=page)
+    assert current["resolve_wait"] is None
+    assert _act(client=library_api, row=current, action="resolve")["state"] == "resolved"

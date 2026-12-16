@@ -621,6 +621,7 @@ def _answer_with_reply(
             continue
         send.state = "answered"
         send.reply = reply
+        send.reply_at = at
         send.updated_at = at
         send.answered_at = send.answered_at or at
         session.add(send)
@@ -651,6 +652,7 @@ def clear_typing(*, send: LibraryTraySendRow) -> None:
     send.reading_turn_index = None
     send.reading_prompt_id = None
     send.reply = None
+    send.reply_at = None
     send.answered_at = None
     send.answered_version = None
     send.hooks_running_at = None

@@ -16,7 +16,7 @@ from cowork.factory.library_threads import LibraryThread, ThreadCreate, create_t
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import LibraryPageRow, LibraryTrayNoteRow
 from cowork.factory.write_path import read_transaction, write_transaction
-from tests.factory.test_tray_routes import _coordinator
+from tests.factory.test_tray_routes import _age, _coordinator, _stored
 from tests.factory.tray_setup import (
     MAIN,
     OWNER,
@@ -30,6 +30,7 @@ from tests.factory.tray_setup import (
     hook_capability,
     note_body,
     ready_writer,
+    release,
     send,
     sends,
     set_state,
@@ -137,6 +138,71 @@ def test_a_refused_reply_leaves_no_snapshot_or_send(*, factory_home, library_api
     assert tray_events(db_uri=db_uri) == []
     with read_transaction(db_uri=db_uri) as session:
         assert session.exec(LibraryTrayNoteRow.__table__.select()).first() is None
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_only_main_still_waiting_for_the_reply_can_recover_the_handoff(
+    *, factory_home, library_api, page, thread, blocked,
+):
+    db_uri = factory_home.db_uri
+    ready_writer(db_uri=db_uri)
+    if blocked:
+        set_state(db_uri=db_uri, state="needs_you", blocking=True)
+    attempt = "ra_" + "1" * 32
+    body = _body(thread=thread, handoff_attempt=attempt)
+    first = _reply(client=library_api, body=body)
+    recovered = _reply(client=library_api, body=body)
+    assert recovered == first
+    assert recovered["delivered"] == ("queued" if blocked else "to_type")
+    assert recovered["parts"]
+    assert _thread(db_uri=db_uri, page=page).send_ids == [first["send_id"]]
+
+    # Main consumed the response, but the renderer did not hear back. Its new
+    # transport attempt can never authorize a second Enter or queue registration.
+    seen = _reply(client=library_api, body={
+        **body, "thread_reply": {**body["thread_reply"], "handoff_attempt": "ra_" + "2" * 32},
+    })
+    assert (seen["send_id"], seen["delivered"], seen["parts"]) == (first["send_id"], "already_dispatched", [])
+    if blocked:
+        set_state(db_uri=db_uri, state="idle")
+        available = release(client=library_api, send_id=first["send_id"])
+        assert available.json()["delivered"] == "to_type"
+        assert available.json()["parts"] == first["parts"]
+    path = FACTORY_TRAY_DELIVERY_PATH.format(send_id=first["send_id"])
+    assert library_api.post(path, headers=MAIN, json=written()).json()["state"] == "typed"
+    assert _reply(client=library_api, body=body)["delivered"] == "already_dispatched"
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_a_new_main_cannot_retype_an_unacknowledged_reply_after_restart(
+    *, factory_home, library_api, page, thread, blocked,
+):
+    db_uri = factory_home.db_uri
+    ready_writer(db_uri=db_uri)
+    if blocked:
+        set_state(db_uri=db_uri, state="needs_you", blocking=True)
+    body = _body(thread=thread, handoff_attempt="ra_" + "1" * 32)
+    send_id = _reply(client=library_api, body=body)["send_id"]
+
+    # The old process died before recording a delivery. Its transport token
+    # died with it. The new process may see the receipt but cannot authorize Enter.
+    body["thread_reply"]["handoff_attempt"] = "ra_" + "2" * 32
+    receipt = _reply(client=library_api, body=body)
+    assert (receipt["send_id"], receipt["delivered"], receipt["parts"]) == (send_id, "already_dispatched", [])
+    if blocked:
+        # The new queue's startRead posts this delivery for every unclaimed tray send.
+        route = FACTORY_TRAY_DELIVERY_PATH.format(send_id=send_id)
+        assert library_api.post(route, headers=MAIN, json={"result": "removed", "reason": "restarted"}).status_code == 200
+    else:
+        _age(factory_home=factory_home, send_id=send_id, seconds=121)
+        sends(client=library_api, page_id=page)
+    returned = _stored(factory_home=factory_home, send_id=send_id)
+    assert (returned.state, returned.reason) == ("returned", "restarted" if blocked else "not_delivered")
+    recovered = _thread(db_uri=db_uri, page=page)
+    assert recovered.send_ids == [send_id]
+    assert recovered.entries[-1].text == body["thread_reply"]["text"]
+    assert recovered.resolve_wait is None
+    assert _reply(client=library_api, body=body)["delivered"] == "already_dispatched"
 
 
 def test_a_returned_reply_keeps_its_snapshot_out_of_the_tray(*, factory_home, library_api, page, thread):

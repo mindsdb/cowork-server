@@ -308,7 +308,7 @@ def test_the_tray_literals_and_bodies():
         "intent", "notes", "page_id", "screen", "summary", "thread_reply", "to",
     ]
     assert sorted(tray_contracts.TrayThreadReply.model_fields) == [
-        "line", "request_id", "revision", "text", "thread_id", "to", "version",
+        "handoff_attempt", "line", "request_id", "revision", "text", "thread_id", "to", "to_explicit", "version",
     ]
     assert sorted(tray_contracts.TrayScreenRead.model_fields) == ["session_id", "turn"]
     assert sorted(tray_contracts.TrayNoteList.model_fields) == ["coordinator", "notes", "returned", "writer"]
@@ -318,7 +318,7 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "harness", "intent", "note_count", "notes",
         "page_id", "passages", "project_id", "read_at", "reason", "reopen", "reply", "resolved_at", "send_id",
-        "sent_message", "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
+        "sent_message", "sent_notes", "session_id", "state", "thread_id", "to", "updated_at", "work_item_id",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):

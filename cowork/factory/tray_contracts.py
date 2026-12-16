@@ -445,7 +445,10 @@ class TrayThreadReply(BaseModel):
     line: int = Field(strict=True, ge=1, le=TRAY_LINE_MAX)
     text: str = Field(min_length=1, max_length=TRAY_NOTE_MAX_CHARS)
     to: TrayRecipient
+    to_explicit: bool | None = Field(default=None, strict=True)
     request_id: UUID
+    # Desktop main repeats this only while it has not received the hosted handoff.
+    handoff_attempt: str | None = Field(default=None, pattern=TRAY_RELEASE_ATTEMPT_ID_PATTERN)
 
 
 class TraySendRequest(BaseModel):
@@ -702,6 +705,7 @@ class TraySendRow(BaseModel):
     """One send in a page's Sent tab, or in a work item's sends."""
 
     send_id: str
+    thread_id: str | None = None
     page_id: str
     project_id: str
     #: The work item of the send's page when the send was made; None for a

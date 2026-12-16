@@ -23,7 +23,6 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.tray_contracts import TRAY_OPEN_STATES, TrayReason, TrayRecipient
 from cowork.factory.tray_joins import send_changed
 from cowork.factory.tray_message import typed_note
-from cowork.factory.tray_reopen import withdraw_reopen
 from cowork.factory.write_path import read_transaction, write_transaction
 
 
@@ -39,15 +38,18 @@ class ThreadCreate(BaseModel):
 class ThreadChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["resolve", "reopen", "reanchor", "orphan"]
+    action: Literal["resolve", "reopen", "reanchor", "orphan", "move"]
     revision: int = Field(ge=1, strict=True)
     version: int = Field(ge=1, strict=True)
     anchor: Anchor | None = None
+    line: int | None = Field(default=None, strict=True, ge=1, le=TRAY_LINE_MAX)
 
     @model_validator(mode="after")
     def _selection(self) -> Self:
         if (self.action == "reanchor") != (self.anchor is not None):
             raise ValueError("Only re-anchoring takes a new selection")
+        if (self.action == "move") != (self.line is not None):
+            raise ValueError("Only a matched passage takes a line")
         return self
 
 
@@ -69,6 +71,8 @@ class LibraryThread(BaseModel):
     thread_id: str
     page_id: str
     anchor: Anchor
+    matched_version: int
+    matched_line: int
     state: Literal["open", "orphaned", "resolved"]
     revision: int
     to: TrayRecipient
@@ -99,6 +103,9 @@ class _Conversation:
     sends: list[LibraryTraySendRow] = field(default_factory=list)
     entries: list[ThreadEntry] = field(default_factory=list)
     returned: list[ReturnedDelivery] = field(default_factory=list)
+    picked_recipient: TrayRecipient | None = None
+    last_answer_at: datetime | None = None
+    last_answer_from: TrayRecipient | None = None
 
     def add_send(self, *, send: LibraryTraySendRow, text: str, request_id: str | None) -> None:
         # The user may send the local comment itself as the first Reply.
@@ -112,9 +119,12 @@ class _Conversation:
             self.returned.append(ReturnedDelivery(
                 send_id=send.send_id, request_id=request_id, reason=send.reason, agent_name=send.agent_name,
             ))
-        if send.reply and send.answered_at is not None:
+        reply_at = send.reply_at or send.answered_at
+        if send.reply and reply_at is not None:
+            if self.last_answer_at is None or reply_at >= self.last_answer_at:
+                self.last_answer_at, self.last_answer_from = reply_at, send.recipient_kind
             self.entries.append(ThreadEntry(
-                author=send.agent_name, text=send.reply, created_at=send.answered_at, send_id=send.send_id,
+                author=send.agent_name, text=send.reply, created_at=reply_at, send_id=send.send_id,
             ))
 
     def resolved_count(self) -> int:
@@ -129,16 +139,24 @@ class _Conversation:
         return self.row.state
 
     def wait(self) -> Literal["sending", "queued"] | None:
-        if any(send.state == "sending" for send in self.sends):
+        waiting = {tray.resolve_wait(send=send) for send in self.sends}
+        if "sending" in waiting:
             return "sending"
-        if any(send.state == "queued" for send in self.sends):
+        if "queued" in waiting:
             return "queued"
         return None
 
     def view(self, *, page: LibraryPageRow) -> LibraryThread:
-        recipient = self.sends[-1].recipient_kind if self.sends else "writer"
+        anchor = Anchor.model_validate(self.row.anchor)
+        recipient = self.picked_recipient
+        if recipient is None and self.sends and self.row.thread_id.startswith("snd_"):
+            recipient = self.last_answer_from or self.sends[0].recipient_kind
+        if recipient is None:
+            recipient = self.sends[-1].recipient_kind if self.sends else "writer"
         return LibraryThread(
-            thread_id=self.row.thread_id, page_id=page.page_id, anchor=Anchor.model_validate(self.row.anchor),
+            thread_id=self.row.thread_id, page_id=page.page_id, anchor=anchor,
+            matched_version=self.row.matched_version or anchor.version,
+            matched_line=self.row.matched_line or anchor.block_line,
             state=self.state(), revision=self.row.revision, to=recipient if page.writer_session_id else "coordinator",
             entries=sorted(self.entries, key=lambda entry: entry.created_at),
             send_ids=[send.send_id for send in self.sends], resolve_wait=self.wait(),
@@ -185,6 +203,11 @@ def _conversations(
             if group is None or reply.owner_user_id != page.owner_user_id:
                 continue
             text = notes[0][0].note if notes else reply.text
+            if reply.to_explicit is True:
+                group.picked_recipient = reply.recipient
+            elif reply.to_explicit is None:
+                # The preceding reader stored only its final selection, including transfers.
+                group.picked_recipient = send.recipient_kind
         else:
             group = groups.get(send.send_id)
             if group is None:
@@ -197,9 +220,10 @@ def _conversations(
                 group = _Conversation(row=LibraryThreadRow(
                     thread_id=send.send_id, owner_user_id=page.owner_user_id, page_id=page.page_id,
                     anchor=anchor.model_dump(mode="json"), created_at=send.created_at, state="open", revision=1,
+                    opening_text=tray.opening_message(send=send, carried=notes),
                 ))
                 groups[send.send_id] = group
-            text = "\n\n".join(part for part in [send.summary, *(link.note for link, _ in notes)] if part)
+            text = group.row.opening_text
         group.add_send(send=send, text=text or "", request_id=reply.request_id if reply else None)
     return groups
 
@@ -256,12 +280,11 @@ def _resolve(*, session: Session, group: _Conversation) -> None:
     if wait is not None:
         raise tray.TrayError(code="send_queued" if wait == "queued" else "delivery_pending")
     for send in group.sends:
-        if send.state not in TRAY_OPEN_STATES:
+        if send.state == "returned" and tray._closed(session=session, send=send):
             continue
-        if send.state == "proposed":
-            withdraw_reopen(session=session, send=send)
-        send.state = "resolved"
-        send.resolved_at = send.updated_at = datetime.now(UTC)
+        if not tray.resolve_in_transaction(session=session, send=send):
+            continue
+        send.updated_at = datetime.now(UTC)
         session.add(send)
         session.flush()
         append_in_transaction(session=session, event=send_changed(session=session, send=send, source="window"))
@@ -279,6 +302,15 @@ def change_thread(
         if change.revision != row.revision:
             raise tray.TrayError(code="request_conflict")
         state = group.state()
+        if change.action == "move" and state == "open":
+            anchor = Anchor.model_validate(row.anchor)
+            if change.version == (row.matched_version or anchor.version):
+                if change.line != (row.matched_line or anchor.block_line):
+                    raise tray.TrayError(code="request_conflict")
+            else:
+                row.matched_version, row.matched_line = change.version, change.line
+                session.add(row)
+            return group.view(page=page)
         if change.action == "resolve" and state in ("open", "orphaned"):
             _resolve(session=session, group=group)
         elif change.action == "reopen" and state == "resolved":
@@ -289,6 +321,7 @@ def change_thread(
         elif change.action == "reanchor" and state == "orphaned" and change.anchor is not None:
             _check_anchor(page=page, anchor=change.anchor)
             row.anchor = change.anchor.model_dump(mode="json")
+            row.matched_version, row.matched_line = change.anchor.version, change.anchor.block_line
             row.state = "open"
         else:
             raise tray.TrayError(code="request_conflict")
@@ -302,7 +335,7 @@ def change_thread(
 
 def replayed_reply(
     *, session: Session, owner_user_id: str, thread_id: str, revision: int, version: int,
-    request_id: UUID | str, to: TrayRecipient, text: str,
+    request_id: UUID | str, to: TrayRecipient, text: str, to_explicit: bool | None = None,
 ) -> str | None:
     """Return the original receipt even if the page, selection or recipient has since changed."""
     prior = session.exec(select(LibraryThreadReplyRow).where(
@@ -310,8 +343,8 @@ def replayed_reply(
     )).one_or_none()
     if prior is None:
         return None
-    if (prior.thread_id, prior.text, prior.recipient, prior.revision, prior.version) != (
-        thread_id, text, to, revision, version,
+    if (prior.thread_id, prior.text, prior.recipient, prior.revision, prior.version, prior.to_explicit) != (
+        thread_id, text, to, revision, version, to_explicit,
     ):
         raise tray.TrayError(code="request_conflict")
     return prior.send_id
@@ -319,7 +352,7 @@ def replayed_reply(
 
 def prepare_reply(
     *, session: Session, owner_user_id: str, page_id: str, thread_id: str, revision: int, version: int,
-    request_id: UUID | str, to: TrayRecipient, text: str,
+    request_id: UUID | str, to: TrayRecipient, text: str, to_explicit: bool | None = None,
 ) -> tuple[Anchor, str | None]:
     """Check the displayed thread and replay a lost receipt before any new delivery.
 
@@ -332,7 +365,7 @@ def prepare_reply(
     anchor = Anchor.model_validate(row.anchor)
     existing = replayed_reply(
         session=session, owner_user_id=owner_user_id, thread_id=thread_id, revision=revision,
-        version=version, request_id=request_id, to=to, text=text,
+        version=version, request_id=request_id, to=to, text=text, to_explicit=to_explicit,
     )
     if existing is not None:
         return anchor, existing
@@ -349,7 +382,7 @@ def prepare_reply(
 
 def link_reply(
     *, session: Session, owner_user_id: str, page_id: str, thread_id: str, request_id: UUID | str,
-    send_id: str, to: TrayRecipient, text: str,
+    send_id: str, to: TrayRecipient, text: str, to_explicit: bool | None = None,
 ) -> None:
     """Bind the new send to its thread before the transaction announces it."""
     page = tray._owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
@@ -358,7 +391,7 @@ def link_reply(
         raise tray.TrayError(code="not_found")
     session.add(LibraryThreadReplyRow(
         send_id=send_id, thread_id=row.thread_id, owner_user_id=owner_user_id, request_id=str(request_id),
-        revision=row.revision, version=page.head_version, recipient=to, text=text,
+        revision=row.revision, version=page.head_version, recipient=to, text=text, to_explicit=to_explicit,
     ))
     row.revision += 1
     session.add(row)

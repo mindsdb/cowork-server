@@ -1599,9 +1599,8 @@ class LibraryTraySendRow(FactoryModel, table=True):
     reason: str | None = None
     #: ``idle`` or ``working`` on a send that answered ``to_type``.
     writer_state: str | None = None
-    #: The attempt id of the release that moved the send to ``sending``
-    #: (``TrayRelease.attempt_id``), so a repeat of that release, whose answer
-    #: desktop main never got, answers ``to_type`` again.
+    #: Main's current handoff attempt. It can recover an unread hosted reply or
+    #: queue release until a later attempt or delivery supersedes it.
     release_attempt_id: str | None = None
     inline: bool
     #: The notes the send carried when it was made. A note the user removes
@@ -1619,6 +1618,8 @@ class LibraryTraySendRow(FactoryModel, table=True):
     reading_prompt_id: str | None = None
     answered_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     reply: str | None = None
+    #: Time of the agent's words, which can follow a page save that already answered the send.
+    reply_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     answered_version: int | None = None
     resolved_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
     #: When the user's latest take-back key reached desktop main. A prompt
@@ -1699,6 +1700,10 @@ class LibraryThreadRow(FactoryModel, table=True):
     #: An explicit Reopen leaves old deliveries resolved. A later resolution in Sent may close the thread again.
     resolved_at_reopen: int = 0
     created_at: datetime = Field(sa_type=UTCDateTime)
+    matched_version: int | None = None
+    matched_line: int | None = None
+    #: The opening message of a send-origin conversation stays after the tray note is removed.
+    opening_text: str | None = None
     #: Only standalone comments have these fields. Keep creation idempotent across a later re-anchor.
     comment: str | None = None
     request_id: str | None = None
@@ -1721,6 +1726,7 @@ class LibraryThreadReplyRow(FactoryModel, table=True):
     #: What this click sent, before a possible queue edit or a transfer to the coordinator.
     text: str
     recipient: str
+    to_explicit: bool | None = None
     revision: int
     version: int
 
