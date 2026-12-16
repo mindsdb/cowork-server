@@ -22,11 +22,11 @@ from .model import (
     Block,
     Doc,
     Tab,
+    chart_columns,
     chart_source_table,
     find_tab,
     image_src_ok,
     is_web_image,
-    name_key,
     to_number,
 )
 from .theme import theme_scheme
@@ -411,26 +411,28 @@ def inline_html(text: str) -> str:
     return "".join(out)
 
 
+_INLINE_TAG = re.compile(r"<[^>]*>")
+
+
+def inline_plain(text: str) -> str:
+    """Inline Markdown as the words it shows, on one line."""
+    return html.unescape(_INLINE_TAG.sub("", inline_html(text.replace("\n", " "))))
+
+
 def chart_rows(doc_tab: dict[str, Any], b: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
-    """A chart's labels and series, from its own data or its source table."""
+    """A chart's labels (plain text) and series, from its own data or its source table."""
     src = b.get("source")
     if not src:
         return list(b.get("x", [])), list(b.get("series", []))
     table = chart_source_table(doc_tab, b)
     if table is None:
         return [], []
-    cols = {name_key(c["name"]): c for c in table["columns"]}
-    xcol = cols.get(name_key(src["x"]))
+    xcol, ycols = chart_columns(table, src)
     if xcol is None:
         return [], []
-    labels = [r["cells"].get(xcol["id"], "") for r in table["rows"]]
-    series = []
-    for name in src["y"]:
-        c = cols.get(name_key(name))
-        if c is None:
-            continue
-        series.append({"name": c["name"], "values": [to_number(r["cells"].get(c["id"], "")) for r in table["rows"]]})
-    return labels, series
+    labels = [inline_plain(r["cells"].get(xcol["id"], "")) for r in table["rows"]]
+    return labels, [{"name": c["name"], "values": [to_number(r["cells"].get(c["id"], "")) for r in table["rows"]]}
+                    for c in ycols]
 
 
 def _chart_table_html(labels: list[str], series: list[dict[str, Any]]) -> str:
