@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1226,6 +1227,96 @@ def test_a_clone_answers_the_row_of_a_checkout_of_the_same_repository_already_th
         "app-1", str(checkout.resolve()), "git@github.com:Acme/App.git", "feature/docs",
     )
     assert sorted(path.name for path in parent.iterdir()) == ["app"]
+
+
+def cloned_then_moved_on(tmp_path: Path) -> tuple[Path, Path]:
+    """A repository, and a checkout cloned from it one commit ago."""
+    source = repository(tmp_path, "app")
+    parent = tmp_path / "Projects"
+    parent.mkdir()
+    git(parent, "clone", "--quiet", str(source), "app")
+    checkout = parent / "app"
+    git(checkout, "config", "user.email", "cowork@example.invalid")
+    git(checkout, "config", "user.name", "Cowork Test")
+    (source / "notes.py").write_text("new\n", encoding="utf-8")
+    git(source, "add", ".")
+    git(source, "commit", "-m", "add notes")
+    git(source, "branch", "feature")
+    return source, checkout
+
+
+def reuse_checkout(tmp_path: Path, *, source: Path, checkout: Path, update: bool = True) -> None:
+    row = CodeProjectService(tmp_path / "coding").clone_repository(request=RepositoryClone(
+        id="app-1", source_url=str(source), parent_path=str(checkout.parent), update_existing=update,
+    ))
+    assert isinstance(row, RepositoryResource)
+    assert row.local_path == str(checkout.resolve())
+
+
+def test_an_update_brings_a_reused_checkouts_unchanged_default_branch_up_to_date(tmp_path: Path) -> None:
+    source, checkout = cloned_then_moved_on(tmp_path)
+
+    reuse_checkout(tmp_path, source=source, checkout=checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == git(source, "rev-parse", "HEAD")
+    assert (checkout / "notes.py").read_text(encoding="utf-8") == "new\n"
+    assert git(checkout, "status", "--porcelain") == ""
+
+
+def test_a_reused_checkout_stays_as_it_is_when_no_update_is_asked(tmp_path: Path) -> None:
+    source, checkout = cloned_then_moved_on(tmp_path)
+    before = git(checkout, "for-each-ref")
+
+    reuse_checkout(tmp_path, source=source, checkout=checkout, update=False)
+
+    assert git(checkout, "for-each-ref") == before
+    assert not (checkout / "notes.py").exists()
+
+
+def _edit(checkout: Path) -> None:
+    (checkout / "README.md").write_text("mine\n", encoding="utf-8")
+
+
+def _untracked(checkout: Path) -> None:
+    (checkout / "mine.txt").write_text("mine\n", encoding="utf-8")
+
+
+def _own_commit(checkout: Path) -> None:
+    git(checkout, "commit", "--allow-empty", "-m", "mine")
+
+
+def _other_branch(checkout: Path) -> None:
+    git(checkout, "switch", "--quiet", "-c", "feature")
+
+
+def _detached(checkout: Path) -> None:
+    git(checkout, "switch", "--quiet", "--detach")
+
+
+@pytest.mark.parametrize("change", [_edit, _untracked, _own_commit, _other_branch, _detached])
+def test_an_update_leaves_a_checkout_the_user_changed_as_it_is(tmp_path: Path, change: Callable[[Path], None]) -> None:
+    source, checkout = cloned_then_moved_on(tmp_path)
+    change(checkout)
+    before = (git(checkout, "rev-parse", "HEAD"), git(checkout, "for-each-ref", "refs/heads"), git(checkout, "status", "--porcelain"))
+
+    reuse_checkout(tmp_path, source=source, checkout=checkout)
+
+    assert (
+        git(checkout, "rev-parse", "HEAD"), git(checkout, "for-each-ref", "refs/heads"), git(checkout, "status", "--porcelain"),
+    ) == before
+    assert not (checkout / "notes.py").exists()
+
+
+def test_a_checkout_whose_remote_cannot_be_reached_is_still_reused(tmp_path: Path, caplog) -> None:
+    source, checkout = cloned_then_moved_on(tmp_path)
+    before = git(checkout, "rev-parse", "HEAD")
+    source.rename(tmp_path / "moved")
+    (tmp_path / "app").symlink_to(tmp_path / "nowhere")
+
+    reuse_checkout(tmp_path, source=source, checkout=checkout)
+
+    assert git(checkout, "rev-parse", "HEAD") == before
+    assert "Kept the checkout app as it was" in caplog.text
 
 
 def test_a_clone_refuses_a_checkout_of_another_repository_already_there(tmp_path: Path) -> None:
