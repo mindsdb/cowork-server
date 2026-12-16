@@ -39,8 +39,10 @@ A new presentation is a **web presentation** unless the user asks for a file:
 - **A copy of a web presentation.** When the user asks for a PowerPoint or
   Google Slides copy of a web presentation that already exists, it is a copy,
   not a new deck: skip sections 2 to 4 and reproduce the deck as it is, the
-  same slides, text, look and speaker notes, as an editable .pptx (for Google
-  Slides, then upload it to Drive). The viewer's Export sends the full steps.
+  same slides, text, look and speaker notes, as an editable .pptx. Text stays
+  text, never a picture of a slide. For Google Slides, upload the .pptx to
+  Drive with mimeType `application/vnd.google-apps.presentation`; if that
+  fails, deliver the .pptx and say so.
 
 ## 2. Classify the request
 
