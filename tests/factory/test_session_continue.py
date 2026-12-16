@@ -37,6 +37,7 @@ from cowork.factory.models import AskRow, FactorySendRecordRow
 from cowork.factory.send_record_contracts import SIGN_OFF_LINE
 from cowork.factory.session_launches import active_launch_in_transaction
 from cowork.factory.sign_off_line import send_due_sign_off_lines, send_engine_line
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_joins import SUBMIT_CHECK
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -563,3 +564,89 @@ async def test_a_codex_engine_continue_on_a_deleted_task_answers_records_deleted
         _refused(await client.post(agent.path, headers=START), 409, EngineRecordsDeleted.code)
     # A task read that fails claims nothing; a turn Code refuses for good keeps its claim, since nothing reads the line.
     assert (agent.go_used_at() is None) is (case == "task_read")
+
+
+def _handoff_under_way(agent: _Agent) -> bool:
+    """The snapshot's ``SnapshotWorkItem.handoff_under_way`` for the agent's work item."""
+    item, = (row for row in read_factory_state(db_uri=agent.db_uri, owner_user_id=OWNER).work_items
+             if row.id == agent.item_id)
+    return item.handoff_under_way
+
+
+def _answer_ages(agent: _Agent) -> None:
+    """Twice the submit check passes after the answer and any claim of its line."""
+    with write_transaction(db_uri=agent.db_uri) as db:
+        ask = db.get_one(AskRow, agent.sign_off.ask_id)
+        assert ask.answered_at is not None
+        ask.answered_at -= 2 * SUBMIT_CHECK
+        if ask.go_used_at is not None:
+            ask.go_used_at -= 2 * SUBMIT_CHECK
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_engine"])
+async def test_a_sign_offs_line_is_under_way_until_the_agents_next_turn(
+    api, factory_home, factory_work_item_project, monkeypatch, harness,
+):
+    """The person's Sign off leaves the agent idle until its line starts the next turn, so the snapshot says a
+    hand-off is under way through that wait."""
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch, harness=harness)
+        assert _handoff_under_way(agent)
+        agent.turn_starts(index=2)
+        assert not _handoff_under_way(agent)
+
+
+async def test_a_queued_line_stays_under_way_past_the_submit_check(api, factory_home, factory_work_item_project,
+                                                                   monkeypatch):
+    """Desktop main holds the line until the tab is free, which may take longer than the submit check."""
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
+        record = _new_record()
+        assert await _type_line(client, agent, record) == 200
+        _answer_ages(agent)
+        assert _handoff_under_way(agent)
+        await _line_typed(client, agent, record)
+        assert _handoff_under_way(agent)
+        _submit_check_passes(agent, record)
+        assert not _handoff_under_way(agent)
+
+
+@pytest.mark.parametrize("how", ["restarted", "tab_gone"])
+async def test_a_line_that_never_reaches_the_agent_ends_the_hand_off(api, factory_home, factory_work_item_project,
+                                                                      monkeypatch, how):
+    """Once the line can no longer arrive on its own, Continue carries it, and the work item no longer waits on it."""
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
+        record = _new_record()
+        assert await _type_line(client, agent, record) == 200
+        await _line_never_reaches(client, agent, record, how)
+        _answer_ages(agent)
+        assert not _handoff_under_way(agent)
+
+
+async def test_an_unclaimed_line_waits_one_submit_check(api, factory_home, factory_work_item_project, monkeypatch):
+    """A line the window never queued stops counting once the submit check has passed since the answer."""
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
+        _answer_ages(agent)
+        assert not _handoff_under_way(agent)
+
+
+async def test_a_send_back_sends_no_line_and_holds_no_hand_off(api, factory_home, factory_work_item_project,
+                                                               monkeypatch):
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch, decision="send_back")
+        assert not _handoff_under_way(agent)
+
+
+async def test_a_line_an_earlier_launch_left_queued_holds_no_hand_off_after_a_restore(
+    api, factory_home, factory_work_item_project, monkeypatch,
+):
+    """Cowork quit while the line waited in the queue, and a restore opened a new launch, whose desktop main holds no
+    line, so the line arrives only through Continue."""
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
+        assert await _type_line(client, agent) == 200
+        agent.relaunches()
+        _answer_ages(agent)
+        assert not _handoff_under_way(agent)

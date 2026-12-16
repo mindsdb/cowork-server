@@ -384,14 +384,29 @@ def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id
     return signed
 
 
+def _start_unused():
+    """The condition that picks a Start whose go is recorded and not used yet: its launch hasn't claimed it."""
+    return (AskRow.decision == "start") & col(AskRow.go_recorded_at).is_not(None) & col(AskRow.go_used_at).is_(None)
+
+
 def outstanding_handoff(*, session: Session, item: WorkItem, subject_session_id: str) -> AskRow | None:
     """The subject's newest hand-off ask that holds its hand-off: an open one, or a go recorded and not used yet.
     While one exists, no path opens another hand-off ask on the subject."""
     asks = _subject_asks(item=item, subject_session_id=subject_session_id)
-    return session.exec(asks.where(
-        (AskRow.state == "open") | ((AskRow.decision == "start") & col(AskRow.go_recorded_at).is_not(None)
-                                    & col(AskRow.go_used_at).is_(None))
-    ).limit(1)).first()
+    return session.exec(asks.where((AskRow.state == "open") | _start_unused()).limit(1)).first()
+
+
+def starts_on_their_way(*, session: Session, owner_user_id: str) -> set[str]:
+    """The owner's work items with a Start on its way to its agent: a next-agent go recorded and not used yet
+    (_start_unused), from the click until the launch that uses it, whose attempt no cancellation took
+    (``FactoryLaunchCancellation``). A launch that fails opens its ask again and clears the go
+    (``ask_broker.reopen_launch_ask``), so the item waits on the person then."""
+    return {item_id for item_id in session.exec(select(AskRow.work_item_id).where(
+        AskRow.user_id == owner_user_id, AskRow.kind == "next_agent", col(AskRow.work_item_id).is_not(None),
+        _start_unused(),
+        col(AskRow.launch_session_id).is_(None)
+        | col(AskRow.launch_session_id).not_in(select(FactoryLaunchCancellation.session_id)),
+    )).all() if item_id is not None}
 
 
 def _report_written(*, session: Session, item: WorkItem, subject_session_id: str, draft: str = "") -> bool:
