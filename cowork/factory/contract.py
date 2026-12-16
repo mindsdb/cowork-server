@@ -1937,6 +1937,8 @@ RelaunchRefusal = Literal[
     # 409: a reopen returned the notes to the tray or could not check the page.
     "stale_passage",
     "page_check_failed",
+    # 409: a detached checkout required by the writer of a completed item is unavailable.
+    "checkout_unavailable",
 ]
 
 

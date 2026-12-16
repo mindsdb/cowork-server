@@ -40,7 +40,7 @@ from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspe
 from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import _change_in_transaction, _owned_row, _read, get_work_item
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 
 logger = logging.getLogger(__name__)
@@ -277,9 +277,14 @@ def _cleanup_locked(*, db_uri: str, owner: str, item_id: str) -> None:
     outcome = apply_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved,
                          codex_tabs=frozenset(codex_tabs))
     if outcome.status == "complete":
-        for session_id in members.keys() | former:
-            remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id,
-                                  factory_only=session_id not in known_snapshots)
+        # Both native and hosted Library reopens hold this lock from skill pin to launch commit.
+        with writer_lock(db_uri=db_uri):
+            with read_transaction(db_uri=db_uri) as session:
+                item_row = _owned_row(session=session, owner_user_id=owner, work_item_id=item_id)
+                retained = set((item_row.lifecycle_receipt or {}).get("retained_skills", []))
+            for session_id in (members.keys() | former) - retained:
+                remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id,
+                                      factory_only=session_id not in known_snapshots)
     def settle(session: Session, row: FactoryWorkItemRow) -> None:
         row.cleanup_consent = None if outcome.status == "complete" else outcome.remaining.model_dump(mode="json")
         row.pending_close = "cleanup" if outcome.status in {"changed", "unavailable"} else None

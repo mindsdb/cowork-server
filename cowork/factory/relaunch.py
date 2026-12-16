@@ -129,7 +129,9 @@ from cowork.factory.tray import (
     TrayError, TrayStale, check_reopen_in_transaction, check_reopen_send, reopen_send_in_transaction,
 )
 from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest, TraySendAnswer
-from cowork.factory.tray_reopen import ReopenRefused, claim_reopen_go, give_branch_back, take_branch_back
+from cowork.factory.tray_reopen import (
+    ReopenRefused, claim_reopen_go, closed_writer_followup, give_branch_back, retain_followup_skills, take_branch_back,
+)
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -246,7 +248,7 @@ def _holds_branch(*, session: Session, launch: FactoryEventRow, data: SessionLau
     return branch_worktrees.has_branch_authority(session=session, session_id=launch.session_id)
 
 
-def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch) -> RelaunchRefusal | None:
+def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch, closed_followup: bool = False) -> RelaunchRefusal | None:
     """Why ``intent`` may not relaunch the session, or None when it may.
     The intent's own refusal answers a session with no tab row or agent row,
     and one whose state the intent doesn't relaunch. A session the intent
@@ -276,7 +278,8 @@ def _refusal(*, intent: RelaunchIntent, newest: _NewestLaunch) -> RelaunchRefusa
             # lost leaves its own launch open with no process on it, and the
             # retry naming that launch reopens it. An agent a later one
             # continues is never reopened, as its resume preview refuses it.
-            allowed = ((not newest.active or (newest.unregistered_relaunch and newest.data.relaunch == "reopen"))
+            allowed = ((not newest.active or (closed_followup and newest.receipt is not None)
+                        or (newest.unregistered_relaunch and newest.data.relaunch == "reopen"))
                        and not newest.continued)
         case "start_again":
             # Whatever ended the trust step's process: the user quitting
@@ -521,7 +524,9 @@ def _relaunch_in_transaction(
         except ReopenRefused as refused:
             raise RelaunchRefused(status_code=409, detail=refused.code) from None
         reopened = reopen_send_in_transaction(session=session, send=send, replay=replay)
-    refusal = _refusal(intent=request.intent, newest=newest)
+    closed_followup = (reopen_send_id is not None
+                       and closed_writer_followup(session=session, launch=launch, projection=newest.projection))
+    refusal = _refusal(intent=request.intent, newest=newest, closed_followup=closed_followup)
     if refusal is not None:
         raise RelaunchRefused(status_code=409, detail=refusal)
     tab, projection = newest.tab, newest.projection
@@ -591,6 +596,8 @@ def _relaunch_in_transaction(
         ),
     )
     launched = append_in_transaction(session=session, event=event)
+    if closed_followup:
+        retain_followup_skills(session=session, launch=launched.row)
     withdrawn = withdraw_for_session_event(session=session, event=event)
     withdrawn += _withdraw_ended_recovery(session=session, launch=launch)
     created_page_ids: list[str] = []
@@ -618,7 +625,7 @@ def _relaunch_in_transaction(
                 session=session, session_id=session_id, project_id=launch.project_id,
                 work_kind=item.work_kind if item is not None else None, flow_agent=started.flow_agent,
                 harness=launch.harness, namespace_requires=not codex and not locked,
-                expected_digest=expected_digest, reopen_ended=request.intent == "reopen" and newest.ended_by_user,
+                expected_digest=expected_digest, reopen_ended=request.intent == "reopen" and (newest.ended_by_user or closed_followup),
             )
         except GoRefused as error:
             raise RelaunchRefused(status_code=error.status_code, detail=error.detail, headers=error.headers) from error
@@ -717,7 +724,7 @@ def relaunch(
 def _tray_refusal(error: TrayError) -> RelaunchRefused:
     if isinstance(error, TrayStale):
         return RelaunchRefused(status_code=409, detail="stale_passage", notes=error.note_ids)
-    if error.code in ("branch_not_held", "page_check_failed"):
+    if error.code in ("branch_not_held", "page_check_failed", "checkout_unavailable"):
         return RelaunchRefused(status_code=409, detail=error.code)
     # A missing send and invalid note ids must not expose another writer's state.
     return RelaunchRefused(status_code=409, detail="reopen_unavailable")

@@ -155,7 +155,8 @@ from cowork.factory.tray_message import (
 )
 from cowork.factory.tray_phantoms import end_phantom_turn, end_restored_turn
 from cowork.factory.tray_reopen import (
-    ReopenRefused, claim_reopen_go, drop_unused_reopen_skills, give_branch_back, gone_line, open_reopen_ask,
+    ReopenRefused, check_followup_checkout, claim_reopen_go, closed_writer_item_state, drop_unused_reopen_skills,
+    give_branch_back, gone_line, open_reopen_ask,
     pin_reopen_skills, record_reopen_launch_in_transaction, reopen_go_recorded, reopen_go_used, reopen_of,
     reopen_off_refusal, take_branch_back, withdraw_reopen,
 )
@@ -291,6 +292,7 @@ class _PageWriter(NamedTuple):
     launch: FactoryEventRow
     #: Whether the launch is still open.
     active: bool
+    closed_item_state: str | None
 
 
 class _Recipient(NamedTuple):
@@ -298,8 +300,7 @@ class _Recipient(NamedTuple):
     agent_name: str
     launch: FactoryEventRow
     answer: WriterAnswer
-    #: The writer's Agents row is Ended and its terminal is gone, so a send
-    #: waits for the user's go to reopen it (``tray_reopen``).
+    #: Send proposes Reopen for an ended writer or a supported writer stopped on its closed item.
     ended: bool
 
 
@@ -363,6 +364,13 @@ def queue_outcome(*, answer: WriterAnswer, send_now: bool) -> QueueOutcome:
     if answer == "tab_gone":
         return QueueOutcome(delivered="held")
     return QueueOutcome(delivered="queued", reason=answer)
+
+
+def _send_outcome(recipient: _Recipient) -> QueueOutcome:
+    if recipient.launch.harness == "anton" and recipient.answer == "stopped":
+        # An Anton chat has no desktop terminal queue that waits for the user's Resume.
+        return QueueOutcome(delivered="held", reason="stopped")
+    return queue_outcome(answer=recipient.answer, send_now=False)
 
 
 def _held_reason(*, stored: str | None, hold: TrayHoldReason) -> str:
@@ -543,11 +551,16 @@ def _candidate(*, session: Session, page: LibraryPageRow, session_id: str | None
     current = projection.get("state")
     if current in ("idle", "working") and projection.get("blocking_asks"):
         current = "needs_you"
+    closed_item_state = None
+    if session_id == page.writer_session_id and current in {"done", "stopped"}:
+        closed_item_state = closed_writer_item_state(session=session, launch=launch,
+                                                    projection=SessionProjection.model_validate(projection))
     writer = TrayWriter(
         session_id=session_id, agent_name=names.get(session_id, session_id), harness=launch.harness,
         state=current if current in STATE_ANSWERS else None,
+        closed_item_reopen=closed_item_state == "done",
     )
-    return _PageWriter(writer=writer, launch=launch, active=active)
+    return _PageWriter(writer=writer, launch=launch, active=active, closed_item_state=closed_item_state)
 
 
 def _page_writer(*, session: Session, page: LibraryPageRow) -> _PageWriter | None:
@@ -763,10 +776,15 @@ def _recipient(
             raise TrayError(code="no_writer")
         raise TrayError(code="no_coordinator")
     ended = found.writer.state == "done"
+    if to == "writer" and found.closed_item_state is not None:
+        # The approval remains on the original writer even if its session still has an open launch.
+        return _Recipient(found.writer.session_id, found.writer.agent_name, found.launch, "tab_gone", True)
     if found.writer.harness in ("codex_engine", "anton"):
         if (not preview and found.writer.harness == "codex_engine"
                 and found.writer.state in {"stopping", "stopped", "interrupted", "failed"}):
             raise TrayError(code="engine_unavailable")
+        if found.writer.harness == "anton" and found.writer.state == "stopped":
+            return _Recipient(found.writer.session_id, found.writer.agent_name, found.launch, "stopped", False)
         answer: WriterAnswer = "tab_gone" if ended else "idle"
         # A writer whose Code task or Anton chat was deleted never reopens, so a send to it is held.
         ended = ended and gone_line(session=session, owner=page.owner_user_id, project_id=page.project_id,
@@ -956,7 +974,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
     takes no input yet (``needs_you``, ``no_input_state`` or ``stopped``)
     holds the send ``queued`` in desktop main's queue, with its message built
     and its reason, and its notes leave the tray as for any other open send.
-    A writer whose Agents row is Ended, of any harness, takes the send
+    A writer whose Agents row is Ended, or a supported writer stopped on its closed work item, takes the send
     ``proposed``: its message is built and its notes leave the tray, and it
     waits for the user's go to reopen that writer (``tray_reopen``). Any other
     writer whose terminal is gone, as a Failed one that offers no Resume,
@@ -991,7 +1009,7 @@ def send_notes(*, db_uri: str, owner_user_id: str, request: TraySendRequest) -> 
             prompt_max_bytes=TRAY_CODEX_TAB_PROMPT_MAX_BYTES if proposed and harness == "codex_tab" else None,
         )
         _check_size(message=message, harness=harness)
-        outcome = queue_outcome(answer=recipient.answer, send_now=False)
+        outcome = _send_outcome(recipient)
         if proposed:
             outcome = QueueOutcome(delivered="proposed")
         to_type = outcome.delivered == "to_type"
@@ -1075,6 +1093,12 @@ def check_reopen_send(
         if not _waits_on_reopen(send=send) or reopen_go_used(session=session, send=send):
             return writer_id
         page_id = send.page_id
+        ask_id = send.reopen_ask_id
+    if ask_id is not None:
+        try:
+            check_followup_checkout(db_uri=db_uri, owner=owner_user_id, ask_id=ask_id)
+        except ReopenRefused as refused:
+            raise TrayError(code=refused.code) from None
     _check_page_for_a_send(db_uri=db_uri, page_id=page_id)
     with write_transaction(db_uri=db_uri) as session:
         stale = check_reopen_in_transaction(
@@ -1743,20 +1767,21 @@ def _retry_write(
         return
     with writer_lock(db_uri=db_uri):
         try:
-            digest = pin_reopen_skills(db_uri=db_uri, owner=owner, session_id=writer_id, send_id=send_id)
+            pin = pin_reopen_skills(db_uri=db_uri, owner=owner, session_id=writer_id, send_id=send_id)
         except ReopenRefused as refused:
             raise TrayError(code=refused.code) from None
         try:
             with write_transaction(db_uri=db_uri) as session:
-                yield session, digest
+                yield session, pin.digest if pin else None
         except TrayError as error:
             if error.code == "go_used":
-                digest = None
+                pin = None
             raise
         finally:
-            if digest is not None:
+            if pin is not None and pin.created_for_launch_seq is not None:
                 # A committed launch keeps its snapshot. A stale return commits without a launch.
-                drop_unused_reopen_skills(db_uri=db_uri, owner=owner, session_id=writer_id)
+                drop_unused_reopen_skills(db_uri=db_uri, owner=owner, session_id=writer_id,
+                                          launch_seq=pin.created_for_launch_seq)
 
 
 def retry_send(
@@ -1903,7 +1928,7 @@ def retry_send(
                 )
                 if to_coordinator and recipient.session_id == send.session_id:
                     raise TrayError(code="request_conflict")
-                outcome = queue_outcome(answer=recipient.answer, send_now=False)
+                outcome = _send_outcome(recipient)
                 send.session_id = recipient.session_id
                 send.agent_name = recipient.agent_name
                 send.harness = recipient.launch.harness
@@ -1916,7 +1941,7 @@ def retry_send(
                 # Proposed on a new go to reopen it, as a new send to it does.
                 proposed = not to_coordinator and to == "writer" and recipient.ended
                 if outcome.delivered == "held" and not proposed:
-                    return_send(send=send, reason="tab_gone", at=now)
+                    return_send(send=send, reason=outcome.reason or "tab_gone", at=now)
                 elif proposed:
                     _type_again(session=session, send=send, page=page, carried=carried, now=now, proposed=True)
                     send.state, send.reason, send.writer_state = "proposed", None, None
