@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -1243,17 +1243,19 @@ def _attachment_context_for(rows: list[_AttachedFile] | None, *, conversation) -
     )
 
 
-def _stored_folder_paths(session: ScopedSession, *, conversation_id: UUID) -> list[str]:
-    _conversation, rows = ConversationFolderService(session).list_folders(conversation_id)
-    return [row.path for row in rows]
+def _stored_folder_paths(session: ScopedSession, *, conversation_id: UUID) -> tuple[list[str], list[str]]:
+    """The chat's stored working folder paths, and the folders of the person's projects."""
+    service = ConversationFolderService(session)
+    _conversation, rows = service.list_folders(conversation_id)
+    return [row.path for row in rows], service.project_paths()
 
 
 _FOLDER_CHECK_TIMEOUT_S = 5.0
 
 
-def _usable_folder_paths(paths: list[str], project_path: str | None) -> list[str]:
+def _usable_folder_paths(paths: list[str], project_path: str | None, project_paths: Iterable[str] = ()) -> list[str]:
     """The stored folder paths that still pass the working-folder rules. Touches the filesystem."""
-    return [path for path in paths if folder_refusal(path, project_path) is None]
+    return [path for path in paths if folder_refusal(path, project_path, project_paths) is None]
 
 
 async def _working_folder_paths(conversation, channel_context: ChannelContext | None) -> list[str]:
@@ -1272,14 +1274,14 @@ async def _working_folder_paths(conversation, channel_context: ChannelContext | 
         scope = _units_scope()
         if scope.org_mode:
             return []
-        paths = await run_db(
+        paths, project_paths = await run_db(
             partial(_stored_folder_paths, conversation_id=conversation.id), scope=scope,
         )
         project_path = conversation.project.path if conversation.project else None
         # Each check stats the folder, which can hang on a network share that stopped
         # answering; a timeout offers no folders, through the handler below.
         return await asyncio.wait_for(
-            asyncio.to_thread(_usable_folder_paths, paths, project_path),
+            asyncio.to_thread(_usable_folder_paths, paths, project_path, project_paths),
             timeout=_FOLDER_CHECK_TIMEOUT_S,
         )
     except PoolTimeoutError:

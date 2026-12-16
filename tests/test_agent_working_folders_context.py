@@ -136,9 +136,9 @@ async def test_folders_are_checked_off_the_event_loop(local_mode, tmp_path, monk
     checked_on = []
     real_refusal = harness.folder_refusal
 
-    def recording_refusal(path, project_path):
+    def recording_refusal(path, project_path, project_paths=()):
         checked_on.append(threading.get_ident())
-        return real_refusal(path, project_path)
+        return real_refusal(path, project_path, project_paths)
 
     monkeypatch.setattr(harness, "folder_refusal", recording_refusal)
 
@@ -152,7 +152,7 @@ async def test_a_folder_check_that_hangs_offers_no_folders(local_mode, tmp_path,
     conversation = await _as_the_harness_gets_it(tmp_path, "ctx-hang", [docs])
     release = threading.Event()
 
-    def hanging_refusal(path, project_path):
+    def hanging_refusal(path, project_path, project_paths=()):
         release.wait(5)
         return None
 

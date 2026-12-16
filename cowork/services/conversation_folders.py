@@ -1,15 +1,20 @@
 """Working folders a user attaches to a desktop chat.
 
 A working folder is a local directory the agent is told it may read and write
-in, besides the chat's project. The scratchpad is not sandboxed, so these rules
-decide what the agent is offered, not what it can reach. They are checked again
-every time a folder is used, because the folder on disk can change after it was
-attached.
+in, besides the chat's project. These rules decide what the agent is offered;
+the desktop sandbox, when on, decides what its code can reach. They are checked
+again every time a folder is used, because the folder on disk can change after
+it was attached.
+
+On a Mac with the desktop sandbox on, another of the person's projects, or a
+folder inside one, can be a working folder too, even in Cowork's own data: the
+sandbox keeps that project's memory, chats and skills closed.
 """
 
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
@@ -21,9 +26,12 @@ from cowork.common.paths import cowork_home
 from cowork.common.private_stores import private_stores
 from cowork.common.settings.app_settings import TurnQueueSettings, get_app_settings
 from cowork.db.scoped import ScopedSession
+from cowork.desktop_sandbox import desktop_sandbox_on
 from cowork.models.conversation import Conversation
 from cowork.models.conversation_folder import ConversationFolder
+from cowork.models.project import Project
 from cowork.services.conversations import ConversationService
+from cowork.services.project_access import visible_projects
 
 logger = get_logger(__name__)
 
@@ -82,6 +90,46 @@ def _comparable_location(raw: str | Path) -> Path:
         return _comparable(path.absolute())
 
 
+#: The folders inside a project the desktop sandbox never opens to another
+#: project's chat (anton's ``WITHHELD_NAMES``), in `_comparable` (folded) form.
+_WITHHELD_NAMES = frozenset({".anton", "conversations", "skills"})
+
+
+def project_folders_open() -> bool:
+    """Whether another project's folder can be a working folder: a Mac with the desktop sandbox on."""
+    return sys.platform == "darwin" and desktop_sandbox_on()
+
+
+def _other_project(candidate: Path, own: Path | None, projects: list[Path]) -> Path | None:
+    """The project folder, not the chat's own, that `candidate` is or is inside, or None.
+
+    All paths are in `_comparable` form, so letter case is already folded.
+    """
+    for project in projects:
+        if project != own and (candidate == project or project in candidate.parents):
+            return project
+    return None
+
+
+def _project_folder_refusal(candidate: Path, project: Path, own: Path | None, projects: list[Path]) -> str | None:
+    """Why `candidate`, at or inside another `project`'s folder, can't be a working folder, or None.
+
+    Refused: a folder at or below a withheld name, one in or holding the
+    chat's own project or holding another project, and one that is or holds a
+    folder of Cowork's own data.
+    """
+    if own is not None and (candidate == own or own in candidate.parents):
+        return _IN_PROJECT
+    below = candidate.relative_to(project).parts
+    if any(part in _WITHHELD_NAMES for part in below):
+        return _APP_DATA
+    if any(other != project and candidate in other.parents for other in projects):
+        return _APP_DATA
+    if any(candidate == root or candidate in root.parents for root in _store_roots()):
+        return _APP_DATA
+    return None
+
+
 def _store_roots() -> list[Path]:
     raw = [cowork_home(), get_app_settings().coding.root_dir, Path.home() / ".anton", *private_stores()]
     return [_comparable_location(item) for item in raw]
@@ -98,12 +146,14 @@ def _unavailable_reason() -> str | None:
     return None
 
 
-def resolve_folder(raw_path: str, project_path: str | None) -> Path:
+def resolve_folder(raw_path: str, project_path: str | None, project_paths: Iterable[str] = ()) -> Path:
     """The resolved folder `raw_path` names, if it may be a working folder.
 
-    Inputs: the requested path and the chat's project folder. Output: the
-    resolved absolute path. Raises `FolderRefused` with the user-facing reason
-    otherwise. Reads the filesystem; writes nothing.
+    Inputs: the requested path, the chat's project folder, and the folders of
+    the person's projects (`ConversationFolderService.project_paths`), which
+    count only where `project_folders_open`. Output: the resolved absolute
+    path. Raises `FolderRefused` with the user-facing reason otherwise. Reads
+    the filesystem; writes nothing.
     """
     reason = _unavailable_reason()
     if reason is not None:
@@ -118,6 +168,15 @@ def resolve_folder(raw_path: str, project_path: str | None) -> Path:
     if not resolved.is_dir() or len(str(resolved)) > _MAX_PATH_LENGTH:
         raise FolderRefused(_NOT_A_FOLDER)
     candidate = _comparable(resolved)
+    if project_folders_open():
+        own = _comparable_location(project_path) if project_path else None
+        projects = [_comparable_location(path) for path in project_paths]
+        project = _other_project(candidate, own, projects)
+        if project is not None:
+            reason = _project_folder_refusal(candidate, project, own, projects)
+            if reason is not None:
+                raise FolderRefused(reason)
+            return resolved
     if any(_overlaps(candidate, root) for root in _store_roots()):
         raise FolderRefused(_APP_DATA)
     if project_path:
@@ -127,14 +186,14 @@ def resolve_folder(raw_path: str, project_path: str | None) -> Path:
     return resolved
 
 
-def folder_refusal(raw_path: str, project_path: str | None) -> str | None:
+def folder_refusal(raw_path: str, project_path: str | None, project_paths: Iterable[str] = ()) -> str | None:
     """The user-facing reason `raw_path` cannot be used now, or None if it can.
 
     Same rules as `resolve_folder`; for callers that skip a folder rather than
     report an error, such as the agent prompt and the folder list.
     """
     try:
-        resolve_folder(raw_path, project_path)
+        resolve_folder(raw_path, project_path, project_paths)
     except FolderRefused as exc:
         return str(exc)
     return None
@@ -156,6 +215,13 @@ class ConversationFolderService:
             return ConversationService(self.session).get_conversation(conversation_id)
         except ValueError as exc:
             raise FolderNotFound("Conversation not found") from exc
+
+    def project_paths(self) -> list[str]:
+        """The folders of the person's projects, for `resolve_folder`; none where they can't be working folders."""
+        if not project_folders_open():
+            return []
+        projects = visible_projects(self.session, self.session.exec(self.session.select(Project)).all())
+        return [project.path for project in projects if project.path]
 
     def _rows(self, conversation_id: UUID) -> list[ConversationFolder]:
         """The chat's folder rows, oldest first. The caller has checked ownership."""
@@ -196,7 +262,7 @@ class ConversationFolderService:
         """
         conversation = self._conversation(conversation_id)
         project_path = conversation.project.path if conversation.project else None
-        resolved = resolve_folder(raw_path, project_path)
+        resolved = resolve_folder(raw_path, project_path, self.project_paths())
         existing = self._rows(conversation.id)
         key = _comparable(resolved)
         if any(_comparable(Path(row.path)) == key for row in existing):
