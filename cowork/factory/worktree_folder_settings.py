@@ -75,26 +75,29 @@ def get_setting(*, db_uri: str, owner: str, project: UUID | None) -> WorktreeFol
         return _settings(session, owner, project)
 
 
-def _check_extra_folders(session: Session, picked: Path) -> None:
-    # Extra folders have an independent Factory migration. Stores without it cannot contain a grant.
+def saved_extra_folders(session: Session) -> list[str]:
+    """Extra-folder grants in this store. Stores preceding their migration have none."""
     if not inspect(session.connection()).has_table("factory_project_extra_folders"):
-        return
+        return []
     extra = table("factory_project_extra_folders", column("folders", JSON))
+    return [folder for folders in session.execute(select(extra.c.folders)).scalars() for folder in folders]
+
+
+def _check_extra_folders(session: Session, picked: Path) -> None:
     managed = picked / FACTORY_FOLDER
-    for folders in session.execute(select(extra.c.folders)).scalars():
-        for folder in folders:
-            try:
-                path = Path(folder).resolve()
-            except (OSError, RuntimeError):
-                raise WorktreeFolderError(
-                    "worktrees_folder_overlap",
-                    "Cowork can’t check an extra folder. Check the folders listed in Project settings.",
-                ) from None
-            if within(path=managed, roots=[path]) or within(path=path, roots=[managed]):
-                raise WorktreeFolderError(
-                    "worktrees_folder_overlap",
-                    "Choose a folder outside the extra folders listed in Project settings.",
-                )
+    for folder in saved_extra_folders(session):
+        try:
+            path = Path(folder).resolve()
+        except (OSError, RuntimeError):
+            raise WorktreeFolderError(
+                "worktrees_folder_overlap",
+                "Cowork can’t check an extra folder. Check the folders listed in Project settings.",
+            ) from None
+        if within(path=managed, roots=[path]) or within(path=path, roots=[managed]):
+            raise WorktreeFolderError(
+                "worktrees_folder_overlap",
+                "Choose a folder outside the extra folders listed in Project settings.",
+            )
 
 
 def _check_library_folders(session: Session, picked: Path) -> None:

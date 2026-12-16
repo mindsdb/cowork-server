@@ -584,11 +584,15 @@ def _clear_leftovers(manager: WorkspaceManager, *, session_id: str, checkouts: d
 
 
 def _missing_branch(
-    manager: WorkspaceManager, *, resource: RepositoryResource, checkout: str, base_branch: str,
+    manager: WorkspaceManager, *, resource: RepositoryResource, checkout: str, base_branch: str, remote: str | None = None,
 ) -> WorktreeRefused | None:
     """``base_branch_missing`` naming the repository and branch, when the checkout has no such branch."""
-    if manager.branch_revision(checkout, base_branch) is not None:
+    if manager.branch_revision(checkout, base_branch, remote=remote) is not None:
         return None
+    if remote:
+        return WorktreeRefused(
+            "base_branch_missing", f"Repository {resource.name} has no remote-tracking branch {remote}/{base_branch}",
+        )
     attempt = manager.git.run(
         Path(checkout), "rev-parse", "--verify", "--end-of-options", f"{base_branch}^{{commit}}", check=False,
     )
@@ -599,7 +603,7 @@ def _missing_branch(
 
 def _make(
     manager: WorkspaceManager, *, session_id: str, position: int, resource: RepositoryResource, base_branch: str,
-    fallback_branch: str | None = None,
+    fallback_branch: str | None = None, base_remote: str | None = None,
 ) -> _Made:
     problem = checkout_problem(resource)
     if problem is not None:
@@ -610,15 +614,17 @@ def _make(
     try:
         key = f"{session_id}/{resource.id}"
         if fallback_branch is None:
-            prepared = manager.prepare(key, checkout, base_branch)
+            prepared = manager.prepare(key, checkout, base_branch, base_remote=base_remote)
         else:
-            prepared = manager.prepare(key, checkout, fallback_branch, preferred_commit=base_branch)
+            prepared = manager.prepare(key, checkout, fallback_branch, preferred_commit=base_branch, base_remote=base_remote)
     except WorkspaceError as error:
         if error.reason == WorkspaceReasonCode.not_a_repository:
             raise WorktreeRefused("checkout_failed", f"{checkout} is not a Git repository") from error
         path = _managed_path(manager, session_id=session_id, name=resource.id)
         _undo(manager, session_id=session_id, made=[_MadeFolder(name=resource.id, checkout=checkout, path=str(path))])
-        missing = _missing_branch(manager, resource=resource, checkout=checkout, base_branch=fallback_branch or base_branch)
+        missing = _missing_branch(
+            manager, resource=resource, checkout=checkout, base_branch=fallback_branch or base_branch, remote=base_remote,
+        )
         raise (missing or WorktreeRefused("checkout_failed", str(error))) from error
     # prepare resolves the base branch it checks out, so this is the worktree's HEAD.
     assert prepared.base_revision is not None
@@ -1059,6 +1065,7 @@ def prepare_worktrees(
         repositories = _repositories(project.code)
         if item.repositories:
             selected: list[tuple[RepositoryResource, str]] = []
+            base_remotes = {}
             for repository in item.repositories:
                 resource = repositories.get(repository.resource_id)
                 if resource is None:
@@ -1066,10 +1073,13 @@ def prepare_worktrees(
                         "checkout_failed", f"Repository {repository.resource_id} is no longer in this Project",
                     )
                 selected.append((resource, reader_revision(item=item, repository=repository, retired=retired)))
+                if repository.resource_id in retired or not (item.branch and repository.branch_created_at):
+                    base_remotes[resource.id] = resource.remote_for_branch(repository.base_branch)
             return _make_worktrees(
                 db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=_RowOwner.of_work_item(item),
                 root=root, code=project.code, selected=selected, environment=environment, deadline=deadline,
                 fallback_branches={r.resource_id: r.base_branch for r in item.repositories if retired.get(r.resource_id)},
+                base_remotes=base_remotes,
             )
         if folders := project.no_repository_folders():
             return _project_folders(
@@ -1120,7 +1130,10 @@ class AgentFolders:
         if item.repositories:
             first = item.repositories[0]
             retired = retired_branch_tips(session=self._session, work_item_id=item.id)
-            return _checkout_folder(project=project, repository=first, ref=reader_revision(item=item, repository=first, retired=retired))
+            return _checkout_folder(
+                project=project, repository=first, ref=reader_revision(item=item, repository=first, retired=retired),
+                reading_base=not (item.branch and first.branch_created_at) or first.resource_id in retired,
+            )
         if folders := project.no_repository_folders(log=False):
             return AgentFolder(path=str(Path(folders[0].path).expanduser()), base_ref=None)
         return None if project.needs_repository(work_kind=item.work_kind) else AgentFolder.private()
@@ -1147,14 +1160,18 @@ class AgentFolders:
             return None
         if start.folder is not None:
             return AgentFolder(path=start.folder, base_ref=None)
-        return _checkout_folder(project=project, repository=start.repository, ref=start.ref)
+        return _checkout_folder(
+            project=project, repository=start.repository, ref=start.ref, reading_base=start.ref == start.repository.base_branch,
+        )
 
 
-def _checkout_folder(*, project: _ProjectFolders, repository: WorkItemRepository, ref: str | None) -> AgentFolder | None:
+def _checkout_folder(*, project: _ProjectFolders, repository: WorkItemRepository, ref: str | None, reading_base: bool) -> AgentFolder | None:
     """A new worktree of ``repository``'s checkout made at ``ref``, or None when there is no checkout or ref."""
     resource = _repositories(project.code).get(repository.resource_id)
     if resource is None or resource.local_path is None or checkout_problem(resource) is not None or not ref:
         return None
+    if reading_base and (remote := resource.remote_for_branch(ref)):
+        ref = f"refs/remotes/{remote}/{ref}"
     return AgentFolder(path=str(Path(resource.local_path).expanduser()), base_ref=ref)
 
 
@@ -1196,6 +1213,7 @@ def _prepare_coordinator(
         return _make_worktrees(
             db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, root=root, code=project.code,
             selected=[(resource, resource.default_branch or "") for resource in repositories],
+            base_remotes={resource.id: resource.default_branch_remote for resource in repositories},
             environment=environment, deadline=deadline,
         )
 
@@ -1204,6 +1222,7 @@ def _make_worktrees(
     *, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, root: Path, code: CodeProject,
     selected: list[tuple[RepositoryResource, str]], environment: dict[str, str], deadline: float,
     fallback_branches: dict[str, str] | None = None,
+    base_remotes: dict[str, str | None] | None = None,
 ) -> PreparedFolders:
     """Make a worktree of each selected repository at its base branch. A work
     item's worktrees then get their include copy and setup; the coordinator's
@@ -1219,6 +1238,7 @@ def _make_worktrees(
             made.append(_make(
                 manager, session_id=session_id, position=position, resource=resource, base_branch=base_branch,
                 fallback_branch=fallback_branches.get(resource.id) if fallback_branches else None,
+                base_remote=base_remotes.get(resource.id) if base_remotes else None,
             ))
         rows = _record(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, made=made, root=root)
     except BaseException:

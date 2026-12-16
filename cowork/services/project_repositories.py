@@ -59,6 +59,7 @@ from cowork.services.projects import (
 )
 
 _RESOURCE: TypeAdapter[ProjectResource] = TypeAdapter(ProjectResource)
+_BRANCH_SOURCE_FIELDS = ("default_branch", "source_url", "local_path")
 
 LOCAL_RESOURCE_REFUSAL = (
     "Local folders, local checkouts and commands are not available on this deployment"
@@ -176,6 +177,8 @@ def apply_patch(current: ProjectResource, patch: ProjectResourcePatch) -> Projec
                 merged.pop(derived, None)
     if isinstance(current, RepositoryResource):
         changes.update(current.clone_preference_after(changes))
+        if any(key in changes and changes[key] != merged.get(key) for key in _BRANCH_SOURCE_FIELDS):
+            changes["default_branch_remote"] = None
     merged.update(changes)
     return _RESOURCE.validate_python(merged)
 
@@ -207,6 +210,12 @@ def _refresh_factory_state() -> None:
     notifier_for(db_uri=get_app_settings().database.uri).publish_state_change()
 
 
+def settings_revision(*, code: CodeProject) -> str:
+    editable = code.model_dump(mode="json", include={"id", "name", "resources", *ProjectCodeSettings.model_fields})
+    canonical = json.dumps(editable, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class ProjectRepositoryService:
     def __init__(self, session: ScopedSession, *, library_folders: LibraryFolderOwners | None = None) -> None:
         """``library_folders`` is the caller's ``LibraryFolderOwners`` when it has read the other stores already, or
@@ -218,23 +227,33 @@ class ProjectRepositoryService:
         return [_RESOURCE.validate_python(row.resource) for row in self._rows(project)]
 
     def add_resource(self, project: Project, resource: ProjectResource) -> ProjectResource:
-        refuse_local_data_on_shared_deployments(resource)
-        resource = with_machine_paths(resource)
-        if isinstance(resource, RepositoryResource) and resource.resume_connector_for_clone:
-            resource = resource.model_copy(update={"resume_connector_for_clone": False})
-        self.compare_library_folders([resource])
-        locked, rows = self._lock(project)
-        if len(rows) >= MAX_PROJECT_RESOURCES:
+        [added] = self.stage_added_resources(project=project, resources=[resource])
+        self._commit(project)
+        return added
+
+    def stage_added_resources(self, *, project: Project, resources: list[ProjectResource]) -> list[ProjectResource]:
+        """Append in order under the project's write lock. The caller commits the whole selection."""
+        additions = []
+        for resource in resources:
+            refuse_local_data_on_shared_deployments(resource)
+            resource = with_machine_paths(resource)
+            if isinstance(resource, RepositoryResource) and resource.resume_connector_for_clone:
+                resource = resource.model_copy(update={"resume_connector_for_clone": False})
+            additions.append(resource)
+        self.compare_library_folders(additions)
+        _, rows = self._lock(project)
+        if len(rows) + len(additions) > MAX_PROJECT_RESOURCES:
             raise ProjectResourceConflictError(
                 f"A project holds at most {MAX_PROJECT_RESOURCES} repositories and folders"
             )
-        self._refuse_duplicates(resource, rows)
-        self._refuse_a_library_folder(resource)
-        self.session.add(self._new_row(
-            project=project, resource=resource, position=max((row.position for row in rows), default=-1) + 1,
-        ))
-        self._commit(locked)
-        return resource
+        position = max((row.position for row in rows), default=-1) + 1
+        for offset, resource in enumerate(additions):
+            self._refuse_duplicates(resource, rows)
+            self._refuse_a_library_folder(resource)
+            row = self._new_row(project=project, resource=resource, position=position + offset)
+            self.session.add(row)
+            rows.append(row)
+        return additions
 
     def update_resource(
         self,
@@ -323,8 +342,15 @@ class ProjectRepositoryService:
         locations = set()
         for item in resources:
             refuse_local_data_on_shared_deployments(item)
+            old = existing.get(item.id)
+            if not importing and isinstance(item, RepositoryResource) and old and old.kind == "repository":
+                # Preserve import metadata when an older client replaces the list.
+                # Editing the source or base branch opts back into manual branch resolution.
+                same_source = all(old.resource.get(key) == getattr(item, key) for key in _BRANCH_SOURCE_FIELDS)
+                item = item.model_copy(update={
+                    "default_branch_remote": old.resource.get("default_branch_remote") if same_source else None,
+                })
             if isinstance(item, RepositoryResource) and item.resume_connector_for_clone:
-                old = existing.get(item.id)
                 previous = old.resource if old and old.kind == "repository" else {}
                 preferred = previous.get("source_url") == item.source_url and (
                     previous.get("use_connector_for_clone") or previous.get("resume_connector_for_clone")
@@ -411,9 +437,7 @@ class ProjectRepositoryService:
         )
         # SQLite reserves its writer lock before this read. Use the editable contents, independent
         # of that lock's timestamp or the derived folders projection, as the optimistic precondition.
-        editable = code.model_dump(mode="json", include={"id", "name", "resources", *ProjectCodeSettings.model_fields})
-        canonical = json.dumps(editable, separators=(",", ":"), sort_keys=True)
-        code.settings_revision = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        code.settings_revision = settings_revision(code=code)
         return code
 
     def _rows(self, project: Project) -> list[ProjectRepository]:

@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
+from pydantic import BaseModel, Field, TypeAdapter, computed_field, field_validator, model_validator
 
 # DeliveryRecord and SourceContext remain available from this long-standing
 # public model module for compatibility with existing callers.
@@ -19,7 +19,7 @@ from cowork.coding.contracts import (  # noqa: F401
     ReasoningEffort,
     WorkspaceMode,
 )
-from cowork.coding.git_transport import SCP_REMOTE, is_local_git_source, validate_git_source
+from cowork.coding.git_transport import SCP_REMOTE, is_local_git_source, is_valid_branch_name, validate_git_source
 from cowork.coding.skill_models import ProjectSkillSource
 
 # MindsHub Inference exposes GPT 5.6 Sol through the stable ``gpt`` catalogue
@@ -153,8 +153,20 @@ class RepositoryResource(BaseModel):
     local_path: str | None = Field(default=None, max_length=32_768)
     computer_id: str | None = Field(default=None, max_length=128)
     default_branch: str | None = Field(default=None, max_length=255)
+    # A folder import takes its default from this remote's tracking branch.
+    default_branch_remote: str | None = Field(default=None, max_length=255, exclude_if=lambda value: value is None)
     checkout_strategy: Literal["worktree", "clone"] = "worktree"
     commands: list[ProjectCommand] = Field(default_factory=list, max_length=32)
+
+    @field_validator("default_branch_remote")
+    @classmethod
+    def validate_default_remote(cls, value: str | None) -> str | None:
+        if value is not None and (value.startswith("-") or not is_valid_branch_name(f"remote/{value}")):
+            raise ValueError("Invalid Git remote name")
+        return value
+
+    def remote_for_branch(self, branch: str) -> str | None:
+        return self.default_branch_remote if self.default_branch == branch else None
 
     def clone_preference_after(self, changes: dict, *, replacement: bool = False) -> dict:
         """Keep the picker's preference while this same repository is temporarily unassigned."""
@@ -212,7 +224,8 @@ CODE_PROJECT_NAME_MAX_LEN = 255
 
 # The most repositories and folders one project holds, a Code project's and a
 # project's own rows alike (cowork.services.project_repositories).
-MAX_PROJECT_RESOURCES = 24
+# Mirrored by the desktop's src/shared/factory-contract.ts.
+MAX_PROJECT_RESOURCES = 64
 
 
 def _remote_location(*, source_url: str) -> tuple[str, str, str]:
@@ -448,6 +461,11 @@ class CodeProject(BaseModel):
     default_workspace_mode: WorkspaceMode | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @computed_field
+    @property
+    def max_project_resources(self) -> int:
+        return MAX_PROJECT_RESOURCES
 
     @field_validator("default_model")
     @classmethod

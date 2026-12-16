@@ -87,6 +87,13 @@ def _class_chars(chars: set[str]) -> str:
     return ("-" if "-" in chars else "") + "".join(sorted(chars - {"-"}))
 
 
+def _column_pattern(columns: list[set[str]]) -> str:
+    return "".join(
+        next(iter(chars)) if len(chars) == 1 else f"[{_class_chars(chars)}]"
+        for chars in columns
+    )
+
+
 def _other_child_patterns(names: set[str]) -> Iterable[str]:
     """Compile 'all children except these names' to Codex's macOS deny globs.
 
@@ -111,20 +118,37 @@ def _other_child_patterns(names: set[str]) -> Iterable[str]:
             yield from shorter
         else:
             # No grant has this length, so one pattern can cover all its prefixes.
-            pattern = ""
-            for column in zip(*shorter):
-                chars = set(column)
-                if len(chars) == 1:
-                    pattern += column[0]
-                else:
-                    pattern += f"[{_class_chars(chars)}]"
-            yield pattern
+            yield _column_pattern([set(column) for column in zip(*shorter)])
+
+    # A separate mismatch rule at every prefix of every cache key can make
+    # the Seatbelt profile too large to launch a command. Share a rule among
+    # equal-length prefixes with the same allowed continuations.
+    by_length: dict[int, dict[str, list[str]]] = {}
     for prefix, next_chars in prefixes.items():
-        if not next_chars:
-            yield prefix + "?**"
+        excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
+        tail = f"[!{excluded}]**" if next_chars else "?**"
+        if len(names) <= 24:
+            # Keep the recorded rules for the previously supported project sizes.
+            yield prefix + tail
         else:
-            excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
-            yield f"{prefix}[!{excluded}]**"
+            by_length.setdefault(len(prefix), {}).setdefault(tail, []).append(prefix)
+    for groups in by_length.values():
+        for tail, group in groups.items():
+            if len(group) == 1:
+                yield group[0] + tail
+                continue
+            columns = [set(column) for column in zip(*group)]
+            # The column pattern can also match combinations outside the group.
+            # An unknown prefix is already denied at its first mismatch. A
+            # known prefix with a different continuation must keep its own rule.
+            if any(
+                all(char in column for char, column in zip(other, columns))
+                for other_tail, others in groups.items() if other_tail != tail
+                for other in others
+            ):
+                yield from (prefix + tail for prefix in group)
+            else:
+                yield _column_pattern(columns) + tail
 
 
 def _real(path: Path) -> Path:

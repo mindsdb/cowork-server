@@ -88,6 +88,7 @@ from cowork.factory.next_agent_routes import router as next_agent_router
 from cowork.factory.prompt_origins import router as prompt_router
 from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
+from cowork.factory.repository_import_routes import router as repository_import_router
 from cowork.factory.repository_memory_routes import router as repository_memory_router
 from cowork.factory.schemas import FactoryState, FactoryVersion, SessionPicks, SessionPicksWrite, StreamRefusal
 from cowork.factory.session_end_routes import router as session_end_router
@@ -153,6 +154,7 @@ router.include_router(records_delete_router)
 router.include_router(worktree_file_router)
 router.include_router(work_item_event_router)
 router.include_router(next_agent_router)
+router.include_router(repository_import_router)
 router.include_router(repository_memory_router)
 router.include_router(coverage_router)
 router.include_router(usage_summary_router)

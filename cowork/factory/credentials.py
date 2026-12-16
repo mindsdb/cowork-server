@@ -29,6 +29,7 @@ from cowork.factory.contract import (
 from cowork.factory.engine_inference import observe_engine_response
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SecurityDenied, SecurityDeniedData
+from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
 from cowork.factory.skill_layer_contract import FACTORY_SESSION_SKILL_FILES_PATH
 from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH
 
@@ -58,6 +59,9 @@ _SESSION_END = re.compile(SESSION_END_PATH.format(session_id="[^/]+") + "/?")
 _SESSION_RESUME = re.compile(SESSION_RESUME_PATH.format(session_id="[^/]+") + r"(?:/(?:confirm|signal|receipt|continuation|missing-transcript))?/?")
 #: A Project's extra folders, which every agent of the Project may read and write.
 _EXTRA_FOLDERS = re.compile(FACTORY_PROJECT_EXTRA_FOLDERS_PATH.format(project_id="[^/]+") + "/?")
+_REPOSITORY_IMPORT = re.compile("|".join(
+    path.format(project_id="[^/]+") + "/?" for path in (REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH)
+))
 _CODEX_INFERENCE = frozenset(f"/api/v1/coding/inference/{path}" for path in INFERENCE_PATHS)
 _CLAUDE_INFERENCE = frozenset({
     "/api/v1/coding/anthropic/v1/messages",
@@ -205,7 +209,7 @@ class FactoryBearerTokenMiddleware(BearerTokenMiddleware):
         if (path.startswith("/api/v1/factory/sessions/") and path.rstrip("/").endswith("/tokens")) or (
             path.rstrip("/") == _WORKTREES_PATH or path.startswith(_WORKTREES_PATH + "/") or _BRANCH_PATH.fullmatch(path)
             or path.startswith(_LAUNCH_PREFIXES) or _SESSION_END.fullmatch(path) or _SESSION_RESUME.fullmatch(path)
-            or _SESSION_SKILL_FILES.fullmatch(path) or _EXTRA_FOLDERS.fullmatch(path)
+            or _SESSION_SKILL_FILES.fullmatch(path) or _EXTRA_FOLDERS.fullmatch(path) or _REPOSITORY_IMPORT.fullmatch(path)
             or path in (FACTORY_KIND_OF_WORK_PATH, FACTORY_DEFAULT_PICKS_PATH)
             or path.startswith((FACTORY_KIND_OF_WORK_PATH + "/", FACTORY_DEFAULT_PICKS_PATH + "/"))
             or path in {STOP_NOW_PATH, STOP_ALL_NOW_PATH, STOP_READY_PATH, STOP_OBSERVATION_PATH, SIDELOAD_PATH}

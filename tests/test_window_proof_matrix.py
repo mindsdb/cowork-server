@@ -110,6 +110,8 @@ FAIL_CLOSED_WITHOUT_AUTHENTICATION = {
     Call("/api/v1/factory/default-picks/{harness}", "PUT"),
     Call("/api/v1/factory/default-picks/{harness}", "DELETE"),
     Call("/api/v1/factory/projects/{project_id}/extra-folders", "PUT"),
+    Call("/api/v1/factory/projects/{project_id}/repository-import/preview", "POST"),
+    Call("/api/v1/factory/projects/{project_id}/repository-import/add", "POST"),
 }
 
 

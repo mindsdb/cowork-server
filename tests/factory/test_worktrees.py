@@ -45,6 +45,8 @@ from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.lineage import factory_alembic_config, run_factory_migrations
 from cowork.factory.permission_contracts import AgentFolder
+from cowork.factory.repository_import import add_repositories, preview_repositories
+from cowork.factory.repository_import_contract import RepositoryImportSelection
 from cowork.factory.session_end import end_session
 from cowork.factory.work_item_contracts import RepositorySelection, WorkItemCreate
 from cowork.factory.work_item_branch import branch_repositories
@@ -304,6 +306,43 @@ def test_an_agent_that_writes_no_code_gets_a_detached_worktree_at_the_base_branc
     listed = [item for item in worktree_list(repo) if item["worktree"] == str(path)]
     assert listed == [{"worktree": str(path), "HEAD": staging, "detached": ""}]
     assert (path / ".git").is_file(), "a linked worktree, never a copy"
+    assert snapshot(repo) == before
+
+
+@pytest.mark.parametrize(("remote", "keep_local_branch"), [("origin", True), ("upstream", False)])
+def test_imported_default_uses_its_remote_tracking_commit_for_reader_and_coordinator(api, tmp_path, remote, keep_local_branch):
+    parent = tmp_path / "team"
+    parent.mkdir()
+    repo = make_repository(parent, "server")
+    git(repo, "remote", "add", remote, "https://github.com/example/server.git")
+    tracking = f"refs/remotes/{remote}/staging"
+    git(repo, "update-ref", tracking, "main")
+    git(repo, "symbolic-ref", f"refs/remotes/{remote}/HEAD", tracking)
+    if not keep_local_branch:
+        git(repo, "branch", "-D", "staging")
+    git(repo, "commit", "--allow-empty", "-m", "local-only work")
+    expected = git(repo, "rev-parse", tracking)
+    before = snapshot(repo)
+
+    project_id = UUID(api.project_id)
+    with read_transaction(db_uri=api.db_uri) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        project = ProjectService(scoped).get_project(project_id)
+        revision = ProjectRepositoryService(scoped).code_project_for(project).settings_revision
+    preview = preview_repositories(db_uri=api.db_uri, project_id=project_id, folder=str(parent))
+    [row] = preview.rows
+    assert (row.name, row.status) == ("server", "available")
+    add_repositories(db_uri=api.db_uri, project_id=project_id, body=RepositoryImportSelection(
+        folder=str(parent), names=[row.name], row_revisions={row.name: row.revision},
+        expected_settings_revision=revision, preview_revision=preview.preview_revision,
+    ))
+    item = api.work_item()
+    assert _agent_folder(api, item, "start_work") == AgentFolder(path=str(repo), base_ref=tracking)
+    api.launch_coordinator()
+    for answer in (api.prepare(item), api.prepare(None, session_id="coord-1", flow_agent="coordinator")):
+        assert answer.status_code == 200, answer.text
+        [entry] = answer.json()["worktrees"]
+        assert entry["commit"] == git(Path(entry["path"]), "rev-parse", "HEAD") == expected
     assert snapshot(repo) == before
 
 
@@ -1904,8 +1943,8 @@ def test_the_recorded_commit_is_the_one_the_worktree_starts_at(api, monkeypatch)
     repo = api.repository("server")
     resolve = WorkspaceManager.branch_revision
 
-    def moves_after_each_read(self, root, name):
-        revision = resolve(self, root, name)
+    def moves_after_each_read(self, root, name, *, remote=None):
+        revision = resolve(self, root, name, remote=remote)
         # A background fetch moves the branch right after the read.
         git(repo, "branch", "-f", "staging", "main")
         return revision
