@@ -15,6 +15,7 @@ from cowork.api.v1.endpoints import (
     artifact_workspace,
     browse,
     docs,
+    doc_themes,
     capabilities,
     channels,
     comments,
@@ -137,6 +138,7 @@ api_router.include_router(artifact_comment_images.router, prefix="/artifacts", t
 api_router.include_router(comments.router, prefix="/artifact-comments", tags=["artifact-comments"])
 api_router.include_router(live_apps.router, prefix="/live-apps", tags=["live-apps"])
 api_router.include_router(docs.router, prefix="/docs", tags=["docs"])
+api_router.include_router(doc_themes.router, prefix="/doc-themes", tags=["docs"])
 api_router.include_router(publish.router, prefix="/publish", tags=["publish"])
 api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(
