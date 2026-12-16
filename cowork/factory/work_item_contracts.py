@@ -189,10 +189,37 @@ class WorkItem(WorkItemFields):
     first_estimate_high_hours: float | None = Field(default=None, ge=0)
 
 
+#: How much Plan runs for: ``lean`` at the lowest effort the model takes from ``low`` up with Ultracode off,
+#: ``thorough`` at the kind's row's effort, or the highest the model takes below it, with the row's Ultracode.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+Depth = Literal["lean", "thorough"]
+#: The most characters a suggestion's reason keeps, one sentence.
+SUGGESTION_REASON_MAX_CHARS = 300
+
+
+class CoordinatorSuggestion(WorkItemFields):
+    """A work item's or a to-do's suggestion, as the window reads it and ``work_item_get`` answers it. Mirrored in
+    cowork's src/shared/factory-contract.ts."""
+
+    #: None where the coordinator suggests no kind, as on a work item that has one.
+    work_kind: WorkKind | None
+    #: A model id the default harness's model menu listed when it was stored; None where it equals the kind's row.
+    model: str | None
+    #: None where its effort and Ultracode equal the kind's row's.
+    depth: Depth | None
+    #: One sentence on why.
+    reason: str
+    #: The coordinator's name, as Agents shows it, such as ``coord-auth``.
+    coordinator_name: str
+    stored_at: AwareDatetime
+
+
 class WorkItemSummary(WorkItemFields):
     """One line of a coordinator's work-item list."""
 
     id: str
+    #: ``todo`` for a to-do, which runs no agent until the person's Start makes it a work item.
+    item_type: ItemType
     title: str
     state: WorkItemState
     flow_step: FlowAgent | None
@@ -203,6 +230,8 @@ class WorkItemSummary(WorkItemFields):
     priority: Priority
     #: The work item's asks still waiting on the user.
     open_asks: int
+    #: Whether the coordinator stored a suggestion for it (``work_item_suggest``), which ``work_item_get`` reads.
+    suggested: bool
 
 
 class WorkItemCreate(WorkItemFields):

@@ -41,6 +41,7 @@ from cowork.coding.skill_layers import (
 from cowork.coding import skill_runtime
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
 from cowork.coding.skill_runtime import SkillRuntimeResolver, SnapshotTooLarge
+from cowork.common import paths
 from cowork.common.settings import get_app_settings
 from cowork.common.structured_logging import make_formatter
 from cowork.db.scoped import LOCAL_SCOPE
@@ -48,6 +49,7 @@ from cowork.factory.contract import PLUGIN_SKILL_FILES_MAX, PluginSkill
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, starter_skill_names
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.managed import ManagedFolder
+from cowork.schemas.skills import FactorySkillFields
 from cowork.services import skills as skill_service
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, CodeSkillService, SkillService
 
@@ -1320,8 +1322,132 @@ def test_a_snapshot_removal_clears_a_read_only_bit_that_refuses_an_unlink(tmp_pa
     _read_only_snapshot_as_windows(snapshot=snapshot, monkeypatch=monkeypatch)
     skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session")
     assert not snapshot.exists()
-    # A snapshot already gone is no failure.
+    # A repeated cleanup is already complete and skips the held-file retry delay.
+    clock = Mock(spec=paths.time)
+    monkeypatch.setattr(paths, "time", clock)
     skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session")
+    clock.sleep.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Directory descriptors are available on POSIX")
+def test_legacy_snapshot_removes_a_reference_with_a_literal_posix_backslash(tmp_path):
+    root = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER
+    snapshot = root / "legacy-session"
+    references = snapshot / "research" / "references"
+    references.mkdir(parents=True)
+    (references / r"chapter\notes.md").write_text("Legacy research notes")
+    sibling = root / "other-session"
+    sibling.mkdir()
+
+    skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id=snapshot.name)
+
+    assert not snapshot.exists()
+    assert sibling.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Directory descriptors are available on POSIX")
+def test_an_unmarked_legacy_snapshot_is_removed_through_its_open_parent(tmp_path, monkeypatch):
+    root = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER
+    snapshot = root / "legacy-session"
+    snapshot.mkdir(parents=True)
+    (snapshot / "instructions.md").write_text("Launch instructions")
+    sibling = root / "other-session"
+    sibling.mkdir()
+    root_stat, snapshot_stat = root.stat(), snapshot.stat()
+    unlink, rmdir = os.unlink, os.rmdir
+    descriptors = []
+
+    def unlink_file(path, *, dir_fd=None):
+        if path == "instructions.md":
+            assert os.path.samestat(os.fstat(dir_fd), snapshot_stat)
+            descriptors.append(dir_fd)
+        return unlink(path, dir_fd=dir_fd)
+
+    def remove_directory(path, *, dir_fd=None):
+        if path == snapshot.name:
+            assert os.path.samestat(os.fstat(dir_fd), root_stat)
+            descriptors.append(dir_fd)
+        return rmdir(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", unlink_file)
+        patch.setattr(os, "rmdir", remove_directory)
+        skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id=snapshot.name)
+
+    assert not snapshot.exists() and sibling.is_dir()
+    assert len(descriptors) == 2
+    for fd in descriptors:
+        with pytest.raises(OSError) as closed:
+            os.fstat(fd)
+        assert closed.value.errno == errno.EBADF
+
+
+def test_marked_snapshot_finishes_removal_when_the_empty_directory_is_briefly_held(tmp_path, monkeypatch):
+    root = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER
+    snapshot = root / "session"
+    snapshot.mkdir(parents=True)
+    (snapshot / BUNDLE_FILE).write_text("{}")
+    (snapshot / "SKILL.md").write_text("Temporary instructions")
+    sibling = root / "other-session"
+    sibling.mkdir()
+    (sibling / "SKILL.md").write_text("Keep these instructions")
+    rmdir = os.rmdir
+    attempts = []
+
+    def held_once(path, *, dir_fd=None):
+        if (dir_fd is None and Path(path) == snapshot) or (
+            dir_fd is not None and path == snapshot.name and os.path.samestat(os.fstat(dir_fd), root.stat())
+        ):
+            attempts.append(path)
+            if len(attempts) == 1:
+                assert not list(snapshot.iterdir())
+                raise OSError(errno.EBUSY, "Directory is held")
+        return rmdir(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "rmdir", held_once)
+    monkeypatch.setattr(paths, "_HELD_FILE_RETRY_S", 0)
+    skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id=snapshot.name, factory_only=True)
+
+    assert len(attempts) == 2 and not snapshot.exists()
+    assert (sibling / "SKILL.md").read_text() == "Keep these instructions"
+
+
+@LINKS
+def test_a_linked_bundle_marker_cannot_establish_ownership_of_a_snapshot(tmp_path):
+    snapshot = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / "session"
+    snapshot.mkdir(parents=True)
+    marker = tmp_path / "another-bundle.json"
+    marker.write_text("{}")
+    (snapshot / BUNDLE_FILE).symlink_to(marker)
+    instructions = snapshot / "SKILL.md"
+    instructions.write_text("Keep the ordinary snapshot")
+
+    skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session", factory_only=True)
+
+    assert instructions.read_text() == "Keep the ordinary snapshot"
+    assert (snapshot / BUNDLE_FILE).is_symlink() and marker.read_text() == "{}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Removal through a pinned directory descriptor is POSIX-only")
+def test_factory_snapshot_cleanup_preserves_a_replacement_at_the_same_path(tmp_path, monkeypatch):
+    snapshot = tmp_path / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / "session"
+    snapshot.mkdir(parents=True)
+    (snapshot / BUNDLE_FILE).write_text("{}")
+    (snapshot / "SKILL.md").write_text("Factory copy")
+    moved = snapshot.with_name("previous")
+    scan = skill_runtime.dir_scandir
+
+    def move_before_listing(directory):
+        snapshot.rename(moved)
+        snapshot.mkdir()
+        (snapshot / "SKILL.md").write_text("Replacement")
+        return scan(directory)
+
+    monkeypatch.setattr(skill_runtime, "dir_scandir", move_before_listing)
+    skill_runtime.remove_skill_snapshot(coding_root=tmp_path, session_id="session", factory_only=True)
+
+    assert (snapshot / "SKILL.md").read_text() == "Replacement"
+    assert list(moved.iterdir()) == []
 
 
 @pytest.mark.parametrize("removal", ["cleanup", "resolve_again"])
@@ -1366,6 +1492,37 @@ def test_packaged_graph_preserves_default_bundles_and_old_items(own, kind, agent
     assert graph.preview.refusal is None
     assert graph.preview.warnings == []
     assert [skill.name for skill in graph.preview.skills] == list(starter_skill_names(kind, agent))
+
+
+def test_an_edited_packaged_helper_supplies_its_own_body_and_dependencies(resolver, own):
+    _build_lite(own, kind_requires="")
+    _write_helper(own.root, "build-lite", requires="pdf")
+    shutil.copytree(BUILTIN_SKILLS_DIR / "pdf", own.root / "pdf")
+    assert _graph(own).candidates["pdf"][0].layer == "built_in"
+    own.update_skill("pdf", projects=["auth"])
+    assert _graph(own).candidates["pdf"][0].layer == "built_in"
+
+    own.update_skill("pdf", instructions="Use our PDF instructions.",
+                     factory_fields=FactorySkillFields(factory_requires="pdf-check"))
+    _write_helper(own.root, "pdf-check")
+    graph = _graph(own)
+    assert graph.preview.refusal is None
+    assert graph.candidates["pdf"][0].layer == "yours"
+    assert next(node for node in graph.preview.skills if node.name == "pdf").requires == ["pdf-check"]
+    resolver.resolve("edited", None, factory_graph=graph)
+    skills = bundle_plugin_skills(snapshot=resolver.snapshots / "edited", bundle=resolver.factory_bundle("edited"))
+    assert "Use our PDF instructions." in next(skill.markdown for skill in skills if skill.name == "pdf")
+    assert "pdf-check" in {skill.name for skill in skills}
+
+
+def test_a_legacy_duplicate_role_uses_its_first_nonempty_skill(own):
+    write(own.root / "feature", text=skill_md(name="feature", claims="feature", metadata={
+        "cowork.agents": "build: , build: build-one, build: build-two",
+    }))
+    _write_helper(own.root, "build-one")
+    graph = _graph(own)
+    assert graph.preview.refusal is None and graph.agent_skill == "build-one"
+    assert "build-two" not in graph.candidates
 
 
 def test_selected_graph_pins_each_helper_and_rewrites_only_plugin_references(resolver, own):
@@ -1507,6 +1664,8 @@ def test_pinned_page_verifies_each_file_including_the_plugin_payload(resolver, o
     '  cowork.requires: "helper" # local comment',
     "  cowork.requires: >-\n    helper",
     "  <<: {cowork.requires: helper}",
+    "  cowork.requires: &deps helper\n  other: *deps\n  more: *deps",
+    "  cowork.requires: &deps >-\n    helper\n  other: *deps\n  more: *deps",
 ])
 def test_plugin_requirements_preserve_other_yaml_and_line_endings(resolver, own, requirements):
     label = "coordinator"
@@ -1520,7 +1679,10 @@ def test_plugin_requirements_preserve_other_yaml_and_line_endings(resolver, own,
     bundle = resolver.factory_bundle("session")
     [plugin] = bundle_plugin_skills(snapshot=resolver.snapshots / "session", bundle=bundle,
                                    namespace_requires=True, limit=1)
-    assert parse_skill_text(plugin.markdown.replace("\r\n", "\n"), label).metadata["cowork.requires"] == "cowork-factory:helper"
+    metadata = parse_skill_text(plugin.markdown.replace("\r\n", "\n"), label).metadata
+    assert metadata["cowork.requires"] == "cowork-factory:helper"
+    if "&deps" in requirements:
+        assert metadata["other"] == metadata["more"] == "helper"
     assert 'description: "Keep my quoting." # untouched\r\n' in plugin.markdown
     assert '  version: "1.10"\r\n' in plugin.markdown
     assert plugin.markdown.endswith("---\r\nBody mentions helper.\r\n")
@@ -1558,7 +1720,7 @@ def test_off_for_project_is_distinct_from_absent_and_an_enabled_lower_layer_can_
     winner = next(node for node in graph.preview.skills if node.name == "other-notes")
     assert (winner.layer, winner.source_name, winner.version) == ("team", "Team standards", REVISION)
     _write_helper(own.root, "build-lite", requires="team-off")
-    graph = _graph(own, disabled_team_names=frozenset({"team-off"}))
+    graph = _graph(own, disabled_team_names=lambda: frozenset({"team-off"}))
     assert graph.preview.refusal is None and graph.preview.warnings[0].code == "skill_disabled"
 
 

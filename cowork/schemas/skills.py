@@ -1,11 +1,10 @@
-import re
 from datetime import datetime
 from enum import StrEnum
 from typing import get_args
 
+from anton.core.tools.skill_format import validate_name
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
-from cowork.factory.contract import PLUGIN_SKILL_NAME_PATTERN
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ResourceAttribution, SkillCapabilities
@@ -65,17 +64,24 @@ class FactorySkillFields(StoredFactorySkillFields, CamelRequest):
     @classmethod
     def _agent_pairs(cls, value: str | None) -> str | None:
         if value:
+            roles: set[str] = set()
             for pair in value.split(","):
                 role, _, slug = pair.partition(":")
-                if role.strip() not in _FACTORY_ROLES or not re.fullmatch(PLUGIN_SKILL_NAME_PATTERN, slug.strip()):
+                role = role.strip()
+                if role not in _FACTORY_ROLES:
                     raise ValueError("Use comma-separated role: skill pairs with a valid Factory role and skill name.")
+                validate_name(slug.strip())
+                if role in roles:
+                    raise ValueError(f"Choose only one skill for the {role} role.")
+                roles.add(role)
         return value
 
     @field_validator("factory_requires")
     @classmethod
     def _skill_names(cls, value: str | None) -> str | None:
-        if value and any(not re.fullmatch(PLUGIN_SKILL_NAME_PATTERN, slug.strip()) for slug in value.split(",")):
-            raise ValueError("Use comma-separated Factory skill names.")
+        if value:
+            for slug in value.split(","):
+                validate_name(slug.strip())
         return value
 
     def apply_to(self, metadata: dict[str, str]) -> bool:

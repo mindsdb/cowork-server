@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from cowork import app_secret
@@ -10,13 +10,17 @@ from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_answers import AskError
-from cowork.factory.contract import FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH
+from cowork.factory.contract import (
+    FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, FACTORY_MODEL_MENU_PATH, FACTORY_SIGNED_IN_HEADER,
+    FACTORY_WORK_ITEMS_PATH,
+)
 from cowork.factory.coordinator import FactoryCoordinator, read_coordinator
 from cowork.factory.coordinator_lifecycle import CoordinatorChanged, LifecycleAction, act
 from cowork.factory.stop_commands import StopBatch
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import FactoryFirstStart, FactoryLaunchOpening
 from cowork.factory.launch_routes import LaunchRoute
+from cowork.factory.model_menu import FactoryModelMenu, record_model_menu
 from cowork.factory.start_box import (
     FactoryCoordinatorStartReceipt,
     FactoryCoordinatorStartRequest,
@@ -134,3 +138,14 @@ def answer_coordinator_card(*, request: Request, body: LifecycleAction) -> StopB
         return act(db_uri=get_app_settings().database.uri, owner=start_owner(request=request), request=body)
     except CoordinatorChanged:
         raise HTTPException(status_code=409, detail="coordinator_changed") from None
+
+
+@router.put(
+    FACTORY_MODEL_MENU_PATH.removeprefix("/api/v1/factory"), dependencies=[Depends(require(WindowProof))],
+    status_code=204,
+)
+def put_model_menu(*, request: Request, body: FactoryModelMenu) -> Response:
+    """Keep the models the default harness's model menu lists, with the levels it offers each, as the signed-in
+    user's newest (``cowork.factory.model_menu``)."""
+    record_model_menu(db_uri=get_app_settings().database.uri, owner=start_owner(request=request), menu=body)
+    return Response(status_code=204)

@@ -112,12 +112,6 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
 }
 
 
-def job_skill_name(*, flow_agent: FlowAgent, harness: FrameHarness) -> str:
-    """The agent's skill as its harness lists it: under the plugin's prefix on Claude Code, by slug on Codex."""
-    slug = AGENT_SKILLS[flow_agent]
-    return FACTORY_PLUGIN_SKILL_PREFIX + slug if harness == "claude_code" else slug
-
-
 def served_tools(*, flow_agent: FlowAgent, harness: FrameHarness, work_item_id: str) -> frozenset[str]:
     """The Cowork tools the sidecar lists for this agent on this harness. On Anton, those its turn registers as
     built-in tools (``cowork.factory.anton_bridge.agent_tools``)."""
@@ -145,7 +139,7 @@ def frame_stops(*, item: WorkItem, flow_agent: FlowAgent) -> tuple[Stop, ...]:
 def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> str:
     if harness == "anton":
         parts = ", including its parts if the Build is split" if flow_agent == "build" else ""
-        approval = "Use `ask_user` to ask the person to approve it."
+        approval = "Use `ask_user` to ask the person to approve the plan."
         if flow_agent in ("build", "debug"):
             approval = (f'Save the estimate with `estimate_set`. {approval} Give the approval option the value '
                         f'"{ANTON_PLAN_APPROVAL}" only on this question.')

@@ -1627,6 +1627,9 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
                 if (engine_branch_busy(db_uri=db_uri, session_id=session_id)
                         or active_launch_in_transaction(session=session, session_id=session_id) is not None):
                     raise LaunchSequenceError(status_code=409, detail="The Anton agent is still using its working folders.")
+            if launch is not None and launch.harness == "codex_tab":
+                from cowork.factory.work_item_cleanup import remove_tab_skill_copies
+                remove_tab_skill_copies(session=session, session_id=session_id, owner=owner_user_id)
             if release_in_transaction(session=session, session_id=session_id, owner=owner_user_id):
                 return []
             if not rows:

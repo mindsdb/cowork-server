@@ -357,8 +357,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/branch-prefix", ("PUT",)): (
         "change the prefix of every branch the person's agents make next, so their work lands under a name it chose"
     ),
-    ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
-        "decide whether the person's next Start also starts or resumes the project's coordinator"
+    ("/api/v1/factory/model-menu", ("PUT",)): (
+        "name the model ids the project's coordinator may suggest for the person's next Start work"
     ),
     ("/api/v1/factory/work-settings", ("PUT",)): (
         "turn on Auto for the person's new work items, or decide whether each agent's suggested picks open its asks"

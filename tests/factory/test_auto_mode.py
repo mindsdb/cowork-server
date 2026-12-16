@@ -1,6 +1,7 @@
 """Auto answers an open ask only from its allow-list, only when the window sends the answer it offers."""
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, NamedTuple, get_args
 from uuid import uuid4
 
@@ -32,13 +33,13 @@ from cowork.factory.events import END_AGENT_REASON
 from cowork.factory.findings_section import read_needs_your_word
 from cowork.factory.handoff_answers import FactoryPlanAnswer, HandoffAnswer, HandoffStart
 from cowork.factory.handoffs import StepDoneInput, step_done
-from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH
+from cowork.factory.kind_pick_contract import FACTORY_KIND_OF_WORK_PATH, StartPrefill
 from cowork.factory.launches import fail_launch
 from cowork.factory.library import append_auto_decision, publish_pending_page
 from cowork.factory.library_contracts import AUTO_LOG_INTRO
 from cowork.factory.event_stream import events_after
 from cowork.factory.models import (
-    AskRow, FactorySessionRow, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow,
+    AskRow, FactorySessionRow, FactoryWorkItemRow, KindOfWorkRow, LibraryPageRow, PageBlobRow, PageVersionRow,
 )
 from cowork.factory.permission_contracts import AntonWriteApproval, EnginePermission
 from cowork.factory.records import read_session_record
@@ -241,6 +242,7 @@ async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, bo
         item_id, ask_id = await _auto_next_ask(client, body, factory_home)
         card = _card(factory_home, ask_id)
         assert card.auto == AutoAnswer(decision="start")
+        assert "auto_start_hold" not in card.model_dump()
         opened = _opened_on(card)
         assert (opened["harness"], opened["launch_mode"]) == ("claude_code", "mindshub")
 
@@ -260,6 +262,70 @@ async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, bo
         assert _log(factory_home, item_id) == ["Started Answer on Claude · MindsHub, high effort, as Plan suggested."]
         launched = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
         assert launched.status_code == 200, launched.text
+
+
+async def test_auto_explains_the_kind_row_when_both_agents_use_their_own_sign_in(api, body, factory_home):
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, pick=PICK, own=OWN_SIGN_IN)
+        card = _card(factory_home, ask_id)
+        assert card.proposal.work_kind == "general"
+        assert card.auto is None
+        assert card.model_dump()["auto_start_hold"] == "kind_own_login"
+        assert "auto_start_hold_personal_row" not in card.model_dump()
+        declined = await _answer(client, card, "start", by_auto=True, pick=_opened_on(card))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+
+
+@pytest.mark.parametrize(("override", "opened_harness", "personal_link"), [
+    (OWN_CODEX_TAB, "codex_tab", None),
+    ({**OWN_CODEX_ENGINE, "model": "limited", "effort": "xhigh"}, "claude_code", True),
+], ids=["usable project row", "skipped project row"])
+async def test_held_starts_open_the_effective_kind_row(
+    api, body, factory_home, monkeypatch, override, opened_harness, personal_link,
+):
+    # The Codex model no longer offers the effort saved in its override.
+    levels = SimpleNamespace(ids=["limited"], efforts={"limited": {"efforts": ["low", "high"]}})
+    monkeypatch.setattr("cowork.factory.kind_of_work.cached_minds_models", lambda url, *, api_key: levels)
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.add(KindOfWorkRow(
+            id=str(uuid4()), owner_user_id=OWNER, project_id=body["project_id"], work_kind="feature", **override,
+        ))
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_SIGN_IN, kind="feature")
+        card = _card(factory_home, ask_id)
+        assert card.proposal.harness == opened_harness
+        assert card.auto is None and card.auto_start_hold == "kind_own_login"
+        assert card.model_dump().get("auto_start_hold_personal_row") is personal_link
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            stored = db.get(AskRow, ask_id).start_opening
+            assert stored["prefill"]["personal_row_behind_override"] is bool(personal_link)
+            # The original public StartPrefill contract strips the private storage metadata.
+            public_opening = StartPrefill.model_validate(stored).model_dump()
+            assert "personal_row_behind_override" not in public_opening["prefill"]
+        # Make the skipped Codex override usable, or remove the usable override. Each old target stays put.
+        path = f"{FACTORY_KIND_OF_WORK_PATH}/feature"
+        params = {"project_id": body["project_id"]}
+        if personal_link:
+            saved = await client.put(path, headers=START, params=params, json={**override, "effort": "low"})
+            assert saved.status_code == 200, saved.text
+        else:
+            removed = await client.delete(path, headers=START, params=params)
+            assert removed.status_code == 204, removed.text
+        assert _card(factory_home, ask_id).model_dump().get("auto_start_hold_personal_row") is personal_link
+
+
+async def test_old_held_start_resolves_its_scope_from_current_rows(api, body, factory_home):
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_SIGN_IN)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            ask = db.get(AskRow, ask_id)
+            ask.start_opening = StartPrefill.model_validate(ask.start_opening).model_dump(mode="json")
+            db.add(KindOfWorkRow(
+                id=str(uuid4()), owner_user_id=OWNER, project_id=body["project_id"], work_kind="general",
+                **{**OWN_CODEX_ENGINE, "effort": "unsupported"},
+            ))
+        held = _card(factory_home, ask_id)
+        assert (held.auto_start_hold, held.auto_start_hold_personal_row) == ("kind_own_login", True)
 
 
 #: Each row is one way the ask of ``_auto_next_ask`` could stand instead, and whether Auto still starts it.
@@ -312,6 +378,7 @@ async def test_no_suggestion_moves_an_auto_start_onto_mindshub(api, body, factor
         opened = _opened_on(card)
         assert (opened["harness"], opened["launch_mode"], card.proposal.suggested_by) == ("claude_code", opens_on, "start_work")
         assert card.auto is None
+        assert card.model_dump()["auto_start_hold"] == "kind_own_login"
         declined = await _answer(client, card, "start", by_auto=True, pick=opened)
         assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
         # The person's own click starts it where they choose.
@@ -678,6 +745,7 @@ async def test_auto_starts_a_writer_on_codex_mindshub_only_while_its_writes_ask(
         card = _card(factory_home, ask_id)
         assert (card.proposal.flow_agent, card.proposal.harness) == ("build", "codex_engine")
         assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=not starts)
+        assert "auto_start_hold" not in card.model_dump()
         assert (card.auto == AutoAnswer(decision="start")) is starts
         pick = {**_opened_on(card), "engine_permission_mode": project_mode.value}
         answered = await _branch_start(client, card, pick=pick, by_auto=True)
@@ -941,6 +1009,8 @@ async def test_auto_starts_at_an_anton_hand_off_only_while_the_persons_anton_run
         opened = _opened_on(card)
         assert opened["harness"] == ("anton" if anton_agent == ANTON_AGENTS[0] else "claude_code")
         assert (card.auto == AutoAnswer(decision="start")) is not on_own_key
+        expected_hold = "kind_anton_outside_mindshub" if on_own_key and anton_agent == ANTON_AGENTS[0] else None
+        assert card.auto_start_hold == expected_hold
         answered = await _answer(client, card, "start", by_auto=True, pick=opened)
         if not on_own_key:
             assert answered.status_code == 200, answered.text
@@ -949,6 +1019,21 @@ async def test_auto_starts_at_an_anton_hand_off_only_while_the_persons_anton_run
         assert (answered.status_code, answered.json()) == (409, {"reason": "auto_declined"})
         assert _log(factory_home, item_id) == []
         assert (await _answer(client, card, "start", pick=opened)).status_code == 200
+
+
+async def test_open_anton_hand_off_explains_the_current_keyless_provider(mindshub_signed_in, api, body, factory_home):
+    async with api as client:
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_ANTON)
+        first = _card(factory_home, ask_id)
+        assert (first.auto, first.auto_start_hold) == (AutoAnswer(decision="start"), None)
+        with Session(db_session.get_engine(factory_home.db_uri)) as db:
+            SettingService(db, LOCAL_SCOPE).save_all({
+                "openai_base_url": "http://127.0.0.1:1234/v1", "planning_provider": "openai_compatible",
+            })
+        held = _card(factory_home, ask_id)
+        assert (held.opened_seq, held.auto, held.auto_start_hold) == (first.opened_seq, None, "kind_anton_outside_mindshub")
+        refused = await _answer(client, held, "start", by_auto=True, pick=_opened_on(held))
+        assert (refused.status_code, refused.json()) == (409, {"reason": "auto_declined"})
 
 
 def _write_approval_off(home, item_id: str, ask_id: str, monkeypatch) -> None:
@@ -985,10 +1070,10 @@ class GoChange(NamedTuple):
     harness: str
     refusal: str
     reason: str
+    suggested_harness: str | None = None
 
 
-#: Two members of each refusal: an Anton writer that would now write without a card, and a harness that now runs
-#: on the person's own sign-in or key.
+#: A start whose write approval changed or whose harness no longer runs on MindsHub.
 CHANGED_BEFORE_LAUNCH: list[GoChange] = [
     GoChange("Anton's write approval turned off before Build launched", "feature", OWN_ANTON, "build",
              _write_approval_off, "anton", "go_auto_skips_asks", "permission_changed"),
@@ -996,6 +1081,8 @@ CHANGED_BEFORE_LAUNCH: list[GoChange] = [
              _unchecked_writes_run, "anton", "go_auto_skips_asks", "permission_changed"),
     GoChange("Anton moved onto the person's own key before Answer launched", "general", OWN_ANTON, "answer",
              _onto_own_key, "anton", "go_auto_own_login", "own_login_changed"),
+    GoChange("suggested Anton moved outside MindsHub before Answer launched", "general", OWN_MINDSHUB, "answer",
+             _onto_own_key, "anton", "go_auto_own_login", "own_login_changed", "anton"),
     GoChange("Auto's go is stored on Claude · your sign-in", "general", OWN_MINDSHUB, "answer",
              _go_stored_on_claude_sign_in, "claude_code", "go_auto_own_login", "own_login_changed"),
 ]
@@ -1019,7 +1106,8 @@ async def test_autos_go_opens_again_when_its_harness_or_write_approval_changes_b
     if go_change.flow_agent == "build":
         _repository(tmp_path, add_work_item_project_resources)
     async with api as client:
-        item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=go_change.own, kind=go_change.kind)
+        item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=go_change.own, kind=go_change.kind,
+                                               recommended_harness=go_change.suggested_harness)
         card = _card(factory_home, ask_id)
         assert (card.proposal.flow_agent, card.auto) == (go_change.flow_agent, AutoAnswer(decision="start"))
         if go_change.flow_agent == "build":
@@ -1035,9 +1123,15 @@ async def test_autos_go_opens_again_when_its_harness_or_write_approval_changes_b
         else:
             checked = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
         assert (checked.status_code, checked.json()) == (409, {"detail": go_change.refusal})
+        again = _card(factory_home, ask_id)
+        expected_hold = (
+            "kind_anton_outside_mindshub" if go_change.reason == "own_login_changed" and go_change.own == OWN_ANTON else None
+        )
+        assert (again.launch_failure_reason, again.auto, again.auto_start_hold) == (go_change.reason, None, expected_hold)
+        if go_change.reason == "own_login_changed":
+            refused = await _answer(client, again, "start", by_auto=True, pick=_opened_on(again))
+            assert (refused.status_code, refused.json()) == (409, {"reason": "auto_declined"})
     assert anton_go == []
-    again = _card(factory_home, ask_id)
-    assert (again.launch_failure_reason, again.auto) == (go_change.reason, None)
     agent = FLOW_AGENT_LABELS[go_change.flow_agent]
     assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (
         [f"{agent} did not start, because {REOPENED_BECAUSE[go_change.reason]}.", started], False,
@@ -1113,7 +1207,7 @@ def _agent_done(home, session_id: str, **args) -> AskRow:
 def _created_engine_task(*, body, factory_workspace) -> None:
     """Code mode's task creation, which binds the go before its engine starts and confirms the writer's checkout as
     the task takes it. No engine runs in this test."""
-    factory_workspace.before_start()
+    factory_workspace.before_start("0" * 64)
     with write_transaction(db_uri=factory_workspace.db_uri) as db:
         launch = active_launch_in_transaction(session=db, session_id=factory_workspace.session_id)
         branch_worktrees.confirm(session=db, session_id=factory_workspace.session_id, owner=launch.user_id,
@@ -1272,6 +1366,7 @@ async def test_a_hand_off_that_suggests_build_on_codex_mindshub_warns_and_waits_
             "build", "codex_engine", "start_work",
         )
         assert card.permission == EnginePermission(engine_mode=project_mode, skips_asks=not starts)
+        assert "auto_start_hold" not in card.model_dump()
         assert (card.auto == AutoAnswer(decision="start")) is starts
         pick = {**_opened_on(card), "engine_permission_mode": project_mode.value}
         answered = await _branch_start(client, card, pick=pick, by_auto=True)

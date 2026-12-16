@@ -53,13 +53,13 @@ def _app_head() -> str:
 #: A project's own Library folder's revision, on a branch of its own above the resume preview's ``a6e9c78b1510``.
 LIBRARY_FOLDER_REVISION = "bd938e5909bb"
 #: FACTORY.md's rollback of a project's own Library folder alone: the branch that holds its revision
-#: ``bd938e5909bb``, the joins ``7a86acf07a58`` and ``e325783e7cd2`` above it included, down to its parent, the
-#: resume preview's ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings too, and
-#: ``bd938e5909bb@-1`` is an ambiguous walk, since the joins above it have two parents.
+#: ``bd938e5909bb``, the joins ``7a86acf07a58``, ``e325783e7cd2`` and ``977e2f33a454`` above it included, down to
+#: its parent, the resume preview's ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's
+#: siblings too, and ``bd938e5909bb@-1`` is an ambiguous walk, since the joins above it have two parents.
 LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
-#: The heads that rollback leaves, sorted: the base's own, the join ``56c8dfc6713b`` and the tray reopen's
-#: ``7c3f82a8683d``, which the preceding sidecar starts on.
-LIBRARY_FOLDER_ROLLBACK_HEADS = ("56c8dfc6713b", "7c3f82a8683d")
+#: The heads that rollback leaves, sorted: the base's own, the coordinator suggestions join ``33340991466e``, which
+#: the preceding sidecar starts on.
+LIBRARY_FOLDER_ROLLBACK_HEADS = ("33340991466e",)
 
 
 def _factory_heads() -> tuple[str, ...]:
@@ -1147,7 +1147,8 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                 head_tables - HARNESS_MEASUREMENT_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                               "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
+                               "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
+                               "factory_coordinator_suggestions"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
@@ -1522,7 +1523,8 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_lineage_commits", "factory_stream", "factory_events", "factory_notifier_cursor", "factory_code_project_aliases",
         "factory_code_project_import_files", "factory_code_project_import_state",
         "factory_price_entries", "factory_price_catalog", "factory_work_items", "factory_work_item_members",
-        "factory_work_item_repositories", "factory_work_item_prompts", "factory_plan_estimates", "factory_work_item_comments", "factory_pull_requests", "asks",
+        "factory_work_item_repositories", "factory_work_item_prompts", "factory_plan_estimates", "factory_work_item_comments",
+        "factory_coordinator_suggestions", "factory_pull_requests", "asks",
         "factory_project_linear_teams",
         "factory_project_worktree_folders", "factory_project_extra_folders",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
@@ -2043,7 +2045,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                 "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_plan_estimates", "factory_work_item_comments",
-                "factory_hook_timings",
+                "factory_hook_timings", "factory_coordinator_suggestions",
             } - later_tables | {"factory_work_item_counters"}
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -2096,7 +2098,8 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert set(inspect(connection).get_table_names()) == (
                 head_tables - HARNESS_MEASUREMENT_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                               "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings"} - tray_tables
+                               "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
+                               "factory_coordinator_suggestions"} - tray_tables
                 | {"factory_work_item_counters"}
             )
 
@@ -2180,7 +2183,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             assert set(inspect(connection).get_table_names()) == tables - HARNESS_MEASUREMENT_TABLES - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
                 "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
-                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
+                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings", "factory_coordinator_suggestions",
             } | {"factory_work_item_counters"}
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM library_tray_sends").scalar() == 3
     finally:

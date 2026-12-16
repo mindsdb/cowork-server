@@ -18,6 +18,7 @@ from cowork.factory.first_start import reopen_for_kind
 from cowork.factory.library import create_work_item_note, publish_auto_log, publish_pending_page
 from cowork.factory.models import (
     AskRow,
+    FactoryCoordinatorSuggestionRow,
     FactoryEventRow,
     FactoryWorkItemMember,
     FactoryWorkItemPrompt,
@@ -326,7 +327,7 @@ def list_project_work_items(
     *, db_uri: str, owner_user_id: str, project_id: str, state: WorkItemState | None, limit: int,
 ) -> list[WorkItemSummary]:
     """The owner's work items in one project, newest first by creation time and
-    then by ID, each with its count of open asks."""
+    then by ID, each with its count of open asks and whether the coordinator suggested for it."""
     with read_transaction(db_uri=db_uri) as session:
         query = select(FactoryWorkItemRow).where(
             FactoryWorkItemRow.owner_user_id == owner_user_id, FactoryWorkItemRow.project_id == project_id,
@@ -343,11 +344,14 @@ def list_project_work_items(
                 col(AskRow.work_item_id).in_(ids),
             ).group_by(col(AskRow.work_item_id))
         ).all())
+        suggested = set(session.exec(select(FactoryCoordinatorSuggestionRow.work_item_id).where(
+            col(FactoryCoordinatorSuggestionRow.work_item_id).in_(ids),
+        )).all())
     return [
         WorkItemSummary(
-            id=work_item_id, title=row.title, state=row.state, flow_step=row.flow_step,
+            id=work_item_id, item_type=row.item_type, title=row.title, state=row.state, flow_step=row.flow_step,
             agent_step=row.agent_step, work_kind=row.work_kind, priority=row.priority,
-            open_asks=open_asks.get(work_item_id, 0),
+            open_asks=open_asks.get(work_item_id, 0), suggested=work_item_id in suggested,
         )
         for row, work_item_id in zip(rows, ids, strict=True)
     ]

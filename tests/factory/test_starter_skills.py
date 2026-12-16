@@ -25,7 +25,7 @@ STEPS = {
     "start-work": ("Draft", "Ticket draft", "Sign-off", "Create the ticket"),
     "kickoff-ticket": ("Build plan", "Code", "Sign-off"),
     "review-own-pr": ("Verify", "Fix plan", "Push fixes", "Sign-off", "Ask for reviews"),
-    "find-and-fix": ("Reproduce", "Find the cause", "Plan the fix", "Fix", "Sign-off"),
+    "find-and-fix": ("Reproduce", "Find the cause", "Fix plan", "Fix", "Sign-off"),
     "answer-question": ("Answer",),
     "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
 }
@@ -34,12 +34,15 @@ SHARED = {"findings-format", "cowork-review", "anton-git-pr"}
 PICKS = {"recommended_harness", "recommended_model", "recommended_effort", "recommended_mode"}
 STEP_IDS = {
     "Create the ticket": "create_ticket", "Sign-off": "sign_off", "Build plan": "plan", "Find the cause": "find_cause",
-    "Plan the fix": "plan_fix", "Read the ask": "read_ask",
+    "Read the ask": "read_ask",
 }
+#: A step two skills show under one name with different ids: Debug's Fix plan is plan_fix, and Review's is fix_plan.
+SKILL_STEP_IDS = {("find-and-fix", "Fix plan"): "plan_fix"}
 #: The tools the coordinator's skill may name, each one the sidecar serves the coordinator.
 COORDINATOR_TOOLS = {
     "library_read", "library_write", "session_list", "work_item_list", "work_item_get", "session_propose",
-    "mail_read", "mail_send", "resume_card_write", "session_get",
+    "mail_read", "mail_send", "resume_card_write", "session_get", "mail_who", "mail_reply", "mail_done", "ask_user",
+    "github_pr_status", "linear_issue_get", "work_item_propose",
 }
 #: The agent skills that run a repository's checks and read its facts first, the Review skills that read them only
 #: after their provisional findings, and the agent skills that run no checks.
@@ -169,10 +172,10 @@ def test_the_coordinator_names_only_tools_the_sidecar_serves_it():
 
 
 def test_the_coordinator_reads_the_agents_report_before_logging_a_hand_off():
-    body = prose("coordinator")
-    in_order(body, "at a hand-off", "latest_findings_page_id", "session_list", "session_get",
+    section = _coordinator_section("hand-offs")
+    in_order(section, "hand-off notice", "latest_findings_page_id", "session_list", "session_get",
              "library_read", "before writing the log entry", "unavailable", "work item", "notes", "diff")
-    assert "library_read refuses it to you" not in body
+    assert "library_read refuses it to you" not in section
 
 
 def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
@@ -180,10 +183,10 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
     pages = body[body.index("## project pages"):]
     assert "never write readme" in pages
     in_order(pages, "start of each turn", "library_read", "project:state", "project:log", "project:context",
-             "session_list", "notices", "work_item_list")
+             "session_list", "notices", "mail_read", "work_item_list")
     in_order(pages, "close, drop, reopen or hand-off that the log doesn't name", "library_write and kind log",
              "only the new entry", "short id", "its initiative when context's initiatives section names one",
-             "done, dropped or reopened", "its step and its stop",
+             "done, dropped or reopened", "its step and its stop", "ending with the check under hand-offs",
              "cowork dates the entry and puts it on top")
     # A close with no notice, such as one before this coordinator started, still gets its entry once.
     in_order(pages, 'work_item_list(state="done")', 'work_item_list(state="dropped")', "against the log",
@@ -197,6 +200,65 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
     in_order(pages, "base_version_stale", "read it again", "apply your change to what it holds now",
              "save with its new version")
 
+
+
+def _coordinator_section(heading):
+    body = prose("coordinator")
+    start = body.index(f"## {heading}")
+    end = body.find("## ", start + 3)
+    return body[start:end if end >= 0 else len(body)]
+
+
+def test_the_coordinator_answers_agents_from_the_users_words_and_never_gives_a_go():
+    section = _coordinator_section("agents' questions")
+    in_order(section, "mail_who", "mail_send", "mail_reply", "user's own words", "description and notes",
+             "context's rules", "state's decisions", "quote the words you relied on", "mail_done")
+    in_order(section, "don't settle the question", "tell the agent to raise an ask to the user", "never guess")
+    in_order(section, "never the user's go or sign-off", '"go ahead", "approved" or "signed off"')
+    in_order(section, "user's words, quoted", "on that agent's own ask", "a go you relay doesn't count")
+
+
+def test_the_coordinator_checks_each_hand_off_against_the_users_words():
+    section = _coordinator_section("hand-offs")
+    in_order(section, "hand-off notice", "work_item_get", "notes page", "library_read", "commits and diff")
+    in_order(section, "against the user's words", "not against a ticket's text")
+    in_order(section, "one line", '"gap: <what the description asks> is missing from <what>"',
+             '"matches the description"')
+    in_order(section, "needs the user's decision", "waiting on", "becomes an ask")
+
+
+def test_the_coordinator_asks_in_full_and_never_points_back():
+    section = _coordinator_section("asks to the user")
+    in_order(section, "every question for the user with ask_user", "never only as chat text")
+    in_order(section, "restates every open item in full", "links", "the choices", "recommendation",
+             "who acts in each choice")
+    in_order(section, "never point back at an earlier message")
+    in_order(section, "expires", "waiting on", "raise the question again in full")
+
+
+def test_the_coordinator_holds_work_until_its_dependency_merges():
+    section = _coordinator_section("preparing a work item")
+    in_order(section, '"waits on: after <short id>"', '"waits on: none"', "in the same turn")
+    in_order(section, "clears only when its pr merged", "ready for qa, passed qa or done",
+             "an open pr or in progress doesn't clear it")
+    in_order(section, "merged pr whose ticket", "status lags")
+    in_order(section, "hold the proposal", "in start order", "its own work item and agent",
+             "an input to the user's plan, not its requirement")
+
+
+def test_the_coordinator_keeps_records_current():
+    section = _coordinator_section("records and status")
+    in_order(section, "state's decisions", "replaces any older line it contradicts")
+    in_order(section, "drops is struck", "never raised again")
+    in_order(section, "four buckets", "live", "in review", "planned with a ticket", "planned with no ticket")
+    in_order(section, "resume card", "session_propose", "replaces")
+
+
+def test_the_coordinator_skill_names_no_time_zone_or_organization():
+    body = prose("coordinator")
+    for word in ("eastern", "pacific", "utc", "mindsdb", "mindshub"):
+        assert not re.search(rf"\b{word}\b", body), word
+    assert not re.search(r"\b[a-z0-9-]+/[a-z0-9-]+#\d+", body), "names a repository's PR"
 
 @pytest.mark.parametrize("name", STEPS)
 def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_frame(name):
@@ -224,7 +286,7 @@ def test_each_agent_reports_all_its_steps(name, steps):
     reported = re.findall(step_line, lines, re.IGNORECASE | re.MULTILINE)
     assert [step for step, _ in reported] == list(steps)
     for step, details in reported:
-        step_id = STEP_IDS.get(step, step.lower().replace(" ", "_"))
+        step_id = SKILL_STEP_IDS.get((name, step)) or STEP_IDS.get(step, step.lower().replace(" ", "_"))
         assert re.search(rf"(?<!\w){step_id}(?!\w)", details), step_id
     assert "step_done" in body and "agent_step" in body
 
@@ -474,7 +536,8 @@ def test_answer_pr_review_coordinator_and_anton_follow_their_distinct_endings():
     review = prose("pr-review")
     in_order(review, "independent findings", "existing review threads", "credit an existing discussion",
              "new evidence", "omit duplicate comments")
-    in_order(review, "draft comments", "sign-off", "post.", "reaches other people", "approved comments")
+    in_order(review, "draft comments", "sign-off", "post.", "reaches other people",
+             "post only the comments the person approves")
     coordinator = prose("coordinator")
     assert "session_propose" in coordinator and "resume_card_write" in coordinator
     assert "step_done" not in coordinator

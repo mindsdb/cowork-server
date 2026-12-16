@@ -79,7 +79,6 @@ from cowork.factory.contract import (
     RelaunchIntent,
     RelaunchRefusal,
     RelaunchRequest,
-    PLUGIN_SKILLS_MAX,
     RestorableTab,
     RestorableTabs,
     SessionIdText,
@@ -88,12 +87,12 @@ from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick
-from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
+from cowork.factory.launch_frame import launch_part_label
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.launches import (
-    GoRefused, TeamSourcesUnreadable, hosted_skill_runtime, reinstall_mcp_shim_if_missing, relaunch_plugin_skills,
-    skill_refusal_headers, unique_launch_name,
+    GoRefused, TeamSourcesUnreadable, check_skill_delivery, hosted_prompt_memory, hosted_skill_names, hosted_skill_runtime,
+    reinstall_mcp_shim_if_missing, relaunch_plugin_skills, skill_refusal_headers, unique_launch_name,
 )
 from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
 from cowork.factory.models import (
@@ -119,7 +118,8 @@ from cowork.factory.session_launches import (
     registered_on,
 )
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.standards import desktop_library_folders, effective_memory_folder, launch_standards, with_standards
+from cowork.factory.standards import desktop_library_folders, effective_memory_folder
+from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.tray import reopen_send_in_transaction
 from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest, TraySendAnswer
 from cowork.factory.tray_reopen import ReopenRefused, claim_reopen_go, take_branch_back
@@ -577,8 +577,8 @@ def _relaunch_in_transaction(
     locked, plugin_enabled = skill_switches(session=session, user_id=launch.user_id)
     files = []
     next_offset = None
-    role = None
-    role_available = True
+    role = AGENT_SKILLS[started.flow_agent]
+    role_available = False
     # Current go receipts describe what this agent actually launched with. A tab's working
     # directory alone cannot tell whether a historical Codex launch installed any skills.
     expected_digest = launch.skill_bundle_digest
@@ -606,25 +606,24 @@ def _relaunch_in_transaction(
             if skills.resolved_afresh:
                 rollback.callback(hosted_skill_runtime().cleanup, session_id)
             launched.row.skill_bundle_digest = skills.digest
-            role = skills.bundle.agent_skill
-            role_available = plugin_enabled is not False and (role is None or any(entry.name == role for entry in skills.bundle.skills))
+            role = skills.bundle.agent_skill or role
+            role_available = role in hosted_skill_names(skills.bundle, harness=launch.harness, plugin_enabled=plugin_enabled)
             files = skills.skills
-            next_offset = PLUGIN_SKILLS_MAX if len(skills.bundle.skills) > PLUGIN_SKILLS_MAX else None
+            try:
+                next_offset = check_skill_delivery(skills.bundle, harness=launch.harness, paging=request.skill_paging)
+            except GoRefused as error:
+                raise RelaunchRefused(status_code=error.status_code, detail=error.detail, headers=error.headers) from error
+    answer_memory, memory_without_plugin = hosted_prompt_memory(
+        session=session, memory=memory_md, harness=launch.harness, item=item, flow_agent=started.flow_agent,
+        role=role, role_available=role_available, locked=locked,
+        part_label=launch_part_label(session=session, session_id=session_id) if not codex else None,
+    )
     shared = RelaunchAnswerFields(
         session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=tab.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=latest_conversation_empty_in_transaction(session=session, session_id=session_id),
-        # Claude Code takes its frame before the slots. Codex's SessionStart hook reads the slots. Both hosted
-        # harnesses take the standards after the memory, as the go does.
-        memory_md=with_standards(
-            memory_md=memory_md if codex else with_frame(agent_frame(
-                item=item, flow_agent=started.flow_agent, harness="claude_code",
-                skill_slug=role, namespace_skill=not locked, skill_available=role_available,
-                part_label=launch_part_label(session=session, session_id=session_id),
-            ), memory_md),
-            standards=launch_standards(session=session), flow_agent=started.flow_agent,
-        ),
+        memory_md=answer_memory, memory_without_plugin=memory_without_plugin,
         # Only Claude Code has a memory folder setting, as at the go.
         auto_memory_directory=None if codex else auto_memory_directory,
         extra_folders=extra_folders,
@@ -683,7 +682,7 @@ def relaunch(
 
 def reopen(
     *, db_uri: str, owner: str, session_id: str, request: TrayReopenRequest, expected_seq: int | None,
-    after_response: AfterResponse | None = None,
+    after_response: AfterResponse | None = None, skill_paging: bool = False,
 ) -> TrayReopenAnswer:
     """Reopen the ended hosted writer ``session_id`` with the Proposed tray send ``request.send_id``, on the go the
     user's Reopen recorded: the relaunch with intent ``reopen``, which uses that go in its write. A code-writing
@@ -697,7 +696,7 @@ def reopen(
         db_uri=db_uri, owner=owner, session_id=session_id, expected_seq=expected_seq, after_response=after_response,
         request=RelaunchRequest(
             intent="reopen", harness_version=request.harness_version, telemetry=request.telemetry,
-            shell_effort_override=request.shell_effort_override,
+            shell_effort_override=request.shell_effort_override, skill_paging=skill_paging,
         ),
         reopen_send_id=request.send_id,
     )

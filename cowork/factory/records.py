@@ -233,6 +233,7 @@ def launch_pick(
     ``harness_default``, until a start fills its picks from elsewhere. When
     the shell overrides an approved pick, the approval still determines ``took``.
 
+    A start that names ``recommended_harness`` took the recommendation only where it runs on that harness.
     ``agent_suggested`` marks a recommendation an agent's hand-off made, which names ``recommended_harness`` or
     keeps the prefill's harness. A start took it only where it also runs on that harness, and on the prefill's
     Claude path unless the suggestion moved to Claude Code from another harness, where it names no path.
@@ -246,9 +247,10 @@ def launch_pick(
         took = "prefill"
     elif recommended is not None and (selected.model, selected.effort) == (recommended.model, recommended.effort) and (
         recommended_ultracode is None or selected.ultracode == recommended_ultracode
-    ) and (not agent_suggested or _runs_where_suggested(
-        selected=selected, opened_on=opened_on, recommended_harness=recommended_harness,
-    )):
+    ) and (
+        _runs_where_suggested(selected=selected, opened_on=opened_on, recommended_harness=recommended_harness)
+        if agent_suggested else recommended_harness is None or selected.harness == recommended_harness
+    ):
         took = "recommendation"
     else:
         took = "own_pick"

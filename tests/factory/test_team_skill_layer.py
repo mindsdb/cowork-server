@@ -162,8 +162,8 @@ def test_your_thin_skill_over_the_team_carries_the_teams_references(store, team)
 
 
 def test_a_source_whose_clone_is_gone_falls_to_the_built_in_with_a_warning(store, team, caplog):
-    # Git leaves its objects read-only, which Windows refuses to delete until the bit is cleared.
-    _remove_folder(path=Path(team.library.store.get(team.source_id).cache_path), strict=True)
+    cache = Path(team.library.store.get(team.source_id).cache_path)
+    cache.rename(cache.with_name(f"{cache.name}-missing"))
     assert launched(store, session_id="session")["start-work"].markdown == SHIPPED
     [logged] = [
         record for record in caplog.records if getattr(record, "event", None) == "factory_team_source_unavailable"
@@ -262,6 +262,15 @@ UNREADABLE_CATALOGS = [
 
 def _unreadable_catalog(*, library: SkillLibraryService, text: str) -> None:
     library.store.path.write_text(text, encoding="utf-8")
+
+
+def test_an_unbound_build_loads_its_builtins_when_the_team_catalog_is_unreadable(store, team):
+    team.library.set_project_items(store.project_id, team.source_id, [])
+    _unreadable_catalog(library=team.library, text='{"schema_version": 1, "items": [')
+    with read_transaction(db_uri=store.db_uri) as db:
+        skills = launches.launch_plugin_skills(session=db, session_id=str(uuid4()), project_id=store.project_id,
+                                              work_kind="feature", flow_agent="build")
+    assert {"feature", "kickoff-ticket", "findings-format"}.issubset(skill.name for skill in skills)
 
 
 @pytest.mark.parametrize("catalog", UNREADABLE_CATALOGS)

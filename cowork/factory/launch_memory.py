@@ -8,7 +8,8 @@ from uuid import UUID
 
 from sqlmodel import Session
 
-from cowork.coding.skill_layers import read_bundle
+from cowork.coding.contracts import CodingSession
+from cowork.coding.skill_layers import pinned_manifest, read_bundle
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER
 from cowork.common.paths import desktop_coding_root
 from cowork.factory.contract import SESSION_ID_PATTERN
@@ -55,8 +56,26 @@ def memory_project_path(*, session: Session, project_id: str) -> Path | None:
     return Path(project.path)
 
 
-def _engine_frame(*, session: Session, launch: FactoryEventRow, flow_agent: FlowAgent, coding_root: Path) -> str:
-    """The frame for the engine session's own launch ``launch``: its agent, work item and part."""
+def _engine_frame(*, session: Session, launch: FactoryEventRow, flow_agent: FlowAgent, coding_root: Path,
+                  task: CodingSession | None) -> str:
+    """The frame for the engine session's own launch, using the same files Codex will load."""
+    bundle = None
+    if re.fullmatch(SESSION_ID_PATTERN, launch.session_id):
+        snapshot = coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / launch.session_id
+        if launch.skill_bundle_digest is not None:
+            bundle, _ = pinned_manifest(snapshot, launch.skill_bundle_digest, verify_files=True)
+            if task is not None:
+                roots = tuple(task.skill_roots or ())
+                names = [item.name for item in task.resolved_skills if item.factory_snapshot]
+                if (roots or bundle.skills) and roots != (str(snapshot.resolve()),):
+                    raise ValueError("The engine task's Factory skill root changed.")
+                if names != [skill.name for skill in bundle.skills]:
+                    raise ValueError("The engine task's Factory skill names changed.")
+        else:
+            try:
+                bundle = read_bundle(snapshot=snapshot)
+            except FileNotFoundError:
+                pass  # An older engine launch has no Factory manifest.
     if launch.work_item_id is None:
         return ""
     try:
@@ -65,15 +84,8 @@ def _engine_frame(*, session: Session, launch: FactoryEventRow, flow_agent: Flow
         )
     except WorkItemNotFound:
         return ""
-    role, available = None, True
-    if re.fullmatch(SESSION_ID_PATTERN, launch.session_id):
-        try:
-            bundle = read_bundle(snapshot=coding_root / SKILL_LIBRARY_FOLDER / SNAPSHOTS_FOLDER / launch.session_id)
-        except FileNotFoundError:
-            pass  # An older engine launch has no Factory manifest.
-        else:
-            role = bundle.agent_skill
-            available = role is None or any(node.name == role for node in bundle.skills)
+    role = bundle.agent_skill if bundle else None
+    available = bundle is None or role is None or any(node.name == role for node in bundle.skills)
     return agent_frame(
         item=item, flow_agent=flow_agent, harness="codex_engine", skill_slug=role, skill_available=available,
         part_label=launch_part_label(session=session, session_id=launch.session_id),
@@ -82,7 +94,7 @@ def _engine_frame(*, session: Session, launch: FactoryEventRow, flow_agent: Flow
 
 def engine_memory_instructions(
     *, db_uri: str, session_id: str, project_id: str | None, instructions: str | None,
-    extra_folders: Sequence[str] = (), coding_root: Path | None = None,
+    extra_folders: Sequence[str] = (), coding_root: Path | None = None, task: CodingSession | None = None,
 ) -> str:
     """Read the frame, the tiers, the work item's repositories and the standards once when opening an authenticated
     Factory engine runtime. The frame comes first, then the session's own instructions, the memory with its
@@ -98,7 +110,8 @@ def engine_memory_instructions(
         if state is not None:
             launch = state[0]
             flow_agent = SessionLaunchingData.model_validate(launch.data).flow_agent
-            frame = _engine_frame(session=session, launch=launch, flow_agent=flow_agent, coding_root=coding_root or desktop_coding_root())
+            frame = _engine_frame(session=session, launch=launch, flow_agent=flow_agent, task=task,
+                                  coding_root=coding_root or desktop_coding_root())
             standards = launch_standards(session=session)
             tiers = work_item_repository_tiers(
                 session=session, owner_user_id=launch.user_id, project_id=launch.project_id,

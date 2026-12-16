@@ -66,7 +66,6 @@ from cowork.factory.library_preferences import router as library_preferences_rou
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.mail_history import MailHistory, read_history
 from cowork.factory.measurement_contracts import SQLITE_MAX
-from cowork.factory.new_work_coordinator import router as new_work_coordinator_router
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
 from cowork.factory.note_continuation import router as note_continuation_router
 from cowork.factory.otlp import router as otlp_router
@@ -144,7 +143,6 @@ router.include_router(worktree_folder_router)
 router.include_router(worktree_router)
 router.include_router(launch_router)
 router.include_router(branch_router)
-router.include_router(new_work_coordinator_router)
 router.include_router(work_settings_router)
 router.include_router(session_end_router)
 router.include_router(session_resume_router)

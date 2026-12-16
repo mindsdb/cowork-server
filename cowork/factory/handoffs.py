@@ -187,7 +187,7 @@ WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
     "debug": WriterPlan(plan_step="plan_fix", build_step_label="Fix"),
     "review": WriterPlan(plan_step="fix_plan", build_step_label="Push fixes"),
 }
-#: Each writer's plan step: Build's Plan, Debug's Plan the fix and Review's Fix plan.
+#: Each writer's plan step: Build plan for Build, and Fix plan for Debug and Review.
 PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
 
 
@@ -447,7 +447,7 @@ def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
             fallback_harness = original.prefill.harness
     return resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
                                  work_kind=item.work_kind, mode=item.mode, user_default=default,
-                                 fallback_harness=fallback_harness)
+                                 fallback_harness=fallback_harness, record_handoff_scope=True)
 
 
 def _handoff_note(proposal: Proposal) -> str | None:
@@ -482,7 +482,7 @@ def reopen_handoffs_for_kind(*, session: Session, item: WorkItem) -> None:
         if next_agent is None:
             continue
         opening = _handoff_opening(session=session, item=item)
-        row.start_opening = opening.model_dump(mode="json")
+        row.start_opening = opening.for_handoff_storage()
         reopen_launch_ask(session=session, row=row, reason="work_kind_changed", proposal=_proposal(
             item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=row.update_page_id,
         ))
@@ -535,7 +535,7 @@ def _open(
     if opening is not None:
         row = session.get(AskRow, opened.ask_id)
         assert row is not None
-        row.start_opening = opening.model_dump(mode="json")
+        row.start_opening = opening.for_handoff_storage()
         row.update_page_id = update_page_id
     return opened
 
