@@ -30,7 +30,7 @@ def with_head_sign_off_stop(fixture: str) -> str:
 #: The names the head gives the first agent, the sign-off stop and an approval, as (base words, head
 #: words). The base called the first agent Start work, the sign-off stop Your sign-off and an approval a go.
 HEAD_NAMES: tuple[tuple[str, str], ...] = (
-    ("Use `ask_user` to request the plan go. Wait", "Use `ask_user` to ask the person to approve it. Wait"),
+    ("Use `ask_user` to request the plan go. Wait", "Use `ask_user` to ask the person to approve the plan. Wait"),
     ("Cowork starts your next turn at the go. If a turn ends before the go, report the plan again the same way.",
      "Cowork starts your next turn once the person approves the plan. If a turn ends before the approval, report "
      "the plan again the same way."),

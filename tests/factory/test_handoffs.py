@@ -452,7 +452,7 @@ async def test_draft_requires_a_person_and_sign_off_opens_one_successor(caller, 
         gate, = asks(scope)
         assert gate.expires_at is None and gate.state == "open" and gate.summary == draft
         saved = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-        assert saved["note"] == {"version": 2, "markdown": f"{item.title}\n\n## Plan draft\n\n{draft}"}
+        assert saved["note"] == {"version": 2, "markdown": f"{item.title}\n\n## Plan’s draft\n\n{draft}"}
 
         assert "sign_off_required:" in await mcp.library_call(client, token, "step_done", **finish)
         clicks = await asyncio.gather(*(web.post(url, headers=start_box.START, json=decision) for _ in range(2)))
@@ -590,7 +590,7 @@ async def test_submitting_a_draft_preserves_a_persons_description_edit(caller, f
     gate, = asks(scope)
     assert receipt == {"gate_ask_id": gate.ask_id}
     saved = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-    expected = "A clarification from the person\n\n## Plan draft\n\nThe proposed change"
+    expected = "A clarification from the person\n\n## Plan’s draft\n\nThe proposed change"
     assert saved["note"] == {"version": 3, "markdown": expected}
     assert path.read_text(encoding="utf-8") == expected
 

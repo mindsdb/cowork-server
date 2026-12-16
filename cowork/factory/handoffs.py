@@ -188,7 +188,7 @@ WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
     "debug": WriterPlan(plan_step="plan_fix", build_step_label="Fix"),
     "review": WriterPlan(plan_step="fix_plan", build_step_label="Push fixes"),
 }
-#: Each writer's plan step: Build's Plan, Debug's Plan the fix and Review's Fix plan.
+#: Each writer's plan step: Build plan for Build, and Fix plan for Debug and Review.
 PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
 
 
