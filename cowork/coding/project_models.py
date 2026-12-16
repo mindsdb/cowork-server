@@ -212,7 +212,8 @@ CODE_PROJECT_NAME_MAX_LEN = 255
 
 # The most repositories and folders one project holds, a Code project's and a
 # project's own rows alike (cowork.services.project_repositories).
-MAX_PROJECT_RESOURCES = 24
+# Mirrored by the desktop's src/shared/factory-contract.ts.
+MAX_PROJECT_RESOURCES = 64
 
 
 def _remote_location(*, source_url: str) -> tuple[str, str, str]:

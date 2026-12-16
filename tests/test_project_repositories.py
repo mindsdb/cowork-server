@@ -424,14 +424,14 @@ def test_a_repeated_id_is_refused_and_adds_nothing(local_api):
     assert len(_repositories(local_api, project["id"])) == 1
 
 
-def test_the_twenty_fifth_row_is_refused_and_adds_nothing(local_api):
+def test_one_past_the_project_resource_limit_is_refused_and_adds_nothing(local_api):
     project = _create_project(local_api, "beta")
     url = f"/api/v1/projects/{project['id']}/repositories"
     for index in range(MAX_PROJECT_RESOURCES):
         response = local_api.post(url, json=_remote(f"r{index}", f"https://github.com/example/r{index}"))
         assert response.status_code == 201, response.text
 
-    extra = local_api.post(url, json=_remote("r24", "https://github.com/example/r24"))
+    extra = local_api.post(url, json=_remote("overflow", "https://github.com/example/overflow"))
 
     assert extra.status_code == 422, extra.text
     assert len(_repositories(local_api, project["id"])) == MAX_PROJECT_RESOURCES

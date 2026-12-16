@@ -239,25 +239,25 @@ def test_over_limit_merge_allows_edits_and_removals_before_new_resources(tmp_pat
 
     resources = [
         RepositoryResource(id=f"r{i}", name=f"Repo {i}", source_url=f"https://example.org/r{i}.git")
-        for i in range(26)
+        for i in range(66)
     ]
     store = CodeProjectStore(tmp_path)
     code = store.create(CodeProject(id="oversized", name="Oversized"))
     with unit_session(scope=LOCAL_SCOPE) as db:
         ProjectRepositoryService(db).stage_code_project(
-            db.get(Project, UUID(code.id)), code.model_copy(update={"resources": resources[:25]}), importing=True
+            db.get(Project, UUID(code.id)), code.model_copy(update={"resources": resources[:65]}), importing=True
         )
     projected = store.get(code.id)
-    assert len(projected.resources) == len(projected.folders) == 25
+    assert len(projected.resources) == len(projected.folders) == 65
     projected.resources[0].name = "Edited"
     assert store.save(projected).resources[0].name == "Edited"
-    projected.resources = [*projected.resources[:23], resources[25]]
+    projected.resources = [*projected.resources[:63], resources[65]]
     with pytest.raises(ProjectResourceConflictError):
         store.save(projected)
-    projected.resources = resources[:23]
-    assert len(store.save(projected).resources) == 23
-    projected.resources.append(resources[25])
-    assert len(store.save(projected).resources) == 24
+    projected.resources = resources[:63]
+    assert len(store.save(projected).resources) == 63
+    projected.resources.append(resources[65])
+    assert len(store.save(projected).resources) == 64
     with pytest.raises(ProjectResourceConflictError):
         store.create(CodeProject(name="New oversized", id="new-oversized", resources=resources))
 

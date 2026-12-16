@@ -112,7 +112,7 @@ def test_folder_union_keeps_overflow_resources_commands_and_old_resource_ids(hom
     now = utc_now()
     for index, (identifier, group) in enumerate([(new_id, "new"), ("old-name", "old")]):
         resources = [folder(f"{group}-src", checkout)]
-        resources.extend(remote(f"r{n}", f"{group}-{n}") for n in range(12))
+        resources.extend(remote(f"r{n}", f"{group}-{n}") for n in range(32))
         write(catalogue, record(identifier, group, resources, default_model=f"{group}-model",
                                updated_at=(now - timedelta(days=index)).isoformat()))
     assert importer.import_code_projects() == 2
@@ -123,8 +123,8 @@ def test_folder_union_keeps_overflow_resources_commands_and_old_resource_ids(hom
         assert Path(merged.path) == checkout.resolve()
         assert code_settings(merged).default_model == "new-model"
         resources = ProjectRepositoryService(session).code_project_for(merged).resources
-        assert len(resources) == 25
-        assert len({item.id for item in resources}) == 25
+        assert len(resources) == 65
+        assert len({item.id for item in resources}) == 65
         alias = identity.lookup_project_alias(session, "old-name")
         assert alias.project_id == merged.id
         assert alias.resource_ids["old-src"] == "new-src"
