@@ -109,6 +109,11 @@ logger = logging.getLogger(__name__)
 
 #: The Versions panel's summary of a version that writes an Inbox answer back under its item.
 ANSWER_WRITTEN_BACK_SUMMARY = "Answer written back"
+#: The Versions panel's summaries of a version that records the person's word on the text the window showed them
+#: (``confirm_shown_text_in_transaction``): a description they started a to-do from, and a resume card they resumed
+#: an agent from.
+STARTED_FROM_SHOWN_SUMMARY = "Started from this text"
+RESUMED_FROM_SHOWN_SUMMARY = "Resumed from this card"
 
 
 class SavedVersion(NamedTuple):
@@ -257,20 +262,64 @@ def save_note_text_in_transaction(
     head lands on top of the newer version and keeps its base, as a window save with that base does, so the newer
     edit stays in the note's versions.
 
-    Returns the new version, or None when the text is the head's or, with an older base, that base's own, since
-    the person then changed nothing. The caller publishes the pending version after its commit. Raises
-    ``LibraryError`` with a code in ``work_item_contracts.TODO_NOTE_REFUSALS``: ``invalid_argument`` for a base the
-    note doesn't have, and the file refusals of ``_keep_outside_edit_before_save``."""
+    The head's own text on the base the window showed is the person's word on that text: when it holds an outside
+    edit, the Start records it as theirs (``confirm_shown_text_in_transaction``), so the agent follows the
+    description the person started it from, an edit they made in their own editor included.
+
+    Returns the new version, or None when the person changed nothing and nothing was recorded: the text is the
+    head's, or, with an older base, that base's own. The caller publishes the pending version after its commit.
+    Raises ``LibraryError`` with a code in ``work_item_contracts.TODO_NOTE_REFUSALS``: ``invalid_argument`` for a
+    base the note doesn't have, and the file refusals of ``_keep_outside_edit_before_save``."""
     page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
     base = page.head_version if base_version is None else base_version
     body = _body_bytes(markdown=markdown)
     if body == _head_body(session=session, page=page):
-        return None
+        return None if base_version is None else confirm_shown_text_in_transaction(
+            session=session, page=page, shown_version=base_version, save_id=save_id,
+            summary=STARTED_FROM_SHOWN_SUMMARY,
+        )
     if 1 <= base < page.head_version and body == _version_body(session=session, page_id=page.page_id, version=base):
         return None
     return _save_as_user(
         session=session, owner_user_id=owner_user_id, page=page, body=body, base_version=base, save_id=save_id,
     ).version
+
+
+def confirm_shown_text_in_transaction(
+    *, session: Session, page: LibraryPageRow, shown_version: int, save_id: str, summary: str,
+) -> int | None:
+    """Record the person's word on the text the window showed them, version
+    ``shown_version`` of the page, in the caller's write, when they start a
+    to-do from the Start box or confirm a resume over that text unchanged.
+    The record is a version by the user that holds the head's own bytes,
+    with ``save_id``, the id of that Start or confirm, and ``summary``, so
+    the page's outside edit reads as the person's from it on
+    (``_outside_edit_in_own_folder_in_transaction``).
+
+    Only a head the window showed whose text holds an outside edit that no
+    word of the person's covers gets one. A head that moved since stays as it
+    is, so an edit nobody looked at, such as a teammate's commit that landed
+    after the window read the page, stays reference data, and every other
+    page keeps its versions. The record never writes the person's file: with
+    no pending write before it, none waits after it, and a pending write
+    still publishes the same bytes.
+
+    Returns the new version, or None when it records nothing.
+    """
+    if shown_version != page.head_version or not _outside_edit_in_own_folder_in_transaction(
+        session=session, page=page, version=shown_version,
+    ):
+        return None
+    pending = page.pending_version
+    saved = _save_version(
+        session=session, page=page, body=_head_body(session=session, page=page),
+        actor=PageActor(kind="user", id=page.owner_user_id), base_version=shown_version, at=datetime.now(UTC),
+        summary=summary, save_id=save_id,
+    )
+    if pending is None:
+        page.pending_version = None
+        session.add(page)
+    return saved.version
 
 
 def delete_work_item_note_in_transaction(
@@ -1943,16 +1992,18 @@ def _outside_edit_in_own_folder_in_transaction(*, session: Session, page: Librar
     are an outside edit or the person's word, the newest is an outside edit.
 
     The person's word is a version with a ``save_id``: their save or restore
-    in the window, and their Start's or resume confirm's edit of the text the
-    window showed (``_save_as_user``). Every other version Cowork writes
-    carries the text below it forward, so it neither starts nor ends the
-    marking: an agent's or the coordinator's save, since a Log entry goes on
-    top of the version it lands on (``_write_project_page``) and the
-    coordinator keeps the person's sections of Context and State; an Inbox
-    answer written under its item (``answer_page_question_in_transaction``),
-    since the person saw only the item's question there and never the rest
-    of the page, though a teammate's commit can add that item itself; and an
-    answer that a save dropped, written back (``_save_version``).
+    in the window, their Start's or resume confirm's edit of the text the
+    window showed (``_save_as_user``), and their Start or resume confirm over
+    that text unchanged (``confirm_shown_text_in_transaction``). Every other
+    version Cowork writes carries the text below it forward, so it neither
+    starts nor ends the marking: an agent's or the coordinator's save, since
+    a Log entry goes on top of the version it lands on
+    (``_write_project_page``) and the coordinator keeps the person's sections
+    of Context and State; an Inbox answer written under its item
+    (``answer_page_question_in_transaction``), since the person saw only the
+    item's question there and never the rest of the page, though a
+    teammate's commit can add that item itself; and an answer that a save
+    dropped, written back (``_save_version``).
 
     The store's Library folder sits in Cowork's own data folder, which no
     teammate's commit or sync writes, so an outside edit of a page there,

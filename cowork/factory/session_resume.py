@@ -438,7 +438,20 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
             if saved.concurrent_with is not None:
                 raise ResumeError("resume_changed")
             edited.append(page.page_id)
-        after = resume_preview_in_transaction(**scope) if edited else before
+        confirmed = []
+        for target in (before.agent, before.coordinator):
+            # A Resume that tells the agent to continue from the card the window showed is the person's word on the
+            # card's text. One that sends "continue" leaves the card as it is, since the agent's conversation went
+            # on past it, and so does a card the person edited above.
+            if target is None or target.note is None or target.note.page_id in edited or target.input == "continue":
+                continue
+            page = library.owned_page(session=session, owner_user_id=owner, page_id=target.note.page_id)
+            if library.confirm_shown_text_in_transaction(
+                session=session, page=page, shown_version=target.note.version, save_id=str(uuid4()),
+                summary=library.RESUMED_FROM_SHOWN_SUMMARY,
+            ) is not None:
+                confirmed.append(page.page_id)
+        after = resume_preview_in_transaction(**scope) if edited or confirmed else before
         for target in (after.agent, after.coordinator):
             if target is None:
                 continue
@@ -448,9 +461,9 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
             if target.state != "done" and not request.replacement_ask_id:
                 mark_resume_confirmed_in_transaction(session=session, owner=owner, session_id=target.session_id,
                                                      turn_seq=target.turn_seq, expected_input=request.coordinator_prompt or target.input)
-    for page_id in edited:
+    for page_id in (*edited, *confirmed):
         library.publish_pending_page(db_uri=db_uri, page_id=page_id)
-    if edited:
+    if edited or confirmed:
         notifier_for(db_uri=db_uri).publish_state_change()
     return after
 
