@@ -5,7 +5,7 @@ the ones it had in its last run with a known set but lost since, so its
 result can name them. Both NULL when the run never learned what it may use.
 
 Revision ID: 7b3c5e9a1d24
-Revises: 3d7e9f1a2b4c
+Revises: b4e7d1a9c3f2
 Create Date: 2026-12-15 00:00:00.000000
 
 """
@@ -17,7 +17,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "7b3c5e9a1d24"
-down_revision: Union[str, Sequence[str], None] = "3d7e9f1a2b4c"
+down_revision: Union[str, Sequence[str], None] = "b4e7d1a9c3f2"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
