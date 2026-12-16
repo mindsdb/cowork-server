@@ -116,6 +116,19 @@ def test_the_sub_issues_card_leaves_build_working_and_stop_now_ready():
     assert (row.state, row.stop_attempt.phase) == ("working", "ready")
 
 
+def test_the_sub_issues_card_holds_build_while_a_part_waits_on_it():
+    agent = Agent()
+    working = agent.working()
+    assert ask(agent, "reaches_people", "sidecar", ask_id="card") is working
+    opened = agent.seq
+    tool = "mcp__cowork__linear_issue_create"
+    assert agent.apply("ask.returned", "sidecar", ask_id="card", opened_seq=opened, tool_name=tool).state == "needs_you"
+    # The other part's call waits on the same card, and its one answer lets both go.
+    assert agent.apply("ask.returned", "sidecar", ask_id="card", opened_seq=opened, tool_name=tool).state == "needs_you"
+    row = agent.apply("ask.answered", "window", ask_id="card", opened_seq=opened, decision="create_sub_issues")
+    assert (row.state, row.blocking_asks) == ("working", {})
+
+
 @pytest.mark.parametrize("source", ["mcp", "hook"])
 def test_a_card_for_other_people_that_a_call_or_a_hook_opened_holds_its_agent(source):
     agent = Agent()

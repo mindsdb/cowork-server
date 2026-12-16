@@ -285,7 +285,8 @@ class CodexPermissions:
             try:
                 answer = await wait.wait()
             except asyncio.CancelledError:
-                await wait.disconnect()
+                # The bridge went away mid-call, or the sidecar stops, so Codex shows its own prompt.
+                await asyncio.to_thread(wait.to_tab)
                 raise
             finally:
                 await asyncio.to_thread(self._linear_finished, ask_id=ask_id)
@@ -320,7 +321,7 @@ class CodexPermissions:
         with writer_lock(db_uri=self.db_uri):
             if linear := self._linear.pop(ask_id, None):
                 self._cancelled.add(ask_id)
-                linear.cancel()
+                linear.to_tab()
                 return
             if ask_id in self._live:
                 self.broker.release(ask_id=ask_id)

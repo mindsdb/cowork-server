@@ -229,11 +229,12 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
         how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":
         how = ("This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
-               "Linear ticket. Read the signed draft and call `linear_issue_create` with a short title you write for "
-               "it, the full draft as description, and parent and part_label null. Only the window's separate Create "
-               "the ticket decision publishes it. Reuse an existing Linear source. When you run again and "
-               "`work_item_get` already shows your sign_off answered with decision sign_off, submit no new draft: report "
-               "this step and create the ticket from that signed draft.")
+               "Linear ticket. Read the signed draft in signed_draft from `work_item_get` and call "
+               "`linear_issue_create` with a short title you write for it, the full draft as description, and parent "
+               "and part_label null. Only the window's separate Create the ticket decision publishes it. Reuse an "
+               "existing Linear source. When you run again and `work_item_get` already shows your sign_off answered "
+               "with decision sign_off, submit no new draft: report this step and create the ticket from its "
+               "signed_draft.")
     elif stop.step == "ask_for_reviews":
         how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
                "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "

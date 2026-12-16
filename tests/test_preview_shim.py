@@ -1422,3 +1422,39 @@ def test_the_snapshot_does_not_take_the_state_or_the_restore():
     )
     assert out["probes"] == [[], None]
     assert out["states"] == []
+
+
+# A slide deck's Export > PDF: the parent posts `print` on the restore's
+# channel, and the page opens the print dialog on itself.
+_PRINT = """
+fakeWindow.print = () => posted.push({ printed: true });
+const print = (more = {}) => fire('message', Object.assign({
+  isTrusted: true, source: fakeWindow.parent,
+  data: { source: 'anton-preview-parent', type: 'print' },
+}, more));
+"""
+
+
+def _prints(scenario: str) -> int:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = _VIEW_HARNESS.replace("__SHIM__", _node_shim()).replace(
+        "__SCENARIO__", _PRINT + scenario
+    )
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+    return sum(1 for message in json.loads(done.stdout)["posted"] if message.get("printed"))
+
+
+def test_the_parent_can_ask_the_page_to_print():
+    assert _prints("print();") == 1
+
+
+def test_print_is_taken_from_the_parent_only_with_its_tag():
+    assert _prints(
+        "print({ source: {} });\n"
+        "print({ isTrusted: false });\n"
+        "print({ data: { source: 'anton-preview', type: 'print' } });\n"
+        "print({ data: { type: 'print' } });\n"
+        "print({ data: 'print' });"
+    ) == 0
