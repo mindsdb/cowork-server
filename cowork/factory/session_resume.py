@@ -2,12 +2,14 @@
 
 import hashlib
 import os
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlmodel import Session, col, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from cowork.common.paths import is_child_name
 from cowork.factory import branch_worktrees, library
@@ -202,13 +204,66 @@ def resume_signal(*, db_uri: str, owner: str, session_id: str, typing: bool = Fa
                                   recent_prompts=reads.recent_prompts)
 
 
+def _resume_cards(*, owner: str, project_id: str, session_ids: Collection[str]) -> SelectOfScalar[LibraryPageRow]:
+    return select(LibraryPageRow).where(
+        col(LibraryPageRow.writer_session_id).in_(session_ids), LibraryPageRow.owner_user_id == owner,
+        LibraryPageRow.project_id == project_id, LibraryPageRow.kind == "resume", listed(),
+    )
+
+
+def _last_stop(*, session: Session, owner: str, row: SessionProjection) -> FactoryEventRow | None:
+    """The agent's newest stop that ended its work, not one that keeps its turn or sends its next prompt."""
+    return session.exec(_session_events(row=row, owner=owner).where(
+        FactoryEventRow.kind == "stopped",
+        col(FactoryEventRow.data)["preserve_current_turn"].as_boolean().is_not(True),
+        col(FactoryEventRow.data)["next_prompt"].as_boolean().is_not(True),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
+def _predates_a_failed_wrap_up(
+    *, session: Session, owner: str, row: SessionProjection, page_id: str, last_stop: FactoryEventRow | None,
+) -> bool:
+    """Whether an ended agent's last Stop asked for a card and got none, so its card is an older one.
+
+    The completed wrap-up's own "stopped" distinguishes its failed note from an idle stop. An end changes the row's
+    line, but cannot resurrect the older card. A later turn must actually write a new card."""
+    if not (row.state == "done" and last_stop is not None and last_stop.source == "sidecar"
+            and last_stop.data.get("how") == "wrap_up" and not last_stop.data.get("wrote_note")
+            and last_stop.source_event_id == f"stopped:{last_stop.data.get('attempt_id')}"):
+        return False
+    newer_card = _session_events(row=row, owner=owner).where(
+        FactoryEventRow.kind == "resume_card.written", FactoryEventRow.seq > last_stop.seq,
+        col(FactoryEventRow.data)["page_id"].as_string() == page_id,
+    )
+    return session.exec(newer_card.limit(1)).first() is None
+
+
+def shown_resume_cards(
+    *, session: Session, owner: str, project_id: str, rows: Sequence[SessionProjection],
+) -> dict[str, str]:
+    """The resume card of each of the project's agents in ``rows`` that has one the window shows, by session ID. The
+    card of an agent whose last Stop wrote none is an older one, which the window hides (``_note``)."""
+    shown = {row.session_id: row for row in rows if row.line_code != "stopped_no_note"}
+    if not shown:
+        return {}
+    cards = {}
+    for card in session.exec(_resume_cards(owner=owner, project_id=project_id, session_ids=shown)):
+        assert card.writer_session_id is not None
+        row = shown[card.writer_session_id]
+        # Only an ended agent can have the older card of a wrap-up that failed, so no other one needs its last stop.
+        if row.state == "done" and _predates_a_failed_wrap_up(
+            session=session, owner=owner, row=row, page_id=card.page_id,
+            last_stop=_last_stop(session=session, owner=owner, row=row),
+        ):
+            continue
+        cards[row.session_id] = card.page_id
+    return cards
+
+
 def _note(*, session: Session, owner: str, row: SessionProjection) -> tuple[ResumeNote | None, bool]:
     if row.line_code == "stopped_no_note":
         return None, False
-    page = session.exec(select(LibraryPageRow).where(
-        LibraryPageRow.writer_session_id == row.session_id, LibraryPageRow.owner_user_id == owner,
-        LibraryPageRow.project_id == row.project_id, LibraryPageRow.kind == "resume", listed(),
-    )).first()
+    page = session.exec(_resume_cards(owner=owner, project_id=row.project_id, session_ids=[row.session_id])).first()
     if page is None:
         return None, False
     # Check on every preview and confirmation. The watcher can lag behind a file edit.
@@ -216,22 +271,10 @@ def _note(*, session: Session, owner: str, row: SessionProjection) -> tuple[Resu
     version = session.get(PageVersionRow, (page.page_id, page.head_version))
     assert version is not None
     actor = PageActor.model_validate(version.actor)
-    events = _session_events(row=row, owner=owner)
-    last_stop = session.exec(events.where(
-        FactoryEventRow.kind == "stopped",
-        col(FactoryEventRow.data)["preserve_current_turn"].as_boolean().is_not(True),
-        col(FactoryEventRow.data)["next_prompt"].as_boolean().is_not(True),
-    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-    if (row.state == "done" and last_stop is not None and last_stop.source == "sidecar"
-            and last_stop.data.get("how") == "wrap_up" and not last_stop.data.get("wrote_note")
-            and last_stop.source_event_id == f"stopped:{last_stop.data.get('attempt_id')}"):
-        # The completed wrap-up's own "stopped" distinguishes its failed note from an idle stop. An end changes
-        # the row's line, but cannot resurrect the older card. A later turn must actually write a new card.
-        newer_card = events.where(FactoryEventRow.kind == "resume_card.written", FactoryEventRow.seq > last_stop.seq,
-                                  col(FactoryEventRow.data)["page_id"].as_string() == page.page_id)
-        if session.exec(newer_card.limit(1)).first() is None:
-            return None, False
-    written = session.exec(events.where(
+    last_stop = _last_stop(session=session, owner=owner, row=row)
+    if _predates_a_failed_wrap_up(session=session, owner=owner, row=row, page_id=page.page_id, last_stop=last_stop):
+        return None, False
+    written = session.exec(_session_events(row=row, owner=owner).where(
         FactoryEventRow.kind == "resume_card.written", col(FactoryEventRow.data)["page_id"].as_string() == page.page_id,
         col(FactoryEventRow.data)["version"].as_integer() == version.version,
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()

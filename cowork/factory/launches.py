@@ -116,6 +116,7 @@ from cowork.factory.session_launches import (
     last_launch_state_in_transaction,
     taken_launch_names,
 )
+from cowork.factory.shared_context import shared_context_instruction
 from cowork.factory.standards import desktop_library_folders, effective_memory_folder, launch_standards, with_standards
 from cowork.factory.start_box import (
     NotStarted,
@@ -364,11 +365,15 @@ def _hosted_start_lines(
 
 
 def hosted_prompt_memory(
-    *, session: Session, memory: str, harness: Harness, item: WorkItem | None, flow_agent: FlowAgent,
+    *, session: Session, project_id: str, memory: str, harness: Harness, item: WorkItem | None, flow_agent: FlowAgent,
     part_label: str | None, role: str | None, role_available: bool, locked: bool,
 ) -> tuple[str, str | None]:
-    """The launch frame and shared memory, plus Claude's alternative if desktop omits the selected skill."""
-    memory = with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent)
+    """The launch frame, the line that says the project shares its pages when it does, and the shared memory, plus
+    Claude's alternative if desktop omits the selected skill."""
+    memory = with_frame(
+        shared_context_instruction(session=session, project_id=project_id),
+        with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent),
+    )
     if harness != "claude_code" or item is None or flow_agent == "coordinator":
         return memory, None
     frame = partial(agent_frame, item=item, flow_agent=flow_agent, harness="claude_code", part_label=part_label,
@@ -1077,7 +1082,7 @@ def go_write_in_transaction(
     memory_without_plugin = None
     if pick.harness in HOSTED_HARNESSES:
         answer_memory, memory_without_plugin = hosted_prompt_memory(
-            session=session, memory=memory_md, harness=pick.harness, item=work_item, flow_agent=pick.flow_agent,
+            session=session, project_id=row.project_id, memory=memory_md, harness=pick.harness, item=work_item, flow_agent=pick.flow_agent,
             role=role, role_available=role_available, locked=locked, part_label=proposal.part_label if proposal else None,
         )
     return GoWrite(answer=GoCheckAnswer(
