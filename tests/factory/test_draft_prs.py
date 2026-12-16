@@ -1125,9 +1125,14 @@ async def test_a_call_without_the_bridges_identity_is_refused(world):
 ])
 async def test_the_ask_closes_the_push_allowance_before_the_harness_gives_up(world, harness, seconds):
     scope = launch(world, "build-1", harness=harness)
-    task = asyncio.create_task(call(world, token(scope, "build-1"), started_at=time.time()))
+    started = time.time()
+    task = asyncio.create_task(call(world, token(scope, "build-1"), started_at=started))
     row = await opened(world)
-    assert seconds - 2 < (row.expires_at - row.opened_at).total_seconds() <= seconds
+    # Codex counts from the call's start, and Claude Code from the ask's opening, however long the call takes between.
+    expires = row.expires_at.timestamp() - seconds
+    assert started - 0.001 <= expires <= row.opened_at.timestamp()
+    if harness == "codex_engine":
+        assert expires == pytest.approx(started, abs=0.001)
     await answer(world, row, DENY)
     assert await task == Refused("ask_denied")
 
