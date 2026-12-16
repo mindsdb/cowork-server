@@ -418,4 +418,3 @@ def kept_on_quit(*, open_asks: Iterable[AskRow]) -> KeptOnQuit:
             counts[_shown(row=row).shows] += 1
     return KeptOnQuit(plans=counts["plan"], questions=counts["questions"],
                       requests=counts["draft_pr"] + counts["linear_write"])
-
