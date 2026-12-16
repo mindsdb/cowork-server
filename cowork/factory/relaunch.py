@@ -120,6 +120,9 @@ from cowork.factory.session_launches import (
 )
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import effective_memory_folder, launch_standards, with_standards
+from cowork.factory.tray import reopen_send_in_transaction
+from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest, TraySendAnswer
+from cowork.factory.tray_reopen import ReopenRefused, claim_reopen_go, take_branch_back
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -454,20 +457,23 @@ def _withdraw_ended_recovery(*, session: Session, launch: FactoryEventRow) -> li
 
 class _Relaunched(NamedTuple):
     """The relaunch's write: its answer, the asks it withdrew, whether it resolved the agent's skills into a
-    snapshot of its own (``launches.RelaunchSkills``), and the project pages a coordinator's relaunch created,
-    which ``relaunch`` publishes once the write commits."""
+    snapshot of its own (``launches.RelaunchSkills``), the project pages a coordinator's relaunch created,
+    which ``relaunch`` publishes once the write commits, and a reopen's tray send (``reopen``)."""
 
     answer: RelaunchAnswer
     withdrawn: list[str]
     created_page_ids: list[str]
+    reopened: TraySendAnswer | None = None
 
 
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
     memory_md: str, extra_folders: list[str], auto_memory_directory: str | None, rollback: ExitStack,
+    reopen_send_id: str | None = None,
 ) -> _Relaunched:
     """The relaunch's write. ``auto_memory_directory`` is the Claude Code memory folder ``relaunch`` read and
-    checked before the write."""
+    checked before the write. ``reopen_send_id`` names the Proposed tray send whose recorded go this reopen uses
+    (``tray_reopen.claim_reopen_go``)."""
     launch, active = _owned_newest_launch(
         session=session, owner=owner, session_id=session_id, intent=request.intent, expected_seq=expected_seq,
     )
@@ -477,6 +483,18 @@ def _relaunch_in_transaction(
         # Every hosted-tab write for the session refuses it (hosted_tabs._launch).
         raise RelaunchRefused(status_code=409, detail="launch_cancelled")
     newest = _newest_launch(session=session, launch=launch, active=active)
+    reopened = None
+    if reopen_send_id is not None:
+        # The go's own refusals come first, so a reopen with no go names it rather than the folders it would
+        # take back. Any refusal below rolls the claim back with the rest of the write. A retry of a reopen whose
+        # answer desktop main lost runs on that reopen's own launch, whose go is used.
+        replay = newest.active and newest.unregistered_relaunch and newest.data.relaunch == "reopen"
+        try:
+            send = claim_reopen_go(session=session, owner=owner, send_id=reopen_send_id, session_id=session_id,
+                                   replay=replay)
+        except ReopenRefused as refused:
+            raise RelaunchRefused(status_code=409, detail=refused.code) from None
+        reopened = reopen_send_in_transaction(session=session, send=send)
     refusal = _refusal(intent=request.intent, newest=newest)
     if refusal is not None:
         raise RelaunchRefused(status_code=409, detail=refusal)
@@ -647,7 +665,7 @@ def _relaunch_in_transaction(
             ),
         )
     return _Relaunched(
-        answer=answer, withdrawn=withdrawn, created_page_ids=created_page_ids,
+        answer=answer, withdrawn=withdrawn, created_page_ids=created_page_ids, reopened=reopened,
     )
 
 
@@ -655,8 +673,43 @@ def relaunch(
     *, db_uri: str, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
     after_response: AfterResponse | None = None,
 ) -> RelaunchAnswer:
-    """Record a new launch of the session for ``request.intent`` and answer
-    what desktop main needs to start it. A refusal raises ``RelaunchRefused``
+    """Record a new launch of the session for ``request.intent`` and answer what desktop main needs to start it
+    (``_relaunch``)."""
+    return _relaunch(db_uri=db_uri, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
+                     after_response=after_response).answer
+
+
+def reopen(
+    *, db_uri: str, owner: str, session_id: str, request: TrayReopenRequest, expected_seq: int | None,
+    after_response: AfterResponse | None = None,
+) -> TrayReopenAnswer:
+    """Reopen the ended hosted writer ``session_id`` with the Proposed tray send ``request.send_id``, on the go the
+    user's Reopen recorded: the relaunch with intent ``reopen``, which uses that go in its write. A code-writing
+    writer whose End agent released its branch folders takes them back first, as Resume's reacquire does, while
+    no other agent holds them and they are still on disk; otherwise the reopen answers ``branch_not_held``."""
+    try:
+        take_branch_back(db_uri=db_uri, owner=owner, session_id=session_id)
+    except ReopenRefused as refused:
+        raise RelaunchRefused(status_code=409, detail=refused.code) from None
+    relaunched = _relaunch(
+        db_uri=db_uri, owner=owner, session_id=session_id, expected_seq=expected_seq, after_response=after_response,
+        request=RelaunchRequest(
+            intent="reopen", harness_version=request.harness_version, telemetry=request.telemetry,
+            shell_effort_override=request.shell_effort_override,
+        ),
+        reopen_send_id=request.send_id,
+    )
+    assert relaunched.reopened is not None
+    return TrayReopenAnswer(launch=relaunched.answer, send=relaunched.reopened)
+
+
+def _relaunch(
+    *, db_uri: str, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
+    after_response: AfterResponse | None = None, reopen_send_id: str | None = None,
+) -> _Relaunched:
+    """Record a new launch of the session for ``request.intent``, and with
+    ``reopen_send_id`` use that tray send's go, and answer what desktop main
+    needs to start it. A refusal raises ``RelaunchRefused``
     or ``LaunchSequenceError`` and writes nothing.
 
     The shim, the memory, Claude Code's memory folder and the Project's extra
@@ -701,7 +754,7 @@ def relaunch(
             relaunched = _relaunch_in_transaction(
                 session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
                 memory_md=memory_md, extra_folders=extra_folders, auto_memory_directory=auto_memory_directory,
-                rollback=rollback,
+                rollback=rollback, reopen_send_id=reopen_send_id,
             )
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                 raise RelaunchRefused(status_code=503, detail="relaunch_late")
@@ -710,4 +763,4 @@ def relaunch(
     publish_new_pages_after(db_uri=db_uri, page_ids=relaunched.created_page_ids, after_response=after_response)
     if relaunched.withdrawn:
         get_ask_broker(db_uri=db_uri).release_closed(ask_ids=relaunched.withdrawn)
-    return relaunched.answer
+    return relaunched

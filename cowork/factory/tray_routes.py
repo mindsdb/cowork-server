@@ -52,6 +52,7 @@ from cowork.factory.contract import (
     FACTORY_TRAY_NOTES_PATH,
     FACTORY_TRAY_RELEASE_PATH,
     FACTORY_TRAY_RESOLVE_PATH,
+    FACTORY_TRAY_REOPEN_PATH,
     FACTORY_TRAY_RETRY_PATH,
     FACTORY_TRAY_SEND_NOTES_PATH,
     FACTORY_TRAY_SEND_PATH,
@@ -148,6 +149,9 @@ REFUSAL_STATUS: dict[TrayRefusal | TraySendRefusal, int] = {
     "send_queued": 409,
     "send_not_queued": 409,
     "send_not_retryable": 409,
+    "reopen_unavailable": 409,
+    "go_used": 409,
+    "branch_not_held": 409,
     "work_item_not_found": 404,
     "invalid_argument": 422,
     "stale_passage": 422,
@@ -344,6 +348,20 @@ def retry_tray_send(
     with _tray_errors():
         try:
             return retry_send(db_uri=_db_uri(), owner_user_id=owner, send_id=_send_key(send_id=send_id), retry=retry)
+        except TrayStale as stale:
+            return _stale_refusal(stale=stale)
+
+
+@router.post(_route(path=FACTORY_TRAY_REOPEN_PATH), response_model=TraySendAnswer, dependencies=_WINDOW)
+def reopen_tray_send(
+    *, send_id: str, retry: TrayRetry, _held: HandoffHeld, _secret: LaunchAppSecret, owner: WriteOwner,
+) -> TraySendAnswer | JSONResponse:
+    """The user's Send from the Chat composer that holds a Proposed send's notes, which reopens its ended Codex ·
+    MindsHub or Anton writer (``retry_send`` with ``reopen``), refused as a send is."""
+    with _tray_errors():
+        try:
+            return retry_send(db_uri=_db_uri(), owner_user_id=owner, send_id=_send_key(send_id=send_id), retry=retry,
+                              reopen=True)
         except TrayStale as stale:
             return _stale_refusal(stale=stale)
 

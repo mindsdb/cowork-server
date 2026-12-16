@@ -133,6 +133,7 @@ from cowork.factory.tray_message import (
     prompt_spans,
 )
 from cowork.factory.tray_phantoms import restored_prompt_end
+from cowork.factory.tray_reopen import reopen_go_used, withdraw_reopen
 from cowork.factory.tray_turns import (
     UNSTORED_SEQ,
     LaunchTurns,
@@ -443,9 +444,11 @@ def _read(
         labels.extend(prompt_spans(
             prompt=prompt, parts=parts, spans=[TraySpanLabel.model_validate(span) for span in send.spans],
         ))
-        if not (send.state in (*UNREAD_STATES, "resolved") or _late(send=send)) or not holds_whole_message(
-            prompt=prompt, send_id=send.send_id, parts=parts,
-        ):
+        # A proposed send reads at the first prompt of the launch that reopened its ended writer.
+        if not (
+            send.state in (*UNREAD_STATES, "resolved") or _late(send=send)
+            or (send.state == "proposed" and reopen_go_used(session=session, send=send))
+        ) or not holds_whole_message(prompt=prompt, send_id=send.send_id, parts=parts):
             continue
         closed = send.state == "resolved"
         if send.state == "returned":
@@ -1219,12 +1222,16 @@ def return_undrainable_sends(*, session: Session, end: FactoryEvent, row: Factor
     ran, and ``writer_ended`` at the launch's end, as after a kill of the
     writer's process, which stores the launcher's ``failed`` and then this
     end, or at a newer launch. A text send's record the writer read moves
-    the same way (``send_records.attend_records_at_launch_end``). Runs in
-    the transaction that stores ``end`` as ``row``, after it is stored."""
+    the same way (``send_records.attend_records_at_launch_end``). A
+    ``proposed`` send whose go reopened its writer, and which no prompt read,
+    moves the same way at the launch's end, though not at the reopen's own
+    launch. Runs in the transaction that stores ``end`` as ``row``, after it
+    is stored."""
     assert end.session_id is not None
     _return_undrainable(
         session=session, session_id=end.session_id, user_id=end.user_id, project_id=end.project_id,
         before=row.seq, at=row.at, attention="writer_interrupted" if end.kind == "interrupted" else "writer_ended",
+        reopened=end.kind != "session.launching",
     )
 
 
@@ -1233,13 +1240,14 @@ def return_sends_at_quit(*, session: Session, launch: FactoryEventRow, at: datet
     when the writer is idle, settle the writer's queued and sending sends
     (``return_unwritten_sends_at_quit``), return the sends no prompt can
     read anymore, as ``return_undrainable_sends`` does, since Claude Code's
-    input and queue go with its process, and move a ``read`` send to
-    ``needs_attention`` with ``writer_interrupted``."""
+    input and queue go with its process, and move a ``read`` send, and a
+    ``proposed`` send whose go reopened the writer, to ``needs_attention``
+    with ``writer_interrupted``."""
     assert launch.session_id is not None
     return_unwritten_sends_at_quit(session=session, launch=launch, at=at)
     _return_undrainable(
         session=session, session_id=launch.session_id, user_id=launch.user_id, project_id=launch.project_id,
-        before=UNSTORED_SEQ, at=at, attention="writer_interrupted",
+        before=UNSTORED_SEQ, at=at, attention="writer_interrupted", reopened=True,
     )
 
 
@@ -1315,6 +1323,8 @@ def close_sends_at_records_delete(*, session: Session, session_id: str, user_id:
             send.resolved_at = now
             send.updated_at = now
         else:
+            if send.state == "proposed":
+                withdraw_reopen(session=session, send=send)
             return_send(send=send, reason="not_delivered", at=now)
         session.add(send)
     session.flush()
@@ -1324,15 +1334,22 @@ def close_sends_at_records_delete(*, session: Session, session_id: str, user_id:
 
 def _return_undrainable(
     *, session: Session, session_id: str, user_id: str, project_id: str, before: int, at: datetime,
-    attention: TrayAttentionReason,
+    attention: TrayAttentionReason, reopened: bool,
 ) -> None:
+    """``reopened`` moves each ``proposed`` send whose go launched the writer, as ``read`` sends move."""
     with _join(session=session, join="launch_end"):
         sends = _writer_sends(
             session=session, session_id=session_id, user_id=user_id, project_id=project_id,
-            matching=col(LibraryTraySendRow.state).in_((*_TYPED_STATES, "read")),
+            matching=col(LibraryTraySendRow.state).in_((*_TYPED_STATES, "read", *(("proposed",) if reopened else ()))),
         )
         changes: list[TraySendChanged] = []
         for send in sends:
+            if send.state == "proposed":
+                if reopen_go_used(session=session, send=send):
+                    attend(send=send, reason=attention, at=at)
+                    session.add(send)
+                    changes.append(send_changed(session=session, send=send, source="sidecar"))
+                continue
             if send.state == "read":
                 attend(send=send, reason=attention, at=at)
                 session.add(send)
