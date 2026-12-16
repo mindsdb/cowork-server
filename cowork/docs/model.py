@@ -15,12 +15,17 @@ silently overwriting each other.
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import re
 import secrets
 import string
 from datetime import date
 from typing import Any
+
+from .theme import ThemeError, validate_theme
+
+logger = logging.getLogger(__name__)
 
 # A doc, a tab and a block are plain JSON objects (see the module docstring);
 # these name which one a function takes or returns.
@@ -512,6 +517,13 @@ def normalize_doc(raw: dict[str, Any]) -> dict[str, Any]:
     for k in ("created_at", "updated_at"):
         if raw.get(k):
             doc[k] = raw[k]
+    if raw.get("theme") is not None:
+        # A bad stored theme never stops the doc from opening; it reads as no theme.
+        # Debug, not a warning: every load of the doc and of each kept version reads it.
+        try:
+            doc["theme"] = validate_theme(raw["theme"])
+        except ThemeError as err:
+            logger.debug("dropped a doc's invalid theme: %s", err)
     tabs = raw.get("tabs") or []
     if not isinstance(tabs, list):
         raise DocError("bad_doc", "the doc's tabs are a list.")

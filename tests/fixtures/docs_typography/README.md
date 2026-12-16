@@ -11,4 +11,4 @@ cowork keeps a byte-identical copy at `src/renderer/cowork/__fixtures__/docs-typ
 - here, `tests/test_docs_page_typography.py` checks `PAGE_CSS`;
 - in cowork, `docTypography.test.js` checks `doc.css` and `docPane.css`.
 
-The page also embeds Inter (`cowork/docs/page_fonts`, built by `scripts/build_doc_page_fonts.py` from the app's own font files), so a reader without Inter installed sees the editor's font.
+The page also embeds Inter (`cowork/docs/page_fonts`, built by `scripts/build_doc_page_fonts.py` from the app's own font files), so a reader without Inter installed sees the editor's font. A page whose theme picks Nunito embeds that the same way.

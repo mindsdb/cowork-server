@@ -260,6 +260,8 @@ class RuntimeCommand(BaseModel):
         "release",
     ]
     payload: dict[str, object] = Field(default_factory=dict)
+    # Set on a claimed "start" once ZDR is on: the worker reopens the agent without web search.
+    drop_web_search: bool = False
     idempotency_key: str = Field(default="", max_length=256)
     created_at: datetime = Field(default_factory=utc_now)
     claimed_at: datetime | None = None

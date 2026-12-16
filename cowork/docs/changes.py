@@ -53,6 +53,8 @@ def doc_changes(old: Doc, new: Doc) -> list[Change]:
     out: list[Change] = []
     if old.get("title") != new.get("title"):
         out.append(Change(None, f"renamed the doc {_quote(old.get('title'))} → {_quote(new.get('title'))}"))
+    if old.get("theme") != new.get("theme"):
+        out.append(Change(None, "changed the appearance"))
     old_tabs = {t["id"]: t for t in old["tabs"]}
     new_ids = {t["id"] for t in new["tabs"]}
     # A one-tab doc shows no tabs: its tab is the doc, named by the doc's title.

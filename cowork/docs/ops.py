@@ -27,6 +27,7 @@ Tabs and doc:
   delete_tab {tab}
   move_tab   {tab, index}
   rename_doc {title}
+  set_theme  {theme: {…} | null}  the person's editor only; null puts back the default look
 
 Positions: "start" | "end" | {"after": id} | {"before": id} | {"end_of_section": heading id}.
 ``index`` counts from 1; left out (or 0) it means the end.
@@ -69,6 +70,7 @@ from .model import (
     to_number,
 )
 from .render import chart_rows, inline_plain
+from .theme import ThemeError, validate_theme
 
 MAX_OPS = 200
 
@@ -872,7 +874,20 @@ def _op_rename_doc(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
     return {}
 
 
-_OPS = {
+def _op_set_theme(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
+    if "theme" not in op:
+        raise DocError("bad_op", "set_theme needs \"theme\": a theme object, or null for the default look.")
+    if op["theme"] is None:
+        ctx.doc.pop("theme", None)
+        return {}
+    try:
+        ctx.doc["theme"] = validate_theme(op["theme"])
+    except ThemeError as err:
+        raise DocError("bad_op", f"set_theme: {err}") from None
+    return {}
+
+
+_AGENT_OPS = {
     "insert": _op_insert,
     "replace": _op_replace,
     "update": _op_update,
@@ -892,7 +907,14 @@ _OPS = {
     "move_tab": _op_move_tab,
     "rename_doc": _op_rename_doc,
 }
+# The person's alone: the agent's tool schema and its refusals never name them,
+# and an agent call sending one is refused as an unknown op.
+_USER_ONLY_OPS = {
+    "set_theme": _op_set_theme,
+}
+_OPS = {**_AGENT_OPS, **_USER_ONLY_OPS}
 OP_NAMES = tuple(_OPS)
+AGENT_OP_NAMES = tuple(_AGENT_OPS)
 
 
 def apply_ops(
@@ -917,12 +939,13 @@ def apply_ops(
     work = clone(doc)
     rev = int(work.get("rev") or 0) + 1
     ctx = _Ctx(work, tab, rev, by, if_rev)
+    allowed = _OPS if by == "user" else _AGENT_OPS
     results = []
     for n, op in enumerate(ops):
-        if not isinstance(op, dict) or op.get("op") not in _OPS:
-            raise DocError("bad_op", f"op {n}: \"op\" is one of {', '.join(OP_NAMES)}.", op=n)
+        if not isinstance(op, dict) or op.get("op") not in allowed:
+            raise DocError("bad_op", f"op {n}: \"op\" is one of {', '.join(AGENT_OP_NAMES)}.", op=n)
         try:
-            res = _OPS[op["op"]](op if ctx.literal else _without_filled_blanks(op), ctx)
+            res = allowed[op["op"]](op if ctx.literal else _without_filled_blanks(op), ctx)
         except DocError as err:
             err.detail.setdefault("op", n)
             err.message = f"op {n} ({op['op']}, counting from 0): {err.message}"
@@ -990,4 +1013,5 @@ def build_new_doc(
     return doc
 
 
-__all__ = ["apply_ops", "build_new_doc", "link_inline_charts", "tab_from_markdown", "MAX_OPS", "OP_NAMES"]
+__all__ = ["apply_ops", "build_new_doc", "link_inline_charts", "tab_from_markdown", "AGENT_OP_NAMES", "MAX_OPS",
+           "OP_NAMES"]
