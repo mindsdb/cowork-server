@@ -7,6 +7,11 @@ Each gate's head column runs live and is diffed with the base. The cells that ch
 each with its reason, and no cell may newly refuse a work item that holds a kind in a state the base's routes reach.
 Every other cell, every flow of a work item with a kind from its Start among them, behaves as at the base.
 
+One sentence of Start work's start line is read in the head's words (``with_head_draft_line``). The base's line
+told Start work to save its draft on the item before the sign-off. The head's says that Cowork adds the draft to the
+work item's description when the person signs off. The fixture keeps the base's text, and a cell whose start line
+differs in any other word still counts as changed.
+
 To capture the base again, export 73dd01a8174d with `git archive`, copy both_ways_kind_gates.py into its
 tests/factory, and run that file there as a test file with KIND_GATES_BOTH_WAYS_CAPTURE naming this fixture's path
 and KIND_GATES_BOTH_WAYS_COMMIT the full commit. The capture prints and checks that it imported the export's own
@@ -28,6 +33,7 @@ from tests.factory.both_ways_kind_gates import (  # noqa: F401 - caller and api 
     GATES,
     GO_CHANGES,
     KINDS,
+    KindGateOutcome,
     PICKABLE,
     REACHED,
     STEP_DONE_SHAPES,
@@ -58,8 +64,47 @@ def _no_thread_dump_mid_gate():
 BASE_COMMIT = "73dd01a8174d0f428babcd51ee730dac275b5c55"
 FIXTURE = Path(__file__).parent / "fixtures" / "kind_gates_73dd01a81.json"
 BASE = KindGatesColumn.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
+
+
+def _base_draft_sentence(*, skill: str) -> str:
+    """How Start work's start line told it to submit its draft at the base, where ``step_done`` saved the draft."""
+    return (' Save the draft on the item and open its sign-off with step_done(agent_step="sign_off", summary=<draft>)'
+            f"{skill}. Omit next and end your turn. Cowork opens the next prompt when the person signs off.")
+
+
+def _head_draft_sentence(*, skill: str) -> str:
+    """How the head's start line tells it, now that the person's Sign off adds the draft to the description."""
+    return (' Open the draft\'s sign-off with step_done(agent_step="sign_off", summary=<draft>)'
+            f"{skill}. Omit next and end your turn. Cowork adds the draft to the work item's description and opens the "
+            "next prompt when the person signs off.")
+
+
+#: The base's sentence with the head's, on a harness whose line names the role skill and on one whose line names none.
+DRAFT_LINES = {
+    _base_draft_sentence(skill=skill): _head_draft_sentence(skill=skill) for skill in (", as start-work says", "")
+}
+
+
+def with_head_draft_line(outcome: KindGateOutcome) -> KindGateOutcome:
+    """``outcome``, a base cell's, with the draft sentence of each Start work start line in the head's words."""
+    return outcome.model_copy(update={
+        "steps": [step.model_copy(update={"start_line": _in_head_words(step.start_line)}) for step in outcome.steps],
+    })
+
+
+def _in_head_words(line: str | None) -> str | None:
+    """``line`` with the base's draft sentence in the head's words. A Send back's note follows the sentence."""
+    if line is None:
+        return None
+    for base, head in DRAFT_LINES.items():
+        line = line.replace(base, head)
+    return line
+
+
 #: The base's outcome for each cell, by the cell's id, with its hints and start lines in the head's names.
-BASE_OUTCOMES = KindGatesColumn.model_validate_json(with_head_names(FIXTURE.read_text(encoding="utf-8"))).by_cell()
+NAMED_OUTCOMES = KindGatesColumn.model_validate_json(with_head_names(FIXTURE.read_text(encoding="utf-8"))).by_cell()
+#: Those outcomes with Start work's draft sentence in the head's words.
+BASE_OUTCOMES = {cell: with_head_draft_line(outcome) for cell, outcome in NAMED_OUTCOMES.items()}
 
 #: The agents with a sign-off step, and the agents whose hand-off cells also run on Codex · MindsHub.
 SIGNS_OFF = ("start_work", "build", "review", "debug", "pr_review")
@@ -360,6 +405,34 @@ def test_the_fixture_holds_every_cell_at_the_base():
 
 def test_the_fixture_is_as_the_capture_wrote_it():
     assert BASE.dump() == FIXTURE.read_text(encoding="utf-8")
+
+
+def test_only_start_works_draft_sentence_is_read_in_the_heads_words():
+    captured = NAMED_OUTCOMES
+    reworded = {cell for cell, outcome in captured.items() if BASE_OUTCOMES[cell] != outcome}
+    for base, head in DRAFT_LINES.items():
+        # The base holds each sentence the substitution replaces, once in a line, and no sentence of the head's.
+        assert any(base in text for text in BASE.texts) and base != head
+        assert max(text.count(base) for text in BASE.texts) == 1
+        assert not any(head in text for text in BASE.texts)
+    # Every start line that told Start work to save its draft is reworded, and nothing else is.
+    assert reworded == {
+        cell for cell, outcome in captured.items()
+        if any("Save the draft on the item" in (step.start_line or "") for step in outcome.steps)
+    }
+    assert not any("Save the draft on the item" in (step.start_line or "")
+                   for outcome in BASE_OUTCOMES.values() for step in outcome.steps)
+    # Every reworded cell is a go, and each differs from the capture by that sentence alone.
+    assert reworded and all(cell.startswith("go:") for cell in reworded)
+    for cell in reworded:
+        for was, now in zip(captured[cell].steps, BASE_OUTCOMES[cell].steps, strict=True):
+            assert was.model_copy(update={"start_line": None}) == now.model_copy(update={"start_line": None})
+            if was.start_line != now.start_line:
+                (base, head), = [pair for pair in DRAFT_LINES.items() if pair[0] in was.start_line]
+                before, after = was.start_line.split(base)
+                assert now.start_line == before + head + after
+    # A start line that holds no draft sentence, such as PR review's, reads as captured.
+    assert any(step.start_line for cell, outcome in captured.items() if cell not in reworded for step in outcome.steps)
 
 
 @pytest.mark.timeout(600)

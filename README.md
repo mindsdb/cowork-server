@@ -32,7 +32,7 @@ Anton agents that Factory starts show in Agents, and their questions reach the I
 
 Each Factory work item saves a cost line once its outcome is set, and `uv run python -m cowork.factory.queries cost-per-task --db <store>/cowork.db` reports cost per finished work item by kind of work and model, from one store or from several stores' cost line files. [Cost per finished work item](FACTORY.md#cost-per-finished-work-item)
 
-The Plan agent leaves one draft in the Inbox until the person signs off or sends it back. Signing off opens the next agent’s prompt. Sending it back offers a new Plan attempt with the saved draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
+The Plan agent leaves one draft in the Inbox until the person signs off or sends it back. Signing off adds the draft to the work item’s description and opens the next agent’s prompt. Sending it back leaves the description as it was and offers a new Plan attempt, which reads the sent-back draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
 
 A work item's Build, Debug or Review agent opens its draft PR with `pr_create_draft`. Each call shows an ask with the repository, head, base, title and full body, and only Allow once in the desktop window pushes the branch and opens the draft PR, or returns the PR already open on the branch, whose title and body stay as they were. A Claude Code tab's call that adds Depends-On lines shows a second ask, since the tab's first card came without them. A deny returns `ask_denied`, and an ask left unanswered returns `no_answer`. [Draft PRs](FACTORY.md#draft-prs)
 

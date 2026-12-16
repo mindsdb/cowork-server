@@ -27,6 +27,33 @@ def with_head_sign_off_stop(fixture: str) -> str:
     return fixture.replace(base, head)
 
 
+#: The two places a frame names the work item note's append, each as the base's frame wrote it while the sidecar
+#: served no ``work_item_note_append``, and then as the head's frame writes it now that every work item's agent gets
+#: the tool: a sentence that sends conclusions and evidence to the note, and the note as a skill's status line.
+NOTE_APPEND_WORDS = (
+    (
+        "of investigation within each approved step. Report each step you reach",
+        "of investigation within each approved step. Append your conclusions and evidence with "
+        "`work_item_note_append`. Report each step you reach",
+    ),
+    ("a status line is a `step_done` progress report,", "a status line is `work_item_note_append`,"),
+)
+#: The start of a frame's line that reads the work item, which a launch's text holds only when it holds a frame.
+FRAME_LINE = "Read the work item, its description and its gates"
+
+
+def with_head_note_append(text: str, *, agent: str) -> str:
+    """``text``, a launch's text from a base, with each mention of the note's append as the head's frame writes it
+    for ``agent``. A text that holds no frame, such as a Codex tab's, stays as it is. So does Start work's frame:
+    Start work's draft enters the description only at the person's Sign off, so the head's frame names no append
+    there and keeps the base's words."""
+    if FRAME_LINE not in text:
+        return text
+    for base, head in NOTE_APPEND_WORDS:
+        assert text.count(base) == 1, f"the base's frame no longer holds the words this substitution replaces: {base}"
+        if agent != "start_work":
+            text = text.replace(base, head)
+    return text
 #: The names the head gives the first agent, the sign-off stop and an approval, as (base words, head
 #: words). The base called the first agent Start work, the sign-off stop Your sign-off and an approval a go.
 HEAD_NAMES: tuple[tuple[str, str], ...] = (

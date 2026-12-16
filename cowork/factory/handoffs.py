@@ -17,13 +17,12 @@ from cowork.factory.ask_records import (
     CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, SuggestedPicks, ask_from_row, proposal_of,
 )
 from cowork.factory.contract import (
-    DRAFT_PR_TOOL, ClaudeStartEffort, CodexEffort, LaunchFailedReason, ModelId, StartHarness,
+    DRAFT_PR_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason, ModelId, StartHarness,
 )
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, SessionEnded
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
-from cowork.factory.library import publish_pending_page, save_start_draft
 from cowork.factory.library_update import update_page_of
 from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_contracts import FindingCounts
@@ -963,18 +962,15 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
             if notification and args.findings is None:
                 raise HandoffError("invalid_argument", hint="Include findings with raised, confirmed and refuted counts, even when zero.")
             _record_findings(session=db, session_id=session_id, findings=args.findings, new_handoff=bool(notification))
-        saved_page = None
         if notification and item.flow_step == "start_work" and args.agent_step == "sign_off" and args.summary:
+            # The person signs off the draft the ask shows, and their Sign off adds that text to the work item's
+            # description (``handoff_answers``), so a draft the ask cut or redacted opens no sign-off.
             ask = db.get(AskRow, result["gate_ask_id"])
             if ask.summary != args.summary:
-                raise HandoffError("draft_not_shown_in_full", hint="Shorten the draft or remove credential-shaped text.")
-            saved_page = item.notes_page_id
-            if saved_page is None:
-                raise HandoffError("draft_page_missing")
-            save_start_draft(session=db, page_id=saved_page, owner=item.owner_user_id,
-                             project_id=item.project_id, work_item_id=item.id, session_id=session_id, draft=ask.summary)
-    if saved_page:
-        publish_pending_page(db_uri=scope.db_uri, page_id=saved_page)
+                raise HandoffError("draft_not_shown_in_full", hint=(
+                    f"Keep the draft within {START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped "
+                    "name: value or name=value text out of it."
+                ))
     # A late agent summary enriches the window's existing opening without a second ask.opened event.
     if notification == "refresh":
         notifier_for(db_uri=scope.db_uri).publish_state_change()
@@ -993,6 +989,43 @@ def read_gate_decisions(*, db_uri: str, item: WorkItem, session_id: str) -> dict
                 result[kind] = {"gate_ask_id": row.ask_id, "opened_seq": row.opened_seq,
                                 "state": row.state, "decision": row.decision}
         return result
+
+
+class SentBackDraft(BaseModel):
+    """The Start work draft that the person sent back, or that they never answered before its agent ended, as
+    ``work_item_get`` answers it to a Start work agent."""
+
+    #: The draft as its sign-off showed it to the person, whole.
+    draft: str
+    #: What the person typed with Send back, and None for a draft they never answered.
+    note: str | None
+
+
+def read_sent_back_draft(*, db_uri: str, item: WorkItem) -> SentBackDraft | None:
+    """The Start work draft on ``item`` that the next Start work agent revises: the draft the person sent back last,
+    with their note, or the draft they never answered before its agent ended, with no note. Neither draft is in any
+    page, so this is where that agent reads it.
+
+    It is the summary of the work item's newest Start work sign-off that the person answered, or that closed
+    unanswered with a draft in it. End agent closes a waiting draft that way (``agent_ended``), and so does closing
+    the work item, while an end the person did not choose leaves the draft open for their answer
+    (``ask_broker.pending_start_draft``). A later draft of either kind replaces an earlier one. A sign-off that
+    closed unanswered with no draft replaces nothing. A draft the person signed off is in the description, so that
+    answer carries nothing and ends the carrying of any draft before it."""
+    with read_transaction(db_uri=db_uri) as db:
+        newest = db.exec(select(AskRow).where(
+            AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
+            AskRow.work_item_id == item.id, AskRow.kind == "sign_off",
+            col(AskRow.handoff)["flow_agent"].as_string() == "start_work",
+            (AskRow.state == "answered") | ((AskRow.state == "withdrawn") & (AskRow.summary != "")),
+        ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+        if newest is None or not newest.summary:
+            return None
+        if newest.state == "withdrawn":
+            return SentBackDraft(draft=newest.summary, note=None)
+        if newest.decision != "send_back":
+            return None
+        return SentBackDraft(draft=newest.summary, note=Handoff.model_validate(newest.handoff).note)
 
 
 def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) -> None:
