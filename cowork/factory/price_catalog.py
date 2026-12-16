@@ -32,6 +32,8 @@ class PriceEntry(BaseModel):
     usd_per_mtok_cache_write_5m: Rate | None = None
     usd_per_mtok_cache_write_1h: Rate | None = None
     usd_per_1k_search_calls: Rate | None = None
+    usd_per_mtok_image_input: Rate | None = None
+    usd_per_mtok_image_output: Rate | None = None
     long_context_from_tokens: Threshold | None = None
     usd_per_mtok_input_long: Rate | None = None
     usd_per_mtok_output_long: Rate | None = None
@@ -79,6 +81,8 @@ class _TokenRates(BaseModel):
 
 class _Pricing(_TokenRates):
     search: _CatalogRate | None = None
+    image_input: _CatalogRate | None = None
+    image_output: _CatalogRate | None = None
     long_context: _TokenRates | None = None
 
 
@@ -137,6 +141,8 @@ class _CatalogRow(BaseModel):
             usd_per_mtok_cache_read=base.cached_input,
             usd_per_mtok_cache_write_5m=self._write_rate(rates=base),
             usd_per_1k_search_calls=base.search,
+            usd_per_mtok_image_input=base.image_input,
+            usd_per_mtok_image_output=base.image_output,
             long_context_from_tokens=self.long_context.threshold_tokens
             if self.long_context
             else None,

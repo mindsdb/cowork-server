@@ -56,6 +56,7 @@ from cowork.factory.coverage import (
     telemetry_states_at,
 )
 from cowork.factory.events import MemoryLevel
+from cowork.factory.measurement_contracts import AntonPayer, RecordedUnpricedReason
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
@@ -70,8 +71,6 @@ from cowork.factory.schemas import (
     FACTORY_API_MARKER_MAX_CHARS,
     FACTORY_API_MARKER_PATTERN,
     FACTORY_COMMIT_PATTERN,
-    AntonPayer,
-    CountedUnpricedReason,
     EngineerHarness,
     LaunchPath,
     Maker,
@@ -172,8 +171,8 @@ class PathDay(_Fields):
     #: Requests that began that day.
     requests_by_maker: dict[Maker, NonNegativeInt]
     priced_requests: NonNegativeInt
-    #: As the coverage groups count them (``coverage.counted_unpriced_reason``).
-    unpriced_requests_by_reason: dict[CountedUnpricedReason, NonNegativeInt]
+    #: All observed price reasons, including those with no desktop Health bucket.
+    unpriced_requests_by_reason: dict[RecordedUnpricedReason, NonNegativeInt]
     anton_requests_by_payer: dict[AntonPayer, NonNegativeInt]
 
 
@@ -387,16 +386,16 @@ def _path_counts(
 
     began = _local_date(col(request.began_at))
     priced = col(request.usd_list).is_not(None)
-    for session_id, day, maker, is_priced, reason, requests in session.execute(
-        sa.select(col(request.session_id), began, col(request.maker), priced, col(request.unpriced_reason),
+    for session_id, day, maker, payer, is_priced, reason, requests in session.execute(
+        sa.select(col(request.session_id), began, col(request.maker), col(request.payer), priced, col(request.unpriced_reason),
                   sa.func.count())
         .where(col(request.session_id).in_(owned))
-        .group_by(col(request.session_id), began, col(request.maker), priced, col(request.unpriced_reason))
+        .group_by(col(request.session_id), began, col(request.maker), col(request.payer), priced, col(request.unpriced_reason))
     ):
         group = counts(day, session_id)
         group.with_requests.add(session_id)
         group.requests.add(agent=sessions[session_id].agent, maker=maker, priced=is_priced, reason=reason,
-                           requests=requests)
+                           payer=payer, requests=requests)
 
     began = _local_date(col(pending.began_at))
     for session_id, day in session.execute(

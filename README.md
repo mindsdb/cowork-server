@@ -68,6 +68,14 @@ Each user has one coordinator per Factory project. The sidecar offers a replacem
 
 The coordinator proposes changes to work items with `work_item_propose`: a kind of work, a priority, a split or a combine. One turn's proposals wait on one card in the coordinator's panel, and the user ticks the rows to apply. A kind or priority row applies under the work item PATCH's rules, a combine or split row is refused until those routes exist, and Undo sends the earlier value back through the PATCH. [Desktop Factory asks](FACTORY.md#desktop-factory-asks)
 
+## Anton usage in Factory
+
+Factory records each model call from an Anton work item under the turn that started it. This includes scratchpad calls, Jev checks, image generation, artifact planning and coding, and memory work that finishes after the turn. The turn also records time spent waiting for a person, tool calls, and automatic context compactions. For a project coordinator backed by Anton, these records belong to the coordinator's own session. See the [request mapping](cowork/factory/anton_usage.py) and [turn events](cowork/factory/anton_events.py).
+
+Factory prices calls using the served model and the catalog rate for MindsHub or the user's provider key. Unknown service, incomplete usage and an unrepresentable estimate leave the receipt unpriced. Separate dispatches count even when the provider repeats a reply ID. The daily usage export breaks down recorded payers and unpriced reasons. Factory Health counts all requests and shows the payer and reason categories supported by the installed desktop.
+
+At a stop, handoff, or end, Factory checks the count of session-tagged MindsHub calls against the gateway, excluding Jev. A short gateway read gets another chance to catch up. Plan coverage can reduce the paid tokens below the full usage Anton records for the same calls. Key-only sessions skip this read. After a live chat's records are deleted, Factory publishes a new paid subtotal only when the gateway identifies that generation's dispatches. [MindsHub usage comparison](cowork/factory/mindshub_reads.py)
+
 ## Factory work item outcomes
 
 Build and Debug record their plan estimates in hours. Each plan ask shows the wording the agent submitted. The work item keeps its first estimate across revisions. At handoff, Review and PR Review must report how many findings they raised, confirmed, and refuted, including zero. Factory sums these counts across the work item's reviews.
