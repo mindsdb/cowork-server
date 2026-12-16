@@ -3,8 +3,8 @@
 
 Three points keep a cut-off ask. A quitting exit receipt keeps what it withdraws itself and what the dying process
 closed after desktop main hung it up (``keep_quit_closes_in_transaction``). A restore or resume after a crash or a
-quit keeps what the relaunch withdraws and what the previous launch closed after its last turn started
-(``keep_relaunch_closes_in_transaction``). The deadline of a tool call that waits on the user keeps what it expires
+quit keeps what the relaunch withdraws and what the previous launch closed after its last turn started, or after
+that turn's own end when the agent's hooks reported one (``keep_relaunch_closes_in_transaction``). The deadline of a tool call that waits on the user keeps what it expires
 (``keep_in_transaction`` with cut ``timeout``, from ``ask_broker._apply_deadline``).
 
 A card offers Ask again and Dismiss, and Answer on a question whose answer can't have reached its agent. Dismiss
@@ -255,15 +255,23 @@ def keep_relaunch_closes_in_transaction(
     *, session: Session, previous: FactoryEventRow, relaunch_seq: int,
 ) -> list[str]:
     """Keep what the previous launch closed after its last turn started and before the relaunch: ``recover()``'s
-    closes at Cowork's next start, and the dying process's closes."""
+    closes at Cowork's next start, and the dying process's closes. When the agent's own hooks report that turn's
+    end, only the closes after that end count: the process outlived an earlier close, as after an MCP reconnect
+    closed a question, so the restart didn't cut it. A sidecar's or a launcher's turn end is no such report."""
     events = _withdrawals(launch=previous).where(FactoryEventRow.seq < relaunch_seq)
-    last_turn = session.exec(select(col(FactoryEventRow.seq)).where(
+    launch_events = select(col(FactoryEventRow.seq)).where(
         FactoryEventRow.session_id == previous.session_id, FactoryEventRow.user_id == previous.user_id,
         FactoryEventRow.project_id == previous.project_id, FactoryEventRow.seq > previous.seq,
-        FactoryEventRow.seq < relaunch_seq, FactoryEventRow.kind == "turn.started",
-    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-    if last_turn is not None:
-        events = events.where(FactoryEventRow.seq > last_turn)
+        FactoryEventRow.seq < relaunch_seq,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)
+    since = session.exec(launch_events.where(FactoryEventRow.kind == "turn.started")).first()
+    turn_end = session.exec(launch_events.where(
+        FactoryEventRow.kind == "turn.ended", col(FactoryEventRow.source).not_in(("sidecar", "launcher")),
+        FactoryEventRow.seq > (since or previous.seq),
+    )).first()
+    since = turn_end or since
+    if since is not None:
+        events = events.where(FactoryEventRow.seq > since)
     return _keep_closes(session=session, closes=session.exec(events).all(), cut="restart")
 
 

@@ -525,7 +525,8 @@ async def test_quit_keeps_nothing_closed_before_hang_up(store):
 
 async def test_a_keepable_close_before_the_hang_up_waits_for_the_restore(store):
     """A question whose tool call disconnected before the quit is not the quit's to keep. The restore's look-back
-    keeps it, as it keeps every cut close after the agent's last turn started."""
+    keeps it, as it keeps every cut close after the agent's last turn started that the turn's own end didn't
+    follow."""
     async with _client() as client:
         agent = await launched(client=client, store=store)
         question = ask_user(store=store, agent=agent)
