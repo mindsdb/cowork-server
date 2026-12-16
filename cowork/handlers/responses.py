@@ -208,7 +208,25 @@ logger = logging.getLogger(__name__)
 
 # Every block the server puts ahead of what the person typed: the doc ones
 # and a scheduled run's clock.
-_TURN_CONTEXT_PREFIXES = (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>")
+# The label right before each image a turn carries (ENG-5498): the app puts
+# `[image 1]`, `[image 2]` in the text where the person pasted them, numbered
+# by the images' order in `attachment_ids`; this line tells the model which
+# image is which, and which attached file (by id, which is in its path in the
+# prompt's attachment list: pasted screenshots all arrive as `image.png`).
+# Context, never part of what the person typed or a title.
+ATTACHED_IMAGE_TAG = "attached-image"
+
+
+def attached_image_label(n: int, filename: str, file_id: str) -> dict:
+    """The text block that goes right before the turn's ``n``th image."""
+    return {
+        "type": "text",
+        "text": f"<{ATTACHED_IMAGE_TAG}>[image {n}] is the image right after this line: "
+        f"the attached file {filename!r} (file id {file_id}).</{ATTACHED_IMAGE_TAG}>",
+    }
+
+
+_TURN_CONTEXT_PREFIXES = (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>", f"<{ATTACHED_IMAGE_TAG}>")
 
 
 def _typed_text(blocks: list[dict]) -> str:
@@ -232,8 +250,13 @@ def _pod_input_text(blocks: list[dict]) -> str:
 def _title_text(blocks: list[dict]) -> str:
     """What the person typed, for a new conversation's title; titled from the
     doc blocks, the sidebar showed "<doc-view-context>{"artifactId"…" instead
-    of the question. With nothing typed, the blocks, rather than an empty row."""
-    return _typed_text(blocks) or prompt_text(blocks)
+    of the question. With nothing typed, the blocks, rather than an empty row,
+    but never an image's label: a message of only pictures keeps its empty
+    title, as before the labels (ENG-5498)."""
+    labels = f"<{ATTACHED_IMAGE_TAG}>"
+    return _typed_text(blocks) or prompt_text(
+        b for b in blocks if not str(b.get("text", "")).startswith(labels)
+    )
 
 
 _DOC_REF_FOR_LOG = re.compile(
@@ -1285,12 +1308,12 @@ class ResponsesHandler:
                         metadata={**trace_metadata, **({"correlation_id": cid} if (cid := (turn_llm or {}).get("correlation_id")) else {})},
                     ))
                     try:
-                        text = await direct_answer.complete_answer(
+                        completed = await direct_answer.complete_answer(
                             answer_binding, history=answer_history, needs_search=route.needs_search,
                         )
                     finally:
                         reset_trace_context(token)
-                    if text is not None:
+                    if completed is not None:
                         try:
                             return await self._handle_direct_response(
                                 request=request,
@@ -1298,7 +1321,10 @@ class ResponsesHandler:
                                 turn_id=start.turn_id,
                                 original_content=original_content,
                                 question=prompt_text(start.harness_input),
-                                route=replace(route, text=text, model=answer_binding.model),
+                                route=replace(
+                                    route, text=completed.text, model=answer_binding.model,
+                                    served_model=completed.served_model,
+                                ),
                             )
                         finally:
                             # Answered without the agent: no turn runs on the gate's key.
@@ -2055,6 +2081,30 @@ class ResponsesHandler:
 
         return ask
 
+    async def _direct_served_events(
+        self, model: str | None, served: str | None, **fields,
+    ) -> list[dict]:
+        """A direct answer's ``response.served_models`` event, when a router wrote it."""
+        from cowork.harnesses.anton_harness.served_models import served_models_event, served_models_payload
+
+        if not model or not served:
+            return []
+        payload = served_models_payload((("planning", model, served),), await self._router_ids())
+        return [] if payload is None else [served_models_event(payload, **fields)]
+
+    async def _router_ids(self, *, bound_scope: bool = False) -> frozenset[str]:
+        """The router ids (`auto`) whose replies get a served-model label (ENG-5543).
+
+        ``bound_scope`` reads the scope the remote producer binds, so its turn snapshot answers.
+        """
+        try:
+            # A thread: outside a turn's snapshot this reads the database.
+            settings = await asyncio.to_thread(get_user_settings, None if bound_scope else self.scope)
+            return settings._minds_router_ids()
+        except Exception:
+            logger.info("Could not read the router ids; no served-model label", exc_info=True)
+            return frozenset()
+
     def _answer_binding(
         self, *, model: str | None, reasoning_effort: str | None = None, turn_llm: dict | None,
         web: bool = True, zdr_on: bool = False,
@@ -2172,10 +2222,12 @@ class ResponsesHandler:
                 "delta": text,
                 "response_route": route.route,
                 "response_route_reason": route.reason,
-            }, _DIRECT_MEMORY_READ.payload(), *([] if sources is None else [{
-                "type": "response.figure_sources",
-                **sources.model_dump(mode="json"),
-            }]), {"type": "response.completed"}]
+            }, _DIRECT_MEMORY_READ.payload(), *await self._direct_served_events(route.model, route.served_model), *(
+                [] if sources is None else [{
+                    "type": "response.figure_sources",
+                    **sources.model_dump(mode="json"),
+                }]
+            ), {"type": "response.completed"}]
 
             def save_turn(session: ScopedSession) -> UUID:
                 service = ConversationService(session)
@@ -2604,9 +2656,12 @@ class ResponsesHandler:
             text = "".join(parts)
             sources = await self._direct_figure_sources(conversation_id=conv_id, answer=text, question=question)
             memory_frame = _DIRECT_MEMORY_READ.payload(sequence_number=sequence + 1)
+            served_frames = await self._direct_served_events(
+                binding.model, answer.served_model, sequence_number=sequence + 2, item_id=item_id,
+            )
             sources_frame = None if sources is None else {
                 "type": "response.figure_sources",
-                "sequence_number": sequence + 2,
+                "sequence_number": sequence + 2 + len(served_frames),
                 "item_id": item_id,
                 **sources.model_dump(mode="json"),
             }
@@ -2615,6 +2670,7 @@ class ResponsesHandler:
             saved_events = [
                 text_delta(text, sequence_number=2),
                 memory_frame,
+                *served_frames,
                 *([] if sources_frame is None else [sources_frame]),
                 {"type": "response.completed"},
             ]
@@ -2628,11 +2684,13 @@ class ResponsesHandler:
                     await buffer.close("error")
                     return
                 await buffer.append("sse", {"sse": sse_frame("response.memory_read", memory_frame)})
+                for served_frame in served_frames:
+                    await buffer.append("sse", {"sse": sse_frame("response.served_models", served_frame)})
                 if sources_frame is not None:
                     await buffer.append("sse", {"sse": sse_frame("response.figure_sources", sources_frame)})
                 completed_frame = {
                     "type": "response.completed",
-                    "sequence_number": sequence + (3 if sources_frame is not None else 2),
+                    "sequence_number": sequence + (3 if sources_frame is not None else 2) + len(served_frames),
                     "response": Response(
                         id=response.id,
                         created_at=response.created_at,
@@ -4137,7 +4195,7 @@ class ResponsesHandler:
             first = True
             completed_frame: str | None = None
             async for sse in format_responses_stream(
-                replies_as_stream_events(), model or "", event_sink,
+                replies_as_stream_events(), model or "", event_sink, routers=await self._router_ids(bound_scope=True),
             ):
                 event_type = self._sse_event_type(sse)
                 if first_take is not None and first_take_clears(event_type, sse):
@@ -4499,7 +4557,9 @@ class ResponsesHandler:
             # The ticker stops before finish() or any branch below closes the
             # buffer, so it can never write after the terminal record.
             async with model_wait.running(buffer=buffer):
-                async for sse_string in harness.formatter(stream, model, event_sink, form_blocks=True):
+                async for sse_string in harness.formatter(
+                    stream, model, event_sink, form_blocks=True, routers=await self._router_ids(),
+                ):
                     if lifecycle.discarded:
                         # A frame sent after a turn delete's cancel landed, such
                         # as the turn's memory record: the delete removed this
@@ -4901,7 +4961,7 @@ class ResponsesHandler:
                 figure_sources = FigureSources.model_validate(data)
 
         try:
-            async for _ in self._get_harness().formatter(stream, model, event_sink):
+            async for _ in self._get_harness().formatter(stream, model, event_sink, routers=await self._router_ids()):
                 pass
         except PoolTimeoutError:
             # No database connection freed in time: the app answers 503 with
@@ -5014,7 +5074,10 @@ class ResponsesHandler:
     ) -> list[dict]:
         blocks: list[dict] = []
 
-        # Resolve attachment_ids to image/file blocks
+        # Resolve attachment_ids to image/file blocks. Each image is labeled
+        # `[image n]`, n counting images only in attachment_ids order, the
+        # numbering the app's composer puts in the text (ENG-5498).
+        images = 0
         if request.attachment_ids:
             file_svc = FileService(session)
             for aid in request.attachment_ids:
@@ -5027,6 +5090,8 @@ class ResponsesHandler:
                 except Exception:
                     continue
                 if stored.content_type and stored.content_type.startswith("image/"):
+                    images += 1
+                    blocks.append(attached_image_label(images, stored.filename, aid))
                     blocks.append(self._image_block(stored.path, stored.content_type))
                 else:
                     blocks.append({"type": "file", "path": str(stored.path), "filename": stored.filename})
@@ -5067,6 +5132,8 @@ class ResponsesHandler:
                                     except ValueError:
                                         raise HTTPException(status_code=404, detail=f"File {item.file_id!r} not found")
                                     if stored.content_type and stored.content_type.startswith("image/"):
+                                        images += 1
+                                        blocks.append(attached_image_label(images, stored.filename, item.file_id))
                                         blocks.append(self._image_block(stored.path, stored.content_type))
                                     else:
                                         blocks.append({"type": "file", "path": str(stored.path), "filename": stored.filename})

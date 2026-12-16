@@ -15,6 +15,7 @@ from cowork.api.v1.endpoints import (
     artifact_workspace,
     browse,
     docs,
+    doc_themes,
     capabilities,
     channels,
     comments,
@@ -28,6 +29,7 @@ from cowork.api.v1.endpoints import (
     health,
     mindshub_account_deletion,
     mindshub_org_icons,
+    asset_images,
     mindshub_people,
     mindshub_teams,
     mindshub_usage,
@@ -136,6 +138,7 @@ api_router.include_router(artifact_comment_images.router, prefix="/artifacts", t
 api_router.include_router(comments.router, prefix="/artifact-comments", tags=["artifact-comments"])
 api_router.include_router(live_apps.router, prefix="/live-apps", tags=["live-apps"])
 api_router.include_router(docs.router, prefix="/docs", tags=["docs"])
+api_router.include_router(doc_themes.router, prefix="/doc-themes", tags=["docs"])
 api_router.include_router(publish.router, prefix="/publish", tags=["publish"])
 api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(
@@ -155,6 +158,8 @@ api_router.include_router(
     mindshub_account_deletion.router, prefix="/hub/deletion-request", tags=["mindshub-account-deletion"]
 )
 api_router.include_router(org_branding.router, prefix="/org-branding", tags=["org-branding"])
+# Online images an artifact uses, for the app's preview (ENG-5493).
+api_router.include_router(asset_images.router, prefix="/assets/image", tags=["assets"])
 
 # ── Compat routes (SHIM:client-compat — delete this section) ────────
 api_router.include_router(integrations_router, prefix="/integrations", tags=["compat"])

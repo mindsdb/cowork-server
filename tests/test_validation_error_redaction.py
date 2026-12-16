@@ -50,13 +50,10 @@ def client() -> TestClient:
 def session_log(client):
     """Capture the db session logger directly, not through caplog.
 
-    Two things silence this logger for a test that only reads caplog, and
-    either one turns "the secret is absent from the log" into an assertion
-    over nothing: importing cowork.server runs setup_logging(), whose
-    logging.basicConfig(force=True) drops pytest's handler, and any earlier
-    test that runs Alembic leaves the logger disabled, because
-    cowork/db/alembic/env.py calls fileConfig() with its default
-    disable_existing_loggers=True. So take the logger's state for the test.
+    Importing cowork.server runs setup_logging(), whose
+    logging.basicConfig(force=True) drops pytest's handler, so a test that
+    only reads caplog would turn "the secret is absent from the log" into an
+    assertion over nothing. So take the logger's state for the test.
     """
     from cowork.db import session as session_module
 
@@ -68,16 +65,14 @@ def session_log(client):
 
     handler = _Capture(logging.DEBUG)
     logger = session_module.logger
-    previous_level, previously_disabled = logger.level, logger.disabled
+    previous_level = logger.level
     logger.setLevel(logging.DEBUG)
-    logger.disabled = False
     logger.addHandler(handler)
     try:
         yield records
     finally:
         logger.removeHandler(handler)
         logger.setLevel(previous_level)
-        logger.disabled = previously_disabled
 
 
 def test_malformed_body_is_not_echoed_in_the_response(client):

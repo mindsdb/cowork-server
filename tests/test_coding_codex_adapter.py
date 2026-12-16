@@ -73,6 +73,7 @@ def test_codex_model_discovery_keeps_models_that_need_credits(monkeypatch) -> No
                     {"id": "other-decision-model", "kind": "decision", "enabled": True},
                     {"id": "gpt-image-2.6-flare", "kind": "image", "enabled": True},
                     {"id": "gpt-image-2.6-sunburst", "kind": "image", "enabled": False},
+                    {"id": "auto", "kind": "router", "enabled": True},
                 ],
             }
 

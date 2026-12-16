@@ -42,7 +42,7 @@ from cowork.handlers.turn_errors import (
 from cowork.coding.reasoning import advertised_levels
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills, turn_skills_wire
 from cowork.services.user_progress import user_progress
-from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url
+from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url, router_model_ids
 from cowork.db.scoped import TenantScope, scope_for_identity
 from cowork.db.units import run_db
 from cowork.services import decisions_proxy, product_permissions
@@ -127,6 +127,15 @@ class RemoteWorkspace(BaseModel):
     workspace_rel_path: str
     # Picked Notion pages are tagged with project names, as on desktop.
     project_name: str | None = None
+
+
+def _multi_file_param() -> dict[str, bool]:
+    """``{"multi_file_artifacts": True}`` while COWORK_MULTI_FILE_ARTIFACTS
+    is on, else nothing: the pod's anton reads it as its own
+    ``multi_file_artifacts`` setting (ENG-5509)."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return {"multi_file_artifacts": True} if getattr(get_app_settings(), "multi_file_artifacts", False) is True else {}
 
 
 def _trace_block(*, user_id: str | None = None, org_id: str | None = None) -> dict[str, str]:
@@ -306,7 +315,7 @@ def turn_coding_model(
         resolved = user_settings.resolved_coding_model
         if resolved and resolved not in blocked:
             return resolved
-    enabled = {m: en for m, en in user_settings._minds_enabled_map().items() if m not in blocked}
+    enabled = {m: en for m, en in user_settings._minds_fallback_map().items() if m not in blocked}
     return _first_available_model(enabled, blocked)
 
 
@@ -1331,6 +1340,11 @@ def step_stream_events(data: dict) -> list:
             values=tuple(v for v in data.get("values") or [] if isinstance(v, str)),
             text=str(data.get("text") or ""),
         ))]
+    if step == "served_models":
+        from cowork.harnesses.anton_harness.served_models import ServedModels, calls_from_wire
+
+        calls = calls_from_wire(data.get("calls"))
+        return [ServedModels(calls=calls)] if calls else []
     if step == "turn_ended":
         ended_by = data.get("ended_by")
         return [StreamTurnEnded(ended_by=ended_by)] if isinstance(ended_by, str) and ended_by else []
@@ -1361,7 +1375,9 @@ def _turn_effort(model: str, picked: str | None, user_settings, *, org_id: str |
     saved planning effort (``_saved_planning_effort``) when the model offers
     that, else None for the model's default. The order the composer's pill
     names (resolveEffort), so a stale pick left on a task falls to the saved
-    effort, not past it."""
+    effort, not past it. A router (``auto``) takes no effort."""
+    if model in router_model_ids(user_settings, org_id=org_id, user_id=user_id):
+        return None
     return (
         _offered_effort(model, picked, org_id=org_id, user_id=user_id)
         or _offered_effort(model, _saved_planning_effort(user_settings, model), org_id=org_id, user_id=user_id)
@@ -1834,6 +1850,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # False when ZDR is known on: the pod's scratchpad then has no web_search().
               # A controller that doesn't relay it yet, or an older pod, keeps the helper.
               "web_search": zdr is not ZdrState.ON,
+              # COWORK_MULTI_FILE_ARTIFACTS (ENG-5509): the pod's anton may
+              # build a page as a folder. Sent only while on; a controller
+              # or pod that predates it drops it and builds single-file pages.
+              **_multi_file_param(),
               # The app's language (ENG-4149), read by anton's TurnRequestV1.
               # Absent without one. scratchpad-controller relays it to the pod
               # (mindsdb/scratchpad-controller#124, which merges first).

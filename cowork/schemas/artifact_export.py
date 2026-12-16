@@ -14,6 +14,10 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, field_validator
 from cowork.schemas.base import CamelRequest, CamelResponse
 
 ExportFormat = Literal["html", "docx", "pdf"]
+# What a slide deck's Export offers besides the server's conversions: the
+# client prints the deck to PDF, and the agent copies it to PowerPoint or to
+# Google Slides in the deck's own task. The export route converts none of them.
+DeckExportFormat = Literal["pdf", "pptx", "google-slides"]
 PdfEngine = Literal["render"]
 
 # An omitted reference keeps at most this many characters, so one hostile

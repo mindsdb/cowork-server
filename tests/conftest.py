@@ -804,7 +804,6 @@ def owned_logger(monkeypatch, caplog, tmp_path):
         logger = logging.getLogger(name)
         monkeypatch.setattr(logger, "handlers", [handler, caplog.handler])
         monkeypatch.setattr(logger, "propagate", False)
-        monkeypatch.setattr(logger, "disabled", False)
         # setLevel, not an attribute patch: it also clears the cached
         # isEnabledFor answers, which would otherwise keep the old level.
         levels.append((logger, logger.level))

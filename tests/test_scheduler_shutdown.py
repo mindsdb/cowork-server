@@ -206,9 +206,6 @@ def refused_for_shutdown(monkeypatch, caplog, due_schedule):
             )
 
     monkeypatch.setattr(responses_mod, "ResponsesHandler", ClosedRegistryHandler)
-    # The migration tests' alembic env calls fileConfig, which disables every
-    # logger that existed before it for the rest of the session.
-    monkeypatch.setattr(scheduler.logger, "disabled", False)
     caplog.set_level(logging.INFO, logger=scheduler.logger.name)
     registry.close()
     yield due_schedule
@@ -311,7 +308,6 @@ async def test_a_run_whose_turn_claim_redis_cannot_answer_leaves_its_slot_due_an
     for module in (turn_claim, turn_index):
         monkeypatch.setattr(module, "get_redis", lambda: UnreachableRedis())
     monkeypatch.setattr(responses_mod, "ResponsesHandler", ClaimingHandler)
-    monkeypatch.setattr(scheduler.logger, "disabled", False)
     caplog.set_level(logging.INFO, logger=scheduler.logger.name)
 
     await scheduler.execute_schedule(due_schedule.id, is_manual=False)

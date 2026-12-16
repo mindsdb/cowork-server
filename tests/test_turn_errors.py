@@ -503,13 +503,7 @@ def test_collect_raises_400_with_curated_message_for_image_error():
 
 @contextmanager
 def _records_from(name: str, level: int = logging.WARNING):
-    """Capture one logger's records, with that logger forced back on.
-
-    Not caplog: the alembic env used by the migration tests calls fileConfig,
-    which defaults to disable_existing_loggers=True and leaves every logger
-    built before it with disabled=True for the rest of the session. A log
-    assertion running after one of those silently captures nothing, so this
-    clears the flag for the duration and puts it back.
+    """Capture one logger's records through a handler on that logger itself.
     """
     captured: list[logging.LogRecord] = []
 
@@ -519,16 +513,15 @@ def _records_from(name: str, level: int = logging.WARNING):
 
     target = logging.getLogger(name)
     handler = _Capture(level)
-    restore = (target.level, target.propagate, target.disabled)
+    restore = (target.level, target.propagate)
     target.setLevel(level)
     target.propagate = False
-    target.disabled = False
     target.addHandler(handler)
     try:
         yield captured
     finally:
         target.removeHandler(handler)
-        target.level, target.propagate, target.disabled = restore
+        target.level, target.propagate = restore
 
 
 def test_collect_puts_the_same_id_on_the_body_and_the_log_line():
