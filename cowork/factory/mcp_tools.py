@@ -859,8 +859,8 @@ WORK_ITEM_PROPOSE = Tool(
 WORK_ITEM_GET = Tool(
     name="work_item_get",
     description=(
-        "Read your work item, or a work item in the project you coordinate. When the person sent Plan's draft"
-        " back, or an earlier Plan ended while its draft waited for their answer, Plan also gets"
+        "Read your work item, or a work item in the project you coordinate. When the person sent the Plan agent's"
+        " draft back, or an earlier Plan agent ended while its draft waited for their answer, the Plan agent also gets"
         " sent_back_draft: that draft, whole, and the note the person sent it back with, which is null for a draft"
         " they never answered."
     ),
@@ -895,10 +895,10 @@ STEP_DONE = Tool(
     name="step_done", input_model=StepDoneInput,
     description=(
         "Report progress with agent_step alone. For Sign-off, send agent_step='sign_off' and summary, "
-        "without next. Plan submits the full draft this way and ends its turn. Keep the draft within "
+        "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
         "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "
-        "item's description and opens the next prompt. On a work item with no kind of work, Plan also "
+        "item's description and opens the next prompt. On a work item with no kind of work, the Plan agent also "
         "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
         "changes nothing. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "

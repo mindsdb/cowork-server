@@ -145,7 +145,7 @@ def frame_stops(*, item: WorkItem, flow_agent: FlowAgent) -> tuple[Stop, ...]:
 def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> str:
     if harness == "anton":
         parts = ", including its parts if the Build is split" if flow_agent == "build" else ""
-        approval = "Use `ask_user` to ask the person to approve it."
+        approval = "Use `ask_user` to ask the person to approve the plan."
         if flow_agent in ("build", "debug"):
             approval = (f'Save the estimate with `estimate_set`. {approval} Give the approval option the value '
                         f'"{ANTON_PLAN_APPROVAL}" only on this question.')
