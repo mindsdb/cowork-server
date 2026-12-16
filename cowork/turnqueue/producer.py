@@ -1331,6 +1331,11 @@ def step_stream_events(data: dict) -> list:
             values=tuple(v for v in data.get("values") or [] if isinstance(v, str)),
             text=str(data.get("text") or ""),
         ))]
+    if step == "served_models":
+        from cowork.harnesses.anton_harness.served_models import ServedModels, calls_from_wire
+
+        calls = calls_from_wire(data.get("calls"))
+        return [ServedModels(calls=calls)] if calls else []
     if step == "turn_ended":
         ended_by = data.get("ended_by")
         return [StreamTurnEnded(ended_by=ended_by)] if isinstance(ended_by, str) and ended_by else []

@@ -884,10 +884,14 @@ async def format_responses_stream(
         class StreamReasoningDelta:  # type: ignore[no-redef]
             """Placeholder for pre-ENG-1109 anton; never instantiated."""
 
+    from cowork.harnesses.anton_harness.served_models import SERVED_MODEL_EVENTS, served_models_payload
+
     resp_id = f"resp-{uuid.uuid4().hex[:12]}"
     msg_id = f"msg-{uuid.uuid4().hex[:12]}"
     seq = 0
     last_progress = 0.0
+    # Which model answered, for a router's reply label (ENG-5543).
+    served_models: dict | None = None
     collected_text: list[str] = []
     # Round-boundary paragraphing (ENG-887): armed when an LLM round
     # completes, consumed by the next text delta. `text_tail` keeps the
@@ -1493,6 +1497,9 @@ async def format_responses_stream(
         elif isinstance(event, StreamTurnEnded):
             ended_by = event.ended_by
 
+        elif isinstance(event, SERVED_MODEL_EVENTS):
+            served_models = served_models_payload(tuple(event.calls))
+
     # Models that rank the system prompt's "summarize tool output" above the
     # tool's "paste this block" leave the form out of their answer.
     form = requested_form(tool_rows) if form_blocks and not failure_reply else None
@@ -1507,6 +1514,15 @@ async def format_responses_stream(
             "sequence_number": seq,
             "item_id": msg_id,
             "delta": added,
+        })
+
+    if served_models is not None:
+        seq += 1
+        yield _event("response.served_models", {
+            "type": "response.served_models",
+            "sequence_number": seq,
+            "item_id": msg_id,
+            **served_models,
         })
 
     full_text = "".join(collected_text)
