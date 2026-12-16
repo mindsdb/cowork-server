@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import psutil
 import pytest
 
 from cowork.coding import local_copy as local_copy_module
@@ -582,6 +583,30 @@ def test_a_started_git_run_past_its_timeout_is_killed_reaped_and_refused(tmp_pat
     assert not workspace_module.git_timed_out(error=WorkspaceError("fatal: repository not found"))
     [process] = processes
     assert process.returncode is not None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in command runs a shell alias")
+def test_a_started_git_run_past_its_timeout_ends_the_helpers_git_started(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    processes: list[subprocess.Popen[str]] = []
+    ended: list[tuple[int, bool, int]] = []
+    terminate_descendants = workspace_module.terminate_descendants
+
+    def record(parent_pid: int) -> None:
+        # Git still runs, so the helpers it started are still its children.
+        ended.append((parent_pid, processes[0].poll() is None, len(psutil.Process(parent_pid).children(recursive=True))))
+        terminate_descendants(parent_pid)
+
+    monkeypatch.setattr(workspace_module, "terminate_descendants", record)
+
+    with pytest.raises(WorkspaceError, match="Git could not run") as refused:
+        GitRunner().run(tmp_path, "-c", "alias.hang=!sleep 5", "hang", timeout=1, started=processes.append)
+
+    assert workspace_module.git_timed_out(error=refused.value)
+    [process] = processes
+    [(pid, git_running, helpers)] = ended
+    assert (pid, git_running, helpers > 0) == (process.pid, True, True)
 
 
 def test_git_runner_rejects_an_unavailable_working_directory_before_spawning(

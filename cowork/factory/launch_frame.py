@@ -11,7 +11,7 @@ which the bridge serves, and ask for its plan go with Anton's own ``ask_user``. 
 with ``step_done``, as their start line and skills say. Build's and Debug's Sign off offers the next agent and needs no
 turn of theirs after it, and so does Start work's when no Linear ticket is due. Review and PR review go on after Sign
 off, so they ask for it with ``ask_user`` and hand off in the chat when the person ends them, and Answer, which has no
-sign-off, hands off in the chat too (``_signs_off_in_chat``).
+sign-off, hands off in the chat too (``signs_off_in_chat``).
 """
 
 from dataclasses import dataclass
@@ -199,7 +199,7 @@ def _picks_kind(*, item: WorkItem, flow_agent: FlowAgent) -> bool:
     return item.work_kind is None and flow_agent == "start_work"
 
 
-def _signs_off_in_chat(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness) -> bool:
+def signs_off_in_chat(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarness) -> bool:
     """Whether the agent asks for its Sign off with Anton's own ``ask_user`` and hands off in its chat, rather than
     through ``step_done``. Only an Anton agent whose Sign off offers no next agent does
     (``handoffs.sign_off_successor``): Review and PR review, whose own work goes on after Sign off, which Cowork carries
@@ -229,11 +229,12 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
         how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":
         how = ("This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
-               "Linear ticket. Read the signed draft and call `linear_issue_create` with a short title you write for "
-               "it, the full draft as description, and parent and part_label null. Only the window's separate Create "
-               "the ticket decision publishes it. Reuse an existing Linear source. When you run again and "
-               "`work_item_get` already shows your sign_off answered with decision sign_off, submit no new draft: report "
-               "this step and create the ticket from that signed draft.")
+               "Linear ticket. Read the signed draft in signed_draft from `work_item_get` and call "
+               "`linear_issue_create` with a short title you write for it, the full draft as description, and parent "
+               "and part_label null. Only the window's separate Create the ticket decision publishes it. Reuse an "
+               "existing Linear source. When you run again and `work_item_get` already shows your sign_off answered "
+               "with decision sign_off, submit no new draft: report this step and create the ticket from its "
+               "signed_draft.")
     elif stop.step == "ask_for_reviews":
         how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
                "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "
@@ -262,7 +263,7 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
                 "send it as work_kind with the sign-off summary. End your turn."
                 f"{ticket or near_handoff} The summary carries {AGENT_FRAMES[flow_agent].hand_off_carries}. "
                 "Never start the next agent yourself.")
-    if _signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness):
+    if signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness):
         signs_off = any(stop.step == "sign_off" for stop in frame_stops(item=item, flow_agent=flow_agent))
         after = "after Sign off, " if signs_off else ""
         counts = (" Call `step_done` with only your final raised, confirmed and refuted counts in the findings argument, "
@@ -316,7 +317,7 @@ def agent_frame(
     report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
     if harness == "claude_code" and flow_agent == "build":
         report_asks += _CLAUDE_CODE_SPLIT_REPORT
-    in_chat = _signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness)
+    in_chat = signs_off_in_chat(item=item, flow_agent=flow_agent, harness=harness)
     if flow_agent == "build" and part_label is not None:
         lines = _part_lines(item=item, part_label=part_label, kind=kind, title=title, skill=skill if skill_available else None)
     else:

@@ -51,8 +51,8 @@ def work_item_lock(work_item_id: str) -> Iterator[None]:
 
 @contextmanager
 def linear_write_lock(*, work_item_id: str, target: str) -> Iterator[None]:
-    """Keep one Linear write at a time for each receipt, the ticket's or a part's, while its requests are out. The
-    work item's own lock stays free, so the person's clicks on it don't wait for Linear. A caller that also needs that
-    lock takes it inside this one."""
+    """Keep one Linear write at a time for each ``target`` while its requests are out: the ticket's receipt, a part's,
+    or every update of the work item (``linear_writes._complete``). The work item's own lock stays free, so the
+    person's clicks on it don't wait for Linear. A caller that also needs that lock takes it inside this one."""
     with _held(f"{_canonical(work_item_id)}:linear:{target}"):
         yield

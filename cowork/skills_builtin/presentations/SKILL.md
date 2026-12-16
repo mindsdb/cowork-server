@@ -36,6 +36,13 @@ A new presentation is a **web presentation** unless the user asks for a file:
   the same story and outline, and the file rules in section 5.
 - **Google Slides.** When the user asks for Google Slides, use the
   google-slides skill.
+- **A copy of a web presentation.** When the user asks for a PowerPoint or
+  Google Slides copy of a web presentation that already exists, it is a copy,
+  not a new deck: skip sections 2 to 4 and reproduce the deck as it is, the
+  same slides, text, look and speaker notes, as an editable .pptx. Text stays
+  text, never a picture of a slide. For Google Slides, upload the .pptx to
+  Drive with mimeType `application/vnd.google-apps.presentation`; if that
+  fails, deliver the .pptx and say so.
 
 ## 2. Classify the request
 
@@ -145,7 +152,9 @@ only concrete defects, in one pass: text that overflows or is cut off, a
 slide taller than the screen (each slide must fit the window's height, so
 nobody scrolls up or down to read it; split a slide that doesn't fit rather
 than shrink its text), navigation or print that doesn't work, data that is
-wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds. Then tell the user
+wrong or missing, or a placeholder left in. Don't run cosmetic rewrite rounds.
+For a .pptx, check each slide's text boxes the same way: at 0.6 × the font
+size per character, every text fits its box at the size written in the file. Then tell the user
 what you assumed, any fact you couldn't confirm, and where you cut detail.
 
 ## Editing an existing deck

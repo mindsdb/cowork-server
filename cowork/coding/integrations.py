@@ -82,6 +82,13 @@ def github_host(*, fields: Mapping[str, Any]) -> str | None:
     return host if parsed.scheme == "https" and host else None
 
 
+def github_origin_matches(*, fields: Mapping[str, Any], origin: str) -> bool:
+    """Whether a GitHub connection's base URL is ``origin``'s scheme, host and port, the only origin it may serve."""
+    base = httpx.URL(str(fields.get("base_url") or fields.get("url") or "https://github.com"))
+    remote = httpx.URL(origin)
+    return (base.scheme, base.host, base.port) == (remote.scheme, remote.host, remote.port)
+
+
 class DeveloperConnectionUnusable(WorkspaceError):
     """The Project's connection has no credential the developer tool would take: it is gone, or needs a reconnect."""
 
@@ -908,9 +915,7 @@ class DeveloperIntegrationService:
 
     @staticmethod
     def _check_github_origin(*, fields: dict[str, Any], origin: str) -> None:
-        base = httpx.URL(str(fields.get("base_url") or fields.get("url") or "https://github.com"))
-        remote = httpx.URL(origin)
-        if (base.scheme, base.host, base.port) != (remote.scheme, remote.host, remote.port):
+        if not github_origin_matches(fields=fields, origin=origin):
             raise ProjectSourceOutOfScope("out_of_scope")
 
     def _linear_authorization(self, *, fields: dict[str, Any]) -> str:

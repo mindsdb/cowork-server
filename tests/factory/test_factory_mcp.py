@@ -68,7 +68,9 @@ TOOL_FIELDS = {
     # to suggest, so no field names it.
     "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness",
                   "recommended_model", "recommended_effort", "recommended_ultracode"},
-    "library_read": {"address"},
+    "library_read": {"address", "from_page_id"},
+    "project_context": set(),
+    "session_findings": {"name"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
     "work_item_note_append": {"work_item_id", "markdown"},
@@ -413,7 +415,15 @@ async def test_connector_read_uses_the_launch_project_and_named_account(
     guidance = missing["content"][0]["text"]
     assert guidance.startswith("linear_connection_missing:")
     assert "Connect Apps and Data" in guidance
-    assert "select the account in the project's connections" in guidance
+    assert "Project settings, under Connections" in guidance
+    # The account is selected again, and picking it cleared the team key.
+    update_connections(db_uri=scope.db_uri, project_id=UUID(scope.project_id), patch=ProjectConnectionsPatch(
+        connections=[SelectedConnection(provider="github", name="work"), SelectedConnection(provider="linear", name="tracker")],
+        expected_linear_connection=None,
+    ))
+    no_team = await bridge("linear_issue_get", id="ENG-8")
+    assert no_team["isError"] is True
+    assert no_team["content"][0]["text"].startswith("out_of_scope: This project's Linear connection has no team key.")
     assert requests == before
     with monkeypatch.context() as switched_account:
         switched_account.setenv(FACTORY_OWNER_USER_ID_VAR, "other-owner")

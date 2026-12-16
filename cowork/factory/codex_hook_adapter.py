@@ -162,15 +162,19 @@ def accept_conversation_start(*, db: Session, launch: FactoryEventRow, conversat
     append_in_transaction(session=db, event=event)
 
 
+def _started_turn(*, db: Session, state: FactoryClaudeHookState, turn_id: str | None) -> int | None:
+    """The index of the launch's turn whose prompt carried Codex's ``turn_id``; None when no prompt did."""
+    if not turn_id:
+        return None
+    return db.exec(select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
+        FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
+        FactoryEventRow.kind == "turn.started", FactoryEventRow.prompt_id == turn_id,
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+
+
 def _current_turn(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHook) -> int:
-    if payload.turn_id:
-        index = db.exec(select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
-            FactoryEventRow.session_id == state.session_id, FactoryEventRow.seq > state.launch_seq,
-            FactoryEventRow.kind == "turn.started", FactoryEventRow.prompt_id == payload.turn_id,
-        ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-        if index is not None:
-            return index
-    return state.turn_index
+    index = _started_turn(db=db, state=state, turn_id=payload.turn_id)
+    return state.turn_index if index is None else index
 
 
 def request_failure(error: str | None) -> RequestFailure | None:
@@ -315,9 +319,15 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
             if payload.agent_id is not None:
                 # A subagent's prompt starts no turn of the writer's.
                 return []
-            state.turn_index += 1
+            # Codex runs a message entered while a turn runs in that turn, under the turn's id, so its prompt
+            # keeps the running turn's index and opens no turn of its own. Its turn.started still confirms the
+            # typed send it holds (``tray_joins``).
+            turn_index = _started_turn(db=db, state=state, turn_id=payload.turn_id)
+            if turn_index is None:
+                state.turn_index += 1
+                turn_index = state.turn_index
             event = events.TurnStarted(**envelope, source_event_id=key, data=events.TurnStartedData(
-                turn_index=state.turn_index, opened_by="user", prompt=payload.prompt,
+                turn_index=turn_index, opened_by="user", prompt=payload.prompt,
             ))
         case inputs.Stop() | inputs.Interrupt():
             stop = isinstance(payload, inputs.Stop)

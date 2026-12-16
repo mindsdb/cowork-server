@@ -1,7 +1,6 @@
 """Send and Retry to an ended writer, both ways.
 
-Each route runs at the head against the same recipients as at the merge base. Only the four Ended writers
-change. For either route, their notes now wait outside the tray on the user's go. TRAY_ROUTING_TABLE=<file>
+Each route runs at the head against the same recipients as at the merge base. The four Ended writers and a stopped Anton chat change. For either route, their notes now wait outside the tray on the user's go. TRAY_ROUTING_TABLE=<file>
 writes every cell for the pull request's table.
 """
 
@@ -21,11 +20,12 @@ BASE_COMMIT = "3b51a4cf4e9c109c092bce315e7827826525f1c0"
 FIXTURE = Path(__file__).parent / "fixtures" / "tray_reopen_both_ways_3b51a4cf4.json"
 BASE = Grid.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 
-# The same four writers change for Send and for Retry.
+# The same writers change for Send and for Retry.
 EXPLAINED = {
     f"writer-{harness}-ended": "The notes wait outside the tray for the user's go to reopen the Ended writer."
     for harness in ("claude_code", "codex_tab", "codex_engine", "anton")
 }
+EXPLAINED["writer-anton-stopped"] = "The note stays in the tray until the user resumes the stopped chat."
 
 
 def test_the_fixture_is_the_merge_bases_own_run():
@@ -37,7 +37,7 @@ def test_the_fixture_is_the_merge_bases_own_run():
     assert [cell.cell for cell in BASE.retry] == expected
 
 
-def test_only_a_send_or_retry_to_an_ended_writer_changes(factory_home, library_api, handoff_held, code):  # noqa: F811
+def test_send_and_retry_require_approval_for_ended_and_stopped_writers(factory_home, library_api, handoff_held, code):  # noqa: F811
     rows = ["| Route | Cell | Base | Head | Why |", "| -- | -- | -- | -- | -- |"]
     for route, captured, run in (("Send", BASE.send, routing_grid), ("Retry", BASE.retry, retry_grid)):
         base = {cell.cell: cell for cell in captured}
@@ -48,6 +48,10 @@ def test_only_a_send_or_retry_to_an_ended_writer_changes(factory_home, library_a
         changed = {name for name in head if head[name] != base[name]}
         assert changed == set(EXPLAINED), route
         for name in changed:
+            if name == "writer-anton-stopped":
+                assert head[name] == Cell(cell=name, status=200, delivered="held", reason="stopped", refusal=None,
+                                          notes_left_tray=False), route
+                continue
             assert base[name] == Cell(cell=name, status=200, delivered="held", reason="tab_gone", refusal=None,
                                       notes_left_tray=False), route
             assert head[name] == Cell(cell=name, status=200, delivered="proposed", reason=None, refusal=None,

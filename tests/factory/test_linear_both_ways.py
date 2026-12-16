@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from cowork.factory.connector_reads import LINEAR_TEAM_MISSING
 from tests.factory.both_ways_linear import CASES, CREATE, FREE, caller, scenario  # noqa: F401
 
 BASE_COMMIT = "926b330d046b78484c0ac231296b3f8a83ebe531"
@@ -34,7 +35,7 @@ EXPECTED = {
     "terminal_only": (["terminal", "no_answer"], "expired", []),
     "concurrent_create": (["not_allowed", "ok"], "answered", [TICKET]),
     "foreign_update": (["not_allowed"], None, []),
-    "missing_team": (["out_of_scope"], None, []),
+    "missing_team": ([LINEAR_TEAM_MISSING], None, []),
     "ambiguous_account": (["connection_ambiguous"], None, []),
     "split_group": (["ok"], "answered", [PART]),
     "combined_part": (["invalid_argument: part_label names no part of the approved split"], "open", []),

@@ -228,6 +228,20 @@ def test_only_a_card_that_holds_its_agent_counts_as_waiting_on_the_person(
     ]
 
 
+def test_a_part_that_waits_on_the_sub_issues_card_counts_from_its_wait(store):
+    """Build works on beside the card Cowork opened ahead, then a part's call waits on it, as its ``ask.returned``
+    says, until the turn ends."""
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    card = Ask(ask_id="card", kind="reaches_people", session_id="tab", harness="claude_code", opened_at=when(10),
+               summary="Create the Linear sub-issues", answerable_in=["inbox", "tab"],
+               grant=Grant(type="mcp_tool", tool_name="mcp__cowork__linear_issue_create"))
+    with write_transaction(db_uri=store.db_uri) as session:
+        record_opening_in_transaction(db=session, ask=card, user_id="owner", project_id="project", source="sidecar")
+    emit(store, "ask.returned", 20, source="sidecar", ask_id="card", tool_name="mcp__cowork__linear_issue_create")
+    emit(store, "turn.ended", 40, turn_index=0, reason="stop")
+    assert store.rows(sql="SELECT working_seconds, waiting_on_person_seconds FROM factory_turn_records") == [(20, 20)]
+
+
 def test_delayed_turn_end_discards_the_later_unassigned_interval(store):
     emit(store, "turn.started", 0, turn_index=0, opened_by="user")
     call(store, "first", 0)

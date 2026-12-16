@@ -12,12 +12,14 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.coding.integrations import DeveloperConnectionUnusable, DeveloperIntegrationService
 from cowork.coding.project_models import CodeProject
 from cowork.coding.work_discovery import ProjectSourceOutOfScope, linear_issue_link
 from cowork.coding.workspace import WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
-from cowork.factory.connector_reads import _PROVIDER_ERRORS, linear_issue_team, linear_team_refusal
+from cowork.factory.connector_reads import (
+    _PROVIDER_ERRORS, LINEAR_CONNECTION_UNUSABLE, linear_issue_team, linear_team_refusal,
+)
 from cowork.factory.linear_contracts import (
     LinearChange, LinearRefusal, LinearRelationChange, LinearTextChange, LinearUpdateInput, RelationEdit, canonical_ref,
 )
@@ -136,11 +138,25 @@ class _Relation:
 
 
 @dataclass(frozen=True)
+class ReservedIssue:
+    """The issue a create left at its reserved UUID, as Linear holds it now. A person may have moved it to another
+    team, which keeps its UUID and gives it that team's identifier, or archived it."""
+
+    source: SourceLink
+    team: str
+    archived: bool
+
+
+@dataclass(frozen=True)
 class UpdatePreview:
     """The changes an update would make now, and the digest of the description its patch was read against."""
 
     changes: list[LinearChange]
     description_digest: str | None
+
+
+class LinearConnectionUnusable(LinearRefusal):
+    """The Project's Linear account is gone from Cowork or needs reconnecting."""
 
 
 class LinearProvider:
@@ -164,15 +180,17 @@ class LinearProvider:
             )
         except ProjectSourceOutOfScope:
             raise LinearRefusal("out_of_scope") from None
+        except DeveloperConnectionUnusable:
+            raise LinearConnectionUnusable(LINEAR_CONNECTION_UNUSABLE) from None
         except (WorkspaceError, ValueError) as exc:
             raise LinearRefusal(f"linear_failed: {exc}") from None
 
     def _find(self, ref: str) -> _Issue | None:
         ref = canonical_ref(ref)
-        issue_team = linear_issue_team(ref)
+        issue_team = linear_issue_team(identifier=ref)
         if issue_team is not None:
             if issue_team != self.team:
-                raise LinearRefusal(linear_team_refusal(self.team))
+                raise LinearRefusal(linear_team_refusal(team=self.team))
             match = {"number": {"eq": int(ref.rsplit("-", 1)[1])}}
         else:
             try:
@@ -232,14 +250,23 @@ class LinearProvider:
         """The team's name for the card, or None when Linear doesn't give it, since the key names the team too."""
         try:
             return self._team().name
+        except LinearConnectionUnusable:
+            # The card would open on an account that can't make the write.
+            raise
         except (LinearRefusal, *_PROVIDER_ERRORS):
             return None
 
     @_refuses_unexpected_replies
-    def reserved(self, id: str) -> SourceLink | None:
-        """The issue that a create at the reserved UUID ``id`` left in this team, or None."""
-        issue = self._find(id)
-        return None if issue is None or issue.archived else issue.source()
+    def reserved(self, id: str) -> ReservedIssue | None:
+        """The issue that a create at the reserved UUID ``id`` left, in whatever team it is now, or None. Only the
+        work item that reserved ``id`` creates there, so the issue is its own wherever a person moved it."""
+        nodes = self._query(_ISSUES, filter={"id": {"eq": id}})["issues"]["nodes"]
+        if not nodes:
+            return None
+        issue = _Issue.model_validate(nodes[0])
+        if issue.id != id:
+            raise LinearRefusal("out_of_scope")
+        return ReservedIssue(source=issue.source(), team=issue.team.key, archived=issue.archived)
 
     @_refuses_unexpected_replies
     def create(self, *, id: str, title: str, description: str, priority: int, parent: str | None) -> SourceLink:

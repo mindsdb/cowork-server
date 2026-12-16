@@ -10,10 +10,12 @@ from cowork import capability_tokens
 from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.factory import handoff_answers, handoffs, linear_provider
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, SESSION_END_PATH
-from cowork.factory.models import FactoryProjectLinearTeam
+from cowork.factory.models import AskRow, FactoryProjectLinearTeam
 from cowork.factory.notifier import notifier_for
 from cowork.factory.project_connections import ProjectConnectionsPatch, update_connections
+from cowork.factory.schemas import StartSignOff
 from cowork.factory.session_launches import active_launch_in_transaction, launch_scope
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
@@ -361,3 +363,67 @@ async def test_a_change_of_the_projects_linear_team_has_the_open_windows_read_th
         await asyncio.to_thread(clear_the_team, db_uri=factory_home.db_uri, project_id=factory_work_item_project)
         assert await wake.wait(timeout=5)
         assert wake.take_state_change()
+
+
+def start_sign_off(*, db_uri, item_id):
+    """The snapshot's sign-off of the work item's current Plan (``SnapshotWorkItem.start_sign_off``)."""
+    item, = (row for row in read_factory_state(db_uri=db_uri, owner_user_id=OWNER).work_items if row.id == item_id)
+    return item.start_sign_off
+
+
+async def test_the_snapshot_counts_the_signed_draft_that_a_plan_running_again_goes_on_with(
+    api, body, factory_home, factory_work_item_project, linear_project,
+):
+    """A Plan that runs again goes on with the draft the person signed before it and opens no sign-off of its own, so
+    the window reads from the snapshot, not from that Plan's own asks, that it is signed off and that Build waits for
+    the ticket."""
+    uri = factory_home.db_uri
+    async with api as web:
+        item_id, first = await _start_item(web, body, "feature")
+        assert start_sign_off(db_uri=uri, item_id=item_id) is None
+        item = get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id)
+        draft = _submit_draft(db_uri=uri, item=item, sid=first, draft=DRAFT)
+        assert start_sign_off(db_uri=uri, item_id=item_id) is None
+        assert (await answer(web, draft, "sign_off")).status_code == 200
+        assert start_sign_off(db_uri=uri, item_id=item_id) == StartSignOff(session_id=first, linear_ticket_due=True)
+        ended = await web.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)
+        assert ended.status_code == 204, ended.text
+        assert (await answer(web, _only_card(factory_home), "rerun")).status_code == 200
+        second = await start_from(web, _only_card(factory_home))
+        assert start_sign_off(db_uri=uri, item_id=item_id) == StartSignOff(session_id=second, linear_ticket_due=True)
+    clear_the_team(db_uri=uri, project_id=factory_work_item_project)
+    assert start_sign_off(db_uri=uri, item_id=item_id) == StartSignOff(session_id=second, linear_ticket_due=False)
+
+
+async def test_the_pages_start_settles_an_ended_plans_card_once_its_ticket_can_no_longer_be_created(
+    api, body, factory_home, factory_work_item_project, linear_project,
+):
+    """Plan ended while its signed ticket was due, so its ended card offers Run again alone. Once the Project's team is
+    removed, the page's Start Build settles that card through its own Start and opens Build's ask on the signed draft,
+    with no second Sign off."""
+    uri = factory_home.db_uri
+    async with api as web:
+        item_id, first = await _start_item(web, body, "feature")
+        path = f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/next-agent"
+        item = get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id)
+        draft = _submit_draft(db_uri=uri, item=item, sid=first, draft=DRAFT)
+        assert (await answer(web, draft, "sign_off")).status_code == 200
+        ended = await web.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)
+        assert ended.status_code == 204, ended.text
+        card = _only_card(factory_home)
+        assert (card.handoff.kind, card.proposal) == ("ended", None)
+        waiting = await web.post(path, headers=start_box.START, json={"flow_agent": "build"})
+        assert (waiting.status_code, waiting.json()) == (409, {"error": "linear_ticket_due"})
+
+        clear_the_team(db_uri=uri, project_id=factory_work_item_project)
+        assert start_sign_off(db_uri=uri, item_id=item_id) == StartSignOff(session_id=first, linear_ticket_due=False)
+        started = await web.post(path, headers=start_box.START, json={"flow_agent": "build"})
+        assert started.status_code == 201, started.text
+    build = _only_card(factory_home)
+    assert (build.ask_id, build.session_id, build.handoff.kind, build.proposal.flow_agent, build.summary) == (
+        started.json()["ask_id"], first, "next", "build", DRAFT,
+    )
+    with read_transaction(db_uri=uri) as db:
+        settled = db.get(AskRow, card.ask_id)
+        assert (settled.state, settled.decision) == ("answered", "start")
+    assert linear_project.posts == []

@@ -1,0 +1,129 @@
+{
+  "commit": "b7f890ab94d02adda81b71c517dead6b25deae71",
+  "outcomes": [
+    {
+      "cell": "Review (feature): Sign off, Ask for reviews, closing note",
+      "result": "ok",
+      "open": [],
+      "agent_step": "ask_for_reviews",
+      "ended_card": false
+    },
+    {
+      "cell": "Review (small fix): Sign off, closing note with no Ask for reviews report",
+      "result": "ok",
+      "open": [],
+      "agent_step": "ask_for_reviews",
+      "ended_card": false
+    },
+    {
+      "cell": "PR review: Sign off, Post, closing note",
+      "result": "ok",
+      "open": [],
+      "agent_step": "post",
+      "ended_card": false
+    },
+    {
+      "cell": "Answer (General): closing note",
+      "result": "ok",
+      "open": [],
+      "agent_step": "answer",
+      "ended_card": false
+    },
+    {
+      "cell": "Review: closing note, then End agent",
+      "result": "ok",
+      "open": [],
+      "agent_step": "ask_for_reviews",
+      "ended_card": false
+    },
+    {
+      "cell": "Build hands off to Review",
+      "result": "ok",
+      "open": [
+        "next_agent/next/build"
+      ],
+      "agent_step": null,
+      "ended_card": false
+    },
+    {
+      "cell": "Debug hands off to Review",
+      "result": "ok",
+      "open": [
+        "next_agent/next/debug"
+      ],
+      "agent_step": null,
+      "ended_card": false
+    },
+    {
+      "cell": "Build ends without a hand-off",
+      "result": "ok",
+      "open": [
+        "next_agent/ended/build"
+      ],
+      "agent_step": "code",
+      "ended_card": true
+    },
+    {
+      "cell": "Build's sign-off waits for the person",
+      "result": "ok",
+      "open": [
+        "sign_off/sign_off/build"
+      ],
+      "agent_step": "sign_off",
+      "ended_card": false
+    },
+    {
+      "cell": "Plan signed off offers Build",
+      "result": "ok",
+      "open": [
+        "next_agent/next/start_work"
+      ],
+      "agent_step": "sign_off",
+      "ended_card": false
+    },
+    {
+      "cell": "Review: the person hands off by hand before the note",
+      "result": "ok",
+      "open": [
+        "next_agent/final/review"
+      ],
+      "agent_step": "sign_off",
+      "ended_card": false
+    },
+    {
+      "cell": "Review: the person hands off by hand, then the note",
+      "result": "ok",
+      "open": [],
+      "agent_step": "ask_for_reviews",
+      "ended_card": false
+    },
+    {
+      "cell": "Review: closing note with no sign-off",
+      "result": "sign_off_required",
+      "open": [],
+      "agent_step": null,
+      "ended_card": false
+    },
+    {
+      "cell": "Review: closing note after Send back",
+      "result": "sign_off_required",
+      "open": [],
+      "agent_step": "sign_off",
+      "ended_card": false
+    },
+    {
+      "cell": "PR review: closing note with no sign-off",
+      "result": "sign_off_required",
+      "open": [],
+      "agent_step": null,
+      "ended_card": false
+    },
+    {
+      "cell": "Review: the same closing note twice",
+      "result": "ok",
+      "open": [],
+      "agent_step": "ask_for_reviews",
+      "ended_card": false
+    }
+  ]
+}

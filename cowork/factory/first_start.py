@@ -7,13 +7,14 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode, ReasoningEffort
 from cowork.factory.ask_broker import reopen_launch_ask
-from cowork.factory.ask_records import Proposal, StartOwnPicks, harness_offers, proposal_of
+from cowork.factory.ask_records import OwnEffort, Proposal, StartOwnPicks, harness_offers, proposal_of
 from cowork.factory.contract import (
     ClaudeStartEffort, CodexEffort, FirstAgent, LaunchMode, ModelId, StartHarness, start_launch_mode, supports_launch_mode,
 )
 from cowork.factory.go_records import GoPick
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.model_menu import model_levels, model_menu_in_transaction
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.work_item_contracts import (
@@ -156,17 +157,19 @@ def _first_start_line(*, item: WorkItem, agent: FirstAgent, harness: StartHarnes
 
 def first_proposal(
     *, item: WorkItem, pick: FactoryStartPick, update_page_id: str | None = None, own_picks: StartOwnPicks | None = None,
+    own_effort: OwnEffort | None = None,
 ) -> Proposal:
     """The first agent's proposal on ``pick``'s harness. Its line is all the sidecar's words, so the line on each
     harness the card can pick is its head there. A work item with no kind of work starts Start work, which picks
-    the kind at its sign-off. ``own_picks`` names the picks the user made, which the waiting card keeps."""
+    the kind at its sign-off. ``own_picks`` names which of ``pick``'s values the user made, which the waiting card
+    keeps, and ``own_effort`` the effort the user picked, which a later kind may take again."""
     agent = first_agent(item.work_kind)
     lines = {harness: _first_start_line(item=item, agent=agent, harness=harness, update_page_id=update_page_id)
              for harness in get_args(StartHarness)}
     return Proposal(
         work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent, start_line=lines[pick.harness],
         start_line_heads=lines, launch_mode=pick.launch_mode, repositories=item.repositories, branch=item.branch,
-        working_folder="", own_picks=own_picks, **pick.model_dump(exclude={"launch_mode"}),
+        working_folder="", own_picks=own_picks, own_effort=own_effort, **pick.model_dump(exclude={"launch_mode"}),
     )
 
 
@@ -175,24 +178,35 @@ def displayed_pick(fields: dict) -> FactoryStartPick:
 
 
 def _proposal_on_row(
-    *, item: WorkItem, row_pick: FactoryStartPick, held: Proposal | None, update_page_id: str | None,
+    *, session: Session, item: WorkItem, row_pick: FactoryStartPick, held: Proposal | None, update_page_id: str | None,
 ) -> Proposal:
-    """The first agent's proposal on a kind's row, with the picks the user made in the Start box, which ``held`` is
-    open on, over it. An effort the row's harness doesn't offer goes, and so does Ultracode off Claude Code."""
+    """The first agent's proposal on a kind's row, with the picks the user made in the Start box, which ``held`` holds,
+    over it. The harness with its sign-in and the model stay. The user's effort stays where the row's harness offers
+    it and the proposal's model takes it (``model_menu.model_levels``), with Ultracode only on Claude Code and a model
+    that takes Xhigh. An effort the row can't take leaves the row's, and stays in ``own_effort`` for the next kind."""
     own = held.own_picks if held is not None else None
-    if held is None or own is None:
+    effort = held.own_effort if held is not None else None
+    if held is None or (own is None and effort is None):
         return first_proposal(item=item, pick=row_pick, update_page_id=update_page_id)
-    keeps_effort = own.effort and harness_offers(harness=row_pick.harness, effort=held.effort) and (
-        not held.ultracode or row_pick.harness == "claude_code")
+    keeps_harness = own is not None and own.harness
+    keeps_model = own is not None and own.model
+    model = held.model if keeps_model else row_pick.model
+    levels = model_levels(
+        session=session, menu=model_menu_in_transaction(session=session, owner=item.owner_user_id),
+        harness=row_pick.harness, model=model,
+    )
+    keeps_effort = effort is not None and harness_offers(harness=row_pick.harness, effort=effort.effort) and (
+        effort.effort is None or effort.effort in levels)
     pick = FactoryStartPick.model_validate({
         **row_pick.model_dump(),
-        **({"launch_mode": held.launch_mode} if own.harness else {}),
-        **({"model": held.model} if own.model else {}),
-        **({"effort": held.effort, "ultracode": held.ultracode} if keeps_effort else {}),
+        **({"launch_mode": held.launch_mode} if keeps_harness else {}),
+        "model": model,
+        **({"effort": effort.effort, "ultracode": effort.ultracode and row_pick.harness == "claude_code"
+            and "xhigh" in levels} if keeps_effort else {}),
     })
-    return first_proposal(
-        item=item, pick=pick, update_page_id=update_page_id, own_picks=own.model_copy(update={"effort": keeps_effort}),
-    )
+    shown = StartOwnPicks(harness=keeps_harness, model=keeps_model, effort=keeps_effort) if (
+        keeps_harness or keeps_effort) else None
+    return first_proposal(item=item, pick=pick, update_page_id=update_page_id, own_picks=shown, own_effort=effort)
 
 
 def reopen_for_kind(*, session: Session, item: WorkItem) -> None:
@@ -209,7 +223,8 @@ def reopen_for_kind(*, session: Session, item: WorkItem) -> None:
     )
     row.start_opening = opening.model_dump(mode="json")
     proposal = _proposal_on_row(
-        item=item, row_pick=displayed_pick(opening.prefill.model_dump()), held=held, update_page_id=row.update_page_id,
+        session=session, item=item, row_pick=displayed_pick(opening.prefill.model_dump()), held=held,
+        update_page_id=row.update_page_id,
     )
     row.summary = FIRST_AGENT_LABELS[proposal.flow_agent]
     reopen_launch_ask(session=session, row=row, reason="work_kind_changed", proposal=proposal)

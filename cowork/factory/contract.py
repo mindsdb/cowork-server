@@ -106,6 +106,12 @@ KeptAction = Literal["ask_again", "answer", "dismiss"]
 #: What a kept card shows, the discriminator of ``ask_records.KeptShown``. Mirrored as KEPT_SHOWS.
 KeptShows = Literal["plan", "questions", "draft_pr", "linear_write"]
 
+#: The reason the sidecar closes a flow's last hand-off with, in the write that
+#: records it (``handoffs.finish_final_handoff``): the agent's closing note is
+#: on record and in History, and it waits on no one. Mirrored in cowork's
+#: src/shared/factory-contract.ts as FINAL_HANDOFF_WITHDRAWAL.
+FINAL_HANDOFF_WITHDRAWAL = "Work done"
+
 #: The backup sits beside the database as its file name plus this suffix, so
 #: ``cowork.db`` backs up to ``cowork.db.factory-backup``.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
@@ -350,6 +356,11 @@ WorktreesFolderRefusal = Literal[
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_PROJECT_LIBRARY_FOLDER_PATH = "/api/v1/factory/projects/{project_id}/library-folder"
 FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH + "/listing"
+
+#: A project's Shared context setting: GET reads it and PATCH saves it. The
+#: PATCH needs the window's proof and ``FACTORY_SIGNED_IN_HEADER``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_SHARED_CONTEXT_PATH = "/api/v1/factory/projects/{project_id}/shared-context"
 
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
@@ -1224,6 +1235,32 @@ LINEAR_WRITE_TOOLS = (LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL)
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, *LINEAR_WRITE_TOOLS)
 
+#: The commands each Factory launch asks before, whatever the user's own allow rules say, each as its fixed words:
+#: ``git push``, every command of gh's groups in ``GH_ASK_GROUPS`` and gh's writes in ``GH_WRITE_COMMANDS``. A global
+#: option may come before each word. Mirrored in cowork's src/main/factory/ask-rules.ts, whose test checks the gh
+#: lists against gh's own reference and, with a paired sidecar, against these.
+GIT_PUSH_COMMAND = ("git", "push")
+GH_ASK_GROUPS = (
+    "api", "repo", "release", "label", "secret", "variable", "gist", "project", "codespace", "cs", "ssh-key", "gpg-key",
+    "cache", "extension", "extensions", "ext", "discussion", "agent-task", "agent-tasks", "agent", "agents", "skill",
+    "skills", "alias", "copilot", "auth",
+)
+GH_WRITE_COMMANDS = (
+    ("pr", "close"), ("pr", "comment"), ("pr", "create"), ("pr", "new"), ("pr", "edit"), ("pr", "lock"),
+    ("pr", "merge"), ("pr", "ready"), ("pr", "reopen"), ("pr", "revert"), ("pr", "review"), ("pr", "unlock"),
+    ("pr", "update-branch"),
+    ("issue", "close"), ("issue", "comment"), ("issue", "create"), ("issue", "new"), ("issue", "delete"),
+    ("issue", "develop"), ("issue", "edit"), ("issue", "lock"), ("issue", "pin"), ("issue", "reopen"),
+    ("issue", "transfer"), ("issue", "unlock"), ("issue", "unpin"),
+    ("issue", "artifact", "create"), ("issue", "artifact", "new"), ("issue", "artifact", "delete"),
+    ("issue", "artifact", "edit"),
+    ("workflow", "disable"), ("workflow", "enable"), ("workflow", "run"),
+    ("run", "cancel"), ("run", "delete"), ("run", "rerun"),
+)
+ASKED_COMMANDS = (
+    GIT_PUSH_COMMAND, *(("gh", group) for group in GH_ASK_GROUPS), *(("gh", *words) for words in GH_WRITE_COMMANDS),
+)
+
 #: Where a hosted session's OTLP exporter sends, which adds ``/v1/logs`` and
 #: ``/v1/metrics``. Mirrored in cowork's src/shared/factory-contract.ts.
 OTLP_PATH = "/api/v1/factory/otlp"
@@ -1967,6 +2004,8 @@ RelaunchRefusal = Literal[
     # 409: a reopen returned the notes to the tray or could not check the page.
     "stale_passage",
     "page_check_failed",
+    # 409: a detached checkout required by the writer of a completed item is unavailable.
+    "checkout_unavailable",
 ]
 
 

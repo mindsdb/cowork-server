@@ -184,9 +184,11 @@ def hook_key(*, payload: CodexHook, launch_seq: int, request_start: bool = False
         # under the same turn_id, so the continuation's Stop needs its own key. A
         # body without the relay's mark still tells the two Stops apart.
         identity.append(payload.started_at.isoformat() if payload.started_at else payload.stop_hook_active)
-    elif isinstance(payload, (SessionStart, Compact, SessionEnd)):
-        # These can repeat within the same conversation. The relay marks each invocation
-        # once, before either the warm or cold transport posts it.
+    elif isinstance(payload, (SessionStart, Compact, SessionEnd, Prompt)):
+        # These can repeat under the same ids: a conversation's starts, compactions and ends, and
+        # a turn's prompts, since Codex runs a message entered while a turn runs in that turn and
+        # fires its UserPromptSubmit under the turn's id. The relay marks each invocation once,
+        # before either the warm or cold transport posts it.
         identity.append(payload.started_at.isoformat() if payload.started_at else None)
         match payload:
             case SessionStart():

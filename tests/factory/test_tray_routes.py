@@ -7,6 +7,7 @@ import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from itertools import product
 from pathlib import Path
 from typing import get_args
 
@@ -37,7 +38,7 @@ from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import (
     FactoryEventRow, FactoryHostedTab, FactorySessionRow, LibraryPageRow, LibraryTrayNoteRow, LibraryTraySendRow,
 )
-from cowork.factory.session_state import SessionProjection, SessionState
+from cowork.factory.session_state import SessionProjection, SessionState, WatchCause, WatchLevel
 from cowork.factory.tray_checks import settle_due_sends
 from cowork.factory.tray_contracts import TrayReason, TrayRefusal, TrayWriterHarness
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -53,6 +54,7 @@ from tests.factory.tray_setup import (
     launch,
     note_body,
     ready_writer,
+    release,
     send,
     sends,
     set_state,
@@ -1132,13 +1134,16 @@ def test_cowork_projects_and_owners_keep_their_trays_apart(*, factory_home, libr
     assert (stored.owner_user_id, stored.project_id) == (OWNER, "alpha")
 
 
-def _projection(*, state: SessionState, watch_level: str = "full", blocking: bool = False) -> SessionProjection:
+def _projection(
+    *, state: SessionState, watch_level: str = "full", blocking: bool = False, harness: str = "claude_code",
+    watch_cause: str | None = None,
+) -> SessionProjection:
     base = SessionProjection.model_validate({
         "session_id": WRITER, "project_id": "alpha", "work_item_id": None, "name": WRITER_NAME,
-        "harness": "claude_code", "flow_agent": "build", "pick": {"harness": "claude_code", "mode": "manual"},
+        "harness": harness, "flow_agent": "build", "pick": {"harness": harness, "mode": "manual"},
         "state": state, "state_since": "2026-12-05T12:00:00Z", "last_signal_at": "2026-12-05T12:00:00Z",
         "launched_at": "2026-12-05T12:00:00Z",
-        "watch_level": watch_level, "line_code": "idle",
+        "watch_level": watch_level, "watch_cause": watch_cause, "line_code": "idle",
     })
     return base.model_copy(update={"blocking_asks": {1: {"ask_id": "a", "from_agent_list": False}}} if blocking else {})
 
@@ -1183,6 +1188,259 @@ def test_an_open_ask_holds_a_working_writer_and_a_running_terminal_holds_an_ende
             assert tray.writer_answer(projection=projection, terminal_running=True, screen="idle") == "needs_you"
     assert tray.writer_answer(projection=_projection(state="done"), terminal_running=True) == "no_input_state"
     assert tray.writer_answer(projection=_projection(state="done"), terminal_running=False) == "tab_gone"
+
+
+@pytest.mark.parametrize(("state", "level", "cause", "blocking", "screen", "expected"), [
+    # Must take the screen: Codex fired no Stop after a failed turn, and it waits for input.
+    pytest.param("working", "full", None, False, "idle", "idle", id="failed-turn-reads-idle"),
+    # Must take the screen: Codex runs a turn the row missed.
+    pytest.param("idle", "full", None, False, "working", "working", id="missed-turn-reads-working"),
+    # Must take the screen: a tab ``codex resume`` restored runs no hook before the user's first prompt.
+    pytest.param("idle", "none", None, False, "idle", "idle", id="restored-reads-idle"),
+    pytest.param("idle", "none", None, False, "working", "working", id="restored-reads-working"),
+    pytest.param("idle", "none", "sidecar_restarted", False, "working", "working", id="restart-reads-working"),
+    pytest.param("working", "none", "sidecar_restarted", False, "idle", "idle", id="restart-reads-idle"),
+    # Must stay as before: no screen read.
+    pytest.param("working", "full", None, False, None, "working", id="no-read-working"),
+    pytest.param("idle", "none", None, False, None, "no_input_state", id="no-read-restored"),
+    # Must stay held: hooks that never reach the sidecar can't confirm the send.
+    pytest.param("idle", "telemetry", "no_hooks", False, "idle", "no_input_state", id="no-hooks-idle"),
+    pytest.param("working", "telemetry", "no_hooks", False, "working", "no_input_state", id="no-hooks-working"),
+    *(pytest.param("idle", level, cause, False, "idle", "no_input_state", id=f"{cause}-{level}")
+      for cause in ("trust_declined", "managed_hooks_only", "all_hooks_off", "agent_view_disabled")
+      for level in ("agent_list", "none")),
+    # Must stay held: an open ask, a dialog, a wait for Resume, a start, a limit, and a stop under way.
+    pytest.param("working", "full", None, True, "idle", "needs_you", id="open-ask"),
+    pytest.param("idle", "none", "sidecar_restarted", True, "working", "needs_you", id="open-ask-after-restart"),
+    pytest.param("waiting_on_trust", "none", None, False, "idle", "needs_you", id="trust-prompt"),
+    pytest.param("stopped", "full", None, False, "idle", "stopped", id="stopped"),
+    pytest.param("failed", "full", None, False, "idle", "stopped", id="failed"),
+    pytest.param("starting", "none", None, False, "idle", "no_input_state", id="starting"),
+    pytest.param("limit_reached", "full", None, False, "idle", "no_input_state", id="limit"),
+    pytest.param("stopping", "full", None, False, "idle", "no_input_state", id="stopping"),
+])
+def test_a_codex_tabs_screen_decides_its_turn_while_a_prompt_hook_can_confirm_the_send(
+    *, state, level, cause, blocking, screen, expected,
+):
+    projection = _projection(state=state, watch_level=level, blocking=blocking, harness="codex_tab", watch_cause=cause)
+    assert tray.writer_answer(projection=projection, terminal_running=True, screen=screen) == expected
+
+
+def test_only_a_codex_tabs_screen_decides_and_only_an_idle_or_working_row_whose_hooks_can_confirm():
+    """Both ways over every row. A Claude Code row answers as every row answered before a Codex tab's screen
+    decided its turn, since ``writer_answer`` read no harness then. A Codex tab answers as that row, except a row
+    that reads idle or working, waits on no ask, and has full watch or a restore's or a sidecar restart's cause:
+    that one answers its screen."""
+    taken = 0
+    for state, level, cause, blocking, screen, terminal in product(
+        get_args(SessionState), get_args(WatchLevel), (None, *get_args(WatchCause)), (False, True),
+        (None, "idle", "working"), (True, False),
+    ):
+        before, codex = (
+            tray.writer_answer(
+                projection=_projection(state=state, watch_level=level, blocking=blocking, harness=harness,
+                                       watch_cause=cause),
+                terminal_running=terminal, screen=screen,
+            )
+            for harness in ("claude_code", "codex_tab")
+        )
+        takes_screen = (
+            screen is not None and not blocking and tray.STATE_ANSWERS[state] in ("idle", "working")
+            and (level == "full" or cause in (None, "sidecar_restarted"))
+        )
+        assert codex == (screen if takes_screen else before), (state, level, cause, blocking, screen, terminal)
+        taken += codex != before
+    # The read changes cells both ways: a stuck working row reads idle, and an idle or held row reads working.
+    assert taken > 0
+
+
+_CODEX_CONVERSATION = "01a23649-2cef-75f0-9efd-87639cef119f"
+
+
+def _codex_capability(*, db_uri: str, seq: int):
+    from cowork.capability_tokens import CapabilityRecord, SessionScope
+
+    scope = SessionScope(db_uri=db_uri, user_id=OWNER, project_id="alpha", work_item_id="wi_12",
+                         harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
+    return CapabilityRecord(purpose="hooks", session_id=WRITER, scope=scope)
+
+
+def _codex_hook(*, capability, **fields) -> bool:
+    """Store one Codex hook of the writer's conversation as the hook socket does; whether it stored a new one."""
+    from cowork.factory.codex_hook_adapter import store_hook
+    from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
+    from cowork.factory.hooks import ReceivedHook
+
+    payload = CODEX_HOOK_INPUT.validate_python({"session_id": _CODEX_CONVERSATION, **fields})
+    return store_hook(hook=ReceivedHook(capability=capability, payload=payload, received_at=datetime.now(UTC)))
+
+
+def _writer_row(*, factory_home) -> SessionProjection:
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        return SessionProjection.model_validate(session.get(FactorySessionRow, WRITER).projection)
+
+
+def test_a_codex_tab_left_working_by_a_failed_turn_takes_a_send_its_screen_reads_idle(
+    factory_home, library_api, page,
+):
+    """Codex fires no Stop after a failed turn, so the row stays working while Codex waits for input. The send's
+    screen read decides the turn, and a read of another session's tab doesn't. The idle read ends no turn: a Codex
+    tab has no drained turn or orphan for ``tray_phantoms`` to end."""
+    uri = factory_home.db_uri
+    capability = _codex_capability(db_uri=uri, seq=ready_writer(db_uri=uri, harness="codex_tab"))
+    request = {"turn_id": "codex-turn", "request_id": "request", "attempt_number": 1, "thread_id": _CODEX_CONVERSATION,
+               "kind": "sampling"}
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-turn", prompt="Fix it")
+    assert _codex_hook(capability=capability, hook_event_name="PreModelRequest", **request)
+    assert _codex_hook(capability=capability, hook_event_name="PostModelRequest", **request, status="failed",
+                       error="stream disconnected before completion")
+    row = _writer_row(factory_home=factory_home)
+    assert (row.state, row.line_code, row.watch_level) == ("working", "model_request_failed", "full")
+    answers = []
+    for screen_turn, screen_session in (("idle", "someone-else"), ("idle", WRITER), ("working", WRITER)):
+        note = add_note(client=library_api, page_id=page)
+        answer = send(client=library_api, page_id=page, notes=[note], screen_turn=screen_turn,
+                      screen_session=screen_session).json()
+        answers.append((answer["delivered"], answer["writer_state"]))
+    assert answers == [("to_type", "working"), ("to_type", "idle"), ("to_type", "working")]
+    with read_transaction(db_uri=uri) as session:
+        ends = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == WRITER, FactoryEventRow.kind == "turn.ended",
+        )).all()
+    assert ends == []
+
+
+@pytest.mark.parametrize(("screen_turn", "delivered", "writer_state"), [
+    ("idle", "to_type", "idle"), ("working", "to_type", "working"), (None, "queued", None),
+])
+def test_a_restored_codex_tab_releases_a_queued_send_by_its_screen(
+    factory_home, library_api, page, screen_turn, delivered, writer_state,
+):
+    """A tab ``codex resume`` restored reads idle at watch level ``none``, with no hook until the user's first
+    prompt, so a send to it waits queued. Desktop main's release check reads the tab's screen, which decides."""
+    ready_writer(db_uri=factory_home.db_uri, harness="codex_tab")
+    set_state(db_uri=factory_home.db_uri, state="idle", watch_level="none")
+    held = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)]).json()
+    assert (held["delivered"], held["reason"]) == ("queued", "no_input_state")
+    answer = release(client=library_api, send_id=held["send_id"], screen_turn=screen_turn).json()
+    assert (answer["delivered"], answer["writer_state"]) == (delivered, writer_state)
+
+
+def _recorded_codex_writer(*, db_uri: str) -> int:
+    """Launch a Codex tab writer with its start's picks, so it has a session record, with its tab and an idle row
+    at full watch; the launch's seq."""
+    from cowork.factory.event_stream import append_event
+    from cowork.factory.events import HarnessPick, SessionLaunching, SessionLaunchingData
+    from cowork.factory.records import launch_pick
+
+    seq = append_event(db_uri=db_uri, event=SessionLaunching(
+        user_id=OWNER, project_id="alpha", work_item_id="wi_12", session_id=WRITER, harness="codex_tab",
+        source="launcher", data=SessionLaunchingData(
+            name=WRITER_NAME, mode="manual", flow_agent="build", started_by="user",
+            launch=launch_pick(launched=HarnessPick(harness="codex_tab", mode="manual")),
+        ),
+    )).row.seq
+    spawn(db_uri=db_uri, expected_seq=seq)
+    set_state(db_uri=db_uri, state="idle")
+    return seq
+
+
+def test_a_message_typed_into_a_running_codex_turn_is_read_in_that_turn(factory_home, library_api, page):
+    """Codex runs a message entered while a turn runs in that turn, and fires UserPromptSubmit for it under the
+    running turn's id. The relay marks each invocation, so that prompt stores as a hook of its own while a retry
+    of it doesn't, and it reads the send it holds. It keeps the running turn's index: the row's turn, the turn's
+    clock and the conversation's turn count stay as the first prompt left them, and the turn's Stop answers the
+    send."""
+    from cowork.factory.models import FactoryClaudeHookState, MeasurementClock
+    from cowork.factory.records import read_conversations
+    from cowork.factory.tray_message import prompt_digest
+    from cowork.factory.tray_turns import LaunchTurns, typing_reads
+
+    uri = factory_home.db_uri
+    seq = _recorded_codex_writer(db_uri=uri)
+    capability = _codex_capability(db_uri=uri, seq=seq)
+    start = datetime.now(UTC)
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-turn",
+                       prompt="Fix the drift.", started_at=start.isoformat())
+    running = _writer_row(factory_home=factory_home)
+    assert (running.state, running.turn_index) == ("working", 1)
+    sent = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)],
+                screen_turn="working").json()
+    assert (sent["delivered"], sent["writer_state"]) == ("to_type", "working")
+    library_api.post(_delivery(send_id=sent["send_id"]), headers=MAIN, json=written()).raise_for_status()
+    assert _stored(factory_home=factory_home, send_id=sent["send_id"]).state == "next_step"
+    message = "".join(part["text"] for part in sent["parts"])
+    steer = {"hook_event_name": "UserPromptSubmit", "turn_id": "codex-turn", "prompt": message,
+             "started_at": (start + timedelta(seconds=5)).isoformat()}
+    assert _codex_hook(capability=capability, **steer)
+    # A retry of the same invocation carries the same mark.
+    assert not _codex_hook(capability=capability, **steer)
+
+    read = _stored(factory_home=factory_home, send_id=sent["send_id"])
+    assert (read.state, read.reading_turn_index, read.reading_prompt_id) == ("read", 1, "codex-turn")
+    steered = _writer_row(factory_home=factory_home)
+    assert (steered.state, steered.turn_index, steered.state_since) == ("working", 1, running.state_since)
+    with read_transaction(db_uri=uri) as session:
+        starts = session.exec(select(FactoryEventRow.data).where(
+            FactoryEventRow.session_id == WRITER, FactoryEventRow.kind == "turn.started",
+        ).order_by(FactoryEventRow.seq)).all()
+        launch_row = session.get(FactoryEventRow, seq)
+        turns = LaunchTurns(session=session, launch=launch_row)
+        placed = (turns.is_open(turn_index=1), turns.place(turn_index=1).queued, turns.is_open(turn_index=2))
+        reads = typing_reads(session=session, launch=launch_row)
+        clocks = session.exec(select(MeasurementClock.turn_index).where(MeasurementClock.session_id == WRITER)).all()
+        hook_turn = session.get(FactoryClaudeHookState, WRITER).turn_index
+    assert [data["turn_index"] for data in starts] == [1, 1]
+    assert placed == (True, False, False)
+    # Desktop main confirms the typed send by its digest among the tab's latest prompts.
+    assert [(prompt.digest, prompt.queued) for prompt in reads.recent_prompts] == [
+        (prompt_digest(text=message), False), (prompt_digest(text="Fix the drift."), False),
+    ]
+    assert (clocks, hook_turn) == ([1], 1)
+    assert [conversation.turns for conversation in read_conversations(db_uri=uri, session_id=WRITER)] == [1]
+
+    assert _codex_hook(capability=capability, hook_event_name="Stop", turn_id="codex-turn",
+                       last_assistant_message="The poll runs hourly now.",
+                       started_at=(start + timedelta(seconds=9)).isoformat())
+    answered = _stored(factory_home=factory_home, send_id=sent["send_id"])
+    assert (answered.state, answered.reply) == ("answered", "The poll runs hourly now.")
+    ended = _writer_row(factory_home=factory_home)
+    assert (ended.state, ended.turn_index) == ("idle", 1)
+    # The next prompt opens the next turn.
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-next",
+                       prompt="Add a test.", started_at=(start + timedelta(seconds=12)).isoformat())
+    assert _writer_row(factory_home=factory_home).turn_index == 2
+    assert [conversation.turns for conversation in read_conversations(db_uri=uri, session_id=WRITER)] == [2]
+
+
+def test_a_message_typed_into_a_running_codex_turn_reads_at_its_own_prompt(factory_home, library_api, page):
+    """A Codex turn that took a message while it ran holds two prompts under one index and one id. The send's
+    reading prompt, which places its take-back and its put-back turn end, is the prompt that names the send, not the
+    turn's first prompt."""
+    from cowork.factory.tray_joins import reading_prompt
+
+    uri = factory_home.db_uri
+    seq = _recorded_codex_writer(db_uri=uri)
+    capability = _codex_capability(db_uri=uri, seq=seq)
+    start = datetime.now(UTC)
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-turn",
+                       prompt="Fix the drift.", started_at=start.isoformat())
+    sent = send(client=library_api, page_id=page, notes=[add_note(client=library_api, page_id=page)],
+                screen_turn="working").json()
+    library_api.post(_delivery(send_id=sent["send_id"]), headers=MAIN, json=written()).raise_for_status()
+    message = "".join(part["text"] for part in sent["parts"])
+    assert _codex_hook(capability=capability, hook_event_name="UserPromptSubmit", turn_id="codex-turn",
+                       prompt=message, started_at=(start + timedelta(seconds=5)).isoformat())
+
+    with read_transaction(db_uri=uri) as session:
+        starts = session.exec(select(FactoryEventRow.seq).where(
+            FactoryEventRow.session_id == WRITER, FactoryEventRow.kind == "turn.started",
+        ).order_by(FactoryEventRow.seq)).all()
+        stored = session.get(LibraryTraySendRow, sent["send_id"])
+        reading = reading_prompt(session=session, send=stored)
+    assert (stored.state, stored.reading_turn_index) == ("read", 1)
+    assert len(starts) == 2
+    assert reading is not None and reading.place.seq == starts[1]
 
 
 def test_a_writers_row_in_another_project_is_not_its_state(*, factory_home, library_api, page, writer):
@@ -1394,7 +1652,7 @@ def test_the_notes_list_names_the_writer_and_the_pages_latest_return(*, factory_
     assert (listed()["writer"], listed()["returned"]) == (None, None)
     ready_writer(db_uri=factory_home.db_uri, state="needs_you")
     assert listed()["writer"] == {"session_id": WRITER, "agent_name": WRITER_NAME, "harness": "claude_code",
-                                  "state": "needs_you"}
+                                  "state": "needs_you", "closed_item_reopen": False}
 
     note = add_note(client=library_api, page_id=page)
     held = send(client=library_api, page_id=page, notes=[note]).json()
@@ -1464,7 +1722,8 @@ def test_the_notes_list_names_the_send_that_came_back_last_not_the_one_made_last
 def test_the_notes_list_names_the_writers_harness(*, factory_home, library_api, page, harness):
     launch(db_uri=factory_home.db_uri, harness=harness)
     writer = library_api.get(FACTORY_TRAY_NOTES_PATH, params={"page_id": page}).json()["writer"]
-    assert writer == {"session_id": WRITER, "agent_name": WRITER_NAME, "harness": harness, "state": "starting"}
+    assert writer == {"session_id": WRITER, "agent_name": WRITER_NAME, "harness": harness, "state": "starting",
+                      "closed_item_reopen": False}
 
 
 def test_a_writer_in_another_project_is_no_writer_in_the_notes_list(*, factory_home, library_api, page):

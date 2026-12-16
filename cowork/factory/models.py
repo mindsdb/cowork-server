@@ -122,6 +122,16 @@ class FactoryProjectExtraFolders(FactoryModel, table=True):
     updated_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
 
 
+class FactoryProjectSharedContext(FactoryModel, table=True):
+    """Whether the Project's agents may read its pages and each other's notes and findings. A Project with no row
+    hasn't turned it on (``cowork.factory.shared_context``)."""
+
+    __tablename__ = "factory_project_shared_contexts"
+
+    project_id: UUID = Field(primary_key=True)
+    enabled: bool
+
+
 class FactoryLineageCommit(FactoryModel, table=True):
     """One row per start that moved either lineage: the checkout's commit and
     the head each lineage reached. A build that finds a factory revision it

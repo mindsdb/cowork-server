@@ -816,13 +816,18 @@ def observe_tray_turns(
 
 
 def _reading_prompt(*, session: Session, send: LibraryTraySendRow) -> FactoryEventRow | None:
-    """The ``turn.started`` of the prompt that holds the send's whole message."""
-    return session.exec(select(FactoryEventRow).where(
+    """The ``turn.started`` of the prompt that holds the send's whole message: the first prompt of the send's
+    reading turn that names the send, else that turn's first prompt. A Codex tab runs a message entered while a turn
+    runs in that turn, so one turn can hold several prompts (``codex_hook_adapter``), and the one that names the send
+    places its take-back and its put-back turn end."""
+    prompts = session.exec(select(FactoryEventRow).where(
         FactoryEventRow.session_id == send.session_id, FactoryEventRow.user_id == send.owner_user_id,
         FactoryEventRow.project_id == send.project_id, FactoryEventRow.kind == "turn.started",
         FactoryEventRow.source == "hook",
         col(FactoryEventRow.data)["turn_index"].as_integer() == send.reading_turn_index,
-    ).order_by(col(FactoryEventRow.seq)).limit(1)).first()
+    ).order_by(col(FactoryEventRow.seq))).all()
+    named = (row for row in prompts if send.send_id in str(row.data.get("prompt") or ""))
+    return next(named, prompts[0] if prompts else None)
 
 
 class ReadingPrompt(NamedTuple):
