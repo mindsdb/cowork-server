@@ -2069,11 +2069,14 @@ class ResponsesHandler:
         payload = served_models_payload((("planning", model, served),), await self._router_ids())
         return [] if payload is None else [served_models_event(payload, **fields)]
 
-    async def _router_ids(self) -> frozenset[str]:
-        """The router ids (`auto`) whose replies get a served-model label (ENG-5543)."""
+    async def _router_ids(self, *, bound_scope: bool = False) -> frozenset[str]:
+        """The router ids (`auto`) whose replies get a served-model label (ENG-5543).
+
+        ``bound_scope`` reads the scope the remote producer binds, so its turn snapshot answers.
+        """
         try:
             # A thread: outside a turn's snapshot this reads the database.
-            settings = await asyncio.to_thread(get_user_settings, self.scope)
+            settings = await asyncio.to_thread(get_user_settings, None if bound_scope else self.scope)
             return settings._minds_router_ids()
         except Exception:
             logger.info("Could not read the router ids; no served-model label", exc_info=True)
@@ -4169,7 +4172,7 @@ class ResponsesHandler:
             first = True
             completed_frame: str | None = None
             async for sse in format_responses_stream(
-                replies_as_stream_events(), model or "", event_sink, routers=await self._router_ids(),
+                replies_as_stream_events(), model or "", event_sink, routers=await self._router_ids(bound_scope=True),
             ):
                 event_type = self._sse_event_type(sse)
                 if first_take is not None and first_take_clears(event_type, sse):
