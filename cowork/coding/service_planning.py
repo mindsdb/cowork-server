@@ -69,8 +69,8 @@ class CodingPlanningOperations:
                         db_uri=self.factory_db_uri, tasks=[session],
                     )[0].factory_owned
                     if factory_owned and not build_turn_allowed(db_uri=self.factory_db_uri, session_id=session_id):
-                        raise StateConflict("This agent builds once its plan has the go. Approve its plan in the Inbox, "
-                                            "and Cowork starts the build itself once the go is sent")
+                        raise StateConflict("This agent builds once its plan is approved. Approve its plan in the Inbox, "
+                                            "and Cowork starts the build itself")
                 target = session.model_copy(update={"task_mode": request.task_mode})
                 intent = self._validated_command_intent(target, request.prompt, request.attachments)
                 if intent.runs_immediately or intent.is_compaction:

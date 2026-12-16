@@ -43,6 +43,7 @@ from cowork.common.paths import (
     dir_rmtree,
     dir_scandir,
     dir_unlink,
+    is_staged_copy,
     opened_subdir_nofollow,
     pinned_dir,
     read_bounded,
@@ -106,6 +107,10 @@ class SkillNotFoundError(ValueError):
 
 class SkillAlreadyExistsError(ValueError):
     """A create or rename conflicts with an existing skill identity."""
+
+
+class SkillDocumentInvalid(ValueError):
+    """The serialized skill would exceed the reader's limits or have invalid frontmatter."""
 
 
 class SkillImmutableError(PermissionError):
@@ -235,8 +240,12 @@ def builtin_fingerprint(skill_dir: Path) -> str | None:
 
 
 def _is_skill_write_temp(name: str) -> bool:
-    """A temp file a skill write leaves beside SKILL.md if it is interrupted."""
-    return name.startswith(f".{SKILL_FILE}.") and name.endswith((".tmp", ".restore"))
+    """A temp file a skill write leaves beside SKILL.md if it is interrupted:
+    a builtin's update stages its copy through ``dir_atomic_write``
+    (``is_staged_copy``), and the other writes beside it."""
+    return is_staged_copy(name, of=SKILL_FILE) or (
+        name.startswith(f".{SKILL_FILE}.") and name.endswith((".tmp", ".restore"))
+    )
 
 
 #: The metadata keys the store's own writes stamp into a skill (``create_skill``, ``update_skill``, ``_write``):
@@ -1223,15 +1232,15 @@ class SkillService:
             return False
 
     def is_shipped_copy(self, *, slug: str) -> bool:
-        """Whether the store's copy of the Factory built-in ``slug`` still says what Cowork shipped, so a Factory
-        agent runs the packaged built-in in its place. ``is_packaged_skill`` keeps its narrower sharing rule.
+        """Whether the store's copy of a packaged skill still says what Cowork shipped, so a Factory
+        agent runs the packaged built-in in its place. Sharing uses ``is_packaged_skill``.
 
         The copy's folder holds nothing a person added (``_seeded_copy_document``), and its ``SKILL.md`` is a
         shipped version's exact bytes, or a shipped version's skill, the current package's included, once the
         store's own bookkeeping (``STORE_BOOKKEEPING_KEYS``) is left out (``shipped_skill_fingerprint``), since a
         switch or a Projects pick rewrites the whole file. False for a copy that is missing or a link. Raises
         ``OSError`` when the copy or the package can't be read."""
-        if slug not in FACTORY_SKILL_SLUGS:
+        if slug not in self.packaged_builtin_slugs:
             return False
         try:
             with opened_subdir_nofollow(self.root, self._skill_entry(slug).name) as folder:
@@ -2746,6 +2755,9 @@ class SkillService:
     ) -> None:
         self._ensure_root()
         skill.metadata[META_UPDATED_AT] = datetime.now(UTC).isoformat()
+        document = dump_skill(skill)
+        if parse_skill_text(document, skill.name) is None:
+            raise SkillDocumentInvalid("Skill frontmatter is invalid or too long. Shorten the description or metadata.")
         skill_dir = self._skill_dir(directory_slug or skill.name)
         skill_dir.mkdir(parents=True, exist_ok=not create)
         target = skill_dir / SKILL_FILE
@@ -2758,7 +2770,7 @@ class SkillService:
         tmp = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(dump_skill(skill))
+                handle.write(document)
             self._replace_direct_child(skill_dir, tmp.name, target.name)
         except Exception:
             self._unlink_direct_child(skill_dir, tmp.name, ignore_errors=True)

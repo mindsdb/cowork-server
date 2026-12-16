@@ -2,7 +2,9 @@
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
 below, which the same module captured in an export of c65d15d95, the factory-m0 commit this branch merged in last.
 Its hand-off lines also name `resume_card_write`, and its Review launches include the approval for GitHub thread actions.
-The test reads Review's sign-off stop in the head's words (both_ways_frame.with_head_sign_off_stop).
+The test reads Review's sign-off stop in the head's words (both_ways_frame.with_head_sign_off_stop), and each
+frame's two mentions of the work item note's append, which the sidecar serves since the base
+(both_ways_frame.with_head_note_append). Start work's frame names no append, so it keeps the base's words there.
 
 The fixture predates repository facts, so each base launch first gains their memory line and instruction
 (``_with_repository_facts``), and each Review launch gains its provisional findings line and typed findings hand-off
@@ -36,7 +38,7 @@ from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
-from tests.factory.both_ways_frame import with_head_sign_off_stop
+from tests.factory.both_ways_frame import with_head_names, with_head_note_append, with_head_sign_off_stop
 from tests.factory.test_standards_both_ways import with_review_findings
 from tests.factory.test_start_box import START
 
@@ -44,9 +46,9 @@ api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-BASE = ExtraFolderRuns.model_validate_json(with_head_sign_off_stop(
+BASE = ExtraFolderRuns.model_validate_json(with_head_names(with_head_sign_off_stop(
     (Path(__file__).parent / "fixtures" / "extra_folders_engine_c65d15d95.json").read_text(encoding="utf-8"),
-))
+)))
 
 
 #: The memory proposal instruction as the base launched it, before repository facts joined it.
@@ -68,6 +70,16 @@ def _with_repository_facts(launch: EngineLaunch) -> EngineLaunch:
     return launch.model_copy(update={
         "developer_instructions": added(launch.developer_instructions),
         "thread_params": {**launch.thread_params, "developerInstructions": added(thread)},
+    })
+
+
+def _with_head_note_append(launch: EngineLaunch) -> EngineLaunch:
+    """``launch`` with the head's mentions of the note's append, in its config's instructions and in its thread's."""
+    thread = launch.thread_params["developerInstructions"]
+    return launch.model_copy(update={
+        "developer_instructions": with_head_note_append(launch.developer_instructions, agent=launch.agent),
+        "thread_params": {**launch.thread_params,
+                          "developerInstructions": with_head_note_append(thread, agent=launch.agent)},
     })
 
 
@@ -93,10 +105,12 @@ def _with_draft_pr_hand_off(launch: EngineLaunch) -> EngineLaunch:
 
 
 def _base(mode: PermissionMode) -> EngineLaunches:
-    """The base launches with repository facts, the draft PR hand-off and Review's findings instructions."""
+    """The base launches with the note's append, repository facts, the draft PR hand-off and Review's findings
+    instructions."""
     run, = (run for run in BASE.runs if run.project_mode == mode)
     return run.model_copy(update={"launches": [
-        _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(launch))) for launch in run.launches
+        _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(_with_head_note_append(launch))))
+        for launch in run.launches
     ]})
 
 

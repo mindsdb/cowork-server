@@ -62,8 +62,11 @@ CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_upda
 #: The tools a later ticket gave a Claude Code agent after the base commit, by chat. The bridge gives none of them, and
 #: the test below that lists each tool in a fresh interpreter holds their text to the registry.
 ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
-    # ENG-4780: the coordinator proposes a change to a work item's card.
-    "claude_code_coordinator": ("work_item_propose",),
+    # Every work item's agent and the coordinator append to a work item's note.
+    **{chat: ("work_item_note_append",) for chat in CLAUDE_CODE_CHATS},
+    # The coordinator proposes a change to a work item's card. The coordinator also stores its suggestion
+    # for a work item or a to-do.
+    "claude_code_coordinator": ("work_item_propose", "work_item_note_append", "work_item_suggest"),
 }
 #: The Anton chats with a launch that stays open, each with its Claude Code twin.
 LIVE_TWINS = {chat: twin for chat, twin in TWINS.items() if chat != "anton_ended"}
@@ -184,7 +187,7 @@ def test_an_anton_chat_lists_its_twins_tools_but_the_ones_other_harnesses_get(ru
     anton, claude_code = _chat(run, chat), _chat(run, twin)
 
     assert anton.tools == sorted(set(claude_code.tools) - OTHER_HARNESSES_ONLY)
-    assert {"library_read", "library_write", "memory_read", "resume_card_write"} <= set(anton.tools)
+    assert {"library_read", "library_write", "memory_read", "resume_card_write", "work_item_note_append"} <= set(anton.tools)
     assert "permission_request" not in anton.tools
     mcp = {definition["name"]: definition for definition in claude_code.definitions}
     for definition in anton.definitions:

@@ -63,6 +63,7 @@ from cowork.factory.events import (
     PromptSpan,
     SendRecordChanged,
     SendRecordChangedData,
+    SessionLaunchingData,
     TurnEnded,
     TurnStarted,
 )
@@ -71,6 +72,7 @@ from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import FactoryEventRow, FactorySendRecordRow, FactorySessionRow, MailMessage
 from cowork.factory.notifier import notifier_for
 from cowork.factory.send_record_contracts import (
+    COORDINATOR_LINE_BOXES,
     SEND_RECORD_AFTER_STATES,
     SEND_RECORD_RETRY_STATES,
     QueuedSends,
@@ -81,7 +83,9 @@ from cowork.factory.send_record_contracts import (
     SendRecordRow,
     SendRecordWrite,
 )
-from cowork.factory.session_launches import agent_names, last_launch_state_in_transaction
+from cowork.factory.session_launches import (
+    active_agent_launch_in_transaction, agent_names, last_launch_state_in_transaction,
+)
 from cowork.factory.session_state import held_mail_ids
 from cowork.factory.sign_off_line import claim_typed_line
 from cowork.factory.tray import (
@@ -113,12 +117,16 @@ from cowork.factory.tray_turns import (
     launch_of,
     typing_reads,
 )
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, ItemType
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The harnesses whose hosted tab a text send types into.
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
 #: The boxes whose text is a fixed line that desktop main supplies, which no box takes back once it closed unsent.
-_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery")
+_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery", *COORDINATOR_LINE_BOXES)
+#: The item each coordinator line names: the Start box's new work item, or Capture's new to-do.
+_LINE_ITEM_TYPES: dict[str, ItemType] = {"coordinator_prepare": "work_item", "coordinator_suggest": "todo"}
 
 
 class SendRecordError(Exception):
@@ -225,6 +233,31 @@ def _acknowledge_written_mail(*, session: Session, record: FactorySendRecordRow)
     refresh_mail(session=session, session_id=record.session_id, user_id=record.owner_user_id, project_id=record.project_id)
 
 
+def _check_coordinator_line(*, session: Session, owner: str, launch: FactoryEventRow, write: SendRecordWrite) -> None:
+    """Refuse a coordinator line (``COORDINATOR_LINE_BOXES``) for another tab than a coordinator's, with
+    ``invalid_argument``. Refuse with ``not_found`` a coordinator that isn't the project's current one, the session
+    of its newest open coordinator launch, so a coordinator a replacement took over from gets no line; and an item
+    that isn't an open one of the owner's in the coordinator's project, of the type the box names: a work item for
+    ``coordinator_prepare`` and a to-do for ``coordinator_suggest``. ``SendRecordWrite`` checked that the text is the
+    box's line for that id. Every write that sets a record's text runs it, so desktop main's release check drops a
+    queued line whose coordinator or item changed since it queued, such as a to-do a Start made a work item."""
+    assert write.work_item_id is not None
+    if SessionLaunchingData.model_validate(launch.data).flow_agent != "coordinator":
+        raise SendRecordError(code="invalid_argument")
+    current = active_agent_launch_in_transaction(
+        session=session, user_id=owner, project_id=launch.project_id, flow_agent="coordinator",
+    )
+    if current is None or current.session_id != write.session_id:
+        raise SendRecordError(code="not_found")
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=write.work_item_id)
+    except WorkItemNotFound:
+        raise SendRecordError(code="not_found") from None
+    if (item.project_id != launch.project_id or item.state in CLOSED_WORK_ITEM_STATES
+            or item.item_type != _LINE_ITEM_TYPES[write.box]):
+        raise SendRecordError(code="not_found")
+
+
 def write_send_record(
     *, db_uri: str, owner_user_id: str, record_id: str, write: SendRecordWrite,
 ) -> SendRecordAnswer:
@@ -265,7 +298,9 @@ def write_send_record(
     owner's account, and a write other than ``queued`` on a record that
     doesn't exist, are ``not_found``; a session whose harness types no text
     is ``harness_not_supported``; and a write that names another session or
-    box than the record's is ``invalid_argument``. A write that moves a
+    box than the record's is ``invalid_argument``. Each ``queued`` write of a
+    coordinator line checks its coordinator and its item again
+    (``_check_coordinator_line``). A write that moves a
     record it doesn't create stores a change event for each move."""
     redirect_at: datetime | None = None
     changes: list[SendRecordChanged] = []
@@ -328,6 +363,9 @@ def write_send_record(
             _acknowledge_written_mail(session=session, record=record)
         elif write.state == "queued":
             assert write.text is not None
+            if write.box in COORDINATOR_LINE_BOXES:
+                # The create, a release check and a Retry each set the text, so each checks the line's item again.
+                _check_coordinator_line(session=session, owner=owner_user_id, launch=launch, write=write)
             record.text = write.text
             record.launch_seq = launch.seq
             answer = launch_writer_answer(session=session, launch=launch, active=active, screen=write.screen)
@@ -564,7 +602,8 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
     A ``queued`` record whose text a prompt already took as typed
     (``typed_at``) was typed, though its ``written`` write never landed:
     the read first moves it to ``written`` at that prompt, with its text and
-    the digest of its text kept, and reads it at that prompt. The read then
+    the digest of its text kept, and reads it at that prompt, except a fixed
+    line, which stays ``written`` and writes no event. The read then
     lists the ``queued`` tray sends with their notes, the other ``queued``
     records with their text, and the records that closed ``tab_gone`` or
     ``removed`` with their text, whose words no box took back yet."""
@@ -588,8 +627,10 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
                 recovered_mail = True
             else:
                 _type(record=typed, at=typed.typed_at)
-                _read(record=typed, at=typed.typed_at)
-                changes.append(record_changed(record=typed, source="window"))
+                # A fixed line's prompt marks it, and it never reads.
+                if typed.box not in _FIXED_LINE_BOXES:
+                    _read(record=typed, at=typed.typed_at)
+                    changes.append(record_changed(record=typed, source="window"))
             session.add(typed)
         session.flush()
         for change in changes:

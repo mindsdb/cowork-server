@@ -1,9 +1,10 @@
 """Record the window's Start clicks on sidecar proposals, and open those proposals.
 
-The Start box creates a work item and starts its first agent in one write. The
-coordinator's start card opens and starts the project's coordinator the same
-way. A coordinator's ``session_propose`` opens a proposal the user answers
-with Start or Not now on its card.
+The Start box creates a work item and opens its first agent's proposal in one write. While the project's coordinator
+prepares the new work (``FactoryStartRequest.coordinator_prepares``), the proposal waits for the user's Start on its
+card; otherwise the same write records the click as the go. The coordinator's start card opens and starts the
+project's coordinator the same way. A coordinator's ``session_propose`` opens a proposal the user answers with Start or
+Not now on its card.
 """
 
 import hashlib
@@ -12,7 +13,7 @@ from typing import Annotated, Literal, Self, get_args
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 from sqlalchemy import func
 from sqlmodel import Session, col, select
 
@@ -27,6 +28,7 @@ from cowork.factory.contract import (
     FIRST_AGENTS,
     HOSTED_HARNESSES,
     LIBRARY_MAX_BODY_BYTES,
+    NO_COORDINATOR,
     ClaudeStartEffort,
     CodexEffort,
     ModelId,
@@ -34,6 +36,7 @@ from cowork.factory.contract import (
     supports_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project, coordinator_start_line, project_coordinator_launch
+from cowork.factory.coordinator_suggestions import suggested_recommendation
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import (
     FactoryFirstStart, FactoryLaunchOpening, FactoryStartPick, displayed_pick, first_agent, first_proposal,
@@ -125,6 +128,20 @@ class FactoryStartRequest(BaseModel):
     #: The mode the Start box's Mode pill picked. None keeps the kind's own mode. Only the window sends it: the
     #: route takes the window proof, so an agent's call can't turn Auto on.
     mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: True while the project's coordinator takes the prepare line the window types after this Start: the Start then
+    #: creates the Draft and opens Plan's card with no go, and the user's Start on that card starts it.
+    #: False records the click as the go and starts the agent at once. The window decides it from the coordinator's
+    #: state; the sidecar refuses true for a project with no coordinator session at all (``NO_COORDINATOR``), and
+    #: reads it as false where the first agent isn't Plan (``waits_for_the_coordinator``). Left out at its
+    #: default, so a retry from an older window still hashes to its stored digest.
+    coordinator_prepares: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+
+    @property
+    def waits_for_the_coordinator(self) -> bool:
+        """Whether this Start leaves its first agent's card waiting for the user's Start while the coordinator
+        prepares the work item. Only Plan's card waits: PR review's and Fix my PR's Review start on the box's
+        click, as their Start always records it as the go, whatever the window sends."""
+        return self.coordinator_prepares and first_agent(self.work_kind) == "start_work"
 
     @field_validator("opening")
     @classmethod
@@ -413,7 +430,8 @@ def _coordinator_proposal_refused(*, session: Session, row: AskRow, proposal: Pr
 
 
 def _record_click(
-    *, session: Session, row: AskRow, proposal: Proposal, pick: FactoryStartPick, memory_level: MemoryLevel | None,
+    *, session: Session, db_uri: str, row: AskRow, proposal: Proposal, pick: FactoryStartPick,
+    memory_level: MemoryLevel | None,
 ) -> Ask:
     # The proposal fixes which agent runs and its first prompt: the Start box's
     # or the start card's own text, or the line a coordinator's
@@ -457,10 +475,12 @@ def _record_click(
         raise AskError(status_code=409, body={"reason": "team_sources_unreadable"}) from error
     start_line = proposal.start_line
     item = _proposal_item(session=session, row=row)
-    if not coordinator and not by_coordinator and pick.harness != proposal.harness and item is not None:
-        # The Start box's line names its first agent's skills for the harness the box showed, and the box never
-        # lets the user edit it, so a click on another harness records the line for that harness.
-        start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
+    if not coordinator and not by_coordinator and item is not None:
+        if pick.harness != proposal.harness:
+            # The Start box's line names its first agent's skills for the harness the box showed, and the box never
+            # lets the user edit it, so a click on another harness records the line for that harness.
+            start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
+        _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item)
     try:
         # A coordinator runs on no work item, so its start has no mode to keep.
         return record_go_in_transaction(
@@ -475,13 +495,33 @@ def _record_click(
         raise AskError(status_code=422, body={"detail": "invalid_start_proposal"}) from None
 
 
+def _record_suggestion(*, session: Session, db_uri: str, row: AskRow, proposal: Proposal, item: WorkItem) -> None:
+    """Keep the coordinator's suggestion on the Start box's proposal as its ``recommended_*`` picks, read at the
+    click, so the launch records them as the proposer's (``launches._recommended``) beside the opening the box or the
+    card showed as ``prefill``. ``recommended_harness`` is the row's own, so a start on another harness never reads as
+    the suggestion taken. The opening was read for the proposal's kind, the kind the Start or the card's kind
+    change opened it on (``first_start.reopen_for_kind``). Each click sets them again, so a proposal with no
+    suggestion, or with "Suggest each agent's picks" off, records none."""
+    recommendation = suggested_recommendation(
+        session=session, db_uri=db_uri, item=item, opening_kind=proposal.work_kind,
+        opening=StartPrefill.model_validate(row.start_opening).prefill if row.start_opening is not None else None,
+    )
+    row.proposal = proposal.model_copy(update={
+        "recommended_harness": recommendation.harness if recommendation else None,
+        "recommended_model": recommendation.model if recommendation else None,
+        "recommended_effort": recommendation.effort if recommendation else None,
+        "recommended_ultracode": recommendation.ultracode if recommendation else None,
+    }).model_dump(mode="json")
+
+
 def _start_todo(
     *, session: Session, owner: str, request: FactoryStartRequest, draft: WorkItemCreate, pr: PrFixTarget | None,
     mode: WorkItemMode,
 ) -> WorkItem:
     """Make the request's Draft to-do the work item a new Start would create, keeping the to-do's title, and save
     the Start's text as the note's new version by the user, on the note version the Start box read, when the person
-    changed it (``save_note_text_in_transaction``).
+    changed it, or record their word on the text the box showed when it holds an outside edit
+    (``save_note_text_in_transaction``).
 
     Raises ``AskError``: 404 ``work_item_not_found``, 409 ``not_a_draft_todo``, and 409 with a code from
     ``work_item_contracts.TODO_NOTE_REFUSALS`` when the note can't be saved. Each rolls the whole Start back."""
@@ -500,7 +540,7 @@ def _start_todo(
     try:
         save_note_text_in_transaction(
             session=session, owner_user_id=owner, page_id=item.notes_page_id, markdown=request.text,
-            base_version=request.note_base_version,
+            base_version=request.note_base_version, save_id=str(request.request_id),
         )
     except LibraryError as error:
         raise AskError(status_code=409, body={"reason": error.code}) from None
@@ -533,6 +573,11 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
             if request.work_kind == PR_FIX and pr is None:
                 # A replay found a row that has gone again: check the PR as a first click does.
                 raise AskError(status_code=409, body={"reason": "start_request_conflict"})
+            if request.waits_for_the_coordinator and project_coordinator_launch(
+                session=session, owner=owner, project_id=str(request.project_id),
+            ) is None:
+                # No coordinator could prepare the work, so its card would wait on a line nobody reads.
+                raise AskError(status_code=409, body={"reason": NO_COORDINATOR})
             check_update_page(
                 session=session, owner_user_id=owner, project_id=str(request.project_id),
                 page_id=request.update_page_id, text=request.text,
@@ -555,17 +600,21 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                     session=session, owner_user_id=owner, work_item_id=item.id, patch=WorkItemPatch(mode=request.mode),
                 )
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
-            _record_click(
-                session=session, row=row, proposal=proposal, pick=request.pick, memory_level=request.memory_level,
-            )
+            if not request.waits_for_the_coordinator:
+                _record_click(
+                    session=session, db_uri=db_uri, row=row, proposal=proposal, pick=request.pick,
+                    memory_level=request.memory_level,
+                )
         else:
             if row.user_id != owner or row.start_request_digest != digest or row.work_item_id is None:
                 raise AskError(status_code=409, body={"reason": "start_request_conflict"})
             item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
-        # The create's last event is the click's first answer to the proposal. A replay answers that same
-        # seq, whatever a failed launch reopened or stored after it.
+        # The create's last event is the click's first answer to the proposal, or the proposal's first opening when
+        # its card waits for the user's Start. A replay answers that same seq, whatever the card's Start, a kind change
+        # or a failed launch reopened, answered or stored after it.
         last_seq = session.exec(select(func.min(FactoryEventRow.seq)).where(
-            FactoryEventRow.kind == "ask.answered", col(FactoryEventRow.data)["ask_id"].as_string() == ask_id,
+            FactoryEventRow.kind == ("ask.opened" if request.waits_for_the_coordinator else "ask.answered"),
+            col(FactoryEventRow.data)["ask_id"].as_string() == ask_id,
         )).one() or row.opened_seq
     notifier_for(db_uri=db_uri).publish()
     # A crash after commit can leave the note pending. Replays finish publication too.
@@ -575,7 +624,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
 
 
 def answer_first_proposal(
-    *, session: Session, row: AskRow, answer: FactoryProposalStart | FactoryProposalNotNow,
+    *, session: Session, db_uri: str, row: AskRow, answer: FactoryProposalStart | FactoryProposalNotNow,
 ) -> Ask:
     """Answer a sidecar proposal no hand-off opened: the Start box's, or a coordinator's ``session_propose``.
 
@@ -595,7 +644,8 @@ def answer_first_proposal(
         raise AskError(status_code=409, body={"reason": "ask_reopened"})
     if isinstance(answer, FactoryProposalStart):
         return _record_click(
-            session=session, row=row, proposal=proposal, pick=answer.pick, memory_level=answer.memory_level,
+            session=session, db_uri=db_uri, row=row, proposal=proposal, pick=answer.pick,
+            memory_level=answer.memory_level,
         )
     if row.state != "open" or row.sent_at is not None:
         raise AskError(status_code=409, body={"reason": "ask_closed"})
@@ -767,7 +817,8 @@ def start_coordinator(
                 withdraw_in_transaction(session=session, row=row, reason=COORDINATOR_RUNNING)
             else:
                 _record_click(
-                    session=session, row=row, proposal=proposal, pick=request.pick, memory_level=request.memory_level,
+                    session=session, db_uri=db_uri, row=row, proposal=proposal, pick=request.pick,
+                    memory_level=request.memory_level,
                 )
     notifier_for(db_uri=db_uri).publish()
     if running:

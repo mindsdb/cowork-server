@@ -16,6 +16,10 @@ from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES
 from cowork.factory.write_path import write_transaction
 
 
+#: The option value a writer's native Anton question uses to identify its plan approval across display languages.
+ANTON_PLAN_APPROVAL = "approve_plan"
+
+
 class EstimateInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 

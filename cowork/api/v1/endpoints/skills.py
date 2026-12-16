@@ -62,6 +62,7 @@ from cowork.services.skills import (
     FactorySkillUnavailable,
     SharedSkillsBusyError,
     SkillAlreadyExistsError,
+    SkillDocumentInvalid,
     SkillImmutableError,
     SkillNotFoundError,
     SkillOrigin,
@@ -646,6 +647,9 @@ def _create_skill(
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN, detail=str(e)
                 )
+            except SkillDocumentInvalid as e:
+                _release_new_skill_claim(access, claim, claim_token)
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)) from e
             except (FileExistsError, ValueError) as e:
                 _release_new_skill_claim(access, claim, claim_token)
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
@@ -986,6 +990,8 @@ def _update_skill(
             )
         except SkillAlreadyExistsError as e:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+        except SkillDocumentInvalid as e:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)) from e
         except PermissionError as e:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
         except ValueError as e:
@@ -1194,7 +1200,7 @@ def _adaptation_refusals() -> Iterator[None]:
         yield
     except AdaptationConflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
-    except ThinHeaderMissing as e:
+    except (ThinHeaderMissing, SkillDocumentInvalid) as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)) from e
     except SkillImmutableError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e)) from e

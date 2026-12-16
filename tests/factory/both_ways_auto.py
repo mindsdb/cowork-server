@@ -22,7 +22,7 @@ The openers, and what each cell runs through:
   Start, the click's and Auto's, goes through the branch route (``POST /work-items/{id}/branch``), since a first
   Build start makes its branch there. ``ended``: Start work's session ends with no hand-off (``session.ended``).
   ``ended_start``: Build's session ends the same way, and its ended card takes a Start, which opens Review's ask.
-  ``run_again``: Start work's ended card's Run again, by a click, opens Start work's ask again. ``send_back``: Start
+  ``run_again``: Plan's ended card's Run again, by a click, opens Plan's ask again. ``send_back``: Start
   work's draft sent back by a click. ``page_next``: the work item page's gate route opens Review's ask for Build.
   ``coordinator_proposal``: a coordinator on Claude · MindsHub calls ``propose_agent`` of Start work on a draft
   already in the cell's mode. ``reopened_start``: Review's ask opened again once the Start a click recorded failed
@@ -140,7 +140,7 @@ The cells set up their starting states the same way at both commits:
 - Cowork's restart is the ask broker's startup recovery (``AskBroker.recover``), which withdraws the open question,
   and the agent's retry is the same ``ask_user`` call again with ``retry``.
 
-The module imports only what the base it measures against has: the merge base, 3b51a4cf4, whose code already holds
+The module imports only what the base it measures against has: the merge base, c712f915c, whose code already holds
 Auto. test_auto_both_ways.py runs it at the head against the fixture ``fixture_name`` gives that commit, which the
 same module captured in a worktree of the commit with this module copied in. Run there as a test file with
 AUTO_BOTH_WAYS_CAPTURE naming the folder the fixture goes in and AUTO_BOTH_WAYS_COMMIT the full commit,
@@ -922,8 +922,8 @@ async def _ended(bench: Bench, cell: AutoCell) -> Opened:
 
 
 async def _ended_start(bench: Bench, cell: AutoCell) -> Opened:
-    """Build's ended card, whose Start opens Review's ask. Start work's card takes only a Rerun before its draft
-    was signed off."""
+    """Build's ended card, whose Start opens Review's ask. Plan's card takes only a Run again before its draft was
+    signed off."""
     build, ask_id = await _ended_card(bench, cell, kind="feature", flow_agent="build")
     return Opened(ask_id, build.item_id, _decision("start"))
 

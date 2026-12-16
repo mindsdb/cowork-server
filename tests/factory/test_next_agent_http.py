@@ -554,7 +554,7 @@ def _engine_go(db_uri, ask_id):
     with write_transaction(db_uri=db_uri) as db:
         launches.use_go_in_transaction(session=db, request=GoCheckRequest(
             ask_id=ask_id, session_id=session_id, telemetry="cowork", harness_version=None, harness="codex_engine",
-        ), memory_md="", extra_folders=[])
+        ), memory_md="", extra_folders=[], library_folders=[])
     return session_id
 
 

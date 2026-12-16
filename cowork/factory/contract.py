@@ -11,8 +11,9 @@ and page limits, the work item page's Start path and its refusal codes, the
 tray's routes and limits, the records routes with their refusals' statuses,
 their cleanup failure's detail and their marker, the store layout's folder
 names, the quarantine bucket's prefix, the variable that names the process's
-own bucket, and a change card's outcomes, refusals and ``card_changed`` are
-mirrored, under the same names, in cowork's ``src/shared/factory-contract.ts``.
+own bucket, the codes that refuse Start work's Sign off, and a change card's
+outcomes, refusals and ``card_changed`` are mirrored, under the same names, in
+cowork's ``src/shared/factory-contract.ts``.
 ``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
 Change both sides together. Desktop main shows the last stderr line that starts
 with ``SERVER_REFUSAL_PREFIX`` after a failed start (``serverStartRefusal`` in
@@ -20,12 +21,14 @@ cowork's ``src/main/update-logic.ts``), so the other lines here reach the dev
 without a mirror.
 """
 
+import os
 import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import PurePath
 from types import MappingProxyType
 from typing import Annotated, Literal, Self, get_args
+from uuid import UUID
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
@@ -56,12 +59,13 @@ SaveRefusal = Literal[
 #: with a status of its own: an image over ``LIBRARY_MAX_FILE_BYTES`` (413),
 #: bytes that are no PNG, JPEG, GIF or WebP (415), a link, a file in place of
 #: a folder, or a folder the sidecar may not write on the way to the
-#: project's ``images/`` (409), and a disk without room (507).
+#: project's ``images/`` (409), a project's own Library folder that isn't
+#: there, which Cowork never makes (409), and a disk without room (507).
 #: Mirrored in cowork's src/renderer/cowork/factory/library/pages.ts
 #: (``uploadPageImage``) and PageEditor.tsx (``IMAGES_FOLDER_REFUSALS``).
 PastedImageRefusal = Literal[
     "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
-    "disk_full",
+    "images_folder_missing", "disk_full",
 ]
 
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask
@@ -143,6 +147,9 @@ FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
 #: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
 PROJECT_SKILLS_OFF_HEADER = "X-Cowork-Project-Skills-Off"
 LAUNCH_SEQ_HEADER = "X-Cowork-Launch-Seq"
+
+#: A desktop that can read subsequent pages of a skill bundle sends this header with value 1.
+SKILL_PAGING_HEADER = "X-Cowork-Skill-Paging"
 #: Desktop sends the JSON exit receipt with a registration when it already observed that process exit.
 KNOWN_EXIT_HEADER = "X-Cowork-Known-Exit"
 
@@ -177,9 +184,144 @@ GUIDANCE_MAX_BYTES = 48_000
 #: The most UTF-8 bytes per Factory standard, mirrored in cowork's src/shared/factory-contract.ts.
 STANDARD_MAX_BYTES = 96_000
 
-#: Maximum direct entries across a project's page folders before its page watches stop.
+#: Maximum direct entries in one watched page folder before that folder's watch
+#: stops for the rest of the run. Every other folder stays watched.
 #: Mirrored in the desktop Library contract.
 LIBRARY_WATCH_ENTRY_LIMIT = 10_000
+
+#: Maximum Markdown files, at any depth, in a project's own Library folder. A
+#: folder that holds more is refused at Save, and a listing that finds more
+#: lists no new file. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something else: the
+#: direct entries of each folder the watcher watches.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_FOLDER_FILE_LIMIT = 10_000
+
+#: Maximum entries of any kind a walk of a project's own Library folder visits
+#: before it stops, so a folder that holds a large code tree can't hold up a
+#: Save or a start.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 200_000
+
+#: The limit a listing found a project's own Library folder over, which it
+#: keeps beside ``over_limit_at`` and ``ProjectLibraryFolder`` answers as
+#: ``over_limit``. A listing over either limit lists no new file.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderLimit = Literal[
+    # More than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files.
+    "markdown_files",
+    # More than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries of any kind, however few Markdown files.
+    "entries",
+]
+
+#: Why a project's Library folder was not saved, or not listed. A refusal
+#: leaves the project's Library as it was. A route answers each with 409 and
+#: ``{"error": <code>, ...}`` as its detail (cowork/factory/library_folder_routes.py).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderRefusal = Literal[
+    # The picked folder isn't there, isn't a folder or isn't an absolute path; or the saved folder is gone.
+    "library_folder_not_found",
+    # The picked folder is itself a link. A link among its parents, such as /tmp, is resolved.
+    "library_folder_link",
+    # The picked folder is Cowork's data folder, a folder inside it, or a folder that holds it.
+    "library_folder_data_folder",
+    # The picked folder is a folder a project's agents work in in place, a folder inside one, or a folder that
+    # holds one: the project's own folder, which its chats and agents may write, each folder it lists, and each
+    # checkout with no remote. A checkout with a remote is saved. The refusal names the project as
+    # ``project_name``.
+    "library_folder_project_folder",
+    # Another project's Library folder is the picked folder, sits inside it or holds it. The refusal names
+    # that project as ``project_name``.
+    "library_folder_in_use",
+    # The picked folder holds more than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files, counting the earlier
+    # pages a Save copies into it. The refusal carries that limit as ``limit``.
+    "library_folder_too_large",
+    # An earlier page's path in the picked folder holds something other than a version of that page: another
+    # file, a part-written one, a link or a folder. The refusal names that path as ``path``.
+    "library_folder_file_exists",
+    # The project already has another Library folder, which can't be changed or cleared. A Save of the
+    # folder it has answers that setting instead.
+    "library_folder_already_set",
+    # The sidecar may not open or read the folder, or a folder on the way to it: its permissions, or macOS's
+    # privacy protection of a folder such as ~/Documents until the user grants Cowork access. A Save or a
+    # listing.
+    "library_folder_unreadable",
+    # Cowork may not add a file to the picked folder: a read-only folder, or one on a read-only volume.
+    "library_folder_unwritable",
+    # A walk of the picked folder visited more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries of any kind,
+    # however few Markdown files it holds. The refusal carries that limit as ``limit``.
+    "library_folder_too_many_entries",
+    # An earlier page's file in Cowork's data folder holds what Cowork can't keep as a version (a link, a
+    # file over the size limit or not valid UTF-8, or one it can't read), so a Save would leave it behind.
+    # The refusal names the page's path as ``path``; Restore file on the page clears it.
+    "library_folder_page_file_unkept",
+    # The picked folder is a folder Factory keeps worktrees in, a folder inside one, or a folder that holds
+    # one: the original root, the ``_cowork-factory`` folder of each chosen worktrees folder, and each root a
+    # worktree recorded. A folder named ``_cowork-factory``, or one inside it, counts for any store.
+    "library_folder_worktrees_folder",
+    # A Claude Code memory folder is the picked folder, sits inside it or holds it: the default or a project's
+    # own, of any project in any store on this desktop, or Claude Code's config folder, the sidecar's own or one
+    # a hosted tab of any store ran with, which holds each repository's own memory folder while none is
+    # stored. Claude Code writes any Markdown file there with no
+    # permission ask, so a listing would add those files as source pages every agent in the project reads. The
+    # memory folder's save refuses the same overlap from its side (``memory_folder_overlaps_library`` in
+    # cowork/factory/standards_contract.py).
+    "library_folder_memory_folder",
+    # Another agent's or tool's config folder, which a Project's extra folders refuse as ``user_config_folder``, is
+    # the picked folder, sits inside it or holds it: ``~/.codex`` or ``$CODEX_HOME``, ``~/.agents``, ``~/.ssh``,
+    # ``~/.config`` and the rest of ``project_extra_folders.other_user_config_folders``, or the operator's managed
+    # folder (``COWORK_MANAGED_DIR``), whose skills every Factory agent takes first and whose rules every turn reads.
+    # Cowork writes a page's file into its Library folder, so a page edit would write into that agent's settings or
+    # skills, and a listing would add their Markdown files as pages. Claude Code's config folder answers
+    # ``library_folder_memory_folder``, which comes first.
+    "library_folder_agent_config",
+    # The Save copies the images pasted into the project's pages to ``images/`` in the picked folder, and
+    # Cowork may not write there: ``images/`` is read-only, or locked. The pages themselves could be saved.
+    "library_folder_images_read_only",
+    # ``images`` in the picked folder, where the Save copies the project's pasted images, is a link.
+    "library_folder_images_link",
+    # ``images`` in the picked folder, where the Save copies the project's pasted images, is a file, a FIFO or a
+    # socket rather than a folder.
+    "library_folder_images_not_a_folder",
+    # A pasted image's name in the picked folder's ``images/`` holds something other than that very image with one
+    # name: another image, a part-written copy, the image with a second name someone made, a link or a folder. The
+    # refusal names that path, ``images/<name>``, as ``path``.
+    "library_folder_image_exists",
+    # A pasted image the Save copies, or a folder on the way to it, in Cowork's own data folder, where the paste
+    # stored it, is one the sidecar may not read. The picked folder is fine, and another folder fails the same way.
+    "library_folder_images_unreadable",
+]
+
+#: Why a picked worktrees folder was not saved, for the default in Settings ›
+#: Factory › Work or for one Project in its Project settings. A refusal
+#: leaves the setting as it was. The routes answer each with 422 and
+#: ``{"code": <code>, "message": <text>}`` as its detail
+#: (cowork/factory/worktree_folder_routes.py). A launch that finds the saved
+#: folder failing one of these answers a ``*_unavailable`` reason of
+#: ``LaunchFailedReason`` instead.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+WorktreesFolderRefusal = Literal[
+    # The picked folder is in Cowork's private storage, or in a ``_cowork-factory`` folder.
+    "worktrees_folder_private",
+    # The picked folder, or its ``_cowork-factory`` folder, is in a Git checkout.
+    "worktrees_folder_git",
+    # The picked folder isn't an absolute path, isn't the user's or isn't writable, or its
+    # ``_cowork-factory`` folder is a link or isn't a writable folder of theirs.
+    "worktrees_folder_unwritable",
+    # The picked folder's ``_cowork-factory`` folder overlaps one of a Project's extra folders, or one
+    # Cowork can't check.
+    "worktrees_folder_overlap",
+    # The picked folder's ``_cowork-factory`` folder equals, sits inside or holds a Project's own Library
+    # folder.
+    "worktrees_folder_library",
+]
+
+#: A project's own Library folder: GET reads the setting and PATCH saves it.
+#: POST on the listing path lists the folder's new Markdown files ("Look for
+#: new files"). The PATCH and the POST need the window's proof and
+#: ``FACTORY_SIGNED_IN_HEADER``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_PROJECT_LIBRARY_FOLDER_PATH = "/api/v1/factory/projects/{project_id}/library-folder"
+FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH + "/listing"
 
 #: Maximum Unicode code points in the title sent by the window.
 LIBRARY_MAX_TITLE_CHARS = 512
@@ -213,6 +355,9 @@ FACTORY_TRAY_RELEASE_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/release"
 FACTORY_TRAY_SEND_NOTES_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/notes"
 #: The user's Retry or Ask again (``tray_contracts.TrayRetry``).
 FACTORY_TRAY_RETRY_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/retry"
+#: The user's Send from the Chat composer that holds a Proposed send's notes, which reopens its ended Codex ·
+#: MindsHub or Anton writer (``tray_contracts.TrayRetry``).
+FACTORY_TRAY_REOPEN_PATH = FACTORY_TRAY_SENDS_PATH + "/{send_id}/reopen"
 
 #: Desktop main's record of a text send, the user's text from Chat or the
 #: coordinator's panel that waits in a hosted tab's queue, its mark that a
@@ -268,6 +413,28 @@ AskNoteText = Annotated[str, StringConstraints(max_length=PLAN_NOTE_MAX_CHARS), 
 #: Terminal. Cowork's own plan asks keep the 8,192 their step_done summary
 #: states.
 ASK_PLAN_MAX_CHARS = 32_768
+
+#: The most characters of Start work's draft a hand-off ask shows, and so
+#: the longest draft Start work submits: the person reads the draft whole
+#: before signing off, and their Sign off adds it to the work item's
+#: description as they read it. ``step_done`` refuses a longer draft, or
+#: one redaction changes, with ``draft_not_shown_in_full``.
+START_DRAFT_MAX_CHARS = 65_536
+
+#: The ``LibraryError`` codes that refuse Start work's Sign off when the work
+#: item's description can't take the signed draft
+#: (``handoff_answers._add_signed_draft``). The answer route sends the code
+#: as the reason of a 409, ``{"reason": code}``. The codes say that the
+#: description's file isn't text, became a link, is past the Library's size
+#: limit or can't be read, that the draft would take the description past that
+#: limit (``invalid_argument``), or that the work item has no description page
+#: (``not_found``). The set holds every code that
+#: ``library.append_to_work_item_note`` and the functions it calls raise.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+START_DRAFT_SIGN_OFF_REFUSALS: frozenset[str] = frozenset({
+    "page_file_not_text", "page_file_link", "page_file_too_large", "page_file_unreadable", "invalid_argument",
+    "not_found",
+})
 
 #: The most notes one send carries. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
@@ -439,10 +606,11 @@ FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
 FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 
-#: Whether the Start box starts the project's coordinator before new work: GET
-#: reads the user's setting and PUT stores it. Mirrored in cowork
+#: The models the default harness's model menu lists, with the effort levels it offers each: the window's PUT names
+#: them, the coordinator's ``work_item_suggest`` refuses a model outside the newest menu, and a start maps a suggested
+#: depth onto the levels it offers the start's model (``cowork.factory.model_menu``). Mirrored in cowork
 #: src/shared/factory-contract.ts.
-FACTORY_NEW_WORK_COORDINATOR_PATH = "/api/v1/factory/new-work-coordinator"
+FACTORY_MODEL_MENU_PATH = "/api/v1/factory/model-menu"
 
 #: The person's "Suggest each agent's picks" and "Mode for new work items": GET reads them and PUT stores both.
 #: Mirrored in cowork src/shared/factory-contract.ts.
@@ -495,6 +663,11 @@ FIRST_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FirstAgent))
 #: also answers it while the project's coordinator exited with an error and
 #: still offers Resume. Mirrored in cowork's src/shared/factory-contract.ts.
 COORDINATOR_RUNNING = "coordinator_running"
+
+#: The 409 ``reason`` of a Start whose ``coordinator_prepares`` asks for no go on a project that has no
+#: coordinator session at all (``coordinator.project_coordinator_launch``), so no coordinator could prepare the work.
+#: Nothing is created.
+NO_COORDINATOR = "no_coordinator"
 
 #: What the user's answer did with one row of a coordinator's change card: the
 #: row ran (``applied``), the sidecar refused it (``refused``), or the user
@@ -771,6 +944,22 @@ ORGS_FOLDER = "orgs"
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 STORE_CODING_FOLDER = "coding"
 
+#: An account's stores, as desktop main lays them out, are the account root,
+#: which is the sidecar's ``COWORK_HOME``, and each folder in the root's
+#: ``ORGS_FOLDER``, quarantine buckets (``_unresolved-*``) included. Each
+#: store keeps its database under this name and its Code root in
+#: ``STORE_CODING_FOLDER``.
+STORE_DATABASE = "cowork.db"
+
+#: The folder in the desktop's shared home that holds the root of each account
+#: but the one that owns the shared home, ``accounts/<id>`` (``ACCOUNTS_DIR``
+#: in cowork's src/main/account-data.ts). Desktop main runs such an account's
+#: sidecar with ``COWORK_HOME`` set to its root and ``COWORK_SHARED_HOME`` to
+#: the shared home (``cowork.common.paths.shared_cowork_home``), and each root
+#: holds its own ``ORGS_FOLDER``. A Library folder's Save and Claude Code's
+#: memory folder read the stores there (``cowork.factory.other_stores``).
+ACCOUNTS_FOLDER = "accounts"
+
 #: The environment variable in which desktop main names, to every sidecar it
 #: spawns, the folder of the quarantine bucket its own process makes
 #: (``QUARANTINE_ACCOUNT`` in cowork's src/main/account-data.ts), whether or
@@ -1039,8 +1228,11 @@ GoRefusal = Literal[
     # ``ERROR_SKILL_HEADER``, ``ERROR_SKILL_LAYER_HEADER`` and, for a team
     # skill, ``ERROR_SKILL_SOURCE_HEADER`` name it.
     "skill_unavailable",
+    "skill_warnings_changed",
     "skill_missing",
     "skill_cycle",
+    "skill_files_unsupported",
+    "skill_paging_required",
     # 409: the catalog of team Git skill sources that Code's Skills Library
     # keeps can't be read, so the team layer of a Project that switches one on
     # can't be resolved.
@@ -1206,6 +1398,19 @@ ModelId = Annotated[str, StringConstraints(pattern=MODEL_ID_PATTERN)]
 SESSION_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 SessionIdText = Annotated[str, StringConstraints(pattern=SESSION_ID_PATTERN)]
 
+
+def session_key(value: str | None) -> str | None:
+    """Rebuild a Factory session key from its UUID before using it for cleanup."""
+    if value is None:
+        return None
+    try:
+        identity = UUID(os.path.basename(value))
+    except ValueError:
+        return None
+    key = str(identity)
+    return key if identity.version == 4 and key == value else None
+
+
 #: A Codex conversation id, which ``codex resume <id>`` takes: a lowercase
 #: UUID of any version, so it never reads as a flag. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
@@ -1301,6 +1506,8 @@ class GoCheckRequest(BaseModel):
     #: The version desktop main read before the check, for the session record;
     #: None when it couldn't read one, which doesn't stop the launch.
     harness_version: HarnessVersionText | None
+    skill_warning_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    skill_paging: bool = Field(default=False, strict=True)
     #: The exact proposal opening approved by this caller, when supplied.
     expected_opened_seq: int | None = Field(default=None, strict=True, gt=0)
     harness: StartHarness = "claude_code"
@@ -1446,6 +1653,16 @@ class GoCheckAnswer(BaseModel):
     #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
     #: runtime reads the list itself when it opens.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
+    #: Every Project's own Library folder saved in any store on this desktop, as
+    #: saved, read before the go's write as Claude Code's memory folder's
+    #: ``PUT`` reads them (``cowork.factory.standards.desktop_library_folders``).
+    #: A Library folder's Save refuses Claude Code's and the other agents' config
+    #: folders as the sidecar's own environment names them, and a tab runs with
+    #: the login shell's, which can move them, so the answer carries these for
+    #: desktop main, which knows the tab's environment, to compare with the
+    #: tab's own config folders. Empty for a Codex engine session and an
+    #: Anton agent, which the sidecar starts with its own environment.
+    library_folders: list[str]
     #: The skills the session's ``plugin/`` holds: for each of the agent's
     #: skill names, the winner of its layers, with each version it replaced
     #: beside it as ``replaced/built-in.md``, or as ``replaced/team.md`` with
@@ -1458,6 +1675,10 @@ class GoCheckAnswer(BaseModel):
     #: ``--plugin-dir`` and ``--mcp-config``
     #: (``cowork.factory.otlp_store.sideload_locked``).
     sideload_locked: bool
+    #: A Claude start with no delivered skills uses these alternatives. Each omitted field keeps
+    #: its ordinary value, including the full start line when the user wrote the opening.
+    start_line_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    memory_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
     factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
@@ -1605,6 +1826,9 @@ HOSTED_TABS_RESTORABLE_PATH = "/api/v1/factory/hosted-tabs/restorable"
 #: launch in ``X-Cowork-Launch-Seq``. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 HOSTED_TAB_RELAUNCH_PATH = "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
+#: Reopen an ended hosted writer with a Proposed tray send's notes, on the user's go
+#: (``tray_contracts.TrayReopenRequest``).
+HOSTED_TAB_REOPEN_PATH = "/api/v1/factory/hosted-tabs/{session_id}/reopen"
 
 #: The relaunch's 412 names the session's newest launch seq in this header,
 #: so desktop main can retry, on that launch, a relaunch whose answer it
@@ -1663,8 +1887,15 @@ RelaunchRefusal = Literal[
     "skill_unavailable",
     "skill_missing",
     "skill_cycle",
+    "skill_files_unsupported",
+    "skill_paging_required",
     # 409: as the go check's, for a relaunch that resolves the agent's skills.
     "team_sources_unreadable",
+    # 409: a reopen with a tray send's notes (``HOSTED_TAB_REOPEN_PATH``) whose send no longer waits for the
+    # writer's reopen, or whose go the user's Reopen never recorded.
+    "reopen_unavailable",
+    # 409: an earlier reopen already used that send's go.
+    "go_used",
 ]
 
 
@@ -1717,6 +1948,7 @@ class RelaunchRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     intent: RelaunchIntent
+    skill_paging: bool = Field(default=False, strict=True)
     #: A recovery click explicitly selects its payer and requires the window proof.
     launch_mode: LaunchMode | None = None
     #: As ``GoCheckRequest`` takes them, for the new ``session.launching``.
@@ -1755,6 +1987,8 @@ class RelaunchAnswerFields(BaseModel):
     #: The Project's extra folders as the list stands now, as
     #: ``GoCheckAnswer.extra_folders`` carries them.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
+    #: As ``GoCheckAnswer.library_folders``, read when the relaunch writes.
+    library_folders: list[str]
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     plugin_skills_next: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     tab_open: bool
@@ -1763,11 +1997,14 @@ class RelaunchAnswerFields(BaseModel):
     ports: dict[str, int] = Field(default_factory=dict)
     #: As ``GoCheckAnswer.sideload_locked``, read when the relaunch writes.
     sideload_locked: bool
+    #: Claude's instructions when desktop cannot deliver the plugin or its worktree copy.
+    #: When omitted, memory_md already applies to this launch.
+    memory_without_plugin: str | None = Field(default=None, exclude_if=lambda value: value is None)
     factory_plugin_enabled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 #: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
-PLAN_GO_LINE = "Your plan has the go. Go on to Code."
+PLAN_GO_LINE = "Your plan is approved. Go on to Code."
 
 #: The modes Approve plan sets. Claude Code ignores a ``setMode`` of ``bypassPermissions`` unless the launch
 #: allowed it, and ``plan`` would keep the agent planning, so only these two are ever sent.

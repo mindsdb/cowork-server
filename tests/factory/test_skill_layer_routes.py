@@ -14,7 +14,6 @@ from cowork.coding.project_store import CodeProjectStore
 from cowork.coding.skill_layers import ManagedLayer, shipped_candidate
 from cowork.coding.skill_library import DIFF_MAX_CHARS, SkillLibraryService
 from cowork.coding.skill_models import TeamSkillSource
-from cowork.coding.skill_runtime import _remove_folder
 from cowork.coding.skill_source_store import SkillSourceStore
 from cowork.coding.workspace import GitRunner
 from cowork.common.paths import desktop_coding_root
@@ -340,8 +339,8 @@ async def test_the_update_read_of_an_unknown_or_unavailable_source(team):
 
     commit_kickoff_ticket(team.repo, body="The team's way, two.")
     team.library.refresh(team.source_id)
-    # Git leaves its objects read-only, which Windows refuses to delete until the bit is cleared.
-    _remove_folder(path=Path(team.record().cache_path), strict=True)
+    cache = Path(team.record().cache_path)
+    cache.rename(cache.with_name(f"{cache.name}-missing"))
     assert await read_update(team.source_id) == (409, {"detail": "skill_source_unavailable"})
 
     team.library.store.path.write_text('{"schema_version": 2, "items": []}\n', encoding="utf-8")

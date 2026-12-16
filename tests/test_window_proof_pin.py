@@ -180,6 +180,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/tray/sends/{send_id}/retry", ("POST",)): (
         "type a stalled Library tray send's notes into the page writer's terminal again as the person's own input"
     ),
+    ("/api/v1/factory/library/tray/sends/{send_id}/reopen", ("POST",)): (
+        "use the person's go to reopen an ended agent and deliver a Library tray send's notes to it as the person's input"
+    ),
     ("/api/v1/factory/library/tray/sends/{send_id}/notes", ("POST",)): (
         "rewrite the person's words in a queued Library tray send's notes before they are typed"
     ),
@@ -251,6 +254,15 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/factory/projects/{project_id}/extra-folders", ("PUT",)): (
         "change which folders outside the Project every agent of the Project can read and write"
+    ),
+    ("/api/v1/factory/projects/{project_id}/library-folder", ("PATCH",)): (
+        "point a Cowork project's Library at a folder on this computer, so Cowork writes every page's file there"
+        " and lists its Markdown files as source pages, recorded as outside versions rather than the person's,"
+        " which every agent in the project reads"
+    ),
+    ("/api/v1/factory/projects/{project_id}/library-folder/listing", ("POST",)): (
+        "list a Library folder's new Markdown files as source pages, recorded as outside versions rather than the"
+        " person's, so a file an agent dropped there reaches every agent in the project as source material"
     ),
     ("/api/v1/factory/work-items/{work_item_id}/first-start", ("GET",)): "read the signed-in window’s current first-agent approval and session",
     ("/api/v1/factory/work-items/{work_item_id}/launch-opening", ("GET",)): "read the window's approved launch and exact start line",
@@ -346,8 +358,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/branch-prefix", ("PUT",)): (
         "change the prefix of every branch the person's agents make next, so their work lands under a name it chose"
     ),
-    ("/api/v1/factory/new-work-coordinator", ("PUT",)): (
-        "decide whether the person's next Start also starts or resumes the project's coordinator"
+    ("/api/v1/factory/model-menu", ("PUT",)): (
+        "name the model ids the project's coordinator may suggest for the person's next Start work"
     ),
     ("/api/v1/factory/work-settings", ("PUT",)): (
         "turn on Auto for the person's new work items, or decide whether each agent's suggested picks open its asks"
@@ -794,6 +806,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/hosted-tabs/{session_id}", ("PUT",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/hosted-tabs/{session_id}/exit", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/hosted-tabs/{session_id}/relaunch", ("POST",)): DESKTOP_MAIN_LAUNCH,
+    ("/api/v1/factory/hosted-tabs/{session_id}/reopen", ("POST",)): DESKTOP_MAIN_LAUNCH,
     ("/api/v1/factory/sessions/{session_id}/end", ("POST",)): DESKTOP_MAIN_LAUNCH,
     # Artifacts.
     ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,

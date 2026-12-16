@@ -121,6 +121,7 @@ from cowork.db.session import sqlite_database_file
 from cowork.factory import measurement_rollup_tables as rollups
 from cowork.factory.backup import backup_path, backup_temp_path, flush_file, write_snapshot
 from cowork.factory.contract import (
+    HOSTED_HARNESSES,
     ORGS_FOLDER,
     PENDING_RECORDS_DELETE_MARKER,
     QUARANTINE_PREFIX,
@@ -128,6 +129,7 @@ from cowork.factory.contract import (
     SET_ASIDE_SUFFIX,
     SQLITE_COMPANION_SUFFIXES,
     STORE_CODING_FOLDER,
+    STORE_DATABASE,
     PendingRecordsDelete,
     RecordsDeleteRefusal,
 )
@@ -204,13 +206,6 @@ _hook_times_deleted_lock = threading.Lock()
 #: main writes about a hundred bytes.
 MARKER_MAX_BYTES = 4096
 
-#: An account's stores, as desktop main lays them out, are the account root,
-#: which is the sidecar's ``COWORK_HOME``, and each folder in the root's
-#: ``ORGS_FOLDER``, quarantine buckets (``_unresolved-*``) included. Each
-#: store keeps its database under this name and its Code root in
-#: ``STORE_CODING_FOLDER`` (both folder names are in ``cowork.factory.contract``).
-STORE_DATABASE = "cowork.db"
-
 #: The copy of a quarantine bucket's database that a start brings to this
 #: build's heads and applies the bucket's marker on, beside the database,
 #: before it renames the copy over it (``_delete_on_a_migrated_copy``). Each
@@ -243,6 +238,7 @@ _SESSION_TABLES: tuple[str, ...] = (
     "factory_turn_record_facts",
     "factory_turn_clocks",
     "factory_pending_requests",
+    "factory_anton_gateway_dispatches",
     "factory_unclaimed_work",
     "factory_measurement_ask_windows",
     "factory_measurement_gaps",
@@ -341,6 +337,10 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "factory_work_items": "the work item stays, with the agent that started it",
     "factory_work_item_members": "the work item keeps its agents, whose pending plan wording goes with their records",
     "factory_work_item_prompts": "the work item's record of each start line",
+    "factory_coordinator_suggestions": (
+        "the coordinator's suggestion belongs to its work item or to-do, which it goes with, and names the "
+        "coordinator only by its session"
+    ),
     "factory_pull_requests": "pull requests stay and keep updating",
     "factory_worktrees": "working folders, which hold the work rather than records of it",
     "factory_worktree_ports": "the ports the agent's working folder serves on, numbers that hold no record of its work",
@@ -492,10 +492,9 @@ class SessionDeletion(BaseModel):
         return bool(self.deleted_rows or self.deleted_events)
 
     def skill_snapshot_now(self, *, other_store: OtherStore | None) -> bool:
-        """A Claude Code agent's skill snapshot goes after the commit once no relaunch can use it: when the
-        delete took its closed launch, so the agent keeps none, or in a store no process serves again."""
+        """Release a hosted or Anton snapshot when its launch is gone or its store is permanently offline."""
         never_served = other_store is not None and other_store.never_served
-        return self.harness == "claude_code" and (not self.live or never_served)
+        return (self.harness in HOSTED_HARNESSES or self.harness == "anton") and (not self.live or never_served)
 
     def engine_files_now(self, *, other_store: OtherStore | None) -> bool:
         """A Codex · MindsHub agent loses its Code task after the commit when nothing uses it: when it is
@@ -584,6 +583,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     record = session.exec(select(
         record_row.work_item_id, record_row.agent, record_row.user_id, record_row.project_id, record_row.started_at,
         record_row.repo, record_row.branch, record_row.confirmed_worktrees, record_row.record_version,
+        record_row.anton_mindshub_used,
     ).where(record_row.session_id == session_id)).first()
     harness = row.harness if row is not None else record.agent if record is not None else None
     branch_facts = kept_owner = None
@@ -660,6 +660,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     ).values(estimate_text=None))
     if not cleared_estimate and kept_launch is not None and _only_the_seed_left(
         session=session, row=row, record_version=record.record_version if record is not None else None,
+        anton_mindshub_used=record is not None and record.anton_mindshub_used,
         launch_seq=kept_launch.seq, agent_events=agent_events, doomed=doomed,
     ):
         return None
@@ -698,6 +699,9 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
     if reseeded:
         ensure_session_rollups(session=session, session_id=session_id)
         work_item_ids.add(measurement_work_item_id(session=session, session_id=session_id))
+        if kept_launch.harness == "anton":
+            # The chat retains its gateway ID. A new observer records unique dispatch traces for this generation.
+            session.get(FactorySessionRecordRow, session_id).anton_usage_after = datetime.now(UTC)
         if deleted_mark_seq is not None:
             number_past_deleted_mark(session=session, session_id=session_id, deleted_mark_seq=deleted_mark_seq)
 
@@ -754,7 +758,7 @@ class _SessionRows(NamedTuple):
 
 def _only_the_seed_left(
     *, session: Session, row: SessionProjection | None, record_version: int | None, launch_seq: int,
-    agent_events: sa.ColumnElement[bool], doomed: Sequence[_SessionRows],
+    agent_events: sa.ColumnElement[bool], doomed: Sequence[_SessionRows], anton_mindshub_used: bool,
 ) -> bool:
     """Whether an earlier delete seeded the empty session record and run rollup of the open launch
     ``launch_seq`` (``SessionProjection.reseeded_launch_seq``), and the agent recorded nothing since.
@@ -765,7 +769,7 @@ def _only_the_seed_left(
     table the delete removes from, apart from the run rollup, the MindsHub
     read mark and the conversation the seed made (``_SEEDED_TABLES``).
     """
-    if row is None or row.reseeded_launch_seq != launch_seq or record_version != 1:
+    if row is None or row.reseeded_launch_seq != launch_seq or record_version != 1 or anton_mindshub_used:
         return False
     checks = [select(FactoryEventRow.seq).where(agent_events)]
     for rows in doomed:

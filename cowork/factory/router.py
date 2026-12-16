@@ -61,11 +61,11 @@ from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
 from cowork.factory.inbox_routes import router as inbox_router
 from cowork.factory.kind_of_work_routes import router as kind_of_work_router
 from cowork.factory.launch_routes import factory_route, router as launch_router
+from cowork.factory.library_folder_routes import router as library_folder_router
 from cowork.factory.library_preferences import router as library_preferences_router
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.mail_history import MailHistory, read_history
 from cowork.factory.measurement_contracts import SQLITE_MAX
-from cowork.factory.new_work_coordinator import router as new_work_coordinator_router
 from cowork.factory.notifier_cursor import router as notifier_cursor_router
 from cowork.factory.note_continuation import router as note_continuation_router
 from cowork.factory.otlp import router as otlp_router
@@ -130,6 +130,7 @@ router.include_router(skill_layer_router)
 router.include_router(standards_router)
 router.include_router(library_router)
 router.include_router(library_preferences_router)
+router.include_router(library_folder_router)
 router.include_router(agents_preferences_router)
 router.include_router(notifier_cursor_router)
 router.include_router(note_continuation_router)
@@ -142,7 +143,6 @@ router.include_router(worktree_folder_router)
 router.include_router(worktree_router)
 router.include_router(launch_router)
 router.include_router(branch_router)
-router.include_router(new_work_coordinator_router)
 router.include_router(work_settings_router)
 router.include_router(session_end_router)
 router.include_router(session_resume_router)

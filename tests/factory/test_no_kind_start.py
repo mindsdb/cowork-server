@@ -87,7 +87,9 @@ def _engine_go(db_uri, *, ask_id, session_id) -> GoCheckAnswer:
         ask_id=ask_id, session_id=session_id, telemetry="cowork", harness_version=None, harness="codex_engine",
     )
     with writer_lock(db_uri=db_uri), write_transaction(db_uri=db_uri) as db:
-        answer = use_go_in_transaction(session=db, request=request, memory_md="", extra_folders=[])
+        answer = use_go_in_transaction(
+            session=db, request=request, memory_md="", extra_folders=[], library_folders=[],
+        )
     assert isinstance(answer, GoCheckAnswer), answer
     return answer
 
@@ -132,7 +134,7 @@ async def test_one_start_with_no_kind_starts_one_start_work_that_picks_the_kind(
         assert launch.status_code == 200, launch.text
     short_id = short_work_item_id(work_item_id=receipt["id"])
     assert launch.json()["start_line"] == (
-        f"Start work on work item {short_id}. Read it with work_item_get for {receipt['id']}, load your Factory skills "
+        f"Plan on work item {short_id}. Read it with work_item_get for {receipt['id']}, load your Factory skills "
         "start-work (in Claude Code, cowork-factory:start-work) and follow them. Then save your findings with "
         "library_write. Pick its kind of work and send it as work_kind with your sign-off."
         f"{start_box.APPROVAL_LINE['small_fix']}"
@@ -171,7 +173,7 @@ async def test_a_start_with_no_kind_on_codex_mindshub_starts_start_work_alone(ap
                                      params={"ask_id": receipt["proposal_ask_id"]})
     short_id = short_work_item_id(work_item_id=receipt["id"])
     line = (
-        f"Start work on work item {short_id}. Read it with work_item_get for {receipt['id']}, load your Factory skills "
+        f"Plan on work item {short_id}. Read it with work_item_get for {receipt['id']}, load your Factory skills "
         "start-work (in Claude Code, cowork-factory:start-work) and follow them. Then save your findings with "
         "library_write. Pick its kind of work and send it as work_kind with your sign-off."
         f"{start_box.APPROVAL_LINE['small_fix']}"
@@ -192,7 +194,7 @@ async def test_a_start_with_no_kind_on_codex_mindshub_starts_start_work_alone(ap
     assert starter_skill_names(item.work_kind, launch.flow_agent) == ("start-work", "findings-format")
     instructions = engine_memory_instructions(db_uri=factory_home.db_uri, session_id=session_id,
                                               project_id=body["project_id"], instructions="")
-    assert instructions.startswith(f"You are Start work on work item {short_id} (no kind), ")
+    assert instructions.startswith(f"You are the Plan agent on work item {short_id} (no kind), ")
     assert "Your job skill is start-work." in instructions
 
 
@@ -232,7 +234,7 @@ async def test_work_kind_goes_only_with_the_sign_off(caller, factory_work_item_p
     no_pick = await mcp.library_call(client, token, "step_done", summary="Fix it", next="build")
     assert no_pick == f"invalid_argument: {KIND_REQUIRED_HINT}"
     # A sign-off that also sends next is told to omit next, with the pick or without it.
-    omit_next = ('invalid_argument: Open Your sign-off with step_done(agent_step="sign_off", summary=...), omitting '
+    omit_next = ('invalid_argument: Open Sign-off with step_done(agent_step="sign_off", summary=...), omitting '
                  f"next. {KIND_REQUIRED_HINT}")
     for pick in ({}, {"work_kind": "small_fix"}):
         signed = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Fix it",
@@ -405,7 +407,7 @@ async def test_an_ended_start_work_with_no_kind_runs_again(caller, factory_work_
         assert rerun.status_code == 200, rerun.text
     again, = _next_gates(scope.db_uri, item.id)
     assert again.proposal.flow_agent == "start_work"
-    assert again.proposal.start_line.startswith(f"Start work on work item {short_work_item_id(item.id)} (small fix).")
+    assert again.proposal.start_line.startswith(f"Plan on work item {short_work_item_id(item.id)} (small fix).")
 
 
 async def test_a_change_while_a_run_again_waits_starts_start_work_on_the_new_kind(api, body, factory_home):
@@ -427,7 +429,7 @@ async def test_a_change_while_a_run_again_waits_starts_start_work_on_the_new_kin
     assert launch.status_code == 200, launch.text
     assert launch.json()["flow_agent"] == "start_work"
     assert launch.json()["start_line"] == rerun.proposal.start_line
-    assert launch.json()["start_line"].startswith(f"Start work on work item {short_work_item_id(item_id)} (small fix). ")
+    assert launch.json()["start_line"].startswith(f"Plan on work item {short_work_item_id(item_id)} (small fix). ")
     assert "Pick its kind of work" not in launch.json()["start_line"]
 
 
@@ -452,7 +454,7 @@ async def test_a_change_while_a_send_back_waits_keeps_the_note_on_the_new_kind(a
     assert launch.status_code == 200, launch.text
     assert launch.json()["flow_agent"] == "start_work"
     assert launch.json()["start_line"] == redo.proposal.start_line
-    assert launch.json()["start_line"].startswith(f"Start work on work item {short_work_item_id(item_id)} (docs). ")
+    assert launch.json()["start_line"].startswith(f"Plan on work item {short_work_item_id(item_id)} (docs). ")
 
 
 async def test_an_ended_start_work_runs_again_with_no_kind(caller, factory_work_item_project, api):

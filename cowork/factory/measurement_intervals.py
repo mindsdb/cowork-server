@@ -5,6 +5,7 @@ from datetime import datetime
 import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
+from cowork.factory.measurement_boundaries import anton_turn_ask_ids
 from cowork.factory.models import (
     FactoryRequestRecordRow, MeasurementAskWindow, MeasurementClock, MeasurementGap,
     PendingMeasurement, UnclaimedWork,
@@ -102,6 +103,9 @@ def correct_wait(session: Session, clock: MeasurementClock, since: datetime) -> 
         MeasurementAskWindow.session_id == clock.session_id, col(MeasurementAskWindow.began_at) <= through,
         sa.or_(col(MeasurementAskWindow.resolved_at).is_(None), col(MeasurementAskWindow.resolved_at) > since),
     )).all()
+    if windows and clock.source == "anton":
+        own = anton_turn_ask_ids(session, clock)
+        windows = [window for window in windows if window.ask_id in own]
     clock.open_asks = [w.ask_id for w in windows if w.resolved_at is None or w.resolved_at > through]
     if since >= through:
         return

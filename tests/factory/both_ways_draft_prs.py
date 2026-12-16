@@ -96,8 +96,8 @@ _OFFERED_REVIEW = re.compile(
 #: with numeric counts.
 _REVIEW_HAND_OFF = re.compile(r"\n(?=To hand off: [^\n]*?The summary carries a findings object with numeric raised)")
 #: The line the head's Review frame has before its hand-off.
-_PUSH_FIXES = ("At Push fixes, after the fix plan go and before Your sign-off, call `pr_create_draft` once per changed "
-               "repository and wait for each answer; never push with git or gh.")
+_PUSH_FIXES = ("At Push fixes, after the fix plan approval and before the sign-off, call `pr_create_draft` once per "
+               "changed repository and wait for each answer; never push with git or gh.")
 
 
 def with_draft_pr_hand_off(text: str) -> str:

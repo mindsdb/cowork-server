@@ -34,6 +34,26 @@ def test_the_mirrored_values():
     assert PAGE_ID_PATTERN == r"^pg_[0-9a-f]{32}$"
     assert contract.FACTORY_REDIRECTS_PATH == "/api/v1/factory/sessions/{session_id}/redirects"
     assert contract.LIBRARY_MAX_BODY_BYTES == 2 * 1024 * 1024
+    assert contract.LIBRARY_FOLDER_FILE_LIMIT == 10_000
+    assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 200_000
+    assert get_args(contract.LibraryFolderLimit) == ("markdown_files", "entries")
+    assert get_args(contract.LibraryFolderRefusal) == (
+        "library_folder_not_found", "library_folder_link", "library_folder_data_folder",
+        "library_folder_project_folder", "library_folder_in_use", "library_folder_too_large",
+        "library_folder_file_exists", "library_folder_already_set", "library_folder_unreadable",
+        "library_folder_unwritable", "library_folder_too_many_entries", "library_folder_page_file_unkept",
+        "library_folder_worktrees_folder", "library_folder_memory_folder", "library_folder_agent_config",
+        "library_folder_images_read_only", "library_folder_images_link", "library_folder_images_not_a_folder",
+        "library_folder_image_exists", "library_folder_images_unreadable",
+    )
+    assert get_args(contract.WorktreesFolderRefusal) == (
+        "worktrees_folder_private", "worktrees_folder_git", "worktrees_folder_unwritable", "worktrees_folder_overlap",
+        "worktrees_folder_library",
+    )
+    assert contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH == "/api/v1/factory/projects/{project_id}/library-folder"
+    assert contract.FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH == (
+        "/api/v1/factory/projects/{project_id}/library-folder/listing"
+    )
     assert contract.LIBRARY_MAX_FILE_BYTES == 10 * 1024 * 1024
     assert contract.FACTORY_LIBRARY_PAGES_PATH == "/api/v1/factory/library/pages"
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
@@ -68,8 +88,22 @@ def test_the_mirrored_values():
     )
     assert get_args(contract.PastedImageRefusal) == (
         "too_large", "unsupported_image", "images_folder_link", "images_folder_not_a_folder", "images_folder_read_only",
+        "images_folder_missing",
         "disk_full",
     )
+
+
+def test_every_worktrees_folder_pick_refusal_is_raised_and_no_other_code_is():
+    """No type checker runs on the sidecar, so this reads each ``WorktreeFolderError`` that Factory's code
+    raises: each names one of ``WorktreesFolderRefusal`` as a literal, and each of them is raised."""
+    raised = set()
+    for path in Path(contract.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "WorktreeFolderError":
+                code = node.args[0] if node.args else next(word.value for word in node.keywords if word.arg == "code")
+                assert isinstance(code, ast.Constant), f"{path}:{node.lineno} names its code by an expression"
+                raised.add(code.value)
+    assert raised == set(get_args(contract.WorktreesFolderRefusal))
 
 
 def test_the_change_card_values():
@@ -158,7 +192,7 @@ def test_every_snapshot_agent_row_says_whether_a_held_plan_approval_waits_for_it
     note = contract.HeldPlanGo.model_fields["note"]
     assert (note.annotation, note.default) == (str | None, None)
     go = contract.HeldPlanGo(permission_mode="default", line=contract.PLAN_GO_LINE)
-    assert go.model_dump() == {"permission_mode": "default", "line": "Your plan has the go. Go on to Code.", "note": None}
+    assert go.model_dump() == {"permission_mode": "default", "line": "Your plan is approved. Go on to Code.", "note": None}
     with pytest.raises(ValidationError):
         contract.HeldPlanGo(permission_mode="plan", line=contract.PLAN_GO_LINE)
 
@@ -200,8 +234,8 @@ def test_the_tray_literals_and_bodies():
     """The send states, reasons and body fields the window and desktop main
     read under these names."""
     assert get_args(tray_contracts.TraySendState) == (
-        "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved", "needs_attention",
-        "finished_unanswered",
+        "proposed", "sending", "queued", "typed", "next_step", "read", "answered", "returned", "resolved",
+        "needs_attention", "finished_unanswered",
     )
     assert get_args(tray_contracts.TrayReason) == (
         "needs_you", "no_input_state", "stopped", "unsent_text", "tab_gone",
@@ -231,7 +265,7 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayRefusal) == (
         "not_found", "request_conflict", "note_not_in_tray", "delivery_conflict", "send_not_open",
         "delivery_pending", "page_check_failed", "invalid_argument", "send_queued", "send_not_queued",
-        "send_not_retryable", "work_item_not_found",
+        "send_not_retryable", "work_item_not_found", "reopen_unavailable", "go_used", "branch_not_held",
     )
     assert get_args(tray_contracts.TrayWriterHarness) == ("claude_code", "codex_tab", "codex_engine", "anton")
     # A page's writer runs any harness a launch names, so a harness added there reaches the tray too.
@@ -239,15 +273,26 @@ def test_the_tray_literals_and_bodies():
     assert get_args(tray_contracts.TrayDeliveryResult) == (
         "written", "queued", "tab_gone", "taken_back", "hooks_running", "hooks_done", "removed",
     )
-    assert get_args(tray_contracts.TrayDelivered) == ("to_type", "queued", "held", "started", "already_dispatched")
+    assert get_args(tray_contracts.TrayDelivered) == (
+        "to_type", "queued", "held", "started", "already_dispatched", "proposed",
+    )
+    assert get_args(tray_contracts.TrayReopenGo) == ("open", "recorded", "used")
+    assert get_args(tray_contracts.TrayReopenOff) == ("transcript_missing",)
+    assert list(tray_contracts.TrayReopen.model_fields) == ["ask_id", "opened_seq", "go", "off"]
+    assert list(tray_contracts.TrayReopenGoAnswer.model_fields) == ["decision", "opened_seq"]
+    assert list(tray_contracts.TrayReopenRequest.model_fields) == [
+        "send_id", "harness_version", "telemetry", "shell_effort_override",
+    ]
+    assert list(tray_contracts.TrayReopenAnswer.model_fields) == ["launch", "send"]
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
     assert tray_contracts.TRAY_OPEN_STATES == {
-        "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention", "finished_unanswered",
+        "proposed", "sending", "queued", "typed", "next_step", "read", "answered", "needs_attention",
+        "finished_unanswered",
     }
     assert tray_contracts.TRAY_RETRY_STATES == {"needs_attention", "finished_unanswered"}
     assert sorted(tray_contracts.TraySendAnswer.model_fields) == [
         "agent_name", "anton_attempt_id", "asked_since_prompt", "conversation_id", "delivered", "harness", "inline", "parts", "project_id",
-        "reason", "recent_prompts",
+        "reason", "recent_prompts", "reopen",
         "send_id", "session_id", "writer_state",
     ]
     assert sorted(tray_contracts.TrayPrompt.model_fields) == ["at", "digest", "drained_at", "queued"]
@@ -267,8 +312,8 @@ def test_the_tray_literals_and_bodies():
     assert sorted(tray_contracts.TraySentPassage.model_fields) == ["anchor", "line", "note_id", "number", "resolved_version"]
     assert sorted(tray_contracts.TraySendRow.model_fields) == [
         "agent_name", "answered_at", "answered_version", "closed", "created_at", "harness", "intent", "note_count", "notes",
-        "page_id", "passages", "project_id", "read_at", "reason", "reply", "resolved_at", "send_id", "sent_message",
-        "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
+        "page_id", "passages", "project_id", "read_at", "reason", "reopen", "reply", "resolved_at", "send_id",
+        "sent_message", "sent_notes", "session_id", "state", "to", "updated_at", "work_item_id",
     ]
     assert sorted(TraySendChangedData.model_fields) == ["note_count", "page_id", "reason", "send_id", "state"]
     with pytest.raises(ValidationError):
@@ -414,8 +459,12 @@ def test_the_queue_s_tray_bodies():
 def test_the_send_record_literals_and_bodies():
     """The send record's literals and bodies desktop main writes and reads under these names."""
     records = send_record_contracts
-    assert get_args(records.SendBox) == ("chat_view", "dock", "mail_delivery", "sign_off_delivery")
+    assert get_args(records.SendBox) == (
+        "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
+    )
     assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
+    assert records.COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Plan"
+    assert records.COORDINATOR_SUGGEST_LINE == "Suggest a kind of work, a model and a depth for to-do {short_id}"
     assert get_args(records.SendRecordState) == (
         "queued", "written", "tab_gone", "removed", "read", "answered", "needs_attention", "finished_unanswered",
         "resolved",
@@ -441,6 +490,7 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
         "ask_id", "box", "entered_at", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state", "text",
+        "work_item_id",
     ]
     with pytest.raises(ValidationError):
         records.SendRecordWrite.model_validate({
@@ -630,6 +680,66 @@ def test_the_answer_history_route_and_body():
     assert list(Handoff.model_fields)[-1] == "note"
 
 
+def test_the_library_folder_routes_and_bodies():
+    """A project's own Library folder, as cowork's src/shared/factory-contract.ts mirrors it: the
+    routes the setting row calls, their bodies, a refusal's detail, and the page summary's file origin.
+    The project-library-folder contract marker stands for all of them."""
+    from fastapi.routing import APIRoute
+
+    from cowork.factory.library_contracts import LibraryPage
+    from cowork.factory.library_folder import (
+        LibraryFolderRefused,
+        ProjectLibraryFolder,
+        ProjectLibraryFolderListing,
+        ProjectLibraryFolderSave,
+    )
+    from cowork.factory.schemas import factory_api_markers
+    from cowork.server import create_app
+
+    assert "project-library-folder" in factory_api_markers()
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert {
+        (contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH, "GET"),
+        (contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH, "PATCH"),
+        (contract.FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH, "POST"),
+    } <= served
+    assert list(ProjectLibraryFolder.model_fields) == [
+        "project_id", "folder", "saved_at", "listed_at", "over_limit_at", "over_limit", "file_limit", "entry_limit",
+    ]
+    assert ProjectLibraryFolder.model_fields["over_limit"].annotation == contract.LibraryFolderLimit | None
+    assert ProjectLibraryFolder.model_fields["file_limit"].default == contract.LIBRARY_FOLDER_FILE_LIMIT
+    assert ProjectLibraryFolder.model_fields["entry_limit"].default == contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT
+    assert list(ProjectLibraryFolderListing.model_fields) == [*ProjectLibraryFolder.model_fields, "listed"]
+    assert list(ProjectLibraryFolderSave.model_fields) == ["folder"]
+    assert list(LibraryFolderRefused.model_fields) == ["error", "project_name", "limit", "path"]
+    assert LibraryFolderRefused(error="library_folder_link").model_dump() == {"error": "library_folder_link"}
+    assert get_args(LibraryPage.model_fields["file_origin"].annotation) == ("cowork", "folder")
+
+
+def test_a_watcher_stop_names_a_folder_path_in_the_projects_library_folder():
+    """A stopped watch, as cowork's ``WatcherStopped`` in library/pages.ts and the
+    ``library.watcher_stopped`` event mirror it: ``largest_folder`` is a path such
+    as ``reports/2026`` in a project's own folder, or ``.`` for that folder itself,
+    not only a page kind."""
+    from cowork.factory.events import LibraryWatcherStoppedData
+    from cowork.factory.library_routes import PageList, WindowPageDetail
+    from cowork.factory.library_watcher import WatcherStopStatus
+
+    assert list(WatcherStopStatus.model_fields) == ["entries", "largest_folder"]
+    assert WatcherStopStatus.model_fields["largest_folder"].annotation is str
+    assert PageList.model_fields["watcher_stopped"].annotation == WatcherStopStatus | None
+    assert WindowPageDetail.model_fields["watcher_stopped"].annotation == WatcherStopStatus | None
+    for folder in ("findings", "reports/2026", "."):
+        stop = WatcherStopStatus(entries=10_001, largest_folder=folder)
+        assert LibraryWatcherStoppedData(project_id="p", **stop.model_dump()).largest_folder == folder
+    with pytest.raises(ValidationError):
+        LibraryWatcherStoppedData(project_id="p", entries=10_001, largest_folder="")
+
+
 def test_the_redirect_bodies():
     """The body desktop main posts holds ``at`` alone, as Date.toISOString()
     writes it, and the answer holds ``recorded``."""
@@ -748,6 +858,19 @@ def test_the_extra_folders_values():
     assert contract.GoCheckAnswer.model_validate(_go_answer(extra_folders=["/shared"])).extra_folders == ["/shared"]
 
 
+def test_the_launch_answers_carry_every_library_folder_on_this_desktop():
+    """Desktop main reads ``library_folders`` from the go's and the relaunch's answers on both hosted harnesses, to
+    compare a tab's own config folders with them, so every answer carries the list."""
+    for model in (contract.GoCheckAnswer, contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
+        field = model.model_fields["library_folders"]
+        assert (field.annotation, field.is_required()) == (list[str], True), model.__name__
+    folders = ["/Users/me/notes", "/Users/me/Dropbox/Team notes"]
+    assert contract.GoCheckAnswer.model_validate(_go_answer(library_folders=folders)).library_folders == folders
+    without = {name: value for name, value in _go_answer().items() if name != "library_folders"}
+    with pytest.raises(ValidationError, match="library_folders"):
+        contract.GoCheckAnswer.model_validate(without)
+
+
 def test_the_launch_routes_and_codes():
     """The Claude Code launch's routes and codes, as desktop main sends and reads them."""
     assert contract.GO_CHECK_PATH == "/api/v1/factory/launches/go"
@@ -755,13 +878,15 @@ def test_the_launch_routes_and_codes():
     assert contract.HOSTED_TAB_PATH == "/api/v1/factory/hosted-tabs/{session_id}"
     assert contract.HOSTED_TAB_EXIT_PATH == "/api/v1/factory/hosted-tabs/{session_id}/exit"
     assert contract.SESSION_END_PATH == "/api/v1/factory/sessions/{session_id}/end"
+    assert contract.SKILL_PAGING_HEADER == "X-Cowork-Skill-Paging"
     assert get_args(contract.GoRefusal) == (
         "go_not_found", "go_used", "go_auto_own_login", "go_auto_skips_asks", "go_unsupported", "go_invalid_origin",
         "go_work_item_closed", "go_cancelled", "mcp_shim_unavailable", "go_changed", "anton_too_old",
         "anton_git_source_unwritable", "anton_port_name_not_supported", "anton_worktree_not_ready",
         "anton_start_failed", "engine_worktree_not_ready",
         "engine_start_failed", "folder_busy", "project_not_found", "coordinator_running", "extra_folder_unavailable",
-        "mindshub_cost_records_pending", "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable",
+        "mindshub_cost_records_pending", "skill_unavailable", "skill_warnings_changed", "skill_missing", "skill_cycle",
+        "skill_files_unsupported", "skill_paging_required", "team_sources_unreadable",
     )
     assert contract.COORDINATOR_RUNNING in get_args(contract.GoRefusal)
     # A 409 skill_unavailable names the skill, its layer and a team skill's source.
@@ -818,7 +943,8 @@ CLAUDE_ANSWER = {
     "harness": "claude_code", "harness_session_id": CLAUDE_SESSION, "cwd": "/work", "worktree": None,
     "extra_dirs": [], "model": None, "effort": None, "ultracode": False, "resume_effort": "xhigh",
     "resume_model": None, "permission_pick": None, "permission_mode": None, "conversation_empty": False, "memory_md": "",
-    "auto_memory_directory": None, "plugin_skills": [], "tab_open": True, "sideload_locked": False,
+    "auto_memory_directory": None, "library_folders": [], "plugin_skills": [], "tab_open": True,
+    "sideload_locked": False,
 }
 CODEX_ANSWER = {**CLAUDE_ANSWER, "harness": "codex_tab", "harness_session_id": CODEX_CONVERSATION, "effort": "ultra",
                 "resume_effort": "ultra"}
@@ -844,13 +970,14 @@ def test_a_windows_sidecar_takes_a_codex_home_only_with_its_drive(monkeypatch, h
 
 def test_the_launch_bodies():
     assert list(contract.GoCheckRequest.model_fields) == [
-        "ask_id", "session_id", "telemetry", "harness_version", "expected_opened_seq",
+        "ask_id", "session_id", "telemetry", "harness_version", "skill_warning_revision", "skill_paging", "expected_opened_seq",
         "harness", "allow_failed_setup", "shell_effort_override", "trust_step",
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md",
-        "auto_memory_directory", "extra_folders", "plugin_skills", "plugin_skills_next", "sideload_locked", "factory_plugin_enabled",
+        "auto_memory_directory", "extra_folders", "library_folders", "plugin_skills", "plugin_skills_next",
+        "sideload_locked", "start_line_without_plugin", "memory_without_plugin", "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
     assert list(contract.PluginSkillFile.model_fields) == ["path", "text", "executable"]
@@ -901,6 +1028,16 @@ def test_the_launch_bodies():
         "harness": "codex_tab", "trust_step": True,
     })
     assert (check.harness, check.trust_step) == ("codex_tab", True)
+    assert (check.skill_paging, check.skill_warning_revision) == (False, None)
+    body = {**check.model_dump(), "skill_paging": True, "skill_warning_revision": "a" * 64}
+    capable = contract.GoCheckRequest.model_validate(body)
+    assert capable.skill_paging and capable.skill_warning_revision == "a" * 64
+    for field in ({"skill_paging": "true"}, {"skill_warning_revision": "a" * 63}):
+        with pytest.raises(ValidationError):
+            contract.GoCheckRequest.model_validate({**body, **field})
+    fallback = {"start_line_without_plugin": "Coordinate.", "memory_without_plugin": ""}
+    assert contract.GoCheckAnswer.model_validate(_go_answer()).model_dump(include=set(fallback)) == {}
+    assert contract.GoCheckAnswer.model_validate(_go_answer(**fallback)).model_dump(include=set(fallback)) == fallback
     assert contract.HostedTabSpawned.model_fields["cowork_tools"].is_required()
     assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "factory_plugin_enabled", "project_folder"]
     assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid"]
@@ -919,13 +1056,16 @@ def test_the_relaunch_routes_and_values():
 
     assert contract.HOSTED_TABS_RESTORABLE_PATH == "/api/v1/factory/hosted-tabs/restorable"
     assert contract.HOSTED_TAB_RELAUNCH_PATH == "/api/v1/factory/hosted-tabs/{session_id}/relaunch"
+    assert contract.HOSTED_TAB_REOPEN_PATH == "/api/v1/factory/hosted-tabs/{session_id}/reopen"
+    assert contract.FACTORY_TRAY_REOPEN_PATH == "/api/v1/factory/library/tray/sends/{send_id}/reopen"
     assert contract.NEWEST_LAUNCH_SEQ_HEADER == "X-Cowork-Newest-Launch-Seq"
     assert get_args(contract.RelaunchIntent) == ("restore", "resume", "reopen", "start_again")
     assert get_args(contract.RelaunchRefusal) == (
         "session_not_found", "relaunch_unsupported", "launch_cancelled", "not_restorable", "not_resumable",
         "not_reopenable", "not_startable_again", "branch_not_held", "conversation_unknown", "mcp_shim_unavailable",
         "extra_folder_unavailable", "mindshub_cost_records_pending",
-        "skill_unavailable", "skill_missing", "skill_cycle", "team_sources_unreadable",
+        "skill_unavailable", "skill_missing", "skill_cycle", "skill_files_unsupported", "skill_paging_required",
+        "team_sources_unreadable", "reopen_unavailable", "go_used",
     )
     assert get_args(contract.SessionState) == (
         "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
@@ -941,14 +1081,15 @@ def test_the_relaunch_bodies():
     ]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
-        "intent", "launch_mode", "harness_version", "telemetry", "shell_effort_override",
+        "intent", "skill_paging", "launch_mode", "harness_version", "telemetry", "shell_effort_override",
     ]
     # Only Claude needs a billing path and the project owning its config.
     fields = sorted([
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
-        "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "plugin_skills",
-        "plugin_skills_next", "tab_open", "ports", "sideload_locked", "factory_plugin_enabled", "start_line",
+        "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders",
+        "library_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports", "sideload_locked",
+        "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go, and the go
@@ -974,13 +1115,18 @@ def test_the_relaunch_bodies():
     assert (type(codex), codex.harness_session_id, codex.effort) == (
         contract.CodexRelaunchAnswer, CODEX_CONVERSATION, "ultra",
     )
-    # Desktop main sends every field but the override, which an older desktop leaves out.
+    # A legacy request still supplies the harness version and telemetry.
     with pytest.raises(ValidationError):
         contract.RelaunchRequest.model_validate_json('{"intent":"restore","telemetry":"cowork"}')
     request = contract.RelaunchRequest.model_validate_json(
         '{"intent":"restore","harness_version":null,"telemetry":"cowork"}'
     )
-    assert request.shell_effort_override is None
+    assert request.shell_effort_override is None and request.skill_paging is False
+    assert contract.RelaunchRequest.model_validate({**request.model_dump(), "skill_paging": True}).skill_paging
+    with pytest.raises(ValidationError):
+        contract.RelaunchRequest.model_validate({**request.model_dump(), "skill_paging": "true"})
+    fallback = RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "memory_without_plugin": ""})
+    assert RELAUNCH_ANSWER.dump_python(fallback, mode="json")["memory_without_plugin"] == ""
 
 
 @pytest.mark.parametrize("change", [
@@ -1074,7 +1220,6 @@ def test_the_coordinator_values():
         FactoryCoordinatorStart,
     )
     from cowork.factory.handoff_answers import CoordinatorProposalLink, HandoffStart
-    from cowork.factory.new_work_coordinator import FactoryNewWorkCoordinator
     from cowork.factory.start_box import FactoryCoordinatorStartReceipt, FactoryCoordinatorStartRequest
     from cowork.factory.work_item_contracts import NO_CODE_AGENTS
     from cowork.factory.worktree_routes import PrepareRequest
@@ -1084,8 +1229,7 @@ def test_the_coordinator_values():
     # test_factory_version.py pins the current markers.
     assert "factory-api-110" in factory_api_markers()
     assert contract.FACTORY_COORDINATOR_PATH == "/api/v1/factory/coordinator"
-    assert contract.FACTORY_NEW_WORK_COORDINATOR_PATH == "/api/v1/factory/new-work-coordinator"
-    assert list(FactoryNewWorkCoordinator.model_fields) == ["use_coordinator"]
+    assert not hasattr(contract, "FACTORY_NEW_WORK_COORDINATOR_PATH")
     assert contract.FACTORY_COORDINATOR_LIFECYCLE_PATH == "/api/v1/factory/coordinator/lifecycle"
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
@@ -1183,8 +1327,8 @@ def _go_answer(**fields):
         "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "coord-auth",
         "flow_agent": "coordinator", "work_item_id": None, "harness": "claude_code", "launch_mode": "own_login",
         "model": None, "effort": None, "ultracode": False, "mode": "manual", "permission_mode": "default",
-        "start_line": "Coordinate.", "memory_md": "", "auto_memory_directory": None, "plugin_skills": [],
-        "sideload_locked": False, **fields,
+        "start_line": "Coordinate.", "memory_md": "", "auto_memory_directory": None, "library_folders": [],
+        "plugin_skills": [], "sideload_locked": False, **fields,
     }
 
 
@@ -1342,7 +1486,7 @@ def _answer_fields() -> dict:
         "session_id": "9e4a1b2c-0d3e-4f50-8a61-7b8c9d0e1f20", "launch_seq": 1, "name": "start", "flow_agent": "start_work",
         "work_item_id": "wi_1", "harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None,
         "ultracode": False, "mode": "manual", "permission_mode": None, "start_line": "Start", "memory_md": "",
-        "auto_memory_directory": None, "sideload_locked": False,
+        "auto_memory_directory": None, "library_folders": [], "sideload_locked": False,
     }
 
 
@@ -1360,3 +1504,33 @@ def test_every_tool_that_can_write_outside_cowork_is_a_write_tool():
         )
     }
     assert outside_writers <= set(contract.COWORK_WRITE_TOOLS)
+
+
+def test_the_coordinator_prepares_new_work_values():
+    """The names the window mirrors for the coordinator's preparation of new work: Start's field and its refusal,
+    the model menu's route and body, the suggestion's shape and the API marker."""
+    from cowork.factory.coordinator_suggestions import CoordinatorSuggestion
+    from cowork.factory.model_menu import MODEL_MENU_MAX_MODELS, FactoryModelMenu, ModelMenuEntry
+    from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
+    from cowork.factory.start_box import FactoryStartRequest
+    from cowork.factory.work_item_contracts import Depth
+
+    assert contract.FACTORY_MODEL_MENU_PATH == "/api/v1/factory/model-menu"
+    assert list(FactoryModelMenu.model_fields) == ["harness", "models"]
+    assert list(ModelMenuEntry.model_fields) == ["id", "efforts"]
+    assert MODEL_MENU_MAX_MODELS == 200
+    assert contract.NO_COORDINATOR == "no_coordinator"
+    assert list(FactoryStartRequest.model_fields)[-1] == "coordinator_prepares"
+    assert FactoryStartRequest.model_fields["coordinator_prepares"].default is False
+    assert list(CoordinatorSuggestion.model_fields) == [
+        "work_kind", "model", "depth", "reason", "coordinator_name", "stored_at",
+    ]
+    assert get_args(Depth) == ("lean", "thorough")
+    assert SnapshotWorkItem.model_fields["suggestion"].default is None
+    assert "coordinator-prepares-new-work" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "coordinator-prepares-new-work.md").read_text(encoding="utf-8") == (
+        "work_item_suggest stores the coordinator's suggestion for a work item or a to-do, PUT "
+        "/api/v1/factory/model-menu names the default harness's models with each one's effort levels, work items and "
+        "to-dos carry suggestion, Start takes coordinator_prepares, and the send queue takes the coordinator_prepare "
+        "and coordinator_suggest lines.\n"
+    )

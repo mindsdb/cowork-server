@@ -14,7 +14,7 @@ from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.factory import events, mail
 from cowork.factory import work_item_lifecycle as lifecycle
-from cowork.factory.contract import FACTORY_COORDINATOR_PATH, LAUNCH_FAILED_PATH
+from cowork.factory.contract import FACTORY_COORDINATOR_PATH, LAUNCH_FAILED_PATH, START_DRAFT_MAX_CHARS
 from cowork.factory.event_stream import append_event
 from cowork.factory.lifecycle_contracts import Confirmation
 from cowork.factory.models import MailMessage
@@ -356,12 +356,12 @@ async def test_a_refusal_after_the_hand_off_rolls_its_notice_back(caller, factor
     item, agent_scope, name, _, token = agent_on_item(caller, factory_work_item_project, role="start_work",
                                                       kind="feature")
     # The Sign-off ask cuts a draft this long, so step_done refuses after it opened the ask and wrote the notice.
-    refused = await step_done(caller, token, agent_step="sign_off", summary="x" * 9000)
+    refused = await step_done(caller, token, agent_step="sign_off", summary="x" * (START_DRAFT_MAX_CHARS + 1))
     assert "draft_not_shown_in_full" in refused
     assert asks(agent_scope) == [] and notices(agent_scope.db_uri) == []
     assert set(await step_done(caller, token, agent_step="sign_off", summary=SUMMARY)) == {"gate_ask_id"}
     assert notices(agent_scope.db_uri) == [
-        handoff_notice(coordinator, name=name, item_id=item.id, step="Start work", stop="sign-off"),
+        handoff_notice(coordinator, name=name, item_id=item.id, step="Plan", stop="sign-off"),
     ]
 
 

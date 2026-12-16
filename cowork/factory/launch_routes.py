@@ -39,6 +39,7 @@ from cowork.factory.contract import (
     HOSTED_TAB_EXIT_PATH,
     HOSTED_TAB_PATH,
     HOSTED_TAB_RELAUNCH_PATH,
+    HOSTED_TAB_REOPEN_PATH,
     HOSTED_TAB_VISIBILITY_PATH,
     HOSTED_TABS_RESTORABLE_PATH,
     PROJECT_SKILLS_OFF_HEADER,
@@ -49,6 +50,7 @@ from cowork.factory.contract import (
     LAUNCH_FAILED_PATH,
     PLUGIN_SKILLS_MAX,
     SESSION_END_PATH,
+    SKILL_PAGING_HEADER,
     SIDELOAD_PATH,
     GoCheckAnswer,
     GoCheckRequest,
@@ -62,6 +64,7 @@ from cowork.factory.contract import (
     SessionEndRequest,
     SessionIdText,
     SideloadAnswer,
+    session_key,
 )
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH
 from cowork.factory.environment import factory_owner_user_id
@@ -86,7 +89,8 @@ from cowork.factory.launches import (
     CheckoutChanged, GoRefused, GoWorkItemClosed, LaunchNotFound, PermissionChanged, drop_closed_auto_go, fail_launch,
     read_sideload, refresh_changed_checkout, reinstall_mcp_shim_if_missing, reopen_changed_permission, use_go,
 )
-from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, restorable_tabs
+from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, reopen, restorable_tabs
+from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest
 from cowork.factory.session_end import CloseCheckChanged, SessionNotFound, end_session
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore
@@ -199,6 +203,7 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request,
              background: BackgroundTasks) -> GoCheckAnswer:
     """Claim the user's click for this launch. A hosted hand-off advances at spawn. An unused Anton go refused for the
     sidecar's Anton or the Project reopens its ask, so the next click can pick another harness."""
+    body = body.model_copy(update={"skill_paging": body.skill_paging or request.headers.get(SKILL_PAGING_HEADER) == "1"})
     try:
         if body.harness == "anton":
             from cowork.harnesses.base import available_harness_ids
@@ -271,6 +276,13 @@ def launch_failed(session_id: SessionIdText, body: LaunchFailedRequest, db_uri: 
     return Response(status_code=204)
 
 
+def _cleanup_session_key(session_id: SessionIdText) -> str:
+    key = session_key(session_id)
+    if key is None:
+        raise HTTPException(status_code=422, detail="invalid launch request")
+    return key
+
+
 @router.put(factory_route(HOSTED_TAB_PATH), status_code=204, responses={
     404: {"description": (
         "launch_ended: the session ended or its replacement can no longer take ownership; "
@@ -288,7 +300,7 @@ def put_hosted_tab(session_id: SessionIdText, body: HostedTabSpawned, db_uri: Re
     except ValidationError:
         raise HTTPException(status_code=422, detail="invalid launch request") from None
     try:
-        replaced = record_spawned(db_uri=db_uri, session_id=session_id, spawned=body, expected_seq=launch_seq,
+        replaced = record_spawned(db_uri=db_uri, session_id=_cleanup_session_key(session_id), spawned=body, expected_seq=launch_seq,
                                   known_exit=exited, project_skills_off=skills_off is not None)
     except LaunchEnded:
         # A subclass of HostedTabNotFound, so it is caught first.
@@ -305,7 +317,7 @@ def hosted_tab_exited(session_id: SessionIdText, body: HostedTabExit, db_uri: Re
                       launch_seq: LaunchSequence = None) -> Response:
     """The tab's process exited: clear its pid, and close the row unless Cowork quits."""
     try:
-        record_exit(db_uri=db_uri, session_id=session_id, exited=body, expected_seq=launch_seq)
+        record_exit(db_uri=db_uri, session_id=_cleanup_session_key(session_id), exited=body, expected_seq=launch_seq)
     except HostedTabNotFound:
         raise HTTPException(status_code=404, detail="hosted_tab_not_found") from None
     return Response(status_code=204)
@@ -346,7 +358,7 @@ def end_agent(session_id: SessionIdText, db_uri: RegistrationStore, body: Sessio
     appends ``session.ended``, and ``cowork.factory.event_stream._append``
     marks a MindsHub-served agent's total due when the session enters ``done``."""
     try:
-        end_session(db_uri=db_uri, session_id=session_id, ask_ids=body.ask_ids if body is not None else None)
+        end_session(db_uri=db_uri, session_id=_cleanup_session_key(session_id), ask_ids=body.ask_ids if body is not None else None)
     except SessionNotFound:
         raise HTTPException(status_code=404, detail="session_not_found") from None
     except CloseCheckChanged:
@@ -363,13 +375,16 @@ def _owner() -> str:
 
 @router.get(factory_route(FACTORY_SESSION_SKILL_FILES_PATH))
 def session_skill_files(session_id: SessionIdText, db_uri: RegistrationStore, offset: int = Query(ge=0),
-                        namespace_requires: bool = False) -> FactorySkillFilesPage:
+                        namespace_requires: bool = False, launch_seq: LaunchSequence = None) -> FactorySkillFilesPage:
     """Read a bounded page of the session's launch files without consuming another go or re-reading the library."""
     owner = _owner()
     with read_transaction(db_uri=db_uri) as session:
         launch = last_launch_state_in_transaction(session=session, session_id=session_id)
         if launch is None or launch[0].user_id != owner or launch[0].harness not in ("claude_code", "codex_tab"):
             raise HTTPException(status_code=404, detail="session_not_found")
+        if launch_seq is not None and launch_seq != launch[0].seq:
+            raise HTTPException(status_code=412, detail="stale_launch",
+                                headers={NEWEST_LAUNCH_SEQ_HEADER: str(launch[0].seq)})
         expected = launch[0].skill_bundle_digest
         if expected == "":
             return FactorySkillFilesPage(skills=[], next=None)
@@ -427,11 +442,39 @@ def relaunch_hosted_tab(session_id: SessionIdText, body: RelaunchRequest, reques
                         background: BackgroundTasks, launch_seq: LaunchSequence = None) -> RelaunchAnswer:
     """Record a new launch of the agent on its recorded conversation, or with its go's start line after a Codex
     tab's trust step, and answer how to start its process."""
+    body = body.model_copy(update={"skill_paging": body.skill_paging or request.headers.get(SKILL_PAGING_HEADER) == "1"})
     if body.launch_mode is not None and not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
         raise WindowProof.refusal(request=request)
     try:
         return relaunch(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
                         after_response=background.add_task)
+    except RelaunchRefused as refusal:
+        raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
+    except StaleRelaunch as stale:
+        raise HTTPException(
+            status_code=stale.status_code, detail=str(stale), headers={NEWEST_LAUNCH_SEQ_HEADER: str(stale.newest_seq)},
+        ) from None
+    except ExtraFolderUnavailable as unavailable:
+        raise _extra_folder_unavailable(unavailable) from None
+
+
+@router.post(factory_route(HOSTED_TAB_REOPEN_PATH), response_model=TrayReopenAnswer, responses={
+    404: {"description": "session_not_found, as the relaunch answers it"},
+    409: {"description": (
+        "reopen_unavailable: the send no longer waits for the writer's reopen, or the user's Reopen recorded no "
+        "go; go_used: an earlier reopen used that go; branch_not_held: another agent holds the writer's branch "
+        "folders, or they are gone; and every 409 the relaunch answers; nothing was written"
+    )},
+    412: {"description": f"the request named an older launch; {NEWEST_LAUNCH_SEQ_HEADER} names the newest"},
+    503: {"description": "relaunch_late or mcp_shim_unavailable, as the relaunch answers them"},
+})
+def reopen_hosted_tab(session_id: SessionIdText, body: TrayReopenRequest, request: Request, db_uri: RegistrationStore,
+                      background: BackgroundTasks, launch_seq: LaunchSequence = None) -> TrayReopenAnswer:
+    """Reopen an ended agent with a Proposed tray send's notes, on the go the user's Reopen recorded, and answer
+    how to start its process and the send."""
+    try:
+        return reopen(db_uri=db_uri, owner=_owner(), session_id=session_id, request=body, expected_seq=launch_seq,
+                      after_response=background.add_task, skill_paging=request.headers.get(SKILL_PAGING_HEADER) == "1")
     except RelaunchRefused as refusal:
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except StaleRelaunch as stale:

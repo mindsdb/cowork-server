@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import time
@@ -18,7 +19,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.control_errors import StateConflict
 from cowork.coding.skill_layers import (
-    EXHAUSTED_ERRNOS, SkillUnavailable, log_skill_unavailable, pinned_manifest, verified_plugin_page,
+    EXHAUSTED_ERRNOS, SkillUnavailable, log_skill_unavailable, pinned_manifest,
 )
 from cowork.coding.workspace import WorkspaceError
 from cowork.desktop_sandbox import desktop_sandbox_on
@@ -36,7 +37,7 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.go_records import GO_DECISION, GoPick
 from cowork.factory.launch_frame import agent_frame, with_frame
 from cowork.factory.launches import (
-    ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, checked_skill_graph, dependency_layers, fail_launch,
+    ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
 )
 from cowork.factory.library import publish_pending_page
@@ -73,7 +74,7 @@ ANTON_INSTALLED_HEADER = "X-Cowork-Anton-Installed"
 ANTON_REQUIRED_HEADER = "X-Cowork-Anton-Required"
 ANTON_PROBLEM_HEADER = "X-Cowork-Anton-Problem"
 #: What keeps this sidecar's Anton from running a Factory agent: no anton-agent package, a version below
-#: ``ANTON_REQUIRED_VERSION``, or a version at or above it that lacks the worktree support. Mirrored in cowork's
+#: ``ANTON_REQUIRED_VERSION``, or a version at or above it that lacks the Factory worktree or provider support. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 AntonProblem = Literal["not_installed", "too_old", "missing_support"]
 #: The refusals of an Anton go that the same go meets again until the person updates Anton or changes the Project. The
@@ -114,7 +115,7 @@ def anton_package_version() -> str:
     """The installed anton-agent's version, when it is at or above ``ANTON_REQUIRED_VERSION``. Raises ``AntonTooOld``
     with ``not_installed`` or ``too_old`` otherwise. It reads the package's metadata alone, so the go check refuses a
     missing or old Anton before it waits for the agent runtime's warm-up, which imports anton. A version Python's
-    packaging can't read is never below the floor, so only the worktree support decides it."""
+    packaging can't read is never below the floor, so the capability check decides it."""
     try:
         installed = version("anton-agent")
     except PackageNotFoundError:
@@ -133,14 +134,18 @@ def anton_package_version() -> str:
 
 def installed_anton_version() -> str:
     """The installed anton-agent's version, when it can run a Factory agent: at or above the floor
-    (``anton_package_version``) and with the worktree support. Raises ``AntonTooOld`` otherwise."""
+    (``anton_package_version``) and with the worktree, usage and failover controls. Raises ``AntonTooOld`` otherwise."""
     installed = anton_package_version()
     try:
+        from anton.core.llm.provider import ProviderUsageRecord, observe_usage
         from anton.core.session import ChatSession, ChatSessionConfig
-    except ImportError:
+        parameters = inspect.signature(observe_usage).parameters
+    except (ImportError, TypeError, ValueError):
         raise AntonTooOld(problem="missing_support", installed=installed) from None
     if (not {"cell_working_directory", "worktree_dirs"}.issubset(ChatSessionConfig.__dataclass_fields__)
-            or not callable(getattr(ChatSession, "close_worktree_backends", None))):
+            or not callable(getattr(ChatSession, "close_worktree_backends", None))
+            or not {"disable_model_failover", "on_gateway_request", "on_gateway_attempt"}.issubset(parameters)
+            or not {"attempt_id", "agent_id"}.issubset(getattr(ProviderUsageRecord, "model_fields", {}))):
         raise AntonTooOld(problem="missing_support", installed=installed)
     return installed
 
@@ -266,8 +271,7 @@ def verified_anton_skills(conversation_id: str, digest: str | None) -> tuple[tup
         return None
     snapshot = hosted_skill_runtime().snapshots / str(UUID(conversation_id))
     try:
-        manifest, _ = pinned_manifest(snapshot, digest)
-        verified_plugin_page(snapshot=snapshot, bundle=manifest, offset=0, limit=0, namespace_requires=False, verify_all=True)
+        manifest, _ = pinned_manifest(snapshot, digest, verify_files=True)
     except (ValueError, OSError) as error:
         if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
             raise
@@ -278,6 +282,8 @@ def verified_anton_skills(conversation_id: str, digest: str | None) -> tuple[tup
 def requires_anton_turn(*, session: Session, conversation_id: str, project_id: str | None) -> bool:
     if not _factory_chat_ready(session=session, conversation_id=conversation_id, project_id=project_id):
         return False
+    # An existing agent can outlive the sidecar or Anton build that launched it.
+    installed_anton_version()
     state = last_launch_state_in_transaction(session=session, session_id=conversation_id)
     if state is not None:
         verified_anton_skills(conversation_id, state[0].skill_bundle_digest)
@@ -516,6 +522,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             try:
                 graph = checked_skill_graph(work_kind=item.work_kind, flow_agent=pick.flow_agent, harness="anton",
                                             layers=dependency_layers(session=db, project_id=item.project_id))
+                check_skill_warnings(graph, request.skill_warning_revision)
                 runtime.resolve(session_id, None, factory_graph=graph)
                 rollback.callback(runtime.cleanup, session_id)
                 manifest, digest = pinned_manifest(runtime.snapshots / session_id)
@@ -531,8 +538,10 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                                 part_label=checked_proposal.part_label if checked_proposal else None)
             line = launch_skills_instruction(line=row.go_start_line, role=graph.agent_skill, work_kind=item.work_kind,
                                              flow_agent=pick.flow_agent, harness="anton", available_names=names)
+            # The agent runs in this sidecar with its own environment, as a Codex engine session does, so its go
+            # answers no Library folders for desktop main to compare with a tab's config folders.
             issued = use_go_in_transaction(session=db, request=request.model_copy(update={"harness_version": installed}),
-                                           memory_md="", extra_folders=[], engine_start_line=line)
+                                           memory_md="", extra_folders=[], library_folders=[], engine_start_line=line)
             if isinstance(issued, GoCheckAnswer):
                 db.get_one(FactoryEventRow, issued.launch_seq).skill_bundle_digest = digest
                 # launch_session_id spends this click immediately. The opening becomes

@@ -43,6 +43,7 @@ from cowork.factory.ask_records import (
 from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
+from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.inbox_new import marked_seqs, read_unread
@@ -470,6 +471,8 @@ def _open_asks(
             _asks_with_agent_name().where(
                 AskRow.state == "open",
                 or_(col(AskRow.kind).not_in(OWNER_ONLY_ASK_KINDS), AskRow.user_id == owner),
+                # A tray send's reopen go shows on that send's Sent row alone.
+                AskRow.kind != "writer_reopen",
             ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)
         )
     ]
@@ -603,9 +606,11 @@ def _work_items(*, session: Session, owner_user_id: str | None) -> list[Snapshot
     if owner_user_id is None:
         return []
     changed = _changed_seqs(session=session, owner_user_id=owner_user_id)
+    items = read_owner_work_items(session=session, owner_user_id=owner_user_id)
+    suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
     return [
-        SnapshotWorkItem(**item.model_dump(), changed_seq=changed.get(item.id, 0))
-        for item in read_owner_work_items(session=session, owner_user_id=owner_user_id)
+        SnapshotWorkItem(**item.model_dump(), changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id))
+        for item in items
     ]
 
 

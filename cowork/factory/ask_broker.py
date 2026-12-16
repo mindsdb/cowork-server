@@ -539,8 +539,10 @@ def pending_start_draft(*, row: AskRow) -> bool:
 
 def withdrawable(*, row: AskRow) -> bool:
     """Whether an agent's end, relaunch or interruption withdraws this open ask. A rule card,
-    a next-agent ask, a work item change and a Library page's question outlive the agent."""
-    return row.kind not in ("next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart") and not _from_page(row=row)
+    a next-agent ask, a work item change, a tray send's reopen go and a Library page's question outlive the agent."""
+    return row.kind not in (
+        "next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart", "writer_reopen",
+    ) and not _from_page(row=row)
 
 
 def open_session_asks(
@@ -695,6 +697,7 @@ def record_opening_in_transaction(
         source in ("window", "sidecar") and ask.handoff is not None
         or source == "sidecar" and (_from_page(row=ask) or ask.kind in {
             "next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart",
+            "writer_reopen",
         })
     )
     if ask.session_id is not None and not sidecar_owned and not _current_opening(
@@ -906,12 +909,12 @@ class AskBroker:
             page_id = row.page_id if row is not None and _from_page(row=row) and row.state == "open" else None
         if page_id is None:
             return
-        from cowork.factory.library import check_page_file
+        from cowork.factory.library import PageLocationError, check_page_file
 
         try:
             check_page_file(db_uri=self.db_uri, page_id=page_id)
-        except OSError:
-            # The answer's own check refuses a file it can't read, with its reason.
+        except (OSError, PageLocationError):
+            # The answer's own check refuses a file it can't read or place, with its reason.
             logger.warning("Could not check a page question's file before its answer", extra={
                 "event": "operation_failed", "operation": "check_page_file",
             })

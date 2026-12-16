@@ -10,7 +10,7 @@ from cowork.coding.contracts import CodingEvent, EventType
 from cowork.coding.control_errors import InstructionQueueFull, NoActiveTurn, TrayQuestionPending
 from cowork.factory.engine_capture import is_confirmed_steer
 from cowork.factory.event_stream import append_in_transaction
-from cowork.factory.events import TurnEndedData, TurnStartedData
+from cowork.factory.events import SessionLaunchingData, TurnEndedData, TurnStartedData
 from cowork.factory.input_contracts import EngineSubmission, TrayInput
 from cowork.factory.models import FactoryEventRow, FactorySessionRow, LibraryTraySendRow
 from cowork.factory.notifier import notifier_for
@@ -40,6 +40,23 @@ def current_instruction(*, db_uri: str, session_id: str, submission: EngineSubmi
             and (launch.user_id, launch.project_id, launch.harness) == (send.owner_user_id, send.project_id, send.harness)
             and send.session_id == session_id and send.engine_instruction_id == submission.tray_instruction_id
             and send.harness == "codex_engine" and _waiting(send=send)
+        )
+
+
+def reopening_send(*, db_uri: str, session_id: str, submission: EngineSubmission) -> bool:
+    """Whether ``submission`` delivers the send whose go reopened the ended engine writer ``session_id``, on the
+    reopen's own launch (``tray.retry_send`` with ``reopen``). End agent cancelled the writer's task, and Code refuses
+    a Library send to a cancelled task until the user resumes it; the user's Reopen and Send are that resume."""
+    from cowork.factory.tray_reopen import reopen_go_used
+
+    with read_transaction(db_uri=db_uri) as db:
+        send = db.get(LibraryTraySendRow, submission.tray_send_id)
+        launch = active_launch_in_transaction(session=db, session_id=session_id)
+        return (
+            send is not None and launch is not None and launch.seq == submission.launch_seq
+            and launch.harness == "codex_engine" and send.session_id == session_id
+            and SessionLaunchingData.model_validate(launch.data).relaunch == "reopen"
+            and reopen_go_used(session=db, send=send)
         )
 
 

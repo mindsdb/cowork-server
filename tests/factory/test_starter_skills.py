@@ -22,24 +22,27 @@ KINDS = {
     "pr-fix": {"review": "review-own-pr"},
 }
 STEPS = {
-    "start-work": ("Draft", "Ticket draft", "Your sign-off", "Create the ticket"),
-    "kickoff-ticket": ("Plan", "Code", "Your sign-off"),
-    "review-own-pr": ("Verify", "Fix plan", "Push fixes", "Your sign-off", "Ask for reviews"),
-    "find-and-fix": ("Reproduce", "Find the cause", "Plan the fix", "Fix", "Your sign-off"),
+    "start-work": ("Draft", "Ticket draft", "Sign-off", "Create the ticket"),
+    "kickoff-ticket": ("Build plan", "Code", "Sign-off"),
+    "review-own-pr": ("Verify", "Fix plan", "Push fixes", "Sign-off", "Ask for reviews"),
+    "find-and-fix": ("Reproduce", "Find the cause", "Fix plan", "Fix", "Sign-off"),
     "answer-question": ("Answer",),
-    "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Your sign-off", "Post"),
+    "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
 }
 AGENTS = (*STEPS, "coordinator")
 SHARED = {"findings-format", "cowork-review", "anton-git-pr"}
 PICKS = {"recommended_harness", "recommended_model", "recommended_effort", "recommended_mode"}
 STEP_IDS = {
-    "Create the ticket": "create_ticket", "Your sign-off": "sign_off", "Find the cause": "find_cause",
-    "Plan the fix": "plan_fix", "Read the ask": "read_ask",
+    "Create the ticket": "create_ticket", "Sign-off": "sign_off", "Build plan": "plan", "Find the cause": "find_cause",
+    "Read the ask": "read_ask",
 }
+#: A step two skills show under one name with different ids: Debug's Fix plan is plan_fix, and Review's is fix_plan.
+SKILL_STEP_IDS = {("find-and-fix", "Fix plan"): "plan_fix"}
 #: The tools the coordinator's skill may name, each one the sidecar serves the coordinator.
 COORDINATOR_TOOLS = {
     "library_read", "library_write", "session_list", "work_item_list", "work_item_get", "session_propose",
-    "mail_read", "mail_send", "resume_card_write",
+    "mail_read", "mail_send", "resume_card_write", "mail_who", "mail_reply", "mail_done", "ask_user",
+    "github_pr_status", "linear_issue_get", "work_item_propose",
 }
 #: The agent skills that run a repository's checks and read its facts first, the Review skills that read them only
 #: after their provisional findings, and the agent skills that run no checks.
@@ -148,7 +151,7 @@ def test_the_coordinator_reads_gates_and_only_treats_the_persons_decision_as_app
     body = prose("coordinator")
     assert "gates" in body and "work_item_get" in body
     assert "mail_send" in body and re.search(r"never (use )?sendmessage", body)
-    assert re.search(r"peer message[^.]*never grants the user's go", body)
+    assert re.search(r"peer message[^.]*never grants the user's approval", body)
     assert "missing tool" in body and "never substitute a shell command" in body
 
 
@@ -173,10 +176,10 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
     pages = body[body.index("## project pages"):]
     assert "never write readme" in pages
     in_order(pages, "start of each turn", "library_read", "project:state", "project:log", "project:context",
-             "session_list", "notices", "work_item_list")
+             "session_list", "notices", "mail_read", "work_item_list")
     in_order(pages, "close, drop, reopen or hand-off that the log doesn't name", "library_write and kind log",
              "only the new entry", "short id", "its initiative when context's initiatives section names one",
-             "done, dropped or reopened", "its step and its stop",
+             "done, dropped or reopened", "its step and its stop", "ending with the check under hand-offs",
              "cowork dates the entry and puts it on top")
     # A close with no notice, such as one before this coordinator started, still gets its entry once.
     in_order(pages, 'work_item_list(state="done")', 'work_item_list(state="dropped")', "against the log",
@@ -191,6 +194,65 @@ def test_the_coordinator_keeps_the_project_pages_from_its_reads_and_notices():
              "save with its new version")
 
 
+
+def _coordinator_section(heading):
+    body = prose("coordinator")
+    start = body.index(f"## {heading}")
+    end = body.find("## ", start + 3)
+    return body[start:end if end >= 0 else len(body)]
+
+
+def test_the_coordinator_answers_agents_from_the_users_words_and_never_gives_a_go():
+    section = _coordinator_section("agents' questions")
+    in_order(section, "mail_who", "mail_send", "mail_reply", "user's own words", "description and notes",
+             "context's rules", "state's decisions", "quote the words you relied on", "mail_done")
+    in_order(section, "don't settle the question", "tell the agent to raise an ask to the user", "never guess")
+    in_order(section, "never the user's go or sign-off", '"go ahead", "approved" or "signed off"')
+    in_order(section, "user's words, quoted", "on that agent's own ask", "a go you relay doesn't count")
+
+
+def test_the_coordinator_checks_each_hand_off_against_the_users_words():
+    section = _coordinator_section("hand-offs")
+    in_order(section, "hand-off notice", "work_item_get", "notes page", "library_read", "commits and diff")
+    in_order(section, "against the user's words", "not against a ticket's text")
+    in_order(section, "one line", '"gap: <what the description asks> is missing from <what>"',
+             '"matches the description"')
+    in_order(section, "needs the user's decision", "waiting on", "becomes an ask")
+
+
+def test_the_coordinator_asks_in_full_and_never_points_back():
+    section = _coordinator_section("asks to the user")
+    in_order(section, "every question for the user with ask_user", "never only as chat text")
+    in_order(section, "restates every open item in full", "links", "the choices", "recommendation",
+             "who acts in each choice")
+    in_order(section, "never point back at an earlier message")
+    in_order(section, "expires", "waiting on", "raise the question again in full")
+
+
+def test_the_coordinator_holds_work_until_its_dependency_merges():
+    section = _coordinator_section("preparing a work item")
+    in_order(section, '"waits on: after <short id>"', '"waits on: none"', "in the same turn")
+    in_order(section, "clears only when its pr merged", "ready for qa, passed qa or done",
+             "an open pr or in progress doesn't clear it")
+    in_order(section, "merged pr whose ticket", "status lags")
+    in_order(section, "hold the proposal", "in start order", "its own work item and agent",
+             "an input to the user's plan, not its requirement")
+
+
+def test_the_coordinator_keeps_records_current():
+    section = _coordinator_section("records and status")
+    in_order(section, "state's decisions", "replaces any older line it contradicts")
+    in_order(section, "drops is struck", "never raised again")
+    in_order(section, "four buckets", "live", "in review", "planned with a ticket", "planned with no ticket")
+    in_order(section, "resume card", "session_propose", "replaces")
+
+
+def test_the_coordinator_skill_names_no_time_zone_or_organization():
+    body = prose("coordinator")
+    for word in ("eastern", "pacific", "utc", "mindsdb", "mindshub"):
+        assert not re.search(rf"\b{word}\b", body), word
+    assert not re.search(r"\b[a-z0-9-]+/[a-z0-9-]+#\d+", body), "names a repository's PR"
+
 @pytest.mark.parametrize("name", STEPS)
 def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_frame(name):
     # The launch frame carries the work item read, the messaging rules, the missing-tool rule and the hand-off.
@@ -201,7 +263,7 @@ def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_fram
     assert body.count(HAND_OFF_TAKES_THE_PICKS) == (1 if name in SUGGESTERS else 0), name
     body = body.replace(HAND_OFF_TAKES_THE_PICKS, "")
     for line in ("read the work item, its description and its gates", "work_item_note_append", "sendmessage",
-                 "peer message", "never grants the user's go", "never substitute a shell command",
+                 "peer message", "never grants the user's approval", "never substitute a shell command",
                  "for the next agent", "immediately before the final step_done", "never start that agent"):
         assert line not in body, (name, line)
     assert not re.search(r"send next as", body), name
@@ -217,28 +279,62 @@ def test_each_agent_reports_all_its_steps(name, steps):
     reported = re.findall(step_line, lines, re.IGNORECASE | re.MULTILINE)
     assert [step for step, _ in reported] == list(steps)
     for step, details in reported:
-        step_id = STEP_IDS.get(step, step.lower().replace(" ", "_"))
+        step_id = SKILL_STEP_IDS.get((name, step)) or STEP_IDS.get(step, step.lower().replace(" ", "_"))
         assert re.search(rf"(?<!\w){step_id}(?!\w)", details), step_id
     assert "step_done" in body and "agent_step" in body
 
 
-def test_start_work_saves_the_draft_before_requesting_one_durable_sign_off():
+def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it_is_signed():
     body = prose("start-work")
-    in_order(body, "prepare a draft", "sources", "provider linear", "pasted ticket link",
+    in_order(body, "prepare the whole ticket", "sources", "provider linear", "pasted ticket link",
              "reuse its ref and url", "never request a second ticket", "existing linear issue",
-             "saved draft", "person's note", "resume_card_write", "manual and auto",
+             "send back attempt", "ended before the person answered its draft", "earlier draft", "any note",
+             "sent_back_draft", "work_item_get", "revise that draft", "resume_card_write", "manual and auto",
              'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
-             "when they sign off", "send back", "separate create the ticket decision")
+             "adds the draft to the work item's description when they sign off", "send back",
+             "separate create the ticket decision")
     assert "ask_user" not in body
+
+
+def test_start_work_drafts_the_whole_ticket_within_its_bound():
+    body = prose("start-work")
+    in_order(body, "the whole ticket, not a short note", "the goal and who it is for", "why it matters",
+             "what happens today and what should happen", "in scope and out of scope",
+             "acceptance criteria as checks the work must pass", "how to test them",
+             "text that goes to the tracker", "text the next agents work from", "under 65,536 characters")
+
+
+def test_no_skill_says_the_draft_is_saved_or_retained_before_the_sign_off():
+    body = prose("start-work")
+    for stale in ("saved draft", "draft retained", "retained on the work item", "on the item", "keep the draft on the work item"):
+        assert stale not in body, stale
+    assert "adds nothing when they choose send back" in body
+
+
+@pytest.mark.parametrize(("name", "what"), (
+    ("kickoff-ticket", "what you built, what you left out, and how you checked it"),
+    ("find-and-fix", "what you fixed, what you left out, and how you checked it"),
+    ("review-own-pr", "what you found, what you changed in your fixes, and how you checked it"),
+))
+def test_build_debug_and_review_append_what_changed_before_their_sign_off(name, what):
+    body = prose(name)
+    in_order(body, "before you open sign-off, append what changed to the work item's description",
+             "short heading of your own", what, "a few lines, not the diff", "sign-off operation",
+             'step_done(agent_step="sign_off", summary=...)')
+    # The launch frame names the tool, so no skill does.
+    assert "work_item_note_append" not in body and "note_append" not in body
 
 
 @pytest.mark.parametrize("kind", [kind for kind, roles in KINDS.items() if "start-work" in roles])
 def test_each_start_work_kind_opens_sign_off_and_stops(kind):
     body = prose(kind)
-    in_order(body, "saves the draft", 'step_done(agent_step="sign_off", summary=...)', "ends its turn")
+    in_order(body, 'step_done(agent_step="sign_off", summary=...)', "ends its turn", "when the person signs off",
+             "adds the draft to the work item's description")
+    # The draft enters the description at the person's sign-off, so no kind says Start work saves it first.
+    assert "saves the draft" not in body and "keep the draft on the item" not in body
     assert "ask_user" not in body
     if kind == "general":
-        in_order(body, "skip ticket creation", "sign-off", "cowork offers answer", "user closes")
+        in_order(body, "skip ticket creation", "sign-off", "offers answer", "user closes")
 
 
 def test_pr_reviews_only_agent_keeps_its_own_sign_off():
@@ -263,8 +359,9 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
         )
         # The launch text also tells agents without the role skill when to stop.
         assert approval_instruction(agent, harness=harness) == (
-            " Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
-            "Omit next and end your turn. Cowork opens the next prompt when the person signs off." if agent == "start_work" else "")
+            " Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+            "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt when the "
+            "person signs off." if agent == "start_work" else "")
     for name in names:
         # Claude Code's plugin and Codex's snapshot both carry the named skill.
         assert name in starter_skill_names(work_kind, agent)
@@ -272,8 +369,9 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
     # names none, not even in the approval's sentence.
     assert skills_instruction(work_kind, agent, harness="codex_tab") == ""
     assert approval_instruction(agent, harness="codex_tab") == (
-        " Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
-        "Omit next and end your turn. Cowork opens the next prompt when the person signs off." if agent == "start_work" else "")
+        " Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
+        "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt when the "
+        "person signs off." if agent == "start_work" else "")
 
 
 def test_the_plugin_name_matches_the_desktops_inline_plugin():
@@ -298,7 +396,7 @@ def test_build_and_debug_refresh_only_an_unstarted_branch_and_estimate_the_plan(
     body = prose(name)
     in_order(body, "fetch", "base first", "no commits of its own", "fast-forward", "own commits",
              "leave the branch", "merge on the pr branch", "never rebase pushed commits")
-    in_order(body, "plan page", "estimate_set", "plan go", "sign-off", "pr_create_draft")
+    in_order(body, "plan page", "estimate_set", "plan approval", "sign-off", "pr_create_draft")
 
 
 #: What every job skill says about a progress report, word for word.
@@ -308,7 +406,8 @@ PLAN_MODE_REPORTS = (
 )
 #: What Build's skill adds to it, word for word.
 SPLIT_REPORT = (
-    " The one exception is a split's `step_done`, which you make in plan mode before the go, as the Plan step says."
+    " The one exception is a split's `step_done`, which you make in plan mode before the approval, as the Build plan "
+    "step says."
 )
 
 
@@ -327,8 +426,8 @@ def test_every_job_skill_says_plan_mode_asks_before_a_progress_report(name):
 #: Each writer's skill, the pages it saves before plan mode, and when it saves them once it is in plan mode.
 CLAUDE_CODE_PLAN_PAGES = {
     "kickoff-ticket": ("the page", "after the user approves your plan in ExitPlanMode"),
-    "find-and-fix": ("your pages", "after the go"),
-    "review-own-pr": ("the findings page", "after the go"),
+    "find-and-fix": ("your pages", "after the approval"),
+    "review-own-pr": ("the findings page", "after the approval"),
 }
 
 
@@ -344,12 +443,13 @@ def test_claude_code_writers_report_after_the_go_and_keep_their_plan_whole(name,
                  f"`step_done` progress reports included. So write {pages} and report your steps before you call "
                  f"EnterPlanMode, or {after} if you are already in plan mode.")
     split = ("A split's `step_done` is the one exception: it opens the plan ask, so in plan mode make that call before "
-             "the go, and it runs once the user allows it. The plan ask's decision is the split's go. That go leaves "
-             "you in plan mode, so then present the approved plan with ExitPlanMode before your next write.")
+             "the approval, and it runs once the user allows it. The plan ask's decision is the split's approval. That "
+             "approval leaves you in plan mode, so then present the approved plan with ExitPlanMode before your next write.")
     present = "plan with ExitPlanMode and wait for the answer, which comes from the Inbox or the tab."
     whole = (f"Keep the plan under {ASK_PLAN_MAX_CHARS:,} characters, and leave credential-shaped `name: value` or "
              "`name=value` text, such as a `token: str` field or `password=…`, out of it, since the Inbox answers "
-             "only a plan it can show in full, and only the tab answers any other. An ExitPlanMode error is never a go.")
+             "only a plan it can show in full, and only the tab answers any other. An ExitPlanMode error is never an "
+             "approval.")
     assert (split in text) == (name == "kickoff-ticket")
     # The plan-mode rule, Build's split, the ExitPlanMode plan and its bound, then the Codex sentence with its own.
     in_order(text, plan_mode, *([split] if name == "kickoff-ticket" else []), present, whole, "In a Codex session")
@@ -362,24 +462,24 @@ def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs()
     in_order(plan, "part label", "child instructions", "only the parent", "step_done(agent_step)")
     part_plan = plan[plan.index("entry in parts"):]
     assert PICKS <= set(re.findall(r"recommended_\w+", part_plan))
-    in_order(part_plan, "step_done", "proposed parts", "plan ask", "plan go")
+    in_order(part_plan, "step_done", "proposed parts", "plan ask", "plan approval")
     in_order(child, "worktree", "part_set", "label", "agent_step", "code", "omit state",
              "commit", "checks", "resume_card_write", "part_set", "done", "mail_send", "parent")
     assert "pr_create_draft" not in child and "step_done" not in child
-    in_order(parent, "linear_issue_create", "user's own go", "part_set", "sub_issue",
+    in_order(parent, "linear_issue_create", "user's own approval", "part_set", "sub_issue",
              "merge every completed part", "git merge --no-ff", "every repository that part changed",
              "cannot resolve a conflict", "ask_user", "conflicting files", "wait for the answer",
              "finish the merge in each affected repository", "part_set", "merged", "checks on the combined result",
-             "parts passed separately", "failing combined check blocks your sign-off, draft pr requests and hand-off",
+             "parts passed separately", "failing combined check blocks the sign-off, draft pr requests and hand-off",
              "fix the failure", "ask_user", "repository and failing command", "repeat the checks",
-             "pass in every repository", "after your sign-off", "one draft pr per", "pr_create_draft", "merge order", "allow once")
+             "pass in every repository", "after the sign-off", "one draft pr per", "pr_create_draft", "merge order", "allow once")
     in_order(parent, "tool is missing", "no git push or gh", "no draft pr opened")
 
 
 def test_review_reads_threads_at_fix_plan_and_leaves_public_actions_to_the_person():
     review = prose("review-own-pr")
     in_order(review, "2. fix plan.", "github_pr_status", "unresolved_threads", "fix, reply, resolve, or leave",
-             "fold each fix", "exact draft reply", "go before editing",
+             "fold each fix", "exact draft reply", "approval before editing",
              "sign-off", "after sign off", "already resolved", "already posted", "target and exact reply",
              "reaches other people ask", "prompts for this exact action", "person's approval", "auto sign-off leaves the draft pending",
              "unanswered ask", "missing tool", "keep the draft", "copy message")
@@ -387,7 +487,7 @@ def test_review_reads_threads_at_fix_plan_and_leaves_public_actions_to_the_perso
 
 def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_the_existing_pr():
     body = prose("review-own-pr")
-    in_order(body, "preceding agent's worktree", "debug's for a debug work item", "build's otherwise", "verify on a debug", "reproduction", "fix plan", "go before editing",
+    in_order(body, "preceding agent's worktree", "debug's for a debug work item", "build's otherwise", "verify on a debug", "reproduction", "fix plan", "approval before editing",
              "push fixes", "pr_create_draft", "allow once", "existing pr", "only for a repository that has none",
              "tool is missing", "no git push or gh", "fixes were not pushed",
              "send back", "redo by debug on a debug work item", "by build on other kinds", "ask for reviews", "copy message")
@@ -429,7 +529,8 @@ def test_answer_pr_review_coordinator_and_anton_follow_their_distinct_endings():
     review = prose("pr-review")
     in_order(review, "independent findings", "existing review threads", "credit an existing discussion",
              "new evidence", "omit duplicate comments")
-    in_order(review, "draft comments", "sign-off", "post.", "reaches other people", "approved comments")
+    in_order(review, "draft comments", "sign-off", "post.", "reaches other people",
+             "post only the comments the person approves")
     coordinator = prose("coordinator")
     assert "session_propose" in coordinator and "resume_card_write" in coordinator
     assert "step_done" not in coordinator

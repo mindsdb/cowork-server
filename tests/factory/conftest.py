@@ -304,6 +304,18 @@ def pr_work(factory_home, factory_work_item_project, add_work_item_project_resou
 
 
 @pytest.fixture
+def watched_home(factory_home, monkeypatch):
+    """A store whose Library watcher can run: its own memory folder and a signed-in owner, ``owner``."""
+    memory = factory_home.home / "memory"
+    memory.mkdir()
+    monkeypatch.setenv("COWORK_MEMORY_DIR", str(memory))
+    monkeypatch.setenv("COWORK_FACTORY_OWNER_USER_ID", "owner")
+    get_app_settings.cache_clear()
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    return factory_home
+
+
+@pytest.fixture
 def write_report(factory_home):
     """Save a Library report as the agent ``start-12`` through ``write_page``."""
     from cowork.factory import library

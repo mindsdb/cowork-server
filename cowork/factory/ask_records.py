@@ -53,13 +53,15 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
-    "coordinator_replace", "coordinator_restart",
+    "coordinator_replace", "coordinator_restart", "writer_reopen",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
-#: or cancels in the Inbox (``cowork.factory.session_end``).
+#: or cancels in the Inbox (``cowork.factory.session_end``). A
+#: ``writer_reopen`` is the tray's go to reopen an ended writer with a send's
+#: notes, which only that send's Sent row shows (``cowork.factory.tray_reopen``).
 NONBLOCKING_ASK_KINDS = frozenset({"rule_proposal", "work_item_change", "memory_change", "session_close",
-                                    "coordinator_replace", "coordinator_restart"})
+                                    "coordinator_replace", "coordinator_restart", "writer_reopen"})
 MemorySlot = Literal["profile", "rules", "lessons"]
 #: A repository item is a fact an agent learned about one of its work item's
 #: repositories; it lives in that repository's ``lessons`` slot.
@@ -130,9 +132,11 @@ class Proposal(BaseModel):
     #: hand-off stores its suggestion in ``recommended_harness`` through
     #: ``recommended_ultracode``, with ``suggested_by``: the card shows it, the
     #: proposal opens on it, and the launch records it as its recommendation
-    #: (``launches._recommended``). A coordinator's ``session_propose`` stores
-    #: these with no ``suggested_by``, so no card shows them and no launch
-    #: records them.
+    #: (``launches._recommended``). On the Start box's own proposal they are the
+    #: coordinator's suggestion that the box or Plan's card opened on, kept at
+    #: the click for the launch's record (``start_box._record_suggestion``). A
+    #: coordinator's ``session_propose`` stores these with no ``suggested_by``,
+    #: so no card shows them and no launch records them.
     recommended_harness: Harness | None = None
     recommended_model: ModelId | None = None
     recommended_effort: ClaudeStartEffort | CodexEffort | None = None

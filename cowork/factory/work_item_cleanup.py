@@ -16,20 +16,22 @@ from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlmodel import select
+from sqlmodel import Session, select
 
 from cowork.coding.git_transport import is_valid_branch_name
 from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW, PinnedDir, dir_atomic_write, dir_exists, dir_lstat, dir_open, dir_rename_exclusively,
     dir_rmdir, dir_rmtree, dir_scandir, dir_unlink,
-    is_child_name, open_pinned_child, pinned_dir,
+    is_child_name, open_pinned_child, opened_subdir_nofollow, pinned_dir,
 )
+from cowork.common.record_files import read_record_bytes
 from cowork.factory import branch_worktrees, worktrees
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.branch_ownership import branch_generation, record_lifetime
+from cowork.factory.contract import session_key
 from cowork.factory.git_worktree_list import checked_out_branches
-from cowork.factory.models import FactoryBranchWorktree, FactoryWorkItemRepositoryRow, FactoryWorktree
+from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryHostedTab, FactoryWorkItemRepositoryRow, FactoryWorktree
 from cowork.factory.work_item_branch import GIT_TIMEOUT_SECONDS, REPOSITORY_VARIABLES, checkout_identity
 from cowork.factory.work_item_contracts import WorkItemRepository
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -159,7 +161,10 @@ def _git(cwd: Path, *args: str, allowed: tuple[int, ...] = (0,), input_text: str
         cwd, "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
         "-c", f"core.hooksPath={os.devnull}", *args, input_text=input_text, check=False,
         environment={"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
-        timeout=GIT_TIMEOUT_SECONDS, unset=REPOSITORY_VARIABLES,
+        # A shell's pathspec mode must not make the tracked-skill query return an empty index.
+        timeout=GIT_TIMEOUT_SECONDS, unset=REPOSITORY_VARIABLES | {
+            "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+        },
     )
     if result.returncode not in allowed:
         raise WorkspaceError("Git could not verify the work item's local checkout or remote.")
@@ -776,7 +781,64 @@ def _remove_marked_skill(parent: PinnedDir, name: str) -> None:
         dir_rmdir(parent, name)
 
 
-def _remove_codex_skills(checkout: PinnedDir, session_ids: frozenset[str]) -> None:
+def remove_tab_skill_copies(*, session: Session, session_id: str, owner: str) -> None:
+    """Find the tab's primary checkout after a restart or a transfer of its branch lease."""
+    tab = session.get(FactoryHostedTab, session_id)
+    if tab is None or tab.user_id != owner or tab.harness != "codex_tab" or tab.worktree is None:
+        return
+    key = session_key(tab.tab_id)
+    worktree = worktrees.worktree_key(tab.worktree)
+    if key is None or worktree is None:
+        return
+    row = session.exec(select(FactoryWorktree).where(
+        FactoryWorktree.public_id == worktree, FactoryWorktree.owner_user_id == owner,
+        FactoryWorktree.work_item_id == tab.work_item_id,
+    )).one_or_none()
+    if (row is None or row.removed_at is not None or row.kind != "worktree"
+            or row.path != tab.cwd or not row.resource_id or not is_child_name(row.resource_id) or not row.source_path):
+        return
+    if row.session_id != key and session.get(FactoryBranchLease, (key, row.id)) is None:
+        return
+    root = worktrees._row_root(row)
+    expected = worktrees._workspaces_root(root) / row.session_id / row.resource_id
+    if not is_child_name(row.session_id) or Path(row.path) != expected or not os.path.lexists(expected):
+        return
+    with managed_directory(root, "workspaces", row.session_id, row.resource_id, create=False) as checkout:
+        _remove_codex_skills(checkout, frozenset({key}), source=Path(row.source_path))
+
+
+def _codex_worktree_git_dir(checkout: PinnedDir, source: Path) -> Path:
+    """Find the index registered for this checkout in the recorded repository."""
+    pointer = dir_lstat(checkout, ".git")
+    if not stat.S_ISREG(pointer.st_mode) or getattr(pointer, "st_reparse_tag", 0):
+        raise WorkspaceError("The recorded Codex worktree no longer has its Git pointer.")
+    identity = _git(checkout.path, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                    "--git-common-dir", "--absolute-git-dir").stdout.splitlines()
+    common = Path(_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.rstrip("\n"))
+    if len(identity) != 3 or list(map(Path, identity[:2])) != [checkout.path, common]:
+        raise WorkspaceError("The recorded Codex worktree belongs to another checkout.")
+    admin = Path(identity[2])
+    if admin.parent != common / "worktrees" or not is_child_name(admin.name):
+        raise WorkspaceError("The recorded Codex worktree has no linked-worktree registration.")
+    with opened_subdir_nofollow(common, "worktrees", admin.name) as registration:
+        backlink = dir_lstat(registration, "gitdir")
+        if not stat.S_ISREG(backlink.st_mode) or getattr(backlink, "st_reparse_tag", 0):
+            raise WorkspaceError("The Codex worktree registration no longer identifies its checkout.")
+        content = read_record_bytes(directory=registration, name="gitdir")
+    # Compare against Git's absolute or relative spelling without opening a path supplied by the backlink.
+    registered = Path(os.fsdecode(content).rstrip("\r\n"))
+    expected = checkout.path / ".git"
+    if not registered.is_absolute():
+        try:
+            expected = Path(os.path.relpath(expected, admin))
+        except ValueError as error:
+            raise WorkspaceError("The Codex worktree registration is on a different volume.") from error
+    if registered != expected:
+        raise WorkspaceError("The Codex worktree registration belongs to another checkout.")
+    return admin
+
+
+def _remove_codex_skills(checkout: PinnedDir, session_ids: frozenset[str], *, source: Path | None = None) -> None:
     """Remove this item's desktop copies, using the ownership checks in worktree-sideload.ts."""
     with ExitStack() as stack:
         folder = checkout
@@ -793,7 +855,13 @@ def _remove_codex_skills(checkout: PinnedDir, session_ids: frozenset[str]) -> No
             names = [entry.name for entry in entries if entry.name.startswith(prefixes)]
         if not names:
             return
-        raw = _git(checkout.path, "ls-files", "-z", "--", ":(icase).agents/skills").stdout
+        git_options: tuple[str, ...] = ()
+        if source is not None:
+            admin = _codex_worktree_git_dir(checkout, source)
+            git_options = (f"--git-dir={admin}", f"--work-tree={checkout.path}")
+        raw = _git(checkout.path, *git_options, "ls-files", "-z", "--", ":(icase).agents/skills").stdout
+        if checkout.fd is not None and not os.path.samestat(os.fstat(checkout.fd), checkout.path.lstat()):
+            raise WorkspaceError("The checkout moved while Git checked its tracked skill folders.")
         tracked = set()
         for path in filter(None, raw.split("\0")):
             parts = path.split("/", 3)

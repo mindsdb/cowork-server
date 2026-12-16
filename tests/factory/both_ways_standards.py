@@ -28,7 +28,6 @@ mode lines.
 
 import os
 from collections.abc import Callable
-from pathlib import Path
 from typing import Literal, get_args
 from uuid import uuid4
 
@@ -37,6 +36,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 from sqlmodel import select
 
+from cowork.common.paths import rejoined_path
 from cowork.factory.contract import HOSTED_TAB_PATH, GoCheckAnswer, GoCheckRequest, StartHarness
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
@@ -162,7 +162,9 @@ async def _go(*, client: httpx.AsyncClient, store: Store, case: StandardsCase) -
         )
         # As engine_launch.launch_engine binds the go before the engine's task starts.
         with writer_lock(db_uri=store.db_uri), write_transaction(db_uri=store.db_uri) as db:
-            answer = use_go_in_transaction(session=db, request=request, memory_md="", extra_folders=[])
+            answer = use_go_in_transaction(
+                session=db, request=request, memory_md="", extra_folders=[], library_folders=[],
+            )
         assert isinstance(answer, GoCheckAnswer), answer
         instructions = _engine_instructions(store, session_id=session_id)
         return StandardsLaunch(
@@ -244,7 +246,7 @@ def _capture_file():
     yield
     if len(_captured) == 2 * len(CASES):
         fixture = standards_fixture(commit=os.environ[CAPTURE_COMMIT_VAR], launches=_captured)
-        Path(os.environ[CAPTURE_PATH_VAR]).write_text(fixture.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        rejoined_path(os.environ[CAPTURE_PATH_VAR]).write_text(fixture.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
 
 @pytest.mark.skipif(CAPTURE_PATH_VAR not in os.environ, reason=f"captures the fixture only with {CAPTURE_PATH_VAR} set")

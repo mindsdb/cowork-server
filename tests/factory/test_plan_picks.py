@@ -363,9 +363,9 @@ async def test_an_approval_with_other_rows_holds_the_agent_and_saves_them_once_t
 
 #: Each writer, and the line its held go types: the step its plan goes on to.
 WRITER_GO_LINES: list[tuple[FlowAgent, str]] = [
-    ("build", "Your plan has the go. Go on to Code."),
-    ("debug", "Your plan has the go. Go on to Fix."),
-    ("review", "Your plan has the go. Go on to Push fixes."),
+    ("build", "Your plan is approved. Go on to Code."),
+    ("debug", "Your plan is approved. Go on to Fix."),
+    ("review", "Your plan is approved. Go on to Push fixes."),
 ]
 
 
@@ -460,7 +460,7 @@ async def test_only_an_approval_takes_rows_or_autos_mark(store, tmp_path, body):
 #: plan goes on to no build, as under the person's own plan default, and a writer whose picks take no save.
 ROWS_NOT_TAKEN: list[tuple[str, FlowAgent, bool]] = [
     ("a coordinator whose launch is open", "coordinator", True),
-    ("Start work", "start_work", True),
+    ("Plan", "start_work", True),
     ("PR review", "pr_review", True),
     ("Answer", "answer", True),
     ("a writer whose process hasn't registered", "build", False),
@@ -555,8 +555,8 @@ async def test_the_start_again_after_a_held_approval_goes_on_to_code_once(store,
 
 
 async def test_an_approval_held_for_an_agent_with_no_build_step_carries_no_go(store, tmp_path):
-    """An approval held before only a writer's plan could take one, as a store kept from then holds it. Start work
-    has no build step to go on to, so its start again carries no go."""
+    """An approval held before only a writer's plan could take one, as a store kept from then holds it. The Plan
+    agent has no build step to go on to, so its start again carries no go."""
     async with _client() as client:
         agent = await launched_writer(client, store, tmp_path, flow_agent="start_work")
         sent_at = await _plan_answered(client, agent, opened=at(3), body=APPROVE, by="hook_allow")
@@ -728,7 +728,7 @@ async def test_autos_held_go_goes_only_into_a_process_on_mindshub(store, tmp_pat
                              headers={**seq_headers(seq=writer.agent.launch_seq), **WINDOW}, launch_mode="own_login")
         assert own.status_code == 200, own.text
         assert (own.json()["launch_mode"], "held_plan_go" in own.json()) == ("own_login", carries)
-        assert own.json().get("untyped_plan_go") == (None if carries else "Your plan has the go. Go on to Code.")
+        assert own.json().get("untyped_plan_go") == (None if carries else "Your plan is approved. Go on to Code.")
 
 
 async def test_a_plan_the_agent_opens_after_its_held_approval_takes_the_go_away(store, tmp_path):

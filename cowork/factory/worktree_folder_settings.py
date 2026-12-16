@@ -8,11 +8,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import JSON, column, inspect, table
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from cowork.coding.engines.codex_config import within
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory.models import FactoryProjectWorktreeFolder
+from cowork.factory.models import FactoryProjectLibraryFolder, FactoryProjectWorktreeFolder, FactoryWorktree
 from cowork.factory.worktree_roots import (
     FACTORY_FOLDER,
     WorktreeFolderError,
@@ -48,7 +48,9 @@ _DEFAULT_PREFIX = "factory_worktrees_folder."
 def saved_worktree_roots(session: Session) -> list[Path]:
     """The worktrees root each saved choice makes, every owner's default and every Project's own: the chosen
     folder's ``FACTORY_FOLDER``, present or not."""
-    defaults = session.exec(select(Setting.value).where(Setting.scope.is_(None), Setting.key.startswith(_DEFAULT_PREFIX)))
+    defaults = session.exec(select(Setting.value).where(
+        Setting.scope.is_(None), col(Setting.key).startswith(_DEFAULT_PREFIX, autoescape=True),
+    ))
     chosen = session.exec(select(FactoryProjectWorktreeFolder.folder))
     return [Path(folder) / FACTORY_FOLDER for folder in (*defaults, *chosen)]
 
@@ -95,6 +97,31 @@ def _check_extra_folders(session: Session, picked: Path) -> None:
                 )
 
 
+def _check_library_folders(session: Session, picked: Path) -> None:
+    # A Project's own Library folder is listed and watched at any depth, so a worktree in it would
+    # list the repository's Markdown files as the person's pages. The Library folder's Save refuses
+    # the same overlap from its side, as ``library_folder_worktrees_folder`` (``cowork.factory.library_folder``).
+    from cowork.factory.library_folder import overlaps_a_folder
+
+    folders = session.exec(select(FactoryProjectLibraryFolder.folder)).all()
+    if overlaps_a_folder(folder=picked / FACTORY_FOLDER, folders=(Path(folder) for folder in folders)):
+        raise WorktreeFolderError(
+            "worktrees_folder_library",
+            "Choose a worktrees folder outside each Project’s Library folder.",
+        )
+
+
+def all_worktree_roots(session: Session) -> list[Path]:
+    """Every folder Factory keeps worktrees in for this store: the original root under the
+    account home, the ``_cowork-factory`` folder of each chosen default and Project folder
+    (``saved_worktree_roots``), and each root an existing worktree recorded, which an earlier
+    setting may have chosen."""
+    recorded = session.exec(
+        select(FactoryWorktree.root_path).where(col(FactoryWorktree.root_path).is_not(None)).distinct()
+    ).all()
+    return [legacy_root(), *saved_worktree_roots(session), *(Path(root) for root in recorded if root is not None)]
+
+
 def save_setting(*, db_uri: str, owner: str, project: UUID | None, folder: str | None) -> WorktreeFolderSetting:
     picked = validate_pick(folder) if folder is not None else None
     with write_transaction(db_uri=db_uri) as session:
@@ -102,6 +129,7 @@ def save_setting(*, db_uri: str, owner: str, project: UUID | None, folder: str |
             ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project)
         if picked is not None:
             _check_extra_folders(session, picked)
+            _check_library_folders(session, picked)
         if project is None:
             stored = _default(session, owner)
             if picked is None:
@@ -155,6 +183,7 @@ def folder_at_start(*, db_uri: str, owner: str, project_id: str | None) -> Itera
                 root = picked / FACTORY_FOLDER
                 check_existing_manager_dirs(root)
                 _check_extra_folders(session, picked)
+                _check_library_folders(session, picked)
             except WorktreeFolderError as error:
                 raise _unavailable(bool(override)) from error
     try:

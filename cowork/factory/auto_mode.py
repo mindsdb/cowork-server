@@ -66,8 +66,8 @@ from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, Wor
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.harnesses.anton_harness.settings import anton_write_approval
 
-#: The agents whose Your sign-off Auto gives, the writers whose own plan it approves too
-#: (``plan_picks.plan_writer_launch``). Start work's draft, PR review's and Answer's wait on the user.
+#: The agents whose Sign-off Auto gives, the writers whose own plan it approves too
+#: (``plan_picks.plan_writer_launch``). Plan's draft, PR review's and Answer's wait on the user.
 AUTO_SIGN_OFF_AGENTS: frozenset[FlowAgent] = frozenset({"build", "debug", "review"})
 
 #: The 409 ``reason`` of an answer marked ``by_auto`` that isn't the one Auto gives the ask now.

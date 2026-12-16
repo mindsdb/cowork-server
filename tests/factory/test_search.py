@@ -2,11 +2,11 @@
 
 from datetime import UTC, datetime, timedelta
 from typing import get_args
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event
-from sqlmodel import SQLModel, delete
+from sqlmodel import SQLModel, delete, select
 
 from cowork import app_secret
 from cowork.common.settings.app_settings import get_app_settings
@@ -16,14 +16,22 @@ from cowork.db.session import get_engine
 from cowork.db.units import unit_session
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, AskKind, Grant, ask_row
-from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH, FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SessionLaunching, SessionLaunchingData, SessionTrustPending
 from cowork.factory.library import trash_page, write_page
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_intake import create_source_page
-from cowork.factory.models import FactorySessionRow, FactoryWorkItemRow, MailMessage, PageVersionRow
+from cowork.factory.library_folder import list_library_folder
+from cowork.factory.models import (
+    FactoryProjectLibraryFolder,
+    FactorySessionRow,
+    FactoryWorkItemRow,
+    LibraryPageRow,
+    MailMessage,
+    PageVersionRow,
+)
 from cowork.factory.search import FACTORY_SEARCH_PATH, SEARCH_BLOCKING_ASK_KINDS, _agents, _work_items
 from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id, short_work_item_id
 from cowork.factory.work_items import create_work_item, join_work_item
@@ -336,6 +344,40 @@ def test_pages_identify_the_writer_at_creation_and_the_project_of_a_personal_sou
     sources = _search(client=library_api, q="Onboarding")
     assert {(hit["project_id"], hit["project_name"]) for hit in sources} == {(project, "alpha"), (other, "Second Project")}
     assert all(hit["writer_is_user"] and hit["writer"] is None and hit["writer_name"] is None for hit in sources)
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_listed_source_is_never_the_persons_own_and_one_added_through_cowork_is(
+    factory_home, factory_work_item_project, write_report, library_api, tmp_path,
+):
+    """A Library folder's listing records each file's version 1 as an outside writer's, since it can't know who
+    wrote the file, so search never names the person as a listed source's writer, even after the person saves it
+    through Cowork. A source the person adds through Cowork's window is theirs."""
+    uri, project = factory_home.db_uri, factory_work_item_project
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "onboarding.md").write_bytes(b"# Onboarding notes\n")
+    with write_transaction(db_uri=uri) as db:
+        db.add(FactoryProjectLibraryFolder(
+            project_id=UUID(project), owner_user_id="owner", folder=str(notes), saved_at=datetime.now(UTC),
+        ))
+    assert list_library_folder(db_uri=uri, project_id=UUID(project), owner_user_id="owner") == 1
+    added = create_source_page(db_uri=uri, owner_user_id="owner", page=SourcePageCreate(
+        project_id=project, title="Onboarding checklist", source=SourceText(type="text", markdown="Welcome"),
+    ))
+
+    def writers() -> dict[str, bool]:
+        return {hit["title"]: hit["writer_is_user"] for hit in _search(client=library_api, q="Onboarding")}
+
+    assert writers() == {"Onboarding notes": False, "Onboarding checklist": True}
+    with read_transaction(db_uri=uri) as db:
+        listed = db.exec(select(LibraryPageRow.page_id).where(LibraryPageRow.page_id != added.page_id)).one()
+    saved = library_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{listed}/versions", headers=WINDOW, json={
+        "base_version": 1, "body_markdown": "# Onboarding notes\n\nA line from Cowork's editor.\n",
+        "save_id": str(uuid4()),
+    })
+    assert saved.status_code == 201, saved.text
+    assert writers() == {"Onboarding notes": False, "Onboarding checklist": True}
 
 
 @pytest.mark.usefixtures("handoff_held")

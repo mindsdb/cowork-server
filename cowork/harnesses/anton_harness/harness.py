@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -35,7 +35,7 @@ from cowork.common.settings.user_settings import Provider, current_settings_scop
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
-from cowork.db.units import run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
+from cowork.db.units import DatabaseBusy, run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
 from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
@@ -1655,11 +1655,15 @@ class AntonHarness:
                 )
             skill_drafts = finalize_turn_skill_drafts(project_path, before_drafts, before_strays)
 
-        from cowork.factory.anton_events import registered_anton_store
+        from cowork.factory.anton_events import registered_anton_store, turn_observer
         from cowork.factory.anton_launch import anton_turn_workspace
         from cowork.factory.worktree_file_routes import SessionWorkingFolders
 
         factory_store = registered_anton_store()
+        observes_usage = interactive and channel_context is None and schedule_id is None
+        observer = turn_observer() if observes_usage else None
+        if observer is not None and observer.launch.scope.session_id != str(conv_id):
+            observer = None
         lease = ExitStack()
         factory_workspace = None
         try:
@@ -1667,20 +1671,27 @@ class AntonHarness:
                 workspace = anton_turn_workspace(db_uri=factory_store, conversation_id=str(conv_id),
                                                  project_id=str(conv_project_id))
                 factory_workspace = await run_on_unit_threads(partial(lease.enter_context, workspace))
-            built = await self._build_chat_session(
-                conversation,
-                **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
-                model=model,
-                reasoning_effort=reasoning_effort,
-                disabled_connections=disabled_connections or [],
-                channel_context=channel_context,
-                tool_messages=tool_messages,
-                interactive=interactive,
-                ui_locale=ui_locale,
-                docs=docs,
-                zdr=zdr,
-                **({"scheduled": True} if schedule_id is not None else {}),
-            )
+            if factory_workspace is not None and observes_usage and observer is None:
+                # The registry can time out reading the launch. The independent workspace check above
+                # still knows this is a Factory agent. Retry before starting any paid model request.
+                raise DatabaseBusy("Factory could not open this agent's turn records")
+            if observer is not None and not await run_on_unit_threads(observer.wait_for_opener):
+                raise DatabaseBusy("Factory could not commit this agent's turn records")
+            with observer.usage_context() if observer is not None else nullcontext():
+                built = await self._build_chat_session(
+                    conversation,
+                    **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    disabled_connections=disabled_connections or [],
+                    channel_context=channel_context,
+                    tool_messages=tool_messages,
+                    interactive=interactive,
+                    ui_locale=ui_locale,
+                    docs=docs,
+                    zdr=zdr,
+                    **({"scheduled": True} if schedule_id is not None else {}),
+                )
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
             if model_wait is not None:
                 model_wait.attach(session=session)
@@ -1698,6 +1709,7 @@ class AntonHarness:
                 str(conv_id), session,
                 task=prompt_text(input),
                 progress=partial(_turn_progress, session=session, seed_len=seed_len),
+                **({"usage_observer": observer} if observer is not None else {}),
             )
             # Forward trace annotations only if the installed anton's
             # turn_stream accepts them. Every anton this server can start with
@@ -1735,7 +1747,12 @@ class AntonHarness:
             # before its first model call. A turn that fails or is stopped after
             # anton builds its prompt carries it too.
             try:
-                async for event in session.turn_stream(self._to_anton_input(input), **turn_kwargs):
+                stream = session.turn_stream(self._to_anton_input(input), **turn_kwargs)
+                if observer is not None:
+                    from cowork.factory.anton_usage import observed_events
+
+                    stream = observed_events(events=stream, observer=observer)
+                async for event in stream:
                     # Under context pressure anton summarizes or hard-truncates
                     # history mid-turn, replacing session.history, and says so
                     # with this event.
@@ -2712,7 +2729,7 @@ class AntonHarness:
                 if turn_scratch_dir is None:
                     turn_scratch_dir = _new_turn_scratch_dir()
                 factory_skills_dir = turn_scratch_dir / "factory-skills"
-                sync_turn_skill_links(skills_dir=factory_skills_dir, wanted=pinned)
+                sync_turn_skill_links(skills_dir=factory_skills_dir, wanted=pinned, strict=True)
                 anton_settings.skills_extra_roots.append(factory_skills_dir)
             managed = managed_folder()
             managed_skill_dirs: dict[str, Path] = {}

@@ -22,6 +22,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
+from cowork.factory.contract import LibraryFolderLimit
 from cowork.factory.work_item_contracts import new_work_item_id
 
 FACTORY_REGISTRY = registry()
@@ -618,6 +619,8 @@ class FactoryPriceCatalog(FactoryModel, table=True):
     # None for a bundled snapshot, zero for a live read by an older build
     # that did not record Statsig's publication time, otherwise Unix milliseconds.
     publication_time: int | None = Field(default=None, sa_type=sa.BigInteger)
+    # Older parsers discarded image prices. Set once the same or a newer publication is read in full.
+    image_rates_loaded: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     active_price_ids: list[int] = Field(sa_column=sa.Column(sa.JSON, nullable=False))
     accepted_aliases: dict[str, list[str]] = Field(
         default_factory=dict, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'{}'")),
@@ -716,6 +719,26 @@ class FactoryWorkItemCommentRow(FactoryModel, table=True):
     work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE")
     body: str
     created_at: datetime = Field(sa_type=UTCDateTime)
+
+
+class FactoryCoordinatorSuggestionRow(FactoryModel, table=True):
+    """The project coordinator's newest suggestion for a work item or a to-do: a kind of work, a model and a depth,
+    each None where it equals the kind's row, with its reason. A newer suggestion replaces the row, and the row goes
+    with its work item by its foreign key (``cowork.factory.coordinator_suggestions``)."""
+
+    __tablename__ = "factory_coordinator_suggestions"
+    __table_args__ = (
+        sa.CheckConstraint("depth IS NULL OR depth IN ('lean', 'thorough')", name="ck_factory_coordinator_suggestion_depth"),
+    )
+
+    work_item_id: str = Field(foreign_key="factory_work_items.id", ondelete="CASCADE", primary_key=True)
+    work_kind: str | None = None
+    model: str | None = None
+    depth: str | None = None
+    reason: str
+    #: The coordinator session that stored it.
+    session_id: str
+    stored_at: datetime = Field(sa_type=UTCDateTime)
 
 
 class FactoryWorkItemRepositoryRow(FactoryModel, table=True):
@@ -915,6 +938,11 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     __table_args__ = (sa.Index("ix_factory_session_records_user_activity", "user_id", "last_activity_at"),)
 
     verified_launch_item: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_mindshub_used: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_partial_history: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    anton_uncorrelated_dispatch: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+    # A live Anton chat retains its gateway ID when its Factory records are deleted.
+    anton_usage_after: datetime | None = Field(default=None, sa_type=UTCDateTime)
     session_id: str = Field(primary_key=True)
     schema_version: int
     record_version: int
@@ -983,6 +1011,14 @@ class FactoryConversationRecordRow(FactoryModel, table=True):
     has_codex_measurements: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
     # A native thread observed only through usage has no authority to switch the active tab.
     codex_usage_only: bool = Field(default=False, sa_column_kwargs={"server_default": "0"})
+
+
+class FactoryAntonGatewayDispatch(FactoryModel, table=True):
+    """A trace ID the SDK minted for a paid dispatch in the retained generation of a chat."""
+
+    __tablename__ = "factory_anton_gateway_dispatches"
+    session_id: str = Field(primary_key=True, foreign_key="factory_session_records.session_id", ondelete="CASCADE")
+    trace_id: str = Field(primary_key=True)
 
 
 class MeasurementClock(FactoryModel, table=True):
@@ -1311,6 +1347,38 @@ class FactoryInterventionRecordRow(FactoryModel, table=True):
     source: str
 
 
+class FactoryProjectLibraryFolder(FactoryModel, table=True):
+    """The folder a Project names as its Library folder, such as a git
+    repository of notes the user keeps. Each of the project's pages has its
+    file at its own path in that folder (``cowork.factory.library.library_roots``).
+    A project with no row keeps its pages in the store's Library folder."""
+
+    __tablename__ = "factory_project_library_folders"
+
+    project_id: UUID = Field(primary_key=True)
+    owner_user_id: str
+    #: The folder's absolute path.
+    folder: str = Field(max_length=4096)
+    saved_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: When a listing last found the folder over a limit; None while under both.
+    over_limit_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: The limit that listing found the folder over, set and cleared with ``over_limit_at``.
+    over_limit: LibraryFolderLimit | None = Field(default=None, sa_type=sa.String)  # type: ignore[call-overload]
+    #: When a listing of the folder last ended.
+    listed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)  # type: ignore[call-overload]
+    #: Whether the folder's volume opens a name in another case as the same
+    #: file, as the Save found it (``cowork.factory.library_contracts.NameFolding``).
+    folds_case: bool = True
+    #: Whether the folder's volume opens a name in NFC and in NFD as the same file, as the Save found it.
+    folds_normalization: bool = True
+
+
+#: Where a page's file came from. ``cowork``: Cowork wrote it. ``folder``: a
+#: listing found it in the project's own Library folder, and Cowork never
+#: deletes or moves it.
+PageFileOrigin = Literal["cowork", "folder"]
+
+
 class LibraryPageRow(FactoryModel, table=True):
     __tablename__ = "library_pages"
     __table_args__ = (
@@ -1320,6 +1388,8 @@ class LibraryPageRow(FactoryModel, table=True):
         sa.Index("ix_library_trashed", "trashed_at"),
         sa.Index("ix_library_reminder_due", sa.text("json_extract(remind_later, '$.until')"),
                  sqlite_where=sa.text("remind_later IS NOT NULL AND trashed_at IS NULL")),
+        # Not partial: an archived page keeps its key, so the file it leaves behind never lists again.
+        sa.Index("ux_library_pages_project_path_key", "project_id", "path_key", unique=True),
     )
 
     page_id: str = Field(primary_key=True)
@@ -1327,7 +1397,22 @@ class LibraryPageRow(FactoryModel, table=True):
     project_id: str
     kind: str
     title: str
+    #: The file's path in the project's Library folder, in the spelling the file has on disk.
     path: str
+    #: ``path`` under the rule of the project's Library folder's volume
+    #: (``cowork.factory.library_contracts.NameFolding.key``): where the
+    #: volume folds normalization, each character composed in place with the
+    #: one before it wherever Unicode 3.2 composes the two, so a name in NFC
+    #: and in NFD share a key in any script; where it folds case, each ASCII
+    #: letter and each Latin-1 letter from À to Þ, but ×, of that in
+    #: lowercase. So two files never share a key. One file can answer to two
+    #: keys, as on APFS to marks in another order, to Č and č, or to the
+    #: Kelvin sign and K, so a rename between them outside Cowork lists the
+    #: file again as a new page.
+    path_key: str
+    file_origin: PageFileOrigin = Field(  # type: ignore[call-overload]
+        default="cowork", sa_type=sa.String, sa_column_kwargs={"server_default": "cowork"},
+    )
     writer_session_id: str | None
     writer_flow_agent: str | None
     work_item_id: str | None
@@ -1344,6 +1429,29 @@ class LibraryPageRow(FactoryModel, table=True):
     updated_at: datetime = Field(sa_type=UTCDateTime)
     #: When the user archived the page; None while it is listed.
     trashed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: Where the delete moves the page's file while it checks it
+    #: (``cowork.factory.library_purge``): the project's own Library folder
+    #: the delete moves it in, absolute, as the project's folder row gave it.
+    #: Set with ``set_aside_path`` in a write committed before the move and
+    #: cleared with it in the write that settles the file, so a file left
+    #: there always has a row that records it; None otherwise.
+    set_aside_root: str | None = None
+    #: The hidden file's path in ``set_aside_root``, ``/``-separated, ending
+    #: in the hidden name; None with ``set_aside_root``.
+    set_aside_path: str | None = None
+
+
+class LibraryUnlistedFile(FactoryModel, table=True):
+    """A file in a project's own Library folder whose listed page was deleted.
+    The file stays where it is, and the listing never lists it again."""
+
+    __tablename__ = "library_unlisted_files"
+
+    project_id: str = Field(primary_key=True)
+    #: The key the page had: ``path`` under its Library folder's rule (``NameFolding.key``).
+    path_key: str = Field(primary_key=True)
+    path: str
+    unlisted_at: datetime = Field(sa_type=UTCDateTime)  # type: ignore[call-overload]
 
 
 class LibraryActionKey(FactoryModel, table=True):
@@ -1418,10 +1526,18 @@ class PageVersionRow(FactoryModel, table=True):
     summary: str | None = None
     restored_from: int | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)
-    #: The id the window gave a save from its editor or a restore, so the
-    #: same save or restore sent again answers with this version
-    #: (``save_page_version``, ``restore_page_version``). None for every other
-    #: version.
+    #: The id of the person's own word on the page's text in the window: the
+    #: id the window gave a save from its editor or a restore, so the same
+    #: save or restore sent again answers with this version
+    #: (``save_page_version``, ``restore_page_version``); the Start's request
+    #: id for a description its Start box edited, or that the person started
+    #: from as the box showed it; and a new id for a resume confirm's edit of
+    #: a resume card, or for its confirm over the card as the window showed
+    #: it (``_save_as_user`` and ``confirm_shown_text_in_transaction`` in
+    #: ``cowork/factory/library.py``). None for every version Cowork or an
+    #: outside writer wrote on its own, an Inbox answer included, so a version
+    #: with one holds the person's own word on its text
+    #: (``outside_edit_in_own_folder``).
     save_id: str | None = None
 
 
@@ -1471,6 +1587,9 @@ class LibraryTraySendRow(FactoryModel, table=True):
     writer_context: str | None = None
     engine_instruction_id: str | None = None
     transfer_attempt_id: str | None = None
+    #: The ``writer_reopen`` ask of a send made to an ended writer: the go
+    #: that reopens that writer with the send's notes (``tray_reopen``).
+    reopen_ask_id: str | None = None
     #: The current recipient authorized to read the carried notes.
     session_id: str
     agent_name: str
@@ -1728,6 +1847,10 @@ class FactoryRequestRecordRow(FactoryModel, table=True):
     model: str
     requested_model: str | None = Field(default=None)
     provider: str | None = Field(default=None)
+    payer: str | None = None
+    anton_role: str | None = None
+    gateway_session_id: str | None = None
+    usage_known: bool = Field(default=True, sa_column_kwargs={"server_default": "1"})
     effort: str | None = Field(default=None)
     speed: str | None = Field(default=None)
     began_at: datetime = Field(sa_type=UTCDateTime)

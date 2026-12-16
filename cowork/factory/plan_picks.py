@@ -1,7 +1,7 @@
 """The effort and Ultracode a Claude Code writer's own plan ask shows for the build.
 
 A writer is an agent whose plan goes on to a build step: Build, Debug or Review (``handoffs.WRITER_PLANS``). Any
-other agent in plan mode, as Start work under a person's own plan default, shows no rows and takes no restart
+other agent in plan mode, as the Plan agent under a person's own plan default, shows no rows and takes no restart
 (``plan_writer_launch``).
 
 A writer in plan mode gets a permission dialog for every Cowork tool that isn't read only, so it can't report
@@ -129,7 +129,7 @@ def read_suggest_picks(*, session: Session) -> bool | None:
 
 def plan_writer_launch(*, session: Session, row: AskRow) -> FactoryEventRow | None:
     """The newest launch of ``row``'s agent when that agent is a writer, whose plan goes on to a build step
-    (``handoffs.WRITER_PLANS``), or None. Start work, PR review, Answer and a coordinator can enter plan mode too,
+    (``handoffs.WRITER_PLANS``), or None. The Plan agent, PR review, Answer and a coordinator can enter plan mode too,
     as under a person's own plan default, and their plan has no build to restart for. A launch whose data doesn't
     read whole names no writer."""
     if row.session_id is None:

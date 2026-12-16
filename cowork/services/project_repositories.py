@@ -23,6 +23,7 @@ import ntpath
 import posixpath
 from collections import defaultdict
 from datetime import datetime, timezone
+from pathlib import Path
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -49,7 +50,12 @@ from cowork.factory.notifier import notifier_for
 from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository
 from cowork.schemas.project_repositories import ProjectResourcePatch
-from cowork.services.projects import ProjectPathNotAllowedError, display_label
+from cowork.services.projects import (
+    ProjectPathNotAllowedError,
+    display_label,
+    library_folder_overlap,
+    overlapping_library_folder_project,
+)
 
 _RESOURCE: TypeAdapter[ProjectResource] = TypeAdapter(ProjectResource)
 
@@ -59,8 +65,9 @@ LOCAL_RESOURCE_REFUSAL = (
 
 
 class ProjectResourceConflictError(ValueError):
-    """The change breaks one of the project's rules: too many rows, or an id or
-    location the project already holds. Nothing was written."""
+    """The change breaks one of the project's rules: too many rows, an id or
+    location the project already holds, or a folder agents work in in place
+    that overlaps a project's own Library folder. Nothing was written."""
 
 
 class ProjectResourceNotFoundError(LookupError):
@@ -217,6 +224,7 @@ class ProjectRepositoryService:
                 f"A project holds at most {MAX_PROJECT_RESOURCES} repositories and folders"
             )
         self._refuse_duplicates(resource, rows)
+        self._refuse_a_library_folder(resource)
         self.session.add(self._new_row(
             project=project, resource=resource, position=max((row.position for row in rows), default=-1) + 1,
         ))
@@ -234,10 +242,12 @@ class ProjectRepositoryService:
         refuse_local_data_on_shared_deployments(patch)
         locked, rows = self._lock(project)
         row = self._row(rows, resource_id)
-        updated = apply_patch(_RESOURCE.validate_python(row.resource), patch)
+        current = _RESOURCE.validate_python(row.resource)
+        updated = apply_patch(current, patch)
         refuse_local_data_off_this_machine(patch, updated, from_this_machine=from_this_machine)
         updated = with_machine_paths(updated)
         self._refuse_duplicates(updated, [other for other in rows if other is not row])
+        self._refuse_a_library_folder(updated, before=current)
         row.resource = updated.model_dump(mode="json")
         row.location_key = location_key(updated)
         self.session.add(row)
@@ -291,6 +301,13 @@ class ProjectRepositoryService:
             row = self._new_row(project=project, resource=with_machine_paths(item), position=len(staged))
             if row.resource_id in resource_ids or row.location_key in locations:
                 raise ProjectResourceConflictError("The project already holds this repository or folder")
+            stored = existing.get(row.resource_id)
+            if not importing and (stored is None or stored.resource != row.resource):
+                # Only a new or changed row, so an edit elsewhere in the project still saves.
+                self._refuse_a_library_folder(
+                    _RESOURCE.validate_python(row.resource),
+                    before=None if stored is None else _RESOURCE.validate_python(stored.resource),
+                )
             resource_ids.add(row.resource_id)
             locations.add(row.location_key)
             staged.append(row)
@@ -399,6 +416,33 @@ class ProjectRepositoryService:
             if row.resource_id == resource_id:
                 return row
         raise ProjectResourceNotFoundError("The project holds no repository or folder with this id")
+
+    def _refuse_a_library_folder(self, resource: ProjectResource, *, before: ProjectResource | None = None) -> None:
+        """Refuse a folder the project lists, or a checkout with no remote,
+        that equals, sits inside or holds a project's own Library folder
+        (``overlapping_library_folder_project``): Factory's agents work in it
+        in place, so the files they work on would list as the project's
+        pages, as a worktree's would. The refusal names the folder and that
+        project (``library_folder_overlap``). When ``before``, the row as
+        stored, was a checkout of the same folder with its remote, the change
+        only removes the remote, and the refusal says so. A checkout with a
+        remote is taken, since Factory's agents work in worktrees of it, so a
+        notes repository can be both."""
+        from cowork.factory.work_item_repositories import in_place_folder
+
+        folder = in_place_folder(resource=resource)
+        if folder is None:
+            return
+        project_name = overlapping_library_folder_project(self.session, path=Path(folder))
+        if project_name is None:
+            return
+        removes_a_remote = (
+            isinstance(before, RepositoryResource) and before.local_path == folder
+            and in_place_folder(resource=before) is None
+        )
+        raise ProjectResourceConflictError(
+            library_folder_overlap(folder=folder, project_name=project_name, removes_a_remote=removes_a_remote)
+        )
 
     @staticmethod
     def _refuse_duplicates(resource: ProjectResource, others: list[ProjectRepository]) -> None:

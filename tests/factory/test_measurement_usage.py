@@ -8,9 +8,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from cowork.factory import events as ev
+from cowork.factory.anton_usage import measurement
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.measurement_contracts import RequestInput, RequestRecord, Tokens
+from cowork.factory.measurement_contracts import SQLITE_MAX, RequestInput, RequestRecord, Tokens
 from cowork.factory.measurement_rollups import get_run_rollup, get_turn_rollup, get_work_item_rollup
 from cowork.factory.measurement_writer import flush_due_requests, record_request
 from cowork.factory.models import FactoryRequestRecordRow, FactorySessionRecordRow, FactoryTurnRecordRow
@@ -18,6 +19,7 @@ from cowork.factory.price_catalog import SNAPSHOT_DATE, load_snapshot
 from cowork.factory.price_store import import_prices
 from cowork.factory.records import launch_pick, read_session_record
 from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_cost import build_cost_line
 from cowork.factory.work_items import create_work_item, join_work_item, start_work_item
 from cowork.factory.write_path import dispose_engines, read_transaction, write_transaction
 
@@ -52,7 +54,7 @@ def _launch(*, store, item, session_id, agent, harness, first, launch_mode=None)
     pick = ev.HarnessPick(harness=harness, launch_mode=launch_mode, mode="manual", effort="high")
     envelope = dict(
         user_id="owner", project_id=item.project_id, session_id=session_id,
-        harness_session_id=f"h-{session_id}", work_item_id=item.id, harness=harness,
+        harness_session_id=session_id if harness == "anton" else f"h-{session_id}", work_item_id=item.id, harness=harness,
     )
     append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
         **envelope, source="launcher", at=START,
@@ -191,6 +193,89 @@ def test_start_build_review_and_debug_verify_feed_the_router_group(store, factor
            AND json_extract(s.launch, '$.launched.ultracode') = 0
     """)
     assert group == (1, 2_100, 0, pytest.approx(20 / 3_600), 0)
+
+
+def test_anton_mixed_payers_and_an_unknown_attempt_settle_once(store, factory_work_item_project):
+    item = _item(store=store, project=factory_work_item_project)
+    turn = _launch(store=store, item=item, session_id="anton", agent="build", harness="anton", first=True)
+    image = _submit(store=store, turn=turn, request_id="image", seconds=1, model="gpt-image-2.6-flare",
+                    route="mindshub", gateway_session_id="anton", anton_role="scratchpad",
+                    tokens=Tokens(input_uncached=3, image_input=2, image_output=4))
+    record_request(db_uri=store.db_uri, request=image, now=_at(2))
+    key = _submit(store=store, turn=turn, request_id="key", seconds=3, model="claude-opus-5-5",
+                  route="provider_key", provider="anthropic", search_calls=2, tokens=Tokens(input_uncached=100, output=10))
+    _submit(store=store, turn=turn, request_id="lost", seconds=4, model="gpt-6.1-sol", route="mindshub",
+            gateway_session_id="anton", status="error", usage_known=False, tokens=Tokens())
+    _end(store=store, turn=turn)
+    flush_due_requests(db_uri=store.db_uri, now=_at(51))
+    record_request(db_uri=store.db_uri, request=key, now=_at(52))
+    with read_transaction(db_uri=store.db_uri) as session:
+        rows = session.exec(select(FactoryRequestRecordRow).order_by(FactoryRequestRecordRow.began_at)).all()
+        assert [(row.request_id, row.payer, row.provider, row.usage_known, row.gateway_session_id) for row in rows] == [
+            ("image", "mindshub", "openai", True, "anton"),
+            ("key", "provider_key", "anthropic", True, None),
+            ("lost", "mindshub", None, False, "anton"),
+        ]
+        assert rows[0].anton_role == "scratchpad"
+        assert [row.usd_list for row in rows] == [151, 20_600, None]
+        assert (rows[2].status, rows[2].price_source, rows[2].unpriced_reason) == ("error", "unpriced", "usage_unknown")
+        run = get_run_rollup(session=session, session_id="anton")
+        image_slice, = [part for part in run.slices if part.model == "gpt-image-2.6-flare"]
+        assert (image_slice.tokens.image_input, image_slice.tokens.image_output) == (2, 4)
+        line = build_cost_line(session=session, work_item_id=item.id)
+        assert line.usd_priced == 20_751 and line.unpriced_requests == 1
+        assert not line.fully_priced
+
+
+def test_anton_dispatch_replays_and_artifact_invocations_have_separate_identities(store, factory_work_item_project):
+    from tests.factory.test_anton_events import provider_call
+
+    item = _item(store=store, project=factory_work_item_project)
+    turn = _launch(store=store, item=item, session_id="anton", agent="build", harness="anton", first=True)
+    requests = []
+    for second, invocation, role in [(1, "first", "artifact_planning"), (2, "first", "artifact_coding"),
+                                     (3, "second", "artifact_coding")]:
+        # The endpoint returns the same reply ID on every call. The observer can replay any dispatch.
+        receipt = provider_call("reused", served_model="claude-opus-5-5", timestamp=_at(second),
+                                attempt_id=f"dispatch-{second}", role=role, agent_id=invocation)
+        request = measurement(record=receipt, session_id="anton", turn_index=0, effort="high")
+        requests.append(request)
+        for _ in range(2):
+            record_request(db_uri=store.db_uri, request=request, now=_at(second))
+    _end(store=store, turn=turn)
+    flush_due_requests(db_uri=store.db_uri, now=_at(52))
+    for request in requests:
+        record_request(db_uri=store.db_uri, request=request, now=_at(53))
+
+    with read_transaction(db_uri=store.db_uri) as session:
+        rows = session.exec(select(FactoryRequestRecordRow).order_by(FactoryRequestRecordRow.began_at)).all()
+        assert [(r.request_id, r.attempt_key, r.agent_id) for r in rows] == [
+            ("reused", 0, "first"), ("reused", 1, "first"), ("reused", 2, "second"),
+        ]
+        group, = get_run_rollup(session=session, session_id="anton").subagents
+        assert (group.agent_type, group.runs, group.requests) == ("generate_artifact", 2, 3)
+
+
+def test_anton_missing_served_model_and_out_of_range_price_settle_unpriced(store, factory_work_item_project):
+    from tests.factory.test_anton_events import provider_call
+
+    item = _item(store=store, project=factory_work_item_project)
+    turn = _launch(store=store, item=item, session_id="anton", agent="build", harness="anton", first=True)
+    for second, served, output in [(1, None, 25), (2, "gpt-6-astra", SQLITE_MAX // 2)]:
+        receipt = provider_call(str(second), provider="mindshub", model="gpt-6-astra", served_model=served,
+                                timestamp=_at(second), input_tokens=1, output_tokens=output)
+        request = measurement(record=receipt, session_id="anton", turn_index=0, effort=None)
+        record_request(db_uri=store.db_uri, request=request, now=_at(second))
+    _end(store=store, turn=turn)
+    flush_due_requests(db_uri=store.db_uri, now=_at(52))
+
+    with read_transaction(db_uri=store.db_uri) as session:
+        missing, overflow = session.exec(select(FactoryRequestRecordRow).order_by(FactoryRequestRecordRow.began_at)).all()
+        assert (missing.model, missing.requested_model, missing.served_model) == ("unknown", "gpt-6-astra", None)
+        assert missing.usd_list is None
+        assert (overflow.usd_list, overflow.unpriced_reason) == (None, "cost_out_of_range")
+        rollup = get_run_rollup(session=session, session_id="anton")
+        assert rollup.unpriced_requests == 2
 
 
 def test_failed_settlement_rolls_back_then_replay_counts_each_genuine_attempt_once(store, factory_work_item_project):

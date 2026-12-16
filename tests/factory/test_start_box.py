@@ -71,14 +71,15 @@ SKILLS_LINE = {
 }
 # Start work's line ends with its approval and its hand-off, after what it saves; PR review's has none.
 APPROVAL_LINE = {
-    "small_fix": (" Save the draft on the item and open its sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
-                  "Omit next and end your turn. Cowork opens the next prompt when the person signs off."),
+    "small_fix": (" Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
+                  "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the "
+                  "next prompt when the person signs off."),
     "pr_review": "",
 }
 
 
 @pytest.mark.parametrize(("kind", "agent", "label", "skills"), [
-    ("small_fix", "start_work", "Start work", ["small-fix", "start-work", "findings-format"]),
+    ("small_fix", "start_work", "Plan", ["small-fix", "start-work", "findings-format"]),
     ("pr_review", "pr_review", "PR review", ["pr-review", "findings-format"]),
 ])
 async def test_one_click_records_the_source_and_launches_once(api, body, factory_home, kind, agent, label, skills):
@@ -611,7 +612,7 @@ async def test_a_start_that_names_a_page_lets_its_first_agent_update_that_page(a
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
     # The start line sends the agent to the page, so it saves a version there rather than a new page.
-    label = "PR review" if kind == "pr_review" else "Start work"
+    label = "PR review" if kind == "pr_review" else "Plan"
     assert launch.json()["start_line"] == (
         f"{label} on work item {short_work_item_id(receipt['id'])} ({kind.replace('_', ' ')}). "
         f"Read it with work_item_get for {receipt['id']}, {SKILLS_LINE[kind]}. "
@@ -823,7 +824,7 @@ async def test_start_on_a_todo_makes_it_the_work_item_in_place(api, body, factor
         assert (stage["state"], stage["flow_agent"], stage["work_kind"]) == ("approved", "start_work", "small_fix")
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
-        assert launch.json()["start_line"].startswith(f"Start work on work item {short_work_item_id(todo['id'])}")
+        assert launch.json()["start_line"].startswith(f"Plan on work item {short_work_item_id(todo['id'])}")
         again = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**request, "request_id": str(uuid4())})
         assert (again.status_code, again.json()) == (409, {"reason": "not_a_draft_todo"})
         comments = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{todo['id']}/comments", headers=START)
