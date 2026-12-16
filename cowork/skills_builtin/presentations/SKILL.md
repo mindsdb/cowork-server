@@ -37,24 +37,10 @@ A new presentation is a **web presentation** unless the user asks for a file:
 - **Google Slides.** When the user asks for Google Slides, use the
   google-slides skill.
 - **A copy of a web presentation.** When the user asks for a PowerPoint or
-  Google Slides copy of a web presentation that already exists (the viewer's
-  Export asks this way), it is a copy, not a new deck: skip sections 2 to 4.
-  Read the deck's HTML and reproduce it as an editable .pptx in a new
-  `document` artifact named after the deck: the same slides in the same
-  order, the same titles and text word for word, the deck's own colours
-  (the hex values in its CSS), fonts, layout and images, and its hidden
-  speaker notes as the slides' notes. Text stays text: never a screenshot of
-  a slide. Add nothing, cut nothing, restyle nothing. For Google Slides, make
-  that .pptx first, then upload it with the Google Drive connection as a new
-  file with `mimeType` `application/vnd.google-apps.presentation`, so Drive
-  converts it, and give the user the new file's link. If Drive isn't
-  connected or the upload fails, deliver the .pptx and say what happened.
-  PowerPoint draws fonts wider than the browser, so a title that took two
-  lines in the deck can take three in the copy, and it doesn't shrink text
-  when it opens a file. Allow about 0.6 × the font size per character: where
-  a text needs more lines than its box holds, lower its font size until it
-  fits. Never set a box to resize to its text (python-pptx
-  `SHAPE_TO_FIT_TEXT`), which grows it over the text below.
+  Google Slides copy of a web presentation that already exists, it is a copy,
+  not a new deck: skip sections 2 to 4 and reproduce the deck as it is, the
+  same slides, text, look and speaker notes, as an editable .pptx (for Google
+  Slides, then upload it to Drive). The viewer's Export sends the full steps.
 
 ## 2. Classify the request
 
