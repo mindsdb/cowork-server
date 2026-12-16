@@ -38,7 +38,10 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from cowork.factory.ask_records import AskKind, Harness
+from cowork.factory.models import AskRow
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent
+from cowork.factory.write_path import read_transaction
 from tests.factory import both_ways_auto
 from tests.factory.both_ways_auto import (
     ASKER_PATHS,
@@ -56,14 +59,21 @@ from tests.factory.both_ways_auto import (
     AutoCell,
     AutoOutcome,
     AutoOutcomes,
+    Bench,
     BenchParts,
     Opener,
     Setting,
     StartPath,
     Variant,
+    auto_log,
     cell_id,
+    plant,
     run_group,
+    set_mode,
 )
+from tests.factory.test_launch_go import OWNER
+from tests.factory.test_session_end import Store, open_ask
+from tests.factory.test_start_box import START
 
 # The fixtures each group's bench runs on.
 api = both_ways_auto.api
@@ -91,6 +101,10 @@ HANDOFF_STARTS: dict[Opener, FlowAgent] = {
     "hand_off_review": "review", "sign_off_opens_answer": "answer", "sign_off_opens_build": "build",
     "auto_sign_off_opens_review": "review", "routed_proposal": "review",
 }
+#: The kinds whose ask the Inbox never shows, so the window never sends Auto an answer for one: a tray send's reopen
+#: go shows on its Sent row alone (``snapshot.read_factory_state``). The kind came after the base, which holds no
+#: outcome for it, so ``test_auto_never_answers_a_reopen_go`` holds Auto's bar for it at the head.
+INBOX_LESS_KINDS = {"writer_reopen"}
 #: The lines Auto wrote while the opener set its ask up: Auto's own Sign off of Build, at the head.
 SETUP_LOG: dict[Opener, list[str]] = {"auto_sign_off_opens_review": ["Signed off Build's work."]}
 
@@ -212,7 +226,7 @@ def auto_answers(cell: AutoCell) -> Expected | None:
                         line=f"Approved {_label(CODEX_PLAN_AGENTS[cell.opener])}'s plan as written.")
     if cell.opener == "ask_user_suggested":
         return Expected(decision="answer", option=OPTIONS[1], line=(
-            f'Answered Start work\'s question "{QUESTION}" with its suggested option, "{OPTIONS[1]}".'))
+            f'Answered Plan\'s question "{QUESTION}" with its suggested option, "{OPTIONS[1]}".'))
     return None
 
 
@@ -319,7 +333,7 @@ def _misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
 def test_cells_cover_every_kind_path_mode_setting_and_variant():
     """The cells open every kind of ask the code has, on every harness path, in every mode, under every setting,
     with every variant."""
-    assert {SPECS[cell.opener].kind for cell in CELLS} == set(get_args(AskKind))
+    assert {SPECS[cell.opener].kind for cell in CELLS} == set(get_args(AskKind)) - INBOX_LESS_KINDS
     assert {cell.asker for cell in CELLS} - {None} == set(ASKER_PATHS)
     assert {harness for harness, _ in HARNESS_OF.values()} == set(get_args(Harness))
     assert {cell.next_path for cell in CELLS} - {None} == set(START_PATHS)
@@ -346,3 +360,30 @@ async def test_auto_both_ways(api, bench_parts: BenchParts, group: Opener):
     misses = {cell_id(outcome.cell): found for outcome in outcomes
               if (found := _misses(outcome, base[outcome.cell]))}
     assert not misses, "\n".join(f"{cell}: {'; '.join(found)}" for cell, found in misses.items())
+
+
+async def test_auto_never_answers_a_reopen_go(api, bench_parts: BenchParts):
+    """A tray send's reopen go waits on the user's Reopen on a work item in Auto too. The snapshot serves no card
+    for it, so it offers no answer, and a go marked ``by_auto`` is refused before anything is written: the ask stays
+    open with no go, and the work item's Auto decision log holds no line."""
+    async with api as client:
+        bench = Bench(web=client, db_uri=bench_parts.home.db_uri, project_id=bench_parts.project_id,
+                      folder=bench_parts.folder / "transcripts")
+        agent = plant(bench, kind="feature", flow_agent="build", asker="claude_mindshub")
+        set_mode(bench, agent.item_id, "auto")
+        store = Store(db_uri=bench.db_uri, project_id=bench.project_id, work_item_id=agent.item_id)
+        ask_id = open_ask(store, agent.session_id, "writer_reopen")
+        with read_transaction(db_uri=bench.db_uri) as db:
+            opened_seq = db.get(AskRow, ask_id).opened_seq
+
+        open_asks = read_factory_state(db_uri=bench.db_uri, owner_user_id=OWNER).open_asks
+        assert ask_id not in {ask.ask_id for ask in open_asks}
+
+        sent = await client.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=START,
+                                 json={"decision": "reopen", "opened_seq": opened_seq, "by_auto": True})
+        assert (sent.status_code, sent.json()) == (422, {"detail": "Invalid answer for this ask"})
+
+    with read_transaction(db_uri=bench.db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        assert (row.state, row.go_by, row.go_recorded_at) == ("open", None, None)
+    assert auto_log(bench, agent.item_id) == []

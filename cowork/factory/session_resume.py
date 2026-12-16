@@ -32,6 +32,7 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_state import AgentHarness, SessionProjection, SessionState
 from cowork.factory.tray_contracts import TrayPrompt
 from cowork.factory.tray_message import prompt_digest
+from cowork.factory.tray_reopen import reopen_pending
 from cowork.factory.tray_turns import stored_prompt_digest, typing_reads
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -310,10 +311,16 @@ def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> Ses
 
 
 def resume_preview_in_transaction(*, session: Session, owner: str, session_id: str,
-                                  missing_transcript: bool = False) -> ResumePreview:
+                                  missing_transcript: bool = False, reopen: bool = False) -> ResumePreview:
+    """The resume preview of the owner's agent ``session_id``. An Ended Claude Code agent answers only with
+    ``missing_transcript`` once its row says the transcript is gone, or with ``reopen`` while a tray send waits on a
+    go to reopen it (``tray_reopen.reopen_pending``), so desktop main can check its transcript before the reopen."""
     row = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=session_id).projection)
-    agent = _target(session=session, owner=owner, row=row,
-                    allow_ended=missing_transcript and row.harness == "claude_code" and row.line_code == "transcript_missing")
+    ended = row.harness == "claude_code" and (
+        (missing_transcript and row.line_code == "transcript_missing")
+        or (reopen and reopen_pending(session=session, owner=owner, session_id=session_id))
+    )
+    agent = _target(session=session, owner=owner, row=row, allow_ended=ended)
     companion = _coordinator(session=session, owner=owner, row=row)
     coordinator = (_target(session=session, owner=owner, row=companion, allow_ended=True)
                    if companion is not None else None)
@@ -322,30 +329,36 @@ def resume_preview_in_transaction(*, session: Session, owner: str, session_id: s
     return preview.model_copy(update={"revision": revision})
 
 
-def preview_resume(*, db_uri: str, owner: str, session_id: str, missing_transcript: bool = False) -> ResumePreview:
+def preview_resume(
+    *, db_uri: str, owner: str, session_id: str, missing_transcript: bool = False, reopen: bool = False,
+) -> ResumePreview:
     with write_transaction(db_uri=db_uri) as session:
         return resume_preview_in_transaction(session=session, owner=owner, session_id=session_id,
-                                             missing_transcript=missing_transcript)
+                                             missing_transcript=missing_transcript, reopen=reopen)
 
 
 def mark_missing_transcript_in_transaction(*, session: Session, owner: str, session_id: str,
                                            evidence: MissingTranscript) -> list[str]:
-    """Close the exact nonempty Claude conversation whose transcript the desktop verified as missing."""
+    """Close the exact nonempty Claude conversation whose transcript the desktop verified as missing. An Ended agent
+    whose tray send waits on a go to reopen it (``tray_reopen.reopen_pending``) takes the same report at its Reopen:
+    its row stays Ended and says the transcript is gone, so Reopen turns off."""
     row = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=session_id).projection)
     latest = last_launch_state_in_transaction(session=session, session_id=session_id)
     tab = session.get(FactoryHostedTab, session_id)
+    reopening = (row.state == "done" and latest is not None and not latest[1]
+                 and reopen_pending(session=session, owner=owner, session_id=session_id))
     if (latest is None or tab is None or row.harness != "claude_code"
             or (row.launch_seq, row.harness_session_id) != (evidence.launch_seq, evidence.harness_session_id)
             or (tab.user_id, tab.project_id, tab.launch_seq, tab.harness_session_id)
             != (owner, row.project_id, evidence.launch_seq, evidence.harness_session_id)
             or latest[0].seq != evidence.launch_seq
             or session.get(FactoryLaunchCancellation, session_id) is not None
-            or ended_by_user_in_transaction(session=session, launch=latest[0])):
+            or (ended_by_user_in_transaction(session=session, launch=latest[0]) and not reopening)):
         raise ResumeError("resume_changed")
     if row.state == "done" and row.line_code == "transcript_missing":
         return []
     exit_row = session.get(FactoryHostedExit, session_id)
-    if ((row.state != "stopped" and (not latest[1] or row.state in {"failed", "done"}
+    if ((not reopening and row.state != "stopped" and (not latest[1] or row.state in {"failed", "done"}
             or (exit_row and exit_row.launch_seq == evidence.launch_seq and not exit_row.quitting)))
             or not has_recorded_conversation_in_transaction(
                 session=session, session_id=session_id, conversation=evidence.harness_session_id,
@@ -356,7 +369,8 @@ def mark_missing_transcript_in_transaction(*, session: Session, owner: str, sess
                        harness=row.harness, harness_session_id=evidence.harness_session_id, source="launcher", at=at,
                        source_event_id=f"transcript_missing:{evidence.launch_seq}", data=ReasonData(reason="transcript_missing"))
     append_in_transaction(session=session, event=end)
-    tab.pid, tab.closed_at = None, at
+    if not reopening:
+        tab.pid, tab.closed_at = None, at
     return withdraw_for_session_event(session=session, event=end)
 
 

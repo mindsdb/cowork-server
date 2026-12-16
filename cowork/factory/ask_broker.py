@@ -539,8 +539,10 @@ def pending_start_draft(*, row: AskRow) -> bool:
 
 def withdrawable(*, row: AskRow) -> bool:
     """Whether an agent's end, relaunch or interruption withdraws this open ask. A rule card,
-    a next-agent ask, a work item change and a Library page's question outlive the agent."""
-    return row.kind not in ("next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart") and not _from_page(row=row)
+    a next-agent ask, a work item change, a tray send's reopen go and a Library page's question outlive the agent."""
+    return row.kind not in (
+        "next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart", "writer_reopen",
+    ) and not _from_page(row=row)
 
 
 def open_session_asks(
@@ -695,6 +697,7 @@ def record_opening_in_transaction(
         source in ("window", "sidecar") and ask.handoff is not None
         or source == "sidecar" and (_from_page(row=ask) or ask.kind in {
             "next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart",
+            "writer_reopen",
         })
     )
     if ask.session_id is not None and not sidecar_owned and not _current_opening(

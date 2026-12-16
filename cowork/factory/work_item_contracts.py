@@ -14,7 +14,7 @@ FlowAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_revi
 #: Each flow agent's label, as the Inbox shows it. Mirrored in cowork's
 #: factoryInbox ``agents.<flow_agent>`` strings.
 FLOW_AGENT_LABELS: dict[FlowAgent, str] = {
-    "start_work": "Start work", "build": "Build", "review": "Review", "debug": "Debug", "answer": "Answer",
+    "start_work": "Plan", "build": "Build", "review": "Review", "debug": "Debug", "answer": "Answer",
     "pr_review": "PR review", "coordinator": "Coordinator",
 }
 #: The agents that write no code: each starts in a detached worktree, so its session has no branch.

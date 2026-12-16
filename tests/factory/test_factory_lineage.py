@@ -53,12 +53,13 @@ def _app_head() -> str:
 #: A project's own Library folder's revision, on a branch of its own above the resume preview's ``a6e9c78b1510``.
 LIBRARY_FOLDER_REVISION = "bd938e5909bb"
 #: FACTORY.md's rollback of a project's own Library folder alone: the branch that holds its revision
-#: ``bd938e5909bb``, the join ``7a86acf07a58`` above it included, down to its parent, the resume preview's
-#: ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings too, and
-#: ``bd938e5909bb@-1`` is an ambiguous walk, since the join above it has two parents.
+#: ``bd938e5909bb``, the joins ``7a86acf07a58`` and ``e325783e7cd2`` above it included, down to its parent, the
+#: resume preview's ``a6e9c78b1510``. A plain downgrade to ``a6e9c78b1510`` would drop the base's siblings too, and
+#: ``bd938e5909bb@-1`` is an ambiguous walk, since the joins above it have two parents.
 LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
-#: The head that rollback leaves: the base's own, the join ``56c8dfc6713b``, which the preceding sidecar starts on.
-LIBRARY_FOLDER_ROLLBACK_HEAD = "56c8dfc6713b"
+#: The heads that rollback leaves, sorted: the base's own, the join ``56c8dfc6713b`` and the tray reopen's
+#: ``7c3f82a8683d``, which the preceding sidecar starts on.
+LIBRARY_FOLDER_ROLLBACK_HEADS = ("56c8dfc6713b", "7c3f82a8683d")
 
 
 def _factory_heads() -> tuple[str, ...]:
@@ -573,10 +574,13 @@ def test_the_library_folder_revision_keys_each_page_and_its_rollback_keeps_the_p
             config.attributes["connection"] = connection
             assert added <= set(inspect(connection).get_table_names())
             command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)
-            assert lineage.factory_heads(connection=connection) == (LIBRARY_FOLDER_ROLLBACK_HEAD,)
-            # Every other revision stays, the repository facts' and the send checks' among them, with their tables.
+            assert lineage.factory_heads(connection=connection) == LIBRARY_FOLDER_ROLLBACK_HEADS
+            # Every other revision stays, the repository facts', the send checks' and the tray reopen's among them,
+            # with their tables and columns.
             assert {"factory_memory_sources", "factory_send_records"} <= set(inspect(connection).get_table_names())
-            assert "check_due_at" in {column["name"] for column in inspect(connection).get_columns("library_tray_sends")}
+            assert {"check_due_at", "reopen_ask_id"} <= {
+                column["name"] for column in inspect(connection).get_columns("library_tray_sends")
+            }
             assert not added & set(inspect(connection).get_table_names())
             assert not {"path_key", "file_origin"} & page_columns(connection)
 
@@ -997,7 +1001,7 @@ def test_the_start_mode_rollback_drops_the_hosted_tabs_column_alone_and_upgrades
     """Rolling back the hosted tab's start mode revision as FACTORY.md says drops
     ``factory_hosted_tabs.start_permission_mode`` and nothing else, and the next upgrade adds it again, empty, so a
     writer that passed no flag and is in plan mode then goes on in ``default`` after Approve plan. A project's own
-    Library folder goes first (``LIBRARY_FOLDER_ROLLBACK``), since its join builds on the start mode's join: without
+    Library folder goes first (``LIBRARY_FOLDER_ROLLBACK``), since its joins build on the start mode's join: without
     it, the two steps leave its revision ``bd938e5909bb`` as a head, which the sidecar before the start mode refuses.
     With it, they leave only the heads the base's own revisions leave, and none of the Library folder's."""
     from alembic import command
@@ -1146,7 +1150,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
-                "writer_context", "engine_instruction_id", "transfer_attempt_id",
+                "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
             }
 
         lineage.run_factory_migrations(db_uri=factory_home.db_uri)
@@ -2157,7 +2161,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
-            # The Library folder's revision and its join sit at the head; drop them first, so
+            # The Library folder's revision and its joins sit at the head; drop them first, so
             # the next downgrade drops only the worktree folders', the Project
             # extra folders', the send records', the standards' and the work
             # item lifecycle's tables and the note count, and brings back the
@@ -2320,7 +2324,7 @@ def test_downgrade_preserves_a_worktrees_chosen_root(factory_home, removed):
                 "CURRENT_TIMESTAMP, 'project', ?, ?)",
                 (root + "/workspaces/coord", root, "2026-12-10" if removed else None),
             )
-            # The Library folder's revision and its join sit at the head, above the
+            # The Library folder's revision and its joins sit at the head, above the
             # resume preview's; drop them first, so the refused downgrade is the
             # worktree folders' own.
             command.downgrade(config, LIBRARY_FOLDER_ROLLBACK)

@@ -40,7 +40,9 @@ from cowork.factory.library_contracts import PageActor, path_key
 from cowork.factory.library_folder import list_library_folder, save_library_folder
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
 from cowork.factory.write_path import read_transaction, write_transaction
-from tests.factory.test_factory_lineage import LIBRARY_FOLDER_ROLLBACK, LIBRARY_FOLDER_ROLLBACK_HEAD, _factory_heads
+from tests.factory.test_factory_lineage import (
+    LIBRARY_FOLDER_ROLLBACK, LIBRARY_FOLDER_ROLLBACK_HEADS, _factory_heads, _stored_factory_heads,
+)
 from tests.factory.test_library_project_folder import (
     LISTED,
     OWNER,
@@ -1335,7 +1337,7 @@ def test_the_downgrade_gives_back_a_file_a_delete_left_aside_before_any_start_of
         assert (left[file.name], left[beside[0]]) == (landed, words)
     else:
         assert left == {file.name: words}
-    assert heads == (LIBRARY_FOLDER_ROLLBACK_HEAD,)
+    assert heads == LIBRARY_FOLDER_ROLLBACK_HEADS
     columns = [row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_pages)")]
     assert not {"set_aside_root", "set_aside_path"} & set(columns)
 
@@ -1518,7 +1520,7 @@ def test_the_walk_enters_no_link_and_no_folder_the_librarys_own_walk_leaves_out(
     if next_run == "downgrade":
         down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+        assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     else:
         library.recover_pending_pages(db_uri=db_uri)
         assert _marker(db_uri=db_uri, page_id=page_id) is None
@@ -1612,7 +1614,7 @@ def test_a_walk_leaves_out_a_folder_it_cant_read_unless_the_folder_is_on_the_mar
     assert "EACCES: a folder on its path is there but can't be read or written: make it readable and writable" in (
         refused.stderr
     )
-    assert _factory_head(home=factory_home) == [(head,) for head in _factory_heads()]
+    assert _stored_factory_heads(store=factory_home) == _factory_heads()
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=own, aside=aside)
     assert _left_in(holder) == {aside: words}
 
@@ -1653,7 +1655,7 @@ def test_the_start_and_the_downgrade_leave_out_a_folder_off_the_markers_path_tha
 
     if next_run == "downgrade":
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+        assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     else:
         assert marker is None
         assert deleted == 1
@@ -1749,7 +1751,7 @@ def test_a_folder_the_sidecar_may_not_read_beside_the_page_never_keeps_a_marked_
 
     if next_run == "downgrade":
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+        assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
         assert file.exists() == (trigger != "crash-after-the-unlink")
     else:
         assert deleted == [1, 0]
@@ -1968,7 +1970,7 @@ def test_a_file_of_the_same_size_that_took_the_pages_name_never_reads_as_the_hid
     elif next_run == "delete":
         assert _delete_archived(db_uri=db_uri) == 1
     else:
-        assert _downgrade_here(db_uri=db_uri) == (LIBRARY_FOLDER_ROLLBACK_HEAD,)
+        assert _downgrade_here(db_uri=db_uri) == LIBRARY_FOLDER_ROLLBACK_HEADS
 
     left = _left_in(file.parent)
     [kept] = set(left) - {file.name}
@@ -2014,7 +2016,7 @@ def test_a_volume_that_reports_one_inode_number_for_every_file_never_reads_anoth
     with monkeypatch.context() as patch:
         if next_run == "downgrade":
             patch.setattr(os.path, "samestat", lambda first, second: first.st_dev == second.st_dev)
-            assert _downgrade_here(db_uri=db_uri) == (LIBRARY_FOLDER_ROLLBACK_HEAD,)
+            assert _downgrade_here(db_uri=db_uri) == LIBRARY_FOLDER_ROLLBACK_HEADS
         else:
             patch.setattr(library_purge, "dir_lstat", lambda folder, name: _OneInodeNumber(lstat(folder, name)))
             if next_run == "start":
@@ -2510,10 +2512,6 @@ def _factory_alembic(*arguments: str, db_uri: str) -> subprocess.CompletedProces
     )
 
 
-def _factory_head(*, home) -> list[tuple[str]]:
-    return home.rows(sql="SELECT version_num FROM alembic_version_factory")
-
-
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes a read-only folder")
 @pytest.mark.parametrize("why", ["folder-away", "read-only-kind-folder"])
 def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file(
@@ -2561,14 +2559,14 @@ def test_the_downgrade_refuses_while_it_cant_give_a_file_back_and_names_the_file
         "Do what each file's line says, and run the downgrade again. To downgrade now and leave each of these files "
         f"under its hidden name, run it with -x set_aside=leave before downgrade:\n  {command}\n"
     ) in refused.stderr
-    assert _factory_head(home=factory_home) == [(head,) for head in _factory_heads()]
+    assert _stored_factory_heads(store=factory_home) == _factory_heads()
     assert _marker(db_uri=db_uri, page_id=page_id) == _marker_of(own=own, aside=aside)
     assert _left_in(file.parent) == {aside: words}
 
     again = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
     assert again.returncode == 0, again.stdout + again.stderr
-    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     assert _left_in(file.parent) == {file.name: words}
 
 
@@ -2591,7 +2589,7 @@ def test_the_downgrade_with_the_override_prints_each_file_it_leaves_and_goes_on(
 
     assert left.returncode == 0, left.stdout + left.stderr
     assert str(file.parent / aside) in left.stderr and str(file) in left.stderr
-    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     columns = [row[1] for row in factory_home.rows(sql="PRAGMA table_info(library_pages)")]
     assert not {"set_aside_root", "set_aside_path"} & set(columns)
     assert _left_in(away / file.parent.name) == {aside: words}
@@ -2631,7 +2629,7 @@ def test_the_downgrade_copies_each_pasted_image_back_where_the_preceding_build_r
     rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
     assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
-    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     image = store_images / Path(pasted.path).name
     assert _left_in(store_images) == {
         image.name: PNG, earlier: b"A paste before the Save, which the Save copied.",
@@ -2699,7 +2697,7 @@ def test_a_downgrade_killed_while_it_copies_an_image_back_leaves_no_part_of_it_a
     assert not store_image.exists()
     rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
     assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
-    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     assert _left_in(store_image.parent) == {store_image.name: LARGE_SHOT}
     assert sorted(entry.name for entry in store_image.parent.iterdir()) == [store_image.name]
 
@@ -2752,7 +2750,7 @@ def test_a_downgrade_killed_between_an_images_link_and_the_unlink_of_its_staged_
     assert (store_image.read_bytes(), store_image.stat().st_nlink) == (LARGE_SHOT, 2)
     rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
     assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
-    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     assert sorted(entry.name for entry in store_image.parent.iterdir()) == [store_image.name]
     assert (store_image.read_bytes(), store_image.stat().st_nlink) == (LARGE_SHOT, 1)
 
@@ -2773,7 +2771,7 @@ def test_the_downgrade_names_each_pasted_image_it_cant_copy_back_and_goes_on(
     rolled_back = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
     assert rolled_back.returncode == 0, rolled_back.stdout + rolled_back.stderr
-    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     store_images = factory_home.home / "library" / project / "images"
     assert f"  {own / 'images'}/<each pasted image>\n    goes to {store_images} (ENOENT)" in rolled_back.stderr
     assert not store_images.exists()
@@ -2888,7 +2886,7 @@ def test_a_marker_in_a_library_folder_at_a_volumes_root_settles_past_its_trashes
         down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
         assert down.returncode == 0, down.stdout + down.stderr
-        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+        assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
         assert _left_in(file.parent) == {file.name: b"# source\n"}
         return
     with caplog.at_level(logging.WARNING):
@@ -2946,7 +2944,7 @@ def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_i
         f"under its hidden name, run it with -x set_aside=leave before downgrade:\n  {command}\n"
     ) in refused.stderr
     assert str(alpha_file) not in refused.stderr
-    assert _factory_head(home=factory_home) == [(head,) for head in _factory_heads()]
+    assert _stored_factory_heads(store=factory_home) == _factory_heads()
     assert None not in (_marker(db_uri=db_uri, page_id=alpha_id), _marker(db_uri=db_uri, page_id=beta_id))
     assert _left_in(alpha_file.parent) == {alpha_file.name: alpha_words}
     away.rename(beta_notes)
@@ -2955,7 +2953,7 @@ def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_i
         again = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
         assert again.returncode == 0, again.stdout + again.stderr
-        assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+        assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     else:
         with caplog.at_level(logging.WARNING):
             library.recover_pending_pages(db_uri=db_uri)
@@ -2983,7 +2981,7 @@ def test_the_downgrade_gives_back_the_file_of_a_page_whose_project_was_deleted(
     down = _factory_alembic("downgrade", LIBRARY_FOLDER_ROLLBACK, db_uri=db_uri)
 
     assert down.returncode == 0, down.stdout + down.stderr
-    assert _factory_head(home=factory_home) == [(LIBRARY_FOLDER_ROLLBACK_HEAD,)]
+    assert _stored_factory_heads(store=factory_home) == LIBRARY_FOLDER_ROLLBACK_HEADS
     assert _left_in(file.parent) == {file.name: words}
 
 

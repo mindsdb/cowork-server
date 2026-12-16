@@ -1567,6 +1567,9 @@ class LibraryTraySendRow(FactoryModel, table=True):
     writer_context: str | None = None
     engine_instruction_id: str | None = None
     transfer_attempt_id: str | None = None
+    #: The ``writer_reopen`` ask of a send made to an ended writer: the go
+    #: that reopens that writer with the send's notes (``tray_reopen``).
+    reopen_ask_id: str | None = None
     #: The current recipient authorized to read the carried notes.
     session_id: str
     agent_name: str

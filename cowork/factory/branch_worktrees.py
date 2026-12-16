@@ -275,7 +275,10 @@ def check_branch_input(*, db_uri: str, session_id: str) -> None:
             raise WorktreeHeld("worktree_not_acquired")
 
 
-def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None) -> None:
+def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None, reopening: bool = False) -> None:
+    """Give the session its branch folders back, from ``expected``, the agent that holds them now, or from none.
+    ``reopening`` is the tray's reopen of an ended writer, whose End agent released them: it takes them back only
+    while the go to reopen that writer is recorded and unused (``tray_reopen.reopen_go_recorded``)."""
     with read_transaction(db_uri=db_uri) as session:
         leases = branch_leases(session=session, session_id=session_id)
         if not leases or leases[0].folder.owner_user_id != owner:
@@ -283,7 +286,7 @@ def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None)
         item = leases[0].tree.work_item_id
     with branch_operation_lock(db_uri=db_uri, work_item_id=item):
         with read_transaction(db_uri=db_uri) as reader:
-            row, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner)
+            row, leases = _resumable_leases(session=reader, session_id=session_id, owner=owner, reopening=reopening)
             projection = SessionProjection.model_validate(row.projection)
             confined_project = None
             if projection.harness == "anton":
@@ -301,15 +304,23 @@ def reacquire(*, db_uri: str, owner: str, session_id: str, expected: str | None)
         with _handover(db_uri=db_uri, holder=prior, expected=expected):
             with write_transaction(db_uri=db_uri) as session:
                 _reacquire_in_transaction(session=session, db_uri=db_uri, session_id=session_id, owner=owner,
-                                          expected=expected)
+                                          expected=expected, reopening=reopening)
         notifier_for(db_uri=db_uri).publish()
 
 
-def _resumable_leases(*, session: Session, session_id: str, owner: str) -> tuple[FactorySessionRow, list[BranchLease]]:
+def _resumable_leases(*, session: Session, session_id: str, owner: str,
+                      reopening: bool = False) -> tuple[FactorySessionRow, list[BranchLease]]:
+    from cowork.factory.tray_reopen import reopen_go_recorded
+
     leases = branch_leases(session=session, session_id=session_id)
     row = session.get(FactorySessionRow, session_id)
-    if (not leases or not row or row.user_id != owner or row.projection["state"] not in {"stopped", "idle", "interrupted"}
+    if (not leases or not row or row.user_id != owner
             or any(not entry.lease.confirmed or entry.folder.removed_at for entry in leases)):
+        raise WorktreeHeld("worktree_not_available")
+    state = row.projection["state"]
+    if state not in {"stopped", "idle", "interrupted"} and not (
+        reopening and state == "done" and reopen_go_recorded(session=session, owner=owner, session_id=session_id)
+    ):
         raise WorktreeHeld("worktree_not_available")
     if SessionProjection.model_validate(row.projection).engine_thread_deleted:
         # Code refuses every turn of the agent, so it takes no branch back, and the agent that holds it now keeps
@@ -322,8 +333,9 @@ def _resumable_leases(*, session: Session, session_id: str, owner: str) -> tuple
     return row, leases
 
 
-def _reacquire_in_transaction(*, session: Session, db_uri: str, session_id: str, owner: str, expected: str | None) -> None:
-    row, leases = _resumable_leases(session=session, session_id=session_id, owner=owner)
+def _reacquire_in_transaction(*, session: Session, db_uri: str, session_id: str, owner: str, expected: str | None,
+                              reopening: bool = False) -> None:
+    row, leases = _resumable_leases(session=session, session_id=session_id, owner=owner, reopening=reopening)
     already_held = _authorized(session=session, session_id=session_id, leases=leases)
     _stop_and_transfer(session=session, db_uri=db_uri, trees=[entry.tree for entry in leases], incoming=session_id,
                        expected=expected)

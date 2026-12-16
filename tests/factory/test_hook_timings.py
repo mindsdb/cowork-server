@@ -290,8 +290,8 @@ def test_each_upgrade_and_downgrade_shapes_the_table_and_keeps_only_owned_rows(f
         assert table() == unowned_shape
         assert rows() == [("Stop", 2.5)]
 
-        # A project's own Library folder rolls back too, as FACTORY.md says: its join builds on the base's head, which
-        # descends from the usage summary's revision, so these downgrades drop that join and alone would leave its
+        # A project's own Library folder rolls back too, as FACTORY.md says: its joins build on the base's heads, which
+        # descend from the usage summary's revision, so these downgrades drop those joins and alone would leave its
         # revision bd938e5909bb as a head.
         downgrade(LIBRARY_FOLDER_ROLLBACK)
         downgrade(PREVIOUS)

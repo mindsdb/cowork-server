@@ -22,6 +22,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from cowork.factory.work_item_contracts import PR_FIX, WorkKind
+from tests.factory.both_ways_frame import with_head_names
 from tests.factory.both_ways_kind_gates import (  # noqa: F401 - caller and api are the run's fixtures
     CELLS,
     GATES,
@@ -57,8 +58,8 @@ def _no_thread_dump_mid_gate():
 BASE_COMMIT = "73dd01a8174d0f428babcd51ee730dac275b5c55"
 FIXTURE = Path(__file__).parent / "fixtures" / "kind_gates_73dd01a81.json"
 BASE = KindGatesColumn.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
-#: The base's outcome for each cell, by the cell's id.
-BASE_OUTCOMES = BASE.by_cell()
+#: The base's outcome for each cell, by the cell's id, with its hints and start lines in the head's names.
+BASE_OUTCOMES = KindGatesColumn.model_validate_json(with_head_names(FIXTURE.read_text(encoding="utf-8"))).by_cell()
 
 #: The agents with a sign-off step, and the agents whose hand-off cells also run on Codex · MindsHub.
 SIGNS_OFF = ("start_work", "build", "review", "debug", "pr_review")
