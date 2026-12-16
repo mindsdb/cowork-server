@@ -58,6 +58,7 @@ from cowork.factory.hooks import HookTiming
 from cowork.factory.hosted_tabs import record_exit
 from cowork.factory.library import list_page_versions, list_pages, write_page, write_resume_card
 from cowork.factory.connection_rules import migration_engine
+from cowork.factory.coordinator_suggestions import store_suggestion
 from cowork.factory.lineage import factory_alembic_config, run_factory_migrations
 from cowork.factory.measurement_contracts import RequestInput, Tokens
 from cowork.factory.measurement_rollups import get_run_rollup, get_work_item_rollup
@@ -71,6 +72,7 @@ from cowork.factory.models import (
     EngineAdapterWindow,
     FactoryChangeTurn,
     FactoryClaudeHookState,
+    FactoryCoordinatorSuggestionRow,
     FactoryHookTimingRow,
     FactoryHostedExit,
     FactoryHostedTab,
@@ -1058,6 +1060,34 @@ def test_a_deleted_agents_open_ask_and_library_page_still_name_it(store, factory
 
     assert "session.launching" not in _event_kinds(store=store, session_id="build")
     assert names() == (["build"], ["build"], [("build", "build")])
+
+
+def test_a_deleted_coordinators_suggestion_stays_with_its_work_item(store, factory_work_item_project):
+    """The suggestion belongs to the work item, so neither delete of the coordinator's records takes it."""
+    item = _item(store=store, project=factory_work_item_project)
+    coordinator = {"user_id": OWNER, "project_id": item.project_id, "session_id": "coord", "work_item_id": None,
+                   "harness": "claude_code"}
+    append_event(db_uri=store.db_uri, event=ev.SessionLaunching(
+        **coordinator, source="launcher", data=ev.SessionLaunchingData(
+            name="coord-alpha", mode="manual", flow_agent="coordinator", launch_mode="own_login",
+            started_by="user", launch=launch_pick(launched=ev.HarnessPick(harness="claude_code", mode="manual")),
+        ),
+    ))
+    store_suggestion(db_uri=store.db_uri, owner=OWNER, project_id=item.project_id, session_id="coord",
+                     work_item_id=item.id, work_kind=None, model=None, depth="lean", reason="One flaky test.")
+    _end_agent(store=store, turn=coordinator)
+    _settle(store=store)
+
+    def suggestion() -> dict:
+        with read_transaction(db_uri=store.db_uri) as session:
+            return session.get(FactoryCoordinatorSuggestionRow, item.id).model_dump()
+
+    stored = suggestion()
+    delete_agent_records(db_uri=store.db_uri, user_id=OWNER, session_id="coord")
+    assert "session.launching" not in _event_kinds(store=store, session_id="coord")
+    assert suggestion() == stored
+    delete_all_records(db_uri=store.db_uri, user_id=OWNER)
+    assert suggestion() == stored
 
 
 def test_a_deleted_agents_resume_card_keeps_its_page_and_its_written_event(store, factory_work_item_project):

@@ -2,6 +2,8 @@
 user's Start on that card as the go, the refusal with no coordinator at all, the window's model menu, and the
 suggestion a start records as the proposer's picks."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -36,6 +38,7 @@ body = test_start_box.body
 
 OPUS = "claude-opus-5-5"
 SONNET = "claude-sonnet-5-5"
+HAIKU = "claude-haiku-5-5"
 GPT = "gpt-sol-6-1"
 CLAUDE_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 COORDINATOR = "coord-session"
@@ -159,7 +162,7 @@ async def test_a_start_that_asks_for_no_go_is_refused_where_the_project_has_no_c
 async def test_pr_review_and_fix_my_pr_start_at_once_whatever_the_window_sends(
     api, pr_body, factory_home, monkeypatch, kind, agent, coordinator,
 ):
-    """Only Start work's card waits while the coordinator prepares the work item: the first agent of PR review and of
+    """Only Plan's card waits while the coordinator prepares the work item: the first agent of PR review and of
     Fix my PR starts on the box's click, so a true field is read as false there, and refuses nothing."""
     monkeypatch.setattr(start_box, "check_own_pr", lambda **kwargs: PR_TARGET)
     if coordinator:
@@ -351,10 +354,12 @@ async def test_a_replay_of_a_start_that_waited_answers_its_first_opening_after_t
         assert (replay.status_code, replay.json()) == (201, receipt)
 
 
-#: Rows of two harnesses: Feature on Claude Code at high, Architecture at xhigh with Ultracode, and a Codex tab.
+#: Rows of three harnesses: Feature on Claude Code at high, Architecture at xhigh with Ultracode, a Codex tab, and the
+#: Codex engine on its default model.
 FEATURE = HarnessPick(harness="claude_code", launch_mode="own_login", model=OPUS, effort="high", mode="manual")
 ARCHITECTURE = FEATURE.model_copy(update={"effort": "xhigh", "ultracode": True})
 CODEX_TAB = HarnessPick(harness="codex_tab", model="gpt-sol-6-1", effort="ultra", mode="manual")
+CODEX_ENGINE = HarnessPick(harness="codex_engine", model=None, effort="high", mode="manual")
 
 
 @pytest.mark.parametrize(("case", "row", "model", "depth", "expected"), [
@@ -368,10 +373,18 @@ CODEX_TAB = HarnessPick(harness="codex_tab", model="gpt-sol-6-1", effort="ultra"
     # model, and the depth maps onto that model's levels on the Codex tab.
     ("a Claude model over a Codex row, thorough", CODEX_TAB, SONNET, "thorough", ("gpt-sol-6-1", "ultra", False)),
     ("a Claude model over a Codex row, lean", CODEX_TAB, SONNET, "lean", ("gpt-sol-6-1", "low", False)),
+    # Ultracode needs Xhigh, so the window launches a model without it with Ultracode off.
+    ("thorough on a model without Xhigh", ARCHITECTURE, HAIKU, "thorough", (HAIKU, "high", False)),
+    ("no depth on a model without Xhigh", ARCHITECTURE, HAIKU, None, (HAIKU, "high", False)),
+    # A row on the Codex engine's default model maps the depth onto the configured model's levels.
+    ("lean on the engine's default model", CODEX_ENGINE, None, "lean", (None, "low", False)),
+    ("thorough on the engine's default model", CODEX_ENGINE, None, "thorough", (None, "high", False)),
 ])
 def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project, case, row, model, depth, expected):
     _launch_coordinator(factory_home.db_uri, factory_work_item_project)
-    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({OPUS: CLAUDE_LEVELS, SONNET: CLAUDE_LEVELS}))
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu({
+        OPUS: CLAUDE_LEVELS, SONNET: CLAUDE_LEVELS, HAIKU: ["medium", "high"],
+    }))
     from cowork.factory.work_item_contracts import WorkItemCreate
     from cowork.factory.work_items import create_work_item
 
@@ -382,7 +395,35 @@ def test_a_depth_maps_onto_the_kinds_row(factory_home, factory_work_item_project
         recommendation = suggested_recommendation(
             session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
         )
-    assert tuple(recommendation) == expected
+    assert tuple(recommendation) == (row.harness, *expected)
+
+
+#: What a start opens on with a suggestion in place. The window checks its own picks against the same cases
+#: (start/coordinatorSuggestion.test.ts in cowork), so an unchanged Start is recorded as the suggestion taken.
+SUGGESTED_PICKS = json.loads((Path(__file__).parent / "fixtures" / "suggested_picks.json").read_text())["cases"]
+
+
+@pytest.mark.parametrize("picks", SUGGESTED_PICKS, ids=[picks["case"] for picks in SUGGESTED_PICKS])
+def test_a_start_records_the_picks_the_window_opens_on(factory_home, factory_work_item_project, picks):
+    from cowork.factory.work_item_contracts import WorkItemCreate
+    from cowork.factory.work_items import create_work_item
+
+    _launch_coordinator(factory_home.db_uri, factory_work_item_project)
+    row = HarnessPick(**picks["row"], launch_mode="own_login" if picks["row"]["harness"] == "claude_code" else None,
+                      mode="manual")
+    suggested, opens = picks["suggested"], picks["opens"]
+    menu = {SONNET: CLAUDE_LEVELS}
+    if row.harness == "claude_code":
+        menu[opens["model"]] = picks["levels"]
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu(menu))
+    item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+                            item=WorkItemCreate(title="Split the auth module"))
+    _suggest(factory_home, factory_work_item_project, item.id, model=suggested["model"], depth=suggested["depth"])
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        recommendation = suggested_recommendation(
+            session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
+        )
+    assert recommendation._asdict() == {"harness": row.harness, **opens}
 
 
 @pytest.mark.parametrize(("depth", "row_effort"), [("lean", "high"), ("thorough", "high"), (None, "high")])
@@ -403,7 +444,7 @@ def test_a_model_the_menu_lists_with_no_levels_records_no_effort(
         recommendation = suggested_recommendation(
             session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
         )
-    assert tuple(recommendation) == (SONNET, None, False)
+    assert tuple(recommendation) == ("claude_code", SONNET, None, False)
 
     # A model listed with levels maps as before, and a model the menu omits falls back to the harness's levels.
     _suggest(factory_home, factory_work_item_project, item.id, model=OPUS, depth=depth)
@@ -432,7 +473,7 @@ def test_a_start_while_no_menu_is_known_keeps_the_rows_model(
         recommendation = suggested_recommendation(
             session=session, db_uri=factory_home.db_uri, item=item, opening=FEATURE, opening_kind=None,
         )
-    assert tuple(recommendation) == (OPUS, "high", False)
+    assert tuple(recommendation) == ("claude_code", OPUS, "high", False)
 
 
 @pytest.mark.parametrize(("case", "codex_row", "pick"), [
@@ -473,10 +514,44 @@ async def test_a_start_on_the_shown_picks_takes_a_suggested_model_only_on_the_me
         {"model": pick["model"], "effort": "low"}, "recommendation")
 
 
+@pytest.mark.parametrize(("harness", "took"), [("claude_code", "recommendation"), ("codex_tab", "own_pick")])
+async def test_a_start_takes_the_suggestion_only_on_the_rows_harness(api, body, factory_home, harness, took):
+    """On a row that leaves the model to its harness, Lean's picks read the same on every harness, so the harness
+    tells whether the person took the suggestion or moved the start elsewhere."""
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(KindOfWorkRow(
+            id="small-fix-on-the-default-model", owner_user_id=OWNER, project_id=body["project_id"],
+            work_kind="small_fix", harness="claude_code", launch_mode="own_login", model=None, effort="high",
+            ultracode=False, mode="manual",
+        ))
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        _suggest(factory_home, body["project_id"], todo["id"], depth="lean")
+        opening = await _opening(client, body["project_id"], "small_fix")
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_item_id": todo["id"], "text": todo["title"], "work_kind": "small_fix", "opening": opening,
+            "pick": {"harness": harness, "model": None, "effort": "low", "ultracode": False},
+        })
+        assert posted.status_code == 201, posted.text
+        with read_transaction(db_uri=factory_home.db_uri) as session:
+            proposal = session.get(AskRow, posted.json()["proposal_ask_id"]).proposal
+        # The card names no suggestion of an agent's hand-off, so it shows none of these as suggested.
+        assert (proposal["recommended_harness"], proposal.get("suggested_by")) == ("claude_code", None)
+        session_id = str(uuid4())
+        launch = await (codex_check if harness == "codex_tab" else check)(
+            client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"],
+        )
+        assert launch.status_code == 200, launch.text
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
+    assert (record.launch.launched.harness, record.launch.recommended.model_dump(), record.launch.took) == (
+        harness, {"model": None, "effort": "low"}, took)
+
+
 @pytest.mark.parametrize("source", ["menu", "catalog"])
 @pytest.mark.parametrize(("levels", "row_effort", "depth", "expected"), [
-    # A Codex engine model that takes only minimal: each depth lands on minimal, which a start's proposal can't keep
-    # as recommended, so the start records the harness's own effort and never the row's.
+    # A Codex engine model that takes only minimal: Lean finds no level from low up, and Thorough lands on minimal,
+    # which a start's proposal can't keep as recommended, so each records the harness's own effort and never the row's.
     (["minimal"], "minimal", "lean", None),
     (["minimal"], "minimal", "thorough", None),
     (["minimal"], "high", "lean", None),
@@ -509,7 +584,7 @@ def test_a_depth_never_records_an_effort_the_proposal_refuses(
         recommendation = suggested_recommendation(
             session=session, db_uri=factory_home.db_uri, item=item, opening=row, opening_kind=None,
         )
-    assert tuple(recommendation) == (GPT, expected, False)
+    assert tuple(recommendation) == ("codex_engine", GPT, expected, False)
     # The start keeps it on its proposal, which validates it at the click and at the launch.
     Proposal(flow_agent="start_work", start_line="Start work", harness="codex_engine", working_folder="",
              recommended_model=recommendation.model, recommended_effort=recommendation.effort)
@@ -517,7 +592,7 @@ def test_a_depth_never_records_an_effort_the_proposal_refuses(
 
 async def test_the_window_names_the_default_harness_model_menu(api, factory_home):
     opus = {"id": OPUS, "efforts": ["low", "medium", "high", "xhigh", "max"]}
-    # A model whose levels the window doesn't know lists none.
+    # A model the menu offers no levels lists none.
     menu = {"harness": "claude_code", "models": [opus, {"id": SONNET, "efforts": []}]}
     async with api as client:
         stored = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json=menu)

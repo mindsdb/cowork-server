@@ -9,7 +9,7 @@ event, starts no agent and changes no kind, pick or mode: the window reads it in
 
 With "Suggest each agent's picks" off (``cowork.factory.work_settings``) the sidecar still stores a suggestion and
 serves it to ``work_item_get``, but serves none to the window, and a start records none. A start of a work item's first
-agent with a suggestion records the picks the Start box or Start work's card opened on as the proposer's
+agent with a suggestion records the picks the Start box or Plan's card opened on as the proposer's
 ``recommended`` (``suggested_recommendation``), so ``records.launch_pick`` tells whether the person took them.
 """
 
@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
-from cowork.factory.ask_records import Proposal
+from cowork.factory.ask_records import Harness, Proposal
 from cowork.factory.contract import ClaudeStartEffort, CodexEffort, StartHarness
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill
@@ -105,16 +105,11 @@ def store_suggestion(
             raise WorkItemSuggestRefused(
                 "invalid_argument: the work item already has a kind of work, which stays. Leave work_kind out."
             )
-        fields = dict(
-            work_kind=work_kind, model=model, depth=depth, reason=reason, session_id=session_id,
+        # Merged on the work item's id, so a newer suggestion replaces every field of the older one.
+        session.merge(FactoryCoordinatorSuggestionRow(
+            work_item_id=item.id, work_kind=work_kind, model=model, depth=depth, reason=reason, session_id=session_id,
             stored_at=datetime.now(UTC),
-        )
-        stored = session.get(FactoryCoordinatorSuggestionRow, item.id)
-        if stored is None:
-            session.add(FactoryCoordinatorSuggestionRow(work_item_id=item.id, **fields))
-        else:
-            stored.sqlmodel_update(fields)
-            session.add(stored)
+        ))
     # No event: the suggestion changes nothing the event stream carries, so the window reads the snapshot again.
     notifier_for(db_uri=db_uri).publish_state_change()
 
@@ -167,8 +162,10 @@ def window_suggestions(*, session: Session, owner: str, items: Sequence[WorkItem
 
 
 class StartRecommendation(NamedTuple):
-    """The model, effort and Ultracode a start's picks opened on with the coordinator's suggestion in place."""
+    """The harness, model, effort and Ultracode a start's picks opened on with the coordinator's suggestion in place."""
 
+    #: The row's own harness, which the suggestion never moves.
+    harness: Harness
     model: str | None
     effort: str | None
     ultracode: bool
@@ -193,12 +190,11 @@ def _levels(*, session: Session, menu: FactoryModelMenu | None, harness: str, mo
 
 def _depth_effort(*, depth: Depth | None, row_effort: str | None, levels: list[str]) -> str | None:
     """The effort ``depth`` runs the model at, from ``levels``, the model's levels lowest first. Lean: the lowest
-    level from ``low`` up, or the model's lowest level when it takes none of those. Thorough, and no depth: the row's
-    effort when the model takes it, or else the highest level it takes below it. None, the harness's own effort,
-    where no level fits, as for a row on the harness's own effort."""
+    level from ``low`` up. Thorough, and no depth: the row's effort when the model takes it, or else the highest level
+    it takes below it. None, the harness's own effort, where no level fits, as for a row on the harness's own
+    effort."""
     if depth == "lean":
-        from_low = [effort for effort in levels if _EFFORTS.index(effort) >= _EFFORTS.index("low")]
-        return (from_low or levels or [None])[0]
+        return next((effort for effort in levels if _EFFORTS.index(effort) >= _EFFORTS.index("low")), None)
     if row_effort is None or row_effort in levels:
         return row_effort
     if row_effort not in _EFFORTS:
@@ -228,8 +224,9 @@ def suggested_recommendation(
     card showed reads the same whether the card applied the suggested kind first or not. The suggestion never moves
     the row's harness: its model applies only to a row on the harness whose menu listed it, as the window's box
     applies it, and a row on another harness, or a start while no menu is known, keeps the row's model. A depth maps
-    onto the levels the row's harness takes for the start's model (``_levels``, ``_depth_effort``). An effort the
-    proposal can't keep as recommended records the harness's own.
+    onto the levels the row's harness takes for the start's model (``_levels``, ``_depth_effort``), and the row's
+    Ultracode stays only on a model that takes Xhigh, as the window launches it (``supportedStartPick`` in cowork's
+    StartPicks.tsx). An effort the proposal can't keep as recommended records the harness's own.
     None when the work item holds no suggestion, or while "Suggest each agent's picks" is off; a setting that can't
     be read raises, as the Start's own reads do."""
     row = session.get(FactoryCoordinatorSuggestionRow, item.id)
@@ -243,12 +240,13 @@ def suggested_recommendation(
     menu = model_menu(db_uri=db_uri, owner=item.owner_user_id)
     on_menu = menu is not None and menu.harness == opening.harness
     model = row.model if row.model is not None and on_menu else opening.model
-    effort = _depth_effort(
-        depth=row.depth, row_effort=opening.effort,
-        levels=_levels(session=session, menu=menu, harness=opening.harness, model=model),
+    levels = _levels(session=session, menu=menu, harness=opening.harness, model=model)
+    effort = _depth_effort(depth=row.depth, row_effort=opening.effort, levels=levels)
+    ultracode = (row.depth != "lean" and opening.harness == "claude_code" and opening.ultracode
+                 and "xhigh" in levels)
+    return StartRecommendation(
+        harness=opening.harness, model=model, effort=_recordable_effort(effort), ultracode=ultracode,
     )
-    ultracode = row.depth != "lean" and opening.harness == "claude_code" and opening.ultracode
-    return StartRecommendation(model=model, effort=_recordable_effort(effort), ultracode=ultracode)
 
 
 def read_suggestion(*, db_uri: str, item: WorkItem) -> CoordinatorSuggestion | None:

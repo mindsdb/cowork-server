@@ -13,6 +13,7 @@ from cowork.factory import work_item_lifecycle as lifecycle
 from cowork.factory.coordinator import coordinator_start_line
 from cowork.factory.event_stream import append_event
 from cowork.factory.ask_records import Proposal
+from cowork.factory.contract import FACTORY_QUEUED_SENDS_PATH
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.send_record_contracts import (
     COORDINATOR_PREPARE_LINE, COORDINATOR_SUGGEST_LINE, SIGN_OFF_LINE, coordinator_line,
@@ -24,6 +25,7 @@ from cowork.factory.work_item_contracts import TodoCapture, WorkItemCreate
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction
 from tests.factory.test_send_records import (  # noqa: F401 - store is a fixture
+    MAIN,
     OTHER_RECORD,
     _put,
     _queued,
@@ -255,6 +257,34 @@ def test_a_coordinator_line_is_cowork_s_words_with_no_typed_span_and_wants_no_an
     )).status_code == 200
 
 
+@pytest.mark.parametrize("box", ["coordinator_prepare", "coordinator_suggest"])
+def test_the_start_read_closes_a_typed_line_as_written_with_no_read_and_no_event(
+    *, store, library_api, coordinator, box,
+):
+    """Desktop main quit after the line's Enter and before its ``written`` write landed, and the prompt took it."""
+    item, todo = _items(store, coordinator)
+    target = item if box == "coordinator_prepare" else todo
+    line = coordinator_line(box=box, work_item_id=target.id)
+    seq = _ready_coordinator(db_uri=store.db_uri, project_id=coordinator)
+    capability = hook_capability(db_uri=store.db_uri, seq=seq, session_id=COORDINATOR)
+    hook(capability=capability, kind="SessionStart", source="startup")
+    assert _put(client=library_api, body=_queued(text=line, box=box, session_id=COORDINATOR,
+                                                 work_item_id=target.id)).status_code == 200
+    hook(capability=capability, kind="UserPromptSubmit", prompt=line, prompt_id="p-1",
+         received_at=datetime.now(UTC) + timedelta(seconds=1))
+    marked = _record(store=store)
+    assert marked.state == "queued" and marked.typed_at is not None
+
+    read = library_api.get(FACTORY_QUEUED_SENDS_PATH, headers=MAIN)
+
+    assert (read.status_code, read.json()) == (200, {"tray": [], "records": [], "returned": []})
+    stored = _record(store=store)
+    assert (stored.state, stored.written_at, stored.read_at, stored.check_due_at) == (
+        "written", marked.typed_at, None, None)
+    with read_transaction(db_uri=store.db_uri) as db:
+        assert db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "send_record.changed")).all() == []
+
+
 def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
     line = coordinator_start_line(label="auth")
     assert line.startswith(
@@ -283,7 +313,7 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
     )
     first_turn = (
         "In this first turn, store a suggestion with work_item_suggest for every open to-do of this project that has "
-        "none: work_item_list with state draft lists each to-do with item_type todo, and suggested false for one "
+        "none: work_item_list with state draft and limit 200 lists each to-do with item_type todo, and suggested false for one "
         "with no suggestion."
     )
     assert line.count(either_line) == 1

@@ -115,7 +115,7 @@ async def test_the_coordinator_suggests_for_a_todo_and_a_work_item_and_a_newer_s
 async def test_storing_a_suggestion_opens_no_ask_marks_nothing_new_starts_nothing_and_changes_no_pick(coordinator):
     scope, token, client = coordinator
     todo = _todo(scope)
-    # A work item whose Start work card waits while the coordinator prepares it.
+    # A work item whose Plan card waits while the coordinator prepares it.
     receipt = start_work_item(db_uri=scope.db_uri, owner=scope.user_id, request=FactoryStartRequest(
         request_id=uuid4(), project_id=scope.project_id, text="Fix the flaky login test", work_kind="small_fix",
         pick={"model": SONNET, "effort": "medium", "ultracode": False}, memory_level=None, coordinator_prepares=True,
@@ -352,7 +352,8 @@ async def test_a_setting_the_snapshot_cannot_read_shows_no_suggestion_and_logs_o
 
 async def test_the_coordinators_read_lists_each_kinds_row_and_no_other_agents_does(coordinator):
     """The coordinator leaves out each pick that equals the kind's row, so its work_item_get names every kind's
-    picks as the Start box opens them: a project's row over the user's, and the defaults under a removed row."""
+    picks as the Start box opens them: a project's row over the user's, and the defaults under a removed row. It
+    also names the models the coordinator can suggest."""
     scope, token, client = coordinator
     seed_kind_of_work(db_uri=scope.db_uri, owner=scope.user_id)
     with write_transaction(db_uri=scope.db_uri) as session:
@@ -362,7 +363,9 @@ async def test_the_coordinators_read_lists_each_kinds_row_and_no_other_agents_do
         session.exec(delete(KindOfWorkRow).where(KindOfWorkRow.owner_user_id == scope.user_id,
                                                  KindOfWorkRow.work_kind == "docs"))
     item = _work_item(scope)
-    rows = {row["work_kind"]: row for row in (await call(client, token, "work_item_get", work_item_id=item.id))["kind_rows"]}
+    read = await call(client, token, "work_item_get", work_item_id=item.id)
+    assert read["model_menu"] == [OPUS, SONNET]
+    rows = {row["work_kind"]: row for row in read["kind_rows"]}
     assert list(rows) == list(get_args(WorkKind))
     assert {kind: tuple(rows[kind].values())[1:] for kind in ("feature", "small_fix", "architecture", "pr_review",
                                                                "general", "docs")} == {
@@ -383,7 +386,7 @@ async def test_the_coordinators_read_lists_each_kinds_row_and_no_other_agents_do
             assert (opening.harness, opening.model, opening.effort, opening.ultracode) == tuple(rows[kind].values())[1:]
     member = agent_token(scope, "start-session", flow_agent="start_work", work_item_id=item.id)
     join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id, session_id="start-session")
-    assert "kind_rows" not in await call(client, member, "work_item_get", work_item_id=item.id)
+    assert {"kind_rows", "model_menu"}.isdisjoint(await call(client, member, "work_item_get", work_item_id=item.id))
     tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
     assert "kind_rows lists each kind's row" in tools["work_item_suggest"]["description"]
     assert "The coordinator also gets kind_rows" in tools["work_item_get"]["description"]

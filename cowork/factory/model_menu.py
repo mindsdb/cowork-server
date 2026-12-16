@@ -29,8 +29,8 @@ class ModelMenuEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     id: ModelId
-    #: The effort levels the menu offers the model, each one the menu's harness takes. Empty when the window doesn't
-    #: know the model's levels: the sidecar then maps a depth onto the harness's own levels.
+    #: The effort levels the menu offers the model, each one the menu's harness takes. Empty for a
+    #: model the menu offers none: the window launches it on the harness's own effort, so a depth records no effort.
     efforts: list[ReasoningEffort] = Field(max_length=len(CODEX_START_EFFORTS))
 
 
@@ -60,7 +60,7 @@ class FactoryModelMenu(BaseModel):
         return [entry.id for entry in self.models]
 
     def efforts_of(self, *, model: str) -> list[str]:
-        """The levels the menu offers ``model``: empty for a model it doesn't list, or whose levels it doesn't know."""
+        """The levels the menu offers ``model``: empty for a model it doesn't list, or offers none."""
         return next((list(entry.efforts) for entry in self.models if entry.id == model), [])
 
 

@@ -602,7 +602,8 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
     A ``queued`` record whose text a prompt already took as typed
     (``typed_at``) was typed, though its ``written`` write never landed:
     the read first moves it to ``written`` at that prompt, with its text and
-    the digest of its text kept, and reads it at that prompt. The read then
+    the digest of its text kept, and reads it at that prompt, except a fixed
+    line, which stays ``written`` and writes no event. The read then
     lists the ``queued`` tray sends with their notes, the other ``queued``
     records with their text, and the records that closed ``tab_gone`` or
     ``removed`` with their text, whose words no box took back yet."""
@@ -626,8 +627,10 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
                 recovered_mail = True
             else:
                 _type(record=typed, at=typed.typed_at)
-                _read(record=typed, at=typed.typed_at)
-                changes.append(record_changed(record=typed, source="window"))
+                # A fixed line's prompt marks it, and it never reads.
+                if typed.box not in _FIXED_LINE_BOXES:
+                    _read(record=typed, at=typed.typed_at)
+                    changes.append(record_changed(record=typed, source="window"))
             session.add(typed)
         session.flush()
         for change in changes:

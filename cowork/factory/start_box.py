@@ -125,17 +125,17 @@ class FactoryStartRequest(BaseModel):
         default=None, exclude_if=lambda value: value is None,
     )
     #: True while the project's coordinator takes the prepare line the window types after this Start: the Start then
-    #: creates the Draft and opens Start work's card with no go, and the user's Start on that card starts it.
+    #: creates the Draft and opens Plan's card with no go, and the user's Start on that card starts it.
     #: False records the click as the go and starts the agent at once. The window decides it from the coordinator's
     #: state; the sidecar refuses true for a project with no coordinator session at all (``NO_COORDINATOR``), and
-    #: reads it as false where the first agent isn't Start work (``waits_for_the_coordinator``). Left out at its
+    #: reads it as false where the first agent isn't Plan (``waits_for_the_coordinator``). Left out at its
     #: default, so a retry from an older window still hashes to its stored digest.
     coordinator_prepares: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
     @property
     def waits_for_the_coordinator(self) -> bool:
         """Whether this Start leaves its first agent's card waiting for the user's Start while the coordinator
-        prepares the work item. Only Start work's card waits: PR review's and Fix my PR's Review start on the box's
+        prepares the work item. Only Plan's card waits: PR review's and Fix my PR's Review start on the box's
         click, as their Start always records it as the go, whatever the window sends."""
         return self.coordinator_prepares and first_agent(self.work_kind) == "start_work"
 
@@ -494,7 +494,8 @@ def _record_click(
 def _record_suggestion(*, session: Session, db_uri: str, row: AskRow, proposal: Proposal, item: WorkItem) -> None:
     """Keep the coordinator's suggestion on the Start box's proposal as its ``recommended_*`` picks, read at the
     click, so the launch records them as the proposer's (``launches._recommended``) beside the opening the box or the
-    card showed as ``prefill``. The opening was read for the proposal's kind, the kind the Start or the card's kind
+    card showed as ``prefill``. ``recommended_harness`` is the row's own, so a start on another harness never reads as
+    the suggestion taken. The opening was read for the proposal's kind, the kind the Start or the card's kind
     change opened it on (``first_start.reopen_for_kind``). Each click sets them again, so a proposal with no
     suggestion, or with "Suggest each agent's picks" off, records none."""
     recommendation = suggested_recommendation(
@@ -502,6 +503,7 @@ def _record_suggestion(*, session: Session, db_uri: str, row: AskRow, proposal: 
         opening=StartPrefill.model_validate(row.start_opening).prefill if row.start_opening is not None else None,
     )
     row.proposal = proposal.model_copy(update={
+        "recommended_harness": recommendation.harness if recommendation else None,
         "recommended_model": recommendation.model if recommendation else None,
         "recommended_effort": recommendation.effort if recommendation else None,
         "recommended_ultracode": recommendation.ultracode if recommendation else None,

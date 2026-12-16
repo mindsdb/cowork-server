@@ -189,7 +189,7 @@ class WorkItem(WorkItemFields):
     first_estimate_high_hours: float | None = Field(default=None, ge=0)
 
 
-#: How much Start work runs for: ``lean`` at the lowest effort the model takes from ``low`` up with Ultracode off,
+#: How much Plan runs for: ``lean`` at the lowest effort the model takes from ``low`` up with Ultracode off,
 #: ``thorough`` at the kind's row's effort, or the highest the model takes below it, with the row's Ultracode.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 Depth = Literal["lean", "thorough"]

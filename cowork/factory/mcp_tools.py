@@ -72,13 +72,13 @@ from cowork.factory.mail import (
 )
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
+from cowork.factory.model_menu import model_menu
 from cowork.factory.notifier import notifier_for
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
 from cowork.factory.mcp_questions import QuestionError, QuestionInput, QuestionRequest, question_calls
 from cowork.factory.plan_estimates import EstimateInput, EstimateRefusal, store_estimate
 from cowork.factory.project_connections import connector_read_scope
 from cowork.factory.session_end import SessionNotFound, request_close
-from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.session_launches import active_project_launch, active_launch_named, latest_findings_page_id
 from cowork.factory.session_rows import (
     SESSION_LIST_ENDED_LIMIT,
@@ -86,6 +86,7 @@ from cowork.factory.session_rows import (
     list_project_sessions,
     read_session_state,
 )
+from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.start_box import AgentProposal, ProposalRefused, propose_agent
 from cowork.factory.tray import TRAY_READ_CURSOR_MAX_CHARS, read_send_notes, send_key
 from cowork.factory.work_item_contracts import (
@@ -530,9 +531,13 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     sent_back = (read_sent_back_draft(db_uri=caller.scope.db_uri, item=item)
                  if caller.scope.flow_agent == "start_work" else None)
     suggestion = read_suggestion(db_uri=caller.scope.db_uri, item=item)
-    # The coordinator compares its suggestion with each kind's row, which no other agent needs.
-    kind_rows = (read_kind_rows(db_uri=caller.scope.db_uri, owner=item.owner_user_id, project_id=item.project_id)
-                 if caller.scope.flow_agent == "coordinator" else None)
+    # The coordinator compares its suggestion with each kind's row and picks its model from the menu, which no other
+    # agent needs.
+    picks = {}
+    if caller.scope.flow_agent == "coordinator":
+        rows = read_kind_rows(db_uri=caller.scope.db_uri, owner=item.owner_user_id, project_id=item.project_id)
+        menu = model_menu(db_uri=caller.scope.db_uri, owner=item.owner_user_id)
+        picks = {"kind_rows": [row.model_dump(mode="json") for row in rows], "model_menu": menu.ids if menu else None}
     return {
         "gates": {agent: "ask_me" for agent in flow_agents(item.work_kind)},
         **decisions,
@@ -548,7 +553,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         **({"sent_back_draft": sent_back.model_dump(mode="json")} if sent_back is not None else {}),
         # The coordinator's own suggestion, whatever "Suggest each agent's picks" says.
         "suggestion": suggestion.model_dump(mode="json") if suggestion is not None else None,
-        **({"kind_rows": [row.model_dump(mode="json") for row in kind_rows]} if kind_rows is not None else {}),
+        **picks,
     }
 
 
@@ -923,7 +928,8 @@ WORK_ITEM_GET = Tool(
         " sent_back_draft: that draft, whole, and the note the person sent it back with, which is null for a draft"
         " they never answered. suggestion is the coordinator's newest work_item_suggest for it, or null. The"
         " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
-        " box opens its first agent on, where a null model or effort is the harness's own."
+        " box opens its first agent on, where a null model or effort is the harness's own, and"
+        " model_menu: the ids of the models work_item_suggest takes, or null while Cowork doesn't know them yet."
     ),
     input_model=WorkItemGetInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
@@ -1034,13 +1040,13 @@ WORK_ITEM_SUGGEST = Tool(
     name="work_item_suggest",
     description=(
         "Store your suggestion for a work item or a to-do in the project you coordinate: a kind of work, a model from"
-        " the default harness's model menu and a depth, with one sentence on why. The kind's row already sets Start"
-        " work's model, effort and Ultracode, for the kind the user picked or else the kind you suggest, and"
-        " work_item_get's kind_rows lists each kind's row. Leave out each pick that equals that row: work_kind when"
-        " the item has a kind,"
-        " model when the row's model fits, and depth when the row's effort and Ultracode fit. Send only the reason"
-        " when every pick fits. Pick thorough for a change across several modules, a security change, or work you"
-        " can't size, and lean otherwise. A newer call replaces your older suggestion. Storing changes nothing: no"
+        " the default harness's model menu and a depth, with one sentence on why. The kind's row already sets Plan's"
+        " model, effort and Ultracode, for the kind the user picked or else the kind you suggest, and"
+        " work_item_get's kind_rows lists each kind's row, and its model_menu each model you can suggest. Leave out"
+        " each pick that equals that row: work_kind when the item has a kind, model when the row's model fits, and"
+        " depth when the row's effort and Ultracode fit. Send only the reason when every pick fits. Pick"
+        " thorough for a change across several modules, a security change, or work you can't size, and"
+        " lean otherwise. A newer call replaces your older suggestion. Storing changes nothing: no"
         " kind, pick or mode changes, no agent starts and no ask opens, and only the user's Start applies it."
     ),
     input_model=WorkItemSuggestInput,

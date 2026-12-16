@@ -203,8 +203,8 @@ def coordinator_start_line(*, label: str) -> str:
         "On either line, first store a suggestion with work_item_suggest for every open to-do of this project that "
         "has none, then answer the line, so a to-do added while you were stopped or not running gets one. "
         "In this first turn, store a suggestion with work_item_suggest for every open to-do of this project that has "
-        "none: work_item_list with state draft lists each to-do with item_type todo, and suggested false for one "
-        "with no suggestion."
+        "none: work_item_list with state draft and limit 200 lists each to-do with item_type todo, and suggested false "
+        "for one with no suggestion."
     )
 
 
