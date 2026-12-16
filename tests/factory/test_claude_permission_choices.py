@@ -116,6 +116,28 @@ def test_a_choice_wider_than_its_words_carries_a_warning(suggestion, warning):
     assert choice.warning == warning
 
 
+@pytest.mark.parametrize("command", [
+    "git push origin work/feature:refs/heads/work/feature", "git push", "git -C /project push origin main",
+    "gh pr create --draft --repo acme/alpha --base main --head work/feature --body-file /tmp/body.md",
+    "gh -R acme/alpha pr merge 5", "gh pr --repo=acme/alpha comment 5 --body-file /tmp/reply.md", "gh api user",
+    "gh issue artifact create 7", "gh run rerun 12", "git add -A && git push origin main", "GIT_TRACE=1 git push",
+])
+def test_a_git_push_or_a_gh_write_offers_no_lasting_choice(command):
+    """Each Factory launch asks before ``git push`` and gh's writes, and an ask rule wins over an allow rule, so a
+    lasting allow for one would never take effect. The card offers none even when a payload carries a suggestion."""
+    request = _request("Bash", {"command": command}, [_rules({"toolName": "Bash", "ruleContent": "git push *"})])
+    assert _choices(request) == []
+
+
+@pytest.mark.parametrize("command", [
+    "git commit -m push", "git log --grep=push", "git status", "git pushx", "gh pr view 5", "gh pr checks 12",
+    "gh -R acme/alpha pr view 5", "gh run view 5", "gh issue list", "gh apix", "echo 'git push' && git status",
+])
+def test_a_git_or_gh_command_no_ask_rule_names_offers_its_lasting_choice(command):
+    request = _request("Bash", {"command": command}, [_rules({"toolName": "Bash", "ruleContent": "git status *"})])
+    assert [choice.decision for choice in _choices(request)] == ["allow_rule", "allow_auto"]
+
+
 @pytest.mark.parametrize("model", ["claude-haiku-4-5", "claude-sonnet-4-6", None, "gpt-5.5", "claude-opus-5"])
 def test_auto_mode_is_offered_only_to_a_model_that_runs_it(model):
     request = _request("Bash", {"command": "npm run build"}, [_rules({"toolName": "Bash", "ruleContent": "npm run *"})],

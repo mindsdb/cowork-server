@@ -12,12 +12,8 @@ import pytest
 
 ANTON_LARGE_SKILL_CHARS = 8192
 BUILTINS = Path(__file__).resolve().parent.parent / "cowork" / "skills_builtin"
-# Already over the line, and recalled as excerpts today. The three Factory skills
-# came from factory-m0 over the line and are due a trim.
-KNOWN_LARGE = {
-    "documents", "pdf", "thermo-nuclear-code-quality-review",
-    "coordinator", "findings-format", "kickoff-ticket",
-}
+# Already over the line, and recalled as excerpts today.
+KNOWN_LARGE = {"documents", "pdf", "thermo-nuclear-code-quality-review"}
 
 
 def _instructions(skill_md: Path) -> str:

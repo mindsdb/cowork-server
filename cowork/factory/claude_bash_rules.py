@@ -70,6 +70,17 @@ def _first_split(command: str) -> int | None:
     return None
 
 
+def command_parts(command: str) -> list[str]:
+    """``command``'s commands in order, split where ``_first_split`` splits it."""
+    parts = []
+    rest = command
+    while (split := _first_split(rest)) is not None:
+        parts.append(rest[:split])
+        rest = rest[split:].lstrip("&|;\n")
+    parts.append(rest)
+    return [part.strip() for part in parts if part.strip()]
+
+
 def _ends_prefix(word: str) -> bool:
     """A flag, a path, a URL or a file name ends a prefix: a dot after the first character and before the last,
     with no colon after it."""

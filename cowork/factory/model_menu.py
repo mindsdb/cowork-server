@@ -5,18 +5,21 @@ The window names the default harness's id and each model its menu lists, with th
 loads or changes (``PUT FACTORY_MODEL_MENU_PATH``, ``cowork.factory.start_routes``). The sidecar has no model catalog of
 its own: it keeps the newest menu per user and store in memory, so a restart forgets it until the window names it
 again. The coordinator's ``work_item_suggest`` refuses a model outside that menu, and any model while no menu is known,
-and a start maps a suggested depth onto the levels the menu offers the start's model
-(``cowork.factory.coordinator_suggestions``).
+a start maps a suggested depth onto the levels the menu offers the start's model
+(``cowork.factory.coordinator_suggestions``), and a Draft's change of kind keeps the effort the user picked only on a
+model that takes it (``cowork.factory.first_start``).
 """
 
 import threading
-from typing import Self
+from typing import Self, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlmodel import Session
 
 from cowork.coding.contracts import ReasoningEffort
 from cowork.factory.ask_records import harness_offers
-from cowork.factory.contract import ModelId, StartHarness
+from cowork.factory.contract import ClaudeStartEffort, CodexEffort, ModelId, StartHarness
+from cowork.factory.kind_of_work import EngineStartEfforts
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
 
 #: The most models one menu names.
@@ -79,3 +82,25 @@ def model_menu(*, db_uri: str, owner: str) -> FactoryModelMenu | None:
     """The owner's newest menu, or None while the window has named none since the sidecar started."""
     with _lock:
         return _menus.get((db_uri, owner))
+
+
+def model_menu_in_transaction(*, session: Session, owner: str) -> FactoryModelMenu | None:
+    """``model_menu`` for the store ``session`` writes, for a caller in a transaction that holds no ``db_uri``."""
+    return model_menu(db_uri=session.get_bind().engine.url.render_as_string(hide_password=False), owner=owner)
+
+
+def model_levels(*, session: Session, menu: FactoryModelMenu | None, harness: str, model: str | None) -> list[str]:
+    """The effort levels ``harness`` takes for ``model``, lowest first: the levels the newest model menu offers the
+    model when the menu is that harness's and lists it, none when the menu lists it with no levels (the window
+    launches it on the harness's own effort), and otherwise the harness's own. Claude Code offers every
+    Claude level, a Codex engine model the levels its catalog advertises (``kind_of_work.EngineStartEfforts``), and a
+    Codex tab and Anton every Codex level."""
+    if menu is not None and menu.harness == harness and model is not None and model in menu.ids:
+        listed = menu.efforts_of(model=model)
+        return [effort for effort in CODEX_START_EFFORTS if effort in listed]
+    if harness == "claude_code":
+        return list(get_args(ClaudeStartEffort))
+    if harness == "codex_engine":
+        engine = EngineStartEfforts(session)
+        return [effort for effort in CODEX_START_EFFORTS if engine.offers(model, effort)]
+    return list(get_args(CodexEffort))

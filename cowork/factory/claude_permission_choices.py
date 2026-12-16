@@ -30,10 +30,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from cowork.coding.command_approvals import command_warning
 from cowork.factory.ask_answers import PermissionAnswer
-from cowork.factory.claude_bash_rules import offers_choices, prompt_rules
+from cowork.factory.claude_bash_rules import command_parts, offers_choices, prompt_rules
 from cowork.factory.claude_hook_decisions import (
     AddDirectories, AddRules, AllowedRule, HookAnswer, PermissionDecision, PermissionUpdate, SetMode,
 )
+from cowork.factory.contract import ASKED_COMMANDS
 from cowork.factory.hook_inputs import PermissionRequest
 from cowork.factory.permission_choices import ChoiceWarning, LastingAllow, PermissionChoice
 
@@ -189,13 +190,32 @@ def _suggested_rules(suggested: list[_SuggestedRules | _SuggestedDirectories | _
             for item in suggested if isinstance(item, _SuggestedRules) for one in item.rules]
 
 
+def _asked(command: str, *, words: tuple[str, ...]) -> bool:
+    """Whether the launch's ask rules for ``words`` match ``command``, in the forms cowork's
+    src/main/factory/ask-rules.ts writes them: the words in order, any of them after a global option, which starts
+    with ``-`` and may run on to the next word, and then anything."""
+    gaps = "".join(rf"(?: -.*)? {re.escape(word)}" for word in words[1:])
+    return re.fullmatch(rf"{re.escape(words[0])}{gaps}(?: .*)?", command) is not None
+
+
+def _asks_first(command: str) -> bool:
+    """Whether a part of ``command``, after its assignments, is one that each Factory launch asks before."""
+    return any(_asked(re.sub(r"^(?:\w+=\S*\s+)+", "", part), words=words)
+               for part in command_parts(command) for words in ASKED_COMMANDS)
+
+
 def _bash_choices(payload: PermissionRequest, *, home: str) -> list[OfferedChoice]:
     """A Bash prompt's one lasting row, then auto mode. The row allows a folder, reads from a folder, or the rule
     the prompt keeps, and a folder beside the payload's rules allows both. A file command's suggestions also turn
     on accept edits, and its prompt offers only the folder. An ask rule's prompt, whose payload has no suggestions,
-    offers neither row."""
+    offers neither row.
+
+    Each Factory launch asks before ``git push`` and gh's writes, and an ask rule wins over an allow rule, so a
+    lasting row for one would never take effect. Claude Code sends no suggestions for one, and the card offers
+    neither row even when a payload carries them."""
     command = payload.tool_input.get("command")
-    if not isinstance(command, str) or not offers_choices(command) or payload.permission_suggestions is None:
+    if (not isinstance(command, str) or not offers_choices(command) or payload.permission_suggestions is None
+            or _asks_first(command)):
         return []
     suggested = _suggestions(payload)
     rules = _suggested_rules(suggested)

@@ -40,7 +40,7 @@ from cowork.factory.schemas import AnswerHistoryQuery
 from cowork.factory.sign_off_line import LINE_HARNESSES
 from cowork.factory.snapshot import read_answer_history, read_factory_state
 from cowork.factory.work_item_contracts import (
-    Part, PullRequestRef, RepositorySelection, SourceLink, WorkItemCreate,
+    Part, PullRequestRef, RepositorySelection, WorkItemCreate,
 )
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -49,7 +49,7 @@ from cowork.models.project_repository import ProjectRepository as ProjectReposit
 from tests.factory import draft_pr_world
 from tests.factory.draft_pr_world import (
     BRANCH, BRIDGE, CALL, RECORDED, START, LinkedPr, Posted, Push, Refused, agent_list, answer, asks, call, git,
-    hold_branch, hook, launch, opened, permission_request, posts, prs, short_deadline, token,
+    hold_branch, hook, launch, make_pr_fix, opened, permission_request, posts, prs, short_deadline, token,
 )
 from tests._no_fetch import recording_server
 from tests.support.git_https import git_https_remote, plant_credential_helper
@@ -271,15 +271,6 @@ async def test_an_open_pr_from_before_the_branch_that_the_item_doesnt_link_isnt_
     await answer(world, await opened(world), ALLOW)
     assert await task == Refused(f"pr_refused: Validation Failed: A pull request already exists for acme:{BRANCH}.")
     assert posts(world) == ["alpha"] and prs(world) == []
-
-
-def make_pr_fix(world) -> None:
-    """Turn the work item into Fix my PR on acme/alpha#100, the user's own PR."""
-    source = SourceLink(provider="github", ref="acme/alpha#100", url="https://github.com/acme/alpha/pull/100",
-                        kind="pull_request")
-    with write_transaction(db_uri=world.db_uri) as db:
-        row = db.get(FactoryWorkItemRow, world.item_id)
-        row.work_kind, row.sources = "pr_fix", [source.model_dump(mode="json")]
 
 
 async def test_fix_my_prs_review_pushes_to_the_users_pr_from_before_the_branch(world):
