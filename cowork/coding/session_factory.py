@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +27,13 @@ from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.playbooks import PlaybookService
 from cowork.coding.integrations import code_provider_mcp_url
-from cowork.coding.project_models import CodeProject, ProjectCommand, ProjectConnection, canonical_model_id
+from cowork.coding.project_models import (
+    CodeProject,
+    ProjectCommand,
+    ProjectConnection,
+    canonical_model_id,
+    refuse_router_model,
+)
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.project_workspaces import CommandResult, ProjectWorkspaceManager
 from cowork.coding.repository_setup import task_project
@@ -242,6 +248,7 @@ class CodingSessionFactory:
         code_skills: CodeSkillService | None = None,
         model_levels: ModelLevels | None = None,
         folder_busy: Callable[[set[Path]], bool] | None = None,
+        routers: Collection[str] = (),
     ) -> CodingSession | PendingLocalSession:
         """Validate a new task and record it before any slow workspace work.
 
@@ -261,6 +268,7 @@ class CodingSessionFactory:
             project = self.control.runtime_project(project, TaskResourceScope(), self.control.local_computer.id)
         engine_id = request.engine_id or (project.default_engine_id if project else default_engine)
         model = canonical_model_id(request.model or (project.default_model if project else default_model))
+        refuse_router_model(model, routers)
         # A task chooses its own effort; otherwise it inherits the project's,
         # provided the model it runs on advertises that level.
         reasoning_effort = resolve_reasoning_effort(
