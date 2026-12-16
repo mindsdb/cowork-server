@@ -893,6 +893,7 @@ async def lifespan(app: FastAPI):
     tray_checks = None
     mindshub_reads = None
     library_watch = None
+    library_folder_listing = None
     pr_worker = None
     work_item_cleanup = None
     price_refresh = None
@@ -917,6 +918,7 @@ async def lifespan(app: FastAPI):
             from cowork.factory.mindshub_reads import read_due_totals
             from cowork.factory.coordinator_lifecycle import watch_coordinators
             from cowork.factory.inbox_watch import watch_inbox
+            from cowork.factory.library_folder import list_library_folders_after_start
             from cowork.factory.library_reminders import watch_library_reminders
             from cowork.factory.library_watcher import watch_library
             from cowork.factory.pr_worker import follow_work_item_prs
@@ -932,6 +934,8 @@ async def lifespan(app: FastAPI):
             library_watch = asyncio.create_task(watch_library(db_uri=factory_store))
             if factory_owner_user_id():
                 pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
+                # Beside the port, not before it: each project's own Library folder the owner saved lists its new files.
+                library_folder_listing = asyncio.create_task(list_library_folders_after_start(db_uri=factory_store))
             work_item_cleanup = asyncio.create_task(follow_pending_cleanup(db_uri=factory_store))
             await asyncio.to_thread(recover_asks_on_start, db_uri=factory_store)
             from cowork.factory.anton_events import register_anton_hooks, sweep_interrupted_anton_agents
@@ -986,6 +990,7 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(tray_checks)
         await _cancel_and_wait(mindshub_reads)
         await _cancel_and_wait(library_watch)
+        await _cancel_and_wait(library_folder_listing)
         await _cancel_and_wait(price_refresh)
         await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:

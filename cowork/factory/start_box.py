@@ -514,7 +514,8 @@ def _start_todo(
 ) -> WorkItem:
     """Make the request's Draft to-do the work item a new Start would create, keeping the to-do's title, and save
     the Start's text as the note's new version by the user, on the note version the Start box read, when the person
-    changed it (``save_note_text_in_transaction``).
+    changed it, or record their word on the text the box showed when it holds an outside edit
+    (``save_note_text_in_transaction``).
 
     Raises ``AskError``: 404 ``work_item_not_found``, 409 ``not_a_draft_todo``, and 409 with a code from
     ``work_item_contracts.TODO_NOTE_REFUSALS`` when the note can't be saved. Each rolls the whole Start back."""
@@ -533,7 +534,7 @@ def _start_todo(
     try:
         save_note_text_in_transaction(
             session=session, owner_user_id=owner, page_id=item.notes_page_id, markdown=request.text,
-            base_version=request.note_base_version,
+            base_version=request.note_base_version, save_id=str(request.request_id),
         )
     except LibraryError as error:
         raise AskError(status_code=409, body={"reason": error.code}) from None

@@ -12,6 +12,7 @@ from cowork.factory import lineage
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.models import LibraryTraySendRow
 from cowork.factory.work_item_events import work_item_events_query
+from tests.factory.test_factory_lineage import LIBRARY_FOLDER_ROLLBACK
 
 # These tests run the lineage from a first start.
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
@@ -95,14 +96,16 @@ def test_the_upgrade_adds_both_indexes_and_the_downgrade_drops_them_alone(factor
 
 def test_the_change_turns_rollback_after_this_ones_leaves_one_head_and_keeps_the_comments(factory_home):
     """FACTORY.md's rollback to the sidecar before the change turns revision
-    ``ae9d3ce10d61``: this revision's take-back first, and then a downgrade to
-    the work item comments revision ``f64443ec0924``, which the change turns
-    revision follows. That leaves ``f64443ec0924`` as the only head, drops
-    ``factory_change_turns`` and keeps ``factory_work_item_comments``."""
+    ``ae9d3ce10d61``: a project's own Library folder's rollback first, since
+    its joins build on this revision's join, then this revision's take-back,
+    and then a downgrade to the work item comments revision ``f64443ec0924``,
+    which the change turns revision follows. That leaves ``f64443ec0924`` as
+    the only head, drops ``factory_change_turns`` and keeps
+    ``factory_work_item_comments``."""
     lineage.run_factory_migrations(db_uri=factory_home.db_uri)
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
-        for target in (TAKE_BACK, "f64443ec0924"):
+        for target in (LIBRARY_FOLDER_ROLLBACK, TAKE_BACK, "f64443ec0924"):
             with engine.begin() as connection:
                 config = lineage.factory_alembic_config()
                 config.attributes["connection"] = connection

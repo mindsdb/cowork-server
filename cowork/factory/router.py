@@ -61,6 +61,7 @@ from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
 from cowork.factory.inbox_routes import router as inbox_router
 from cowork.factory.kind_of_work_routes import router as kind_of_work_router
 from cowork.factory.launch_routes import factory_route, router as launch_router
+from cowork.factory.library_folder_routes import router as library_folder_router
 from cowork.factory.library_preferences import router as library_preferences_router
 from cowork.factory.library_routes import router as library_router
 from cowork.factory.mail_history import MailHistory, read_history
@@ -129,6 +130,7 @@ router.include_router(skill_layer_router)
 router.include_router(standards_router)
 router.include_router(library_router)
 router.include_router(library_preferences_router)
+router.include_router(library_folder_router)
 router.include_router(agents_preferences_router)
 router.include_router(notifier_cursor_router)
 router.include_router(note_continuation_router)

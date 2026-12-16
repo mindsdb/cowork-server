@@ -117,11 +117,14 @@ def apply_action(*, db_uri: str, owner: str, request: LibraryActionRequest) -> L
     return LibraryActionResult(action_id=request.request_id, changed_page_ids=[change.page_id for change in changes])
 
 
-def _undo(*, session: Session, page: LibraryPageRow, change: _PageChange, receipt: LibraryActionReceipt, now: datetime) -> bool:
+def _undo(
+    *, session: Session, db_uri: str, page: LibraryPageRow, change: _PageChange, receipt: LibraryActionReceipt,
+    now: datetime,
+) -> bool:
     if receipt.action == "trash":
         if page.trashed_at != receipt.created_at:
             return False
-        take_out_of_trash(session=session, page=page)
+        take_out_of_trash(session=session, db_uri=db_uri, page=page)
         return True
     if page.trashed_at is not None:
         return False
@@ -170,7 +173,9 @@ def undo_action(*, db_uri: str, owner: str, project: str, action_id: UUID) -> Li
         restored = []
         for change in changes:
             page = pages.get(change.page_id)
-            if page is not None and _undo(session=session, page=page, change=change, receipt=receipt, now=now):
+            if page is not None and _undo(
+                session=session, db_uri=db_uri, page=page, change=change, receipt=receipt, now=now,
+            ):
                 restored.append(page.page_id)
                 if receipt.action == "trash" and page.pending_version is not None:
                     pending.append(page.page_id)
