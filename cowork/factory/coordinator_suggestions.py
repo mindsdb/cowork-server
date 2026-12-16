@@ -24,11 +24,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import Harness, Proposal
-from cowork.factory.contract import ClaudeStartEffort, CodexEffort, StartHarness
+from cowork.factory.contract import StartHarness
 from cowork.factory.events import HarnessPick
-from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill
+from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
-from cowork.factory.model_menu import FactoryModelMenu, model_menu
+from cowork.factory.model_menu import model_levels, model_menu
 from cowork.factory.models import FactoryCoordinatorSuggestionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction, agent_names
@@ -171,23 +171,6 @@ class StartRecommendation(NamedTuple):
     ultracode: bool
 
 
-def _levels(*, session: Session, menu: FactoryModelMenu | None, harness: str, model: str | None) -> list[str]:
-    """The effort levels ``harness`` takes for ``model``, lowest first: the levels the newest model menu offers the
-    model when the menu is that harness's and lists it, none when the menu lists it with no levels (the window
-    launches it on the harness's own effort), and otherwise the harness's own. Claude Code offers every
-    Claude level, a Codex engine model the levels its catalog advertises (``kind_of_work.EngineStartEfforts``), and a
-    Codex tab and Anton every Codex level."""
-    if menu is not None and menu.harness == harness and model is not None and model in menu.ids:
-        listed = menu.efforts_of(model=model)
-        return [effort for effort in _EFFORTS if effort in listed]
-    if harness == "claude_code":
-        return list(get_args(ClaudeStartEffort))
-    if harness == "codex_engine":
-        engine = EngineStartEfforts(session)
-        return [effort for effort in _EFFORTS if engine.offers(model, effort)]
-    return list(get_args(CodexEffort))
-
-
 def _depth_effort(*, depth: Depth | None, row_effort: str | None, levels: list[str]) -> str | None:
     """The effort ``depth`` runs the model at, from ``levels``, the model's levels lowest first. Lean: the lowest
     level from ``low`` up. Thorough, and no depth: the row's effort when the model takes it, or else the highest level
@@ -224,9 +207,9 @@ def suggested_recommendation(
     card showed reads the same whether the card applied the suggested kind first or not. The suggestion never moves
     the row's harness: its model applies only to a row on the harness whose menu listed it, as the window's box
     applies it, and a row on another harness, or a start while no menu is known, keeps the row's model. A depth maps
-    onto the levels the row's harness takes for the start's model (``_levels``, ``_depth_effort``), and the row's
-    Ultracode stays only on a model that takes Xhigh, as the window launches it (``supportedStartPick`` in cowork's
-    StartPicks.tsx). An effort the proposal can't keep as recommended records the harness's own.
+    onto the levels the row's harness takes for the start's model (``model_menu.model_levels``, ``_depth_effort``),
+    and the row's Ultracode stays only on a model that takes Xhigh, as the window launches it (``supportedStartPick``
+    in cowork's StartPicks.tsx). An effort the proposal can't keep as recommended records the harness's own.
     None when the work item holds no suggestion, or while "Suggest each agent's picks" is off; a setting that can't
     be read raises, as the Start's own reads do."""
     row = session.get(FactoryCoordinatorSuggestionRow, item.id)
@@ -240,7 +223,7 @@ def suggested_recommendation(
     menu = model_menu(db_uri=db_uri, owner=item.owner_user_id)
     on_menu = menu is not None and menu.harness == opening.harness
     model = row.model if row.model is not None and on_menu else opening.model
-    levels = _levels(session=session, menu=menu, harness=opening.harness, model=model)
+    levels = model_levels(session=session, menu=menu, harness=opening.harness, model=model)
     effort = _depth_effort(depth=row.depth, row_effort=opening.effort, levels=levels)
     ultracode = (row.depth != "lean" and opening.harness == "claude_code" and opening.ultracode
                  and "xhigh" in levels)
