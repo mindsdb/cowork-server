@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .model import CHART_KINDS, COLUMN_KINDS, TEXT_TYPES
-from .ops import OP_NAMES
+from .ops import AGENT_OP_NAMES
 
 DOC_PROMPT = """\
 ## Docs
@@ -127,7 +127,7 @@ _INT_OR_STR = {"anyOf": [{"type": "integer"}, {"type": "string"}]}
 _OP_SCHEMA = {
     "type": "object",
     "properties": {
-        "op": {"type": "string", "enum": list(OP_NAMES)},
+        "op": {"type": "string", "enum": list(AGENT_OP_NAMES)},
         "tab": {"type": "string", "description": "This op's tab id or title, when it differs from the call's."},
         "target": {
             "description": "replace/delete: a block id, a list of ids, or {find: \"exact words\"}.",

@@ -8,6 +8,7 @@ The modules depend in one direction, each on those above it:
 
 | Module | What it holds |
 | --- | --- |
+| `theme` | A doc's appearance theme: its values, the one validator and its colour scheme |
 | `model` | The doc shape, validation and limits |
 | `markdown` | The Markdown dialect the agent writes, both ways |
 | `ops` | The atomic edit operations |
@@ -62,6 +63,7 @@ Each block's `v` is the rev that last changed it, and `by` who changed it.
 | `insert`, `replace`, `update`, `edit_text`, `delete`, `move` | Blocks |
 | `update_cell`, `add_rows`, `delete_rows`, `add_column`, `update_column`, `delete_column`, `sort_rows` | Tables |
 | `add_tab`, `rename_tab`, `delete_tab`, `move_tab`, `rename_doc` | Tabs and the doc |
+| `set_theme` | The doc's appearance (`{theme}`, or `null` for the default look). The person's alone: an agent call is refused as an unknown op, and the agent's tool schema and refusals never name it |
 
 Positions are `start`, `end`, `{after}`, `{before}` and `{end_of_section: heading id}`.
 
@@ -107,12 +109,14 @@ Everything is under `/api/v1/docs` and addressed like the artifact workspace rou
 | Method | Path | What |
 | --- | --- | --- |
 | POST | `/` | Create a doc the person starts: `{projectId, title, markdown?}` |
-| GET | `/{project}/{artifact}` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only |
+| GET | `/{project}/{artifact}` | `{doc, card, capabilities, originConversationId}`; the card (with the share's access) for the owner only. `capabilities.themes` says this server keeps a doc's theme. |
 | POST | `/{project}/{artifact}/ops` | `{ops, tab?, ifRev?, clientId?}` → `{doc, rev, results, touched, removed, undo}`; 409 for `stale`. The editor's Cmd+Z sends `undo` back. |
 | POST | `/{project}/{artifact}/images` | An image's bytes (PNG, JPEG, GIF or WebP, 10 MB at most), kept beside the doc as `images/<hash>.<ext>` → `{src}`, for the editor's next insert |
 | GET | `/{project}/{artifact}/events` | SSE `doc.updated` with the doc. Hears other replicas' writes through the relay, and catches writes no hub announced by watching the file. |
 | GET | `/{project}/{artifact}/export?format=md\|html\|docx\|pdf` | Download. Word and PDF are made as an artifact's export makes them (the fetch-free inliner, the Word writer, and for PDF the render service a deployment configures); the read's `capabilities.exportFormats` says which this deployment offers. They carry images beside the doc; a web image is left out, never fetched. |
 | GET | `/events?conversation_id=` | SSE `doc.created` / `doc.updated` for docs the agent touches in that conversation |
+
+A person's saved themes are under `/api/v1/doc-themes`, each person's own in every mode (`cowork/services/doc_themes.py`): `GET /` lists them oldest first; `POST /` saves `{name, font, text, background, pageWidth, tabs}` → 201; `PUT /{id}` overwrites one with the same body → 200; `DELETE /{id}` → 204. A refusal answers `detail: {code, message}`, and the editor translates `code`: `invalid_theme` (422, the validator's message), `name_reserved` (409, Default, Light, Dark or Custom, the name the editor gives a changed built-in theme), `name_taken` (409, a name another of the person's themes uses in any case), `limit_reached` (409, 50 themes), `not_found` (404, also for another person's theme) and `no_person` (403, a scope with no person, which also lists none). A body that is not a JSON object gets FastAPI's own 422. The writes need the window proof. A doc keeps its own copy of a theme's values, so overwriting or deleting a saved theme changes no doc.
 
 `POST /api/v1/responses` takes three optional fields:
 
@@ -167,6 +171,8 @@ Tests, in `tests/`:
 - `test_docs_tools.py`: the agent's tools.
 - `test_docs_sharing.py`: which docs are shared, catching them up at startup, and the debouncer.
 - `test_docs_history.py`: what changed between versions, the history listed, restoring and undoing.
+- `test_docs_theme.py`, `test_docs_theme_ops.py`, `test_docs_page_theme.py`: a doc's theme, `set_theme`, and the page drawn in it.
+- `test_doc_themes.py`: a person's saved themes.
 
 By hand: run the app against a server with a throwaway `COWORK_HOME` (never your own `~/.cowork`). The editor's tests sit beside it in the cowork repo, under `src/renderer/cowork/components/doc/`.
 

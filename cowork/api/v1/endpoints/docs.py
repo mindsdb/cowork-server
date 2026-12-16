@@ -222,7 +222,8 @@ async def get_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantSco
     capabilities = await current_capabilities(
         scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
     # A doc's export is a download, a reader's as much as its owner's: what this deployment converts.
-    capabilities = {**capabilities, "exportFormats": offered_formats(org_mode=bool(scope.org_mode))}
+    # "themes": this server keeps a doc's theme and takes set_theme, so the editor may offer them.
+    capabilities = {**capabilities, "exportFormats": offered_formats(org_mode=bool(scope.org_mode)), "themes": True}
     # The card carries the share's access (its password, the invited emails): the owner's alone.
     card = await run_efs(partial(_card, scope, source, folder), scope=scope) if is_own else None
     return {
