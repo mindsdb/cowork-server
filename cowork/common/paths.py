@@ -419,8 +419,7 @@ def is_child_name(name: str) -> bool:
 
 
 def dir_unlink(d: PinnedDir, name: str) -> None:
-    if not is_child_name(name):
-        raise ValueError("Unlink path must be a direct-child name")
+    name = _direct_child(d, name, "Unlink path must be a direct-child name")
     if d.fd is not None:
         os.unlink(name, dir_fd=d.fd)
     else:

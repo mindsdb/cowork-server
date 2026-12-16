@@ -4569,7 +4569,7 @@ def _factory_start(
         workspace_kind=WorkspaceKind.direct_folder,
     )
     reservation = FactoryTaskWorkspace(
-        session_id=str(uuid.uuid4()), folders=(folder,), skill_names=(), before_start=lambda: None, start_failed=lambda: None,
+        session_id=str(uuid.uuid4()), folders=(folder,), skill_names=(), before_start=lambda digest: None, start_failed=lambda: None,
         permission_mode=permission_mode, writes_code=writes_code,
     )
     return lambda: service.session_factory.begin(SessionCreateRequest(

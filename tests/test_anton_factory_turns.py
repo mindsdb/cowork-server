@@ -224,6 +224,28 @@ async def test_anton_build_recalls_its_pinned_role_helpers_and_native_tools(fact
         assert "# Anton pull requests" in await _recall(config, "anton-git-pr")
 
 
+async def test_anton_refuses_the_turn_when_a_required_link_cannot_be_created(
+    factory_store, conversation_id, tmp_path, monkeypatch,
+):
+    from cowork.services import skill_links
+
+    _launch(db_uri=factory_store, session_id=conversation_id, work_item_id="item")
+    skills = tuple((name, tmp_path / name) for name in ("a-role", "z-helper"))
+    for _, path in skills:
+        path.mkdir()
+    make_link = skill_links._make_dir_link
+
+    def fail_helper(link, target):
+        if link.parent.name == "factory-skills" and link.name == "z-helper":
+            raise OSError("required helper link failed")
+        return make_link(link, target)
+
+    monkeypatch.setattr(skill_links, "_make_dir_link", fail_helper)
+    workspace = AntonTurnWorkspace(folders=(tmp_path,), ports={}, flow_agent="start_work", pinned_skills=skills)
+    with pytest.raises(OSError, match="required helper link failed"):
+        await _turn(conversation_id, tmp_path=tmp_path, workspace=workspace)
+
+
 async def test_a_work_item_agents_turn_gets_its_tools_and_the_line_on_a_line_of_its_own(
     factory_store, conversation_id, tmp_path,
 ):

@@ -13,8 +13,8 @@ every other ask outlives the agent.
 
 import asyncio
 import logging
-import re
 from concurrent.futures import Future
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -31,7 +31,7 @@ from cowork.factory.ask_broker import (
     get_ask_broker, open_session_asks, reopen_launch_ask, settle_in_transaction, withdraw_for_session_event, withdrawable,
 )
 from cowork.factory.ask_records import Ask, AskKind, DraftPr, draft_pr_of
-from cowork.factory.contract import SESSION_ID_PATTERN
+from cowork.factory.contract import HOSTED_HARNESSES, session_key
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import END_AGENT_REASON, ReasonData, SessionEnded
 from cowork.factory.library import publish_auto_log
@@ -233,6 +233,8 @@ def end_session_in_transaction(*, db: Session, session_id: str, ask_ids: list[st
     released = []
     stored = _stored_row(db=db, session_id=session_id)
     row = SessionRow.model_validate(stored.projection)
+    if row.session_id != stored.session_id:
+        raise SessionNotFound(session_id)
     if row.state != "done":
         asks = _open_asks(db=db, stored=stored, row=row)
         if ask_ids is not None and set(ask_ids) != {ask.ask_id for ask in _withdrawn_by_end(asks)}:
@@ -277,31 +279,36 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
     ``ask_ids`` holds the asks End agent's confirm named. The end compares them
     as a set with the asks it would withdraw, inside its write, and raises
     ``CloseCheckChanged`` with nothing written when they differ. None ends
-    without comparing. A second end writes nothing and compares nothing, and
-    only stops a Codex · MindsHub agent's engine session, or an Anton agent's
-    running turn, again.
+    without comparing. A repeated End retries runtime and file cleanup for the ended agent.
     """
-    with write_transaction(db_uri=db_uri) as db:
-        row, owner, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids)
-    notifier_for(db_uri=db_uri).publish()
-    if row.work_item_id is not None:
-        # An agent ended while it started opens its go's ask again, and a go Auto recorded adds a line to the work
-        # item's decision log in the end's write (``reopen_launch_ask``).
-        publish_auto_log(db_uri=db_uri, owner_user_id=owner, work_item_id=row.work_item_id)
-    if released:
-        get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
+    with ExitStack() as after_commit, writer_lock(db_uri=db_uri):
+        with write_transaction(db_uri=db_uri) as db:
+            row, owner, released = end_session_in_transaction(db=db, session_id=session_id, ask_ids=ask_ids)
+            key = session_key(row.session_id)
+            if row.harness == "codex_tab" and key is not None:
+                from cowork.factory.work_item_cleanup import remove_tab_skill_copies
+                remove_tab_skill_copies(session=db, session_id=key, owner=owner)
+        if released:
+            after_commit.callback(get_ask_broker(db_uri=db_uri).release_closed, ask_ids=released)
+        if row.work_item_id is not None:
+            # Reopening a go during End can add an Auto decision to the work item's log.
+            after_commit.callback(publish_auto_log, db_uri=db_uri, owner_user_id=owner, work_item_id=row.work_item_id)
+        after_commit.callback(notifier_for(db_uri=db_uri).publish)
+        # Reopen takes this same writer lock before publishing a new snapshot for the UUID.
+        if row.harness in HOSTED_HARNESSES and key is not None:
+            remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=key)
     if row.harness == "anton":
         from cowork.factory.anton_launch import release_ended_anton
 
-        _cancel_anton_turn(session_id=session_id)
-        release_ended_anton(db_uri=db_uri, session_id=session_id)
+        _cancel_anton_turn(session_id=row.session_id)
+        release_ended_anton(db_uri=db_uri, session_id=row.session_id)
     if row.harness == "codex_engine":
-        _stop_engine_session(db_uri=db_uri, session_id=session_id)
+        _stop_engine_session(db_uri=db_uri, session_id=row.session_id)
         from cowork.factory.branch_worktrees import release_in_transaction
         with write_transaction(db_uri=db_uri) as db:
-            release_in_transaction(session=db, session_id=session_id, owner=owner)
-    if row.harness != "anton" and re.fullmatch(SESSION_ID_PATTERN, session_id):
-        remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=session_id)
+            release_in_transaction(session=db, session_id=row.session_id, owner=owner)
+        if key is not None:
+            remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=key)
 
 
 def keep_running(*, db_uri: str, session_id: str) -> None:

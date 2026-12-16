@@ -779,7 +779,7 @@ def test_a_factory_start_takes_only_the_mode_its_go_recorded(
     ordinary = factory_home.home / "projects" / "alpha"
     ordinary.mkdir(parents=True, exist_ok=True)
     reservation = FactoryTaskWorkspace(
-        session_id=str(uuid4()), skill_names=(), before_start=lambda: None, start_failed=lambda: None,
+        session_id=str(uuid4()), skill_names=(), before_start=lambda digest: None, start_failed=lambda: None,
         permission_mode=PermissionMode(reserved_mode), writes_code=True, folders=(TaskWorkspace(
             folder_id="folder", folder_name="alpha", source_path=str(ordinary), workspace_path=str(ordinary),
             workspace_kind=WorkspaceKind.direct_folder, base_revision="0" * 40,

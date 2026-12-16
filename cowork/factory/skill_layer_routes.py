@@ -75,7 +75,9 @@ def session_skills(session_id: SessionIdText) -> FactorySessionSkills:
         if launch.skill_bundle_digest == "" or (tab is not None and tab.project_skills_off):
             return FactorySessionSkills(skills=[])
         try:
-            bundle, _ = pinned_manifest(hosted_skill_runtime().snapshots / session_id, launch.skill_bundle_digest)
+            snapshot = hosted_skill_runtime().snapshots / session_id
+            bundle, _ = pinned_manifest(snapshot, launch.skill_bundle_digest,
+                                        verify_files=launch.harness == "codex_engine" and launch.skill_bundle_digest is not None)
         except FileNotFoundError:
             # A closed work item or an ended agent deliberately releases its snapshot.
             item = session.get(FactoryWorkItemRow, launch.work_item_id) if launch.work_item_id else None
@@ -83,7 +85,9 @@ def session_skills(session_id: SessionIdText) -> FactorySessionSkills:
                     or (item is not None and item.closed_reason in ("done", "dropped"))):
                 return FactorySessionSkills(skills=[])
             raise HTTPException(status_code=409, detail="skill_unavailable") from None
-        except ValueError:
+        except (ValueError, OSError) as error:
+            if isinstance(error, OSError) and error.errno in EXHAUSTED_ERRNOS:
+                raise
             raise HTTPException(status_code=409, detail="skill_unavailable") from None
     return FactorySessionSkills(skills=[FactoryPinnedSkill.model_validate(item, from_attributes=True) for item in bundle.skills])
 
