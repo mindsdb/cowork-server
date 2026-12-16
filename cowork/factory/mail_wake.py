@@ -138,7 +138,8 @@ def _mailbox(*, db: Session, row: FactorySessionRow, live: bool) -> _Mailbox:
     }
     if projection.state != "idle":
         return _Mailbox(len(unread), pending, prior_holds, {})
-    if not live or projection.harness != "claude_code":
+    # A restored agent that offers Continue reads its mail in the turn the user starts.
+    if not live or projection.harness != "claude_code" or projection.awaits_continue:
         return _Mailbox(len(unread), pending, {mail.id: prior_holds.get(mail.id, "no_wait") for mail in pending}, {})
 
     # A reply may have been lost after the line reached its helper. Hold only the IDs

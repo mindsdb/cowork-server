@@ -755,3 +755,24 @@ async def test_the_native_feedback_transcript_can_arrive_after_its_http_answer(m
         retry = await mailroom.client.post(HOOKS_PATH, headers={HOOK_TOKEN_HEADER: raw}, json=submit)
         assert retry.status_code == 200 and _row(agent=agent)["turn_index"] == next_index
         assert _row(agent=agent)["woken_by"] == "start-15"
+
+
+async def test_mail_waits_for_the_users_turn_while_a_restored_agent_offers_continue(mailroom):
+    """A restore that brings an agent back Idle with Continue offered leaves the next turn to the user, so mail
+    holds as ``no_wait`` and the idle hook stays quiet. The mailroom can't run a restore, so the test stamps the
+    projection's cut step, which the restore's first SessionStart leaves on the row (``session_state``)."""
+    receiver = mailroom.agents["start-13"]
+    _tab(agent=receiver, mode="default", available=False)
+    with write_transaction(db_uri=receiver.scope.db_uri) as db:
+        row = db.get(FactorySessionRow, receiver.session_id)
+        row.projection = {**row.projection, "line_code": "interrupted_step", "action_code": "resume",
+                          "interrupted_step_at": datetime.now(UTC).isoformat()}
+        db.add(row)
+    request = await _arm(room=mailroom, agent=receiver)
+    _, sent = await mailroom.send("start-12", "start-13", "handoff")
+    assert [record["reason"] for record in _blocked(agent=receiver)] == ["no_wait"]
+    assert _row(agent=receiver)["mail_badge"] == "no_wait"
+    assert mailroom.row(sent["id"]).announced_at is None
+    assert not request.done()
+    end(receiver.scope, receiver.session_id)
+    assert await asyncio.wait_for(request, 5) == QUIET
