@@ -86,7 +86,7 @@ def is_model_question(*, question_id: str) -> bool:
 
 
 def open_anton_ask(*, db: Session, scope: AntonScope, run_id: str, launch_seq: int, turn_seq: int | None,
-                   frame: AntonAskUser, at: datetime, occurrence: int = 0) -> str | None:
+                   frame: AntonAskUser, at: datetime, occurrence: int = 0, estimate_text: str | None = None) -> str | None:
     """Open the ask of ``frame``'s question, in the caller's write. None when
     the store admits no opening for this launch and turn, or already holds it.
     With ``turn_seq`` None, the store admits it when the launch has no turn
@@ -103,7 +103,7 @@ def open_anton_ask(*, db: Session, scope: AntonScope, run_id: str, launch_seq: i
     )
     ask = Ask(
         ask_id=ask_id, kind="question", session_id=scope.session_id, work_item_id=scope.work_item_id,
-        harness="anton", summary=frame.summary or frame.prompt, questions=[question],
+        harness="anton", summary=frame.summary or frame.prompt, questions=[question], estimate_text=estimate_text,
         answerable_in=["inbox", "tab"], opened_at=at,
         expires_at=at + timedelta(seconds=frame.timeout_s or DEFAULT_TIMEOUT_SECONDS),
         expiry_effect="model_told" if model_question else "deny",

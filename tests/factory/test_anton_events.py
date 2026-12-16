@@ -28,7 +28,7 @@ from anton.core.utils.write_check import CellWrites
 from sqlalchemy.exc import OperationalError
 from sqlmodel import col, select
 
-from cowork.factory import anton_events, ask_records, events
+from cowork.factory import anton_bridge, anton_events, ask_records, events
 from cowork.factory.anton_capture import AntonAskAnswered, capture_frame
 from cowork.factory.anton_events import AntonEvents, AntonEventWriter, sweep_interrupted_anton_agents
 from cowork.factory.ask_answers import AskError
@@ -45,7 +45,8 @@ from cowork.factory.records_delete import RecordsDeleteRefused, delete_agent_rec
 from cowork.factory.session_end import end_session
 from cowork.factory.session_rows import read_session_row_in_transaction
 from cowork.factory.session_state import SessionProjection, SessionRow
-from cowork.factory.snapshot import read_factory_state
+from cowork.factory.schemas import AnswerHistoryQuery
+from cowork.factory.snapshot import read_answer_history, read_factory_state
 from cowork.factory.stop_commands import StopObservation, StopRequest, observe_stop, request_stops
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, start_work_item
@@ -89,7 +90,7 @@ def adapter(store):
     adapter.close(timeout=5)
 
 
-def launch_anton(*, store, project, user=USER, coordinator=False, harness="anton", recorded=True,
+def launch_anton(*, store, project, user=USER, coordinator=False, harness="anton", recorded=True, role="start_work",
                  effort=None) -> str:
     """The launch Factory writes for an Anton agent, whose session id is its conversation id.
 
@@ -101,16 +102,16 @@ def launch_anton(*, store, project, user=USER, coordinator=False, harness="anton
     item_id = None
     if not coordinator:
         item = create_work_item(db_uri=store.db_uri, owner_user_id=user, project_id=project,
-                                item=WorkItemCreate(title="My work", work_kind="small_fix"))
+                                item=WorkItemCreate(title="My work", work_kind="debug" if role == "debug" else "small_fix"))
         item_id = item.id
         start_work_item(db_uri=store.db_uri, owner_user_id=user, work_item_id=item_id, session_id=conversation_id,
-                        flow_step="start_work", launch_id="start-" + conversation_id, start_line="Go")
+                        flow_step=role, launch_id="start-" + conversation_id, start_line="Go")
     pick = events.HarnessPick(harness=harness, model=MODEL, mode="manual", effort=effort)
     append_event(db_uri=store.db_uri, event=events.SessionLaunching(
         user_id=user, project_id=project, session_id=conversation_id, harness_session_id=conversation_id,
         work_item_id=item_id, harness=harness, source="launcher",
         data=events.SessionLaunchingData(
-            name="Anton", flow_agent="coordinator" if coordinator else "start_work", model=MODEL, effort=effort,
+            name="Anton", flow_agent="coordinator" if coordinator else role, model=MODEL, effort=effort,
             mode="manual", launch=launch_pick(launched=pick), started_by="user" if recorded else None,
         ),
     ))
@@ -563,6 +564,45 @@ async def test_a_question_with_options_opens_one_inbox_ask_on_antons_clock(store
     assert (card["conversation_id"], card["question_id"]) == (agent, QUESTION)
     assert card["questions"][0]["options"][1] == {"label": "mysql", "description": None, "value": "my"}
     assert "value" not in ask_records.AskOption(label="Something else").model_dump()
+
+
+@pytest.mark.parametrize("role", ["build", "debug"])
+async def test_native_plan_questions_keep_the_estimate_from_each_opening(store, adapter, factory_work_item_project, role):
+    agent = launch_anton(store=store, project=factory_work_item_project, role=role)
+    scope = anton_bridge.agent_scope(db_uri=store.db_uri, session_id=agent)
+    estimate = next(tool for tool in anton_bridge.agent_tools(scope=scope, session_id=agent) if tool.name == "estimate_set")
+    plan = {"question": "Ready to proceed?", "options": [
+        {"value": "approve_plan", "label": "Go ahead"}, {"value": "revise", "label": "Revise"},
+    ]}
+    ordinary = {"question": "Which plan should I use?", "options": [
+        {"value": "first", "label": "First"}, {"value": "second", "label": "Second"},
+    ]}
+    for question, hours, expected, answer in (
+        (plan, 2, "2 h remaining", "revise"),
+        (ordinary, None, None, "second"),
+        (plan, 4, "4 h remaining", "approve_plan"),
+    ):
+        if hours is not None:
+            saved = await estimate.handler(None, {"low_hours": hours, "high_hours": hours,
+                                                  "basis": "remaining", "text": expected})
+            assert saved.ok
+        turn = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+        request = build_ask_request(question, timeout_s=300)
+        frames = await turn.frames(
+            *ask_user_call(call_id="ask", tool_input=question), StreamAskUser(id=QUESTION, request=request),
+            StreamAskUserAnswered(id=QUESTION, answer=AskAnswer(status="answered", values=(answer,))),
+        )
+        answered = at(frames=frames, event_type="response.ask_user_answered")
+        turn.feed(frames=frames[:answered])
+        card, = read_factory_state(db_uri=store.db_uri, owner_user_id=USER).open_asks
+        assert (card.kind, card.summary, card.estimate_text) == ("question", question["question"], expected)
+        turn.feed(frames=frames[answered:])
+        turn.end()
+    history = read_answer_history(db_uri=store.db_uri, owner_user_id=USER, query=AnswerHistoryQuery(session_id=agent))
+    assert [(ask.state, ask.decision, ask.estimate_text) for ask in history.asks] == [
+        ("answered_in_tab", "Go ahead", "4 h remaining"), ("answered_in_tab", "Second", None),
+        ("answered_in_tab", "Revise", "2 h remaining"),
+    ]
 
 
 async def test_an_approval_card_opens_as_a_question_that_takes_only_its_options(

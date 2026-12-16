@@ -69,6 +69,7 @@ from cowork.factory.events import SessionLaunchingData, TurnStartedData
 from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
 from cowork.factory.notifier import notifier_for
+from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL, plan_estimate_text
 from cowork.factory.session_launches import last_launch_state_in_transaction, launch_scope
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.stop_commands import NoSuchAgent, StaleObservation, StopObservation, observe_stop
@@ -344,13 +345,20 @@ class _AntonTurn:
                 return
 
     def ask(self, *, write: _Write, frame: AntonAskUser, at: datetime) -> None:
+        estimate_text = None
         if frame.question_id.startswith("ask:"):
             self.pair(frame=frame)
+            tool_scope = self.launch.tool_scope
+            if tool_scope.flow_agent in ("build", "debug") and any(
+                option.value == ANTON_PLAN_APPROVAL for option in frame.options
+            ):
+                estimate_text = plan_estimate_text(session=write.db, session_id=self.scope.session_id, scope=tool_scope)
         occurrence = self.asked[frame.question_id]
         self.asked[frame.question_id] += 1
         ask_id = open_anton_ask(
             db=write.db, scope=self.scope, run_id=self.run_id, launch_seq=self.launch.launch_seq,
             turn_seq=self._opening_turn_seq(db=write.db), frame=frame, at=at, occurrence=occurrence,
+            estimate_text=estimate_text,
         )
         if ask_id is not None:
             write.changed = True
