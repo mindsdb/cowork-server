@@ -116,7 +116,9 @@ async def test_only_window_approval_posts_edited_text_once(caller, factory_work_
     assert row.linear_write == {"kind": "ticket", "team": "ENG", "priority": 0,
                                 "title": CREATE.title, "description": CREATE.description}
     for invalid in ({"decision": "allow_once"}, {"decision": "allow_once", "by_auto": True},
-                    {"decision": "allow_rule"}, {"decision": "allow_once", "title": " ", "description": "ok"}):
+                    {"decision": "allow_rule"}, {"decision": "send_back"}, {"decision": "deny", "note": "later"},
+                    {"decision": "allow_once", "by_auto": True, "title": "Auto", "description": "Complete draft"},
+                    {"decision": "allow_once", "title": " ", "description": "ok"}):
         with pytest.raises(AskError):
             ask_answer(scope, row.ask_id, **invalid)
     assert provider.created == []
@@ -129,7 +131,7 @@ async def test_only_window_approval_posts_edited_text_once(caller, factory_work_
     assert linked == [[provider.issue("ENG-1")]]
     assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).sources == linked[0]
     with pytest.raises(LinearRefusal, match="not_allowed"):
-        await call(scope, sid, CREATE, 2)
+        await asyncio.wait_for(call(scope, sid, CREATE, 2), 2)
 
 
 async def test_same_hook_card_holds_original_inputs_and_edited_decision(caller, factory_work_item_project, provider, monkeypatch):
@@ -153,6 +155,15 @@ async def test_deny_timeout_and_scope_refusals_make_no_writes(caller, factory_wo
     ask_answer(scope, row.ask_id, decision="deny")
     with pytest.raises(LinearRefusal, match="ask_denied"):
         await task
+    # The waiting subscriber must stop at the refusal even if the item or Project changes concurrently.
+    with pytest.raises(LinearRefusal, match="ask_denied"):
+        linear_writes._state(db_uri=scope.db_uri, ask_id=row.ask_id, call_id="subscriber")
+    with write_transaction(db_uri=scope.db_uri) as db:
+        # As recorded by a harness's confirmation rather than a Cowork window answer.
+        declined = db.get(AskRow, row.ask_id)
+        declined.answered_in, declined.decision = "tab", "allow_once"
+    with pytest.raises(LinearRefusal, match="no_answer"):
+        linear_writes._state(db_uri=scope.db_uri, ask_id=row.ask_id, call_id="subscriber")
     from datetime import timedelta
     monkeypatch.setattr(QuestionRequest, "deadline", lambda self, *, now, scope: now + timedelta(seconds=0.25))
     with pytest.raises(LinearRefusal, match="no_answer"):
@@ -176,6 +187,9 @@ async def test_update_uses_shown_changes_and_rechecks_project(caller, factory_wo
     task = call(scope, sid, args)
     row = await wait_for_ask(scope, task)
     assert row.linear_write["changes"] == [{"label": "status", "before": "Backlog", "after": "Done"}]
+    with pytest.raises(AskError):
+        ask_answer(scope, row.ask_id, decision="allow_once", by_auto=True)
+    assert not provider.updated
     ask_answer(scope, row.ask_id, decision="deny")
     with pytest.raises(LinearRefusal, match="ask_denied"):
         await task

@@ -1,4 +1,4 @@
-"""The same 20 agent scenarios execute against the merge-base fixture and the current server."""
+"""Replay 20 agent scenarios and compare the results to the recorded base and feature commits."""
 
 import json
 from pathlib import Path
@@ -8,7 +8,18 @@ import pytest
 from tests.factory.both_ways_linear import CASES, FREE, caller, scenario  # noqa: F401
 
 BASE_COMMIT = "926b330d046b78484c0ac231296b3f8a83ebe531"
-BASE = json.loads((Path(__file__).parent / "fixtures" / f"linear_writes_both_ways_{BASE_COMMIT[:9]}.json").read_text())
+FEATURE_COMMIT = "2a13bf4f3479a8d9d10e0b81dbfb348fd36ef6c3"
+
+
+def recorded_cases(commit):
+    path = Path(__file__).parent / "fixtures" / f"linear_writes_both_ways_{commit[:9]}.json"
+    capture = json.loads(path.read_text())
+    assert capture["commit"] == commit and set(capture["cases"]) == set(CASES)
+    return capture["cases"]
+
+
+BASE = recorded_cases(BASE_COMMIT)
+FEATURE = recorded_cases(FEATURE_COMMIT)
 # The two native prompts previously fell back to the terminal. The third terminal case is an older version
 # intentionally taking its native prompt first; letting the tool run still leaves a Cowork approval unanswered.
 EXPECTED = {
@@ -33,9 +44,9 @@ EXPECTED = {
 
 @pytest.mark.parametrize("case", CASES)
 async def test_each_linear_gate_and_ordinary_read(case, caller, factory_work_item_project, monkeypatch):
-    before = BASE["cases"][case]
-    assert BASE["commit"] == BASE_COMMIT and set(BASE["cases"]) == set(CASES)
+    before = BASE[case]
     after = await scenario(case=case, caller=caller, project=factory_work_item_project, monkeypatch=monkeypatch)
+    assert after == FEATURE[case]
     if case in FREE and case != "read_after_deny":
         assert after == before == {"results": ["ok"], "cards": [], "writes": []}
         return

@@ -63,8 +63,9 @@ CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_upda
 #: The tools a later ticket gave a Claude Code agent after the base commit, by chat. The bridge gives none of them, and
 #: the test below that lists each tool in a fresh interpreter holds their text to the registry.
 ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
-    # Every work item's agent and the coordinator append to a work item's note.
-    **{chat: ("work_item_note_append",) for chat in CLAUDE_CODE_CHATS},
+    # These work-item agents are Plan. They can propose a Linear ticket or an update and append to the note.
+    **{chat: ("linear_issue_create", "linear_issue_update", "work_item_note_append")
+       for chat in ("claude_code", "claude_code_updater", "claude_code_ended")},
     # The coordinator proposes a change to a work item's card. The coordinator also stores its suggestion
     # for a work item or a to-do.
     "claude_code_coordinator": ("work_item_propose", "work_item_note_append", "work_item_suggest"),
