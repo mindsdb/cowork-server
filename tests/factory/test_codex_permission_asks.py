@@ -37,6 +37,7 @@ from cowork.factory.mcp_hooks import NO_DECISION_RESULT
 from cowork.factory.models import AskRow
 from cowork.factory.records import launch_pick
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
 
 SESSION = "codex-permission-tab"
@@ -104,15 +105,21 @@ class Tab:
         await asyncio.to_thread(broker.answer, ask_id=ask_id, body={"decision": decision, **fields})
 
 
-def launch(home, *, harness_version: str | None = CODEX_TAB_INBOX_ANSWERS_VERSION, trust_step: bool = False) -> int:
+def launch(home, *, harness_version: str | None = CODEX_TAB_INBOX_ANSWERS_VERSION, trust_step: bool = False,
+           flow_agent: FlowAgent = "build") -> int:
     pick = events.HarnessPick(harness="codex_tab", mode="manual")
     return append_event(db_uri=home.db_uri, event=events.SessionLaunching(
-        user_id="owner", project_id="project", session_id=SESSION, work_item_id="item",
+        user_id="owner", project_id="project", session_id=SESSION, work_item_id=_work_item(flow_agent),
         harness="codex_tab", source="launcher", data=events.SessionLaunchingData(
-            name="Codex permissions", mode="manual", flow_agent="build", telemetry="cowork", trust_step=trust_step,
+            name="Codex permissions", mode="manual", flow_agent=flow_agent, telemetry="cowork", trust_step=trust_step,
             harness_version=harness_version, launch=launch_pick(launched=pick), started_by="user",
         ),
     )).row.seq
+
+
+def _work_item(flow_agent: FlowAgent) -> str | None:
+    """The coordinator joins no work item."""
+    return None if flow_agent == "coordinator" else "item"
 
 
 @pytest.fixture
@@ -122,10 +129,12 @@ async def tab_at(factory_home, monkeypatch):
     run_factory_migrations(db_uri=factory_home.db_uri)
     clients = []
 
-    def at(harness_version: str | None = CODEX_TAB_INBOX_ANSWERS_VERSION, *, trust_step: bool = False) -> Tab:
-        seq = launch(factory_home, harness_version=harness_version, trust_step=trust_step)
-        scope = SessionScope(db_uri=factory_home.db_uri, user_id="owner", project_id="project", work_item_id="item",
-                             harness="codex_tab", flow_agent="build", launch_mode=None, launch_seq=seq)
+    def at(harness_version: str | None = CODEX_TAB_INBOX_ANSWERS_VERSION, *, trust_step: bool = False,
+           flow_agent: FlowAgent = "build") -> Tab:
+        seq = launch(factory_home, harness_version=harness_version, trust_step=trust_step, flow_agent=flow_agent)
+        scope = SessionScope(db_uri=factory_home.db_uri, user_id="owner", project_id="project",
+                             work_item_id=_work_item(flow_agent), harness="codex_tab", flow_agent=flow_agent,
+                             launch_mode=None, launch_seq=seq)
         token = capability_tokens.mint(purpose="mcp", session_id=SESSION, scope=scope)
         transport = httpx.ASGITransport(app=create_hook_app(db_uri=factory_home.db_uri))
         clients.append(httpx.AsyncClient(transport=transport, base_url="http://cowork"))
@@ -274,6 +283,18 @@ async def test_a_canceled_or_abandoned_call_returns_no_decision_and_leaves_the_c
     assert result(await asyncio.wait_for(pending, 5)) == NO_DECISION
     row = tab.row(ask_id)
     assert (row.state, row.answerable_in, row.sent_at) == ("open", ["tab"], None)
+
+
+async def test_a_codex_coordinators_permission_keeps_its_inbox_only_hold(tab_at):
+    """The coordinator joins no work item, and its Codex tab's permission waits on the Inbox as any agent's does."""
+    tab = tab_at(flow_agent="coordinator")
+    pending = asyncio.create_task(tab.call(recorded_calls("shell")[0]))
+    ask_id = tab.ask_id(3)
+    row = await tab.opened(ask_id)
+    assert (row.kind, row.work_item_id, row.summary, row.answerable_in) == ("permission", None, "Bash", ["inbox"])
+    assert (row.expiry_effect, row.expires_at - row.opened_at) == ("tab_dialog", timedelta(seconds=30))
+    await tab.answer(ask_id, "allow_once")
+    assert result(await pending) == {"content": [{"type": "text", "text": ALLOW}], "isError": False}
 
 
 async def test_a_sent_answer_the_bridge_never_wrote_goes_back_to_the_tab_and_the_agent_waits_again(tab, factory_home):

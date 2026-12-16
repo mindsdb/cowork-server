@@ -93,7 +93,7 @@ class Tab:
         row = asks(self.home)[index]
         return get_ask_broker(db_uri=self.home.db_uri).answer(ask_id=row.ask_id, body={"decision": "allow_once"}).sent_at
 
-    async def poll_after_allow(self, sent: datetime, seconds: float, status: str, waiting_for: str) -> None:
+    async def poll_after_allow(self, sent: datetime, seconds: float, status: str, waiting_for: str | None = None) -> None:
         """A poll ``seconds`` after the allow. The route counts a poll from the future as now, so its clock moves too."""
         self.ahead = timedelta(seconds=seconds)
         await self.poll(0, status, waiting_for, polled_at=sent + self.ahead)
@@ -160,6 +160,18 @@ async def ignored_allow(tab: Tab) -> None:
     tab.ask(3)
     sent = tab.allow()
     await tab.poll_after_allow(sent, 5, "waiting", "permission prompt")
+
+
+async def another_hook_holds_the_allow(tab: Tab) -> None:
+    # Another PermissionRequest hook of the user's holds the prompt for about 65 s, and Claude Code applies the allow
+    # once it lets go. The command then runs.
+    tab.hook(1, "SessionStart", source="startup")
+    tab.prompt(2, "p1")
+    tab.ask(3)
+    sent = tab.allow()
+    for seconds in (5, 10, 15, 60):
+        await tab.poll_after_allow(sent, seconds, "waiting", "permission prompt")
+    await tab.poll_after_allow(sent, 65, "busy")
 
 
 async def wait_with_no_ask(tab: Tab) -> None:
@@ -284,6 +296,10 @@ CASES = [
     Case("ignored allow", "must_hold", ignored_allow,
          facts=[STARTED, FIRST_TURN, BASH, ("ask.sent", "window"), ("ask.returned", "agent_view")],
          row=("needs_you", "full", None, 1, CONVERSATION), asks=[("hook", "permission", "open", ["tab"], "still_asks")]),
+    Case("another hook holds the allow", "must_hold", another_hook_holds_the_allow,
+         facts=[STARTED, FIRST_TURN, BASH, ("ask.sent", "window"), ("ask.returned", "agent_view"),
+                ("ask.sent", "agent_view")],
+         row=("working", "full", None, 1, CONVERSATION), asks=[("hook", "permission", "open", ["inbox", "tab"], None)]),
     Case("a wait with no ask", "must_hold", wait_with_no_ask,
          facts=[STARTED, FIRST_TURN, ("ask.opened", "agent_view", "permission", "Permission")],
          row=("needs_you", "full", None, 1, CONVERSATION), asks=[("agent_view", "permission", "open", ["tab"], None)]),

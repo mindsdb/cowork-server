@@ -12,7 +12,7 @@ from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import finish_in_transaction, record_opening_in_transaction, withdraw_in_transaction
-from cowork.factory.ask_records import Ask, Proposal
+from cowork.factory.ask_records import Ask, Proposal, ReplaceReason
 from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.events import STREAM_SOURCES, SessionLaunchingData
 from cowork.factory.library import _head_body, _markdown
@@ -92,14 +92,19 @@ def _asks(*, owner: str, project_id: str, session_id: str):
                                 col(AskRow.kind).in_(("coordinator_replace", "coordinator_restart")))
 
 
-def _open_card(session: Session, launch: FactoryEventRow, kind: LifecycleKind, at: datetime) -> AskRow:
+def _open_card(
+    session: Session, launch: FactoryEventRow, kind: LifecycleKind, at: datetime, reason: ReplaceReason | None,
+) -> AskRow:
+    """The coordinator's open lifecycle card, which a Replace card opens with ``reason``. An open card answers every
+    later signal as it stands, so it keeps the reason it opened with."""
     scope = dict(owner=launch.user_id, project_id=launch.project_id, session_id=launch.session_id)
     existing = session.exec(_asks(**scope).where(AskRow.state == "open")).first()
     if existing:
         return existing
     pick = SessionLaunchingData.model_validate(launch.data)
     proposal = Proposal(flow_agent="coordinator", start_line="", working_folder="", harness=launch.harness,
-                        launch_mode=pick.launch_mode, replaces=launch.session_id) if kind == "coordinator_replace" else None
+                        launch_mode=pick.launch_mode, replaces=launch.session_id,
+                        replace_reason=reason) if kind == "coordinator_replace" else None
     ask = Ask(ask_id=f"coordinator-{uuid4()}", kind=kind, session_id=launch.session_id, harness=launch.harness,
               proposal=proposal, opened_at=at, answerable_in=["inbox"],
               summary="Replace the coordinator?" if proposal else "Restart the coordinator from its note?")
@@ -111,18 +116,35 @@ def _open_card(session: Session, launch: FactoryEventRow, kind: LifecycleKind, a
     return row
 
 
-def _offer_for_current(session: Session, launch: FactoryEventRow) -> AskRow | None:
+def _cancelled_since(session: Session, record: FactorySessionRow, kind: LifecycleKind, since: datetime) -> bool:
+    """Whether the person closed a ``kind`` card of the coordinator ``record`` with its cancel at or after ``since``."""
+    return session.exec(_asks(owner=record.user_id, project_id=record.project_id, session_id=record.session_id)
+                        .where(AskRow.kind == kind, AskRow.state == "answered", AskRow.decision == "cancel",
+                               col(AskRow.closed_at) >= since).limit(1)).first() is not None
+
+
+def _restart_offered(session: Session, record: FactorySessionRow) -> bool:
+    """Whether the stopped coordinator ``record`` gets a Restart card: it has a note to start again from, and the
+    person didn't close this stop's card with Leave it stopped. A later stop has a later ``state_since``, so it
+    offers Restart again, and the Start box resumes a coordinator left stopped with no card."""
+    if record.projection.get("line_code") == "stopped_no_note" or not _resume_page(
+        session, record.user_id, record.project_id, record.session_id,
+    ):
+        return False
+    stopped = SessionProjection.model_validate(record.projection).state_since
+    return not _cancelled_since(session, record, "coordinator_restart", stopped)
+
+
+def _offer_for_current(session: Session, launch: FactoryEventRow, reason: ReplaceReason) -> AskRow | None:
     record = session.get(FactorySessionRow, launch.session_id)
     at = datetime.now(UTC)
     if record is not None and record.projection.get("state") == "stopped":
         # The incumbent can have stopped while a stale window or tool call was in flight. Keep its staged
         # replacement or show Restart. A stopped session cannot take another request to write its note.
-        if record.projection.get("line_code") == "stopped_no_note" or not _resume_page(
-            session, launch.user_id, launch.project_id, launch.session_id,
-        ):
+        if not _restart_offered(session, record):
             return None
-        return _open_card(session, launch, "coordinator_restart", at)
-    return _open_card(session, launch, "coordinator_replace", at)
+        return _open_card(session, launch, "coordinator_restart", at, None)
+    return _open_card(session, launch, "coordinator_replace", at, reason)
 
 
 def propose_replacement(*, db_uri: str, owner: str, project_id: str, session_id: str) -> str:
@@ -130,7 +152,7 @@ def propose_replacement(*, db_uri: str, owner: str, project_id: str, session_id:
         launch = current_launch(session=session, owner=owner, project_id=project_id)
         if launch is None or launch.session_id != session_id:
             raise CoordinatorChanged
-        card = _offer_for_current(session, launch)
+        card = _offer_for_current(session, launch, "proposed")
         if card is None or card.kind != "coordinator_replace":
             raise CoordinatorChanged
     notifier_for(db_uri=db_uri).publish_state_change()
@@ -204,14 +226,18 @@ def read_card(*, session: Session, owner: str, project_id: str, session_id: str)
 
 
 def act(*, db_uri: str, owner: str, request: LifecycleAction) -> StopBatch:
+    """Answer a lifecycle card from the window. Replace answers a Replace card. Cancel closes either card: Keep this
+    one on a Replace, which the running coordinator goes on past, and Leave it stopped on a Restart, which no later
+    signal of the same stop opens again (``_restart_offered``)."""
     project_id = str(request.project_id)
     commands = []
     now = datetime.now(UTC)
+    kinds = ("coordinator_replace", "coordinator_restart") if request.action == "cancel" else ("coordinator_replace",)
     with write_transaction(db_uri=db_uri) as session:
         ask = session.get(AskRow, request.ask_id)
-        if not ask or (ask.user_id, ask.project_id, ask.session_id, ask.kind) != (
-            owner, project_id, request.session_id, "coordinator_replace",
-        ):
+        if not ask or (ask.user_id, ask.project_id, ask.session_id) != (
+            owner, project_id, request.session_id,
+        ) or ask.kind not in kinds:
             raise CoordinatorChanged
         if ask.state == "answered" and ask.decision == request.action == "cancel":
             return StopBatch(commands=[], pending=False)
@@ -219,7 +245,11 @@ def act(*, db_uri: str, owner: str, request: LifecycleAction) -> StopBatch:
         if ask.state != "open" or launch is None or launch.session_id != request.session_id:
             raise CoordinatorChanged
         if request.action == "cancel":
-            if ask.sent_at:
+            record = session.get(FactorySessionRow, request.session_id)
+            # A Restart card answers one stop, so once its coordinator runs again Leave it stopped is refused, as
+            # Restart is (``session_resume.confirm_resume``).
+            stopped = record is not None and record.projection.get("state") == "stopped"
+            if ask.sent_at or (ask.kind == "coordinator_restart" and not stopped):
                 raise CoordinatorChanged
             ask.decision = "cancel"
             finish_in_transaction(session=session, row=ask, state="answered", source="window", at=now)
@@ -245,7 +275,7 @@ def stale_start(*, session: Session, owner: str, project_id: str) -> bool:
     launch = current_launch(session=session, owner=owner, project_id=project_id)
     if launch is None:
         return False
-    _offer_for_current(session, launch)
+    _offer_for_current(session, launch, "second_start")
     return True
 
 
@@ -284,13 +314,11 @@ def observe_event(*, session: Session, event: FactoryEventRow) -> None:
     if launch is None or launch.session_id != event.session_id:
         return
     if state == "stopped":
-        if record.projection.get("line_code") != "stopped_no_note" and _resume_page(
-            session, event.user_id, event.project_id, event.session_id,
-        ):
-            _open_card(session, launch, "coordinator_restart", event.received_at)
+        if _restart_offered(session, record):
+            _open_card(session, launch, "coordinator_restart", event.received_at, None)
     elif (event.kind == "compacted" and event.source == STREAM_SOURCES.get(event.harness, "hook")
           and event.seq > launch.seq and event.at >= launch.at):
-        _open_card(session, launch, "coordinator_replace", event.received_at)
+        _open_card(session, launch, "coordinator_replace", event.received_at, "compacted")
 
 
 def _due(session: Session, now: datetime) -> Iterator[tuple[FactoryEventRow, LifecycleKind]]:
@@ -309,20 +337,13 @@ def _due(session: Session, now: datetime) -> Iterator[tuple[FactoryEventRow, Lif
     ))
     for record in candidates:
         if record.projection["state"] == "stopped":
-            if record.projection.get("line_code") == "stopped_no_note" or not _resume_page(
-                session, record.user_id, record.project_id, record.session_id,
-            ):
+            if not _restart_offered(session, record):
                 continue
             kind: LifecycleKind = "coordinator_restart"
         else:
             first = record.coordinator_first_started_at
             assert first is not None
-            mark = first + ((now - first) // INTERVAL) * INTERVAL
-            latest = session.exec(_asks(owner=record.user_id, project_id=record.project_id, session_id=record.session_id)
-                                  .where(AskRow.kind == "coordinator_replace", AskRow.state == "answered",
-                                         AskRow.decision == "cancel", AskRow.closed_at >= mark)
-                                  .limit(1)).first()
-            if latest:
+            if _cancelled_since(session, record, "coordinator_replace", first + ((now - first) // INTERVAL) * INTERVAL):
                 continue
             kind = "coordinator_replace"
         launch = current_launch(session=session, owner=record.user_id, project_id=record.project_id)
@@ -337,7 +358,7 @@ def check_thresholds(*, db_uri: str, now: datetime | None = None) -> None:
             return
     with write_transaction(db_uri=db_uri) as session:
         for launch, kind in list(_due(session, now)):
-            _open_card(session, launch, kind, now)
+            _open_card(session, launch, kind, now, "four_hours" if kind == "coordinator_replace" else None)
     notifier_for(db_uri=db_uri).publish_state_change()
 
 

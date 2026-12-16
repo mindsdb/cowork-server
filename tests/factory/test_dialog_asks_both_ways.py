@@ -10,13 +10,15 @@ notification came first, and the ending: an Inbox answer, an Inbox deny, an answ
 a sidecar restart.
 
 Must catch: on 2.1.337 a question or a plan is answered from the Inbox, its answer reaches the hook, and the ask
-closes as answered. The permission changes: an MCP tool whose request offers an empty suggestion list, which
-Claude Code offers only for a tool its server marks ``requiresUserInteraction``, opens answerable in the tab alone,
-because Claude Code keeps its own prompt after a hook's allow, and an Inbox Deny with no note stops the agent, as No
-in Claude Code's own prompt does, so its hook answer carries ``interrupt``. Must stay free: every other permission cell is
-exactly the base's, an older release keeps every dialog in the tab, the coordinator's permission opens no ask, no
-allow goes out without ``updatedInput``, no typed answer or note lands in an ``asks`` row or an ``ask.*`` event, and
-no sent answer closes as withdrawn. Every changed cell names its reason in ``EXPLAINED``, every reason there names a
+closes as answered. The coordinator's dialogs, its permissions included, open asks as those of an agent that writes
+no code, which the base dropped. The other permission changes: an MCP tool whose request offers an empty suggestion
+list, which Claude Code offers only for a tool its server marks ``requiresUserInteraction``, opens answerable in the
+tab alone, because Claude Code keeps its own prompt after a hook's allow, and an Inbox Deny with no note stops the
+agent, as No in Claude Code's own prompt does, so its hook answer carries ``interrupt``. Must stay free: every other
+agent's permission cell is exactly the base's, an older release keeps every dialog in the tab, the coordinator's
+cell is its Start work twin's, no allow goes out without ``updatedInput``, no typed answer or note lands in an
+``asks`` row or an ``ask.*`` event, and no sent answer closes as withdrawn. Every changed cell names its reason in
+``EXPLAINED``, every reason there names a
 changed cell, and each reason changes only the fields it names. DIALOG_ASKS_TABLE=<folder> writes each tool's
 changed cells to ``<tool>.json`` there, for the pull request's table.
 
@@ -67,7 +69,8 @@ EXPLAINED = {
                                 "closes as answered in the Inbox.",
     "dialog_answerable_in_the_inbox": "On 2.1.337 a question or a plan opens answerable in the Inbox too, and a "
                                       "restart turns it tab-only; its ending is the base's.",
-    "coordinator_dialog_opens": "The coordinator's own question or plan opens an ask, which the base dropped.",
+    "coordinator_dialog_opens": "The coordinator's question, plan or permission opens an ask as an agent's that "
+                                "writes no code, which the base dropped.",
     "marked_mcp_tool_stays_in_the_tab": "An MCP tool whose request offers an empty suggestion list opens answerable "
                                         "in the tab alone, and its card says Claude Code still asks there.",
     "inbox_deny_stops_the_agent": "On 2.1.337 an Inbox Deny with no note stops the agent, as No in Claude Code's own "
@@ -124,13 +127,13 @@ def head(request, tmp_path_factory) -> dict[str, Outcome]:
 
 
 def _reason(cell: Cell, base: Outcome) -> str | None:
+    if cell.role == "coordinator" and base.opened is None:
+        return "coordinator_dialog_opens"
     if cell.tool == "mcp_empty_list" and base.opened == "permission":
         return "marked_mcp_tool_stays_in_the_tab"
     if cell.tool not in DIALOG_TOOLS:
         held = isinstance(base.hook, dict)
         return "inbox_deny_stops_the_agent" if held and cell.ending == "inbox_deny" and base.decision == "deny" else None
-    if cell.role == "coordinator" and base.opened is None:
-        return "coordinator_dialog_opens"
     if cell.version != "2.1.337":
         return None
     if cell.ending in ("inbox", "inbox_deny"):
@@ -193,7 +196,7 @@ def test_each_reason_changes_what_it_says(head):
                 assert now.after_restart == ["tab"], key
         elif reason == "coordinator_dialog_opens":
             assert base == NO_ASK, key
-            # The coordinator's dialog goes as the dialog of an agent that writes no code.
+            # The coordinator's dialog or permission goes as one of an agent that writes no code.
             assert now == head[cell.model_copy(update={"role": "start_work"}).id], key
         elif reason == "marked_mcp_tool_stays_in_the_tab":
             assert (base.terminal_reason, now.terminal_reason) == (None, "still_asks"), key
@@ -212,8 +215,8 @@ def test_what_must_stay_free(head):
             assert now == BASE.cells[key], key
         if cell.version != "2.1.337" and now.answerable_in is not None:
             assert now.answerable_in == ["tab"], key
-        if cell.role == "coordinator" and cell.tool not in DIALOG_TOOLS:
-            assert now.opened is None, key
+        if cell.role == "coordinator":
+            assert now == head[cell.model_copy(update={"role": "start_work"}).id], key
         if isinstance(now.hook, dict) and cell.tool in DIALOG_TOOLS:
             decision = now.hook["hookSpecificOutput"]["decision"]
             assert decision["behavior"] == "deny" or "updatedInput" in decision, key
