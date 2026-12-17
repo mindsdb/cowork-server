@@ -6,7 +6,9 @@ here, never written into the fixture. Each substitution first asserts that the b
 
 import json
 
-from cowork.factory.launch_frame import FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text
+from cowork.factory.launch_frame import (
+    ASK_FOR_REVIEWS_TEXT, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text,
+)
 from cowork.factory.shared_context import PLAN_SHARED_CONTEXT_INSTRUCTION, SHARED_CONTEXT_INSTRUCTION
 
 #: Review's and PR review's sign-off stop as the base's frame wrote it, before Sign off sent its agent a line.
@@ -47,6 +49,28 @@ def with_head_sign_off_and_ticket(fixture: str) -> str:
         assert base in fixture, f"the base no longer holds the words this substitution replaces: {before}"
         fixture = fixture.replace(base, _json_text(after))
     return fixture
+
+
+#: Review's Ask for reviews stop as the base's frame wrote it, before Review had a GitHub write tool of its own.
+BASE_ASK_FOR_REVIEWS_TEXT = (
+    "After Sign off, each reply or resolution on an open PR thread needs the person's approval through the GitHub "
+    "tool's own Reaches other people ask. Keep it pending if declined or unavailable. Present the message to "
+    "reviewers as a Reaches other people ask, and respect Not now."
+)
+#: Review's hand-off summary as the base's frame wrote it, and as the head's frame writes it now that it names the
+#: GitHub writes Ask for reviews left pending.
+REVIEW_HAND_OFF_WORDS = ("The summary carries what the fixes and checks found.",
+                         "The summary carries what the fixes and checks found, and what stayed pending.")
+
+
+def with_head_review_writes(fixture: str) -> str:
+    """``fixture``, a base's JSON, with Review's Ask for reviews stop naming the three GitHub write tools the head
+    serves it. A base whose frames hold no Review keeps its text."""
+    base = _json_text(BASE_ASK_FOR_REVIEWS_TEXT)
+    if base not in fixture:
+        assert "Ask for reviews (ask_for_reviews)" not in fixture, "the base's Ask for reviews stop changed its words"
+        return fixture
+    return fixture.replace(base, _json_text(ASK_FOR_REVIEWS_TEXT))
 
 
 #: The words of the base's frame that the head's frame puts its one sentence on the work item note's append between,

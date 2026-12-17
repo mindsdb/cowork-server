@@ -122,7 +122,7 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
     ),
     "review": AgentFrame(
         stops=(_plan_stop("review", "Fix plan approval"), _SIGN_OFF, Stop(step="ask_for_reviews", name="Ask for reviews")),
-        hand_off_carries="what the fixes and checks found, and each GitHub write Ask for reviews left pending",
+        hand_off_carries="what the fixes and checks found, and what stayed pending",
     ),
     "pr_review": AgentFrame(
         stops=(_SIGN_OFF, Stop(step="post", name="Post")),
@@ -220,10 +220,9 @@ def signs_off_in_chat(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHa
 
 #: Ask for reviews when Cowork serves Review its GitHub writes, each behind its own card (``review_writes``).
 ASK_FOR_REVIEWS_TEXT = (
-    "After Sign off, read each PR's unresolved_threads with `github_pr_status` again. Request reviewers with "
-    "`pr_request_reviewers`, reply with `pr_thread_reply` and resolve with `pr_thread_resolve`, one call per write: "
-    "each opens its own card, and only the person's Allow once writes. Use no other GitHub tool or `gh` for these "
-    "writes. After Deny, no answer or a refusal, leave the write pending."
+    "After Sign off, re-read each PR's unresolved_threads. Make each write with its own call to "
+    "`pr_request_reviewers`, `pr_thread_reply` or `pr_thread_resolve`: only the person's Allow once writes. After "
+    "Deny or no answer, leave it pending."
 )
 #: Ask for reviews when Cowork serves Review none of them, as on a harness the tools skip.
 ASK_FOR_REVIEWS_UNSERVED_TEXT = (

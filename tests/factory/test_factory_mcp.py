@@ -94,6 +94,12 @@ TOOL_FIELDS = {
 }
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
 DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
+#: Review's GitHub writes at Ask for reviews, which no other agent sees.
+REVIEW_WRITE_FIELDS = {
+    "pr_request_reviewers": {"repo", "number", "reviewers", "team_reviewers"},
+    "pr_thread_reply": {"repo", "number", "thread_id", "body"},
+    "pr_thread_resolve": {"repo", "number", "thread_id"},
+}
 #: What the default caller, a Build agent, sees.
 CREATE_FIELDS = {"linear_issue_create": {"parent", "part_label", "title", "description"}}
 BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | CREATE_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
@@ -1444,7 +1450,13 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         elif agent == "start_work":
             assert tools.keys() == TOOL_FIELDS.keys() | CREATE_FIELDS.keys()
         elif agent == "review":
-            assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys()
+            assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys() | REVIEW_WRITE_FIELDS.keys()
+            for name, fields in REVIEW_WRITE_FIELDS.items():
+                # Outside writes carry their own window approval, and each names its rules for a tab with no frame.
+                assert tools[name]["annotations"] == {}
+                assert set(tools[name]["inputSchema"]["properties"]) == fields
+                assert tools[name]["inputSchema"]["additionalProperties"] is False
+                assert "after the person's Sign off" in tools[name]["description"]
         else:
             assert tools.keys() == TOOL_FIELDS.keys()
         for name, arguments in calls.items():

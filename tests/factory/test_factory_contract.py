@@ -1028,7 +1028,10 @@ def test_the_launch_routes_and_codes():
     assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
     assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
     assert contract.DRAFT_PR_TOOL == "pr_create_draft"
-    assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create", "linear_issue_update")
+    assert contract.COWORK_WRITE_TOOLS == (
+        "pr_create_draft", "linear_issue_create", "linear_issue_update",
+        "pr_request_reviewers", "pr_thread_reply", "pr_thread_resolve",
+    )
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
     # The 409 reasons of an Inbox answer the agent no longer waits on.
