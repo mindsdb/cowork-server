@@ -631,6 +631,45 @@ def _this_projects_own_folder_another_project_lists_as_an_extra_folder(scene: Sc
     return Pick(folder=shared, project_name="work", clash=Clash(shared, "extra"))
 
 
+def _this_projects_own_folder_inside_another_projects_folder(scene: Scene) -> Pick:
+    """~/Projects, the folder of a project ``monorepo``, which holds this project's own folder: ``monorepo``'s chats
+    and agents still write there unasked."""
+    _add_project(db_uri=scene.store.db_uri, name="monorepo", path=scene.projects)
+    return Pick(folder=scene.projects / "app", project_name="monorepo", clash=Clash(scene.projects, "location"))
+
+
+def _this_projects_own_folder_another_stores_project_uses(scene: Scene) -> Pick:
+    """This project's own folder, which a project ``clients`` in another organization's store of this build also
+    keeps as its own."""
+    db_uri = scene.other_store(scene.store.home / "orgs" / "agency")
+    _add_project(db_uri=db_uri, name="clients", path=scene.projects / "app")
+    return Pick(folder=scene.projects / "app", project_name="clients", clash=Clash(scene.projects / "app", "location"))
+
+
+def _this_projects_own_folder_another_project_lists(scene: Scene) -> Pick:
+    """This project's own folder, which ``work`` lists, so its agents work there in place."""
+    app = scene.projects / "app"
+    _named_by_work(scene, LocalFolderResource(id="app", name="App", path=str(app), computer_id="this-mac"))
+    return Pick(folder=app, project_name="work", clash=Clash(app, "listed"))
+
+
+def _this_projects_own_folder_a_link_to_another_projects_folder(scene: Scene) -> Pick:
+    """``work``'s folder, picked where this project's own folder is a link to it: the link leaves this project's
+    folder out, never ``work``'s."""
+    link = scene.user / "Desk" / "app"
+    link.parent.mkdir()
+    link.symlink_to(scene.projects / "work", target_is_directory=True)
+    _move_project(db_uri=scene.store.db_uri, project_id=scene.project_id, path=link)
+    return Pick(folder=scene.projects / "work", project_name="work", clash=Clash(scene.projects / "work", "location"))
+
+
+def _this_projects_own_folder_another_projects_folder_in_another_case(scene: Scene) -> Pick:
+    """``work``'s folder, picked where this project's own folder names it in another case."""
+    _case_insensitive(scene)
+    _move_project(db_uri=scene.store.db_uri, project_id=scene.project_id, path=scene.projects / "WORK")
+    return Pick(folder=scene.projects / "work", project_name="work", clash=Clash(scene.projects / "work", "location"))
+
+
 def _a_folder_this_project_lists(scene: Scene) -> Pick:
     """~/Documents/Alpha drafts, a folder this project lists, where Factory's agents work in place."""
     drafts = scene.user / "Documents" / "Alpha drafts"
@@ -1462,6 +1501,19 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("this-projects-own-folder-another-project-lists-as-an-extra-folder", "library_folder_project_folder",
          _save_row(_this_projects_own_folder_another_project_lists_as_an_extra_folder)), ()),
     (Row("a-folder-this-project-lists", "library_folder_project_folder", _save_row(_a_folder_this_project_lists)), ()),
+    # This project's own folder where another project, in this store or another, works there too, beside the same
+    # folder alone above; and another project's folder that this project's own folder names through a link or in
+    # another case.
+    (Row("this-projects-own-folder-inside-another-projects-folder", "library_folder_project_folder",
+         _save_row(_this_projects_own_folder_inside_another_projects_folder)), ()),
+    (Row("this-projects-own-folder-another-stores-project-uses", "library_folder_project_folder",
+         _save_row(_this_projects_own_folder_another_stores_project_uses)), ()),
+    (Row("this-projects-own-folder-another-project-lists", "library_folder_project_folder",
+         _save_row(_this_projects_own_folder_another_project_lists)), ()),
+    (Row("this-projects-own-folder-a-link-to-another-projects-folder", "library_folder_project_folder",
+         _save_row(_this_projects_own_folder_a_link_to_another_projects_folder)), ()),
+    (Row("this-projects-own-folder-another-projects-folder-in-another-case", "library_folder_project_folder",
+         _save_row(_this_projects_own_folder_another_projects_folder_in_another_case)), ()),
     (Row("docs-of-a-repository-with-a-remote", "allow", _save_row(_docs_of_a_repository_with_a_remote)), ()),
     # Folders another project lists, where its agents work in place, beside a folder next to them and the notes
     # repository it names with its remote.

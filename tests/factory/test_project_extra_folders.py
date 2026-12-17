@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tomllib
+import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -29,6 +30,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.launch_memory import extra_folders_instruction
+from cowork.factory.library_folder import save_library_folder
 from cowork.factory.models import (
     FactoryHostedTab,
     FactoryProjectExtraFolders,
@@ -477,6 +479,47 @@ def test_a_launch_leaves_out_a_library_folder_that_no_longer_opens_at_its_saved_
             notes.chmod(0o755)
 
 
+@pytest.mark.parametrize("case", ["brackets", "quote", "codex-home-inside", "claude-config-dir-inside"])
+def test_a_launch_leaves_out_a_library_folder_its_agent_cant_take(store, user, monkeypatch, case):
+    """A Codex · MindsHub engine refuses to start with ``*``, ``?``, ``[``, ``]`` or ``"`` in a writable folder's path,
+    which a Claude Code agent takes, so only the engine's launch leaves such a folder out. A variable that moves the
+    user's agent settings into the folder after its Save leaves it out of every launch."""
+    name = {"brackets": "Notes [2026]", "quote": 'Notes "draft"'}.get(case, "notes")
+    notes, shared = _folder(user / "Documents" / name), _folder(user / "shared")
+    _set_folder(db_uri=store.db_uri, project_id=store.project_id, folder=notes, owner=OWNER)
+    _save(store.db_uri, store.project_id, shared)
+    if case == "codex-home-inside":
+        monkeypatch.setenv("CODEX_HOME", str(_folder(notes / "codex")))
+    elif case == "claude-config-dir-inside":
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(_folder(notes / ".claude-work")))
+    claude = launch_extra_folders(db_uri=store.db_uri, project_id=store.project_id)
+    codex = launch_extra_folders(db_uri=store.db_uri, project_id=store.project_id, codex=True)
+    if case in ("brackets", "quote"):
+        assert (claude, codex) == ([str(shared), str(notes)], [str(shared)])
+    else:
+        assert claude == codex == [str(shared)]
+
+
+@needs_links
+@pytest.mark.parametrize("case", ["linked-parent", "decomposed-name"])
+def test_a_launch_grants_a_library_folder_as_its_save_stored_it(store, user, case):
+    """The launch compares the folder it opens with the path the Save stored, so a folder saved through a linked
+    parent, or with a name in decomposed Unicode, is still granted."""
+    documents = _folder(user / "Documents")
+    if case == "linked-parent":
+        (user / "Desk").symlink_to(documents, target_is_directory=True)
+        picked, granted = user / "Desk" / "notes", documents / "notes"
+    else:
+        name = unicodedata.normalize("NFD", "notes é")
+        picked = granted = documents / name
+    _folder(granted)
+    saved = save_library_folder(
+        db_uri=store.db_uri, owner_user_id=OWNER, project_id=UUID(store.project_id), picked=str(picked),
+    )
+    assert saved.folder == str(granted)
+    assert launch_extra_folders(db_uri=store.db_uri, project_id=store.project_id) == [str(granted)]
+
+
 def test_the_instructions_name_the_projects_library_folder_apart():
     """The Library folder gets a paragraph of its own only when the launch granted it."""
     text = extra_folders_instruction(folders=["/work/shared", "/notes"], library_folder="/notes")
@@ -572,9 +615,14 @@ async def test_the_projects_own_library_folder_is_an_extra_folder_save_and_the_g
 
 async def test_the_go_and_a_relaunch_grant_the_projects_own_library_folder(store, user, monkeypatch):
     """A Project whose own Location is its Library folder lists no extra folder, and its tabs still get the
-    folder on the go and on each relaunch."""
+    folder on the go and on each relaunch. Desktop main leaves out a folder that is the tab's own folder
+    (``extraFoldersBeside``), so a tab that runs in the Location gets no second grant of it."""
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
     notes = _folder(user / "notes")
+    with write_transaction(db_uri=store.db_uri) as session:
+        project = session.get(Project, UUID(store.project_id))
+        project.path = str(notes)
+        session.add(project)
     _library_folder_of(db_uri=store.db_uri, project_id=store.project_id, folder=notes)
     async with _client() as client:
         recorded_go(store, ask_id="next-build-library")
@@ -752,13 +800,15 @@ async def test_two_engine_agents_share_an_extra_folder_without_waiting_on_each_o
         assert filesystem[str(shared / ".git")] == "read"
 
 
+@pytest.mark.parametrize("name", ["notes", "Notes [2026]"])
 async def test_an_engine_agent_writes_the_projects_own_library_folder_with_its_git_read_only(
-    api, body, local_engine, factory_home, user,
+    api, body, local_engine, factory_home, user, name,
 ):
     """A Build's Codex engine gets the Project's own Library folder beside its worktrees, named in its instructions
-    as the Library, with the folder's ``.claude`` and ``.git`` read only, as for an extra folder."""
+    as the Library, with the folder's ``.claude`` and ``.git`` read only, as for an extra folder. A folder whose
+    path the engine can't take is left out, and the agent still starts."""
     service, engine = local_engine
-    notes = _folder(user / "notes")
+    notes = _folder(user / name)
     _library_folder_of(db_uri=factory_home.db_uri, project_id=body["project_id"], folder=notes)
     session_id = str(uuid4())
     async with api as client:
@@ -770,6 +820,10 @@ async def test_an_engine_agent_writes_the_projects_own_library_folder_with_its_g
         assert go.status_code == 200, go.text
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
     [config] = [config for config in engine.configs if config.session_id == task.id]
+    if name != "notes":
+        assert config.extra_folders == () and str(notes) not in config.additional_dirs
+        assert "The Project keeps its Library in this folder." not in config.developer_instructions
+        return
     assert config.extra_folders == (str(notes),) and config.additional_dirs[-1] == str(notes)
     assert "The Project keeps its Library in this folder." in config.developer_instructions
     assert f'- "{notes}"' in config.developer_instructions
