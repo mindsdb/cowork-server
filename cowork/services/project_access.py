@@ -407,6 +407,9 @@ class ProjectRoleRefused(PermissionError):
 
 
 VIEWER_RUN_REFUSAL = "You can view this project but not run tasks in it. Ask its owner to make you an editor."
+VIEWER_SCHEDULE_REFUSAL = (
+    "You can view this project but not schedule tasks in it. Ask its owner to make you an editor."
+)
 VIEWER_WRITE_REFUSAL = "You can view this project but not change its files. Ask its owner to make you an editor."
 
 

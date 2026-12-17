@@ -144,6 +144,8 @@ def _create_schedule(scoped: ScopedSession, *, body: ScheduleCreateRequest, excl
     except ValueError as e:
         # e.g. a project_id that isn't visible in this scope
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     return _serialize(schedule, scoped)
 
 
@@ -187,6 +189,8 @@ def _update_schedule(scoped: ScopedSession, *, schedule_id: UUID, changes: dict)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     return _serialize(schedule, scoped)
 
 
@@ -215,6 +219,8 @@ def resume_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
 
 @router.post("/{schedule_id}/run-now", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require(WindowProof))])

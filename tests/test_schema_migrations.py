@@ -1858,6 +1858,19 @@ def test_share_roles_backfill_what_each_could_do_before_and_go_on_downgrade(tmp_
             {"id": "a" * 32, "project": project, "org": _ORG, "owner": _ALICE,
              "teams": json.dumps([team]), "users": json.dumps([person])},
         )
+        # A person's own General: private, shared with nobody.
+        own = uuid.UUID(int=21).hex
+        connection.execute(
+            text("INSERT INTO projects (id, name, path, is_active) VALUES (:id, '_general-x', '', 0)"), {"id": own},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO project_access (id, project_id, org_id, owner_user_id, org_allowed, allowed_team_ids,"
+                " allowed_user_ids, shared_notice, is_default) VALUES (:id, :project, :org, :owner, 0, '[]', '[]',"
+                " 0, 1)"
+            ),
+            {"id": "d" * 32, "project": own, "org": _ORG, "owner": _ALICE},
+        )
         skill = text(
             "INSERT INTO skill_access (id, org_id, skill_slug, org_allowed, always_on, allowed_team_ids,"
             " allowed_user_ids) VALUES (:id, :org, :slug, :everyone, 0, :teams, :users)"
@@ -1876,7 +1889,10 @@ def test_share_roles_backfill_what_each_could_do_before_and_go_on_downgrade(tmp_
             ).one()
         return row[0], json.loads(row[1]), json.loads(row[2])
 
-    assert roles("project_access") == ("editor", {team: "editor"}, {person: "editor"})
+    assert roles("project_access", "is_default = 0") == ("editor", {team: "editor"}, {person: "editor"})
+    # Nobody but its owner gets a role on a person's own General: it names no
+    # one, and everyone's role applies only with org_allowed, which it never has.
+    assert roles("project_access", "is_default = 1") == ("editor", {}, {})
     assert roles("skill_access", "skill_slug = 'team-skill'") == ("viewer", {team: "editor"}, {person: "viewer"})
     assert roles("skill_access", "skill_slug = 'org-skill'") == ("viewer", {team: "viewer"}, {})
 

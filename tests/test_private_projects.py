@@ -1386,3 +1386,58 @@ def test_a_role_is_the_best_one_the_person_holds_and_fails_closed():
     assert viewer(CAROL, standing_project_ids=frozenset({pid})).role(standing) is ShareRole.VIEWER
     # Not shared with them at all: no role.
     assert viewer(DAVE, ()).role(standing) is None
+
+
+def test_a_viewer_schedules_no_task_in_the_project(client, org):
+    """ENG-5283: a schedule runs tasks in its project, so creating one,
+    editing one and turning one back on take its owner or an editor. Pausing
+    stays the schedule's owner's, and moving it to a project they edit is
+    allowed."""
+    from cowork.services.project_access import VIEWER_SCHEDULE_REFUSAL
+
+    pid, _name = _bob_views_carol_edits(client, org)
+    body = {"title": "daily", "prompt": "do it", "cadence": "daily", "nextRunAt": "2027-01-01T00:00:00Z",
+            "projectId": pid}
+
+    refused = client.post("/api/v1/schedules/", json=body, headers=_h(org, BOB))
+    assert (refused.status_code, refused.json()) == (403, {"detail": VIEWER_SCHEDULE_REFUSAL})
+    made = client.post("/api/v1/schedules/", json=body, headers=_h(org, CAROL))
+    assert made.status_code == 201, made.text
+    sid = made.json()["id"]
+    assert client.post(f"/api/v1/schedules/{sid}/pause", headers=_h(org, CAROL)).status_code == 200
+
+    # Carol now only views the project.
+    _share_row(org, pid, ALICE, users=[BOB, CAROL], roles={f"user:{BOB}": "viewer", f"user:{CAROL}": "viewer"})
+    for method, url, payload in (
+        ("patch", f"/api/v1/schedules/{sid}", {"title": "renamed"}),
+        ("put", f"/api/v1/schedules/{sid}", {"enabled": True}),
+        ("post", f"/api/v1/schedules/{sid}/resume", None),
+    ):
+        answer = getattr(client, method)(url, json=payload, headers=_h(org, CAROL)) if payload is not None \
+            else getattr(client, method)(url, headers=_h(org, CAROL))
+        assert (answer.status_code, answer.json()) == (403, {"detail": VIEWER_SCHEDULE_REFUSAL}), url
+    assert client.post(f"/api/v1/schedules/{sid}/pause", headers=_h(org, CAROL)).status_code == 200
+
+    own = _create(client, org, CAROL)["id"]
+    moved = client.patch(f"/api/v1/schedules/{sid}", json={"projectId": own}, headers=_h(org, CAROL))
+    assert moved.status_code == 200, moved.text
+
+
+def test_a_persons_own_general_gives_nobody_else_a_role(client, org):
+    """A person's own General is private and can't be shared: its owner is
+    its only member, whatever its row's role columns hold."""
+    from cowork.services.project_access import ProjectViewer, audience_for
+
+    own = next(p for p in _listed(client, org, ALICE) if p["is_default"])
+    assert (own["access"]["role"], own["access"]["roles"]) == ("owner", {})
+    refused = client.put(
+        f"/api/v1/projects/{own['id']}/sharing", json={"orgAllowed": True, "roles": {"org": "editor"}},
+        headers=_h(org, ALICE),
+    )
+    assert refused.status_code == 403, refused.text
+    with Session(_engine()) as raw:
+        project = raw.get(Project, UUID(own["id"]))
+        row = raw.exec(select(ProjectAccess).where(ProjectAccess.project_id == project.id)).one()
+        audience = audience_for(project, row)
+    assert row.is_default and audience.roles == ()
+    assert ProjectViewer(user_id=BOB, org_id=org).role(audience) is None
