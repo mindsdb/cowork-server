@@ -110,6 +110,10 @@ The desktop reads `auto_start_hold` on open next-agent asks in `GET /api/v1/fact
 
 Settings opens the kind in the item's project unless `auto_start_hold_personal_row` is true. A hand-off saves the personal target when it skips an unusable project override, so later edits to that override leave the link pointing to the row that supplied the pick. For openings saved before the target was recorded, the snapshot checks the available rows. The window uses `auto` to decide which answer to send. The launch route rechecks eligibility when the window submits an automatic start.
 
+
+### Send back starts the new attempt
+
+A Send back on a sign-off is the person's go for the agent's new attempt, in Manual and Auto alike. Its next-agent ask opens from the window, carries the note, and sets `handoff.sent_back`. With `starts`, the ask opened on the harness, launch mode, model, effort and Ultracode the sent-back attempt launched on, with the prefill source `sent_back_attempt`, and the desktop starts it at once through the same checks a card's Start reads, with `by_send_back: true` on the Start. The sidecar takes that Start only while the mark reads `starts`, on the pick and start line the ask opened on and never through a coordinator proposal's card, and refuses anything else with 409 `go_changed`. The go records as the person's click, so the launch's `started_by` is `user`. With `waits`, the ask waits on the person's Start: the attempt's picks can't start now, so the ask opened on the kind's picks, or the ask opened again after a failed launch or a change of kind. The ask's New line is `ask.next_agent_sent_back`, which names the agent that revises.
 ## Factory Library
 
 At hand-off, the project's current coordinator can read the agent's findings page with `library_read`. The read returns the report's text and version, including open questions the agent left out of its hand-off summary. [Factory session tools](FACTORY.md#cowork-tools-for-factory-agents)
