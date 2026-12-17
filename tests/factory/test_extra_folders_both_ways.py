@@ -80,7 +80,7 @@ def _with_repository_facts(launch: EngineLaunch) -> EngineLaunch:
 def _with_head_note_append(launch: EngineLaunch) -> EngineLaunch:
     """Add the note append instruction and the shared safety rules to both copies of the launch instructions."""
     def updated(text: str) -> str:
-        return with_default_factory_instructions(with_head_note_append(text, agent=launch.agent))
+        return with_default_factory_instructions(with_head_note_append(text, agent=launch.agent), agent=launch.agent)
 
     return launch.model_copy(update={
         "developer_instructions": updated(launch.developer_instructions),

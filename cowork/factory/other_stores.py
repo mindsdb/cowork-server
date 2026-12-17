@@ -42,7 +42,13 @@ from cowork.coding.project_models import ProjectResource
 from cowork.common.paths import cowork_home, shared_cowork_home
 from cowork.db.session import sqlite_database_file
 from cowork.factory.backup import read_only_uri
-from cowork.factory.contract import ACCOUNTS_FOLDER, ORGS_FOLDER, QUARANTINE_PREFIX, STORE_DATABASE
+from cowork.factory.contract import (
+    ACCOUNTS_FOLDER,
+    ORGS_FOLDER,
+    QUARANTINE_PREFIX,
+    STORE_DATABASE,
+    LibraryFolderClashKind,
+)
 from cowork.factory.environment import process_quarantine_bucket
 from cowork.factory.models import (
     FactoryHostedTab,
@@ -51,7 +57,7 @@ from cowork.factory.models import (
     MemoryFolderRow,
 )
 from cowork.factory.store_folders import store_folders
-from cowork.factory.work_item_repositories import in_place_folder
+from cowork.factory.work_item_repositories import in_place_folder, in_place_kind
 from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository
 from cowork.services.projects import display_label
@@ -70,6 +76,10 @@ class ProjectFolder(NamedTuple):
 
     folder: Path
     project_name: str
+    #: What kind of folder it is, which a Save's overlap refusal names (``LibraryFolderClashKind``).
+    kind: LibraryFolderClashKind
+    #: The project's id in the served store; None for another store's project, whose id means nothing here.
+    project_id: UUID | None
 
 
 @dataclass
@@ -231,8 +241,13 @@ def _namer(rows: list[sa.Row[Any]]) -> Callable[[UUID], str]:
     return lambda project_id: names.get(project_id, OTHER_STORE_PROJECT)
 
 
-def _named(rows: list[sa.Row[Any]], *, name: Callable[[UUID], str]) -> list[ProjectFolder]:
-    return [ProjectFolder(folder=Path(folder), project_name=name(project_id)) for project_id, folder in rows]
+def _named(
+    rows: list[sa.Row[Any]], *, name: Callable[[UUID], str], kind: LibraryFolderClashKind,
+) -> list[ProjectFolder]:
+    return [
+        ProjectFolder(folder=Path(folder), project_name=name(project_id), kind=kind, project_id=None)
+        for project_id, folder in rows
+    ]
 
 
 #: The queries ``_library_folders`` reads its rows from.
@@ -240,7 +255,7 @@ _LIBRARY_QUERIES = (_NAMES, _LIBRARY)
 
 
 def _library_folders(rows: _Rows) -> list[ProjectFolder]:
-    return _named(rows[_LIBRARY], name=_namer(rows[_NAMES]))
+    return _named(rows[_LIBRARY], name=_namer(rows[_NAMES]), kind="library")
 
 
 def other_stores_library_folders(*, db_uri: str) -> list[ProjectFolder]:
@@ -255,20 +270,24 @@ _SAVE_QUERIES = (_NAMES, _LIBRARY, _MEMORY, _PROFILES, _PROJECT_PATHS, _RESOURCE
 
 def _save_folders(rows: _Rows) -> OtherStoresFolders:
     name = _namer(rows[_NAMES])
+    resources = [(project_id, _RESOURCE.validate_python(stored)) for project_id, stored in rows[_RESOURCES]]
     in_place = [
-        (project_id, folder) for project_id, resource in rows[_RESOURCES]
-        if (folder := in_place_folder(resource=_RESOURCE.validate_python(resource))) is not None
+        (project_id, folder, in_place_kind(resource=resource)) for project_id, resource in resources
+        if (folder := in_place_folder(resource=resource)) is not None
     ]
     return OtherStoresFolders(
         memory_folders=[Path(path) for (path,) in rows[_MEMORY]],
         claude_profiles=[Path(profile) for (profile,) in rows[_PROFILES]],
-        library_folders=_named(rows[_LIBRARY], name=name),
+        library_folders=_named(rows[_LIBRARY], name=name, kind="library"),
         project_folders=[
-            *_named(rows[_PROJECT_PATHS], name=name),
-            *(ProjectFolder(folder=Path(folder), project_name=name(project_id)) for project_id, folder in in_place),
+            *_named(rows[_PROJECT_PATHS], name=name, kind="location"),
+            *(
+                ProjectFolder(folder=Path(folder), project_name=name(project_id), kind=kind, project_id=None)
+                for project_id, folder, kind in in_place
+            ),
         ],
         extra_folders=[
-            ProjectFolder(folder=Path(folder), project_name=name(project_id))
+            ProjectFolder(folder=Path(folder), project_name=name(project_id), kind="extra", project_id=None)
             for project_id, folders in rows[_EXTRA] for folder in folders
         ],
     )

@@ -181,7 +181,8 @@ def _base(case: StandardsCase) -> list[StandardsLaunch]:
                 for launch in BASE.launches if launch.case == case]
     # The runtime's engine instructions carry the rules. Its go still returns empty memory_md.
     field = "engine_instructions" if case.harness == "codex_engine" else "memory_md"
-    return [launch.model_copy(update={field: with_default_factory_instructions(getattr(launch, field))}) for launch in launches]
+    return [launch.model_copy(update={field: with_default_factory_instructions(getattr(launch, field), agent=case.flow_agent)})
+            for launch in launches]
 
 
 async def _run(
