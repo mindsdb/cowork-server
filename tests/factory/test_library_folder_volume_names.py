@@ -743,16 +743,30 @@ def _desk(place: Path, db_uri: str) -> SimpleNamespace:
     return SimpleNamespace(place=place, shelf=shelf, desk=desk)
 
 
+#: The refusal of a pick over another project's Library folder ``team``, or its folder ``work``: the error, the
+#: project, the clashing folder under the test's folder, and that folder's kind.
+IN_USE = ("library_folder_in_use", "team", "shelf/team", "library")
+PROJECT_FOLDER = ("library_folder_project_folder", "work", "desk/work", "location")
+
+
+def _clash(place: Path, refusal: tuple[str, str, str, str]) -> dict:
+    """The 409 detail for ``refusal``, which names the clashing folder as the volume opens it."""
+    code, project_name, folder, kind = refusal
+    return {
+        "error": code, "project_name": project_name, "folder": os.path.realpath(place / folder),
+        "folder_kind": kind, "this_project": False,
+    }
+
+
 @pytest.mark.parametrize(("picked", "detail"), [
     pytest.param("shelf/Team", None, id="the-library-folders-name-in-another-case"),
     pytest.param("shelf/Team/sub", None, id="inside-the-library-folders-name-in-another-case"),
     pytest.param("SHELF", None, id="its-parents-name-in-another-case"),
     pytest.param("desk/Work", None, id="the-project-folders-name-in-another-case"),
-    pytest.param("shelf/team", {"error": "library_folder_in_use", "project_name": "team"}, id="the-library-folder"),
-    pytest.param("shelf/team/sub", {"error": "library_folder_in_use", "project_name": "team"}, id="inside-it"),
-    pytest.param("shelf", {"error": "library_folder_in_use", "project_name": "team"}, id="holding-it"),
-    pytest.param("desk/work/docs", {"error": "library_folder_project_folder", "project_name": "work"},
-                 id="inside-the-project-folder"),
+    pytest.param("shelf/team", IN_USE, id="the-library-folder"),
+    pytest.param("shelf/team/sub", IN_USE, id="inside-it"),
+    pytest.param("shelf", IN_USE, id="holding-it"),
+    pytest.param("desk/work/docs", PROJECT_FOLDER, id="inside-the-project-folder"),
 ])
 def test_a_save_refuses_only_a_folder_that_is_holds_or_sits_inside_another_where_the_volume_tells_case_apart(
     folder_api, factory_home, factory_work_item_project, case_sensitive, picked, detail,
@@ -767,7 +781,7 @@ def test_a_save_refuses_only_a_folder_that_is_holds_or_sits_inside_another_where
         assert response.status_code == 200, response.text
         assert response.json()["folder"] == str(Path(os.path.realpath(desk.place)) / picked)
     else:
-        assert (response.status_code, response.json()) == (409, {"detail": detail})
+        assert (response.status_code, response.json()) == (409, {"detail": _clash(desk.place, detail)})
 
 
 @pytest.mark.parametrize(("picked", "refused"), [
@@ -850,7 +864,7 @@ def test_another_spelling_of_a_folder_is_that_folder_where_the_volume_folds_case
     for picked in (shelf / "TEAM", shelf / "Team" / "SUB", tmp_path / "SHELF"):
         response = _save(folder_api, project_id=factory_work_item_project, folder=picked)
         assert (response.status_code, response.json()) == (
-            409, {"detail": {"error": "library_folder_in_use", "project_name": "team"}},
+            409, {"detail": _clash(tmp_path, IN_USE)},
         ), picked
     assert real_folders_overlap(left=real_folder(folder=shelf / "TEAM"), right=real_folder(folder=shelf / "team" / "sub"))
 
@@ -907,13 +921,11 @@ def test_another_path_to_a_folder_is_that_folder_and_holds_what_it_holds_whateve
 
 
 @pytest.mark.parametrize(("picked", "detail"), [
-    pytest.param("shelf/team", {"error": "library_folder_in_use", "project_name": "team"}, id="the-library-folder"),
-    pytest.param("shelf/team/sub", {"error": "library_folder_in_use", "project_name": "team"}, id="inside-it"),
-    pytest.param("shelf", {"error": "library_folder_in_use", "project_name": "team"}, id="holding-it"),
-    pytest.param("desk/work/docs", {"error": "library_folder_project_folder", "project_name": "work"},
-                 id="inside-the-project-folder"),
-    pytest.param("desk", {"error": "library_folder_project_folder", "project_name": "work"},
-                 id="holding-the-project-folder"),
+    pytest.param("shelf/team", IN_USE, id="the-library-folder"),
+    pytest.param("shelf/team/sub", IN_USE, id="inside-it"),
+    pytest.param("shelf", IN_USE, id="holding-it"),
+    pytest.param("desk/work/docs", PROJECT_FOLDER, id="inside-the-project-folder"),
+    pytest.param("desk", PROJECT_FOLDER, id="holding-the-project-folder"),
 ])
 def test_a_save_refuses_the_data_volumes_path_to_a_folder_as_that_folder(
     folder_api, factory_home, factory_work_item_project, tmp_path, picked, detail,
@@ -931,7 +943,7 @@ def test_a_save_refuses_the_data_volumes_path_to_a_folder_as_that_folder(
 
     response = _save(folder_api, project_id=factory_work_item_project, folder=alias / picked)
 
-    assert (response.status_code, response.json()) == (409, {"detail": detail})
+    assert (response.status_code, response.json()) == (409, {"detail": _clash(tmp_path, detail)})
     assert overlaps_a_folder(folder=alias / picked, folders=[shelf / "team", desk / "work"])
 
 

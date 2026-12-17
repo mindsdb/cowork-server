@@ -537,7 +537,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
             frame = factory_frame(item=item, flow_agent=pick.flow_agent, harness="anton", skill_slug=graph.agent_skill,
                                 skill_available=graph.agent_skill in names,
                                 part_label=checked_proposal.part_label if checked_proposal else None)
-            shared = shared_context_instruction(session=db, project_id=item.project_id)
+            shared = shared_context_instruction(session=db, project_id=item.project_id, flow_agent=pick.flow_agent)
             line = launch_skills_instruction(line=row.go_start_line, role=graph.agent_skill, work_kind=item.work_kind,
                                              flow_agent=pick.flow_agent, harness="anton", available_names=names)
             # The agent runs in this sidecar with its own environment, as a Codex engine session does, so its go

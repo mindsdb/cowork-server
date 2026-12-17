@@ -115,7 +115,9 @@ def engine_memory_instructions(
             flow_agent = SessionLaunchingData.model_validate(launch.data).flow_agent
             frame = _engine_frame(session=session, launch=launch, flow_agent=flow_agent, task=task,
                                   coding_root=coding_root or desktop_coding_root())
-            shared = shared_context_instruction(session=session, project_id=launch.project_id)
+            shared = shared_context_instruction(
+                session=session, project_id=launch.project_id, flow_agent=flow_agent,
+            )
             standards = launch_standards(session=session)
             tiers = work_item_repository_tiers(
                 session=session, owner_user_id=launch.user_id, project_id=launch.project_id,

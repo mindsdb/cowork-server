@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Annotated, Literal, NamedTuple
 from uuid import UUID, uuid4
 
+from pathspec.patterns.gitignore.spec import _DIR_MARK, GitIgnoreSpecPattern
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
@@ -38,6 +39,7 @@ from sqlmodel import Session, col, select
 from cowork.coding.engines.codex_config import within
 from cowork.common.paths import (
     O_NOFOLLOW,
+    O_NONBLOCK,
     PinnedDir,
     dir_exists,
     dir_lstat,
@@ -46,6 +48,7 @@ from cowork.common.paths import (
     dir_unlink,
     dir_unlink_staged_links,
     open_pinned_child,
+    read_bounded,
     staged_copies,
 )
 from cowork.common.private_stores import app_data_roots
@@ -56,6 +59,7 @@ from cowork.factory.contract import (
     LIBRARY_FOLDER_FILE_LIMIT,
     LIBRARY_FOLDER_WALK_ENTRY_LIMIT,
     LIBRARY_MAX_TITLE_CHARS,
+    LibraryFolderClashKind,
     LibraryFolderLimit,
     LibraryFolderRefusal,
 )
@@ -93,19 +97,24 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.library_watcher import refresh_watch_targets
 from cowork.factory.models import (
+    AskRow,
     FactoryHostedTab,
     FactoryProjectExtraFolders,
     FactoryProjectLibraryFolder,
     LibraryPageRow,
+    LibraryThreadRow,
+    LibraryTrayNoteRow,
+    LibraryTraySendRow,
     LibraryUnlistedFile,
     MemoryFolderRow,
+    PageVersionRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.other_stores import OtherStoresFolders, ProjectFolder, other_stores_folders
 from cowork.factory.project_extra_folders import claude_config_folders, other_user_config_folders
 from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
 from cowork.factory.watched_files import _check_parts, is_link
-from cowork.factory.work_item_repositories import in_place_folder
+from cowork.factory.work_item_repositories import in_place_folder, in_place_kind
 from cowork.factory.worktree_folder_settings import all_worktree_roots
 from cowork.factory.worktree_roots import FACTORY_FOLDER
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
@@ -154,6 +163,25 @@ _WORKTREES_FOLDER_KEY = path_key(path=FACTORY_FOLDER)
 #: drive that Windows also uses, mounted on a Mac or a Linux machine, can be a
 #: Library folder.
 _WINDOWS_VOLUME_FOLDER_KEYS = frozenset(path_key(path=name) for name in ("$RECYCLE.BIN", "System Volume Information"))
+#: The files whose patterns name what a walk leaves out, in the Library folder
+#: and in each folder below it, in git's ``.gitignore`` syntax. A walk reads
+#: both of one folder as one list in this order, so a ``.coworkignore``
+#: pattern overrides a ``.gitignore`` pattern there.
+IGNORE_FILE_NAMES = (".gitignore", ".coworkignore")
+#: The most bytes a walk reads of one ignore file. A larger one counts as empty.
+_IGNORE_FILE_MAX_BYTES = 1024 * 1024
+#: The most wildcards one ignore pattern may hold: each ``*`` in a part, and
+#: a ``**`` part as one (``_wildcards``). pathspec compiles a pattern to a
+#: regular expression that backtracks, so a match of a long name takes time
+#: that grows as a power of this count, and a pattern with more is left out.
+#: Three keeps a match of a 255-character name within milliseconds and still
+#: takes a line such as ``**/build/**/*.o``.
+_IGNORE_PATTERN_MAX_WILDCARDS = 3
+#: What reading an ignore file answers when the file names nothing the walk
+#: can take: none there, a link the open refuses, or one the sidecar may not
+#: read (``_DENIED_ERRNOS``). Any other error, such as EMFILE or EIO, is not
+#: an empty file, and the walk counts the folder as one it couldn't read.
+_IGNORE_FILE_EMPTY_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM})
 
 
 # --- The answers and the refusals -------------------------------------------
@@ -292,7 +320,9 @@ class ProjectLibraryFolderPlan(BaseModel):
     project_page_files: list[ProjectPageFileOffer]
 
 
-#: The refusals whose detail names, as ``project_name``, the project whose folder overlaps the picked one.
+#: The refusals whose detail names, as ``project_name``, the project whose folder overlaps the picked one; as
+#: ``folder``, that folder as stored; as ``folder_kind``, what kind of folder it is (``LibraryFolderClashKind``); and
+#: as ``this_project``, whether it is the saving project's own, in the served store.
 LibraryFolderProjectRefusal = Literal["library_folder_project_folder", "library_folder_in_use"]
 #: The refusals whose detail carries, as ``limit``, the limit the folder is over: ``LIBRARY_FOLDER_FILE_LIMIT`` for
 #: ``library_folder_too_large`` and ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` for ``library_folder_too_many_entries``.
@@ -321,6 +351,9 @@ class _Refused(BaseModel):
 class LibraryFolderProjectRefused(_Refused):
     error: LibraryFolderProjectRefusal
     project_name: str
+    folder: str
+    folder_kind: LibraryFolderClashKind
+    this_project: bool
 
 
 class LibraryFolderLimitRefused(_Refused):
@@ -337,7 +370,7 @@ class LibraryFolderPlainRefused(_Refused):
     error: LibraryFolderPlainRefusal
 
 
-#: A refused Save or listing, as a 409's ``detail``: its code, and the one extra that code carries, which desktop
+#: A refused Save or listing, as a 409's ``detail``: its code, and the extras that code carries, which desktop
 #: requires. Mirrored in cowork's src/shared/factory-contract.ts as a union keyed on ``error``.
 LibraryFolderRefused = Annotated[
     LibraryFolderProjectRefused | LibraryFolderLimitRefused | LibraryFolderPathRefused | LibraryFolderPlainRefused,
@@ -354,12 +387,16 @@ class LibraryFolderError(Exception):
     desktop can't read (``LibraryFolderRefused``)."""
 
     def __init__(
-        self, *, code: LibraryFolderRefusal, project_name: str | None = None, limit: int | None = None,
+        self, *, code: LibraryFolderRefusal, project_name: str | None = None, folder: str | None = None,
+        folder_kind: LibraryFolderClashKind | None = None, this_project: bool | None = None, limit: int | None = None,
         path: str | None = None,
     ) -> None:
         super().__init__(code)
         self.code = code
-        extras = {"project_name": project_name, "limit": limit, "path": path}
+        extras = {
+            "project_name": project_name, "folder": folder, "folder_kind": folder_kind, "this_project": this_project,
+            "limit": limit, "path": path,
+        }
         self.detail: LibraryFolderRefused = LIBRARY_FOLDER_REFUSED.validate_python(
             {"error": code, **{name: value for name, value in extras.items() if value is not None}},
         )
@@ -500,6 +537,12 @@ class FolderWalk:
     #: Folders on another volume than the Library folder's, which the walk
     #: leaves out (``_Walker._enters``).
     other_volume_folders: int = 0
+    #: The path of each Markdown file the folder's ignore files name, which
+    #: the walk neither counts nor lists (``_ignored``).
+    ignored_files: list[str] = field(default_factory=list)
+    #: The path of each folder the folder's ignore files name, which the walk
+    #: never enters, so nothing below it counts or lists.
+    ignored_folders: list[str] = field(default_factory=list)
     #: Whether a set stop ended the walk before it visited every entry.
     stopped: bool = False
 
@@ -615,8 +658,129 @@ def _managed_folder_id() -> _FolderId | None:
     return _FolderId(device=info.st_dev, inode=info.st_ino) if stat.S_ISDIR(info.st_mode) else None
 
 
+class _IgnoreLevel(NamedTuple):
+    """The patterns of one folder's ignore files (``IGNORE_FILE_NAMES``),
+    which match paths relative to that folder."""
+
+    #: How many folders below the Library folder the ignore files sit.
+    depth: int
+    #: The patterns in the order the files give them, each as pathspec
+    #: compiles it for ``GitIgnoreSpec``: ``include`` is False for a ``!``
+    #: pattern.
+    patterns: tuple[GitIgnoreSpecPattern, ...]
+
+
+def _wildcards(*, line: str) -> int:
+    """How many wildcards a pattern line holds, as pathspec compiles them:
+    a ``**`` part is one, and every other ``*`` is one each, since pathspec
+    compiles ``a**b`` to two. An escaped ``\\*`` counts too, which only
+    ever counts more."""
+    return sum(1 if part == "**" else part.count("*") for part in line.split("/"))
+
+
+def _ignore_patterns(*, lines: Iterable[str]) -> tuple[GitIgnoreSpecPattern, ...]:
+    """The patterns of ``lines``, one per line, without blank lines and
+    comments. A line git can't read as a pattern, such as a lone ``!`` or a
+    range from a higher character to a lower one such as ``[z-a]``, is left
+    out, as git leaves it out, and the other lines still count. A line with
+    more than ``_IGNORE_PATTERN_MAX_WILDCARDS`` wildcards is left out too.
+
+    A pattern that ends with ``/**/`` names every folder below the folder
+    before it, but pathspec also names that folder itself, so it is read as
+    the same pattern ending with ``/**/*/``, which names exactly the folders
+    below, as git does. Unescaped spaces at a line's end, which git drops,
+    don't hide that ending."""
+    patterns = []
+    for line in lines:
+        if _wildcards(line=line) > _IGNORE_PATTERN_MAX_WILDCARDS:
+            continue
+        trimmed = line.rstrip(" ")
+        if trimmed.endswith("/**/"):
+            line = f"{trimmed}*/"
+        try:
+            pattern = GitIgnoreSpecPattern(line)
+        except (ValueError, re.error):
+            continue
+        if pattern.include is not None:
+            patterns.append(pattern)
+    return tuple(patterns)
+
+
+def _ignore_lines(*, pinned: PinnedDir, name: str) -> list[str]:
+    """The lines of the ignore file ``name`` in ``pinned``, opened following
+    no link. A link, anything but a regular file, a file over
+    ``_IGNORE_FILE_MAX_BYTES``, and one the sidecar may not open or read
+    (``_IGNORE_FILE_EMPTY_ERRNOS``) count as empty, so the walk leaves
+    nothing out for them. Any other error raises, so a passing failure such
+    as EMFILE never lists what the file names. A UTF-8 byte order mark at
+    the start is dropped, as git drops it."""
+    try:
+        # On Windows the open follows a link, so the lstat refuses one there.
+        if not stat.S_ISREG(dir_lstat(pinned, name).st_mode):
+            return []
+        fd = dir_open(pinned, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _IGNORE_FILE_MAX_BYTES:
+                return []
+            body = b"".join(read_bounded(fd, info.st_size))
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        if error.errno not in _IGNORE_FILE_EMPTY_ERRNOS:
+            raise
+        logger.debug(
+            "Read an unreadable ignore file in a Library folder as empty",
+            extra={"error_class": type(error).__name__},
+        )
+        return []
+    return body.decode("utf-8-sig", errors="replace").splitlines()
+
+
+def _names_itself(*, pattern: GitIgnoreSpecPattern, path: str, folder: bool) -> bool:
+    """Whether ``pattern`` names the entry at ``path`` itself, as git reads
+    it, and not only a folder above it. pathspec compiles a pattern to match
+    a whole path, so a match also counts each path below a folder the
+    pattern names, and marks where that folder ends with the ``_DIR_MARK``
+    group. A folder's path is matched with a ``/`` after it, so a pattern
+    that ends with ``/`` names only a folder: the pattern names the folder
+    when that mark is the folder's own ``/``. A match with no mark names the
+    entry, as ``docs/**`` names everything below ``docs``, unless it ends on
+    the folder's own ``/``, as ``docs/**`` matches ``docs/``, which git
+    never reads as ``docs`` itself. The search goes on past a mark on an
+    earlier ``/``, for ``**/``, which names every folder."""
+    subject = f"{path}/" if folder else path
+    match = pattern.regex.search(subject)
+    while match is not None:
+        if match.groupdict().get(_DIR_MARK) is None:
+            return not (folder and match.end() == len(subject))
+        if folder and match.end() == len(subject):
+            return True
+        match = pattern.regex.search(subject, match.start() + 1)
+    return False
+
+
+def _ignored(*, levels: tuple[_IgnoreLevel, ...], parts: tuple[str, ...], name: str, folder: bool) -> bool:
+    """Whether the ignore files of ``levels``, those of each folder from the
+    Library folder down to the one at ``parts``, name the entry ``name``
+    there, by git's rules: the deepest folder whose patterns name the entry
+    decides, and among one folder's patterns the last one that names it
+    does, so a ``!`` pattern brings the entry back (``_names_itself``). A
+    file below a folder the patterns name can't come back, since the walk
+    never enters that folder."""
+    for level in reversed(levels):
+        relative = "/".join((*parts[level.depth:], name))
+        for pattern in reversed(level.patterns):
+            if _names_itself(pattern=pattern, path=relative, folder=folder):
+                return bool(pattern.include)
+    return False
+
+
 class _Walker:
-    """One walk of a Library folder, which follows no link and opens no file."""
+    """One walk of a Library folder, which follows no link and opens no
+    file but the ignore files (``IGNORE_FILE_NAMES``)."""
 
     def __init__(
         self, *, folder: Path, device: int, managed: _FolderId | None, stop: threading.Event | None,
@@ -652,13 +816,21 @@ class _Walker:
             return False
         return self.managed is None or _FolderId(device=info.st_dev, inode=info.st_ino) != self.managed
 
-    def walk(self, *, pinned: PinnedDir, parts: tuple[str, ...]) -> None:
+    def walk(self, *, pinned: PinnedDir, parts: tuple[str, ...], levels: tuple[_IgnoreLevel, ...] = ()) -> None:
         folders: list[str] = []
         try:
+            # An ignore file the walk can't read for a reason other than
+            # ``_IGNORE_FILE_EMPTY_ERRNOS`` keeps its folder out, as an
+            # unreadable folder is, rather than listing what it names.
+            patterns = _ignore_patterns(
+                lines=[line for name in IGNORE_FILE_NAMES for line in _ignore_lines(pinned=pinned, name=name)],
+            )
+            if patterns:
+                levels = (*levels, _IgnoreLevel(depth=len(parts), patterns=patterns))
             with dir_scandir(pinned) as scan:
                 for entry in scan:
                     try:
-                        go_on = self._visit(pinned=pinned, entry=entry, parts=parts, folders=folders)
+                        go_on = self._visit(pinned=pinned, entry=entry, parts=parts, levels=levels, folders=folders)
                     except OSError:
                         # An entry gone since the scan listed it.
                         continue
@@ -681,17 +853,20 @@ class _Walker:
                 self.found.unread_folders += 1
                 continue
             try:
-                self.walk(pinned=child, parts=(*parts, name))
+                self.walk(pinned=child, parts=(*parts, name), levels=levels)
             finally:
                 child.close()
             if self.found.over_limit is not None or self.found.stopped:
                 return
 
     def _visit(
-        self, *, pinned: PinnedDir, entry: os.DirEntry[str], parts: tuple[str, ...], folders: list[str],
+        self, *, pinned: PinnedDir, entry: os.DirEntry[str], parts: tuple[str, ...],
+        levels: tuple[_IgnoreLevel, ...], folders: list[str],
     ) -> bool:
         """Count one entry, and keep a folder to enter or a Markdown file to
-        list. False once the walk is over a limit or a set stop ends it."""
+        list, unless the ignore files of ``levels`` name it (``_ignored``),
+        which the walk records. False once the walk is over a limit or a set
+        stop ends it."""
         found = self.found
         if self._stopped():
             return False
@@ -701,18 +876,24 @@ class _Walker:
         name = entry.name
         if name.startswith(".") or entry.is_symlink() or entry.is_junction():
             return True
+        path = "/".join((*parts, name))
         if entry.is_dir(follow_symlinks=False):
             # A file below this folder needs one part more.
-            if (not walk_skips_folder(name=name) and len(parts) + 2 <= MAX_PATH_PARTS and _listable_name(name=name)
-                    and self._enters(pinned=pinned, name=name)):
+            if walk_skips_folder(name=name) or len(parts) + 2 > MAX_PATH_PARTS or not _listable_name(name=name):
+                return True
+            if _ignored(levels=levels, parts=parts, name=name, folder=True):
+                found.ignored_folders.append(path)
+            elif self._enters(pinned=pinned, name=name):
                 folders.append(name)
             return True
         if not name.lower().endswith(".md") or not entry.is_file(follow_symlinks=False):
             return True
+        if _ignored(levels=levels, parts=parts, name=name, folder=False):
+            found.ignored_files.append(path)
+            return True
         found.markdown_files += 1
         if found.markdown_files > LIBRARY_FOLDER_FILE_LIMIT:
             return False
-        path = "/".join((*parts, name))
         found.keys.add(path_key(path=path))
         if not _listable_name(name=name):
             found.unlisted_files += 1
@@ -729,7 +910,7 @@ class _Walker:
 
 def walk_library_folder(*, folder: Path, stop: threading.Event | None = None) -> FolderWalk:
     """Every Markdown file in ``folder`` that a page may hold, without
-    opening one.
+    opening one but the folder's ignore files.
 
     The walk opens ``folder`` and each folder below it following no link
     (``_page_folder``), and skips every link and junction, file or folder,
@@ -742,7 +923,16 @@ def walk_library_folder(*, folder: Path, stop: threading.Event | None = None) ->
     (``COWORK_MANAGED_DIR``) wherever it meets it, as its volume tells it
     apart (``_managed_folder_id``), every file whose name doesn't end with
     ``.md`` in any case, and every path ``folder_page_location`` refuses.
-    Each file's date is its modification time (``_file_time``). A Save
+    It also leaves out each Markdown file and folder that the
+    ``.gitignore`` and ``.coworkignore`` files of ``folder`` and of the
+    folders below it name, by git's rules (``_ignored``), and records each
+    one's path (``FolderWalk.ignored_files`` and
+    ``FolderWalk.ignored_folders``). It reads each folder's ignore files
+    before it lists that folder, following no link, and never enters a
+    folder they name. It reads no ``.git/info/exclude``, no global excludes
+    file and no git setting, and runs no git, so its patterns match names
+    in the case they have, whatever ``core.ignorecase`` says. Each file's
+    date is its modification time (``_file_time``). A Save
     refuses a folder that is, sits
     inside or holds the managed folder, but ``COWORK_MANAGED_DIR`` can name a
     folder inside a saved one later. From then on the walk keeps that folder
@@ -758,9 +948,10 @@ def walk_library_folder(*, folder: Path, stop: threading.Event | None = None) ->
     (``memory/rules.md``, ``memory/lessons.md`` and
     ``skills/<name>/SKILL.md``); ``write_page`` refuses every other with
     ``not_your_page``. The walk counts each Markdown file it doesn't skip
-    as a link or a hidden name, those under a name a page can't hold
-    included, and stops once it has counted ``LIBRARY_FOLDER_FILE_LIMIT`` + 1
-    or visited more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries
+    as a link, a hidden name or a name the ignore files give, those under a
+    name a page can't hold included, and stops once it has counted
+    ``LIBRARY_FOLDER_FILE_LIMIT`` + 1 or visited more than
+    ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries
     (``FolderWalk.over_limit``). It counts a Markdown file under a name a
     page can't hold, or whose modification time it can't read, as
     ``unlisted_files``. A set ``stop`` ends the walk at its next entry or
@@ -770,8 +961,9 @@ def walk_library_folder(*, folder: Path, stop: threading.Event | None = None) ->
     folder isn't there or isn't a folder, ``library_folder_link`` when it is
     a link, and ``library_folder_unreadable`` when the sidecar may not open
     or read it (``_folder_refusal``). Any other error opening or reading the
-    folder itself raises; a folder below it that can't be read is left out
-    and counted.
+    folder itself or its ignore files raises; a folder below it that can't
+    be read, or whose ignore files can't be read for a reason other than
+    ``_IGNORE_FILE_EMPTY_ERRNOS``, is left out and counted.
     """
     managed = _managed_folder_id()
     try:
@@ -1021,10 +1213,13 @@ def _in_place_folders(*, session: Session) -> list[ProjectFolder]:
     codes = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_projects_for(projects)
     folders = []
     for project, code in zip(projects, codes, strict=True):
-        listed = [folder for resource in code.resources if (folder := in_place_folder(resource=resource)) is not None]
+        listed: list[tuple[str, LibraryFolderClashKind]] = [
+            (folder, in_place_kind(resource=resource)) for resource in code.resources
+            if (folder := in_place_folder(resource=resource)) is not None
+        ]
         folders += [
-            ProjectFolder(folder=Path(folder), project_name=display_label(project))
-            for folder in (project.path, *listed)
+            ProjectFolder(folder=Path(folder), project_name=display_label(project), kind=kind, project_id=project.id)
+            for folder, kind in ((project.path, "location"), *listed)
         ]
     return folders
 
@@ -1044,7 +1239,10 @@ def _other_projects_extra_folders(*, session: Session, project_id: UUID) -> list
         select(FactoryProjectExtraFolders).where(col(FactoryProjectExtraFolders.project_id) != project_id)
     )
     return [
-        ProjectFolder(folder=Path(folder), project_name=_project_name(session=session, project_id=row.project_id))
+        ProjectFolder(
+            folder=Path(folder), project_name=_project_name(session=session, project_id=row.project_id), kind="extra",
+            project_id=row.project_id,
+        )
         for row in rows for folder in row.folders
     ]
 
@@ -1053,7 +1251,10 @@ def _library_folders(*, session: Session) -> list[ProjectFolder]:
     """Each project's own Library folder in this store, as saved, by project name."""
     rows = session.exec(select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder))
     return [
-        ProjectFolder(folder=Path(row.folder), project_name=_project_name(session=session, project_id=row.project_id))
+        ProjectFolder(
+            folder=Path(row.folder), project_name=_project_name(session=session, project_id=row.project_id),
+            kind="library", project_id=row.project_id,
+        )
         for row in rows
     ]
 
@@ -1104,6 +1305,12 @@ def _refuse_overlaps(
     window shows it (``other_stores.OTHER_STORE_PROJECT`` where that store
     holds no name).
 
+    Both refusals name the folder that clashed, as stored, and its kind
+    (``LibraryFolderClashKind``), and say whether it is this project's own,
+    which only a folder of this store's project can be: another store's
+    project ids mean nothing here, and another project's Library folder is
+    never this project's.
+
     Claude Code writes any Markdown file under its memory folder with no
     permission ask, and a listing adds each new file as a source page every
     agent in the project reads, so the two may never share a folder. A
@@ -1146,10 +1353,16 @@ def _refuse_overlaps(
     ]
     for each in agents_work:
         if real_folders_overlap(left=real, right=real_folder(folder=each.folder)):
-            raise LibraryFolderError(code="library_folder_project_folder", project_name=each.project_name)
+            raise LibraryFolderError(
+                code="library_folder_project_folder", project_name=each.project_name, folder=str(each.folder),
+                folder_kind=each.kind, this_project=each.project_id == project_id,
+            )
     for each in (*_library_folders(session=session), *others.library_folders):
         if real_folders_overlap(left=real, right=real_folder(folder=each.folder)):
-            raise LibraryFolderError(code="library_folder_in_use", project_name=each.project_name)
+            raise LibraryFolderError(
+                code="library_folder_in_use", project_name=each.project_name, folder=str(each.folder),
+                folder_kind=each.kind, this_project=False,
+            )
     profiles = session.exec(
         select(FactoryHostedTab.claude_config_dir).where(col(FactoryHostedTab.claude_config_dir).is_not(None))
     )
@@ -1890,6 +2103,108 @@ def _still_saved(*, session: Session, project_id: UUID, saved: _FolderRow) -> Fa
     return row
 
 
+def _ignored_page_ids(*, db_uri: str, project_id: UUID, walk: FolderWalk, names: NameFolding) -> list[str]:
+    """The id of each listed ``source`` page of the project, not archived,
+    whose path is a Markdown file the walk found the folder's ignore files
+    name, or sits below a folder they name (``FolderWalk.ignored_files`` and
+    ``FolderWalk.ignored_folders``). Paths compare by their keys under the
+    folder's rule (``names``), as a page's path does
+    (``LibraryPageRow.path_key``)."""
+    files = {names.key(path=path) for path in walk.ignored_files}
+    folders = {names.key(path=path) for path in walk.ignored_folders}
+    if not files and not folders:
+        return []
+    with read_transaction(db_uri=db_uri) as session:
+        rows = session.exec(select(LibraryPageRow.page_id, LibraryPageRow.path_key).where(
+            LibraryPageRow.project_id == str(project_id), LibraryPageRow.kind == "source",
+            LibraryPageRow.file_origin == "folder", col(LibraryPageRow.trashed_at).is_(None),
+        )).all()
+    ignored = []
+    for page_id, key in rows:
+        parts = key.split("/")
+        if key in files or any("/".join(parts[:depth]) in folders for depth in range(1, len(parts))):
+            ignored.append(page_id)
+    return ignored
+
+
+def _listed_only(*, session: Session, page_ids: list[str]) -> list[LibraryPageRow]:
+    """The pages among ``page_ids`` that hold nothing of Cowork's own, read
+    in the caller's write: a ``source`` page a listing made
+    (``made_by_a_listing``) that isn't archived, whose every version is an
+    outside writer's (``external``), the listing's version 1 and each
+    outside edit the watcher kept, with no save or restore by the person
+    and no agent's write, no writer, no work item, no reminder, no Docs
+    copy, no set-aside file, no tray note or highlight, no send, no
+    comment and no open ask, its own or one that lets an agent update it."""
+    pages = [page for page in session.exec(select(LibraryPageRow).where(
+        col(LibraryPageRow.page_id).in_(page_ids), LibraryPageRow.kind == "source",
+        LibraryPageRow.file_origin == "folder", col(LibraryPageRow.trashed_at).is_(None),
+        col(LibraryPageRow.writer_session_id).is_(None), col(LibraryPageRow.work_item_id).is_(None),
+        col(LibraryPageRow.remind_later).is_(None), col(LibraryPageRow.docs_artifact_id).is_(None),
+        col(LibraryPageRow.set_aside_root).is_(None), LibraryPageRow.open_asks == 0,
+    )).all() if made_by_a_listing(page=page)]
+    ids = [page.page_id for page in pages]
+    if not ids:
+        return []
+    kept = {
+        *session.exec(select(PageVersionRow.page_id).where(
+            col(PageVersionRow.page_id).in_(ids), col(PageVersionRow.actor)["kind"].as_string() != "external",
+        )),
+        *session.exec(select(LibraryTrayNoteRow.page_id).where(col(LibraryTrayNoteRow.page_id).in_(ids))),
+        *session.exec(select(LibraryTraySendRow.page_id).where(col(LibraryTraySendRow.page_id).in_(ids))),
+        *session.exec(select(LibraryThreadRow.page_id).where(col(LibraryThreadRow.page_id).in_(ids))),
+        *session.exec(select(AskRow.page_id).where(col(AskRow.page_id).in_(ids), AskRow.state == "open")),
+        *session.exec(select(AskRow.update_page_id).where(
+            col(AskRow.update_page_id).in_(ids), AskRow.state == "open",
+        )),
+    }
+    return [page for page in pages if page.page_id not in kept]
+
+
+def _remove_ignored_listed_pages(
+    *, db_uri: str, project_id: UUID, saved: _FolderRow, walk: FolderWalk, stop: threading.Event | None,
+) -> int:
+    """Delete each page a listing made from a file that the folder's ignore
+    files now name, while the page holds nothing of Cowork's own
+    (``_listed_only``), and answer how many went. Each goes by Delete's
+    own path for a page whose file is the person's (``delete_page``),
+    which leaves the file byte for byte, and records no unlisted file, so
+    a file that stops being ignored is a new file to the next listing. Any
+    other page stays: one the person or an agent saved, one with a note, a
+    send, a comment or an open ask, a project note (README, Context, State
+    or Log) and an archived page, which waits for the person's Restore or
+    Delete for good. The pages are read again in each write, a batch of at
+    most ``LISTING_BATCH_PAGES`` at a time, while the folder's row still
+    names the folder the walk walked (``_still_saved``). A page whose delete
+    fails is logged and stays. A set ``stop`` ends the deletes before the
+    next batch."""
+    from cowork.factory.library_purge import delete_page
+
+    removed = 0
+    for chunk in _chunks(_ignored_page_ids(db_uri=db_uri, project_id=project_id, walk=walk, names=saved.names),
+                         LISTING_BATCH_PAGES):
+        if stop is not None and stop.is_set():
+            break
+        with write_transaction(db_uri=db_uri) as session:
+            if _still_saved(session=session, project_id=project_id, saved=saved) is None:
+                break
+            for page in _listed_only(session=session, page_ids=chunk):
+                try:
+                    with session.begin_nested():
+                        delete_page(session=session, page=page, marked=None, record_unlisted=False)
+                except (OSError, PageLocationError) as error:
+                    logger.warning(
+                        "Could not remove a listed page whose file the Library folder's ignore files name",
+                        extra={
+                            "event": "factory_library_folder_ignored_page_kept", "page_id": page.page_id,
+                            "error_class": type(error).__name__,
+                        },
+                    )
+                    continue
+                removed += 1
+    return removed
+
+
 def list_library_folder(
     *, db_uri: str, project_id: UUID, owner_user_id: str, stop: threading.Event | None = None,
     walk: FolderWalk | None = None,
@@ -1914,8 +2229,14 @@ def list_library_folder(
     ``listed_at``. ``walk`` is a Save's own walk of the folder, which the
     listing takes instead of walking the folder again.
 
-    A set ``stop`` ends the walk at its next entry or folder, and the reads
-    before their next file. A listing whose walk it ends writes nothing,
+    Every listing whose walk ends, one over a limit too, then deletes each
+    page a listing made from a file that the folder's ignore files now
+    name, while nothing of Cowork's own is on it, and leaves the file where
+    it is (``_remove_ignored_listed_pages``). The watcher's targets are
+    refreshed after a listing that added or deleted a page.
+
+    A set ``stop`` ends the walk at its next entry or folder, the reads
+    before their next file, and the deletes before their next batch. A listing whose walk it ends writes nothing,
     since that walk can't tell whether the folder is over a limit. One it
     ends after the walk keeps each batch it wrote, writes no other, and
     leaves ``listed_at`` as it was, since files are left unlisted until the
@@ -1950,6 +2271,9 @@ def list_library_folder(
                 if row is None:
                     break
                 _list_batch(session=session, row=row, batch=batch, at=datetime.now(UTC), count=count)
+    removed = 0 if walk.stopped else _remove_ignored_listed_pages(
+        db_uri=db_uri, project_id=project_id, saved=saved, walk=walk, stop=stop,
+    )
     if not walk.stopped:
         at = datetime.now(UTC)
         with write_transaction(db_uri=db_uri) as session:
@@ -1973,9 +2297,11 @@ def list_library_folder(
             "markdown_files": walk.markdown_files, "unread_files": count.unread, "refused_files": count.refused,
             "taken_files": count.taken, "unread_folders": walk.unread_folders,
             "unlisted_walk_files": walk.unlisted_files, "other_volume_folders": walk.other_volume_folders,
+            "ignored_files": len(walk.ignored_files), "ignored_folders": len(walk.ignored_folders),
+            "removed_ignored_pages": removed,
         },
     )
-    if count.listed:
+    if count.listed or removed:
         refresh_watch_targets(db_uri=db_uri)
     if not walk.stopped:
         notifier_for(db_uri=db_uri).publish_state_change()

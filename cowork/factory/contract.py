@@ -241,16 +241,18 @@ LIBRARY_WATCH_ENTRY_LIMIT = 10_000
 
 #: Maximum Markdown files, at any depth, in a project's own Library folder. A
 #: folder that holds more is refused at Save, and a listing that finds more
-#: lists no new file. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something else: the
-#: direct entries of each folder the watcher watches.
+#: lists no new file. A file the folder's ``.gitignore`` and ``.coworkignore``
+#: files name doesn't count. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something
+#: else: the direct entries of each folder the watcher watches.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-LIBRARY_FOLDER_FILE_LIMIT = 10_000
+LIBRARY_FOLDER_FILE_LIMIT = 50_000
 
 #: Maximum entries of any kind a walk of a project's own Library folder visits
 #: before it stops, so a folder that holds a large code tree can't hold up a
-#: Save or a start.
+#: Save or a start. A folder that its ignore files name counts as one
+#: entry, and nothing below it counts, since the walk never enters it.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 200_000
+LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 1_000_000
 
 #: The limit a listing found a project's own Library folder over, which it
 #: keeps beside ``over_limit_at`` and ``ProjectLibraryFolder`` answers as
@@ -261,6 +263,22 @@ LibraryFolderLimit = Literal[
     "markdown_files",
     # More than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries of any kind, however few Markdown files.
     "entries",
+]
+
+#: What kind of folder a Library folder Save's overlap refusal clashed with, which its detail names as
+#: ``folder_kind`` beside the folder itself (``library_folder.LibraryFolderProjectRefused``).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderClashKind = Literal[
+    # A project's own folder (``Project.path``).
+    "location",
+    # A folder a project lists.
+    "listed",
+    # A checkout with no remote that a project names, which its agents work in in place.
+    "repository",
+    # Another project's extra folder.
+    "extra",
+    # Another project's Library folder (``library_folder_in_use``).
+    "library",
 ]
 
 #: Why a project's Library folder was not saved, or not listed. A refusal
@@ -278,11 +296,14 @@ LibraryFolderRefusal = Literal[
     # holds one: a project's own folder, which its chats and agents may write, each folder it lists, and each
     # checkout with no remote, of this project or any other; and each extra folder another project lists, which
     # its agents read and write. Every store of this build counts. A checkout with a remote is saved, and so is
-    # this project's own extra folder. The refusal names the project as ``project_name``.
+    # this project's own extra folder. The refusal names the project as ``project_name``, the folder as stored as
+    # ``folder``, its kind as ``folder_kind`` (``LibraryFolderClashKind``: ``location``, ``listed``, ``repository``
+    # or ``extra``), and whether it is this project's own as ``this_project``.
     "library_folder_project_folder",
     # Another project's Library folder, in this store or another store of this build, is the picked folder, sits
     # inside it or holds it. The refusal names that project as ``project_name``, as its store's window shows it,
-    # or ``cowork.factory.other_stores.OTHER_STORE_PROJECT`` where that store holds no name.
+    # or ``cowork.factory.other_stores.OTHER_STORE_PROJECT`` where that store holds no name, and names the folder
+    # as saved as ``folder``, with ``folder_kind`` ``library`` and ``this_project`` false.
     "library_folder_in_use",
     # The picked folder holds more than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files, counting the earlier
     # pages a Save copies into it. The refusal carries that limit as ``limit``.
