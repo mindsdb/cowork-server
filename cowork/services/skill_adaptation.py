@@ -19,6 +19,18 @@ write leaves the update view the text it had.
 
 Reset puts the packaged folder back exactly, so SkillService.is_packaged_skill
 holds again, and then drops the starting text.
+
+A team's skill from a Git skill source in Code's Skills Library adapts the same
+way (adapt_team_skill), from the text agents run: the source's clone at the
+revision Apply recorded, read through SkillLibraryService.document. The copy
+keeps the team SKILL.md's frontmatter and records ``team:<source id>@<revision>``
+as ADAPTED_FROM. A full copy also takes the skill folder's other readable files.
+The thin form is only for a team skill that claims a Factory name, since only
+Factory's bundle puts the team's SKILL.md beside the winner as
+``replaced/team.md``. A full copy reads "Update available" once the source's
+applied revision moves past the recorded one, and Keep mine and the update view
+read the team's skill at the revision applied now. A Code task loads the copy in
+place of the team skill it adapted (adapted_team_copy).
 """
 
 from __future__ import annotations
@@ -26,14 +38,20 @@ from __future__ import annotations
 import contextlib
 import difflib
 import errno
+import hashlib
 import os
 import re
 import stat
-from pathlib import Path
+from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from anton.core.tools.skill_format import SKILL_FILE
+from anton.core.tools.skill_format import SKILL_FILE, parse_skill_text, validate_name
 
+from cowork.coding.guidance_items import discover_guidance_items
+from cowork.coding.skill_layers import REPLACED_TEAM, _clone_head
+from cowork.coding.skill_library import SkillLibraryService
+from cowork.coding.workspace import WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW,
     O_NONBLOCK,
@@ -44,9 +62,12 @@ from cowork.common.paths import (
     dir_rmtree,
     dir_scandir,
     dir_unlink,
+    is_child_name,
     opened_subdir_nofollow,
     pinned_dir,
 )
+from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
+from cowork.factory.lineage import CheckoutUnreadable
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.models.skill import (
     META_CREATED_AT,
@@ -61,7 +82,9 @@ from cowork.schemas.skills import AdaptationState, AdaptedForm, BuiltinUpdate, F
 from cowork.services.skill_links import reconcile_skill_links
 from cowork.services.skills import (
     BUILTIN_RUNTIME_SIDECAR,
+    CodeSkillService,
     FactorySkillUnavailable,
+    SkillDocumentInvalid,
     SkillNotFoundError,
     SkillService,
     SkillStoreFolders,
@@ -69,6 +92,7 @@ from cowork.services.skills import (
     _packaged_factory_skill,
     builtin_fingerprint,
     fingerprint_skill_files,
+    reaches_project,
     shipped_builtin_fingerprints,
 )
 
@@ -77,6 +101,9 @@ ADAPTED_FROM = "cowork.adapted_from"
 ADAPTED_FORM = "cowork.adapted_form"
 #: ``ADAPTED_FROM`` names the shipped text as this prefix and its fingerprint.
 SOURCE_PREFIX = "built-in@"
+#: ``ADAPTED_FROM`` names a team's skill as this prefix, its Git skill source's id, ``@`` and the revision the source
+#: had applied when the person adapted it or last kept theirs: ``team:<source id>@<revision>``.
+TEAM_SOURCE_PREFIX = "team:"
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 
 #: Metadata a person's own settings and the store's writes put into any skill's
@@ -92,15 +119,46 @@ _SETTINGS_KEYS = frozenset({META_ENABLED, META_PROJECTS, META_UPDATED_AT, META_C
 #: ADAPT_THIN_HEADER in src/renderer/cowork/lib/skillAdaptContract.ts, and its
 #: test src/shared/factory-contract.test.ts checks that the two match.
 THIN_HEADER = "Follow `replaced/built-in.md`, with these changes:"
+#: The first line of a thin version of a team's skill. It names the team's SKILL.md as ``replaced/team.md``
+#: (skill_layers.REPLACED_TEAM), which Factory's bundle puts beside the person's version when that version wins over
+#: the team's skill in a Project that switches the team's skill on (SkillRuntimeResolver._bundle_winner).
+TEAM_THIN_HEADER = f"Follow `{REPLACED_TEAM}`, with these changes:"
 
 ADAPT_UNAVAILABLE = "Adapting a built-in skill isn't available here."
 NOT_ADAPTED = "This skill doesn't replace a built-in."
 THIN_HEADER_MISSING = f"A version that gets the built-in's updates starts with the line: {THIN_HEADER}"
 THIN_CHANGES_MISSING = "A version that gets the built-in's updates lists at least one change under its first line."
+TEAM_THIN_HEADER_MISSING = f"A version that gets the team's updates starts with the line: {TEAM_THIN_HEADER}"
+TEAM_THIN_CHANGES_MISSING = "A version that gets the team's updates lists at least one change under its first line."
+#: The refusal of a thin version of a team's skill that doesn't claim a Factory skill's name: the routes answer it
+#: as a 422 with this code as the detail and in ERROR_CODE_HEADER.
+ADAPT_FORM_UNAVAILABLE = "adapt_form_unavailable"
+TEAM_SKILL_NOT_FOUND = "That team skill isn't in the Skills Library."
+TEAM_SOURCE_MOVING = "The team's skill source is changing. Try again in a moment."
+TEAM_SOURCES_UNREADABLE = "The team's skill sources can't be read."
 
 
 def already_replaces(slug: str) -> str:
     return f"Your {slug} already replaces the built-in. Reset it to adapt it again."
+
+
+def already_named(slug: str) -> str:
+    return f"A skill named '{slug}' already exists. Rename or delete it to adapt the team's."
+
+
+def team_name_mismatch(*, slug: str, name: str) -> str:
+    return f"That team skill is named '{name}', not '{slug}'."
+
+
+def team_name_unusable(name: str) -> str:
+    return (
+        f"A skill in Skills can't be named '{name}': a name holds lowercase letters, digits and single hyphens. "
+        "Rename the team's skill to adapt it."
+    )
+
+
+def team_skill_gone(slug: str) -> str:
+    return f"The team's skill source no longer holds '{slug}'."
 
 
 def builtin_edit_refusal(slug: str) -> str:
@@ -126,12 +184,42 @@ class ThinHeaderMissing(Exception):
     THIN_HEADER first line, or no change under it."""
 
 
+class AdaptFormUnavailable(Exception):
+    """A thin version asked of a team's skill that doesn't claim a Factory skill's name (ADAPT_FORM_UNAVAILABLE)."""
+
+
+class TeamSkillMismatch(Exception):
+    """A team library item whose skill name isn't the name the request adapts it under, or is a name no skill in
+    the store may take (anton's ``validate_name``)."""
+
+
+class TeamSkillUnavailable(OSError):
+    """A team's skill can't be read as agents run it now: the source catalog can't be read, or the source's clone
+    isn't at the revision Apply recorded, as during an Apply. A later try can succeed."""
+
+
 class _Package(NamedTuple):
-    """A Factory built-in as shipped: its SKILL.md bytes, parsed skill and ``built-in@`` source."""
+    """The text an adapted skill starts from: a Factory built-in as shipped, or a team's skill at its source's
+    applied revision. Its SKILL.md bytes, parsed skill and ADAPTED_FROM source."""
 
     content: bytes
     skill: Skill
     source: str
+
+
+class _TeamSkill(NamedTuple):
+    """A team's skill read from its source's clone at the applied revision (_read_team_skill)."""
+
+    package: _Package
+    #: The skill folder's other readable files by POSIX path in the folder, read only for a full copy.
+    files: dict[str, bytes]
+
+
+class AdaptedTeamCopy(NamedTuple):
+    """The person's copy of a team's skill that a Code task loads in the team skill's place (adapted_team_copy)."""
+
+    skill: Skill
+    folder: Path
 
 
 class _Entry(NamedTuple):
@@ -247,9 +335,57 @@ def is_builtin_as_shipped(service: SkillService, skill: Skill, *, folders: Skill
     return _without_settings(skill) == _without_settings(shipped)
 
 
-def read_adaptation(service: SkillService, skill: Skill, *, folders: SkillStoreFolders) -> AdaptationRead:
+def is_team_adaptation(metadata: Mapping[str, str]) -> bool:
+    """Whether a skill's metadata records a team's skill as the text it started from."""
+    return str(metadata.get(ADAPTED_FROM) or "").startswith(TEAM_SOURCE_PREFIX)
+
+
+def _team_source_id(adapted_from: str) -> str:
+    return adapted_from.removeprefix(TEAM_SOURCE_PREFIX).partition("@")[0]
+
+
+def _library(library: SkillLibraryService | None) -> SkillLibraryService:
+    """``library``, or Code's Skills Library in the desktop Code store, which holds the team's Git skill sources
+    (launches.desktop_skill_library). Built only when a team copy needs it, since building it makes the store's
+    folders."""
+    if library is not None:
+        return library
+    # Imported here: the launch module pulls in Factory's whole launch path.
+    from cowork.factory.launches import desktop_skill_library
+
+    return desktop_skill_library()
+
+
+def _team_adaptation(skill: Skill, *, library: SkillLibraryService | None) -> SkillAdaptationView:
+    """A team copy's adaptation: its recorded ``team:`` source against the one its source has applied now. A source
+    gone from the Skills Library has no newer revision to take, so the copy reads as up to date. A catalog that
+    can't be read raises TeamSkillUnavailable."""
+    adapted_from = str(skill.metadata[ADAPTED_FROM])
+    recorded_form = skill.metadata.get(ADAPTED_FORM)
+    form = AdaptedForm(recorded_form) if recorded_form in tuple(AdaptedForm) else AdaptedForm.COPY
+    try:
+        source = _library(library).store.get(_team_source_id(adapted_from))
+    except KeyError:
+        current = adapted_from
+    except (OSError, ValueError) as exc:
+        raise TeamSkillUnavailable(TEAM_SOURCES_UNREADABLE) from exc
+    else:
+        current = f"{TEAM_SOURCE_PREFIX}{source.id}@{source.applied_revision}"
+    if adapted_from == current:
+        state = AdaptationState.UP_TO_DATE
+    elif form == AdaptedForm.THIN:
+        state = AdaptationState.SOURCE_CHANGED
+    else:
+        state = AdaptationState.UPDATE_AVAILABLE
+    return SkillAdaptationView(form=form, adapted_from=adapted_from, current=current, state=state)
+
+
+def read_adaptation(
+    service: SkillService, skill: Skill, *, folders: SkillStoreFolders, library: SkillLibraryService | None = None,
+) -> AdaptationRead:
     """``skill`` against the package shipped now, in one read: is_builtin_as_shipped once,
-    and the package's fingerprint at most once.
+    and the package's fingerprint at most once. A copy of a team's skill reads against
+    its source's applied revision instead (_team_adaptation), through ``library``.
 
     The adaptation is None for any skill that isn't one: a name outside the Factory set, a
     skill that doesn't carry its own name as ``cowork.builtin``, and the built-in as
@@ -257,6 +393,8 @@ def read_adaptation(service: SkillService, skill: Skill, *, folders: SkillStoreF
     Adapt existed: it reads as a copy whose built-in may have changed since. A read error of
     the package or the store raises, so a caller never takes "couldn't read" for "not
     adapted"."""
+    if is_team_adaptation(skill.metadata):
+        return AdaptationRead(as_shipped=False, adaptation=_team_adaptation(skill, library=library))
     if is_builtin_as_shipped(service, skill, folders=folders):
         return AdaptationRead(as_shipped=True, adaptation=None)
     if skill.name not in FACTORY_SKILL_SLUGS or skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != skill.name:
@@ -279,34 +417,43 @@ def read_adaptation(service: SkillService, skill: Skill, *, folders: SkillStoreF
     return AdaptationRead(as_shipped=False, adaptation=adaptation)
 
 
-def adaptation_of(service: SkillService, skill: Skill, *, folders: SkillStoreFolders) -> SkillAdaptationView | None:
+def adaptation_of(
+    service: SkillService, skill: Skill, *, folders: SkillStoreFolders, library: SkillLibraryService | None = None,
+) -> SkillAdaptationView | None:
     """``skill``'s adaptation, or None for any skill that isn't one (read_adaptation)."""
-    return read_adaptation(service, skill, folders=folders).adaptation
+    return read_adaptation(service, skill, folders=folders, library=library).adaptation
 
 
-def _adapted(*, service: SkillService, folders: SkillStoreFolders, slug: str) -> tuple[Skill, SkillAdaptationView]:
+def _adapted(
+    *, service: SkillService, folders: SkillStoreFolders, slug: str, library: SkillLibraryService | None = None,
+) -> tuple[Skill, SkillAdaptationView]:
     """The store's skill under ``slug`` and its adaptation; AdaptationConflict when it isn't
-    one, a folder that is another name's through a link included."""
+    one, a folder that is another name's through a link included. A name outside the Factory
+    set that holds no team copy answers SkillNotFoundError, as before team copies existed."""
     try:
         skill = service.get_skill(slug)
     except SkillNotFoundError as exc:
+        _require_factory_name(slug)
         raise AdaptationConflict(NOT_ADAPTED) from exc
-    adaptation = None if skill.name != slug else adaptation_of(service, skill, folders=folders)
+    adaptation = None if skill.name != slug else adaptation_of(service, skill, folders=folders, library=library)
     if adaptation is None:
+        _require_factory_name(slug)
         raise AdaptationConflict(NOT_ADAPTED)
     return skill, adaptation
 
 
-def thin_body_refusal(body: str) -> str | None:
+def thin_body_refusal(body: str, *, team: bool = False) -> str | None:
     """Why a thin version's ``body`` is refused, or None when it is fine. Its first line,
-    after a byte order mark and leading whitespace, must be THIN_HEADER, trailing
-    whitespace and a carriage return aside (THIN_HEADER_MISSING), and a line that isn't
-    blank must follow it (THIN_CHANGES_MISSING)."""
+    after a byte order mark and leading whitespace, must be THIN_HEADER, or TEAM_THIN_HEADER
+    for a version of a team's skill (``team``), trailing whitespace and a carriage return
+    aside (THIN_HEADER_MISSING), and a line that isn't blank must follow it
+    (THIN_CHANGES_MISSING)."""
+    header = TEAM_THIN_HEADER if team else THIN_HEADER
     first, _, changes = body.lstrip("\ufeff").lstrip().partition("\n")
-    if first.rstrip() != THIN_HEADER:
-        return THIN_HEADER_MISSING
+    if first.rstrip() != header:
+        return TEAM_THIN_HEADER_MISSING if team else THIN_HEADER_MISSING
     if not changes.strip():
-        return THIN_CHANGES_MISSING
+        return TEAM_THIN_CHANGES_MISSING if team else THIN_CHANGES_MISSING
     return None
 
 
@@ -373,15 +520,232 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
     return service.get_skill(slug)
 
 
-def keep_mine(*, service: SkillService, folders: SkillStoreFolders, slug: str) -> Skill:
-    """Record that the person's version of ``slug`` answers the built-in shipped now:
-    ``adapted_from`` moves to the current fingerprint, and a copy edited before Adapt gets
-    its form. The body is written back as it reads."""
-    _require_factory_name(slug)
+def _require_applied(*, cache: Path, applied_revision: str) -> None:
+    """Refuse a read of a source's clone whose HEAD isn't ``applied_revision`` (skill_layers._clone_head), as Apply
+    leaves it between moving the clone and recording the revision."""
+    try:
+        head = _clone_head(cache=cache)
+    except CheckoutUnreadable as exc:
+        raise TeamSkillUnavailable(TEAM_SOURCE_MOVING) from exc
+    if head != applied_revision:
+        raise TeamSkillUnavailable(TEAM_SOURCE_MOVING)
+
+
+def _team_item_path(item_id: str) -> PurePosixPath:
+    """The SKILL.md path a team library item id ``<source id>:<path>`` names; SkillNotFoundError for an id that
+    names no skill's SKILL.md, such as a ``personal:`` id or an instructions file."""
+    _, _, path = item_id.partition(":")
+    relative = PurePosixPath(path)
+    if not path or relative.name != SKILL_FILE or not relative.parent.name:
+        raise SkillNotFoundError(TEAM_SKILL_NOT_FOUND)
+    return relative
+
+
+def _read_team_skill(*, library: SkillLibraryService, item_id: str, with_files: bool) -> _TeamSkill:
+    """The team library item ``item_id``'s skill as agents run it: read through SkillLibraryService.document from
+    its source's clone, between two checks that the clone is at the source's applied revision. ``with_files`` reads
+    the folder's other files too, each as the document read lists and reads it. Raises SkillNotFoundError for an
+    item that isn't a team skill in the library, AdaptationConflict when its clone is gone, TeamSkillUnavailable
+    while the clone isn't at the applied revision, and SkillDocumentInvalid for a SKILL.md with no frontmatter."""
+    source_id = item_id.partition(":")[0]
+    _team_item_path(item_id)
+    # The Code store is read only for a ``personal:`` item, which the check above refuses.
+    code_skills = CodeSkillService()
+    try:
+        source, cache = library.cache_for(source_id)
+        _require_applied(cache=cache, applied_revision=source.applied_revision)
+        document = library.document(code_skills, item_id)
+        if document.item.origin != "team" or document.item.kind != "skill":
+            raise SkillNotFoundError(TEAM_SKILL_NOT_FOUND)
+        files = {
+            relative: library.document(code_skills, item_id, relative).content.encode("utf-8")
+            for relative in document.files
+            if with_files and relative != SKILL_FILE
+        }
+        _require_applied(cache=cache, applied_revision=source.applied_revision)
+    except KeyError as exc:
+        raise SkillNotFoundError(TEAM_SKILL_NOT_FOUND) from exc
+    except WorkspaceError as exc:
+        raise AdaptationConflict(str(exc)) from exc
+    except ValueError as exc:
+        if isinstance(exc, SkillNotFoundError):
+            raise
+        raise TeamSkillUnavailable(TEAM_SOURCES_UNREADABLE) from exc
+    if document.item.version != source.applied_revision:
+        raise TeamSkillUnavailable(TEAM_SOURCE_MOVING)
+    content = document.content.encode("utf-8")
+    parsed = parse_skill_text(document.content.replace("\r\n", "\n").replace("\r", "\n"), document.item.name)
+    if parsed is None:
+        raise SkillDocumentInvalid("The team's SKILL.md has no frontmatter Cowork can read.")
+    skill = Skill.model_construct(**dict(parsed))
+    skill.name = document.item.name
+    package = _Package(
+        content=content, skill=skill, source=f"{TEAM_SOURCE_PREFIX}{source.id}@{source.applied_revision}",
+    )
+    return _TeamSkill(package=package, files=files)
+
+
+def _team_skill_now(*, library: SkillLibraryService, adaptation: SkillAdaptationView, slug: str) -> _Package:
+    """The team's skill ``slug`` that a team copy adapted, at its source's applied revision now: the first skill of
+    that name in the source, by path, as the Skills Library lists them."""
+    source_id = _team_source_id(adaptation.adapted_from or "")
+    try:
+        _, cache = library.cache_for(source_id)
+    except KeyError as exc:
+        raise AdaptationConflict(team_skill_gone(slug)) from exc
+    except WorkspaceError as exc:
+        raise AdaptationConflict(str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise TeamSkillUnavailable(TEAM_SOURCES_UNREADABLE) from exc
+    spec = next(
+        (spec for spec in discover_guidance_items(cache) if spec.kind == "skill" and spec.name == slug), None,
+    )
+    if spec is None:
+        raise AdaptationConflict(team_skill_gone(slug))
+    try:
+        return _read_team_skill(library=library, item_id=f"{source_id}:{spec.path}", with_files=False).package
+    except SkillNotFoundError as exc:
+        raise AdaptationConflict(team_skill_gone(slug)) from exc
+
+
+def _write_team_files(*, folders: SkillStoreFolders, slug: str, files: Mapping[str, bytes]) -> None:
+    """Write a full copy's other files into the store's folder for ``slug``, each without following a link."""
+    for relative, content in files.items():
+        parts = PurePosixPath(relative).parts
+        if not parts or not all(is_child_name(part) for part in parts):
+            continue  # the document read lists no such path; nothing outside the folder is written
+        *parents, name = parts
+        with opened_subdir_nofollow(folders.root, _folder_name(slug), *parents, create=True) as folder:
+            dir_atomic_write(folder, name, content=content)
+
+
+def adapt_team_skill(
+    *, service: SkillService, folders: SkillStoreFolders, slug: str, form: AdaptedForm, body: str,
+    team_item_id: str, factory_fields: FactorySkillFields | None = None, library: SkillLibraryService | None = None,
+) -> Skill:
+    """Write the person's version of the team library item ``team_item_id`` under its name ``slug``: the team
+    SKILL.md's frontmatter, less the person's own settings (_SETTINGS_KEYS), with ``body`` and the two adaptation
+    keys, and for a full copy the skill folder's other readable files. The skill is read from its source's clone at
+    the applied revision (_read_team_skill).
+
+    The thin form is only for a team skill that claims the Factory name it carries (``cowork.builtin``), since only
+    Factory's bundle fills ``replaced/team.md``: AdaptFormUnavailable otherwise. A Factory name's folder must hold
+    the built-in as shipped or nothing, as adapt's does, and its on or off and project links carry over. Any other
+    name's folder must hold nothing. A full copy whose other files fail to write is taken back, so the folder holds
+    what it held before."""
+    item_path = _team_item_path(team_item_id)
+    if item_path.parent.name != slug:
+        raise TeamSkillMismatch(team_name_mismatch(slug=slug, name=item_path.parent.name))
+    try:
+        validate_name(slug)
+    except ValueError as exc:
+        # A team folder can carry a name the store's own folders refuse, such as one with ``_`` or capitals.
+        raise TeamSkillMismatch(team_name_unusable(slug)) from exc
+    factory_name = slug in FACTORY_SKILL_SLUGS
+    service._refuse_if_reserved(slug, creating=not factory_name)
+    if not service.allows_skill(slug):
+        raise AdaptationConflict(already_named(slug))
+    team = _read_team_skill(library=_library(library), item_id=team_item_id, with_files=form == AdaptedForm.COPY)
+    if form == AdaptedForm.THIN:
+        if not factory_name or team.package.skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != slug:
+            raise AdaptFormUnavailable(ADAPT_FORM_UNAVAILABLE)
+        refusal = thin_body_refusal(body, team=True)
+        if refusal is not None:
+            raise ThinHeaderMissing(refusal)
+    exists = os.path.lexists(service._skill_entry(slug))
+    if exists and _left_by_a_crashed_create(folders, slug):
+        service.discard_incomplete_skill(slug)
+        exists = False
+    settings: dict[str, str] = {}
+    replaced: _Package | None = None
+    if exists:
+        if not factory_name:
+            raise AdaptationConflict(already_named(slug))
+        try:
+            current = service.get_skill(slug)
+        except SkillNotFoundError as exc:
+            raise AdaptationConflict(already_replaces(slug)) from exc
+        service._refuse_unless_changeable(current)
+        if current.name != slug or not is_builtin_as_shipped(service, current, folders=folders):
+            raise AdaptationConflict(already_replaces(slug))
+        settings = {key: current.metadata[key] for key in (META_ENABLED, META_PROJECTS) if key in current.metadata}
+        replaced = _package(folders=folders, slug=slug)
+    skill = _without_settings(team.package.skill)
+    skill.name = slug
+    skill.instructions = body
+    skill.metadata = {**skill.metadata, **settings, ADAPTED_FROM: team.package.source, ADAPTED_FORM: form.value}
+    if factory_fields is not None:
+        factory_fields.apply_to(skill.metadata)
+    service._stamp_creator(skill.metadata)
+    try:
+        _write_with_starting_text(
+            service=service, folders=folders, slug=slug, skill=skill, package=team.package, create=not exists,
+        )
+    except FileExistsError as exc:
+        raise AdaptationConflict(already_named(slug) if not factory_name else already_replaces(slug)) from exc
+    try:
+        _write_team_files(folders=folders, slug=slug, files=team.files)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if replaced is None:
+                with pinned_dir(folders.root, nofollow_base=True) as root:
+                    dir_rmtree(root, _folder_name(slug))
+            else:
+                _restore_package(folders=folders, slug=slug, package=replaced)
+            _forget_starting_text(folders=folders, slug=slug)
+        raise
+    return service.get_skill(slug)
+
+
+def team_copy_store() -> SkillService | None:
+    """The Cowork Skills library a Code task reads team copies from (adapted_team_copy): the desktop user's own,
+    where the server holds one user's store, as Factory's own layer reads it (launches.new_project_skill_layers).
+    None where no single user's store exists, as in org mode."""
+    return None if tenant_scope_required() else SkillService(LOCAL_SCOPE)
+
+
+def adapted_team_copy(
+    *, store: SkillService, source_id: str, name: str, project_name: str | None,
+) -> AdaptedTeamCopy | None:
+    """The person's copy of the team skill ``name`` from the source ``source_id`` (ADAPTED_FROM
+    ``team:<source_id>@…``), which a Code task loads in that team skill's place, or None. Only a copy that is on,
+    reaches the project (reaches_project) and claims no Factory name joins; a linked folder stays out, as Factory's
+    own layer leaves it out. A read error of the folder raises, so a failed read never falls back to the team's
+    text."""
+    try:
+        entry = store._skill_entry(name)
+    except ValueError:
+        return None
+    if entry.is_symlink():
+        return None
+    try:
+        skill = store.get_skill(name)
+    except SkillNotFoundError:
+        return None
+    if (
+        skill.name != name
+        or not str(skill.metadata.get(ADAPTED_FROM) or "").startswith(f"{TEAM_SOURCE_PREFIX}{source_id}@")
+        or skill.metadata.get(FACTORY_BUILTIN_ORIGIN) in FACTORY_SKILL_SLUGS
+        or not skill.enabled
+        or not reaches_project(skill, project_name=project_name)
+    ):
+        return None
+    return AdaptedTeamCopy(skill=skill, folder=entry)
+
+
+def keep_mine(
+    *, service: SkillService, folders: SkillStoreFolders, slug: str, library: SkillLibraryService | None = None,
+) -> Skill:
+    """Record that the person's version of ``slug`` answers the built-in shipped now, or for a
+    team copy the team's skill at its source's applied revision now: ``adapted_from`` moves
+    to it, and a copy edited before Adapt gets its form. The body is written back as it reads."""
     service._refuse_if_reserved(slug)
-    skill, adaptation = _adapted(service=service, folders=folders, slug=slug)
+    skill, adaptation = _adapted(service=service, folders=folders, slug=slug, library=library)
     service._refuse_unless_changeable(skill)
-    package = _package(folders=folders, slug=slug)
+    if is_team_adaptation(skill.metadata):
+        package = _team_skill_now(library=_library(library), adaptation=adaptation, slug=slug)
+    else:
+        package = _package(folders=folders, slug=slug)
     skill.metadata = {**skill.metadata, ADAPTED_FROM: package.source, ADAPTED_FORM: adaptation.form.value}
     _write_with_starting_text(service=service, folders=folders, slug=slug, skill=skill, package=package)
     return service.get_skill(slug)
@@ -423,11 +787,17 @@ def _diff_lines(text: str) -> list[str]:
     return [line + "\n" for line in text.removesuffix("\n").split("\n")]
 
 
-def builtin_update(*, service: SkillService, folders: SkillStoreFolders, slug: str) -> BuiltinUpdate:
-    """The built-in's change since the person's version of ``slug`` started from it."""
-    _require_factory_name(slug)
-    _skill, adaptation = _adapted(service=service, folders=folders, slug=slug)
-    current = _package(folders=folders, slug=slug).content.decode("utf-8")
+def builtin_update(
+    *, service: SkillService, folders: SkillStoreFolders, slug: str, library: SkillLibraryService | None = None,
+) -> BuiltinUpdate:
+    """The built-in's change since the person's version of ``slug`` started from it, or for a
+    team copy the team's skill's change since then, at its source's applied revision now."""
+    skill, adaptation = _adapted(service=service, folders=folders, slug=slug, library=library)
+    if is_team_adaptation(skill.metadata):
+        package = _team_skill_now(library=_library(library), adaptation=adaptation, slug=slug)
+    else:
+        package = _package(folders=folders, slug=slug)
+    current = package.content.decode("utf-8")
     start = (
         None if adaptation.adapted_from is None
         else _starting_text(folders=folders, slug=slug, source=adaptation.adapted_from)
@@ -468,9 +838,12 @@ def _write_with_starting_text(
 
 
 def _keep_starting_text(*, folders: SkillStoreFolders, slug: str, package: _Package) -> _KeptText:
-    """Write the shipped SKILL.md as a starting text of ``slug``, named by its fingerprint."""
+    """Write the starting SKILL.md as a starting text of ``slug``, under its source's name
+    (_starting_text_name)."""
     root = folders.starting_texts
-    name = package.source.removeprefix(SOURCE_PREFIX) + ".md"
+    name = _starting_text_name(package.source)
+    if name is None:
+        raise ValueError(f"No starting text is kept for {package.source!r}")
     root.mkdir(parents=True, exist_ok=True)
     with opened_subdir_nofollow(root, _folder_name(slug), create=True) as folder:
         created = not dir_exists(folder, name)
@@ -495,15 +868,25 @@ def _prune_starting_texts(*, folders: SkillStoreFolders, slug: str, keep: str) -
         _remove_entries(folder, older)
 
 
+def _starting_text_name(source: str) -> str | None:
+    """The file name a starting text of ``source`` is kept under: a built-in's fingerprint, or
+    the SHA-256 of a team source's ``team:<source id>@<revision>``, which holds characters no
+    file name may. None for a source that names no file this module writes."""
+    if source.startswith(TEAM_SOURCE_PREFIX):
+        return hashlib.sha256(source.encode("utf-8")).hexdigest() + ".md"
+    fingerprint = source.removeprefix(SOURCE_PREFIX)
+    return fingerprint + ".md" if _FINGERPRINT.fullmatch(fingerprint) else None
+
+
 def _starting_text(*, folders: SkillStoreFolders, slug: str, source: str) -> str | None:
     """The starting text kept for ``source``, or None when none is kept for it. Only a
     missing file or folder reads as none; any other read error raises."""
-    fingerprint = source.removeprefix(SOURCE_PREFIX)
-    if not _FINGERPRINT.fullmatch(fingerprint):
+    name = _starting_text_name(source)
+    if name is None:
         return None  # names no file this module writes, such as a path out of the folder
     try:
         with opened_subdir_nofollow(folders.starting_texts, _folder_name(slug)) as folder:
-            fd = dir_open(folder, fingerprint + ".md", os.O_RDONLY | O_NOFOLLOW)
+            fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW)
             with os.fdopen(fd, "rb") as handle:
                 content = handle.read()
     except (FileNotFoundError, NotADirectoryError):

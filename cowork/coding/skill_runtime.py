@@ -60,6 +60,7 @@ from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTER
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.models.skill import is_factory_skill
+from cowork.services.skill_adaptation import adapted_team_copy, team_copy_store
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, BUILTIN_SKILL_SLUGS, CodeSkillService
 
 logger = logging.getLogger(__name__)
@@ -582,6 +583,9 @@ class SkillRuntimeResolver:
                     dir_atomic_write(staged, BUNDLE_FILE, content=content)
 
             if project:
+                # The person's copy of a team skill (skill_adaptation.adapt_team_skill) is the one the task receives,
+                # in the team skill's place, as the copy wins over the team's skill in Factory's layers.
+                team_copies = team_copy_store() if project.skill_sources and not factory else None
                 for binding in project.skill_sources:
                     try:
                         source, cache = self.library.cache_for(binding.source_id)
@@ -608,6 +612,22 @@ class SkillRuntimeResolver:
                             # A team's skill can have the same name as a Factory skill.
                             # Only its declared built-in origin makes it a Factory copy.
                             if factory or is_factory_guidance(cache, spec.path):
+                                continue
+                            adapted = None if team_copies is None else adapted_team_copy(
+                                store=team_copies, source_id=source.id, name=spec.name, project_name=project.name,
+                            )
+                            if adapted is not None:
+                                snapshot = self._copy_skill(
+                                    source=adapted.folder, target_root=staging, preferred_name=spec.name,
+                                    identity=f"personal:{adapted.skill.name}", used_names=used_names,
+                                )
+                                items.append(ResolvedSkill(
+                                    id=f"personal:{adapted.skill.name}", kind="skill", name=adapted.skill.display_name,
+                                    description=adapted.skill.description, origin="personal", source_name="Yours",
+                                    source_path=adapted.skill.name,
+                                    version=adapted.skill.updated_at.isoformat() if adapted.skill.updated_at else None,
+                                    content_hash=self._content_hash(path=snapshot),
+                                ))
                                 continue
                             snapshot = self._copy_skill(
                                 source=source_file.parent, target_root=staging, preferred_name=spec.name,

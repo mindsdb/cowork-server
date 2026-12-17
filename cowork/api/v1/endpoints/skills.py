@@ -17,6 +17,8 @@ from cowork.db.scoped import (
     get_tenant_scope,
 )
 from cowork.db.units import run_efs_unit
+from cowork.factory.contract import ERROR_CODE_HEADER
+from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
 from cowork.models.skill import Skill, is_factory_skill
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, caller_bearer, get_principal
@@ -42,16 +44,22 @@ from cowork.services.shared_resources import (
     SharedResourceAccess,
 )
 from cowork.services.skill_adaptation import (
+    ADAPT_FORM_UNAVAILABLE,
     ADAPT_UNAVAILABLE,
     ADAPTED_FORM,
     AdaptationConflict,
     AdaptationRead,
+    AdaptFormUnavailable,
+    TeamSkillMismatch,
+    TeamSkillUnavailable,
     ThinHeaderMissing,
     adapt,
+    adapt_team_skill,
     adaptation_of,
     builtin_edit_refusal,
     builtin_update,
     is_builtin_as_shipped,
+    is_team_adaptation,
     keep_mine,
     read_adaptation,
     reset,
@@ -1031,7 +1039,7 @@ def _refuse_factory_skill_edit(
     if as_shipped:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=builtin_edit_refusal(current.name))
     if instructions is not None and current.metadata.get(ADAPTED_FORM) == AdaptedForm.THIN:
-        refusal = thin_body_refusal(instructions)
+        refusal = thin_body_refusal(instructions, team=is_team_adaptation(current.metadata))
         if refusal is not None:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=refusal)
 
@@ -1186,9 +1194,13 @@ def _delete_skill(
 
 def _replaces_a_builtin(service: SkillService, skill: Skill, folders: SkillStoreFolders) -> bool:
     """Whether ``skill`` is the caller's version of a Factory built-in
-    (skill_adaptation.adaptation_of). A package or store it can't read answers as the
-    adaptation routes answer it (_adaptation_refusals), so DELETE never picks removal on a
-    read it couldn't make."""
+    (skill_adaptation.adaptation_of), a copy of a team's skill under a Factory name
+    included. A copy of a team's skill under any other name holds no built-in to put back,
+    so DELETE removes it. A package or store it can't read answers as the adaptation routes
+    answer it (_adaptation_refusals), so DELETE never picks removal on a read it couldn't
+    make."""
+    if skill.name not in FACTORY_SKILL_SLUGS:
+        return False
     with _adaptation_refusals():
         return adaptation_of(service, skill, folders=folders) is not None
 
@@ -1200,8 +1212,15 @@ def _adaptation_refusals() -> Iterator[None]:
         yield
     except AdaptationConflict as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
-    except (ThinHeaderMissing, SkillDocumentInvalid) as e:
+    except (ThinHeaderMissing, SkillDocumentInvalid, TeamSkillMismatch) as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)) from e
+    except AdaptFormUnavailable as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=ADAPT_FORM_UNAVAILABLE,
+            headers={ERROR_CODE_HEADER: ADAPT_FORM_UNAVAILABLE},
+        ) from e
+    except SkillAlreadyExistsError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
     except SkillImmutableError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e)) from e
     except SkillNotFoundError as e:
@@ -1210,6 +1229,8 @@ def _adaptation_refusals() -> Iterator[None]:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Packaged skill is unavailable."
         ) from e
+    except TeamSkillUnavailable as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
 
 
 def _adaptation_service(scoped: ScopedSession, viewer: SkillViewer | None) -> SkillService:
@@ -1251,14 +1272,25 @@ async def adapt_skill(
     principal: Principal | None = Depends(get_principal),
     viewer: SkillViewerDep = None,
 ):
-    """Make the caller's own version of a Factory built-in under its name. 404 for a name
-    outside the Factory set, 409 when the store already holds the caller's version, 422 for
-    a thin body without its first line, 403 where adapting isn't available."""
-    return await run_efs_unit(
+    """Make the caller's own version of a Factory built-in under its name, or with
+    ``teamItemId`` of that team library item's skill, read from its source's clone at the
+    applied revision (skill_adaptation.adapt_team_skill). 404 for a name outside the Factory
+    set with no ``teamItemId``, and for an item that isn't a team skill in the library; 409
+    when the store already holds the caller's version or a skill of the name; 422 for a thin
+    body without its first line, for an item whose skill has another name or a name no
+    skill may take, and with
+    ADAPT_FORM_UNAVAILABLE for a thin version of a team skill that claims no Factory name;
+    503 while the team's source is changing; 403 where adapting isn't available."""
+    change = (
         partial(
-            _change_adaptation, skill_id=skill_id, principal=principal, viewer=viewer,
-            change=partial(adapt, form=body.form, body=body.instructions, factory_fields=body),
-        ),
+            adapt_team_skill, team_item_id=body.team_item_id, form=body.form, body=body.instructions,
+            factory_fields=body,
+        )
+        if body.team_item_id is not None
+        else partial(adapt, form=body.form, body=body.instructions, factory_fields=body)
+    )
+    return await run_efs_unit(
+        partial(_change_adaptation, skill_id=skill_id, principal=principal, viewer=viewer, change=change),
         scope=scope,
     )
 
