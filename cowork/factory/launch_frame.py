@@ -220,11 +220,11 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
                "off. On Send back, work on their note and ask again.")
     elif stop.step == "sign_off" and flow_agent == "start_work":
         how = ('Call `step_done` with agent_step "sign_off", the full draft as summary and no next, then end '
-               "your turn. The draft stays in the Inbox until the person decides. On Send back, Cowork offers "
+               "your turn. The draft stays in the Inbox until the person decides. On Send back, Cowork starts "
                "a new Plan attempt with their note.")
     elif stop.step == "sign_off" and flow_agent in ("build", "debug"):
         how = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
-               "your turn. On Send back, Cowork offers another attempt with the person's note.")
+               "your turn. On Send back, Cowork starts another attempt with the person's note.")
     elif stop.step == "sign_off":
         how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":

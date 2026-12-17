@@ -191,6 +191,12 @@ def _usable_pick(pick: HarnessPick, engine_efforts: EngineStartEfforts) -> bool:
     return pick.launch_mode is None and not pick.ultracode
 
 
+def startable_pick(*, session: Session, pick: HarnessPick) -> bool:
+    """Whether a Start can launch ``pick`` now: a harness a Start launches, with a model, effort, launch mode and
+    Ultracode that harness takes, as ``resolve_start_prefill`` checks each source's pick."""
+    return pick.harness in get_args(StartHarness) and _usable_pick(pick, EngineStartEfforts(session))
+
+
 def personal_kind_behind_override(*, session: Session, owner: str, project_id: str, work_kind: WorkKind) -> bool:
     """Whether Settings would show an unusable project override over the effective personal row.
 

@@ -108,6 +108,9 @@ class HandoffStart(BaseModel):
     #: The window sends Auto's start, not a click's: the pick is the one the ask opened on, with its own start
     #: line (``cowork.factory.auto_mode``).
     by_auto: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    #: The window sends the start the person's Send back asked for, with no click on the ask's own card: the pick is
+    #: the one the ask opened on, with its own start line (``Handoff.sent_back``).
+    by_send_back: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("start_line")
     @classmethod
@@ -120,6 +123,8 @@ class HandoffStart(BaseModel):
 
     @model_validator(mode="after")
     def _launchable_start_line(self) -> "HandoffStart":
+        if self.by_auto and self.by_send_back:
+            raise ValueError("A start comes from Auto or from a Send back, not both")
         if self.start_line is not None and self.pick.harness == "claude_code":
             if claude_command_line(start_line=self.start_line):
                 raise ValueError("The start line is a Claude command")
@@ -254,6 +259,21 @@ def _require_auto_start(
     require_auto_start(session=session, row=row, pick=answer.pick)
 
 
+def _require_send_back_start(*, row: AskRow, proposal: Proposal, answer: HandoffStart, routed: AskRow | None) -> None:
+    """Refuse a Start marked ``by_send_back`` unless the person's Send back is still the go of ``row``
+    (``Handoff.sent_back`` ``starts``), and the Start is the ask as it opened: its own pick and line, and never a
+    coordinator proposal's card. The pick may add the Inbox's ask-first and the Codex engine's permission mode, as a
+    click's Start on that card does. A click's Start passes. Raises ``AskError`` 409 ``go_changed``."""
+    if not answer.by_send_back:
+        return
+    handoff = Handoff.model_validate(row.handoff)
+    pick = answer.pick
+    if (handoff.sent_back != "starts" or routed is not None or answer.start_line not in (None, proposal.start_line)
+            or (pick.harness, pick.launch_mode, pick.model, pick.effort, pick.ultracode)
+            != (proposal.harness, proposal.launch_mode, proposal.model, proposal.effort, proposal.ultracode)):
+        raise AskError(status_code=409, body={"reason": "go_changed"})
+
+
 def _record_start(
     *, session: Session, row: AskRow, item: WorkItem, proposal: Proposal, answer: HandoffStart, routed: AskRow | None,
 ) -> Ask:
@@ -268,6 +288,9 @@ def _record_start(
             proposed=proposal.harness, picked=pick.harness,
         )
     _require_auto_start(session=session, row=row, proposal=proposal, answer=answer, routed=routed)
+    # The person's Send back is their go, so its start records as their click, as the card's Start would. On the
+    # branch route this runs after Git, and a refusal removes the branch the call made.
+    _require_send_back_start(row=row, proposal=proposal, answer=answer, routed=routed)
     auto = AutoAnswer(decision="start") if answer.by_auto else None
     try:
         ask = record_go_in_transaction(db=session, ask_id=row.ask_id, pick=pick, start_line=start_line,
@@ -451,6 +474,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
     redo_of = None
     update_page_id = None
     suggested = None
+    sent_back = False
     match handoff.kind, choice.decision:
         case "next", "not_now":
             pass
@@ -468,9 +492,11 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         case "sign_off", "send_back" if handoff.flow_agent == "start_work":
             next_agent = "start_work"
             redo_of = row.session_id
+            sent_back = True
         case "sign_off", "send_back" if handoff.flow_agent in WRITERS:
             next_agent = handoffs.first_writer(item.work_kind)
             redo_of = _redo_predecessor(session=session, item=item, role=next_agent)
+            sent_back = True
         case "ended", "rerun":
             next_agent = handoff.flow_agent
             redo_of = row.session_id
@@ -514,12 +540,13 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
             session=session, item=item, subject_session_id=row.session_id, request=handoffs.GateRequest(),
         )
     elif next_agent is not None:
-        # The ended card's Rerun is the user's own call, as its Start is, so the go on its ask records "user".
+        # The ended card's Rerun and a Send back are the user's own calls, as the card's Start is, so the go on
+        # the ask they open records "user". A Send back's ask starts its agent at once (``Handoff.sent_back``).
         opened = handoffs.open_next_in_transaction(
             session=session, item=item, subject_session_id=row.session_id, next_agent=next_agent,
             summary="" if choice.decision == "rerun" else row.summary, redo_of=redo_of, note=choice.note,
-            update_page_id=update_page_id, source="window" if handoff.kind == "ended" else "sidecar",
-            suggested=suggested,
+            update_page_id=update_page_id, source="window" if handoff.kind == "ended" or sent_back else "sidecar",
+            suggested=suggested, sent_back=sent_back,
         )
     return _Decided(settled=ask_from_row(row=row), opened=opened, note_page_id=note_page_id)
 

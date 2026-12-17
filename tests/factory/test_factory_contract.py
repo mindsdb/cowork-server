@@ -708,7 +708,7 @@ def test_the_answer_history_route_and_body():
     assert AnswerHistory.model_fields["next_before"].annotation == str | None
     assert AnswerHistoryQuery.model_fields["before"].annotation == str | None
     assert list(AnsweredAsk.model_fields)[-1] == "go_pick"
-    assert list(Handoff.model_fields)[-1] == "note"
+    assert list(Handoff.model_fields)[-1] == "sent_back"
 
 
 def test_the_library_folder_routes_and_bodies():
@@ -1350,6 +1350,7 @@ def test_the_coordinator_values():
     assert PrepareRequest.model_fields["work_item_id"].is_required()
     assert list(HandoffStart.model_fields) == [
         "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal", "by_auto",
+        "by_send_back",
     ]
     assert list(CoordinatorProposalLink.model_fields) == ["ask_id", "opened_seq"]
 
