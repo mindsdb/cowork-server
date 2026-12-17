@@ -128,13 +128,18 @@ from cowork.coding.runtime_protocol import (
 from cowork.coding.service import CodingService, get_coding_service
 from cowork.coding.session_factory import FactoryTaskWorkspace
 from cowork.coding.shells import shell_inventory
+from cowork.coding.skill_folder import TeamSkillFolders
+from cowork.coding.skill_folder_contract import SkillFolderRefused
 from cowork.coding.skill_models import (
     SkillLibraryDocument,
     SkillLibraryPage,
     SkillLibrarySource,
     SkillSourceAssignmentsRequest,
     SkillSourceCreateRequest,
+    SkillSourceFolderStatus,
     SkillSourceItemsRequest,
+    TeamSkillFolderDocument,
+    TeamSkillFolderWrite,
 )
 from cowork.coding.workspace import GitIdentityMissingError, WorkspaceError
 from cowork.coding.workspace_models import (
@@ -257,6 +262,13 @@ def list_github_repositories(
 
 
 def _http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, SkillFolderRefused):
+        # A Git read's refusal carries what Git printed, which is redacted as a WorkspaceError's message is.
+        return HTTPException(
+            status_code=exc.status,
+            detail=redact_text(str(exc))[:4_000],
+            headers={"X-MindsHub-Error-Code": exc.refusal.value},
+        )
     if isinstance(exc, UnconfirmedCancellation):
         return HTTPException(status_code=502, detail="The engine cancellation could not be confirmed")
     if isinstance(exc, KeyError):
@@ -306,7 +318,7 @@ def _call[Result](operation: Callable[..., Result], *args, **kwargs) -> Result:
     try:
         return operation(*args, **kwargs)
     except Exception as exc:
-        if not isinstance(exc, (KeyError, ValueError, WorkspaceError, RuntimeError)):
+        if not isinstance(exc, (KeyError, ValueError, WorkspaceError, RuntimeError, SkillFolderRefused)):
             logger.exception(
                 "Unexpected coding operation failure in %s",
                 getattr(operation, "__qualname__", type(operation).__name__),
@@ -463,6 +475,32 @@ def code_skill_document(
     path: str | None = Query(default=None, max_length=2_000),
 ):
     return _call(_service().skill_library.document, CodeSkillService(scope), item_id, path)
+
+
+@router.get("/skills/library/folder", response_model=TeamSkillFolderDocument)
+def code_team_skill_folder(
+    item_id: str = Query(alias="itemId", min_length=1, max_length=2_000),
+    path: str | None = Query(default=None, max_length=2_000),
+):
+    """One file of a team skill from a folder source, read from the source's own folder rather than its clone."""
+    return _call(TeamSkillFolders(_service().skill_library).read, item_id, path=path)
+
+
+@router.put(
+    "/skills/library/folder",
+    response_model=TeamSkillFolderDocument,
+    dependencies=[Depends(require(WindowProof))],
+)
+def write_code_team_skill_folder(body: TeamSkillFolderWrite):
+    """Save one listed file of a team skill in its folder source's own folder. Agents keep the applied revision
+    until the edit is committed on the source's branch and the source is refreshed and applied."""
+    return _call(TeamSkillFolders(_service().skill_library).write, body)
+
+
+@router.get("/skills/sources/{source_id}/folder", response_model=SkillSourceFolderStatus)
+def code_skill_source_folder(source_id: str):
+    """A folder source's own folder: its branch, uncommitted edits under its team skills, and unapplied commits."""
+    return _call(TeamSkillFolders(_service().skill_library).status, source_id)
 
 
 @router.post("/skills/sources", response_model=SkillLibrarySource, dependencies=[Depends(require(WindowProof))])

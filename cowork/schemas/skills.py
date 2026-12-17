@@ -171,10 +171,15 @@ class SkillAdaptRequest(FactorySkillFields):
     """POST /skills/{slug}/adapt: the caller's own version of the Factory
     built-in ``slug``, under its name (cowork.services.skill_adaptation).
     ``declarative`` is the whole body; a thin one starts with
-    skill_adaptation.THIN_HEADER."""
+    skill_adaptation.THIN_HEADER. With ``team_item_id``, the version is of
+    that team library item's skill instead, whose name must be ``slug``
+    (skill_adaptation.adapt_team_skill), and a thin one starts with
+    skill_adaptation.TEAM_THIN_HEADER."""
 
     form: AdaptedForm
     instructions: str = Field(alias="declarative")
+    # A Skills Library item id, ``<source id>:<path of its SKILL.md>``.
+    team_item_id: str | None = Field(default=None, min_length=1, max_length=4096)
 
 
 class SkillAdaptationView(CamelResponse):
