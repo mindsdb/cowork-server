@@ -77,7 +77,7 @@ PERMISSION_BITS = pytest.mark.skipif(
 #: A name as git on macOS can write it, in NFD.
 NFD_NAME = unicodedata.normalize("NFD", "Résumé notes.md")
 #: What a Save or a listing that lists nothing and leaves nothing out answers beside the setting.
-NOTHING_LISTED = {"listed": 0, "unlisted_files": 0, "unread_folders": 0}
+NOTHING_LISTED = {"listed": 0, "unlisted_files": 0, "unread_folders": 0, "skipped_files": []}
 
 
 def _real(path: Path) -> str:
@@ -440,10 +440,199 @@ def test_a_save_and_a_look_answer_the_files_they_left_unlisted_and_the_folders_t
     finally:
         (notes / "locked").chmod(0o755)
 
-    assert {name: saved[name] for name in NOTHING_LISTED} == {"listed": 1, "unlisted_files": 3, "unread_folders": 1}
-    assert {name: look[name] for name in NOTHING_LISTED} == {"listed": 1, "unlisted_files": 3, "unread_folders": 1}
+    skipped = [
+        {"path": "a\\b.md", "reason": "name"},
+        {"path": "huge.md", "reason": "too_large"},
+        {"path": "notepad.md", "reason": "not_utf8"},
+    ]
+    unlisted = {"listed": 1, "unlisted_files": 3, "unread_folders": 1, "skipped_files": skipped}
+    assert {name: saved[name] for name in NOTHING_LISTED} == unlisted
+    assert {name: look[name] for name in NOTHING_LISTED} == unlisted
     assert ({name: over[name] for name in NOTHING_LISTED}, over["over_limit"]) == (NOTHING_LISTED, "markdown_files")
     assert sorted(_pages(db_uri=factory_home.db_uri, project_id=project)) == ["kept.md", "later.md"]
+
+
+@PERMISSION_BITS
+def test_a_save_and_a_look_name_each_file_they_left_unlisted_with_its_reason_sorted_by_path(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """Each answer names the files ``unlisted_files`` counts, sorted by path
+    whichever step skipped them: the walk a name no page holds (``name``),
+    the read a file over the size limit (``too_large``) and one the sidecar
+    may not read (``unreadable``), and the write a file that isn't UTF-8
+    text (``not_utf8``)."""
+    project = factory_work_item_project
+    _put(folder=notes, path="kept.md", body=b"# Kept\n")
+    _put(folder=notes, path="huge.md", body=b"# Huge\n" + b"x" * LIBRARY_MAX_BODY_BYTES)
+    _put(folder=notes, path="latin1.md", body=b"# Caf\xe9\n")
+    _put(folder=notes, path="a\\b.md", body=b"# A name no page holds\n")
+    locked = _put(folder=notes, path="locked.md", body=b"# Locked\n")
+    locked.chmod(0)
+    try:
+        saved = _save(folder_api, project_id=project, folder=notes).json()
+        look = _look(folder_api, project_id=project).json()
+    finally:
+        locked.chmod(0o644)
+
+    skipped = [
+        {"path": "a\\b.md", "reason": "name"},
+        {"path": "huge.md", "reason": "too_large"},
+        {"path": "latin1.md", "reason": "not_utf8"},
+        {"path": "locked.md", "reason": "unreadable"},
+    ]
+    assert (saved["listed"], saved["unlisted_files"], saved["skipped_files"]) == (1, 4, skipped)
+    assert (look["listed"], look["unlisted_files"], look["skipped_files"]) == (0, 4, skipped)
+    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=project)) == ["kept.md"]
+
+
+def test_a_folder_whose_files_all_list_names_no_skipped_file(folder_api, factory_work_item_project, notes):
+    _put(folder=notes, path="one.md", body=b"# One\n")
+    _put(folder=notes, path="sub/two.md", body=b"# Two\n")
+
+    saved = _save(folder_api, project_id=factory_work_item_project, folder=notes).json()
+
+    assert (saved["listed"], saved["unlisted_files"], saved["skipped_files"]) == (2, 0, [])
+    assert _look(folder_api, project_id=factory_work_item_project).json()["skipped_files"] == []
+
+
+@POSIX_ONLY
+def test_a_file_gone_or_taken_after_the_walk_is_no_skip_and_a_link_in_its_place_is_unreadable(
+    factory_home, factory_work_item_project, notes, tmp_path, monkeypatch,
+):
+    """A file deleted, or replaced by a folder, between the walk and its
+    read is no longer in the folder, and a file another listing added
+    first is a page: neither is a skip, so neither counts in
+    ``unlisted_files``. A link the read finds where the walk found the
+    file is one the listing could not read."""
+    project = factory_work_item_project
+    _put(folder=notes, path="listed.md", body=b"# Listed\n")
+    _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=notes)
+    first = library_folder.list_library_folder(db_uri=factory_home.db_uri, project_id=UUID(project), owner_user_id=OWNER)
+    assert (first.listed, first.unlisted_files, first.skipped_files) == (1, 0, ())
+    gone = _put(folder=notes, path="gone.md", body=b"# Gone\n")
+    foldered = _put(folder=notes, path="foldered.md", body=b"# Now a folder\n")
+    linked = _put(folder=notes, path="linked.md", body=b"# Now a link\n")
+    _put(folder=notes, path="fresh.md", body=b"# Fresh\n")
+    elsewhere = _put(folder=tmp_path / "elsewhere", path="target.md", body=b"# Target\n")
+
+    def changed_after_the_walk(*, walk, **options):
+        gone.unlink()
+        foldered.unlink()
+        foldered.mkdir()
+        linked.unlink()
+        linked.symlink_to(elsewhere)
+        # Every file the walk found, the listed one too, as a listing that read the store before another listed it.
+        return list(walk.files)
+
+    monkeypatch.setattr(library_folder, "_new_files", changed_after_the_walk)
+
+    listed = library_folder.list_library_folder(
+        db_uri=factory_home.db_uri, project_id=UUID(project), owner_user_id=OWNER,
+    )
+
+    assert (listed.listed, listed.unlisted_files) == (1, 1)
+    assert listed.skipped_files == (library_folder.SkippedFile(path="linked.md", reason="unreadable"),)
+    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=project)) == ["fresh.md", "listed.md"]
+
+
+def test_a_write_that_refuses_a_file_names_it_by_the_refusal_s_reason(
+    factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    """The write's own checks refuse a body over the size limit
+    (``too_large``) and a path or title a page can't hold (``name``). The
+    walk and the read keep such files from the write, so here the write
+    refuses them itself; any other refusal still stops the listing."""
+    project = factory_work_item_project
+    for name in ("big.md", "named.md", "fine.md"):
+        _put(folder=notes, path=name, body=b"# Text\n")
+    _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=notes)
+    list_file = library_folder.list_folder_file_in_transaction
+    refusals = {"big.md": "page_file_too_large", "named.md": "invalid_argument"}
+
+    def refusing(*, path, **options):
+        if path in refusals:
+            raise LibraryError(refusals[path])
+        return list_file(path=path, **options)
+
+    monkeypatch.setattr(library_folder, "list_folder_file_in_transaction", refusing)
+
+    listed = library_folder.list_library_folder(db_uri=factory_home.db_uri, project_id=UUID(project), owner_user_id=OWNER)
+
+    assert (listed.listed, listed.unlisted_files) == (1, 2)
+    assert listed.skipped_files == (
+        library_folder.SkippedFile(path="big.md", reason="too_large"),
+        library_folder.SkippedFile(path="named.md", reason="name"),
+    )
+    _put(folder=notes, path="other.md", body=b"# Text\n")
+    refusals["other.md"] = "not_your_page"
+    with pytest.raises(LibraryError):
+        library_folder.list_library_folder(db_uri=factory_home.db_uri, project_id=UUID(project), owner_user_id=OWNER)
+
+
+class _UnstattableEntry:
+    """A scanned entry whose stat fails, as a network volume's can."""
+
+    def __init__(self, entry: os.DirEntry) -> None:
+        self._entry = entry
+
+    def __getattr__(self, name: str):
+        return getattr(self._entry, name)
+
+    def stat(self, *, follow_symlinks: bool = True):
+        raise OSError(errno.EIO, "I/O error")
+
+
+def test_the_walk_names_a_path_no_page_holds_and_a_file_it_could_not_stat(notes, monkeypatch):
+    for name in ("refused.md", "unstattable.md", "kept.md"):
+        _put(folder=notes, path=name, body=b"# Text\n")
+    scandir, page_location = library_folder.dir_scandir, library_folder.folder_page_location
+
+    @contextmanager
+    def unstattable_scan(pinned):
+        with scandir(pinned) as scan:
+            yield [_UnstattableEntry(entry) if entry.name == "unstattable.md" else entry for entry in scan]
+
+    def refusing(*, folder, path):
+        if path == "refused.md":
+            raise library.PageLocationError("a path no page holds")
+        return page_location(folder=folder, path=path)
+
+    monkeypatch.setattr(library_folder, "dir_scandir", unstattable_scan)
+    monkeypatch.setattr(library_folder, "folder_page_location", refusing)
+
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    assert [file.path for file in walk.files] == ["kept.md"]
+    assert sorted(walk.skipped, key=lambda file: file.path) == [
+        library_folder.SkippedFile(path="refused.md", reason="name"),
+        library_folder.SkippedFile(path="unstattable.md", reason="unreadable"),
+    ]
+
+
+def test_an_answer_names_the_first_skipped_files_by_path_up_to_the_limit_and_counts_them_all(
+    folder_api, factory_work_item_project, notes, monkeypatch,
+):
+    monkeypatch.setattr(library_folder, "LIBRARY_SKIPPED_FILES_LIMIT", 3)
+    for name in ("e.md", "b.md", "sub/a.md", "d.md", "c.md"):
+        _put(folder=notes, path=name, body=b"# Caf\xe9\n")
+    _put(folder=notes, path="kept.md", body=b"# Kept\n")
+
+    saved = _save(folder_api, project_id=factory_work_item_project, folder=notes).json()
+
+    assert (saved["listed"], saved["unlisted_files"]) == (1, 5)
+    assert saved["skipped_files"] == [
+        {"path": path, "reason": "not_utf8"} for path in ("b.md", "c.md", "d.md")
+    ]
+
+
+def test_a_skipped_name_that_is_not_utf8_on_disk_is_shown_with_replacement_characters():
+    """A POSIX name that isn't valid UTF-8 comes from the folder's listing
+    with lone surrogates, which no JSON answer can encode."""
+    path = os.fsdecode(b"sub/caf\xe9.md")
+
+    skipped = library_folder._skipped(path=path, reason="name")
+
+    assert skipped.model_dump_json() == '{"path":"sub/caf\ufffd.md","reason":"name"}'
 
 
 def test_a_saved_folder_that_is_gone_refuses_a_listing(folder_api, factory_home, factory_work_item_project, notes):

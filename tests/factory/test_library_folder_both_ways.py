@@ -835,7 +835,7 @@ def _the_same_folder_saved_twice(scene: Scene) -> Seen:
     if response.status_code != 200:
         return _answered(scene, response=response, project_id=scene.project_id, before=setting["folder"], pick=pick)
     got = (response.json(), _listed_keys(scene, project_id=scene.project_id))
-    answer = {**setting, "listed": 0, "unlisted_files": 0, "unread_folders": 0}
+    answer = {**setting, "listed": 0, "unlisted_files": 0, "unread_folders": 0, "skipped_files": []}
     return Seen("allow", got=got, want=(answer, frozenset(path_key(path=path) for path in NOTES)))
 
 

@@ -55,8 +55,10 @@ from cowork.factory.contract import (
     LIBRARY_FOLDER_FILE_LIMIT,
     LIBRARY_FOLDER_WALK_ENTRY_LIMIT,
     LIBRARY_MAX_TITLE_CHARS,
+    LIBRARY_SKIPPED_FILES_LIMIT,
     LibraryFolderLimit,
     LibraryFolderRefusal,
+    LibrarySkipReason,
 )
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.findings_section import _closes, _fence_marker, page_lines
@@ -188,18 +190,30 @@ class ProjectLibraryFolder(BaseModel):
     project_page_files: list[ProjectPageFile] = Field(default_factory=list)
 
 
+class SkippedFile(BaseModel):
+    """A Markdown file a listing found but made no page for, and why."""
+
+    #: Its path in the folder, ``/``-separated, with each byte of a name that isn't valid UTF-8 shown as U+FFFD.
+    path: str
+    reason: LibrarySkipReason
+
+
 class ProjectLibraryFolderListing(ProjectLibraryFolder):
     """A Save's or a listing's answer: the setting, how many files the listing
     added as pages, and what it left out for a reason the person can see to.
     A listing of a folder over a limit lists nothing and leaves out nothing
-    else, so both counts are 0 beside ``over_limit``."""
+    else, so both counts are 0 and ``skipped_files`` is empty beside
+    ``over_limit``."""
 
     listed: int
     #: Markdown files the listing found but could not list: not valid UTF-8, over the size limit, a name Cowork
-    #: refuses, or one it could not read.
+    #: refuses, or one it could not read. The exact count, however many ``skipped_files`` names.
     unlisted_files: int = 0
     #: Folders below the Library folder that the listing could not open or read, whose files it left out.
     unread_folders: int = 0
+    #: The Markdown files ``unlisted_files`` counts, each with its reason, sorted by path: the first
+    #: ``LIBRARY_SKIPPED_FILES_LIMIT`` of them.
+    skipped_files: list[SkippedFile] = Field(default_factory=list)
 
 
 class LibraryFolderListed(NamedTuple):
@@ -208,6 +222,7 @@ class LibraryFolderListed(NamedTuple):
     listed: int = 0
     unlisted_files: int = 0
     unread_folders: int = 0
+    skipped_files: tuple[SkippedFile, ...] = ()
 
 
 #: A file's sha256, as a Save's plan names it.
@@ -494,8 +509,9 @@ class FolderWalk:
     #: Folders the walk could not open or read, whose files it left out.
     unread_folders: int = 0
     #: Markdown files counted that no page can hold: a name a page's path
-    #: can't take, or one whose modification time can't be read.
-    unlisted_files: int = 0
+    #: can't take (``name``), or one whose modification time can't be read
+    #: (``unreadable``).
+    skipped: list[SkippedFile] = field(default_factory=list)
     #: Folders on another volume than the Library folder's, which the walk
     #: leaves out (``_Walker._enters``).
     other_volume_folders: int = 0
@@ -561,6 +577,14 @@ def _listable_name(*, name: str) -> bool:
     except (UnicodeEncodeError, ValueError):
         return False
     return "\\" not in name
+
+
+def _skipped(*, path: str, reason: LibrarySkipReason) -> SkippedFile:
+    """A skipped file, its path shown as valid Unicode: a name that isn't
+    valid UTF-8 on disk comes from the folder's listing with lone
+    surrogates, which no answer can encode, so each of its bytes shows as
+    U+FFFD."""
+    return SkippedFile(path=os.fsencode(path).decode("utf-8", errors="replace"), reason=reason)
 
 
 def walk_skips_folder(*, name: str) -> bool:
@@ -714,13 +738,17 @@ class _Walker:
         path = "/".join((*parts, name))
         found.keys.add(path_key(path=path))
         if not _listable_name(name=name):
-            found.unlisted_files += 1
+            found.skipped.append(_skipped(path=path, reason="name"))
             return True
         try:
             folder_page_location(folder=self.folder, path=path)
+        except PageLocationError:
+            found.skipped.append(_skipped(path=path, reason="name"))
+            return True
+        try:
             changed = entry.stat(follow_symlinks=False).st_mtime_ns
-        except (PageLocationError, OSError):
-            found.unlisted_files += 1
+        except OSError:
+            found.skipped.append(_skipped(path=path, reason="unreadable"))
             return True
         found.files.append(FolderFile(path=path, changed_at=_file_time(ns=changed)))
         return True
@@ -761,8 +789,8 @@ def walk_library_folder(*, folder: Path, stop: threading.Event | None = None) ->
     included, and stops once it has counted ``LIBRARY_FOLDER_FILE_LIMIT`` + 1
     or visited more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries
     (``FolderWalk.over_limit``). It counts a Markdown file under a name a
-    page can't hold, or whose modification time it can't read, as
-    ``unlisted_files``. A set ``stop`` ends the walk at its next entry or
+    page can't hold, or whose modification time it can't read, among
+    ``skipped``. A set ``stop`` ends the walk at its next entry or
     folder (``FolderWalk.stopped``).
 
     Raises ``LibraryFolderError`` ``library_folder_not_found`` when the
@@ -1782,14 +1810,21 @@ class _ReadFile(NamedTuple):
 @dataclass
 class _ListingCount:
     listed: int = 0
-    #: Files that were gone, were links or over the size limit when read, or couldn't be read.
-    unread: int = 0
-    #: Files no page keeps: not valid UTF-8, or a path or title a page can't hold.
-    refused: int = 0
+    #: Files that were links or over the size limit when read, or couldn't be read. A file gone or replaced by
+    #: something other than a file since the walk is in neither list: the folder no longer holds it.
+    unread: list[SkippedFile] = field(default_factory=list)
+    #: Files no page keeps: not valid UTF-8, over the size limit, or a path or title a page can't hold.
+    refused: list[SkippedFile] = field(default_factory=list)
     #: Files another listing added first.
     taken: int = 0
     #: Whether a set stop ended the listing before its last batch's write.
     stopped: bool = False
+
+
+#: What a read that found no bytes to list answers, as the reason a listing
+#: skipped the file. A file the read found gone (``missing``) or replaced
+#: by something other than a file (``not_regular``) is no skip.
+_UNREAD_REASONS: Mapping[str, LibrarySkipReason] = {"too_large": "too_large", "link": "unreadable"}
 
 
 def _read_batches(
@@ -1811,11 +1846,15 @@ def _read_batches(
         try:
             snapshot = _page_snapshot(location=folder_page_location(folder=folder, path=file.path))
         except (OSError, PageLocationError):
-            snapshot = None
-        if snapshot is None or not isinstance(snapshot.body, bytes):
-            count.unread += 1
+            count.unread.append(_skipped(path=file.path, reason="unreadable"))
             continue
         body = snapshot.body
+        if not isinstance(body, bytes):
+            # A file gone, or replaced by something other than a file or a link, since the walk is no skip.
+            reason = _UNREAD_REASONS.get(body)
+            if reason is not None:
+                count.unread.append(_skipped(path=file.path, reason=reason))
+            continue
         changed_at = file.changed_at if snapshot.modified_ns is None else _file_time(ns=snapshot.modified_ns)
         if batch and (len(batch) == LISTING_BATCH_PAGES or size + len(body) > _LISTING_BATCH_BYTES):
             yield batch
@@ -1827,8 +1866,12 @@ def _read_batches(
 
 
 #: The refusals of ``list_folder_file_in_transaction`` that leave a file
-#: unlisted rather than stop the listing. Each one writes nothing.
-_SKIPPED_REFUSALS = frozenset({"page_path_taken", "invalid_argument", "page_file_not_text", "page_file_too_large"})
+#: unlisted rather than stop the listing, each with the reason the answer
+#: names it by. Each one writes nothing. ``page_path_taken`` leaves a file
+#: unlisted too, but another listing added it first, so it is no skip.
+_SKIPPED_REFUSALS: Mapping[str, LibrarySkipReason] = {
+    "page_file_not_text": "not_utf8", "page_file_too_large": "too_large", "invalid_argument": "name",
+}
 
 
 def _list_batch(
@@ -1843,12 +1886,13 @@ def _list_batch(
                 kind="source", title=_read_title(read=read), body=read.body, changed_at=read.changed_at, at=at,
             )
         except LibraryError as error:
-            if error.code not in _SKIPPED_REFUSALS:
-                raise
             if error.code == "page_path_taken":
                 count.taken += 1
-            else:
-                count.refused += 1
+                continue
+            reason = _SKIPPED_REFUSALS.get(error.code)
+            if reason is None:
+                raise
+            count.refused.append(_skipped(path=read.file.path, reason=reason))
             continue
         count.listed += 1
 
@@ -1921,7 +1965,12 @@ def list_library_folder(
     that no page could be made for (``unlisted_files``): a name a page can't
     hold, a file over the size limit or not valid UTF-8, or one that couldn't
     be read, and the folders below that couldn't be read
-    (``unread_folders``). A folder over a limit answers all three as 0.
+    (``unread_folders``). ``skipped_files`` names the first
+    ``LIBRARY_SKIPPED_FILES_LIMIT`` of the files ``unlisted_files`` counts,
+    by path, each with its reason. A file gone or replaced by something
+    other than a file between the walk and its read is in neither, and
+    neither is one another listing added first. A folder over a limit
+    answers all three counts as 0 and names no file.
 
     Raises ``LibraryFolderProjectNotFound`` when the project has no Library
     folder of its own, and ``LibraryFolderError``
@@ -1966,9 +2015,9 @@ def list_library_folder(
             "event": "factory_library_folder_listed", "project_id": str(project_id),
             "outcome": outcome, "over_limit": walk.over_limit,
             "count": count.listed,
-            "markdown_files": walk.markdown_files, "unread_files": count.unread, "refused_files": count.refused,
-            "taken_files": count.taken, "unread_folders": walk.unread_folders,
-            "unlisted_walk_files": walk.unlisted_files, "other_volume_folders": walk.other_volume_folders,
+            "markdown_files": walk.markdown_files, "unread_files": len(count.unread),
+            "refused_files": len(count.refused), "taken_files": count.taken, "unread_folders": walk.unread_folders,
+            "unlisted_walk_files": len(walk.skipped), "other_volume_folders": walk.other_volume_folders,
         },
     )
     if count.listed:
@@ -1977,9 +2026,10 @@ def list_library_folder(
         notifier_for(db_uri=db_uri).publish_state_change()
     if walk.over_limit is not None:
         return LibraryFolderListed()
+    skipped = sorted([*walk.skipped, *count.unread, *count.refused], key=lambda file: file.path)
     return LibraryFolderListed(
-        listed=count.listed, unlisted_files=walk.unlisted_files + count.unread + count.refused,
-        unread_folders=walk.unread_folders,
+        listed=count.listed, unlisted_files=len(skipped), unread_folders=walk.unread_folders,
+        skipped_files=tuple(skipped[:LIBRARY_SKIPPED_FILES_LIMIT]),
     )
 
 
