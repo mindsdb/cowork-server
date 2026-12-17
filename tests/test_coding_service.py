@@ -2781,6 +2781,113 @@ def test_reused_codex_runtime_without_web_search_skips_the_zdr_read(
     assert len(engine.configs) == 1
 
 
+def _task_with_a_running_turn(tmp_path: Path, engine: FakeEngine, mode: PermissionMode):
+    engine.block_until_release = True
+    service = service_with(tmp_path, engine)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn", permission_mode=mode),
+        CREDS, "fake", "fake-model",
+    )
+    assert engine.started.wait(timeout=1)
+    return service, created
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (PermissionMode.supervised, PermissionMode.full_access),
+    (PermissionMode.full_access, PermissionMode.supervised),
+])
+def test_a_permission_chosen_mid_turn_starts_with_the_next_turn(
+    tmp_path: Path, before: PermissionMode, after: PermissionMode,
+) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, before)
+
+    updated = service.update_session_config(created.id, SessionUpdateRequest(permission_mode=after))
+    assert (updated.permission_mode, updated.next_permission_mode) == (before, after)
+    assert engine.closed == 0
+    # Queued work is the next turn, with nothing sent by hand in between.
+    service.queue_turn(created.id, "Second turn")
+    engine.release_events.set()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and engine.prompts[-1] != "Second turn":
+        time.sleep(0.01)
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    assert [config.permission_mode for config in engine.configs] == [before, after]
+    settled = service.get_session(created.id)
+    assert (settled.permission_mode, settled.next_permission_mode) == (after, None)
+    assert settled.network_access is True
+
+
+def test_permission_changed_after_reservation_waits_for_the_following_turn(tmp_path: Path, monkeypatch) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    # Hold the worker after the server has accepted the turn but before it opens the runtime.
+    release = threading.Event()
+    execute = service.turns.execute
+
+    def delayed_execute(*args, **kwargs):
+        assert release.wait(timeout=5)
+        execute(*args, **kwargs)
+
+    monkeypatch.setattr(service.turns, "execute", delayed_execute)
+    service.submit_turn(created.id, "Second turn", CREDS)
+    try:
+        service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access))
+    finally:
+        release.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].permission_mode == PermissionMode.supervised
+    assert service.get_session(created.id).next_permission_mode == PermissionMode.full_access
+    _run_turn(service, created.id, "Third turn")
+    assert engine.configs[-1].permission_mode == PermissionMode.full_access
+
+
+def test_choosing_the_running_permission_again_drops_the_change(tmp_path: Path) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+
+    service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access))
+    back = service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.supervised))
+    assert back.next_permission_mode is None
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+    _run_turn(service, created.id, "Second turn")
+    assert len(engine.configs) == 1
+
+
+def test_only_the_permission_can_change_mid_turn(tmp_path: Path) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+
+    with pytest.raises(RuntimeError, match="Wait for the active turn"):
+        service.update_session_config(
+            created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access, model="other-model")
+        )
+    assert service.get_session(created.id).next_permission_mode is None
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+
+def test_a_chosen_permission_waits_for_the_task_terminal(tmp_path: Path) -> None:
+    # Applying it restarts the runtime, which would end the terminal.
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+    service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access))
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    service.start_terminal(created.id, CREDS, 120, 40)
+    with pytest.raises(RuntimeError, match="Stop the task terminal"):
+        service.submit_turn(created.id, "Second turn", CREDS)
+    engine.terminal_exit(0, None)
+    _run_turn(service, created.id, "Second turn")
+    assert engine.configs[-1].permission_mode == PermissionMode.full_access
+
+
 def test_task_controls_clear_the_effort_only_on_an_explicit_null(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     service = service_with(tmp_path, FakeEngine())
