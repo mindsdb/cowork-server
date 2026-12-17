@@ -195,8 +195,7 @@ _MEMORY_FOLDERS = frozenset(
 # are not what the cell printed. History rows can hold the single note older
 # anton wrote, with the sentence that introduced the kept end.
 _TRUNCATION_NOTES = re.compile(
-    r"\n\.\.\.\nAttention! The output has been truncated because it reached the [^\n]*\n(?:\.\.\.\n)?"
-    r"|\n\nAttention! The output was truncated because it reached the [^\n]*(?:\n|\Z)"
+    r"\n(?:\.\.\.)?\nAttention! The output (?:has been|was) truncated because it reached the [^\n]*(?:\n(?:\.\.\.\n)?|\Z)"
     r"|\n\n\.\.\. \(truncated, \d+ chars total\)[^\n]*(?:\nThe last [\d,]+ characters of the output follow\.)?(?:\n+|\Z)"
 )
 

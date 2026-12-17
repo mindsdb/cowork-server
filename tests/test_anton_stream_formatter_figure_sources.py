@@ -504,28 +504,6 @@ class TestStepsFromTheTurnsToolRows:
         assert figures["250"]["sources"] == [{"tool_use_id": "toolu_rows", "page": None}]
         assert figures["7"]["origin"] == "none"
 
-    @pytest.mark.parametrize(("logs", "lint"), [
-        ("", ""),
-        ("HTTP Request: GET /stock 200 OK", ""),
-        ("", "\n\n[artifact lint]\nsales-report/index.html, line 42: unclosed <div>"),
-    ], ids=["alone", "before-logs", "before-lint"])
-    async def test_a_replayed_cells_truncation_note_is_not_what_it_printed(self, logs: str, lint: str):
-        """format_cell_result cuts printed output past 10,000 characters and
-        notes how long it was."""
-        stdout = "P100,S1,250\n" + "x" * 10_100
-        code = "print(dump)"
-        result = format_cell_result(Cell(code=code, stdout=stdout, stderr="", error=None, logs=logs)) + lint
-
-        events = await _run_turn(
-            TurnContext(question="What is at S1?"),
-            StreamTextDelta(text=f"S1 holds 250 units; the dump ran {len(stdout)} characters."),
-            TurnHistory(_tool_rows("toolu_rows", "scratchpad", {"action": "exec", "name": "main", "code": code}, result)),
-        )
-
-        figures = _by_text(_figures(events))
-        assert figures["250"]["origin"] == "step"
-        assert figures[str(len(stdout))]["origin"] == "none"
-
     @pytest.mark.parametrize("notes", [
         (
             "\n...\nAttention! The output has been truncated because it reached the 10,000-character limit. The first "
@@ -543,18 +521,22 @@ class TestStepsFromTheTurnsToolRows:
             "The last 4,000 characters of the output follow.\n",
             "",
         ),
-    ], ids=["two-notes", "older-note-before-the-kept-end"])
-    @pytest.mark.parametrize("replayed", [True, False], ids=["replayed", "live"])
-    async def test_numbers_in_truncation_notes_are_not_what_a_cell_printed(self, notes: tuple[str, str], replayed: bool):
+        ("", "\n\n... (truncated, 14867 chars total)"),
+    ], ids=["two-notes", "older-note-before-the-kept-end", "older-note-at-the-end"])
+    @pytest.mark.parametrize(("replayed", "logs"), [
+        (True, ""), (True, "HTTP Request: GET /stock 200 OK"), (False, ""),
+    ], ids=["replayed", "replayed-before-logs", "live"])
+    async def test_numbers_in_truncation_notes_are_not_what_a_cell_printed(
+        self, notes: tuple[str, str], replayed: bool, logs: str,
+    ):
         middle, end = notes
         code = "print(dump)"
-        cell = Cell(code=code, stdout=f"P100,S1,250\nP2{middle}00,S1,310\n{end}", stderr="", error=None)
-        call = {"action": "exec", "name": "main", "code": code}
+        cell = Cell(code=code, stdout=f"P100,S1,250\nP2{middle}00,S1,310\n{end}", stderr="", error=None, logs=logs)
         answer = StreamTextDelta(text="S1 holds 250 and 310 units of 4,000; 4,867 or 14867 are elsewhere, P200 too.")
         steps = (
-            [answer, TurnHistory(_tool_rows("toolu_rows", "scratchpad", call, format_cell_result(cell)))]
+            [answer, TurnHistory(_cell_rows("toolu_rows", code=code, stdout=cell.stdout, logs=logs))]
             if replayed else
-            [*_tool_call("toolu_rows", "scratchpad", call),
+            [*_tool_call("toolu_rows", "scratchpad", {"action": "exec", "name": "main", "code": code}),
              StreamToolResult(id="toolu_rows", name="scratchpad", action="exec", content=json.dumps(asdict(cell))), answer]
         )
 
