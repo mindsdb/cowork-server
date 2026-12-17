@@ -1,5 +1,5 @@
 """Both ways for the picks a start opens on (both_ways_recommended_picks.py). The base openings come from the fixture
-below, which the same module captured in an export of adab5d788, this branch's base. The head runs here.
+below, which the same module captured in an export of 8f2262eae, this branch's base. The head runs here.
 
 The numbers, over 75 cases: the prefill route for each of the four harnesses and for the route's own choice of
 harness, under 14 sources each (70), and a coordinator's proposal card under 5.
@@ -24,9 +24,9 @@ from tests.factory.both_ways_recommended_picks import (  # noqa: F401 - both_way
     CASES, SAVED, Opening, Openings, both_ways_picks, run_case,
 )
 
-BASE_COMMIT = "adab5d78844f725020ecde9483e5c68288088562"
+BASE_COMMIT = "8f2262eae2a0aadc45d1cbcb2b142aa432546ed2"
 BASE = Openings.model_validate_json(
-    (Path(__file__).parent / "fixtures" / "recommended_picks_both_ways_adab5d788.json").read_text(encoding="utf-8"),
+    (Path(__file__).parent / "fixtures" / "recommended_picks_both_ways_8f2262eae.json").read_text(encoding="utf-8"),
 )
 #: The sources under which nothing fills the pick and the recommendation can't stand in, so the opening stays the
 #: harness's own. MindsHub's catalog is read for an engine start alone.

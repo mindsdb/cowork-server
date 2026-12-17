@@ -1,8 +1,8 @@
 """Both ways for the picks a start opens on: the prefill route for each harness under each source of a pick, and the
 card a coordinator's proposal opens.
 
-The module imports only what the base commit adab5d788 had. It ran in an export of that commit to capture
-fixtures/recommended_picks_both_ways_adab5d788.json, and test_recommended_picks_both_ways.py runs it at the head and
+The module imports only what the base commit 8f2262eae had. It ran in an export of that commit to capture
+fixtures/recommended_picks_both_ways_8f2262eae.json, and test_recommended_picks_both_ways.py runs it at the head and
 compares. To capture the base again, export the commit with `git archive`, copy this module into its tests/factory,
 and run it there as a test file, without xdist, with RECOMMENDED_PICKS_CAPTURE naming the fixture's path and
 RECOMMENDED_PICKS_COMMIT the full commit.
