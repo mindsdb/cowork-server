@@ -66,6 +66,15 @@ class WorkItemFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CloseHandoff(WorkItemFields):
+    """The signed hand-off the window offers to close. The page's fallback after Not now has no open ask."""
+
+    session_id: NonemptyText
+    sign_off_seq: int = Field(strict=True, gt=0)
+    next_agent: FlowAgent
+    handoff_seq: int | None = Field(strict=True, gt=0)
+
+
 class SourceLink(WorkItemFields):
     provider: Literal["linear", "github"]
     ref: NonemptyText
