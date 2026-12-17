@@ -68,12 +68,6 @@ def _write(*, output: BinaryIO, line: WatchBatch | WatchFailure) -> None:
     output.flush()
 
 
-def _discard_output() -> None:
-    """Point standard output at the null device, so the interpreter's flush
-    at exit doesn't fail on the pipe nothing reads."""
-    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-
-
 def _report(*, request: WatchRequest, output: BinaryIO) -> int:
     try:
         for changes in watch(
@@ -96,9 +90,9 @@ def main() -> int:
     try:
         return _report(request=request, output=sys.stdout.buffer)
     except BrokenPipeError:
-        # Nothing reads the output any more.
-        _discard_output()
-        return 0
+        # Nothing reads the output any more. Leave without the interpreter's
+        # flush of standard output at exit, which would fail on the same pipe.
+        os._exit(0)
 
 
 if __name__ == "__main__":
