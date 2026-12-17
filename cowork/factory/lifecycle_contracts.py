@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cowork.factory.ask_records import DraftPr
 from cowork.factory.linear_contracts import LinearWriteKind
-from cowork.factory.work_item_contracts import WorkItem
+from cowork.factory.work_item_contracts import CloseHandoff, WorkItem
 
 
 Action = Literal["done", "drop", "reopen"]
@@ -28,6 +28,7 @@ class Confirmation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: str | None = Field(default=None, min_length=1, max_length=128)
     pending: PendingCheck | None = None
+    close_handoff: CloseHandoff | None = None
     replay_only: bool = False
     confirm: bool = False
     confirmation_token: str | None = Field(default=None, max_length=64)

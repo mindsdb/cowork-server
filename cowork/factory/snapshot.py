@@ -49,7 +49,8 @@ from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
-    approved_start_draft, current_flow_session, linear_ticket_pending, starts_on_their_way, takes_linear_ticket,
+    approved_start_draft, close_after_sign_off, current_flow_session,
+    latest_sign_off, linear_ticket_pending, starts_on_their_way, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
@@ -69,7 +70,7 @@ from cowork.factory.session_rows import agents_row_name, read_session_rows
 from cowork.factory.session_state import SessionRow
 from cowork.factory.sign_off_line import lines_on_their_way
 from cowork.factory.suggested_picks import read_anton_on_mindshub
-from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, PR_FIX, FlowAgent, WorkItem, WorkKind
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, PR_FIX, CloseHandoff, FlowAgent, WorkItem, WorkKind
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
@@ -642,28 +643,39 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
     return changed
 
 
-def _start_sign_off(*, session: Session, item: WorkItem) -> StartSignOff | None:
-    """The Sign off that counts for ``item``'s current Plan, read as the next-agent route reads it before it opens
-    Build (``handoff_answers._next_agent_in_transaction``), or None off Plan and before that Sign off."""
-    if item.state != "in_progress" or item.flow_step != "start_work":
-        return None
+def handoff_choices(
+    *, session: Session, item: WorkItem, start_pending: bool,
+) -> tuple[StartSignOff | None, CloseHandoff | None]:
+    """Read the current Plan's sign-off and the forward hand-off the person may close. The Done route reads
+    these same choices again in its closing transaction, after any concurrent Start or new sign-off."""
+    if (item.item_type != "work_item" or item.state != "in_progress"
+            or item.flow_step not in ("start_work", "build")):
+        return None, None
     subject = current_flow_session(session=session, item=item)
     if subject is None:
-        return None
-    signed = approved_start_draft(session=session, item=item, subject_session_id=subject)
-    if signed is None:
-        return None
-    return StartSignOff(
-        session_id=subject, linear_ticket_due=linear_ticket_pending(session=session, item=item, signed=signed),
-    )
+        return None, None
+    plan = None
+    if item.flow_step == "start_work":
+        signed = approved_start_draft(session=session, item=item, subject_session_id=subject)
+        if signed is not None:
+            plan = StartSignOff(session_id=subject, linear_ticket_due=linear_ticket_pending(
+                session=session, item=item, signed=signed,
+            ))
+    else:
+        signed = latest_sign_off(session=session, item=item, subject_session_id=subject)
+    if (signed is None or signed.state != "answered" or signed.decision != "sign_off" or start_pending
+            or (plan is not None and plan.linear_ticket_due)):
+        return plan, None
+    return plan, close_after_sign_off(session=session, item=item, subject=subject, signed=signed)
 
 
-def handoffs_under_way(*, session: Session, owner_user_id: str) -> set[str]:
+def handoffs_under_way(*, session: Session, owner_user_id: str, starts: set[str] | None = None) -> set[str]:
     """The owner's open work items with a hand-off on its way to an agent (``SnapshotWorkItem.handoff_under_way``): a
     Start whose launch hasn't used its go yet, or a Sign off whose line hasn't started the agent's next turn yet. The
     side bar and ⌘K search both read it."""
-    items = starts_on_their_way(session=session, owner_user_id=owner_user_id) | lines_on_their_way(
-        db=session, owner=owner_user_id)
+    if starts is None:
+        starts = starts_on_their_way(session=session, owner_user_id=owner_user_id)
+    items = starts | lines_on_their_way(db=session, owner=owner_user_id)
     if not items:
         return items
     closed = session.exec(select(FactoryWorkItemRow.id).where(
@@ -678,18 +690,19 @@ def _work_items(*, session: Session, owner_user_id: str | None) -> list[Snapshot
     changed = _changed_seqs(session=session, owner_user_id=owner_user_id)
     items = read_owner_work_items(session=session, owner_user_id=owner_user_id)
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
-    under_way = handoffs_under_way(session=session, owner_user_id=owner_user_id)
-    return [
-        SnapshotWorkItem(
+    starts = starts_on_their_way(session=session, owner_user_id=owner_user_id)
+    under_way = handoffs_under_way(session=session, owner_user_id=owner_user_id, starts=starts)
+    result = []
+    for item in items:
+        plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts)
+        result.append(SnapshotWorkItem(
             **item.model_dump(), changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
             # Only an item in progress at Plan waits for its ticket, so no other item's Project is read.
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
-            start_sign_off=_start_sign_off(session=session, item=item),
-            handoff_under_way=item.id in under_way,
-        )
-        for item in items
-    ]
+            start_sign_off=plan, close_handoff=close, handoff_under_way=item.id in under_way,
+        ))
+    return result
 
 
 def _latest_pages(
