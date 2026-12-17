@@ -337,7 +337,7 @@
     "version": 3
   },
   "kickoff-ticket": {
-    "current": "db2b55dd3c507bc6756c90af0d4bccc88ed6d4de93737db839d4f22fb51f33df",
+    "current": "3fb100abfc78ce32f922ce463f4529d92c04316436dc82854d8bd59f8fb9bf8f",
     "introduced": 11,
     "shipped": [
       "0069357da20c1aa0e7bb5c42333c78042f346aa94e0a424392bd86b41e67161c",
