@@ -97,6 +97,7 @@ def test_an_access_card_lists_each_path_and_the_network_its_click_grants() -> No
                 {"path": {"type": "special", "value": {"kind": "root"}}, "access": "read"},
                 {"path": {"type": "special", "value": {"kind": "project_roots", "subpath": "build"}}, "access": "write"},
                 {"path": {"type": "glob_pattern", "pattern": "/repo/**/*.env"}, "access": "deny"},
+                {"path": {"type": "path", "path": "/repo/cache"}, "access": "write"},
             ],
         }},
     })
@@ -104,7 +105,7 @@ def test_an_access_card_lists_each_path_and_the_network_its_click_grants() -> No
     assert pending.grant == ApprovalGrant(network=True, paths=[
         GrantedPath(path="/etc/hosts", access="read"), GrantedPath(path="/repo/out", access="write"),
         GrantedPath(path="/", access="read"), GrantedPath(path="/repo/build", access="write"),
-        GrantedPath(path="/repo/**/*.env", access="deny"),
+        GrantedPath(path="/repo/**/*.env", access="deny"), GrantedPath(path="/repo/cache", access="write"),
     ])
 
 
