@@ -27,7 +27,7 @@ from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_factory_mcp import agent_token, denials, end, library_call, rpc, started_from_the_box
-from tests.factory.test_library_project_folder import _put
+from tests.factory.test_library_project_folder import _put, save_handing_over
 from tests.factory.test_project_notes_write_read import hooks
 from tests.factory.test_shared_context import turn
 
@@ -90,11 +90,17 @@ class Shared:
             source=SourceText(type="text", markdown=markdown),
         )).page_id
 
-    def folder(self, *, path, files: dict[str, str]):
-        """Make ``path`` the project's own Library folder, holding ``files``."""
+    def folder(self, *, path, files: dict[str, str], hand_over: bool = True):
+        """Make ``path`` the project's own Library folder, holding ``files``, and unless ``hand_over`` is False hand
+        over its top-level README.md, context.md, state.md and log.md as the project's own pages."""
         for name, text in files.items():
             _put(folder=path, path=name, body=text.encode())
-        save_library_folder(db_uri=self.db_uri, owner_user_id=OWNER, project_id=UUID(self.project_id), picked=str(path))
+        if hand_over:
+            save_handing_over(db_uri=self.db_uri, project_id=self.project_id, folder=path)
+        else:
+            save_library_folder(
+                db_uri=self.db_uri, owner_user_id=OWNER, project_id=UUID(self.project_id), picked=str(path),
+            )
         return path
 
 
@@ -413,6 +419,15 @@ async def test_any_other_path_is_not_found_and_is_no_security_denial(shared, not
     """The Log's path finds its page, which Shared context opens to no agent."""
     assert await shared.call("library_read", address=address) == "not_found"
     assert denials(shared.home, "build") == []
+
+
+async def test_a_log_the_person_kept_an_ordinary_page_opens_to_every_agent_as_reference_data(shared, tmp_path):
+    """Only the project's own Log stays closed under Shared context. A log.md the person didn't hand over at the Save
+    is a source like any other file in the folder."""
+    shared.folder(path=tmp_path / "notes", files={"log.md": "# Log\n\nOurs.\n"}, hand_over=False)
+    read = await shared.call("library_read", address="log.md")
+    assert (read["markdown"], read["trust"]) == ("# Log\n\nOurs.\n", DATA)
+    assert [page["path"] for page in (await shared.call("project_context"))["library"]["pages"]] == ["log.md"]
 
 
 async def test_an_address_far_past_the_cap_answers_not_found_at_once(shared, notes):

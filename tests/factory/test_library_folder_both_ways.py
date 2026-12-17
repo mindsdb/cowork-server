@@ -73,8 +73,10 @@ from tests.factory.test_library_folder import (
     _look,
     _pages,
     _path,
+    _plan,
     _real,
     _save,
+    _save_handing_over,
     _set_folder,
     _store_file,
     _the_persons_home,
@@ -289,6 +291,31 @@ def _saved(scene: Scene, pick: Pick) -> Seen:
 
 def _save_row(build: Callable[[Scene], Pick]) -> Callable[[Scene], Seen]:
     return lambda scene: _saved(scene, build(scene))
+
+
+def _handed_over(change: Callable[[Scene], None]) -> Callable[[Scene], Seen]:
+    """Plan the notes repository with a log.md of the person's, let ``change`` happen while the dialog is open, then
+    save it, handing the log.md over as the plan offered it."""
+    def run(scene: Scene) -> Seen:
+        _put(folder=scene.notes, path="log.md", body=b"# Log\n\nOurs.\n")
+        planned = _plan(scene.api, project_id=scene.project_id, folder=scene.notes)
+        offers = [offer for offer in planned.json()["project_page_files"] if offer["path"] == "log.md"]
+        assert [offer["may_take"] for offer in offers] == [True]
+        change(scene)
+        before = _setting(scene, project_id=scene.project_id)
+        response = _save_handing_over(scene.api, project_id=scene.project_id, folder=scene.notes, offers=offers)
+        pick = Pick(folder=scene.notes, path="log.md" if response.status_code == 409 else None,
+                    listed=(*NOTES, "log.md"))
+        return _answered(scene, response=response, project_id=scene.project_id, before=before, pick=pick)
+    return run
+
+
+def _the_person_edits_that_log(scene: Scene) -> None:
+    (scene.notes / "log.md").write_bytes(b"# Log\n\nOurs.\n\nOne more line.\n")
+
+
+def _the_person_edits_another_note(scene: Scene) -> None:
+    (scene.notes / "people/Sam.md").write_bytes(b"# Sam\n\nMoved to Tuesdays.\n")
 
 
 def _looked(change: Callable[[Scene], Pick]) -> Callable[[Scene], Seen]:
@@ -1437,6 +1464,11 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
          _save_row(lambda scene: _a_pasted_screenshot_in_the_store(scene, readable=False))), (PERMISSION_BITS,)),
     (Row("a-pasted-screenshot-cowork-reads-in-its-own-data-folder", "allow",
          _save_row(lambda scene: _a_pasted_screenshot_in_the_store(scene, readable=True))), ()),
+    # A log.md the person hands over, edited while the dialog is open, beside another note edited then.
+    (Row("a-handed-over-log-edited-since-its-plan", "library_folder_project_pages_changed",
+         _handed_over(_the_person_edits_that_log)), ()),
+    (Row("another-note-edited-since-a-handed-over-logs-plan", "allow",
+         _handed_over(_the_person_edits_another_note)), ()),
     # A project that has a folder beside the same folder saved again and a second project.
     (Row("a-second-folder-for-a-project-that-has-one", "library_folder_already_set",
          _save_row(_a_second_folder_for_a_project_that_has_one)), ()),

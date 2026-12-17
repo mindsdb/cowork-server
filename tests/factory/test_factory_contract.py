@@ -44,7 +44,7 @@ def test_the_mirrored_values():
         "library_folder_unwritable", "library_folder_too_many_entries", "library_folder_page_file_unkept",
         "library_folder_worktrees_folder", "library_folder_memory_folder", "library_folder_agent_config",
         "library_folder_images_read_only", "library_folder_images_link", "library_folder_images_not_a_folder",
-        "library_folder_image_exists", "library_folder_images_unreadable",
+        "library_folder_image_exists", "library_folder_images_unreadable", "library_folder_project_pages_changed",
     )
     assert get_args(contract.WorktreesFolderRefusal) == (
         "worktrees_folder_private", "worktrees_folder_git", "worktrees_folder_unwritable", "worktrees_folder_overlap",
@@ -54,6 +54,7 @@ def test_the_mirrored_values():
     assert contract.FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH == (
         "/api/v1/factory/projects/{project_id}/library-folder/listing"
     )
+    assert contract.FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH == "/api/v1/factory/projects/{project_id}/library-folder/plan"
     assert contract.LIBRARY_MAX_FILE_BYTES == 10 * 1024 * 1024
     assert contract.FACTORY_LIBRARY_PAGES_PATH == "/api/v1/factory/library/pages"
     assert contract.FACTORY_SIGNED_IN_HEADER == "X-Cowork-Factory-Signed-In"
@@ -714,7 +715,8 @@ def test_the_answer_history_route_and_body():
 def test_the_library_folder_routes_and_bodies():
     """A project's own Library folder, as cowork's src/shared/factory-contract.ts mirrors it: the
     routes the setting row calls, their bodies, a refusal's detail, and the page summary's file origin.
-    The project-library-folder contract marker stands for all of them."""
+    The project-library-folder contract marker stands for all of them, and library-folder-project-pages for the
+    Save's plan and hand-over."""
     from fastapi.routing import APIRoute
 
     from cowork.factory.library_contracts import LibraryPage
@@ -731,13 +733,19 @@ def test_the_library_folder_routes_and_bodies():
         LibraryFolderProjectRefused,
         ProjectLibraryFolder,
         ProjectLibraryFolderListing,
+        ProjectLibraryFolderPlan,
+        ProjectLibraryFolderPlanRequest,
         ProjectLibraryFolderSave,
+        ProjectPageFile,
+        ProjectPageFileOffer,
+        ProjectPageHandOver,
     )
     from cowork.factory.schemas import factory_api_markers
     from cowork.server import create_app
 
     assert "project-library-folder" in factory_api_markers()
     assert "library-folder-review" in factory_api_markers()
+    assert "library-folder-project-pages" in factory_api_markers()
     served = {
         (route.path, method)
         for route in create_app().routes if isinstance(route, APIRoute)
@@ -747,17 +755,26 @@ def test_the_library_folder_routes_and_bodies():
         (contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH, "GET"),
         (contract.FACTORY_PROJECT_LIBRARY_FOLDER_PATH, "PATCH"),
         (contract.FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH, "POST"),
+        (contract.FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH, "POST"),
     } <= served
     assert list(ProjectLibraryFolder.model_fields) == [
         "project_id", "folder", "saved_at", "listed_at", "over_limit_at", "over_limit", "file_limit", "entry_limit",
+        "project_page_files",
     ]
+    assert list(ProjectPageFile.model_fields) == ["path", "kind"]
     assert ProjectLibraryFolder.model_fields["over_limit"].annotation == contract.LibraryFolderLimit | None
     assert ProjectLibraryFolder.model_fields["file_limit"].default == contract.LIBRARY_FOLDER_FILE_LIMIT
     assert ProjectLibraryFolder.model_fields["entry_limit"].default == contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT
     assert list(ProjectLibraryFolderListing.model_fields) == [
         *ProjectLibraryFolder.model_fields, "listed", "unlisted_files", "unread_folders",
     ]
-    assert list(ProjectLibraryFolderSave.model_fields) == ["folder"]
+    assert list(ProjectLibraryFolderSave.model_fields) == ["folder", "hand_over"]
+    assert list(ProjectPageHandOver.model_fields) == ["path", "sha256"]
+    assert list(ProjectLibraryFolderPlanRequest.model_fields) == ["folder"]
+    assert list(ProjectLibraryFolderPlan.model_fields) == ["project_page_files"]
+    assert list(ProjectPageFileOffer.model_fields) == [
+        "path", "kind", "holds_text", "sha256", "may_take", "project_page_path",
+    ]
     # A refusal's detail is one of four shapes, chosen by its code, so each code carries exactly the extra the
     # desktop reads for it and no code goes without it.
     shapes = {

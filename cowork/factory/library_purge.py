@@ -59,7 +59,9 @@ from cowork.factory.library import (
     _warn_and_go_on,
     page_location,
     record_unlisted_file_in_transaction,
+    store_file_holds_only,
     store_library_folder,
+    untouched_project_page,
 )
 from cowork.factory.library_contracts import path_key
 from cowork.factory.library_folder import walk_skips_folder
@@ -1404,6 +1406,60 @@ def delete_page(*, session: Session, page: LibraryPageRow, marked: SetAsideMarke
     if location.folder.picked:
         _remove_store_copy(session=session, page=page)
     _delete_rows(session=session, page=page, digests=digests)
+
+
+class DroppedTemplate(NamedTuple):
+    """A template a Save dropped, whose file in the store goes once the Save commits."""
+
+    page_id: str
+    location: PageLocation
+    #: The sha256 of each of its stored versions.
+    digests: frozenset[str]
+
+
+def drop_untouched_project_page_in_transaction(
+    *, session: Session, page: LibraryPageRow, store: Path,
+) -> DroppedTemplate:
+    """Delete an untouched template of one of the project's own pages
+    (``untouched_project_page``) in a Library folder Save's write, so the
+    person's file can take its kind: its versions, its row and its blobs
+    (``_delete_rows``). Returns what names its file in the store's Library
+    folder, ``store``, which the caller removes once the write commits
+    (``remove_dropped_store_file``), so a Save that rolls back keeps the
+    template whole. Raises ``ValueError`` for a page that isn't untouched,
+    and ``PageLocationError`` for a stored path the store can't hold."""
+    if not untouched_project_page(session=session, page=page, store=store):
+        raise ValueError("only an untouched project page template may be dropped")
+    dropped = DroppedTemplate(
+        page_id=page.page_id, location=_store_page_location(store=store, page=page),
+        digests=_stored_versions(session=session, page_id=page.page_id),
+    )
+    _delete_rows(session=session, page=page, digests=dropped.digests)
+    return dropped
+
+
+def remove_dropped_store_file(*, dropped: DroppedTemplate) -> None:
+    """Remove a dropped template's file from the store's Library folder
+    (``_remove_page_file``) after the Save that dropped it commits. A file
+    that no longer holds the template, such as one an editor saved during
+    the Save, and a file that can't be removed stay and are logged: no row
+    names them, and nothing reads the store's copy of a page whose project
+    has its own Library folder."""
+    error_class = None
+    if store_file_holds_only(location=dropped.location, digests=dropped.digests):
+        try:
+            _remove_page_file(
+                location=dropped.location, page_id=dropped.page_id, keep_file=False, stored=dropped.digests,
+            )
+            return
+        except OSError as error:
+            error_class = type(error).__name__
+    logger.warning(
+        "Kept a dropped project page template's file",
+        extra={
+            "event": "factory_library_template_file_kept", "page_id": dropped.page_id, "error_class": error_class,
+        },
+    )
 
 
 def _delete_rows(*, session: Session, page: LibraryPageRow, digests: frozenset[str]) -> None:
