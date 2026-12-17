@@ -331,6 +331,20 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
             release_in_transaction(session=db, session_id=row.session_id, owner=owner)
         if key is not None:
             remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=key)
+    if row.work_item_id is not None:
+        _close_answered(db_uri=db_uri, owner=owner, work_item_id=row.work_item_id, session_id=row.session_id)
+
+
+def _close_answered(*, db_uri: str, owner: str, work_item_id: str, session_id: str) -> None:
+    """Close the work item whose Answer the person ended (``work_item_lifecycle.close_answered``). The End has
+    committed, so a close that fails leaves the work item open for the person's Close and fails no End."""
+    from cowork.factory.work_item_lifecycle import close_answered
+
+    try:
+        close_answered(db_uri=db_uri, owner=owner, work_item_id=work_item_id, session_id=session_id)
+    except Exception as error:
+        logger.warning("factory_answer_end_left_work_item_open",
+                       extra={"work_item_id": work_item_id, "session_id": session_id, "error": type(error).__name__})
 
 
 def keep_running(*, db_uri: str, session_id: str) -> None:

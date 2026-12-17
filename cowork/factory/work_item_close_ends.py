@@ -10,6 +10,8 @@ Nothing ends while the close's Undo toast shows (``CLOSE_UNDO_GRACE``). After it
 - once it is Stopped, Interrupted or Failed, when it was so at the close, or when the close asked it to stop;
 - once it stops, or ``CLOSE_NOTE_WAIT`` after the close without its note, when the close asked it to stop or it
   was already stopping;
+- while it sits Idle, when the close counted it done with its step (``work_item_lifecycle.transition``'s
+  ``end_idle_agents``);
 - at once, when it couldn't stop at the close, such as an agent still starting or at Codex's trust prompt;
 - once the user stops it, when the user kept it running.
 
@@ -94,7 +96,8 @@ def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch
     requested = receipt.get("requested_stops", {}).get(session_id)
     asked_to_stop = requested is not None and requested["launch_seq"] == launch_seq
     capability = receipt.get("stop_capabilities", {}).get(session_id)
-    if row.state == "stopped" or (row.state in _ENDED_TURN_STATES and (not running_at_close or asked_to_stop)):
+    finished = receipt.get("finished", {}).get(session_id) == launch_seq and row.state == "idle"
+    if row.state == "stopped" or finished or (row.state in _ENDED_TURN_STATES and (not running_at_close or asked_to_stop)):
         return OwedEnd(agent=agent, due_at=after_toast)
     if asked_to_stop or (running_at_close and capability is None and row.stop_attempt is not None):
         return OwedEnd(agent=agent, due_at=max(after_toast, closed + CLOSE_NOTE_WAIT))

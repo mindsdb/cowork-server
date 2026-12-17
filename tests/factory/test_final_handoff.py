@@ -14,6 +14,7 @@ from cowork.factory.events import END_AGENT_REASON, WaitingUser
 from cowork.factory.handoffs import close_waiting_final_handoffs
 from cowork.factory.inbox_new import read_unread
 from cowork.factory.models import AskRow
+from cowork.factory.session_end import end_session
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import write_transaction
@@ -198,3 +199,16 @@ def test_an_end_that_is_no_chat_hand_off_still_opens_the_ended_card(caller, fact
     _, scope, name, _, _ = running(caller, factory_work_item_project, role="answer", kind="general", harness=harness)
     end_event(scope, name, reason)
     assert [(row.handoff["kind"], row.state) for row in open_asks(scope)] == [("ended", "open")]
+
+
+@pytest.mark.parametrize(("role", "kind", "state"), [
+    ("answer", "general", "done"), ("review", "feature", "in_progress"), ("pr_review", "pr_review", "in_progress"),
+])
+def test_the_persons_end_of_an_anton_answer_closes_its_question(caller, factory_work_item_project, role, kind, state):
+    """Answer asks the person to End it, and the End closes the work item (``work_item_lifecycle.close_answered``).
+    Review's and PR review's work items wait for their PRs, so their End closes nothing."""
+    item, scope, name, _, _ = running(caller, factory_work_item_project, role=role, kind=kind, harness="anton")
+    end_session(db_uri=scope.db_uri, session_id=name)
+    closed = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
+    assert closed.state == state
+    assert open_asks(scope) == []

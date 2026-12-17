@@ -270,6 +270,15 @@ def current_flow_session(*, session: Session, item: WorkItem, same_part_as: str 
     return None
 
 
+def wrote_closing_note(*, session: Session, session_id: str) -> bool:
+    """Whether the agent's newest hand-off is its closing note, which the last agent of a flow writes with ``step_done``
+    and no next (``finish_final_handoff``), or with the person's End of its chat hand-off (``close_chat_handoff``)."""
+    newest = session.exec(select(AskRow.handoff).where(
+        AskRow.session_id == session_id, col(AskRow.handoff).is_not(None),
+    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+    return newest is not None and newest.get("kind") == "final"
+
+
 def _subject_asks(*, item: WorkItem, subject_session_id: str):
     return select(AskRow).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
