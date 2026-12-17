@@ -326,6 +326,16 @@ def test_start_work_drafts_the_whole_ticket_within_its_bound():
     assert "the goal and who it is for, why it matters" not in body
 
 
+def test_plan_formats_file_references_even_in_the_quoted_request():
+    instructions = packaged("start-work").instructions
+    draft = instructions.split("2. **Ticket draft.**", 1)[1].split("3. **Sign-off.**", 1)[0]
+    assert "Markdown inline code" in draft
+    assert "quoted requests" in draft and "Links section" in draft
+    assert "source URLs as links" in draft
+    for example in ("`notes.py`", "`src/notes.py`", "`python3 notes.py search room`"):
+        assert example in draft
+
+
 def test_start_work_keeps_credential_shaped_text_out_of_the_draft_and_reads_the_refusal():
     """Cowork refuses a draft that redaction changes, so Plan's skill says so where it sets the draft's bound, with a
     How to test header line among its examples, and says the refusal's hint names the line to change."""
