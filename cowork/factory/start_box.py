@@ -47,7 +47,7 @@ from cowork.factory.first_start import (
 from cowork.factory.go_records import (
     GoAskClosed, GoPick, GoPickInvalid, claude_command_line, record_go_in_transaction, valid_start_line,
 )
-from cowork.factory.kind_of_work import starting_mode
+from cowork.factory.kind_of_work import resolve_start_prefill, starting_mode
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import LibraryError, publish_pending_page, save_note_text_in_transaction
 from cowork.factory.library_contracts import PageId
@@ -227,8 +227,9 @@ class AgentProposal(BaseModel):
 
     Its card starts the agent on Claude Code only, and the sidecar refuses a
     Start that picks another harness with ``unsupported_start_proposal``
-    (``_record_click``). Cowork stores ``recommended_harness`` with the
-    proposal and doesn't apply it."""
+    (``_record_click``). The card opens on Claude Code's defaults with no kind
+    of work (``kind_of_work.resolve_start_prefill``). Cowork stores the
+    ``recommended_*`` fields with the proposal and doesn't apply them."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -891,14 +892,21 @@ def propose_agent(
         )
         if already is not None:
             return already
+        # The card starts Claude Code only and follows no kind's row, so it opens on Claude Code's defaults with
+        # no kind of work: the user's default pick, or else the recommendation.
+        opening = resolve_start_prefill(
+            session=session, owner=owner, project_id=project_id, work_kind=None, mode=item.mode,
+            harness="claude_code", supported_harnesses=("claude_code",),
+        )
         opened = Proposal(
             **proposal.model_dump(exclude={"work_item_id", "work_kind"}),
-            work_item_id=item.id, work_kind=item.work_kind or proposal.work_kind, harness="claude_code",
-            launch_mode="own_login", repositories=item.repositories, working_folder="",
+            work_item_id=item.id, work_kind=item.work_kind or proposal.work_kind,
+            **opening.prefill.model_dump(exclude={"mode"}), repositories=item.repositories, working_folder="",
             proposed_by_session_id=proposed_by_session_id, proposed_by_name=proposed_by_name,
         )
         ask_id = f"propose-{uuid4()}"
-        _open_proposal(session=session, ask_id=ask_id, owner=owner, project_id=project_id, proposal=opened)
+        row = _open_proposal(session=session, ask_id=ask_id, owner=owner, project_id=project_id, proposal=opened)
+        row.start_opening = opening.model_dump(mode="json")
     notifier_for(db_uri=db_uri).publish()
     return ask_id
 

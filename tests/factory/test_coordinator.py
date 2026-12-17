@@ -31,7 +31,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.kind_of_work import seed_kind_of_work
-from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
+from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_START_PREFILL_PATH
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mail import read_mail, send_mail, wait_for_mail
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation, FactoryWorkItemRow
@@ -674,9 +674,10 @@ async def test_the_coordinator_and_its_proposals_open_on_no_kind_of_work_and_lau
     api, factory_home, factory_work_item_project,
 ):
     """The coordinator has no kind of work, so its start card carries no ``opening`` and a request that names one
-    fails validation. A coordinator's proposal opens on its own picks, Claude Code with no model or effort, never on
-    the kind-of-work table's picks for its work item's kind. Both launches record Claude Code's default as what the
-    card opened on, and the effort the user's shell exports as what launched, as every Claude Code go does."""
+    fails validation. A coordinator's proposal opens on Claude Code's defaults with no kind of work, here its
+    recommendation, never on the kind-of-work table's picks for its work item's kind. Both launches record that
+    prefill as what the card opened on, and the effort the user's shell exports as what launched, as every Claude
+    Code go does."""
     seed_kind_of_work(db_uri=factory_home.db_uri, owner=OWNER)
     docs = create_work_item(
         db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
@@ -705,18 +706,100 @@ async def test_the_coordinator_and_its_proposals_open_on_no_kind_of_work_and_lau
 
         ask_id = _propose(factory_home, project_id=factory_work_item_project, work_item_id=docs.id)
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
-        assert (card.proposal.harness, card.proposal.model, card.proposal.effort) == ("claude_code", None, None)
+        assert (card.proposal.harness, card.proposal.launch_mode, card.proposal.model, card.proposal.effort) == (
+            "claude_code", "own_login", PICK["model"], PICK["effort"],
+        )
         assert (await _start_card(client, ask_id=ask_id)).status_code == 200
         proposed_session = str(uuid4())
         launch = await check(client, session_id=proposed_session, ask_id=ask_id, shell_effort_override="low")
         assert (launch.status_code, launch.json()["effort"]) == (200, PICK["effort"]), launch.text
     for session_id in (coordinator_session, proposed_session):
         record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id).launch
-        assert (record.prefill_source, record.prefill.model, record.prefill.effort) == ("harness_default", None, None)
-        assert (record.launched.model, record.launched.effort, record.took) == (PICK["model"], "low", "own_pick")
-    answered = [event.data for event in events_after(db_uri=factory_home.db_uri, after=0) if event.kind == "ask.answered"]
-    assert len(answered) == 2
-    assert not any({"work_kind", "prefill", "prefill_source"} & data.keys() for data in answered)
+        assert (record.prefill_source, record.prefill.model, record.prefill.effort) == (
+            "recommended", PICK["model"], PICK["effort"],
+        )
+        assert (record.launched.model, record.launched.effort, record.took) == (PICK["model"], "low", "prefill")
+    of_coordinator, of_proposal = [
+        event.data for event in events_after(db_uri=factory_home.db_uri, after=0) if event.kind == "ask.answered"
+    ]
+    # The coordinator's own start has no work item and keeps no opening. Its proposal's answer carries the opening
+    # the card showed, as a hand-off's does.
+    assert not {"work_kind", "prefill", "prefill_source"} & of_coordinator.keys()
+    assert (of_proposal["work_kind"], of_proposal["prefill_source"], of_proposal["prefill"]) == ("docs", "recommended", {
+        "harness": "claude_code", "launch_mode": "own_login", "model": PICK["model"], "effort": PICK["effort"],
+        "ultracode": False, "mode": "manual",
+    })
+
+
+SONNET_LOW = {"model": "claude-sonnet-5-5", "effort": "low", "ultracode": False}
+
+
+@pytest.mark.parametrize(("saved", "pick", "opened_on", "took"), [
+    (None, {**PICK, "effort": "medium"}, ("recommended", PICK["model"], PICK["effort"]), "own_pick"),
+    (SONNET_LOW, SONNET_LOW, ("user_default", "claude-sonnet-5-5", "low"), "prefill"),
+    (SONNET_LOW, PICK, ("user_default", "claude-sonnet-5-5", "low"), "own_pick"),
+    # A saved line with nothing picked keeps Claude Code's own model and effort.
+    ({"model": None, "effort": None, "ultracode": False}, PICK, ("harness_default", None, None), "own_pick"),
+])
+async def test_the_coordinators_launch_records_the_defaults_its_card_opened_on(
+    api, factory_home, factory_work_item_project, saved, pick, opened_on, took,
+):
+    """The coordinator's card opens on the user's default pick for its harness, or else on the harness's
+    recommendation, and its launch says whether the start kept them."""
+    async with api as client:
+        if saved is not None:
+            put = await client.put(f"{FACTORY_DEFAULT_PICKS_PATH}/claude_code", headers=START, json=saved)
+            assert put.status_code == 200, put.text
+        posted = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project, pick=pick))
+        assert posted.status_code == 201, posted.text
+        session_id = str(uuid4())
+        launch = await check(client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id).launch
+    assert (record.prefill_source, record.prefill.model, record.prefill.effort) == opened_on
+    assert (record.launched.model, record.launched.effort, record.took) == (pick["model"], pick["effort"], took)
+
+
+@pytest.mark.parametrize(("saved", "pick", "opened_on", "took"), [
+    (None, {**PICK, "effort": "medium"}, ("recommended", PICK["model"], PICK["effort"]), "own_pick"),
+    (SONNET_LOW, SONNET_LOW, ("user_default", "claude-sonnet-5-5", "low"), "prefill"),
+    # A saved line with nothing picked keeps Claude Code's own model and effort.
+    ({"model": None, "effort": None, "ultracode": False}, PICK, ("harness_default", None, None), "own_pick"),
+])
+async def test_a_coordinators_proposal_opens_on_claude_codes_defaults_and_its_launch_records_them(
+    api, factory_home, factory_work_item_project, saved, pick, opened_on, took,
+):
+    """The proposal's card opens on the user's default pick for Claude Code, or else on its recommendation. The
+    model and effort the coordinator suggests stay stored with the proposal and change neither the card's picks nor
+    the launch's record."""
+    item = create_work_item(
+        db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
+        item=WorkItemCreate(title="Fix the export", work_kind="small_fix"),
+    )
+    async with api as client:
+        if saved is not None:
+            put = await client.put(f"{FACTORY_DEFAULT_PICKS_PATH}/claude_code", headers=START, json=saved)
+            assert put.status_code == 200, put.text
+        ask_id = propose_agent(
+            db_uri=factory_home.db_uri, owner=OWNER, project_id=factory_work_item_project,
+            proposed_by_session_id="coord", proposed_by_name="coord-name",
+            proposal=AgentProposal(flow_agent="start_work", work_item_id=item.id, start_line="Work on it.",
+                                   recommended_model="claude-haiku-5-5", recommended_effort="max"),
+        )
+        (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
+        source, model, effort = opened_on
+        assert (card.proposal.harness, card.proposal.launch_mode, card.proposal.model, card.proposal.effort) == (
+            "claude_code", "own_login", model, effort,
+        )
+        assert (card.proposal.recommended_model, card.proposal.recommended_effort) == ("claude-haiku-5-5", "max")
+        assert (await _start_card(client, ask_id=ask_id, pick=pick)).status_code == 200
+        session_id = str(uuid4())
+        launch = await check(client, session_id=session_id, ask_id=ask_id)
+        assert launch.status_code == 200, launch.text
+    record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id).launch
+    assert (record.prefill_source, record.prefill.model, record.prefill.effort) == opened_on
+    assert (record.launched.model, record.launched.effort, record.took) == (pick["model"], pick["effort"], took)
+    assert record.recommended is None
 
 
 @pytest.mark.parametrize("flow_agent", ["build", "review", "debug", "answer"])
