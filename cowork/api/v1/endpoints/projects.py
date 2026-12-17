@@ -43,6 +43,7 @@ from cowork.services.projects import (
     ProjectService,
     display_label,
 )
+from cowork.services.project_location import ProjectLocationRefused
 from cowork.services.project_repositories import carries_local_data, refuse_local_data_on_shared_deployments
 from cowork.services.shared_resources import (
     PROJECT,
@@ -491,6 +492,13 @@ def _create_project(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except ProjectNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectLocationRefused as e:
+        from cowork.factory.project_extra_folders import refusal_headers
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(e),
+            headers=refusal_headers(code=e.code, folder=str(e.folder)),
+        )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     return _project_response(project, access)
