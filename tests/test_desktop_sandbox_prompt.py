@@ -81,7 +81,10 @@ def test_private_data_is_never_asked_for(platform, project_folders):
     assert "When the note can't tell another Cowork project from private data" in rule
     attach = [s for s in rule.split(". ") if re.search(r"\battach\b", s) and "never ask" not in s]
     if platform == "win32":
-        assert attach == ["Any other refused read is a file outside what this chat can reach: they can attach it to this chat"]
+        assert attach == [(
+            "Any other refused read outside Cowork's own folders and `~/.anton` is a file outside what "
+            "this chat can reach: they can attach it to this chat"
+        )]
     else:
         assert attach == []
 
@@ -93,11 +96,29 @@ def test_the_agent_says_cowork_blocked_it_never_the_word_sandbox(platform):
     assert "Cowork's sandbox blocked it" not in rule
 
 
-def test_on_a_mac_a_project_made_from_the_person_s_folder_reads():
-    for rule in (_desktop_sandbox_rule("darwin"), _desktop_sandbox_rule("darwin", project_folders=True)):
-        assert "other Cowork projects kept there included" in rule
-        assert "made from a folder of their own is not in Cowork's folders: your code can read it but not write" in rule
+def test_on_a_mac_another_project_made_from_the_person_s_folder_reads():
+    """Only another adopted project: the chat's own may be one, and it is written as usual."""
+    plain = _desktop_sandbox_rule("darwin")
+    assert "Another Cowork project the person made from a folder of their own is not in Cowork's folders: " \
+        "your code can read it but not write in it." in plain
+    assert "A Cowork project the person made" not in plain
+    with_folders = _desktop_sandbox_rule("darwin", project_folders=True)
+    assert "can read it but not write in it unless it is added below as a working folder." in with_folders
     assert "folder of their own" not in _desktop_sandbox_rule("win32")
+
+
+def test_on_windows_cowork_s_private_data_is_named_and_never_offered_for_attaching():
+    """A refusal without a note must not fall back to attaching ``~/.anton/.env``."""
+    rule = _desktop_sandbox_rule("win32")
+    assert "Cowork's own folders and `~/.anton` hold Cowork's private data" in rule
+    assert "Any other refused read outside Cowork's own folders and `~/.anton` is a file" in rule
+
+
+@pytest.mark.parametrize(("platform", "project_folders"), [("darwin", False), ("darwin", True), ("win32", False)])
+def test_the_combined_note_is_passed_on_without_asking_for_the_file(platform, project_folders):
+    rule = _desktop_sandbox_rule(platform, project_folders=project_folders)
+    combined = next(s for s in rule.split(". ") if s.startswith("When the note can't tell another Cowork project"))
+    assert combined.endswith("never ask them to attach it")
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])

@@ -1347,11 +1347,12 @@ def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
 
 # What the desktop sandbox lets the agent's code reach, by platform
 # (cowork/desktop_sandbox.py; anton's SeatbeltSandbox and AppContainerSandbox).
-#: A project made from a folder of the person's own lies outside Cowork's
-#: folders, so a Mac sandbox reads it like any other file.
+#: Another project made from a folder of the person's own lies outside
+#: Cowork's folders, so a Mac sandbox reads it like any other file. The
+#: chat's own project may be one too; it is written as usual.
 _ADOPTED_PROJECTS = (
-    "A Cowork project the person made from a folder of their own is not in Cowork's folders: your code can read "
-    "it but not write in it."
+    "Another Cowork project the person made from a folder of their own is not in Cowork's folders: your code can "
+    "read it but not write in it."
 )
 
 _DESKTOP_SANDBOX_REACH = {
@@ -1362,7 +1363,7 @@ _DESKTOP_SANDBOX_REACH = {
     ),
     "win32": (
         "It lets your code read only this project, the conversation's attachments and skills, "
-        "and write only in this project."
+        "and write only in this project. Cowork's own folders and `~/.anton` hold Cowork's private data."
     ),
 }
 
@@ -1390,7 +1391,7 @@ _MAC_REACH_WITH_PROJECT_FOLDERS = (
     "It refuses reading Cowork's own folders, other Cowork projects kept there included unless one is added below as a "
     "working folder, the login keychain and `~/.anton`, and it refuses writing anywhere outside this project "
     f"and those added project folders. Inside an added project folder it refuses the {_WITHHELD} folders. "
-    f"{_ADOPTED_PROJECTS}"
+    + _ADOPTED_PROJECTS.replace("write in it.", "write in it unless it is added below as a working folder.")
 )
 
 # How another project's folder reads on a Mac: granted, without its withheld folders.
@@ -1423,7 +1424,8 @@ def _desktop_sandbox_rule(platform: str | None, *, project_folders: bool = False
         ", and third, adding that project's folder to this chat as a working folder" if project_folders else ""
     )
     other_reads = (
-        "Any other refused read is a file outside what this chat can reach: they can attach it to this chat. "
+        "Any other refused read outside Cowork's own folders and `~/.anton` is a file outside what this chat can "
+        "reach: they can attach it to this chat. "
         if platform == "win32"
         else ""
     )
