@@ -97,16 +97,16 @@ def _body(tool: str, decision: dict, tool_input: dict) -> dict:
     return {"decision": "allow_once" if decision["behavior"] == "allow" else "deny"}
 
 
-def recorded(run: str) -> list[RecordedHook]:
-    return [RecordedHook.model_validate_json(line) for line in (FIXTURES / f"{run}.jsonl").read_text().splitlines()]
+def recorded(run: str, folder: Path = FIXTURES) -> list[RecordedHook]:
+    return [RecordedHook.model_validate_json(line) for line in (folder / f"{run}.jsonl").read_text().splitlines()]
 
 
 class Replay:
     def __init__(self, home, tmp_path: Path, run: str, *, flow_agent: FlowAgent = "build",
-                 start_permission_mode: str | None = None):
+                 start_permission_mode: str | None = None, folder: Path = FIXTURES, version: str = "2.1.337"):
         self.home = home
-        self.hooks = recorded(run)
-        self.lines = [json.loads(line) for line in (FIXTURES / f"{run}_transcript.jsonl").read_text().splitlines()]
+        self.hooks = recorded(run, folder)
+        self.lines = [json.loads(line) for line in (folder / f"{run}_transcript.jsonl").read_text().splitlines()]
         conversation = self.hooks[0].body["session_id"]
         self.transcript = tmp_path / "projects" / "-probe-work" / f"{conversation}.jsonl"
         self.transcript.parent.mkdir(parents=True)
@@ -118,7 +118,7 @@ class Replay:
         self.start = datetime.now(UTC) - timedelta(minutes=10)
         self.delays: list[tuple[float, timedelta]] = [(0.0, timedelta())]
         self.agent = launch(db_uri=home.db_uri, session_id=SESSION, at=self.start, flow_agent=flow_agent,
-                            work_item_id="item", harness_version="2.1.337", name=f"{flow_agent}-12")
+                            work_item_id="item", harness_version=version, name=f"{flow_agent}-12")
         # The tab desktop main's spawn registers, with no permission flag, so the agent starts in the user's mode.
         self.agent.spawn(cwd="/probe/work")
         if start_permission_mode is not None:

@@ -32,6 +32,9 @@ The bar, per cell:
   as it was, and the log holds no new line.
 - (f) A go Auto recorded, once the work item is back in Manual: the launch's go check refuses it and the ask opens
   again for the person's Start.
+- (g) The snapshot and the answer route agree on the agent's queue: a card whose click the broker refused with
+  ``older_ask_open`` shows held (``OpenAsk.queue_blocked``), and a card that shows held never takes the click's
+  answer.
 
 ``auto_answers`` states the allow-list from cowork/factory/auto_mode.py's docstrings over the cell's own fields. It
 never calls ``auto_answer``, so a change to the allow-list shows up here as a cell that misses its bar.
@@ -315,6 +318,14 @@ PLAN_BUILD = Reason(may_change={"log"}, why=(
     "Auto's line for a plan it approved with no restart names the effort the build goes on at, and on Claude Code "
     "its Ultracode, from the agent's running process or its launch. The base wrote \"as written\" for each such plan."
 ))
+PERMISSIONS_ANY_ORDER = Reason(may_change=frozenset(), why=(
+    "A Claude Code permission dialog neither waits behind its agent's older asks nor holds its later ones, since each "
+    "PermissionRequest hook holds its own tool call and Claude Code applies the hook's answer to that call. Only its "
+    "twin, an older dialog for the same input in the same prompt with no answer sent, still holds it. The base "
+    "refused a click on a dialog behind any older ask of its agent with older_ask_open. Auto never answers a "
+    "permission, so its side is as it was."
+), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
+                    delivered={"behavior": "allow"}))
 QUEUED = Reason(may_change={"offered"}, why=(
     "The snapshot offers no Auto answer for an ask behind an older ask of its agent, since the broker refuses every "
     "answer to it until that ask closes. The base offered one, which the broker refused."
@@ -348,7 +359,7 @@ ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
 REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN,
-           AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN)
+           AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER)
 
 
 def _base_started_anton(cell: AutoCell) -> bool:
@@ -362,8 +373,10 @@ def _base_started_anton(cell: AutoCell) -> bool:
 
 def why_changed(cell: AutoCell) -> Reason | None:
     """Why Auto's side of the cell (``AUTO_SIDE``) differs from the base's, or None where it is the same."""
-    if cell.variant == "behind_older_ask":
+    if cell.variant == "behind_older_ask" and auto_answers(cell.model_copy(update={"variant": "none"})) is not None:
         return QUEUED
+    if cell.variant in ("beside_older_permission", "beside_older_question"):
+        return PERMISSIONS_ANY_ORDER
     if cell.variant == "edited_while_waiting":
         return EDITED_WHILE_WAITING
     if cell.variant == "asked_again_after_restart" and cell.mode == "auto_after":
@@ -467,7 +480,9 @@ def _explained(head: AutoOutcome, base: AutoOutcome) -> list[str]:
     if reason is None:
         return [f"(b) Auto's side changed in {sorted(changed)} with no reason named: {sides}"] if changed else []
     if not changed:
-        return [f"(b) Auto's side is as it was at the base, where this change was named: {reason.why}"]
+        # A reason that changes only the click leaves Auto's side as it was.
+        return [f"(b) Auto's side is as it was at the base, where this change was named: {reason.why}"
+                ] if reason.may_change else []
     if beyond := changed - reason.may_change:
         return [f"(b) Auto's side changed in {sorted(beyond)}, which this reason doesn't change: {reason.why} "
                 f"{sides}"]
@@ -484,6 +499,8 @@ def _misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
     click = reason.click if reason is not None and reason.click is not None else base.click
     if head.click != click:
         misses.append(f"(a) click {base.click} at the base, {head.click} at the head, not {click}")
+    if (head.click.reason == "older_ask_open" and not head.held) or (head.held and _accepted(head.click.status)):
+        misses.append(f"(g) the card shows held {head.held}, and the click answered {head.click}")
     misses += _explained(head, base)
     expected = auto_answers(head.cell)
     if _wrong_send(head.cell) and expected is not None:
@@ -504,9 +521,9 @@ def _misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
         # The sign-off route refuses every answer to a sign-off whose agent is no longer the current one
         # (``go_changed``), a click's too, before it reads the mark.
         declined = "as_click"
-    if head.cell.variant == "behind_older_ask":
+    if head.cell.variant == "behind_older_ask" and declined == (409, "auto_declined"):
         # The broker refuses every answer to an ask behind an older ask of its agent (``older_ask_open``), a
-        # click's too, before Auto's check.
+        # click's too, before Auto's check. A body that takes no mark is refused before the broker reads it.
         declined = "as_click"
     refusal = (head.click.status, head.click.reason) if declined == "as_click" else declined
     if not head.carded or head.offered is not None:

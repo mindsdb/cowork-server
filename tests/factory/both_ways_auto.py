@@ -11,7 +11,7 @@ runs on two fresh copies of its starting state. On the first, the click's answer
 the Auto answer for the ask's kind through the same route marked
 ``by_auto: true``, and reads the lines of the work item's Auto decision log. Its outcome (``AutoOutcome``) holds each
 send's status and refusal; the ask's state, decision, ``go_by``, ``answered_in`` and whether its answer went out
-after it; the decision a Claude Code hook gave the agent; whether the snapshot served the card; the go the send
+after it; the decision a Claude Code hook gave the agent; whether the snapshot served the card and showed it held; the go the send
 recorded; for Build's Start whether a branch was made; and the log's sentences. No outcome names an id, a time or
 a path, so a capture is stable.
 
@@ -50,7 +50,9 @@ The openers, and what each cell runs through:
 - Permissions. ``bash_permission``, ``git_push_permission`` and ``linear_tool_permission``: a PermissionRequest for
   ``make test``, for ``git push``, and for a Linear MCP tool, each a ``permission`` ask in the hook store. The card
   states each of an MCP tool's arguments, so the Inbox answers it. ``draft_pr_hook``: the draft PR tool's
-  PermissionRequest, which opens the ``reaches_people`` ask.
+  PermissionRequest, which opens the ``reaches_people`` ask. ``engine_approval``: a Codex · MindsHub agent's command
+  approval, opened through the broker with the engine's source and a wait that takes the Inbox's answer, since the
+  bench runs no engine.
 - Asks that reach other people, each through its tool's own Claude Code ask (``PERMISSION_REQUESTS``):
   ``linear_ticket_create`` (Start work creates the ticket), ``linear_sub_issues`` (Build creates its parts'
   sub-issues), ``review_push_fixes`` (Review's ``git push``), ``ask_for_reviews`` (Review asks for reviewers),
@@ -104,8 +106,13 @@ Pruned combinations, and why:
 - A variant runs on one ask of each kind Auto answers, from Claude · MindsHub, in Auto (``_targeted``). A
   relaunch withdraws its agent's dialogs and questions, so ``relaunched_own`` runs on a sign-off and a hand-off.
   ``auto_manual_auto`` runs on those asks too. ``behind_older_ask`` and ``asked_again_after_restart`` run on
-  ``ask_user``'s question, the one ask the harness queues behind its agent's older ask and asks again after a
-  restart, and ``edited_while_waiting`` on Build's hand-off to Review. ``asked_again_after_restart`` runs in
+  ``ask_user``'s question, the one ask Auto answers that the harness queues behind its agent's older ask and asks
+  again after a restart, and ``edited_while_waiting`` on Build's hand-off to Review. The queue's own cells run on
+  Claude · MindsHub's ``bash_permission``, beside an older dialog for another command
+  (``beside_older_permission``), beside an older question (``beside_older_question``) and behind its twin, an older
+  dialog for the same command in the same prompt (``behind_older_ask``); on ``claude_question_hook`` behind an older
+  question with a dialog between (``behind_older_ask``); and on ``engine_approval`` and ``anton_approval_card``
+  behind an older ask of their agent (``behind_older_ask``). ``asked_again_after_restart`` runs in
   ``auto_after`` too, where the question was open when the person switched to Auto.
 
 The cells set up their starting states the same way at both commits:
@@ -188,8 +195,8 @@ from cowork.factory import (
 from cowork.factory.anton_asks import open_anton_ask
 from cowork.factory.anton_capture import AntonAskUser
 from cowork.factory.anton_event_map import AntonScope
-from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
-from cowork.factory.ask_records import AskKind, ProposedPart
+from cowork.factory.ask_broker import AskHold, get_ask_broker, reopen_launch_ask
+from cowork.factory.ask_records import Ask, AskKind, AskOption, AskQuestion, Grant, ProposedPart
 from cowork.factory.claude_permission_asks import ClaudePermissions
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_LIFECYCLE_PATH,
@@ -253,7 +260,7 @@ Opener = Literal[
     "anton_approval_card", "library_page_question",
     "bash_permission", "git_push_permission", "linear_tool_permission", "draft_pr_hook",
     "linear_ticket_create", "linear_sub_issues", "review_push_fixes", "ask_for_reviews", "pr_review_post_comments",
-    "drafted_message",
+    "drafted_message", "engine_approval",
     "session_close", "coordinator_replace", "coordinator_restart", "rule_proposal", "work_item_change",
     "memory_change",
 ]
@@ -288,13 +295,14 @@ Setting = Literal[
 #: option; a plan approval with rows, which Auto never sends, or with a note; a sign-off sent back. Or a history:
 #: the asking agent relaunched on the person's own sign-in once its ask opened, another agent of the work item
 #: started after the asker, or the work item back in Manual between Auto's Start and its launch. Or the ask's own
-#: history: an older ask of its agent still open, which holds its answers in the Inbox; the person's change of the
-#: work item's repositories while it waited, which opened it again; or Cowork's restart, which withdrew it, and the
-#: agent's retry, which asked it again under a new opening.
+#: history: an older ask of its agent still open, which holds its answers in the Inbox; an older ask of its agent still
+#: open beside it, a permission dialog for another command or a question, which no longer holds a Claude Code
+#: permission dialog; the person's change of the work item's repositories while it waited, which opened it again; or
+#: Cowork's restart, which withdrew it, and the agent's retry, which asked it again under a new opening.
 Variant = Literal[
     "none", "claude_own_pick", "ultracode", "other_effort", "start_line", "other_option", "restart", "note",
     "send_back", "relaunched_own", "earlier_agent", "manual_before_launch", "behind_older_ask",
-    "edited_while_waiting", "asked_again_after_restart",
+    "beside_older_permission", "beside_older_question", "edited_while_waiting", "asked_again_after_restart",
 ]
 WRONG_ANSWERS: frozenset[str] = frozenset({
     "claude_own_pick", "ultracode", "other_effort", "start_line", "other_option", "restart", "note", "send_back",
@@ -419,6 +427,9 @@ SPECS: dict[Opener, OpenerSpec] = {
     "ask_for_reviews": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
     "pr_review_post_comments": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
     "drafted_message": OpenerSpec(kind="permission", askers=CLAUDE_PATHS, declined=(422, "Invalid answer for this ask")),
+    # A Codex engine approval's body (``PermissionAnswer``) takes no mark.
+    "engine_approval": OpenerSpec(kind="permission", askers=("codex_engine",), modes=("auto",),
+                                  declined=(422, "Invalid answer for this ask")),
     # A session close's answer body takes no mark.
     "session_close": OpenerSpec(kind="session_close", askers=("claude_mindshub",), declined=(422, "Invalid answer for this ask")),
     # The coordinator lifecycle route's body (``LifecycleAction``) takes no mark.
@@ -508,6 +519,14 @@ def _targeted() -> Iterator[AutoCell]:
         yield AutoCell(opener=opener, **HUB_START, setting="claude_dont_ask")
     # A question behind an older question of its agent, which holds its answers in the Inbox until it closes.
     yield AutoCell(opener="ask_user_suggested", **ON_HUB, variant="behind_older_ask")
+    # Claude Code's permission dialog beside an older dialog for another command, beside an older question, and
+    # behind its twin; and Claude Code's question behind an older question with a dialog between.
+    for variant in ("beside_older_permission", "beside_older_question", "behind_older_ask"):
+        yield AutoCell(opener="bash_permission", **ON_HUB, variant=variant)
+    yield AutoCell(opener="claude_question_hook", **ON_HUB, variant="behind_older_ask")
+    # A Codex engine's approval behind the engine's own question, and an Anton card behind an older one.
+    yield AutoCell(opener="engine_approval", asker="codex_engine", mode="auto", variant="behind_older_ask")
+    yield AutoCell(opener="anton_approval_card", asker="anton", mode="auto", variant="behind_older_ask")
     # A next-agent ask that the person's change of the work item's repositories opened again while it waited.
     yield AutoCell(opener="hand_off_review", **HUB_START, variant="edited_while_waiting")
     # A question asked again after Cowork restarted: one first opened in Auto, and one that was open when the person
@@ -612,6 +631,8 @@ class AutoOutcome(BaseModel):
     click: SendResult | None = None
     #: Whether the snapshot served the second copy's card, whose ``auto`` the cell reads.
     carded: bool = False
+    #: Whether the snapshot showed that card held behind an older ask of its agent (``OpenAsk.queue_blocked``).
+    held: bool = False
     #: The answer the snapshot offered for Auto, as the snapshot serves it, or None.
     offered: dict | None = None
     auto: SendResult | None = None
@@ -1188,13 +1209,15 @@ class HookTurn:
 
 
 def _hook(bench: Bench, cell: AutoCell, *, payload: dict, mode: str = "default", flow_agent: FlowAgent = "build",
-          kind: WorkKind = "feature") -> tuple[Planted, str | None, object | None]:
-    """A Claude Code agent's turn whose hook reports ``payload``, as the hook route stores it; the ask it opened and
-    the hook's wait for its answer."""
+          kind: WorkKind = "feature", older: tuple[dict, ...] = ()) -> tuple[Planted, str | None, object | None]:
+    """A Claude Code agent's turn whose hook reports ``payload``, as the hook route stores it, after the hooks that
+    report each of ``older``; the ask ``payload`` opened and the hook's wait for its answer."""
     planted, agent = _hook_agent(bench, cell, flow_agent=flow_agent, kind=kind)
     set_mode(bench, planted.item_id, _opening_mode(cell))
     turn = HookTurn(bench, agent)
     turn.prompt("p1", mode)
+    for request in older:
+        turn.send({"prompt_id": "p1", **request})
     wait = turn.send({"prompt_id": "p1", **payload})
     return planted, _newest_open(bench, planted.item_id, SPECS[cell.opener].kind), wait
 
@@ -1294,10 +1317,22 @@ async def _second_plan_hook(bench: Bench, cell: AutoCell) -> Opened:
     return Opened(_newest_open(bench, planted.item_id, "plan_review"), planted.item_id, _plan_answer(cell), wait)
 
 
-async def _claude_question_hook(bench: Bench, cell: AutoCell) -> Opened:
-    question = {"question": QUESTION, "header": "Replica", "multiSelect": False,
+def _hook_question(text: str) -> dict:
+    """AskUserQuestion's PermissionRequest for ``text``, with the replicas for options."""
+    question = {"question": text, "header": "Replica", "multiSelect": False,
                 "options": [{"label": option, "description": f"The {option} replica"} for option in OPTIONS]}
-    planted, ask_id, wait = _hook(bench, cell, payload=_permission_request("AskUserQuestion", {"questions": [question]}))
+    return _permission_request("AskUserQuestion", {"questions": [question]})
+
+
+#: The agent's older question, which ``behind_older_ask`` and ``beside_older_question`` open first.
+OLDER_QUESTION = "Which job should retry?"
+
+
+async def _claude_question_hook(bench: Bench, cell: AutoCell) -> Opened:
+    # Behind the agent's older question, with a permission dialog between that holds neither.
+    older = ((_hook_question(OLDER_QUESTION), _permission_request("Bash", {"command": "make test"}))
+             if cell.variant == "behind_older_ask" else ())
+    planted, ask_id, wait = _hook(bench, cell, payload=_hook_question(QUESTION), older=older)
     _suggest(bench, ask_id, OPTIONS[1])
     return Opened(ask_id, planted.item_id, _body(_option(OPTIONS[0]), auto_body=_option(OPTIONS[1])), wait)
 
@@ -1359,25 +1394,76 @@ PERMISSION_REQUESTS: dict[Opener, tuple[FlowAgent, WorkKind, dict]] = {
 }
 
 
+def _older_requests(cell: AutoCell, payload: dict) -> tuple[dict, ...]:
+    """The dialogs the agent's hooks report in the same prompt before the cell's own: its twin, the same request
+    again; a dialog for another command; or a question."""
+    if cell.variant == "behind_older_ask":
+        return (payload,)
+    if cell.variant == "beside_older_permission":
+        return (_permission_request("Bash", {"command": "make lint"}),)
+    if cell.variant == "beside_older_question":
+        return (_hook_question(OLDER_QUESTION),)
+    return ()
+
+
 async def _permission(bench: Bench, cell: AutoCell) -> Opened:
     flow_agent, kind, payload = PERMISSION_REQUESTS[cell.opener]
-    planted, ask_id, wait = _hook(bench, cell, payload=payload, flow_agent=flow_agent, kind=kind)
+    planted, ask_id, wait = _hook(bench, cell, payload=payload, flow_agent=flow_agent, kind=kind,
+                                  older=_older_requests(cell, payload))
     return Opened(ask_id, planted.item_id, _body({"decision": "allow_once"}), wait)
+
+
+class EngineWait(AskHold):
+    """A Codex engine's wait for its ask's answer, which takes what the Inbox sends: the bench runs no engine."""
+
+    def deliver(self, *, answer) -> None:
+        return None
+
+    def release(self) -> None:
+        return None
+
+
+async def _engine_approval(bench: Bench, cell: AutoCell) -> Opened:
+    """A Codex · MindsHub Build's command approval, as the engine's adapter opens it: through the broker with the
+    engine's source, answerable in the Inbox and the Chat. ``behind_older_ask`` opens the engine's question first."""
+    build = _build_writer(bench, cell)
+    broker = get_ask_broker(db_uri=bench.db_uri)
+
+    def opened(kind: AskKind, **fields) -> str:
+        ask = Ask(ask_id=str(uuid4()), kind=kind, session_id=build.session_id, work_item_id=build.item_id,
+                  harness="codex_engine", answerable_in=["inbox", "tab"], opened_at=datetime.now(UTC), **fields)
+        admitted = broker.open(ask=ask, hold=EngineWait(), user_id=OWNER, project_id=bench.project_id,
+                               source="engine", tool_name="Bash" if kind == "permission" else None)
+        assert admitted is not None
+        return admitted.ask_id
+
+    if cell.variant == "behind_older_ask":
+        opened("question", summary=OLDER_QUESTION,
+               questions=[AskQuestion(text=OLDER_QUESTION, options=[AskOption(label=option) for option in OPTIONS])])
+    ask_id = opened("permission", summary="Run command", grant=Grant(type="command", command="make test"))
+    return Opened(ask_id, build.item_id, _body({"decision": "allow_once"}))
 
 
 async def _anton_approval_card(bench: Bench, cell: AutoCell) -> Opened:
     agent = plant(bench, kind="general", flow_agent="start_work", asker="anton")
     set_mode(bench, agent.item_id, _opening_mode(cell))
-    frame = AntonAskUser.model_validate({
-        "question_id": "browser:approve:1", "prompt": "Open the staging dashboard?", "select": "one",
-        "allow_custom": False, "options": [{"label": "Allow", "value": "allow"}, {"label": "Deny", "value": "deny"}],
-    })
-    with write_transaction(db_uri=bench.db_uri) as db:
-        ask_id = open_anton_ask(
-            db=db, scope=AntonScope(user_id=OWNER, project_id=bench.project_id, work_item_id=agent.item_id,
-                                    session_id=agent.session_id),
-            run_id=uuid4().hex, launch_seq=agent.scope.launch_seq, turn_seq=None, frame=frame, at=datetime.now(UTC),
-        )
+
+    def card(question_id: str, prompt: str) -> str | None:
+        frame = AntonAskUser.model_validate({
+            "question_id": question_id, "prompt": prompt, "select": "one", "allow_custom": False,
+            "options": [{"label": "Allow", "value": "allow"}, {"label": "Deny", "value": "deny"}],
+        })
+        with write_transaction(db_uri=bench.db_uri) as db:
+            return open_anton_ask(
+                db=db, scope=AntonScope(user_id=OWNER, project_id=bench.project_id, work_item_id=agent.item_id,
+                                        session_id=agent.session_id),
+                run_id=uuid4().hex, launch_seq=agent.scope.launch_seq, turn_seq=None, frame=frame,
+                at=datetime.now(UTC),
+            )
+
+    if cell.variant == "behind_older_ask":
+        card("browser:approve:0", "Open the staging logs?")
+    ask_id = card("browser:approve:1", "Open the staging dashboard?")
     _suggest(bench, ask_id, "Allow")
     return Opened(ask_id, agent.item_id, _body(_option("Allow")))
 
@@ -1468,7 +1554,7 @@ OPEN: dict[Opener, Open] = {
     "bash_permission": _permission, "git_push_permission": _permission, "linear_tool_permission": _permission,
     "draft_pr_hook": _permission, "linear_ticket_create": _permission, "linear_sub_issues": _permission,
     "review_push_fixes": _permission, "ask_for_reviews": _permission, "pr_review_post_comments": _permission,
-    "drafted_message": _permission,
+    "drafted_message": _permission, "engine_approval": _engine_approval,
     "session_close": _session_close, "coordinator_replace": _coordinator_card,
     "coordinator_restart": _coordinator_card,
     "rule_proposal": _broker_kind, "work_item_change": _broker_kind, "memory_change": _broker_kind,
@@ -1740,7 +1826,8 @@ async def _run_cell(bench: Bench, cell: AutoCell) -> AutoOutcome:
             launch = SendResult(status=checked.status_code,
                                 reason=None if checked.status_code < 400 else _refusal_code(checked),
                                 ask=_after(bench, second.ask_id))
-        return AutoOutcome(cell=cell, kind=kind, click=click, carded=card is not None, offered=offered, auto=auto,
+        return AutoOutcome(cell=cell, kind=kind, click=click, carded=card is not None,
+                           held=card is not None and card.queue_blocked, offered=offered, auto=auto,
                            go_pick=_go_pick(bench, second.ask_id), branch=_branch_made(bench, second.item_id, send),
                            launch=launch, log=auto_log(bench, second.item_id))
 

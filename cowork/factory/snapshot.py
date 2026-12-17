@@ -35,12 +35,10 @@ from cowork.factory.auto_mode import auto_offer
 from cowork.factory.codex_health import missing_telemetry
 from cowork.factory.plan_picks import held_approvals_in_transaction, launch_restart, plan_picks, suggests_picks
 from cowork.factory.ask_broker import (
-    COWORK_RESTARTED, TerminalState, answers_in_any_order, deadline_action, event_session_id, get_ask_broker,
-    queues_inbox_answers,
+    COWORK_RESTARTED, TerminalState, ask_holders, deadline_action, event_session_id, get_ask_broker,
 )
 from cowork.factory.ask_records import (
-    NONBLOCKING_ASK_KINDS, NOT_IN_INBOX, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange,
-    opened_ahead, proposal_of, terminal_reason,
+    NOT_IN_INBOX, AutoAnswer, Handoff, OpenAsk, Proposal, WorkItemChange, proposal_of, terminal_reason,
 )
 from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, EngineWithdrawal
@@ -519,15 +517,13 @@ def _open_asks(
     send_holds = _kept_send_holds(session=session, ask_ids=[
         row.ask_id for row, *_ in rows if row.kind == "kept_ask" and row.sent_at is not None
     ])
-    queued: set[tuple[str, str, str | None]] = set()
+    # The same rule the answer route refuses by, so a card shows held exactly while its holder holds it.
+    holders = ask_holders(rows=[row for row, *_ in rows], stopped_waiting=stopped_waiting)
     result: list[OpenAsk] = []
     for row, name, proposal, handoff in rows:
-        # A Library page's question waits on the user alone, the Inbox answers a Codex tab's hook card in any order,
-        # and Build works on beside its sub-issues' card, so no ask of the same agent holds any of them back.
-        blocking = (row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None and not answers_in_any_order(row=row)
-                    and not opened_ahead(kind=row.kind, source=row.source))
         agent = (row.user_id, row.project_id, row.session_id)
-        queue_blocked = blocking and agent in queued
+        queue_blocked_by = holders.get(row.ask_id)
+        queue_blocked = queue_blocked_by is not None
         permission, agent_folder = None, None
         if proposal is not None and _shows_permission_line(
             row=row, proposal=proposal, handoff=handoff, open_handoffs=open_handoffs,
@@ -551,7 +547,7 @@ def _open_asks(
                 )
             ),
             rule_publication_pending=save_pending(row=row), queue_blocked=queue_blocked,
-            repeatedly_asking=agent in fold_deadlines,
+            queue_blocked_by=queue_blocked_by, repeatedly_asking=agent in fold_deadlines,
             repeatedly_asking_until=fold_deadlines.get(agent),
             page_title=titles.get(row.page_id) if row.page_id is not None else None,
             permission=permission, agent_folder=agent_folder,
@@ -571,9 +567,6 @@ def _open_asks(
                 and settings.personal_hold_row(row=row, kind=proposal.work_kind)
             ),
         ))
-        # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
-        if row.session_id is not None and queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):
-            queued.add(agent)
     return result
 
 

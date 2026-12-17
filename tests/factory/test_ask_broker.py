@@ -14,7 +14,8 @@ from cowork.factory.ask_answers import GRANT_MAX_CHARS, claude_dialog, hook_ques
 from cowork.factory.ask_broker import (
     AnswerDropped, AskError, AskHold, HoldLost, get_ask_broker, settle_in_transaction,
 )
-from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, GrantArgument, Handoff
+from cowork.factory.ask_records import Ask, AskOption, AskQuestion, Grant, GrantArgument, Handoff, HookMatch
+from cowork.factory.claude_permission_asks import id_digest
 from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import (
@@ -22,6 +23,7 @@ from cowork.factory.events import (
     SessionLaunchingData, SessionStarted, SessionStartedData,
     TurnEnded, TurnEndedData, TurnStarted, TurnStartedData,
 )
+from cowork.factory.hook_inputs import tool_key
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.linear_contracts import (
     LinearBinding, LinearCard, LinearCreateInput, LinearPart, LinearPartsCard, LinearTextChange, LinearUpdateCard,
@@ -114,11 +116,39 @@ def test_replayed_openings_and_simultaneous_answers_settle_once(broker):
     assert answered.data["waited_seconds"] >= 0 and answered.data["answered_in"] == "inbox"
 
 
+def _dialog(*, prompt: str | None = "p1", command: str = "make test", agent_id: str | None = None) -> dict:
+    """The hook mark of a Claude Code permission dialog for ``command`` in ``prompt``, as
+    ``claude_permission_asks`` stores it: digests of the prompt, of the tool and its input, and of a subagent's id."""
+    return HookMatch(
+        launch=1, conversation=id_digest("conversation"), prompt=id_digest(prompt),
+        input=tool_key("Bash", {"command": command}), origin="PermissionRequest", tool="Bash",
+        agent=agent_id is not None, agent_id=id_digest(agent_id),
+    ).model_dump(mode="json")
+
+
+def _queue(*, broker, session_id: str | None = None) -> list[tuple[str, bool, str | None]]:
+    """Each open ask's id, ``queue_blocked`` and ``queue_blocked_by`` in the snapshot, of one agent or of all."""
+    return [(ask.ask_id, ask.queue_blocked, ask.queue_blocked_by)
+            for ask in read_factory_state(db_uri=broker.db_uri).open_asks
+            if session_id is None or ask.session_id == session_id]
+
+
+def _hook_question(*, ask_id: str, **changes) -> Ask:
+    """A Claude Code tab's AskUserQuestion dialog, which its hook opened."""
+    return _ask(ask_id=ask_id, kind="question", questions=[
+        AskQuestion(text="Which parser?", options=[AskOption(label="fast"), AskOption(label="strict")]),
+    ], **changes)
+
+
+PICK_FAST = {"answers": [{"index": 0, "values": ["fast"]}]}
+
+
 def test_oldest_open_ask_controls_delivery_and_repeated_confirms_are_noops(broker):
     first, second = Hold(), Hold()
-    # Equal producer timestamps; the older ask's ID sorts last.
-    _open(broker=broker, ask=_ask(ask_id="z"), hold=first)
-    _open(broker=broker, ask=_ask(ask_id="b"), hold=second)
+    # Equal producer timestamps; the older ask's ID sorts last. Twins, two dialogs for one command in one prompt,
+    # answer in the order they opened.
+    _open(broker=broker, ask=_ask(ask_id="z"), hold=first, hook_match=_dialog())
+    _open(broker=broker, ask=_ask(ask_id="b"), hold=second, hook_match=_dialog())
     with pytest.raises(AskError) as blocked:
         broker.answer(ask_id="b", body={"decision": "allow_once"})
     assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
@@ -129,7 +159,217 @@ def test_oldest_open_ask_controls_delivery_and_repeated_confirms_are_noops(broke
     assert broker.confirm(ask_id="z").answered_in == "tab"
     assert broker.answer(ask_id="b", body={"decision": "allow_once"}).sent_at is not None
     assert len(second.deliveries) == 1
-    assert [event.kind for event in _events(broker=broker)] == ["ask.opened", "ask.opened", "ask.answered"]
+    # A hook's dialog records each sent answer, since it stays open until Claude Code's record settles it.
+    assert [event.kind for event in _events(broker=broker)] == [
+        "ask.opened", "ask.opened", "ask.sent", "ask.answered", "ask.sent",
+    ]
+
+
+def test_the_inbox_answers_two_claude_code_permission_dialogs_in_any_order(broker):
+    """Each PermissionRequest hook holds its own tool call, so the Inbox answers the newer dialog while the older one
+    shows in the Terminal, and neither card shows held."""
+    older, newer = Hold(), Hold()
+    _open(broker=broker, ask=_ask(ask_id="older"), hold=older, hook_match=_dialog(command="cat alpha/SKILL.md"))
+    _open(broker=broker, ask=_ask(ask_id="newer", opened_at=START + timedelta(seconds=2)), hold=newer,
+          hook_match=_dialog(command="cat beta/SKILL.md"))
+    assert _queue(broker=broker) == [("older", False, None), ("newer", False, None)]
+    assert broker.answer(ask_id="newer", body={"decision": "allow_once"}).sent_at is not None
+    assert ([answer.decision for answer in newer.deliveries], older.deliveries) == (["allow_once"], [])
+    assert _stored(broker=broker, ask_id="older").sent_at is None
+    assert _queue(broker=broker) == [("older", False, None), ("newer", False, None)]
+    assert broker.answer(ask_id="older", body={"decision": "deny"}).sent_at is not None
+    assert [answer.decision for answer in older.deliveries] == ["deny"]
+    sent = [event for event in _events(broker=broker) if event.kind == "ask.sent"]
+    assert [(event.data["ask_id"], event.data["decision"]) for event in sent] == [("newer", "allow_once"), ("older", "deny")]
+
+
+@pytest.mark.parametrize(("older", "newer", "held"), [
+    (_dialog(), _dialog(), True),
+    # A subagent's report matches its own dialogs by its agent, whatever the lead's prompt.
+    (_dialog(prompt="p1", agent_id="explore-1"), _dialog(prompt="p2", agent_id="explore-1"), True),
+    (_dialog(prompt="p1", agent_id="explore-1"), _dialog(prompt="p1", agent_id="explore-2"), True),
+    (_dialog(prompt="p1"), _dialog(prompt="p2"), False),
+    (_dialog(command="make test"), _dialog(command="make lint"), False),
+    (_dialog(), _dialog(agent_id="explore-1"), True),
+    (_dialog(prompt="p1", agent_id="explore-1"), _dialog(prompt="p2", agent_id="explore-2"), False),
+    (_dialog(prompt=None), _dialog(prompt=None), False),
+], ids=["same-prompt-and-input", "subagents-own-later-prompt", "two-subagents-one-prompt", "later-prompt",
+        "other-command", "writer-then-subagent", "two-subagents-two-prompts", "no-prompt-id"])
+def test_a_claude_code_permission_dialog_waits_only_behind_its_unsent_twin(broker, older, newer, held):
+    """A PermissionRequest carries no tool_use_id, so the tool's report settles the oldest open dialog it matches
+    (``claude_permission_asks._settle``). A newer dialog whose report could settle the older one waits until the
+    older one's answer is sent; every other pair answers in any order."""
+    first, second = Hold(), Hold()
+    _open(broker=broker, ask=_ask(ask_id="older"), hold=first, hook_match=older)
+    _open(broker=broker, ask=_ask(ask_id="newer", opened_at=START + timedelta(seconds=2)), hold=second,
+          hook_match=newer)
+    assert _queue(broker=broker) == [("older", False, None), ("newer", held, "older" if held else None)]
+    if not held:
+        assert broker.answer(ask_id="newer", body={"decision": "allow_once"}).sent_at is not None
+        assert len(second.deliveries) == 1 and not first.deliveries
+        return
+    with pytest.raises(AskError) as blocked:
+        broker.answer(ask_id="newer", body={"decision": "allow_once"})
+    assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
+    assert not second.deliveries and _stored(broker=broker, ask_id="newer").sent_at is None
+    # Once the older twin's answer is sent, the report that comes first settles it, and the newer one answers.
+    assert broker.answer(ask_id="older", body={"decision": "allow_once"}).sent_at is not None
+    assert _queue(broker=broker) == [("older", False, None), ("newer", False, None)]
+    assert broker.answer(ask_id="newer", body={"decision": "deny"}).sent_at is not None
+    assert ([answer.decision for answer in first.deliveries], [answer.decision for answer in second.deliveries]) == (
+        ["allow_once"], ["deny"],
+    )
+
+
+def test_three_twins_answer_in_the_order_they_opened(broker):
+    holds = {ask_id: Hold() for ask_id in ("one", "two", "three")}
+    for seconds, (ask_id, hold) in enumerate(holds.items()):
+        _open(broker=broker, ask=_ask(ask_id=ask_id, opened_at=START + timedelta(seconds=seconds)), hold=hold,
+              hook_match=_dialog())
+    assert _queue(broker=broker) == [("one", False, None), ("two", True, "one"), ("three", True, "one")]
+    for ask_id in ("two", "three"):
+        with pytest.raises(AskError) as blocked:
+            broker.answer(ask_id=ask_id, body={"decision": "allow_once"})
+        assert blocked.value.body == {"reason": "older_ask_open"}
+    broker.answer(ask_id="one", body={"decision": "allow_once"})
+    assert _queue(broker=broker) == [("one", False, None), ("two", False, None), ("three", True, "two")]
+    # A twin the Terminal answered closes, and holds nothing.
+    broker.answered_in_tab(ask_id="two")
+    assert _queue(broker=broker) == [("one", False, None), ("three", False, None)]
+    assert broker.answer(ask_id="three", body={"decision": "allow_once"}).sent_at is not None
+    assert [len(hold.deliveries) for hold in holds.values()] == [1, 0, 1]
+
+
+def test_a_claude_code_question_still_holds_the_agents_later_plan_and_question_but_no_permission(broker):
+    """Only a Claude Code permission dialog leaves the queue. A question the Inbox can answer still holds the agent's
+    later plan and question, a permission opened after it is free, and that permission holds no later question."""
+    holds = {ask_id: Hold() for ask_id in ("question", "permission", "plan", "later")}
+    _open(broker=broker, ask=_hook_question(ask_id="question"), hold=holds["question"])
+    _open(broker=broker, ask=_ask(ask_id="permission", opened_at=START + timedelta(seconds=1)),
+          hold=holds["permission"], hook_match=_dialog())
+    _open(broker=broker, ask=_ask(ask_id="plan", kind="plan_review", plan="Retry the sync once.",
+                                  opened_at=START + timedelta(seconds=2)), hold=holds["plan"])
+    _open(broker=broker, ask=_hook_question(ask_id="later", opened_at=START + timedelta(seconds=3)),
+          hold=holds["later"])
+    assert _queue(broker=broker) == [
+        ("question", False, None), ("permission", False, None), ("plan", True, "question"), ("later", True, "question"),
+    ]
+    for ask_id, body in (("plan", {"decision": "plan_accepted"}), ("later", PICK_FAST)):
+        with pytest.raises(AskError) as blocked:
+            broker.answer(ask_id=ask_id, body=body)
+        assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
+        assert not holds[ask_id].deliveries
+    assert broker.answer(ask_id="permission", body={"decision": "allow_once"}).sent_at is not None
+    # The sent permission frees nothing it never held: the question still holds the plan and the later question.
+    assert _queue(broker=broker)[2:] == [("plan", True, "question"), ("later", True, "question")]
+    broker.answer(ask_id="question", body=PICK_FAST)
+    assert _queue(broker=broker) == [
+        ("question", False, None), ("permission", False, None), ("plan", False, None), ("later", True, "plan"),
+    ]
+    assert broker.answer(ask_id="plan", body={"decision": "plan_accepted"}).sent_at is not None
+
+
+def test_a_codex_engine_permission_behind_the_engines_question_still_waits(broker):
+    """Only Claude Code's permission dialogs leave the queue: a Codex engine approval behind the engine's own
+    question still waits for it."""
+    question, approval = Hold(), Hold()
+    _open(broker=broker, ask=_agent_question(ask_id="question"), hold=question, source="engine")
+    _open(broker=broker, ask=_ask(ask_id="approval", session_id="engine", harness="codex_engine", expiry_effect="deny",
+                                  opened_at=START + timedelta(seconds=1)), hold=approval, source="engine")
+    assert _queue(broker=broker) == [("question", False, None), ("approval", True, "question")]
+    with pytest.raises(AskError) as blocked:
+        broker.answer(ask_id="approval", body={"decision": "allow_once"})
+    assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
+    assert not approval.deliveries
+
+
+class _StoppedHold(Hold):
+    """An engine's hold whose engine no longer waits, though its record has yet to close the ask."""
+
+    def waiting(self):
+        return False
+
+
+def test_the_snapshot_names_the_holder_the_answer_route_refuses_by(broker, monkeypatch):
+    """Over two agents' open asks of mixed kinds and states, each ask the answer route checks is held by exactly the
+    ask the snapshot names in ``queue_blocked_by``, and the route refuses an answer to it while it is held."""
+    def at(seconds):
+        return START + timedelta(seconds=seconds)
+
+    # A Claude Code agent: a question, dialogs for two commands with a twin each, a plan and a question only its
+    # tab answers. The second command's first dialog was answered, so its twin waits on nothing.
+    _open(broker=broker, ask=_hook_question(ask_id="question"), hold=Hold())
+    _open(broker=broker, ask=_ask(ask_id="test", opened_at=at(1)), hold=Hold(), hook_match=_dialog())
+    _open(broker=broker, ask=_ask(ask_id="test-twin", opened_at=at(2)), hold=Hold(), hook_match=_dialog())
+    _open(broker=broker, ask=_ask(ask_id="lint", opened_at=at(3)), hold=Hold(), hook_match=_dialog(command="make lint"))
+    broker.answer(ask_id="lint", body={"decision": "allow_once"})
+    _open(broker=broker, ask=_ask(ask_id="lint-twin", opened_at=at(4)), hold=Hold(),
+          hook_match=_dialog(command="make lint"))
+    _open(broker=broker, ask=_ask(ask_id="plan", kind="plan_review", plan="Retry once.", opened_at=at(5)), hold=Hold())
+    _open(broker=broker, ask=_hook_question(ask_id="tab-only", opened_at=at(6), answerable_in=["tab"]), hold=Hold())
+    # A Codex engine agent: a question its engine stopped waiting on, one sent and waiting for the engine's record,
+    # then a question and an approval.
+    _open(broker=broker, ask=_agent_question(ask_id="stopped"), hold=_StoppedHold(), source="engine")
+    sent = _agent_question(ask_id="sent")
+    _open(broker=broker, ask=sent.model_copy(update={"opened_at": at(1)}), hold=Hold(), source="engine")
+    broker.answer(ask_id="sent", body={"answers": [{"index": 0, "values": ["yes"]}]})
+    later = _agent_question(ask_id="engine-question")
+    _open(broker=broker, ask=later.model_copy(update={"opened_at": at(2)}), hold=Hold(), source="engine")
+    _open(broker=broker, ask=_ask(ask_id="approval", session_id="engine", harness="codex_engine", expiry_effect="deny",
+                                  opened_at=at(3)), hold=Hold(), source="engine")
+    shown = {ask_id: blocked_by for ask_id, _, blocked_by in _queue(broker=broker)}
+    assert shown == {
+        "question": None, "test": None, "test-twin": "test", "lint": None, "lint-twin": None, "plan": "question",
+        # A tab-only ask shows its place in the queue, and its tab answers it.
+        "tab-only": "question",
+        "stopped": None, "sent": None, "engine-question": None, "approval": "engine-question",
+    }
+    named: list[dict[str, str]] = []
+    holders = broker_module.ask_holders
+
+    def spied(**arguments):
+        named.append(holders(**arguments))
+        return named[-1]
+
+    monkeypatch.setattr(broker_module, "ask_holders", spied)
+    checked = set()
+    for ask_id, holder in shown.items():
+        named.clear()
+        with read_transaction(db_uri=broker.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            try:
+                broker._require_oldest(session=db, row=row)
+            except AskError as refused:
+                assert (refused.status_code, refused.body) == (409, {"reason": "older_ask_open"})
+                assert holder is not None, ask_id
+            else:
+                assert holder is None or not named, ask_id
+        if named:
+            checked.add(ask_id)
+            assert named[-1].get(ask_id) == holder, ask_id
+    # The route checks every ask but the one its tab alone answers and the engine question whose answer went out.
+    assert checked == set(shown) - {"tab-only", "sent"}
+
+
+@pytest.mark.parametrize("closed", ["sent", "answered", "withdrawn"])
+def test_a_free_permission_dialog_still_takes_one_answer(broker, closed):
+    """Answering in any order never lets the Inbox answer a dialog twice: a sent, answered or withdrawn one refuses
+    as before."""
+    _open(broker=broker, ask=_ask(ask_id="older"), hold=Hold(), hook_match=_dialog(command="make test"))
+    hold = Hold()
+    _open(broker=broker, ask=_ask(ask_id="newer", opened_at=START + timedelta(seconds=1)), hold=hold,
+          hook_match=_dialog(command="make lint"))
+    if closed == "withdrawn":
+        broker.withdraw(ask_id="newer", reason="Agent ended")
+    else:
+        sent_at = broker.answer(ask_id="newer", body={"decision": "allow_once"}).sent_at
+        if closed == "answered":
+            broker.confirm(ask_id="newer")
+    with pytest.raises(AskError) as refused:
+        broker.answer(ask_id="newer", body={"decision": "deny"})
+    expected = {"state": "open", "sent_at": sent_at.isoformat()} if closed == "sent" else {"state": closed}
+    assert (refused.value.status_code, refused.value.body) == (409, expected)
+    assert [answer.decision for answer in hold.deliveries] == ([] if closed == "withdrawn" else ["allow_once"])
 
 
 def test_a_claude_code_dialog_is_a_permission_question_or_plan_its_hook_raised():
@@ -783,37 +1023,42 @@ def _open_linear(*, broker, card: LinearCard, source, harness="claude_code", ope
 
 @pytest.mark.parametrize(("card", "source", "queued"), [(SUB_ISSUES, "sidecar", False), (UPDATE, "mcp", True)],
                          ids=["sub-issues-card", "tool-call-card"])
-def test_only_a_linear_card_that_holds_its_agent_queues_the_agents_later_permission(broker, card, source, queued):
-    """Build works on beside the sub-issues' card, so the Inbox answers a permission it asks for meanwhile at once."""
+def test_only_a_linear_card_that_holds_its_agent_queues_the_agents_later_question(broker, card, source, queued):
+    """Build works on beside the sub-issues' card, so the Inbox answers a question it asks meanwhile at once. A
+    Claude Code permission dialog waits behind neither card."""
     _open_linear(broker=broker, card=card, source=source)
-    hold = Hold()
-    _open(broker=broker, ask=_ask(ask_id="later", opened_at=START + timedelta(seconds=1)), hold=hold)
-    snapshot = read_factory_state(db_uri=broker.db_uri)
-    assert [(ask.ask_id, ask.queue_blocked) for ask in snapshot.open_asks] == [("linear", False), ("later", queued)]
+    hold, permission = Hold(), Hold()
+    _open(broker=broker, ask=_hook_question(ask_id="later", opened_at=START + timedelta(seconds=1)), hold=hold)
+    _open(broker=broker, ask=_ask(ask_id="permission", opened_at=START + timedelta(seconds=2)), hold=permission,
+          hook_match=_dialog())
+    assert _queue(broker=broker) == [
+        ("linear", False, None), ("later", queued, "linear" if queued else None), ("permission", False, None),
+    ]
+    assert broker.answer(ask_id="permission", body={"decision": "allow_once"}).sent_at is not None
+    assert [answer.decision for answer in permission.deliveries] == ["allow_once"]
     if queued:
         with pytest.raises(AskError) as blocked:
-            broker.answer(ask_id="later", body={"decision": "allow_once"})
+            broker.answer(ask_id="later", body=PICK_FAST)
         assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
         assert not hold.deliveries
         return
-    assert broker.answer(ask_id="later", body={"decision": "allow_once"}).sent_at is not None
-    assert [answer.decision for answer in hold.deliveries] == ["allow_once"]
+    assert broker.answer(ask_id="later", body=PICK_FAST).sent_at is not None
+    assert len(hold.deliveries) == 1
 
 
 @pytest.mark.parametrize(("card", "source", "queued"), [(SUB_ISSUES, "sidecar", False), (UPDATE, "mcp", True)],
                          ids=["sub-issues-card", "tool-call-card"])
 def test_a_linear_card_a_tool_call_holds_waits_behind_the_agents_older_ask(broker, card, source, queued):
-    _open(broker=broker, hold=Hold())
+    _open(broker=broker, ask=_hook_question(ask_id="ask"), hold=Hold())
     _open_linear(broker=broker, card=card, source=source, opened_at=START + timedelta(seconds=1))
-    snapshot = read_factory_state(db_uri=broker.db_uri)
-    assert [(ask.ask_id, ask.queue_blocked) for ask in snapshot.open_asks] == [("ask", False), ("linear", queued)]
+    assert _queue(broker=broker) == [("ask", False, None), ("linear", queued, "ask" if queued else None)]
     if queued:
         for decision in ("allow_once", "deny"):
             with pytest.raises(AskError) as blocked:
                 broker.answer(ask_id="linear", body={"decision": decision}, owner_for_mcp=lambda: "user")
             assert (blocked.value.status_code, blocked.value.body) == (409, {"reason": "older_ask_open"})
         assert _stored(broker=broker, ask_id="linear").state == "open"
-        broker.answer(ask_id="ask", body={"decision": "allow_once"})
+        broker.answer(ask_id="ask", body=PICK_FAST)
     answered = broker.answer(ask_id="linear", body={"decision": "deny"}, owner_for_mcp=lambda: "user")
     assert (answered.state, answered.decision) == ("answered", "not_now")
 

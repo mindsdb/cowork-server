@@ -9,7 +9,7 @@ confirm. Confirmation is a separate broker transition.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from abc import ABC, abstractmethod
@@ -25,7 +25,8 @@ from cowork.factory.ask_answers import (
 )
 from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
-    Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row, opened_ahead,
+    NONBLOCKING_ASK_KINDS, Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row,
+    opened_ahead,
 )
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -407,11 +408,21 @@ def _from_page(*, row: AskRow | Ask) -> bool:
     return row.kind == "question" and row.page_id is not None
 
 
+def claude_permission_dialog(*, row: AskRow) -> bool:
+    """Whether the ask is a Claude Code tab's permission dialog, which its hooks opened and settle
+    (``cowork.factory.claude_permission_asks``)."""
+    return row.harness == "claude_code" and row.source == "hook" and row.kind == "permission"
+
+
 def answers_in_any_order(*, row: AskRow) -> bool:
-    """Whether the Inbox answers the ask apart from its agent's other asks: a Codex tab's hook ask. Each held
-    ``permission_request`` call is its own MCP call (``cowork.factory.codex_permission_asks``), and Codex shows no
-    prompt while it waits, so its card neither waits behind the agent's older asks nor holds its later ones."""
-    return row.harness == "codex_tab" and row.source == "hook"
+    """Whether the Inbox answers the ask apart from its agent's other asks, so it neither waits behind the agent's
+    older asks nor holds its later ones in the agent's queue (``ask_holders``).
+
+    A Codex tab's hook ask does: each held ``permission_request`` call is its own MCP call
+    (``cowork.factory.codex_permission_asks``), and Codex shows no prompt while it waits. A Claude Code tab's
+    permission dialog does too: each PermissionRequest hook holds its own tool call, and Claude Code applies the
+    hook's answer to that call, whichever dialog shows. Its twin is the exception (``ask_holders``)."""
+    return (row.harness == "codex_tab" and row.source == "hook") or claude_permission_dialog(row=row)
 
 
 def queues_inbox_answers(*, row: AskRow) -> bool:
@@ -424,9 +435,8 @@ def queues_inbox_answers(*, row: AskRow) -> bool:
     no answer for. A question on the agent's Library page waits on the user,
     never the agent, so it holds nothing either, and neither does an ask the
     Inbox answers in any order (``answers_in_any_order``) or the sub-issues'
-    card, which Build works on beside (``opened_ahead``). ``AskBroker._reserve``
-    refuses an answer behind such an ask, and the snapshot marks the asks behind
-    it ``queue_blocked``.
+    card, which Build works on beside (``opened_ahead``). ``ask_holders`` names
+    the oldest such ask as the holder of the agent's later asks.
     """
     if answers_in_any_order(row=row) or opened_ahead(kind=row.kind, source=row.source):
         return False
@@ -437,6 +447,69 @@ def queues_inbox_answers(*, row: AskRow) -> bool:
         # (cowork.factory.claude_permission_asks._settle) then closes it.
         return False
     return row.kind in WAITING_ASK_KINDS and "inbox" in row.answerable_in and not row.secret and not _from_page(row=row)
+
+
+def _waits_in_queue(*, row: AskRow) -> bool:
+    """Whether an open ask can wait behind the ask that holds its agent's queue (``queues_inbox_answers``). An ask
+    that never holds its agent waits behind nothing (``NONBLOCKING_ASK_KINDS``), and neither does a question on the
+    agent's Library page, an ask the Inbox answers in any order, or the sub-issues' card."""
+    return (row.kind not in NONBLOCKING_ASK_KINDS and row.page_id is None and not answers_in_any_order(row=row)
+            and not opened_ahead(kind=row.kind, source=row.source))
+
+
+def _twins(*, older: HookMatch, newer: HookMatch) -> bool:
+    """Whether two Claude Code permission dialogs of one agent are twins: they ask for the same input in the same
+    prompt, or for the same input from the same subagent or teammate.
+
+    A PermissionRequest carries no ``tool_use_id``, so ``claude_permission_asks._settle`` binds a PostToolUse to
+    the oldest open dialog with the call's input and the report's prompt, or with the agent a subagent's or a
+    teammate's report names, whatever its prompt. The report of the newer twin's call could then settle the older
+    twin in its place."""
+    if newer.input is None or older.input != newer.input:
+        return False
+    return (newer.prompt is not None and older.prompt == newer.prompt) or (
+        newer.agent_id is not None and older.agent_id == newer.agent_id)
+
+
+def ask_holders(*, rows: Iterable[AskRow], stopped_waiting: Callable[[str], bool]) -> dict[str, str]:
+    """The ask that holds each held open ask in the Inbox, its holder, by the held ask's id.
+
+    ``rows`` are open asks in the order they opened (``opened_at``, ``opened_seq``, ``ask_id``), of any agents. An
+    ask holds only asks of its own agent, and only while its harness still waits on it (``stopped_waiting``). The
+    agent's oldest ask that queues the Inbox's answers (``queues_inbox_answers``) holds each later ask of the agent
+    that can wait behind it (``_waits_in_queue``). A Claude Code permission dialog takes no part in that queue
+    (``answers_in_any_order``). Only its twin holds it: the oldest older twin (``_twins``) with no answer sent, even
+    one only the Terminal answers. So twins answer in the order they opened, and each tool's report settles the
+    dialog it belongs to.
+
+    ``AskBroker._require_oldest`` refuses an answer to a held ask with ``older_ask_open``, and the snapshot names
+    each holder in ``queue_blocked_by``, so the two never disagree about which ask holds which.
+    """
+    heads: dict[tuple[str, str, str], str] = {}
+    dialogs: dict[tuple[str, str, str], list[tuple[str, HookMatch]]] = {}
+    holders: dict[str, str] = {}
+    for row in rows:
+        if row.session_id is None:
+            continue
+        agent = (row.user_id, row.project_id, row.session_id)
+        if claude_permission_dialog(row=row):
+            if row.hook_match is None:
+                continue
+            mark = HookMatch.model_validate(row.hook_match)
+            unsent = dialogs.setdefault(agent, [])
+            holder = next((ask_id for ask_id, older in unsent if _twins(older=older, newer=mark)), None)
+            if holder is not None:
+                holders[row.ask_id] = holder
+            if row.sent_at is None and not stopped_waiting(row.ask_id):
+                unsent.append((row.ask_id, mark))
+            continue
+        head = heads.get(agent)
+        if head is not None:
+            if _waits_in_queue(row=row):
+                holders[row.ask_id] = head
+        elif queues_inbox_answers(row=row) and not stopped_waiting(row.ask_id):
+            heads[agent] = row.ask_id
+    return holders
 
 
 def _can_expire(*, row: AskRow | OpenAsk) -> bool:
@@ -880,18 +953,18 @@ class AskBroker:
             drain_engine_events(db_uri=self.db_uri, session_id=session_id)
 
     def _require_oldest(self, *, session: Session, row: AskRow) -> None:
-        """Refuse an answer to an ask that waits behind an older ask of the same agent (``queues_inbox_answers``)."""
-        if row.session_id is None or not queues_inbox_answers(row=row):
+        """Refuse an answer to an ask that an older ask of the same agent holds (``ask_holders``). Only an ask that
+        holds its agent's later asks itself (``queues_inbox_answers``) and a Claude Code permission dialog behind its
+        twin are refused: a next-agent card behind an older ask takes its answer, since its agent keeps working."""
+        if row.session_id is None or not (queues_inbox_answers(row=row) or claude_permission_dialog(row=row)):
             return
         agent_asks = session.exec(select(AskRow).where(
             AskRow.session_id == row.session_id, AskRow.user_id == row.user_id,
             AskRow.project_id == row.project_id, AskRow.state == "open",
         ).order_by(AskRow.opened_at, AskRow.opened_seq, AskRow.ask_id)).all()
-        # This ask queues too, so the first queueing ask always exists. An ask
-        # whose engine no longer waits holds nothing, though its record has yet to close it.
-        oldest = next(open_row.ask_id for open_row in agent_asks if queues_inbox_answers(row=open_row)
-                      and (open_row.ask_id == row.ask_id or not self.stopped_waiting(ask_id=open_row.ask_id)))
-        if oldest != row.ask_id:
+        # An ask whose engine no longer waits holds nothing, though its record has yet to close it.
+        holders = ask_holders(rows=agent_asks, stopped_waiting=lambda ask_id: self.stopped_waiting(ask_id=ask_id))
+        if row.ask_id in holders:
             raise _refused(reason="older_ask_open")
 
     def _dismiss_kept(self, *, session: Session, row: AskRow, body: object) -> _Reservation:
