@@ -23,10 +23,10 @@ from sqlmodel import select
 from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.common.reference_data import UNTRUSTED_REFERENCE
-from cowork.factory import launches, library, library_folder, start_box
+from cowork.factory import launches, library, library_folder, library_purge, start_box
 from cowork.factory.contract import GoCheckRequest
 from cowork.factory.first_start import FactoryStartPick
-from cowork.factory.library_contracts import LOG_HEADING, PROJECT_NOTE_KINDS
+from cowork.factory.library_contracts import LOG_HEADING, PROJECT_NOTE_KINDS, Anchor
 from cowork.factory.library_folder import (
     LibraryFolderError,
     ProjectPageHandOver,
@@ -35,6 +35,7 @@ from cowork.factory.library_folder import (
     read_library_folder,
     save_library_folder,
 )
+from cowork.factory.library_threads import ThreadCreate, create_thread
 from cowork.factory.models import AskRow, LibraryPageRow
 from cowork.factory.todos import capture_todo
 from cowork.factory.work_item_contracts import TodoCapture
@@ -260,13 +261,23 @@ def _their_editor_saves_its_file(*, factory_home, page_id: str) -> None:
     file.write_bytes(b"# Log\n\nTyped in an editor.\n")
 
 
-@pytest.mark.parametrize("write", [_the_person_saves_it, _their_editor_saves_its_file])
+def _they_comment_on_it(*, factory_home, page_id: str) -> None:
+    """A margin comment, which a Save that dropped the page would lose with it."""
+    create_thread(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page_id, create=ThreadCreate(
+        request_id=uuid4(), text="Keep this one.", anchor=Anchor(
+            page_id=page_id, version=1, block_line=1, quote="Log", prefix="# ", suffix="",
+        ),
+    ))
+
+
+@pytest.mark.parametrize("write", [_the_person_saves_it, _their_editor_saves_its_file, _they_comment_on_it])
 @pytest.mark.parametrize("when", ["before the plan", "after the plan"])
 def test_a_project_page_somebody_wrote_stays_and_its_words_are_never_dropped(
     factory_home, factory_work_item_project, notes, write, when,
 ):
-    """Only a template nobody has written gives way to the person's file. A Log somebody wrote before the plan isn't
-    offered, and the offer names it. One written while the dialog is open refuses the Save, which changes nothing."""
+    """Only a template nobody has written or commented on gives way to the person's file. A Log somebody wrote before
+    the plan isn't offered, and the offer names it. One written while the dialog is open refuses the Save, which
+    changes nothing."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
     templates = _templates(db_uri=db_uri, project_id=project_id)
     if when == "before the plan":
@@ -291,6 +302,30 @@ def test_a_project_page_somebody_wrote_stays_and_its_words_are_never_dropped(
     assert _pages(db_uri=db_uri, project_id=project_id, listed=None) == templates
     assert _versions(factory_home, templates["log"]) == versions
     assert {path.name for path in notes.iterdir()} == set(FILES)
+
+
+def test_a_template_file_an_editor_saves_while_the_save_commits_stays_in_the_store(
+    factory_home, factory_work_item_project, notes, monkeypatch, caplog,
+):
+    """The Save removes a dropped template's file from the store only while it still holds the template."""
+    db_uri, project_id = factory_home.db_uri, factory_work_item_project
+    with read_transaction(db_uri=db_uri) as session:
+        page = session.get(LibraryPageRow, _templates(db_uri=db_uri, project_id=project_id)["log"])
+        file = factory_home.home / "library" / project_id / page.path
+    removed = library_purge.remove_dropped_store_file
+
+    def an_editor_saves_first(*, dropped):
+        if dropped.page_id == page.page_id:
+            file.write_bytes(b"# Log\n\nTyped in an editor.\n")
+        removed(dropped=dropped)
+
+    monkeypatch.setattr(library_purge, "remove_dropped_store_file", an_editor_saves_first)
+    save_handing_over(db_uri=db_uri, project_id=project_id, folder=notes)
+
+    assert file.read_bytes() == b"# Log\n\nTyped in an editor.\n"
+    kept = [record for record in caplog.records if getattr(record, "event", None) == "factory_library_template_file_kept"]
+    assert [record.page_id for record in kept] == [page.page_id]
+    assert sorted(_pages(db_uri=db_uri, project_id=project_id, listed=True)) == ["context", "log", "readme", "state"]
 
 
 def test_a_save_that_fails_after_it_dropped_the_templates_keeps_them_and_the_folder_as_they_were(

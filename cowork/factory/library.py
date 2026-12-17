@@ -395,8 +395,7 @@ def untouched_project_page(*, session: Session, page: LibraryPageRow, store: Pat
     """Whether ``page``, one of the project's README, Context, State or Log
     pages, is still the template ``create_project_pages_in_transaction``
     made, which nobody has written, read into a thread or named since: its
-    one version, by the user, with no writer and nothing waiting to be
-    published but that version, the path Cowork gave it, and no ask, session update, thread,
+    one version, by the user, the path Cowork gave it, and no ask, session update, thread,
     tray note, tray send or source request that names it. Its file in
     ``store``, the store's Library folder, holds that version or is gone, so
     an edit the person made there in their own editor, which Cowork hasn't
@@ -410,8 +409,7 @@ def untouched_project_page(*, session: Session, page: LibraryPageRow, store: Pat
     pending until the page's next read or the sidecar's next start. A pending
     version 1 is still the template, so the Save may take its place whether
     or not that publish ran; the publish then finds no page to publish."""
-    if (page.kind not in PROJECT_NOTE_KINDS or page.head_version != 1 or page.writer_session_id is not None
-            or page.pending_version not in (None, 1) or page.file_origin != "cowork"
+    if (page.kind not in PROJECT_NOTE_KINDS or page.head_version != 1 or page.file_origin != "cowork"
             or created_page_id(path=page.path) != page.page_id):
         return False
     first = session.get(PageVersionRow, (page.page_id, 1))
