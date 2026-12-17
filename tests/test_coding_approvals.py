@@ -94,9 +94,9 @@ def test_an_access_card_lists_each_path_and_the_network_its_click_grants() -> No
         "permissions": {"network": {"enabled": True}, "fileSystem": {
             "read": ["/etc/hosts"], "write": ["/repo/out"],
             "entries": [
-                {"path": {"kind": "special", "value": {"kind": "root"}}, "access": "read"},
-                {"path": {"kind": "special", "value": {"kind": "project_roots", "subpath": "build"}}, "access": "write"},
-                {"path": {"kind": "glob_pattern", "pattern": "/repo/**/*.env"}, "access": "deny"},
+                {"path": {"type": "special", "value": {"kind": "root"}}, "access": "read"},
+                {"path": {"type": "special", "value": {"kind": "project_roots", "subpath": "build"}}, "access": "write"},
+                {"path": {"type": "glob_pattern", "pattern": "/repo/**/*.env"}, "access": "deny"},
             ],
         }},
     })
@@ -110,8 +110,8 @@ def test_an_access_card_lists_each_path_and_the_network_its_click_grants() -> No
 
 @pytest.mark.parametrize(("permissions", "other"), [
     # A special path that is no one folder, and a field this card doesn't know, show as Codex sent them.
-    ({"fileSystem": {"entries": [{"path": {"kind": "special", "value": {"kind": "minimal"}}, "access": "read"}]}},
-     '{"fileSystem": {"entries": [{"access": "read", "path": {"kind": "special", "value": {"kind": "minimal"}}}]}}'),
+    ({"fileSystem": {"entries": [{"path": {"type": "special", "value": {"kind": "minimal"}}, "access": "read"}]}},
+     '{"fileSystem": {"entries": [{"access": "read", "path": {"type": "special", "value": {"kind": "minimal"}}}]}}'),
     ({"network": {"enabled": True, "hosts": ["example.com"]}}, '{"network": {"enabled": true, "hosts": ["example.com"]}}'),
     ({"macos": {"automation": True}}, '{"macos": {"automation": true}}'),
 ])
