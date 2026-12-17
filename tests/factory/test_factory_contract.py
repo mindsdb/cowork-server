@@ -785,7 +785,9 @@ def test_the_library_folder_routes_and_bodies():
     # A refusal's detail is one of four shapes, chosen by its code, so each code carries exactly the extra the
     # desktop reads for it and no code goes without it.
     shapes = {
-        LibraryFolderProjectRefused: (LibraryFolderProjectRefusal, ["error", "project_name"]),
+        LibraryFolderProjectRefused: (
+            LibraryFolderProjectRefusal, ["error", "project_name", "folder", "folder_kind", "this_project"],
+        ),
         LibraryFolderLimitRefused: (LibraryFolderLimitRefusal, ["error", "limit"]),
         LibraryFolderPathRefused: (LibraryFolderPathRefusal, ["error", "path"]),
         LibraryFolderPlainRefused: (LibraryFolderPlainRefusal, ["error"]),
@@ -797,11 +799,17 @@ def test_the_library_folder_routes_and_bodies():
     assert LIBRARY_FOLDER_REFUSED.validate_python({"error": "library_folder_link"}).model_dump() == {
         "error": "library_folder_link",
     }
-    assert LibraryFolderError(code="library_folder_in_use", project_name="team").detail.model_dump() == {
-        "error": "library_folder_in_use", "project_name": "team",
+    assert LibraryFolderProjectRefused.model_fields["folder_kind"].annotation == contract.LibraryFolderClashKind
+    assert get_args(contract.LibraryFolderClashKind) == ("location", "listed", "repository", "extra", "library")
+    clash = {"project_name": "team", "folder": "/notes", "folder_kind": "library", "this_project": False}
+    assert LibraryFolderError(code="library_folder_in_use", **clash).detail.model_dump() == {
+        "error": "library_folder_in_use", **clash,
     }
     for code, extras in [
         ("library_folder_in_use", {}),
+        ("library_folder_in_use", {"project_name": "team"}),
+        ("library_folder_project_folder", {**clash, "folder_kind": "worktree"}),
+        ("library_folder_link", {"folder": "/notes"}),
         ("library_folder_too_large", {"path": "a.md"}),
         ("library_folder_link", {"project_name": "team"}),
     ]:

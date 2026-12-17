@@ -57,6 +57,8 @@ from cowork.factory.contract import (
     LIBRARY_MAX_BODY_BYTES,
     ORGS_FOLDER,
     STORE_DATABASE,
+    ExtraFoldersWrite,
+    LibraryFolderClashKind,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.library import LibraryError
@@ -71,6 +73,7 @@ from cowork.factory.models import (
     LibraryTraySendRow,
     PageVersionRow,
 )
+from cowork.factory.project_extra_folders import save_extra_folders
 from cowork.factory.windows_hunk_file import HeldFolder, held_folders
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
@@ -703,6 +706,14 @@ def other_project(factory_home, tmp_path) -> SimpleNamespace:
     )
 
 
+def _clash(
+    *, project_name: str, kind: LibraryFolderClashKind, this_project: bool = False, code: str = "library_folder_project_folder",
+) -> dict[str, object]:
+    """An overlap refusal's detail, less the folder it names, which each case's ``tmp_path`` sets
+    (``_clash_folder``)."""
+    return {"error": code, "project_name": project_name, "folder_kind": kind, "this_project": this_project}
+
+
 REFUSALS = [
     ("missing", {"error": "library_folder_not_found"}),
     ("a-file", {"error": "library_folder_not_found"}),
@@ -721,18 +732,35 @@ REFUSALS = [
     ("recorded-worktrees", {"error": "library_folder_worktrees_folder"}),
     ("another-stores-worktrees", {"error": "library_folder_worktrees_folder"}),
     ("another-stores-worktrees-folder", {"error": "library_folder_worktrees_folder"}),
-    ("project-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
-    ("inside-project-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
-    ("holds-project-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
-    ("this-projects-folder", {"error": "library_folder_project_folder", "project_name": "alpha"}),
-    ("listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
-    ("inside-listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
-    ("holds-listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
-    ("checkout-with-no-remote", {"error": "library_folder_project_folder", "project_name": "work"}),
-    ("library-folder", {"error": "library_folder_in_use", "project_name": "team"}),
-    ("inside-library-folder", {"error": "library_folder_in_use", "project_name": "team"}),
-    ("holds-library-folder", {"error": "library_folder_in_use", "project_name": "team"}),
+    ("project-folder", _clash(project_name="work", kind="location")),
+    ("inside-project-folder", _clash(project_name="work", kind="location")),
+    ("holds-project-folder", _clash(project_name="work", kind="location")),
+    ("this-projects-folder", _clash(project_name="alpha", kind="location", this_project=True)),
+    ("listed-folder", _clash(project_name="work", kind="listed")),
+    ("inside-listed-folder", _clash(project_name="work", kind="listed")),
+    ("holds-listed-folder", _clash(project_name="work", kind="listed")),
+    ("this-projects-listed-folder", _clash(project_name="alpha", kind="listed", this_project=True)),
+    ("checkout-with-no-remote", _clash(project_name="work", kind="repository")),
+    ("this-projects-checkout-with-no-remote", _clash(project_name="alpha", kind="repository", this_project=True)),
+    ("another-projects-extra-folder", _clash(project_name="work", kind="extra")),
+    ("library-folder", _clash(project_name="team", kind="library", code="library_folder_in_use")),
+    ("inside-library-folder", _clash(project_name="team", kind="library", code="library_folder_in_use")),
+    ("holds-library-folder", _clash(project_name="team", kind="library", code="library_folder_in_use")),
 ]
+
+
+def _clash_folder(*, case: str, other: SimpleNamespace, tmp_path: Path) -> str:
+    """The folder, as stored, that each overlap refusal case names."""
+    folders = {
+        "project-folder": other.work, "inside-project-folder": other.work,
+        "holds-project-folder": tmp_path / "all" / "w" / "work", "this-projects-folder": tmp_path / "alpha work",
+        "listed-folder": other.drafts, "inside-listed-folder": other.drafts, "holds-listed-folder": other.drafts,
+        "this-projects-listed-folder": tmp_path / "alpha drafts", "checkout-with-no-remote": other.scratch,
+        "this-projects-checkout-with-no-remote": tmp_path / "alpha scratch",
+        "another-projects-extra-folder": tmp_path / "work prompts", "library-folder": other.team,
+        "inside-library-folder": other.team, "holds-library-folder": tmp_path / "shared" / "x",
+    }
+    return str(folders[case])
 
 
 def _picked(
@@ -816,6 +844,20 @@ def _picked(
             session.add(project)
             session.commit()
         return str(mine)
+    if case in ("this-projects-listed-folder", "this-projects-checkout-with-no-remote"):
+        mine = tmp_path / ("alpha drafts" if case == "this-projects-listed-folder" else "alpha scratch")
+        mine.mkdir()
+        resource = _plain(id="mine", path=mine) if case == "this-projects-listed-folder" else _checkout(id="mine", path=mine)
+        _list_in(db_uri=factory_home.db_uri, project_id=project_id, resources=[resource])
+        return str(mine)
+    if case == "another-projects-extra-folder":
+        prompts = tmp_path / "work prompts"
+        prompts.mkdir()
+        save_extra_folders(
+            db_uri=factory_home.db_uri, project_id=UUID(_project_id_named(factory_home=factory_home, name="work")),
+            write=ExtraFoldersWrite(folders=[str(prompts)]),
+        )
+        return str(prompts)
     if case == "listed-folder":
         return str(other.drafts)
     if case == "inside-listed-folder":
@@ -856,6 +898,8 @@ def test_each_refusal_names_itself_and_leaves_the_setting_as_it_was(
 
     response = _save(folder_api, project_id=factory_work_item_project, folder=picked)
 
+    if "folder_kind" in detail:
+        detail = {**detail, "folder": _clash_folder(case=case, other=other_project, tmp_path=tmp_path)}
     assert (response.status_code, response.json()) == (409, {"detail": detail})
     assert folder_api.get(_path(project_id=factory_work_item_project)).json()["folder"] is None
     assert _tree(folder=tmp_path) == before
@@ -1501,7 +1545,10 @@ def test_a_save_checks_the_overlaps_again_under_the_writer_lock(
     response = _save(folder_api, project_id=factory_work_item_project, folder=notes)
 
     assert (response.status_code, response.json()) == (
-        409, {"detail": {"error": "library_folder_in_use", "project_name": "beta"}},
+        409, {"detail": {
+            "error": "library_folder_in_use", "project_name": "beta", "folder": _real(notes), "folder_kind": "library",
+            "this_project": False,
+        }},
     )
     assert folder_api.get(_path(project_id=factory_work_item_project)).json()["folder"] is None
 
