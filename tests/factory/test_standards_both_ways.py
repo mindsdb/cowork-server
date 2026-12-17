@@ -34,6 +34,7 @@ and STANDARDS_BOTH_WAYS_COMMIT the full factory-m0 commit the tree merged in las
 
 from collections.abc import Callable
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -41,6 +42,7 @@ from cowork.factory.draft_prs import DRAFT_PR_AGENTS
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.launch_frame import ANSWER_END_TEXT, FINDINGS_BEFORE_FACTS, FINDINGS_FIRST_AGENTS
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
+from cowork.factory.shared_context import SharedContextWrite, save_shared_context
 from cowork.factory.standards import STANDARDS_HEADING, STANDARDS_PRECEDENCE
 from cowork.factory.standards_contract import FACTORY_STANDARD_PATH
 from cowork.factory.work_item_contracts import FlowAgent
@@ -183,6 +185,8 @@ def _base(case: StandardsCase) -> list[StandardsLaunch]:
 async def _run(
     *, store: Store, stored_memory_enabled: Callable[[str], None], case: StandardsCase, standards: bool,
 ) -> list[StandardsLaunch]:
+    # The base ran before Shared context was on by default (ENG-5696): its launches carry no shared-context line.
+    save_shared_context(db_uri=store.db_uri, project_id=UUID(store.project_id), write=SharedContextWrite(enabled=False))
     async with _client() as client:
         if standards:
             for kind, text in TEXTS.items():
