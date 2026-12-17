@@ -272,11 +272,15 @@ async def test_a_turn_after_the_answer_ends_continue(api, factory_home, factory_
         _refused(await client.post(agent.path, headers=START), 409, CONTINUE_NOT_DUE)
 
 
+@pytest.mark.parametrize(
+    ("box", "due_after_its_turn"), [("chat_view", True), ("mail_delivery", True), ("kept_ask", False)],
+)
 async def test_a_turn_a_chat_message_started_after_the_answer_keeps_continue(
-    api, factory_home, factory_work_item_project, monkeypatch,
+    api, factory_home, factory_work_item_project, monkeypatch, box, due_after_its_turn,
 ):
-    """Cowork typed the person's chat message after the Sign off, and its prompt's typed mark keeps that turn as the
-    message's reading turn: the turn carries no answer, so the line stays due. A turn typed in the tab still ends it."""
+    """Cowork typed the person's chat message, or another agent's mail, after the Sign off, and its prompt's typed mark
+    keeps that turn as the send's reading turn: the turn carries no answer, so the line stays due. A kept card's line
+    carries the person's answer to its ask, so its turn moves the agent on, as a turn typed in the tab does."""
     async with api as client:
         agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
         now = datetime.now(UTC)
@@ -285,12 +289,14 @@ async def test_a_turn_a_chat_message_started_after_the_answer_keeps_continue(
             assert launch is not None
             db.add(FactorySendRecordRow(
                 record_id=f"rec_{uuid4().hex}", owner_user_id=OWNER, project_id=agent.project_id,
-                session_id=agent.session_id, agent_name=agent.flow_agent, harness=agent.harness, box="chat_view",
+                session_id=agent.session_id, agent_name=agent.flow_agent, harness=agent.harness, box=box,
                 state="answered", text_sha256="0" * 64, text_length=12, launch_seq=launch.seq, typed_at=now,
                 written_at=now, reading_turn_index=1, created_at=now, updated_at=now,
             ))
         agent.turn_starts(index=1)
-        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
+        due = {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
+        not_due = {"due": False, "ask_id": None, "line": None}
+        assert await _due(client, agent) == (due if due_after_its_turn else not_due)
         agent.turn_starts(index=2)
         assert await _due(client, agent) == {"due": False, "ask_id": None, "line": None}
 
