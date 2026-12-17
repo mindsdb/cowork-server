@@ -433,9 +433,11 @@ def run_status(outcome: AttemptOutcome | None, error: str | None = None) -> RunS
     with no attempt to classify passes None; then an error alone means failed."""
     if outcome is None:
         return RunStatus.failed if error else RunStatus.success
-    return {AttemptOutcome.completed: RunStatus.success, AttemptOutcome.cancelled: RunStatus.cancelled}.get(
-        outcome, RunStatus.failed,
-    )
+    return {
+        AttemptOutcome.completed: RunStatus.success,
+        AttemptOutcome.partial_refusal: RunStatus.success,
+        AttemptOutcome.cancelled: RunStatus.cancelled,
+    }.get(outcome, RunStatus.failed)
 
 
 def settle_run(

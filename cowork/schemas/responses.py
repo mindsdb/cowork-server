@@ -95,8 +95,9 @@ class IncompleteDetails(BaseModel):
             "`handback_stuck` (the completion check judged the task stuck), "
             "`time_limit` (the task's time limit, after Stop here or no answer), "
             "`retry_exhausted` (repeated errors), `content_filter` (the model "
-            "provider's content filter blocked a reply) or `question_unanswered` "
-            "(an `ask_user` question timed out or was skipped). Treat any other "
+            "provider's content filter blocked a reply), `task_refused` (the task was declined), "
+            "`partial_refusal` (part of the task was delivered and the rest declined) or `question_unanswered` "
+            "(a question was left unanswered). Treat any other "
             "value as a stop for an unlisted reason."
         ),
     )
