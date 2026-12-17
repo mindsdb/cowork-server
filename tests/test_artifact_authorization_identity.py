@@ -2486,6 +2486,8 @@ async def test_a_member_who_may_review_reads_the_owners_audience_without_the_pas
     assert audience == {
         "accessMode": "restricted", "ownerOnly": False, "orgAllowed": True,
         "allowedTeamIds": [TEAM_ENG], "allowedUserIds": [], "accessEmails": ["a@else.com"], "names": True,
+        # MindsHub's rule answers no roles here: each one has the default.
+        "roles": {"org": "commenter", f"team:{TEAM_ENG}": "commenter", "email:a@else.com": "commenter"},
     }
     reads = [body for path, body in issuer.calls if path.endswith("/read/")]
     assert reads and all(body["owner_keycloak_id"] == scope.user_id for body in reads)

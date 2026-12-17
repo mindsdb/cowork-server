@@ -740,9 +740,9 @@ def _published_access_for(
     published_map: dict | None = None,
 ) -> dict:
     """published_access_view, under the app's names, for the artifact card's
-    access fields."""
+    access fields: never ``roles``, which .published.json doesn't keep."""
     return published_access_view(folder, primary, published_map=published_map).model_dump(
-        by_alias=True, mode="json"
+        by_alias=True, mode="json", exclude={"roles"}
     )
 
 
@@ -1629,8 +1629,9 @@ def _prepare_artifact_card(
     # too. In org mode the owner reads the password and the emails from GET
     # .../access, which can tell owner from co-member. `accessMode` stays:
     # ArtifactStatus draws its badge from it.
+    # Roles are GET .../access's alone: .published.json keeps none.
     access_fields = access.model_dump(
-        exclude={"access_password", "access_emails"} if _org_mode() else None
+        exclude={"roles", "access_password", "access_emails"} if _org_mode() else {"roles"}
     )
     # Drafts and every published version share this key. A legacy
     # `.published.json` key is intentionally overridden here so comments do not

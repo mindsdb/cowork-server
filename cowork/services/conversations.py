@@ -629,16 +629,24 @@ class ConversationService:
         """`conversation_id` lets the caller adopt a client-allocated id —
         the composer allocates one up front so attachments can be uploaded
         against it before the first stream creates the conversation.
-        `channel_type` is set only by the channel runtime, never from a request."""
+        `channel_type` is set only by the channel runtime, never from a request.
+
+        A task is started in a project only by its owner or an editor: a
+        viewer of it is refused with ProjectRoleRefused (ENG-5283)."""
         # Anchor the parent: the target project must be visible in scope —
         # otherwise org A could link a conversation to org B's project and
         # leak its name/path through serialization.
         target_project_id = project_id or self._default_project_id()
         # A project the caller can't see (ENG-4943) is not found either.
-        from cowork.services.project_access import visible_project_or_none
+        from cowork.services.project_access import (
+            VIEWER_RUN_REFUSAL,
+            require_project_editor,
+            visible_project_or_none,
+        )
 
         if visible_project_or_none(self.session, target_project_id) is None:
             raise ValueError("Project not found")
+        require_project_editor(self.session, target_project_id, refusal=VIEWER_RUN_REFUSAL)
         conversation = Conversation(
             topic=topic,
             project_id=target_project_id,
@@ -700,11 +708,17 @@ class ConversationService:
             conversation.topic = topic
         if project_id is not None:
             # Anchor the move target: the project must be visible in scope,
-            # and to the caller (ENG-4943).
-            from cowork.services.project_access import visible_project_or_none
+            # and to the caller (ENG-4943), who must be its owner or an
+            # editor to bring a task into it (ENG-5283).
+            from cowork.services.project_access import (
+                VIEWER_RUN_REFUSAL,
+                require_project_editor,
+                visible_project_or_none,
+            )
 
             if visible_project_or_none(self.session, project_id) is None:
                 raise ValueError("Project not found")
+            require_project_editor(self.session, project_id, refusal=VIEWER_RUN_REFUSAL)
             self.check_project_move(conversation, project_id)
             conversation.project_id = project_id
         self.session.add(conversation)

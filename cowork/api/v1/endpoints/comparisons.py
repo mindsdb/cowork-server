@@ -26,6 +26,7 @@ from cowork.services.comparisons import (
     SideSpec,
 )
 from cowork.services.comparison_usage import comparison_usage
+from cowork.services.project_access import ProjectRoleRefused
 from cowork.services.projects import ProjectNameLockBusyError, ProjectNotFoundError
 
 # AuthenticatedInOrgMode, declared explicitly: ScopedSessionDep already fails
@@ -302,6 +303,9 @@ async def continue_side(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except ProjectRoleRefused as e:
+        # A viewer of the destination (ENG-5283).
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     # carriedAll false: some of the side's work stayed in the comparison;
     # continuing again into the same project carries the rest.
     return {

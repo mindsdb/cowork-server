@@ -1348,15 +1348,16 @@ In MindsHub mode every person in an organization reads one skill store, so who e
 | Shared with | Who sees and uses it | Who changes it (edit, rename, delete, enable) |
 |-------------|----------------------|-----------------------------------------------|
 | Only me | Its owner | Its owner |
-| Specific people | Its owner and each person named | Its owner |
-| A team | Its owner and every member of the team | Its owner and every member of the team |
-| Everyone at ‹org› | Everyone in the organization | Its owner, and anyone with `skills.write_org` |
+| Specific people | Its owner and each person named | Its owner, and each person named as an `editor` |
+| A team | Its owner and every member of the team | Its owner, and every member of a team named as an `editor` |
+| Everyone at ‹org› | Everyone in the organization | Its owner, and anyone with `skills.write_org`, whatever everyone's role says |
 
-- Changing who a skill is shared with is its owner's: teams, people, and taking it back from everyone. Sharing it with everyone takes `skills.share_org` too. A team a change adds must be one the caller belongs to.
+- Each person and team has a role ([Sharing roles](#sharing-roles)): `viewer` uses the skill, `editor` also changes it. Someone a save adds without a role is a `viewer`.
+- Changing who a skill is shared with is its owner's: teams, people, roles, and taking it back from everyone. Sharing it with everyone takes `skills.share_org` too. A team a change adds must be one the caller belongs to.
 - An organization admin sees, changes and shares every skill on the skills page. Their turns use only the skills they'd see without the role.
 - Built-in and managed skills are shared with everyone, read-only.
 - A skill from before sharing gets a row shared with everyone, owned by its recorded creator, the first time the skill store's reader (`SkillService`) reads its organization's rows, for a skills listing or a turn's skills. The always-on check at a turn's start (`has_always_on_rows`) reads the rows without that backfill: a row the backfill writes is never always on, so the check's answer is the same. A settings row (`_skill_access_backfill_v1`) marks the organization done. A folder with no row after that is its recorded creator's alone, or nobody's with none, so only an admin sees it.
-- `PUT /api/v1/skills/{skill_id}/sharing` takes any of `org_allowed`, `allowed_team_ids`, `allowed_user_ids` and `always_on`; a field left out keeps what the skill has. Every id must be a UUID (400 naming it), and a person it adds must be in the organization, asked of MindsHub in one lookup (400 naming each one who isn't).
+- `PUT /api/v1/skills/{skill_id}/sharing` takes any of `org_allowed`, `allowed_team_ids`, `allowed_user_ids`, `always_on` and `roles`; a field left out keeps what the skill has. Every id must be a UUID (400 naming it), and a person it adds must be in the organization, asked of MindsHub in one lookup (400 naming each one who isn't).
 - `GET /api/v1/skills/sharing-capabilities` answers `enabled` (MindsHub mode), `canShareSkillsOrg`, `canWriteSkillsOrg`, `canShareArtifactsOrg` (MindsHub's `skills.share_org`, `skills.write_org` and `artifacts.share_org`, all true for an admin), `permissionsKnown` and `teamsKnown`. While `permissionsKnown` or `teamsKnown` is false, MindsHub couldn't be asked, so a false capability means "couldn't ask", not "may not". It names no organization: the app names the organization from its own list of the caller's organizations.
 - `PUT /api/v1/skills/{skill_id}/me` takes `{"enabled": false}` to turn a skill off for the caller alone, and `true` to turn it back on. It works for any skill the caller sees and takes no edit rights. It works in every mode; on the desktop the one person is the nil UUID (`LOCAL_PERSON_ID`).
 - The caller's teams and permissions come from MindsHub (`GET /v1/me/teams/` and `GET /v1/entitlements/me/`), cached per caller credential for 60 seconds once MindsHub answers, and 15 seconds when it doesn't. So a team or a capability MindsHub takes away still counts for up to 60 seconds. While MindsHub throttles the caller (a 429), its last answer is served for up to 120 seconds after it gave it. An artifact save that adds a team reads the caller's teams from MindsHub at the save instead ([Who an artifact is shared with in MindsHub mode](#who-an-artifact-is-shared-with-in-mindshub-mode)).
@@ -1382,7 +1383,7 @@ On the desktop, `GET /api/v1/factory/skill-layers` answers which layer each Fact
 
 ### Always-on skills
 
-Only a skill shared with everyone or with a team keeps `always_on`; a change that leaves it shared with neither clears it. Marking a skill shared with everyone always on, or taking that back, takes `skills.share_org`. Marking a team skill takes edit rights: its owner, a member of one of its teams, or an admin.
+Only a skill shared with everyone or with a team keeps `always_on`; a change that leaves it shared with neither clears it. Marking a skill shared with everyone always on, or taking that back, takes `skills.share_org`. Marking a team skill takes edit rights: its owner, an editor of it, or an admin.
 
 An always-on skill reaches the organization or the team it is shared with. A person the skill is shared with personally gets it on demand: a skill shared with people is always on demand. A packaged built-in is never always on.
 
@@ -1446,6 +1447,23 @@ The branding's Advanced fields are `houseStyle` (a style slug, or null) and `all
 | A share with everyone refused without `artifacts.share_org` | 403 `{"detail": "<the reason>", "code": "share_org_required"}` | `SHARE_ORG_REQUIRED_CODE`, `ShareOrgRequired` (`cowork/services/publish.py`); the agent is told `SHARE_ORG_REQUIRED_INSTRUCTION` |
 | MindsHub couldn't be asked | 503 `mindshub_unreachable` | `MindsHubUnreachable` (`cowork/services/mindshub_client.py`) |
 | The cloud turn's skills block | `skills`, each entry `files` and `always_on` | `TurnSkillEntry` |
+| A principal's role | `roles` (`principal_roles` in MindsHub's artifact rule), by principal key | `ShareRole`, `checked_roles` |
+
+### Sharing roles
+
+Each person, team and everyone an artifact, a project or a skill is shared with has a role, by principal key: `user:<user id>`, `team:<team id>`, `email:<lowercased address>` (artifacts only) and `org` (everyone, only with `org_allowed`). `cowork/services/sharing_contract.py` holds the one vocabulary (`ShareRole`, `SHARE_ROLES`, `DEFAULT_SHARE_ROLE`), pinned by `tests/fixtures/sharing_contract.yaml`.
+
+| Kind | Roles a share gives | Someone added without one | Where it is kept |
+|------|---------------------|---------------------------|------------------|
+| Artifact | `viewer`, `commenter` | `commenter` | MindsHub's rule (`principal_roles`) |
+| Project | `viewer`, `editor` | `editor` | `project_access` (`org_role`, `team_roles`, `user_roles`) |
+| Skill | `viewer`, `editor` | `viewer` | `skill_access` (the same three columns) |
+
+- The best role someone holds wins, and the resource's owner is `owner`. A missing or unknown role reads as `viewer`.
+- A save names `roles` for the whole audience it leaves: a key naming no principal of it, `org` without `org_allowed`, or a role the kind doesn't give is a 400, and a principal it leaves out gets the default. A save without `roles` keeps each one's.
+- Only the owner changes roles (a skill's owner or an admin). The agent's `share_artifact` sends none, so the people it adds are commenters; a re-publish that isn't the owner's save of the Share dialog is refused if it names any (`ROLES_OWNER_SAVE_ONLY`). The desktop offers none (400).
+- A project's `viewer` reads it. Starting a task, a turn in an existing conversation, moving a task into the project, and writing, uploading or deleting its files take its owner or an `editor` (403), and so do its instructions. Its `capabilities` say so with `canRun` and `canWriteFiles`, and its `access.role` is the caller's own.
+- Every save of an artifact's, a project's or a skill's sharing is audited as a `share` event (`shared_resource_mutations`).
 
 ### Who an artifact is shared with in MindsHub mode
 

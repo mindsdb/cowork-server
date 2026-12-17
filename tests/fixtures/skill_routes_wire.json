@@ -32,7 +32,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -75,7 +76,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -118,7 +120,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -161,7 +164,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -204,7 +208,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -255,7 +260,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": true,
@@ -295,7 +301,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": true,
@@ -343,7 +350,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -386,7 +394,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -429,7 +438,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -472,7 +482,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -515,7 +526,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -558,7 +570,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -601,7 +614,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -983,7 +997,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1023,7 +1038,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1232,7 +1248,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1272,7 +1289,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1312,7 +1330,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1437,7 +1456,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1563,7 +1583,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1688,7 +1709,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1771,7 +1793,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": false,
@@ -1939,7 +1962,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": true,
@@ -1979,7 +2003,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": true,
@@ -2033,7 +2058,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -2082,7 +2108,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -2131,7 +2158,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -2180,7 +2208,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -2229,7 +2258,8 @@
           "orgAllowed": false,
           "allowedTeamIds": [],
           "allowedUserIds": [],
-          "alwaysOn": false
+          "alwaysOn": false,
+          "roles": {}
         },
         "section": "mine",
         "canEdit": true,
@@ -2280,7 +2310,10 @@
             "a1b2c3d4-0000-4000-8000-0000000000e1"
           ],
           "allowedUserIds": [],
-          "alwaysOn": true
+          "alwaysOn": true,
+          "roles": {
+            "team:a1b2c3d4-0000-4000-8000-0000000000e1": "viewer"
+          }
         },
         "section": "team",
         "canEdit": true,
@@ -2333,7 +2366,11 @@
           "allowedUserIds": [
             "a1b2c3d4-0000-4000-8000-00000000a002"
           ],
-          "alwaysOn": true
+          "alwaysOn": true,
+          "roles": {
+            "team:a1b2c3d4-0000-4000-8000-0000000000e1": "viewer",
+            "user:a1b2c3d4-0000-4000-8000-00000000a002": "viewer"
+          }
         },
         "section": "team",
         "canEdit": true,
@@ -2386,7 +2423,12 @@
           "allowedUserIds": [
             "a1b2c3d4-0000-4000-8000-00000000a002"
           ],
-          "alwaysOn": true
+          "alwaysOn": true,
+          "roles": {
+            "org": "viewer",
+            "team:a1b2c3d4-0000-4000-8000-0000000000e1": "viewer",
+            "user:a1b2c3d4-0000-4000-8000-00000000a002": "viewer"
+          }
         },
         "section": "org",
         "canEdit": true,
@@ -3364,7 +3406,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3404,7 +3447,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3444,7 +3488,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3484,7 +3529,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3524,7 +3570,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3564,7 +3611,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3604,7 +3652,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3644,7 +3693,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3684,7 +3734,8 @@
               "orgAllowed": true,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "org",
             "canEdit": false,
@@ -3730,7 +3781,8 @@
               "orgAllowed": false,
               "allowedTeamIds": [],
               "allowedUserIds": [],
-              "alwaysOn": false
+              "alwaysOn": false,
+              "roles": {}
             },
             "section": "mine",
             "canEdit": true,
@@ -3780,7 +3832,12 @@
               "allowedUserIds": [
                 "a1b2c3d4-0000-4000-8000-00000000a002"
               ],
-              "alwaysOn": true
+              "alwaysOn": true,
+              "roles": {
+                "org": "viewer",
+                "team:a1b2c3d4-0000-4000-8000-0000000000e1": "viewer",
+                "user:a1b2c3d4-0000-4000-8000-00000000a002": "viewer"
+              }
             },
             "section": "org",
             "canEdit": true,
