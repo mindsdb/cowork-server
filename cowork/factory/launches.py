@@ -372,7 +372,7 @@ def hosted_prompt_memory(
     """The launch frame, the line that says the project shares its pages when it does, and the shared memory, plus
     Claude's alternative if desktop omits the selected skill."""
     memory = with_frame(
-        shared_context_instruction(session=session, project_id=project_id),
+        shared_context_instruction(session=session, project_id=project_id, flow_agent=flow_agent),
         with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent),
     )
     frame = partial(factory_frame, item=item, flow_agent=flow_agent, harness=harness, part_label=part_label,
