@@ -545,6 +545,36 @@ class TestStepsFromTheTurnsToolRows:
         assert figures["250"]["origin"] == figures["310"]["origin"] == "step"
         assert all(figures[text]["origin"] == "none" for text in ("4,000", "4,867", "14867"))
 
+    async def test_a_figure_read_from_the_saved_output_names_the_query(self):
+        """anton keeps the output it cut in last_output, so a slice of it
+        holds the data of the cell that was cut."""
+        note = (
+            "\n...\nAttention! The output has been truncated because it reached the 10,000-character limit. Only the "
+            "first 10,000 characters are shown above this message. 4,867 characters after them have been omitted. "
+            "The full output is saved and available in the variable `last_output` until other output is cut: search "
+            "it or print a slice, e.g. print(last_output[10000:14867])\n"
+        )
+        cells = {
+            "toolu_query": ("rows = query_minds_data('SELECT site, units FROM stock')", ""),
+            "toolu_print": ("print(rows)", f"S1,250{note}"),
+            "toolu_slice": ("print(last_output[10000:14867])", "S9,310\n"),
+        }
+        steps = []
+        for tool_use_id, (code, stdout) in cells.items():
+            cell = Cell(code=code, stdout=stdout, stderr="", error=None)
+            steps += [
+                *_tool_call(tool_use_id, "scratchpad", {"action": "exec", "name": "main", "code": code}),
+                StreamToolResult(id=tool_use_id, name="scratchpad", action="exec", content=json.dumps(asdict(cell))),
+            ]
+
+        figures = _by_text(_figures(await _run_turn(
+            TurnContext(question="What is at S9?"), *steps, StreamTextDelta(text="S9 holds 310 units."),
+        )))
+
+        assert [source["tool_use_id"] for source in figures["310"]["sources"]] == [
+            "toolu_slice", "toolu_query", "toolu_print",
+        ]
+
     async def test_a_web_call_anton_refused_is_not_a_step(self):
         """anton answers a call whose arguments it could not read with an
         is_error result of its own, which quotes the parse error."""

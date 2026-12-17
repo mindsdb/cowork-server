@@ -200,6 +200,11 @@ _TRUNCATION_NOTES = re.compile(
 )
 
 
+# How the note says where the pad keeps the whole output, which later cells read.
+_SAVED_OUTPUT_NAME = "last_output"
+_SAVED_OUTPUT_NOTE = f"available in the variable `{_SAVED_OUTPUT_NAME}`"
+
+
 def _without_truncation_notes(stdout: str) -> str:
     """``stdout`` with a line break for each note, so the text on its two
     sides is not read as one number."""
@@ -989,6 +994,8 @@ def _describe_steps(steps: Sequence[TurnStep]) -> list[_DescribedStep]:
         reading = read_cell(code, names=pad.names, functions=pad.functions, clients=pad.clients)
         drawn_from = pad.drawn_from(reading.loaded_names) - {step.tool_use_id}
         pad.record(reading, tool_use_id=step.tool_use_id)
+        if _SAVED_OUTPUT_NOTE in step.content:
+            pad.lineage[_SAVED_OUTPUT_NAME] = drawn_from | {step.tool_use_id}
         described_cell = _describe_cell(
             step, code=code, reading=reading, cell=cell, drawn_from=drawn_from, memory_cells=memory_cells,
         )
