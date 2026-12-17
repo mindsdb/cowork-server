@@ -1670,10 +1670,12 @@ def _url_origin(url: str) -> str:
         parsed = httpx.URL(url)
     except (httpx.InvalidURL, TypeError):
         return ""
-    if not parsed.host:
+    # A trailing dot names the same host as no dot.
+    host = parsed.host.rstrip(".")
+    if not host:
         return ""
     port = f":{parsed.port}" if parsed.port is not None else ""
-    return f"{parsed.scheme}://{parsed.host}{port}"
+    return f"{parsed.scheme}://{host}{port}"
 
 
 def _own_minds_origins() -> frozenset[str]:
@@ -1691,6 +1693,13 @@ def _own_minds_origins() -> frozenset[str]:
     return frozenset(origin for origin in map(_url_origin, urls) if origin)
 
 
+def _org_tenancy() -> bool:
+    """Whether this server is the hosted one, serving organizations."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return get_app_settings().tenancy_mode == "org"
+
+
 def _vets_probe_target(url: str) -> bool:
     """Whether a probe to ``url`` goes only to a public address over https, with a fixed answer.
 
@@ -1703,9 +1712,7 @@ def _vets_probe_target(url: str) -> bool:
     machine or inside the operator's own network, where a private model host
     is a normal setup.
     """
-    from cowork.common.settings.app_settings import get_app_settings
-
-    if get_app_settings().tenancy_mode != "org":
+    if not _org_tenancy():
         return False
     return _url_origin(url) not in _own_minds_origins()
 
@@ -1722,13 +1729,18 @@ async def _probe_send(
 ) -> httpx.Response:
     """Send one probe request and return its response, body read.
 
-    An unvetted probe is sent as it always was. A vetted one
+    An unvetted probe is sent as it always was, except that on the hosted
+    server it follows no redirect. A vetted one
     (``_vets_probe_target``) goes through ``PublicAddressTransport``, which
     vets every redirect hop too. A vetted request that gets no response
     raises ``ProbeFailed`` with a fixed answer instead of the error's own
     text.
     """
     if not vetted:
+        if _org_tenancy():
+            # This deployment's own MindsHub never redirects a probe, and a hop
+            # it named would reach an address nothing vetted.
+            follow_redirects = False
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects) as client:
             if method == "GET":
                 return await client.get(url, headers=headers)

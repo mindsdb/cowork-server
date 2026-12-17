@@ -165,6 +165,9 @@ def connection_attempts(
 #: Resolution runs here, not in the default pool: a lookup that outlives its
 #: deadline keeps its thread until it ends, and this pool bounds how many do.
 _RESOLVER_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="egress-resolve")
+#: PublicAddressTransport resolves names a member types, in a pool of its own:
+#: a name whose lookup hangs then holds one of these threads, never a connector's.
+_PUBLIC_TRANSPORT_RESOLVER_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="public-transport-resolve")
 # Replaced in tests.
 _RESOLVER: Callable[..., list[tuple]] = socket.getaddrinfo
 #: A fake transport for tests; None builds a fresh real one for each send.
@@ -304,7 +307,7 @@ async def _pinned_get(
     transport = _TRANSPORT or httpx.AsyncHTTPTransport(verify=_VERIFY, trust_env=False)
     try:
         async with asyncio.timeout(total_seconds):
-            addresses = await loop.run_in_executor(_RESOLVER_POOL, vetted_public_addresses, url.host + ".", _RESOLVER)
+            addresses = await loop.run_in_executor(_RESOLVER_POOL, vetted_public_addresses, ascii_host(url) + ".", _RESOLVER)
             attempts = connection_attempts(addresses, total_seconds=total_seconds, fallback_seconds=1.0)
             for index, (address, connect_seconds) in enumerate(attempts):
                 request = httpx.Request(
@@ -312,7 +315,7 @@ async def _pinned_get(
                     url.copy_with(host=str(address)),
                     headers=request_headers,
                     extensions={
-                        "sni_hostname": url.host,
+                        "sni_hostname": ascii_host(url),
                         "timeout": httpx.Timeout(total_seconds, connect=connect_seconds).as_dict(),
                     },
                 )
@@ -333,6 +336,17 @@ async def _pinned_get(
         if transport is not _TRANSPORT:
             await transport.aclose()
     raise EgressHostNotPublic(url.host)
+
+
+def ascii_host(url: httpx.URL) -> str:
+    """``url``'s host as DNS and TLS name it: an international name in its ``xn--`` form.
+
+    ``httpx.URL.host`` decodes such a name to Unicode, and Python's resolver
+    and TLS encode Unicode with IDNA 2003, which maps some names to another
+    domain (``straße.de`` to ``strasse.de``). httpx itself connects to this
+    form.
+    """
+    return url.raw_host.decode("ascii")
 
 
 def _name_to_resolve(host: str) -> str:
@@ -356,7 +370,9 @@ async def _vetted_addresses(
     loop = asyncio.get_running_loop()
     try:
         async with asyncio.timeout(timeout_seconds):
-            return await loop.run_in_executor(_RESOLVER_POOL, vetted_public_addresses, _name_to_resolve(host), _RESOLVER)
+            return await loop.run_in_executor(
+                _PUBLIC_TRANSPORT_RESOLVER_POOL, vetted_public_addresses, _name_to_resolve(host), _RESOLVER
+            )
     except TimeoutError as exc:
         raise EgressTimeout("resolution outlasted the connect timeout") from exc
 
@@ -399,14 +415,15 @@ class PublicAddressTransport(httpx.AsyncBaseTransport):
         url = request.url
         if url.scheme != "https" or not url.host:
             raise EgressRefused("only an https URL with a host is sent")
+        host = ascii_host(url)
         timeout = dict(request.extensions.get("timeout") or {})
         connect_seconds = timeout.get("connect")
         started = time.monotonic()
-        addresses = await _vetted_addresses(url.host, connect_seconds)
+        addresses = await _vetted_addresses(host, connect_seconds)
         if connect_seconds is not None:
             # What resolution left of the budget, never zero or less.
             connect_seconds = max(connect_seconds - (time.monotonic() - started), 0.001)
-        pool = self._pool_for(url.host)
+        pool = self._pool_for(host)
         attempts = connection_attempts(addresses, total_seconds=connect_seconds, fallback_seconds=1.0)
         for index, (address, attempt_seconds) in enumerate(attempts):
             pinned = httpx.Request(
@@ -417,7 +434,7 @@ class PublicAddressTransport(httpx.AsyncBaseTransport):
                 stream=request.stream,
                 extensions={
                     **request.extensions,
-                    "sni_hostname": url.host,
+                    "sni_hostname": host,
                     "timeout": {**timeout, "connect": attempt_seconds},
                 },
             )

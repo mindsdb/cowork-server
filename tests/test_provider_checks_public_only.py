@@ -351,6 +351,25 @@ async def test_validate_minds_against_the_deployments_own_mindshub_keeps_its_mes
     assert network.pinned == []
 
 
+async def test_the_deployments_own_mindshub_is_never_followed_through_a_redirect(org_mode, network):
+    network.serve(lambda request: httpx.Response(307, headers={"Location": "http://169.254.169.254/latest/meta-data/"}))
+
+    result = await _validate("minds", default_minds_api_host())
+
+    assert result == {"ok": False, "error": "HTTP 307"}
+    assert [request.url.host for request in network.direct] == [te._configured_minds_host()]
+    assert network.pinned == []
+
+
+async def test_the_deployments_own_mindshub_with_a_trailing_dot_is_still_its_own(org_mode, network):
+    network.serve(_error_body(402, "No credits available"))
+
+    result = await _validate("minds", f"https://{te._configured_minds_host()}./v1")
+
+    assert result == {"ok": False, "error": "No credits available"}
+    assert network.pinned == []
+
+
 async def test_the_operators_turn_endpoint_is_this_deployments_mindshub(org_mode, network, monkeypatch):
     monkeypatch.setenv("COWORK_TURN_MINDS_BASE_URL", "https://api-pr-42.dev.mindshub.example.test/v1")
     network.serve(_error_body(402, "No credits available"))

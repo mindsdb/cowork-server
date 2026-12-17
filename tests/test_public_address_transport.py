@@ -256,3 +256,34 @@ async def test_each_hostname_gets_a_connection_pool_of_its_own(monkeypatch):
         assert transport._pool_for("b.example.test") is not first
     finally:
         await transport.aclose()
+
+
+async def test_an_international_host_is_resolved_and_named_in_its_ascii_form(network):
+    # Python encodes a Unicode name with IDNA 2003, which turns straße.de into
+    # strasse.de, another domain; httpx itself connects to the xn-- form.
+    asked: list[str] = []
+    seen = network({"xn--strae-oqa.de.": [_PUBLIC], "strasse.de.": [_OTHER_PUBLIC]}, asked=asked)
+
+    response = await _get("https://xn--strae-oqa.de/v1/models")
+
+    assert response.status_code == 200
+    assert asked == ["xn--strae-oqa.de."]
+    (sent,) = seen
+    assert sent.url.host == _PUBLIC
+    assert sent.extensions["sni_hostname"] == "xn--strae-oqa.de"
+    assert sent.headers["host"] == "xn--strae-oqa.de"
+
+
+async def test_resolution_never_takes_a_thread_from_the_connectors_pool(network, monkeypatch):
+    # A name whose lookup hangs holds its thread past the timeout. A member
+    # chooses these names, so their lookups must not starve the connectors.
+    class _Refuses:
+        def submit(self, *args, **kwargs):
+            raise AssertionError("resolved in the connectors' pool")
+
+    monkeypatch.setattr(egress, "_RESOLVER_POOL", _Refuses())
+    network({"api.example.test.": [_PUBLIC]})
+
+    response = await _get("https://api.example.test/v1/models")
+
+    assert response.status_code == 200
