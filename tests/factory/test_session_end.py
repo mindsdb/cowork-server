@@ -413,7 +413,8 @@ async def test_the_close_check_names_a_running_turn_background_tasks_and_wakeups
         path = SESSION_CLOSE_CHECK_PATH.format(session_id=session_id)
         working = (await client.get(path, headers=BEARER)).json()
         assert working == {"session_id": session_id, "name": "build-3f9a1c2e", "open_asks": [], "running_turn": True,
-                           "background_tasks": 0, "recurring_crons": 0, "pending_wakeups": 0}
+                           "background_tasks": 0, "recurring_crons": 0, "pending_wakeups": 0,
+                           "closes_question": False}
         stop_with_background(store, session_id, tasks=2, crons=1)
         waiting = (await client.get(path, headers=BEARER)).json()
         assert (waiting["running_turn"], waiting["background_tasks"], waiting["recurring_crons"],

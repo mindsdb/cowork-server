@@ -39,7 +39,7 @@ import pytest
 
 from cowork.factory.draft_prs import DRAFT_PR_AGENTS
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
-from cowork.factory.launch_frame import FINDINGS_BEFORE_FACTS, FINDINGS_FIRST_AGENTS
+from cowork.factory.launch_frame import ANSWER_END_TEXT, FINDINGS_BEFORE_FACTS, FINDINGS_FIRST_AGENTS
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.standards import STANDARDS_HEADING, STANDARDS_PRECEDENCE
 from cowork.factory.standards_contract import FACTORY_STANDARD_PATH
@@ -158,9 +158,26 @@ def _with_head_note_append(launch: StandardsLaunch) -> StandardsLaunch:
     })
 
 
+#: The sentence that ends every frame's hand-off, which the head's Answer precedes with ``ANSWER_END_TEXT``.
+NEVER_START_NEXT = " Never start the next agent yourself."
+
+
+def _with_answer_end(launch: StandardsLaunch) -> StandardsLaunch:
+    """An Answer ``launch`` with the head's last hand-off line, that End agent closes the question, in the text that
+    holds its frame."""
+    if launch.case.flow_agent != "answer":
+        return launch
+    update = {}
+    for field in FRAME_FIELDS:
+        if (text := getattr(launch, field)) is not None and NEVER_START_NEXT in text:
+            assert text.count(NEVER_START_NEXT) == 1
+            update[field] = text.replace(NEVER_START_NEXT, f" {ANSWER_END_TEXT}{NEVER_START_NEXT}")
+    return launch.model_copy(update=update)
+
+
 def _base(case: StandardsCase) -> list[StandardsLaunch]:
     # The historical draft PR substitution recognizes Review by its original summary.
-    launches = [_with_head_frame(_with_draft_pr_hand_off(_with_head_instruction(_with_head_note_append(launch))))
+    launches = [_with_answer_end(_with_head_frame(_with_draft_pr_hand_off(_with_head_instruction(_with_head_note_append(launch)))))
                 for launch in BASE.launches if launch.case == case]
     # The runtime's engine instructions carry the rules. Its go still returns empty memory_md.
     field = "engine_instructions" if case.harness == "codex_engine" else "memory_md"

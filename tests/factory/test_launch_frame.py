@@ -393,6 +393,8 @@ def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness
         assert "next set to" not in line
     else:
         assert "call `step_done` with a summary and next set to null, and no agent_step." in line
+    # Answer's End closes the question (``work_item_lifecycle.close_answered``), and Answer says so.
+    assert ("Then tell the person that End agent closes the question." in line) == (flow_agent == "answer")
     assert line.endswith("Never start the next agent yourself.")
 
 
@@ -528,7 +530,12 @@ def test_an_anton_agent_that_goes_on_after_sign_off_asks_for_it_and_hands_off_in
             "`mail_send`.") in frame
     hand_off = line_starting(frame, "To hand off:")
     assert "write your hand-off summary in the chat" in hand_off
-    assert "ask the person to End this agent when they are ready to move on" in hand_off
+    # Answer's End closes the question (``work_item_lifecycle.close_answered``); Review's work item waits for its PRs.
+    if flow_agent == "answer":
+        assert "Then tell the person that End agent closes the question." in hand_off
+        assert "ready to move on" not in hand_off
+    else:
+        assert "ask the person to End this agent when they are ready to move on" in hand_off
     assert hand_off.endswith("Never start the next agent yourself.")
     assert "stop there" not in frame
     assert "infer a decision" not in frame

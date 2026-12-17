@@ -123,16 +123,35 @@ def _holds_hand_off(*, session: Session, session_id: str | None) -> bool:
     """Whether the agent holds an open Next agent or Sign off ask, or has written its closing note, whose line says
     more than a wait after it. A closing note closes as it opens (``handoffs.finish_final_handoff``), and the agent
     it ends waits with nothing left to do."""
+    from cowork.factory.handoffs import wrote_closing_note
+
     if session_id is None:
         return False
     if session.exec(select(AskRow.ask_id).where(
         AskRow.state == "open", AskRow.session_id == session_id, col(AskRow.kind).in_(("next_agent", "sign_off")),
     ).limit(1)).first() is not None:
         return True
-    newest = session.exec(select(AskRow.handoff).where(
-        AskRow.session_id == session_id, col(AskRow.handoff).is_not(None),
-    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
-    return newest is not None and newest.get("kind") == "final"
+    return wrote_closing_note(session=session, session_id=session_id)
+
+
+def _waits_for_nothing(*, session: Session, session_id: str | None, work_item_id: str) -> bool:
+    """Whether the agent's wait holds up nothing: its work item has closed, or another launch now runs the work item's
+    flow, as Answer does once Plan has signed off. A Build part's own launch runs its part's step
+    (``handoffs.current_flow_session``)."""
+    from cowork.factory.handoffs import current_flow_session
+    from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
+
+    agent = session.get(FactorySessionRow, session_id) if session_id is not None else None
+    if agent is None:
+        return False
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=agent.user_id, work_item_id=work_item_id)
+    except WorkItemNotFound:
+        return False
+    if item.state in CLOSED_WORK_ITEM_STATES:
+        return True
+    current = current_flow_session(session=session, item=item, same_part_as=session_id)
+    return current is not None and current != session_id
 
 
 def _linear_line(*, agent: FlowAgent | None, write: dict | str) -> NewLine:
@@ -232,8 +251,10 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
         case "session.trust_pending":
             return NewLine(code="trust_pending", params=NewLineParams(agent=agent))
         case "waiting.user" if data.get("marked_new") is True:
-            # A hand-off often leaves its agent waiting, and the hand-off's line keeps the next step's name.
-            if _holds_hand_off(session=session, session_id=row.session_id):
+            # A hand-off often leaves its agent waiting, and the hand-off's line keeps the next step's name. An agent
+            # whose step another launch now runs waits on nothing the person has to do.
+            if (_holds_hand_off(session=session, session_id=row.session_id)
+                    or _waits_for_nothing(session=session, session_id=row.session_id, work_item_id=work_item_id)):
                 return None
             return NewLine(code="waiting", params=NewLineParams(agent=agent))
         case "report.written" if data.get("report_kind") in ("findings", "plan", "answer"):
@@ -305,6 +326,15 @@ def mark_new(*, session: Session, row: FactoryEventRow) -> None:
         from cowork.factory.work_items import set_snooze_in_transaction
 
         set_snooze_in_transaction(session=session, owner_user_id=item.owner_user_id, work_item_id=item.id, until=None)
+
+
+def read_waiting_line(*, session: Session, user_id: str, work_item_id: str) -> None:
+    """Read the work item's New line in the caller's write when the line says an agent waits for the person: once the
+    work item closes, its agents wait on nothing."""
+    state = session.get(FactoryInboxReadState, (user_id, work_item_id))
+    if state is not None and state.unread_reason == "waiting" and state.marked_seq > state.last_read_seq:
+        state.last_read_seq = state.marked_seq
+        session.add(state)
 
 
 def mark_read(*, session: Session, user_id: str, work_item_id: str, through_seq: int) -> FactoryInboxReadState:
