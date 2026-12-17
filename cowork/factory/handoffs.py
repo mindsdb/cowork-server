@@ -1372,6 +1372,16 @@ def close_chat_handoff(*, session: Session, item: WorkItem, subject_session_id: 
         report_agent_step(session=session, item=item, agent_step=LAST_STEPS[item.flow_step])
 
 
+def end_leaves_answer(*, session: Session, item: WorkItem, session_id: str, flow_agent: FlowAgent, harness: Harness) -> bool:
+    """Whether the person's End of the agent ``session_id`` would leave its General work item's answer as its closing
+    note, so that the End closes the question (``work_item_lifecycle.close_answered``): the agent is the open work
+    item's Answer, and it has written its closing note or hands off in its chat, where the End is the note
+    (``close_chat_handoff``)."""
+    if flow_agent != "answer" or item.state != "in_progress":
+        return False
+    return wrote_closing_note(session=session, session_id=session_id) or _hands_off_in_chat(item=item, harness=harness)
+
+
 def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) -> None:
     if (not event.work_item_id or not event.session_id or event.data.reason in {"clear", "resume", "fork", "branch"}
             or event.source == "launcher" and event.data.reason in get_args(LaunchFailedReason)):

@@ -11,13 +11,13 @@ from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.contract import FINAL_HANDOFF_WITHDRAWAL
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import END_AGENT_REASON, WaitingUser
-from cowork.factory.handoffs import close_waiting_final_handoffs
+from cowork.factory.handoffs import close_waiting_final_handoffs, end_leaves_answer
 from cowork.factory.inbox_new import read_unread
 from cowork.factory.models import AskRow
-from cowork.factory.session_end import end_session
+from cowork.factory.session_end import close_check, end_session
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS
 from cowork.factory.work_items import get_work_item
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
 from tests.factory.test_handoffs import asks, end_event, running
@@ -208,6 +208,11 @@ def test_the_persons_end_of_an_anton_answer_closes_its_question(caller, factory_
     """Answer asks the person to End it, and the End closes the work item (``work_item_lifecycle.close_answered``).
     Review's and PR review's work items wait for their PRs, so their End closes nothing."""
     item, scope, name, _, _ = running(caller, factory_work_item_project, role=role, kind=kind, harness="anton")
+    # End agent's confirm says so before the End: Anton's Answer hands off in its chat, so the End is its note. Any
+    # other Anton agent of the same work item, such as its Plan, closes nothing.
+    assert close_check(db_uri=scope.db_uri, session_id=name).closes_question == (state == "done")
+    with read_transaction(db_uri=scope.db_uri) as db:
+        assert not end_leaves_answer(session=db, item=item, session_id=name, flow_agent="start_work", harness="anton")
     end_session(db_uri=scope.db_uri, session_id=name)
     closed = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
     assert closed.state == state

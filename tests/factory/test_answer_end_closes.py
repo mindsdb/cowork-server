@@ -17,11 +17,12 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE, ending_agents
 from cowork.factory.work_item_lifecycle import close_answered
 from cowork.factory.write_path import read_transaction
-from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
+from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, SESSION_CLOSE_CHECK_PATH
 from tests.factory.both_ways_next_agent import (  # noqa: F401 - api and desk are fixtures
     CODEX, NEXT_AGENT_PATH, Desk, Item, _answer, _codex_go, _draft, _end_agent, _go, _handed_off, _open_handoff, _start,
     _step_done, api, desk,
 )
+from tests.factory.test_launch_go import BEARER
 from tests.factory.test_start_box import START
 
 ANSWER = "caf- is the prefix, from line 12 of the parser."
@@ -182,6 +183,25 @@ async def test_the_persons_close_reads_a_line_that_says_an_agent_waits(desk):
 
     assert _item(desk, item).state == "done"
     assert _unread(desk, item) == []
+
+
+async def _closes_question(desk: Desk, session_id: str) -> bool:
+    """What End agent's confirm reads before the person ends the agent."""
+    check = await desk.client.get(SESSION_CLOSE_CHECK_PATH.format(session_id=session_id), headers=BEARER)
+    assert check.status_code == 200, check.text
+    return check.json()["closes_question"]
+
+
+async def test_the_close_check_says_the_end_closes_the_question_once_answer_has_answered(desk):
+    item = await _answering(desk)
+    plan, answer = item.sessions
+    assert (await _closes_question(desk, plan), await _closes_question(desk, answer)) == (False, False)
+
+    await _step_done(desk=desk, item=item, summary=ANSWER, next=None)
+
+    assert (await _closes_question(desk, plan), await _closes_question(desk, answer)) == (False, True)
+    await _end_agent(desk=desk, session_id=answer)
+    assert await _closes_question(desk, answer) is False
 
 
 async def test_end_on_plan_leaves_the_work_item_open(desk):
