@@ -23,7 +23,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, Field
+from anton.core.browser.config import DecisionsProxy, DecisionsTarget
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 from cowork.api.v1.router import api_router
 from cowork.common.settings import runtime_credential
@@ -50,31 +51,54 @@ def no_bridge():
     runtime_credential.clear_computer_bridge()
 
 
-@dataclasses.dataclass(frozen=True)
-class _FakeComputerConfig:
+class _OlderComputerConfig(BaseModel):
+    """A ComputerConfig without ``decisions``: the fields a config must have."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     url: str
-    key: str = dataclasses.field(repr=False)
-    version: int
+    key: SecretStr
+    version: int = 1
+
+
+class _AntonComputerConfig(BaseModel):
+    """anton's ``ComputerConfig`` as mindsdb/anton#989 declares it (the
+    released anton doesn't ship it yet): ``decisions`` and
+    ``decisions_proxy`` are the browser's own types."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+
+    url: str
+    key: SecretStr
+    version: int = 1
+    decisions: DecisionsTarget | None = None
+    decisions_proxy: DecisionsProxy | None = None
+    confirmations: bool = True
+
+
+def _install_anton_computer(monkeypatch, config_cls) -> None:
+    """``from anton.core.computer import ComputerConfig`` answers *config_cls*."""
+    package = types.ModuleType("anton.core.computer")
+    package.ComputerConfig = config_cls
+    monkeypatch.setitem(sys.modules, "anton.core.computer", package)
 
 
 @pytest.fixture
 def anton_has_computer(monkeypatch):
-    """An anton with ``anton.core.computer.config.ComputerConfig``, which the
-    released anton doesn't ship yet."""
-    package = types.ModuleType("anton.core.computer")
-    module = types.ModuleType("anton.core.computer.config")
-    module.ComputerConfig = _FakeComputerConfig
-    package.config = module
-    monkeypatch.setitem(sys.modules, "anton.core.computer", package)
-    monkeypatch.setitem(sys.modules, "anton.core.computer.config", module)
-    return _FakeComputerConfig
+    _install_anton_computer(monkeypatch, _AntonComputerConfig)
+    return _AntonComputerConfig
+
+
+@pytest.fixture
+def anton_without_decisions(monkeypatch):
+    _install_anton_computer(monkeypatch, _OlderComputerConfig)
+    return _OlderComputerConfig
 
 
 @pytest.fixture
 def anton_lacks_computer(monkeypatch):
     """An anton without the computer tool: importing its config fails."""
     monkeypatch.setitem(sys.modules, "anton.core.computer", None)
-    monkeypatch.setitem(sys.modules, "anton.core.computer.config", None)
     monkeypatch.setattr(svc, "_missing_logged", False)
 
 
@@ -456,30 +480,6 @@ def decisions(monkeypatch):
     return state
 
 
-class _DecisionsTarget(BaseModel):
-    url: str
-    api_key: str = Field(repr=False)
-    model: str
-
-
-class _ConfigWithDecisions(BaseModel):
-    url: str
-    key: str = Field(repr=False)
-    version: int
-    decisions: _DecisionsTarget | None = None
-
-
-@pytest.fixture
-def anton_takes_decisions(monkeypatch):
-    package = types.ModuleType("anton.core.computer")
-    module = types.ModuleType("anton.core.computer.config")
-    module.ComputerConfig = _ConfigWithDecisions
-    package.config = module
-    monkeypatch.setitem(sys.modules, "anton.core.computer", package)
-    monkeypatch.setitem(sys.modules, "anton.core.computer.config", module)
-    return _ConfigWithDecisions
-
-
 @pytest.mark.parametrize(("kind", "zdr_on", "expected"), [
     ("own", False, (OWN_URL, OWN_KEY)),
     ("own", True, (OWN_URL, OWN_KEY)),
@@ -497,8 +497,9 @@ def test_the_computer_asks_the_browsers_decisions_model(decisions, kind, zdr_on,
         assert got is None
         return
     url, key = expected
-    assert got["url"].endswith(url) and got["api_key"] == key
-    assert got["model"] == ("own-model" if kind == "own" else TurnQueueSettings().jev_route_model)
+    target, model = got
+    assert target.url.endswith(url) and target.api_key == key
+    assert model == ("own-model" if kind == "own" else TurnQueueSettings().jev_route_model)
 
 
 @pytest.mark.parametrize(("kind", "zdr", "attached"), [
@@ -509,24 +510,28 @@ def test_the_computer_asks_the_browsers_decisions_model(decisions, kind, zdr_on,
     # computer, but never with Jev on MindsHub.
     ("mindshub", ZdrState.UNKNOWN, None),
 ])
-def test_a_turns_config_carries_the_decisions_model(anton_takes_decisions, decisions, monkeypatch, kind, zdr, attached):
+def test_a_turns_config_carries_the_decisions_model(anton_has_computer, decisions, monkeypatch, kind, zdr, attached):
     monkeypatch.setattr(svc, "zdr_blocks", lambda user, state: state is ZdrState.ON)
     decisions.kind = kind
     runtime_credential.set_computer_bridge(BRIDGE)
     config = _turn_config(_settings(computer_control_enabled=True), zdr=zdr)
-    assert isinstance(config, anton_takes_decisions)
+    assert isinstance(config, anton_has_computer)
     if attached is None:
         assert config.decisions is None
     else:
+        assert isinstance(config.decisions, DecisionsTarget)
         assert config.decisions.url.endswith(attached)
-    assert KEY not in repr(config) and OWN_KEY not in repr(config)
+    # Only the desktop's own process holds the target; no proxy, and the
+    # person's confirmations stay on, anton's default.
+    assert config.decisions_proxy is None and config.confirmations is True
+    assert KEY not in repr(config) and OWN_KEY not in repr(config) and MINDS_KEY not in repr(config)
 
 
-def test_an_older_config_without_decisions_still_gets_the_bridge(anton_has_computer, decisions):
+def test_an_older_config_without_decisions_still_gets_the_bridge(anton_without_decisions, decisions):
     decisions.kind = "own"
     runtime_credential.set_computer_bridge(BRIDGE)
     config = _turn_config(_settings(computer_control_enabled=True))
-    assert config == anton_has_computer(url=REGISTRATION["url"], key=KEY, version=1)
+    assert config == anton_without_decisions(url=REGISTRATION["url"], key=KEY, version=1)
 
 
 def test_the_turn_keeps_the_persons_coding_model():
@@ -548,6 +553,7 @@ def test_a_turn_gets_the_bridge_as_antons_computer_config(anton_has_computer):
     runtime_credential.set_computer_bridge(BRIDGE)
     config = _turn_config(_settings(computer_control_enabled=True))
     assert config == anton_has_computer(url=REGISTRATION["url"], key=KEY, version=1)
+    assert config.key.get_secret_value() == KEY and KEY not in repr(config)
 
 
 @pytest.mark.parametrize("missing", ["setting", "bridge", "zdr_on", "zdr_unknown", "channel"])
@@ -599,28 +605,28 @@ def test_a_config_anton_refuses_is_logged_without_the_key(monkeypatch, caplog):
 
 
 def test_the_session_builder_passes_the_config_guarded_with_its_prompt_note():
-    """``computer_config`` goes through supported_kwargs, so an anton whose
+    """``computer`` goes through supported_kwargs, so an anton whose
     ChatSessionConfig lacks the field drops it rather than failing every
     turn, and the widget note joins only a turn that kept it."""
     from cowork.harnesses.anton_harness import harness
 
     source = inspect.getsource(harness.AntonHarness._build_turn_session)
     assert re.search(r"turn_computer = await _computer_config\(user, channel_context=channel_context, zdr=zdr\)", source)
-    assert "supported_kwargs(ChatSessionConfig, computer_config=turn_computer)" in source
+    assert "supported_kwargs(ChatSessionConfig, computer=turn_computer)" in source
     assert "**computer_kwargs," in source
     assert "(_COMPUTER_WIDGET_CONTEXT if computer_kwargs else \"\")" in source
     note = harness._COMPUTER_WIDGET_CONTEXT
     assert "floating" in note and "`computer` tool" in note and "one or two short sentences" in note
 
 
-def test_supported_kwargs_drops_computer_config_on_an_anton_without_the_field():
+def test_supported_kwargs_drops_computer_on_an_anton_without_the_field():
     from anton.core.session import ChatSessionConfig
 
     from cowork.build_info import supported_kwargs
 
     declared = {f.name for f in dataclasses.fields(ChatSessionConfig)}
-    expected = {"computer_config": "cfg"} if "computer_config" in declared else {}
-    assert supported_kwargs(ChatSessionConfig, computer_config="cfg") == expected
+    expected = {"computer": "cfg"} if "computer" in declared else {}
+    assert supported_kwargs(ChatSessionConfig, computer="cfg") == expected
 
 
 # ── health ─────────────────────────────────────────────────────────────────

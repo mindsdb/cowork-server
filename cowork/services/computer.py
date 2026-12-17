@@ -15,7 +15,7 @@ A turn gets the tool only when every one of these holds
 channel turn, and the account is not under zero data retention, since the
 tool sends screenshots of the Mac to the model.
 
-anton's config class, ``anton.core.computer.config.ComputerConfig``, is newer
+anton's config class, ``anton.core.computer.ComputerConfig``, is newer
 than the anton this server may run with, so it is imported lazily and an anton
 without it means no turn gets the tool (``computer_config_class``).
 
@@ -147,15 +147,16 @@ def voice_unavailable_reason(user_settings: "UserSettings", *, zdr: ZdrState, li
     return None if live_voice else "unavailable"
 
 
-def computer_decisions(user_settings: "UserSettings", *, zdr_on: bool) -> dict[str, str] | None:
-    """The decisions model that scores the computer's steps, as
-    ``{url, api_key, model}``, or None. Resolved as the browser's is
-    (``jev_route.decisions_model``): the organization's own model, with its
-    stored model name; else Jev on MindsHub, for an LLM on MindsHub that the
-    organization didn't turn Jev off for, asked with the key turns bill with.
-    Under ZDR (*zdr_on*, unknown included) MindsHub refuses Jev, so only the
-    organization's own model counts. On the desktop only, like the tool, so
-    there is no decisions proxy to name."""
+def computer_decisions(user_settings: "UserSettings", *, zdr_on: bool) -> "tuple[Any, str] | None":
+    """The decisions model that scores the computer's steps, as a
+    ``jev_route.JevTarget`` and its model name, or None. Resolved as the
+    browser's is (``jev_route.decisions_model``): the organization's own
+    model, with its stored model name; else Jev on MindsHub, for an LLM on
+    MindsHub that the organization didn't turn Jev off for, asked with the
+    key turns bill with. Under ZDR (*zdr_on*, unknown included) MindsHub
+    refuses Jev, so only the organization's own model counts. On the desktop
+    only, like the tool, so there is no decisions proxy to name: anton takes
+    the target itself, as the desktop browser does."""
     from cowork.common.settings.app_settings import TurnQueueSettings
     from cowork.common.settings.user_settings import Provider, inference_api_key_str
     from cowork.handlers.jev_route import JevTarget, decisions_model, own_decision_target
@@ -174,29 +175,20 @@ def computer_decisions(user_settings: "UserSettings", *, zdr_on: bool) -> dict[s
         target, model = JevTarget.mindshub(minds_chat_base_url(user_settings.minds_url), key), default_model
     else:
         return None
-    if target is None:
-        return None
-    return {"url": target.url, "api_key": target.api_key, "model": model}
+    return (target, model) if target is not None else None
 
 
-def _decisions_kwargs(config_cls: Any, decisions: dict[str, str] | None) -> dict[str, Any]:
-    """``decisions`` for a ComputerConfig that declares it, as the type it
-    declares; nothing for one that predates it or refuses the value (logged
-    without the URL or the key), so the tool still runs and confirms every
-    risky-looking step."""
-    fields = getattr(config_cls, "model_fields", None) or {}
-    if decisions is None or "decisions" not in fields:
+def _decisions_kwargs(config_cls: Any, decisions: "tuple[Any, str] | None") -> dict[str, Any]:
+    """``decisions`` for a ComputerConfig that declares it: anton's
+    ``DecisionsTarget``, built as the desktop browser's is
+    (``browser._decisions_block``, which leaves out one anton refuses, logged
+    without the URL or the key). Nothing for a config that predates the
+    field; the tool then confirms every risky-looking step."""
+    if decisions is None or "decisions" not in (getattr(config_cls, "model_fields", None) or {}):
         return {}
-    from pydantic import TypeAdapter
+    from cowork.services.browser import _decisions_block
 
-    try:
-        return {"decisions": TypeAdapter(fields["decisions"].annotation).validate_python(decisions)}
-    except Exception:
-        logger.warning(
-            "the agent's computer config refused the decisions model; the computer runs without it",
-            extra={"event": "desktop_computer_decisions_refused"},
-        )
-        return {}
+    return _decisions_block(decisions)
 
 
 _missing_logged = False
@@ -208,7 +200,7 @@ def computer_config_class() -> Any | None:
     that adds the tool, and it only means no turn gets the tool."""
     global _missing_logged
     try:
-        from anton.core.computer.config import ComputerConfig
+        from anton.core.computer import ComputerConfig
     except Exception:
         if not _missing_logged:
             _missing_logged = True
@@ -218,11 +210,13 @@ def computer_config_class() -> Any | None:
 
 
 def desktop_computer_config(
-    bridge: LocalComputerBridge | None = None, *, decisions: dict[str, str] | None = None,
+    bridge: LocalComputerBridge | None = None, *, decisions: "tuple[Any, str] | None" = None,
 ) -> Any | None:
     """An in-process turn's computer: the bridge the desktop app registered,
     as anton's ``ComputerConfig(url, key, version)``, with the decisions
-    model (``computer_decisions``) where the config takes one. None when the
+    model (``computer_decisions``) where the config takes one. The key goes
+    as the SecretStr anton's config holds it as, so its repr stays masked.
+    ``confirmations`` stays anton's default (on). None when the
     app registered none or anton has no computer tool. A config anton
     refuses is logged without the key and the turn runs without the tool."""
     bridge = bridge if bridge is not None else get_computer_bridge()
@@ -233,7 +227,7 @@ def desktop_computer_config(
         return None
     try:
         return config_cls(
-            url=bridge.url, key=bridge.key.get_secret_value(), version=bridge.version,
+            url=bridge.url, key=bridge.key, version=bridge.version,
             **_decisions_kwargs(config_cls, decisions),
         )
     except Exception as exc:

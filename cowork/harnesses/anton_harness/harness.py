@@ -2221,7 +2221,7 @@ class AntonHarness:
         # anton without the field.
         turn_computer = await _computer_config(user, channel_context=channel_context, zdr=zdr)
         computer_kwargs = (
-            supported_kwargs(ChatSessionConfig, computer_config=turn_computer) if turn_computer is not None else {}
+            supported_kwargs(ChatSessionConfig, computer=turn_computer) if turn_computer is not None else {}
         )
         project_context = (
             # Conversational only. The next line hands the agent the real path,
