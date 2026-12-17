@@ -360,7 +360,7 @@ def _entry_path(entry: object, *, cwd: object) -> str | None:
     target = entry.get("path") if isinstance(entry, dict) else None
     if not isinstance(target, dict):
         return None
-    kind = target.get("kind")
+    kind = target.get("type")
     if kind == "path" and isinstance(target.get("path"), str):
         return target["path"]
     if kind == "glob_pattern" and isinstance(target.get("pattern"), str):
