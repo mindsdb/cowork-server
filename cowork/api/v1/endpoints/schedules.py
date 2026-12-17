@@ -22,6 +22,7 @@ from cowork.schemas.schedules import (
 )
 from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.persist import turn_vault_for_scope
+from cowork.services.project_access import ProjectRoleRefused
 from cowork.services.schedules import InvalidSchedule, ScheduleConflict, ScheduleRunService, ScheduleService
 
 logger = logging.getLogger(__name__)
@@ -284,7 +285,7 @@ def run_schedule_now(
             topic=schedule_conversation_topic(schedule.title),
             project_id=schedule.project_id,
         )
-    except BaseException:
+    except BaseException as exc:
         release_run_place()
         try:
             scoped.rollback()
@@ -295,6 +296,9 @@ def run_schedule_now(
                 "Could not abandon a scheduled run after conversation creation failed",
                 extra={"event": "schedule_abandon_failed", "schedule_id": str(schedule_id)},
             )
+        if isinstance(exc, ProjectRoleRefused):
+            # A viewer of the schedule's project (ENG-5283) runs no task there.
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         raise
     # FastAPI closes this session only after the background run ends, which
     # can take minutes. Give the request's connection back before it starts.

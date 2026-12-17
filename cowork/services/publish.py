@@ -78,6 +78,8 @@ from cowork.services.sharing_contract import (
     REPORT_ID_PATTERN,
     SHARE_ORG_REQUIRED_CODE,
     AudienceField,
+    SharedKind,
+    checked_roles,
     mindshub_artifact_id,
 )
 from cowork.services.providers import (
@@ -341,6 +343,11 @@ ARTIFACT_ORG_REFUSAL = (
     f"Sharing an artifact with everyone in the organization requires the {ARTIFACTS_SHARE_ORG} "
     "permission or an organization admin."
 )
+
+
+# Why a publish that names roles and isn't the owner's own save of the
+# Share dialog in MindsHub mode is refused.
+ROLES_OWNER_SAVE_ONLY = "Roles can only be set by the artifact's owner, from its Share dialog, in an organization."
 
 
 class ShareOrgRequired(PublishRejected):
@@ -1537,18 +1544,30 @@ def _plan_access(
             effective_access, pwd_version, access_version, owner_side, audience, AudienceChanges()
         )
     named = {field.value: [str(v) for v in getattr(access, field) or []] for field in ORG_AUDIENCE_FIELDS}
-    changes = AudienceChanges(**{
-        field: values for field, values in named.items() if set(values) != set(getattr(stored, field))
-    })
-    if changes and prev_restricted:
-        # A changed audience invalidates the viewer grants already issued, as
-        # a changed email list does.
-        access_version = max(access_version, (previous.get("access_version", 0) or 0) + 1)
     audience = ArtifactRule(
         org_allowed=bool(owner_side.get(AudienceField.ORG_ALLOWED)),
         allowed_emails=list(owner_side.get(PUBLISHER_EMAILS_FIELD) or []),
+        principal_roles=stored.principal_roles,
         **named,
     )
+    # Roles only the owner's save names (publish_artifact refuses them on any
+    # other publish), checked again against the audience this publish leaves,
+    # and written only when they differ from what the rule holds.
+    roles = (
+        checked_roles(SharedKind.ARTIFACT, access.roles, principals=audience.principals())
+        if access.roles is not None
+        else None
+    )
+    if roles is not None:
+        audience = audience.model_copy(update={"principal_roles": roles})
+    changes = AudienceChanges(
+        **{field: values for field, values in named.items() if set(values) != set(getattr(stored, field))},
+        principal_roles=roles if roles is not None and roles != stored.roles() else None,
+    )
+    if changes and prev_restricted:
+        # A changed audience or role invalidates the viewer grants already
+        # issued, as a changed email list does.
+        access_version = max(access_version, (previous.get("access_version", 0) or 0) + 1)
     owner_side = {
         **{k: v for k, v in owner_side.items() if k not in ENTRY_AUDIENCE_FIELDS},
         "access_version": access_version,
@@ -2160,6 +2179,13 @@ def publish_artifact(
             )
 
     refuse_website(access)
+    # Roles are the owner's own save's to set, in MindsHub mode: no other
+    # publish (live sync, autopublish, Publish changes, the desktop) sends
+    # them, so none can raise a role.
+    if access is not None and access.roles is not None and (
+        not owner_save or scope is None or not scope.org_mode
+    ):
+        raise ValueError(ROLES_OWNER_SAVE_ONLY)
 
     try:
         from anton.publisher import ArtifactOwnedByOtherUserError, StatePublishBlocked, publish
@@ -2553,7 +2579,8 @@ def publish_artifact(
                     artifact_id=_rule_key(canonical_artifact_key, entry), scope=org_scope,
                     access_version=plan.access_version, changes=plan.changes, notice=notice,
                 )
-                audience = audience.model_copy(update=echoed.model_dump())
+                # Roles an answer leaves out stay the plan's.
+                audience = audience.model_copy(update=echoed.model_dump(exclude_unset=True))
             elif notice is not None:
                 # No teams or people changed, so the lambda's write was the
                 # whole change; this one only asks MindsHub to email the
@@ -2565,7 +2592,7 @@ def publish_artifact(
                         artifact_id=_rule_key(canonical_artifact_key, entry), scope=org_scope,
                         access_version=plan.access_version, changes=AudienceChanges(), notice=notice,
                     )
-                    audience = audience.model_copy(update=echoed.model_dump())
+                    audience = audience.model_copy(update=echoed.model_dump(exclude_unset=True))
                 except Exception:
                     notified = False
                     logger.warning(

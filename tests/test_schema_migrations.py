@@ -1824,3 +1824,64 @@ def test_doc_theme_upgrade_and_downgrade(tmp_path, monkeypatch):
     assert not _has_table(db_path, "doc_theme")
     _upgrade_to(engine, uri, "head")
     assert _has_table(db_path, "doc_theme")
+
+
+def test_share_roles_backfill_what_each_could_do_before_and_go_on_downgrade(tmp_path, monkeypatch):
+    """ENG-5283 (e5283a1b2c3d): every principal a project or a skill was
+    shared with before roles keeps what it could do. A project's people,
+    teams and everyone are editors. A skill's people and everyone are
+    viewers, its teams editors, except beside everyone, where only
+    skills.write_org changed it, so they are viewers. The downgrade drops
+    the columns; the upgrade puts them back the same way."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "share-roles.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    _downgrade_to(engine, uri, "b4e7d1a9c3f2")
+    assert "org_role" not in {c["name"] for c in inspect(engine).get_columns("project_access")}
+
+    team, person = str(uuid.UUID(int=10)), str(uuid.UUID(int=11))
+    project = uuid.UUID(int=20).hex
+    with engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO projects (id, name, path, is_active) VALUES (:id, 'shared', '', 0)"), {"id": project},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO project_access (id, project_id, org_id, owner_user_id, org_allowed, allowed_team_ids,"
+                " allowed_user_ids, shared_notice, is_default) VALUES (:id, :project, :org, :owner, 1, :teams,"
+                " :users, 0, 0)"
+            ),
+            {"id": "a" * 32, "project": project, "org": _ORG, "owner": _ALICE,
+             "teams": json.dumps([team]), "users": json.dumps([person])},
+        )
+        skill = text(
+            "INSERT INTO skill_access (id, org_id, skill_slug, org_allowed, always_on, allowed_team_ids,"
+            " allowed_user_ids) VALUES (:id, :org, :slug, :everyone, 0, :teams, :users)"
+        )
+        connection.execute(skill, {"id": "b" * 32, "org": _ORG, "slug": "team-skill", "everyone": 0,
+                                   "teams": json.dumps([team]), "users": json.dumps([person])})
+        connection.execute(skill, {"id": "c" * 32, "org": _ORG, "slug": "org-skill", "everyone": 1,
+                                   "teams": json.dumps([team]), "users": "[]"})
+
+    _upgrade_to(engine, uri, "head")
+
+    def roles(table: str, where: str = "1=1") -> tuple:
+        with engine.connect() as connection:
+            row = connection.execute(
+                text(f"SELECT org_role, team_roles, user_roles FROM {table} WHERE {where}")
+            ).one()
+        return row[0], json.loads(row[1]), json.loads(row[2])
+
+    assert roles("project_access") == ("editor", {team: "editor"}, {person: "editor"})
+    assert roles("skill_access", "skill_slug = 'team-skill'") == ("viewer", {team: "editor"}, {person: "viewer"})
+    assert roles("skill_access", "skill_slug = 'org-skill'") == ("viewer", {team: "viewer"}, {})
+
+    _downgrade_to(engine, uri, "b4e7d1a9c3f2")
+    for table in ("project_access", "skill_access"):
+        assert not {"org_role", "team_roles", "user_roles"} & {c["name"] for c in inspect(engine).get_columns(table)}
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM skill_access")).scalar_one() == 2

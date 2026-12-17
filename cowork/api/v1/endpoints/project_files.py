@@ -587,7 +587,7 @@ def _instructions_fields_from_access(
         if modified is not None
         else None
     )
-    can_change = not pending and access.can_change(project.created_by)
+    can_change = not pending and access.can_edit_project_instructions(project)
     return {
         "attribution": access.attribution(
             PROJECT_INSTRUCTIONS,
@@ -646,6 +646,28 @@ def _instructions_fields(
     )
 
 
+INSTRUCTIONS_EDITOR_REFUSAL = (
+    "Only the project's owner or an editor can edit project instructions"
+)
+
+
+def _require_project_editor(project_name: str, scoped: ScopedSession) -> None:
+    """403 unless the caller may change the project's files: its owner or
+    an editor in MindsHub mode (ENG-5283; a viewer reads only), anyone in
+    scope elsewhere. 404 for a project they can't see. Every route that
+    writes, uploads or deletes a project file asks this first."""
+    from cowork.services.project_access import (
+        VIEWER_WRITE_REFUSAL,
+        edits_project,
+        visibility_applies,
+    )
+
+    if not visibility_applies(scoped.scope):
+        return
+    if not edits_project(scoped, _project_for_name(project_name, scoped)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=VIEWER_WRITE_REFUSAL)
+
+
 def _require_instructions_change(
     project_name: str,
     scoped: ScopedSession,
@@ -667,10 +689,11 @@ def _require_instructions_change(
             scoped.refresh(project)
         if project.name != selected_name:
             raise HTTPException(status_code=404, detail="Project not found")
-        access.require_change(
-            project.created_by,
-            detail="Only the project creator or an organization admin can edit project instructions",
-        )
+        if not access.can_edit_project_instructions(project):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=INSTRUCTIONS_EDITOR_REFUSAL,
+            )
         coordination.enter_context(
             access.coordination_lock(
                 PROJECT_INSTRUCTIONS,
@@ -2167,6 +2190,7 @@ def _write_project_file(
     req: _FileWriteRequest,
     principal: Principal | None,
 ):
+    _require_project_editor(project_name, scoped)
     _require_workspace_path(path, scoped)
     _require_canonical_workspace(path, scoped)
     classification_base = (
@@ -2365,6 +2389,7 @@ async def upload_project_files(
 
 
 def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[UploadFile]) -> ProjectUploadResponse:
+    _require_project_editor(project_name, scoped)
     results: list[ProjectUploadResult] = []
     with _opened_project_directory_inventory(scoped) as inventory:
         selected_project_name = os.path.basename(project_name)
@@ -2604,6 +2629,7 @@ def _delete_project_file(
     path: ProjectMutationPathDep,
     principal: Principal | None,
 ):
+    _require_project_editor(project_name, scoped)
     _require_workspace_path(path, scoped)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
@@ -2739,6 +2765,7 @@ def _delete_skill_draft(
     project_name: str,
     slug: str,
 ):
+    _require_project_editor(project_name, scoped)
     safe_slug = os.path.basename(slug)
     if (
         safe_slug != slug
