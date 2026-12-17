@@ -93,7 +93,7 @@ dependencies = [
     # and refuses an artifact edit that breaks the page (mindsdb/anton#978, ENG-5298).
     # Desktop installs the anton this lock names, so a production release
     # names a final anton, never a release candidate.
-    "anton-agent>=2.26.12.16.1rc3,<3",
+    "anton-agent",  # TEST ENV ONLY: built from mindsdb/anton#962, see [tool.uv.sources]
     # Floor for GHSA-8bx3-mgpq-m8m9 (IDNA 2003 vs IDNA 2009 host-name encoding
     # mismatch in TLSStream/connect_tcp() lets a hijacked connection to an
     # internationalized domain present a certificate that validates against
@@ -267,6 +267,10 @@ packages = ["cowork"]
 artifacts = ["cowork/services/pdf_viewer/pdfjs/"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]
+
+[tool.uv.sources]
+# TEST ENV ONLY (ENG-5738): never merge this branch.
+anton-agent = { git = "https://github.com/mindsdb/anton", rev = "fdeb31bab537883b0b5f636a631bec57f8f1cc9f" }
 
 [tool.uv]
 # uv reinstalls the editable project, and so reruns hatch_build.py, only when
