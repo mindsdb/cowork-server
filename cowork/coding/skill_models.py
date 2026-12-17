@@ -52,6 +52,9 @@ class SkillLibrarySource(BaseModel):
     id: str
     name: str
     repository: str
+    #: ``folder`` for a source cloned from a Git folder on this computer (``git_transport.is_local_git_source``),
+    #: whose team skills the Skills page edits in that folder; ``git`` for a Git URL source.
+    kind: Literal["folder", "git"]
     branch: str
     current_revision: str
     available_revision: str
@@ -73,6 +76,60 @@ class SkillLibraryDocument(BaseModel):
     files: list[str] = Field(min_length=1, max_length=100)
     selected_path: str
     content: str
+
+
+class SkillSourceFolderStatus(BaseModel):
+    """A folder source's own folder, read without a fetch, a write or a hook (``skill_folder.TeamSkillFolders``)."""
+
+    source_id: str
+    #: The folder's checked-out branch; None when its HEAD is detached.
+    branch: str | None
+    #: Whether ``branch`` is the source's branch, the one Apply takes commits from.
+    on_source_branch: bool
+    #: Repository-relative paths with uncommitted changes (staged, unstaged or untracked) under the folders of the
+    #: source's team skills, sorted, at most ``UNCOMMITTED_MAX``.
+    uncommitted: list[str]
+    #: How many such paths there are, before the cap.
+    uncommitted_count: int
+    #: Whether the source's branch in the folder names another commit than the source's applied revision.
+    unapplied_commit: bool
+
+
+class TeamSkillFolderFile(BaseModel):
+    #: Relative to the skill folder.
+    path: str
+    size: int
+    #: Hex SHA-256 of the file's bytes.
+    sha256: str
+
+
+class TeamSkillFolderDocument(BaseModel):
+    """One file of a team skill, read from the source's own folder rather than its clone."""
+
+    item_id: str
+    source_id: str
+    #: The skill folder, relative to the repository root.
+    skill_path: str
+    #: Every editable file in the skill folder, under the Skills Library's listing rules
+    #: (``skill_library.readable_files``).
+    files: list[TeamSkillFolderFile]
+    #: Relative to the skill folder.
+    selected_path: str
+    content: str
+    #: Hex SHA-256 of the selected file's bytes as read.
+    sha256: str
+
+
+class TeamSkillFolderWrite(BaseModel):
+    """A save of one listed file of a team skill, in the source's own folder."""
+
+    item_id: str = Field(min_length=1, max_length=2_000)
+    #: Relative to the skill folder; one of the read's ``files``.
+    path: str = Field(min_length=1, max_length=2_000)
+    #: The new text, written as its UTF-8 bytes, so its line endings stay as sent.
+    content: str
+    #: Hex SHA-256 of the bytes the edit started from; the write refuses when the file no longer holds them.
+    base_sha256: str = Field(min_length=64, max_length=64)
 
 
 class SkillSourceCreateRequest(BaseModel):

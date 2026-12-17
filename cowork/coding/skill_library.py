@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import uuid
@@ -9,6 +10,7 @@ from typing import NamedTuple
 from anton.core.tools.skill_format import normalize_name
 
 from cowork.coding.contracts import utc_now
+from cowork.coding.git_transport import is_local_git_source
 from cowork.coding.guidance_items import GuidanceItemSpec, discover_guidance_items
 from cowork.coding.project_models import CodeProject
 from cowork.coding.project_store import CodeProjectStore
@@ -27,8 +29,10 @@ from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.models.skill import Skill
 from cowork.services.skills import CodeSkillService
 
-_MAX_DOCUMENT_BYTES = 512_000
-_MAX_DOCUMENT_FILES = 100
+#: The most bytes a skill file the library shows or edits may hold.
+MAX_DOCUMENT_BYTES = 512_000
+#: The most files a skill's listing names (``readable_files``).
+MAX_DOCUMENT_FILES = 100
 #: A source's clone keeps its refs in git's files format, whatever the user's git sets as the default
 #: (``init.defaultRefFormat`` or this variable, which wins over it), so a Factory launch reads its HEAD from its files
 #: (``cowork.coding.skill_layers``). Git before 2.45 knows no other format and ignores the variable.
@@ -40,7 +44,63 @@ DIFF_MAX_CHARS = 32_000
 #: A full Git object id, SHA-1 or SHA-256, as ``rev-parse`` records a source's revisions. ``update_patch`` refuses any
 #: other recorded value before Git sees it: Git, or the runner's own reading of ``diff --output=``, could take one that
 #: starts with ``-`` as an option, even after ``--end-of-options``.
-_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+class ReadableFile(NamedTuple):
+    """One file of a skill folder that the library shows (``readable_files``)."""
+
+    #: Relative to the skill folder, with ``/`` between its parts.
+    path: str
+    size: int
+    #: Hex SHA-256 of the file's bytes as the listing read them.
+    sha256: str
+
+
+def document_text(data: bytes) -> str:
+    """``data`` as the text of a skill file the library shows or edits. Raises ``WorkspaceError`` saying which rule
+    it breaks: more than ``MAX_DOCUMENT_BYTES``, a NUL, or bytes that aren't UTF-8."""
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise WorkspaceError("That skill file is too large to preview")
+    if b"\x00" in data:
+        raise WorkspaceError("That skill file is not text")
+    try:
+        return data.decode("utf-8")
+    except UnicodeError as exc:
+        raise WorkspaceError("That skill file is not UTF-8 text") from exc
+
+
+def readable_files(root: Path) -> list[ReadableFile]:
+    """The files under ``root`` that the library shows, ``SKILL.md`` first and the rest sorted, at most
+    ``MAX_DOCUMENT_FILES``. It leaves out links, anything that resolves outside ``root``, any path with a part that
+    starts with ``.``, ``stats.json``, and files ``document_text`` refuses."""
+    boundary = root.resolve()
+    files: list[ReadableFile] = []
+    for path in sorted(root.rglob("*")):
+        if len(files) >= MAX_DOCUMENT_FILES:
+            break
+        if path.is_symlink() or not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts) or relative.name == "stats.json":
+            continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(boundary) or path.stat().st_size > MAX_DOCUMENT_BYTES:
+            continue
+        try:
+            sample = path.read_bytes()
+            document_text(sample)
+        except (OSError, WorkspaceError):
+            continue
+        files.append(ReadableFile(
+            path=relative.as_posix(), size=len(sample), sha256=hashlib.sha256(sample).hexdigest(),
+        ))
+    skill = next((file for file in files if file.path == "SKILL.md"), None)
+    if skill is not None:
+        files.remove(skill)
+        files.insert(0, skill)
+    return files
+
 
 class SourceUpdatePatch(NamedTuple):
     """A team skill source and the diff of its files from its applied revision to its available one."""
@@ -131,7 +191,7 @@ class SkillLibraryService:
 
         if item.kind == "skill":
             root = source_file.parent
-            files = self._readable_files(root)
+            files = [file.path for file in readable_files(root)]
             default_path = "SKILL.md"
         else:
             root = source_file.parent
@@ -324,7 +384,7 @@ class SkillLibraryService:
         if source.applied_revision == source.available_revision:
             return SourceUpdatePatch(source=source, patch="", truncated=False)
         for revision in (source.applied_revision, source.available_revision):
-            if not _OBJECT_ID.fullmatch(revision):
+            if not OBJECT_ID.fullmatch(revision):
                 raise WorkspaceError(f"Skill source {source.id} records a revision that isn't a Git object id")
         # The revisions come from the catalogue file, so ``--end-of-options`` keeps one that starts with ``-`` from
         # reading as an option such as ``--output``.
@@ -416,6 +476,7 @@ class SkillLibraryService:
             id=source.id,
             name=source.name,
             repository=source.repository,
+            kind="folder" if is_local_git_source(source.repository) else "git",
             branch=source.branch,
             current_revision=source.applied_revision,
             available_revision=source.available_revision,
@@ -506,48 +567,13 @@ class SkillLibraryService:
             raise WorkspaceError("The requested skill file is unavailable")
         return path
 
-    @classmethod
-    def _readable_files(cls, root: Path) -> list[str]:
-        boundary = root.resolve()
-        files: list[str] = []
-        for path in sorted(root.rglob("*")):
-            if len(files) >= _MAX_DOCUMENT_FILES:
-                break
-            if path.is_symlink() or not path.is_file():
-                continue
-            relative = path.relative_to(root)
-            if any(part.startswith(".") for part in relative.parts) or relative.name == "stats.json":
-                continue
-            resolved = path.resolve()
-            if not resolved.is_relative_to(boundary) or path.stat().st_size > _MAX_DOCUMENT_BYTES:
-                continue
-            try:
-                sample = path.read_bytes()
-                if b"\x00" in sample:
-                    continue
-                sample.decode("utf-8")
-            except (OSError, UnicodeError):
-                continue
-            files.append(relative.as_posix())
-        if "SKILL.md" in files:
-            files.remove("SKILL.md")
-            files.insert(0, "SKILL.md")
-        return files
-
     @staticmethod
     def _read_document(path: Path) -> str:
         try:
             data = path.read_bytes()
         except OSError as exc:
             raise WorkspaceError("The requested skill file could not be read") from exc
-        if len(data) > _MAX_DOCUMENT_BYTES:
-            raise WorkspaceError("That skill file is too large to preview")
-        if b"\x00" in data:
-            raise WorkspaceError("That skill file is not text")
-        try:
-            return data.decode("utf-8")
-        except UnicodeError as exc:
-            raise WorkspaceError("That skill file is not UTF-8 text") from exc
+        return document_text(data)
 
     def _cache(self, source_id: str) -> Path:
         return self.caches / source_id
