@@ -181,6 +181,11 @@ class SessionLaunchingData(EventData):
     #: hook definitions and no start line. Left out of the stored data when
     #: False, so every other launch stores the keys it always did.
     trust_step: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Hosted Claude Code only: desktop main found Claude Code's first-run setup
+    #: unfinished in the config folder this launch uses, so a process kept off
+    #: the agent list shows that setup (``SessionTrustPendingData.prompt``).
+    #: Left out of the stored data when False, as ``trust_step`` is.
+    first_run_setup: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:
@@ -202,7 +207,10 @@ class SessionStartedData(EventData):
 class SessionTrustPendingData(EventData):
     #: Reported by the adapter after the no-hook timeout. Only settings
     #: delivered by the server can present a managed-settings approval prompt.
-    prompt: Literal["workspace_trust", "server_managed_settings"] = "workspace_trust"
+    #: ``first_run_setup``: the launch said Claude Code's first-run setup was
+    #: unfinished (``SessionLaunchingData.first_run_setup``), which shows before
+    #: the folder-trust prompt.
+    prompt: Literal["workspace_trust", "server_managed_settings", "first_run_setup"] = "workspace_trust"
 
 
 class ConversationStartedData(EventData):
@@ -464,9 +472,10 @@ class AskSentData(EventData):
 
 
 class AskReturnedData(EventData):
-    """A sent answer the agent never applied, such as a Claude Code allow, or a Codex tab answer whose hold the sidecar
-    lost: its Terminal still shows the prompt, so the agent waits again. A part's hook or call that waits on the
-    sub-issues' card, which Cowork opened ahead of it (``linear_writes._part_ask``), says so the same way."""
+    """A sent answer the agent hasn't applied, such as a Claude Code allow that another hook still holds, or a Codex
+    tab answer whose hold the sidecar lost: its Terminal still shows the prompt, so the agent waits again. A part's hook
+    or call that waits on the sub-issues' card, which Cowork opened ahead of it (``linear_writes._part_ask``), says so
+    the same way."""
 
     ask_id: str
     opened_seq: int | None = Field(default=None, gt=0)

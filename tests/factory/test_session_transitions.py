@@ -82,7 +82,7 @@ def test_stop_uses_signal_fields_only(event, state, line):
 BLOCKING_KINDS = {"permission", "question", "plan_review", "sign_off", "reaches_people"}
 NONBLOCKING_KINDS = {
     "next_agent", "rule_proposal", "work_item_change", "memory_change", "session_close",
-    "coordinator_replace", "coordinator_restart", "writer_reopen",
+    "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask",
 }
 
 
@@ -189,6 +189,9 @@ def test_opening_sequence_keeps_distinct_waits_even_if_stored_ids_collide(close)
     ("workspace_trust", "own_login", "waiting_on_trust"),
     ("server_managed_settings", "own_login", "waiting_on_approval"),
     ("server_managed_settings", "mindshub", "waiting_on_trust"),
+    # Claude Code's first-run setup shows on either sign-in, since it belongs to the config folder.
+    ("first_run_setup", "mindshub", "waiting_on_setup"),
+    ("first_run_setup", "own_login", "waiting_on_setup"),
 ])
 def test_only_the_documented_prompt_sets_its_wait_after_the_adapter_timer(prompt, mode, state):
     agent = Agent(mode=mode)
@@ -206,6 +209,8 @@ def test_only_the_documented_prompt_sets_its_wait_after_the_adapter_timer(prompt
 
 @pytest.mark.parametrize(("prompt", "line"), [
     ("workspace_trust", "trust_not_accepted"), ("server_managed_settings", "managed_settings_rejected"),
+    # The first-run setup ends in the folder-trust prompt, so an exit there reads as that prompt's.
+    ("first_run_setup", "trust_not_accepted"),
 ])
 def test_rejecting_a_prompt_has_a_typed_failure_and_exit_code(prompt, line):
     agent = Agent()
@@ -1168,6 +1173,7 @@ def test_public_state_replays_the_picks_and_keeps_internal_fields_private():
 
 @pytest.mark.parametrize(("kind", "source", "data"), [
     ("session.trust_pending", "agent_view", {}), ("session.trust_pending", "agent_view", {"prompt": "server_managed_settings"}),
+    ("session.trust_pending", "agent_view", {"prompt": "first_run_setup"}),
     ("waiting.outside", "mcp", {"reason": "CI", "until": "2026-12-01T00:01:00Z"}),
     ("waiting.cleared", "sidecar", {"by": "deadline"}),
     ("adapter.degraded", "sidecar", {"reason": "agent_view_unavailable", "watch_level": "none"}),
@@ -1220,7 +1226,7 @@ def test_the_row_follows_the_harness_permission_mode(harness, first, changed):
 
 
 @pytest.mark.parametrize(("state", "phase"), [
-    ("starting", None), ("waiting_on_trust", None), ("waiting_on_approval", None),
+    ("starting", None), ("waiting_on_trust", None), ("waiting_on_setup", None), ("waiting_on_approval", None),
     ("working", "ready"), ("stopping", "ready"), ("needs_you", "pending_ask"),
     ("limit_reached", "pending_limit"), ("idle", "ready"), ("waiting_outside", "ready"),
     ("stopped", None), ("interrupted", None), ("failed", None), ("done", None),

@@ -563,7 +563,7 @@ def codex_hides(
     client.request.side_effect = request
     client.thread_start.return_value.thread.id = "thread"
     client.next_notification.side_effect = OSError("end of test stream")
-    monkeypatch.setattr("openai_codex.client.CodexClient", lambda **_: client)
+    monkeypatch.setattr("cowork.coding.engines.codex_client.PatchFilesCodexClient", lambda **_: client)
     monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
     # The stand-in client resolves no config layers for the Factory server check to read.
     monkeypatch.setattr(codex_module.CodexEngineSession, "_check_factory_mcp", lambda *_: None)

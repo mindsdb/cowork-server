@@ -14,9 +14,9 @@ from openai_codex.client import CodexClient, CodexConfig
 from openai_codex.errors import TransportClosedError
 
 from cowork.coding.approvals import ApprovalBroker
-from cowork.coding.contracts import ApprovalDecision
+from cowork.coding.contracts import ApprovalDecision, ChangedFile
 from cowork.coding.engines import codex_client
-from cowork.coding.engines.codex_client import LocalCodexClient
+from cowork.coding.engines.codex_client import LocalCodexClient, patch_files
 from cowork.coding.questions import QuestionBroker, QuestionResponse
 from cowork.coding.service_questions import LocalEngineRequests
 
@@ -40,6 +40,12 @@ for line in sys.stdin:
     elif method == "question":
         send({"id": msg["params"]["id"], "method": "item/tool/requestUserInput",
               "params": {"threadId": "parent", "questions": [{"id": "name", "question": msg["params"].get("question", "Which name?")}]}})
+    elif method == "patch":
+        for item in msg["params"]["items"]:
+            send({"method": "rawResponseItem/completed",
+                  "params": {"threadId": "parent", "turnId": "t1", "item": item}})
+        send({"id": msg["params"]["id"], "method": "item/fileChange/requestApproval",
+              "params": {"threadId": "parent", "turnId": "t1", "itemId": msg["params"]["itemId"]}})
     elif method == "withdraw":
         send({"method": "serverRequest/resolved", "params": msg["params"]})
     elif method == "thread/fork":
@@ -294,3 +300,58 @@ def test_peer_withdrawal_releases_only_the_matching_wire_input(tmp_path):
             assert executor.submit(client.next_notification).result(timeout=3).method == "serverRequest/resolved"
         # Only the second approval was answered on the wire.
         assert received(client, executor) == {"id": "next", "result": {"decision": "decline"}}
+
+
+PATCH = """*** Begin Patch
+*** Add File: /outside/new.txt
++stream
+*** Update File: notes.py
+*** Move to: lib/notes.py
+@@
+-a
++b
+*** Delete File: old.txt
+*** End Patch
+"""
+
+
+def _patch_call(call_id: str) -> dict:
+    return {"type": "custom_tool_call", "name": "apply_patch", "call_id": call_id, "input": PATCH}
+
+
+def test_a_patch_approval_names_the_files_of_the_call_the_model_sent_before_it(tmp_path):
+    shell = {"type": "function_call", "name": "shell", "call_id": "call-0", "arguments": "{}"}
+    with connection(tmp_path) as (client, requests, opened, _, executor):
+        client.notify("patch", {"id": 0, "itemId": "call-1", "items": [shell, _patch_call("call-1")]})
+        approval = opened.get(timeout=5)
+        assert approval.grant.files == [
+            ChangedFile(path="/outside/new.txt", kind="add"), ChangedFile(path="notes.py", kind="delete"),
+            ChangedFile(path="lib/notes.py", kind="add"), ChangedFile(path="old.txt", kind="delete"),
+        ]
+        requests.approvals.resolve("parent", approval.id, ApprovalDecision.deny)
+        # The client passes no raw item on: the next notification is the reply's echo.
+        assert received(client, executor) == {"id": 0, "result": {"decision": "decline"}}
+        client.notify("patch", {"id": 1, "itemId": "call-1", "items": []})
+        assert opened.get(timeout=5).grant is None
+
+
+def test_the_client_keeps_only_the_latest_patches(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_client, "KEPT_PATCHES", 1)
+    with connection(tmp_path) as (client, _, opened, _, _):
+        client.notify("patch", {"id": 0, "itemId": "call-1", "items": [_patch_call("call-1"), _patch_call("call-2")]})
+        assert opened.get(timeout=5).grant is None
+
+
+@pytest.mark.parametrize(("item", "files"), [
+    ({"type": "function_call", "name": "apply_patch", "call_id": "c",
+      "arguments": '{"input": "*** Begin Patch\\n*** Delete File: a.txt\\n*** End Patch"}'},
+     [{"path": "a.txt", "kind": "delete"}]),
+    ({"type": "function_call", "name": "apply_patch", "call_id": "c", "arguments": "not json"}, []),
+    ({"type": "function_call", "name": "apply_patch", "call_id": "c", "arguments": '["*** Add File: a.txt"]'}, []),
+    ({"type": "custom_tool_call", "name": "exec", "call_id": "c", "input": "*** Add File: a.txt"}, []),
+    ({"type": "custom_tool_call", "name": "apply_patch", "call_id": "c", "input": "*** Add File:   \n"}, []),
+    ({"type": "message", "role": "assistant", "content": []}, []),
+    (None, []),
+])
+def test_a_patch_call_names_the_files_it_writes(item, files):
+    assert patch_files(item) == files

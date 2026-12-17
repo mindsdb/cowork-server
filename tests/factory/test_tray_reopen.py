@@ -575,9 +575,10 @@ async def give_go(*, client: httpx.AsyncClient, store: Store, ask_id: str, heade
     })
 
 
-async def reopen_writer(*, client: httpx.AsyncClient, session_id: str, seq: int, send_id: str) -> httpx.Response:
+async def reopen_writer(*, client: httpx.AsyncClient, session_id: str, seq: int, send_id: str,
+                        **body) -> httpx.Response:
     return await client.post(HOSTED_TAB_REOPEN_PATH.format(session_id=session_id), headers=seq_headers(seq=seq), json={
-        "send_id": send_id, "harness_version": HARNESS_VERSION, "telemetry": "cowork",
+        "send_id": send_id, "harness_version": HARNESS_VERSION, "telemetry": "cowork", **body,
     })
 
 
@@ -691,6 +692,19 @@ async def test_a_claude_code_reopen_takes_the_notes_as_its_prompt_and_its_first_
         await exited(client=client, agent=agent, quitting=False, seq=seq, exit_code=0)
         again = await reopen_writer(client=client, session_id=agent.session_id, seq=seq, send_id=answer["send_id"])
         assert (again.status_code, again.json()) == (409, {"detail": "go_used"})
+
+
+@pytest.mark.parametrize("first_run_setup", [False, True])
+async def test_a_claude_code_reopen_records_claude_codes_unfinished_first_run_setup(store, first_run_setup):
+    async with _client() as client:
+        agent, _, answer = await proposed_send(client=client, store=store)
+        assert (await give_go(client=client, store=store, ask_id=answer["reopen"]["ask_id"])).status_code == 200
+        reopened = await reopen_writer(client=client, session_id=agent.session_id, seq=agent.launch_seq,
+                                       send_id=answer["send_id"], first_run_setup=first_run_setup)
+        assert reopened.status_code == 200, reopened.text
+    launch = launches_of(store)[-1]
+    assert launch.data["relaunch"] == "reopen"
+    assert launch.data.get("first_run_setup") is (True if first_run_setup else None)
 
 
 async def test_a_go_whose_send_was_resolved_launches_nothing(store):

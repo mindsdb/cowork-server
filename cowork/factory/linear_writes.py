@@ -18,7 +18,8 @@ from cowork.coding.project_models import CodeProject
 from cowork.coding.redaction import redact_text
 from cowork.factory.ask_answers import AskError, LinearTicketAnswer, ReachesPeopleAnswer, invalid_answer
 from cowork.factory.ask_broker import (
-    HOLD_LOST, get_ask_broker, record_opening_in_transaction, settle_in_transaction, withdraw_in_transaction,
+    HOLD_LOST, call_cancel_reason, get_ask_broker, record_opening_in_transaction, settle_in_transaction,
+    withdraw_in_transaction,
 )
 from cowork.factory.ask_records import Ask, Grant, ask_from_row
 from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_TEAM_MISSING
@@ -47,9 +48,8 @@ from cowork.services.projects import ProjectNotFoundError
 #: How long before the harness's own limit a call stops waiting for the person. An approval in the last second still
 #: has this long to reach Linear, as a draft PR's push has (``draft_prs.PUSH_ALLOWANCE_SECONDS``).
 WRITE_ALLOWANCE_SECONDS = 30
-#: Why a newer request or a cancelled engine call withdrew the card, in the engine's own words.
+#: Why a newer request withdrew the card, in the engine's own words.
 _SUPERSEDED = "Superseded by a newer request"
-_ENGINE_CANCELLED = "Agent withdrew the request"
 _CARD: TypeAdapter[LinearCard] = TypeAdapter(LinearCard)
 
 
@@ -490,7 +490,9 @@ def _running(*, db_uri: str, call_id: str, expires: datetime) -> Iterator[_Call]
             _calls.pop((db_uri, call_id), None)
 
 
-def cancel(*, db_uri: str, call_id: str) -> None:
+def cancel(*, db_uri: str, call_id: str, disconnected: bool) -> None:
+    """The MCP client's cancel of the call, or, when ``disconnected``, the bridge's exit or the end of the call's own
+    task."""
     with writer_lock(db_uri=db_uri):
         running = _calls.get((db_uri, call_id))
         if running is not None:
@@ -501,7 +503,7 @@ def cancel(*, db_uri: str, call_id: str) -> None:
             row = db.exec(select(AskRow).where(col(AskRow.linear_binding)["call_id"].as_string() == call_id,
                                                AskRow.state == "open")).first()
             if row is not None:
-                reason = _ENGINE_CANCELLED if row.harness == "codex_engine" else HOLD_LOST
+                reason = call_cancel_reason(engine=row.harness == "codex_engine", disconnected=disconnected)
                 withdraw_in_transaction(session=db, row=row, reason=reason)
     notifier_for(db_uri=db_uri).publish()
 
@@ -719,7 +721,8 @@ async def write_issue(*, session_id: str, scope: SessionScope, request: Question
             return await asyncio.to_thread(_complete, session_id=session_id, scope=scope, ask_id=ask.ask_id, call=call,
                                            args=args)
         except asyncio.CancelledError:
-            await asyncio.to_thread(cancel, db_uri=scope.db_uri, call_id=call_id)
+            # The call's own task ended, as at a graceful shutdown or Anton's Stop, so nothing waits on the card.
+            await asyncio.to_thread(cancel, db_uri=scope.db_uri, call_id=call_id, disconnected=True)
             raise
 
 

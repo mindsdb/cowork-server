@@ -27,7 +27,9 @@ The numbers, over 33 cases on 3 harnesses, 99 cells:
   repository_read_signed_out, once per cell, for a push that could never run. The head asks 2 times, both in a Claude
   Code tab, whose hook can't wait on GitHub's repository read. Those 2 cards keep the refusal as their failure. The 15
   push attempts drop to 0.
-- New flags: 0 of the 39 other cells. Each keeps the base's asks, pushes, PRs, codes and agent text. 15 of them, in
+- New flags: 0 of the 39 other cells. Each keeps the base's asks, pushes, PRs, codes and agent text, and the
+  unanswered case's Claude Code and Codex tab cells add the kept card that the request's deadline leaves in the Inbox
+  (ENG-5583). 15 of them, in
   branch_rule, rate_limit, archived_push, archived_pr and network_not_allowed, keep a whole sentence for the user as
   their failure in place of the agent's text.
 - Own git: every Claude Code and Codex tab cell that names a missing connection or permission gives the exact `git push`
@@ -109,6 +111,9 @@ HEAD_FAILURES = {
         ' an IP allow list enabled, and your IP address is not permitted to access this resource."'],
 }
 OWN_GIT = ("You may push with the user's own git", "you may open it with the user's own gh")
+#: The case whose request expires unanswered, and the kept card its deadline leaves for a tab's agent. A Codex engine
+#: agent's request is never kept.
+UNANSWERED, KEPT_CARD = "unanswered", "open None"
 
 
 def _line(case: str, harness: str) -> str:
@@ -141,7 +146,9 @@ async def test_head_against_base(world, monkeypatch, case, harness):
     assert head.pushes <= sum(ask == "answered allow_once" for ask in head.asks)
     assert head.pushes <= base.pushes and head.posts <= base.posts
     if case not in HEAD:
-        assert (head.asks, head.pushes, head.posts, head.results) == (base.asks, base.pushes, base.posts, base.results)
+        kept = [KEPT_CARD] if case == UNANSWERED and harness != "codex_engine" else []
+        assert (head.asks, head.pushes, head.posts, head.results) == (
+            base.asks + kept, base.pushes, base.posts, base.results)
         assert not any(phrase in result for result in head.results for phrase in OWN_GIT)
         assert head.failures == HEAD_FAILURES.get(case, base.failures)
         return

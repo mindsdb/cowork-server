@@ -20,8 +20,8 @@ from sqlalchemy import and_, case, or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_answers import (
-    AskError, PlanAnswer, QuestionAnswer, WindowAnswer, claude_dialog, hook_plan, invalid_answer, prepare_opening,
-    validate_answer,
+    AskError, KeptDismiss, PlanAnswer, QuestionAnswer, WindowAnswer, claude_dialog, hook_plan, invalid_answer,
+    prepare_opening, validate_answer,
 )
 from cowork.factory.contract import HOSTED_HARNESSES, AnswerRefusal, EngineWithdrawal
 from cowork.factory.ask_records import (
@@ -31,12 +31,12 @@ from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     AskAnswered, AskAnsweredData, AskExpired, AskExpiredData, AskOpened, AskReturned, AskReturnedData, AskSent,
     AskSentData, AskWithdrawn, AskWithdrawnData,
-    END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, EventSource, FactoryEvent, HarnessPick,
+    END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, USER_END_REASONS, EventSource, FactoryEvent, HarnessPick,
 )
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import session_boundary
-from cowork.factory.session_state import INACTIVE_SESSION_STATES, WAITING_ASK_KINDS
+from cowork.factory.session_state import INACTIVE_SESSION_STATES, WAITING_ASK_KINDS, SessionProjection
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.worktree_ports import close_port_previews
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
@@ -49,6 +49,18 @@ AGENT_INTERRUPTED: EngineWithdrawal = "Agent interrupted"
 COWORK_RESTARTED: EngineWithdrawal = "Cowork restarted"
 #: Why an open ask closed when its harness no longer waits for any answer to it.
 HOLD_LOST: EngineWithdrawal = "Hold lost"
+#: Why a Claude Code or Codex tab's ``pr_create_draft`` or Linear call withdrew its ask when its MCP client
+#: canceled the call, as the user's Esc does. The bridge's exit or the end of the call's own task loses the hold
+#: instead (``HOLD_LOST``).
+REQUEST_CANCELED: EngineWithdrawal = "Request canceled"
+#: Why a Dismiss closed a kept card whose line was already queued: the card closes withdrawn, and the record is
+#: refused at its next queued write (``cowork.factory.kept_asks.card_holds_record``).
+DISMISSED_WHILE_SENT = "Dismissed"
+#: Why a Codex engine's canceled call withdrew its ask: the engine withdrew its own request.
+ENGINE_CANCELLED: EngineWithdrawal = "Agent withdrew the request"
+#: Why an ``ask_user`` question closed when its MCP bridge went away while the call waited
+#: (``cowork.factory.mcp_questions.QuestionCalls.cancel``).
+AGENT_DISCONNECTED = "Agent disconnected"
 #: Why an open ask closed when its agent's turn or session failed.
 AGENT_FAILED: EngineWithdrawal = "Agent failed"
 #: Why an open question closed when its agent's turn ended on its own without an answer.
@@ -308,14 +320,52 @@ def tab_only_in_transaction(*, session: Session, row: AskRow) -> None:
 
 
 def return_to_tab_in_transaction(*, session: Session, row: AskRow, at: datetime,
-                                 source: EventSource = "agent_view") -> None:
+                                 source: EventSource = "agent_view", keep_answer: bool = False) -> None:
     """Send an ask back to its tab, which still shows the prompt after the window's sent answer, in the caller's
-    write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended."""
-    tab_only_in_transaction(session=session, row=row)
+    write. Its ``ask.returned`` puts back the agent's wait that ``ask.sent`` ended.
+
+    With ``keep_answer`` only the tab answers it now, and the ask keeps the sent answer, its ``sent_at`` and its
+    ``decision``: a Claude Code hook still holds that answer, which Claude Code applies once its other hooks let go,
+    and Claude Code's own record then settles the ask (``claude_permission_asks._settle``). Without it the window's
+    answer is forgotten, as for a Codex tab whose bridge never wrote it."""
+    if keep_answer:
+        row.answerable_in = ["tab"]
+        session.add(row)
+    else:
+        tab_only_in_transaction(session=session, row=row)
     tool = HookMatch.model_validate(row.hook_match).tool if row.hook_match is not None else None
     append_in_transaction(session=session, event=AskReturned(
         **_scope(row=row), source=source, at=at,
         data=AskReturnedData(ask_id=row.ask_id, opened_seq=row.opened_seq or None, tool_name=tool),
+    ))
+
+
+def call_cancel_reason(*, engine: bool, disconnected: bool) -> EngineWithdrawal:
+    """Why a cancel of an agent's ``pr_create_draft`` or Linear call withdraws the ask the call holds. A Codex engine
+    (``engine``) withdrew its own request. On any other harness, the bridge's exit or the end of the call's own task
+    lost the hold (``disconnected``), and any other cancel is the MCP client's, as after the user's Esc."""
+    if engine:
+        return ENGINE_CANCELLED
+    return HOLD_LOST if disconnected else REQUEST_CANCELED
+
+
+def prompt_gone_in_transaction(*, session: Session, row: AskRow, at: datetime, source: EventSource) -> None:
+    """Undo a return that kept the window's answer (``return_to_tab_in_transaction``), in the caller's write, once the
+    prompt that kept showing is gone: Claude Code applied the allow, or the person answered in the Terminal. The ask
+    stays open with its answer until Claude Code's record says which, and the Inbox shows it as sent again. A sent
+    hook ask was one the Inbox answers, which ``claude_permission_asks`` opens answerable in both places.
+
+    Its new ``ask.sent`` ends the agent's wait again at ``at``, when a poll or a hook saw the prompt gone, and never
+    at the original ``sent_at``: a Stop pressed while the prompt showed reads no event from before its request
+    (``session_stops.apply_stop``)."""
+    row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(
+        update={"terminal_reason": None},
+    ).model_dump(mode="json")
+    row.answerable_in = ["inbox", "tab"]
+    session.add(row)
+    append_in_transaction(session=session, event=AskSent(
+        **_scope(row=row), source=source, at=at,
+        data=AskSentData(ask_id=row.ask_id, opened_seq=row.opened_seq or None, decision=row.decision),
     ))
 
 
@@ -427,7 +477,11 @@ def _apply_deadline(*, session: Session, row: AskRow, now: datetime, stopped_wai
         finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=HOLD_LOST)
         return _lost()
     if action == "expired":
+        from cowork.factory.kept_asks import keep_in_transaction
+
         finish_in_transaction(session=session, row=row, state="expired", source="sidecar", at=now)
+        # The tool call that waited stops waiting, and the request stays in the user's Inbox as a kept card.
+        keep_in_transaction(session=session, row=row, cut="timeout", reason=None)
         return window_conflict(row=row)
     if action == "tab_only":
         tab_only_in_transaction(session=session, row=row)
@@ -574,6 +628,12 @@ def _engine_state(*, db: Session, user_id: str, project_id: str, session_id: str
     return row.projection["state"] if row.projection["harness"] == "codex_engine" else None
 
 
+def _session_done(*, session: Session, session_id: str | None) -> bool:
+    """Whether the agent's row, which this write already reduced, reads Done."""
+    stored = session.get(FactorySessionRow, session_id) if session_id is not None else None
+    return stored is not None and SessionProjection.model_validate(stored.projection).state == "done"
+
+
 def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_agent: bool = False) -> list[str]:
     """An end or relaunch and the withdrawals it causes occupy one stream transaction.
 
@@ -616,12 +676,19 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, ran_no_
     explicit_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason == END_AGENT_REASON
     ends_agent = explicit_end or (event.kind == "session.ended" and not ran_no_agent)
     kept = submitted_sign_off if event.kind == "session.launching" or ran_no_agent else pending_start_draft
+    # A kept card waits for the user while its agent comes and goes: only the user's end (End agent, or the close
+    # of its work item) and an end that leaves the agent Done close it. A trust step's exit and a crash that leaves
+    # the agent Failed keep it.
+    user_end = event.kind == "session.ended" and event.source == "launcher" and event.data.reason in USER_END_REASONS
+    closes_kept_cards = user_end or (ends_agent and _session_done(session=session, session_id=event.session_id))
     closed = []
     for row in open_session_asks(
         session=session, user_id=event.user_id, project_id=event.project_id, session_id=event.session_id,
         harness=event.harness,
     ):
         if opened_ahead(kind=row.kind, source=row.source) and not ends_agent:
+            continue
+        if row.kind == "kept_ask" and not closes_kept_cards:
             continue
         if withdrawable(row=row) and (explicit_end or not kept(row=row)):
             finish_in_transaction(session=session, row=row, state="withdrawn", source="sidecar", reason=reason, at=event.at)
@@ -708,7 +775,7 @@ def record_opening_in_transaction(
         source in ("window", "sidecar") and ask.handoff is not None
         or source == "sidecar" and (_from_page(row=ask) or ask.kind in {
             "next_agent", "rule_proposal", "work_item_change", "coordinator_replace", "coordinator_restart",
-            "writer_reopen",
+            "writer_reopen", "kept_ask",
         })
     )
     if ask.session_id is not None and not sidecar_owned and not _current_opening(
@@ -734,6 +801,9 @@ def record_opening_in_transaction(
             raise ValueError("The opening event id already belongs to a different event")
         original = db.exec(select(AskRow).where(AskRow.opened_seq == result.row.seq)).one()
         return ask_from_row(row=original), False
+    from cowork.factory.kept_asks import supersede_in_transaction
+
+    supersede_in_transaction(session=db, opened=ask, user_id=user_id, project_id=project_id)
     return ask, True
 
 
@@ -819,6 +889,23 @@ class AskBroker:
         if oldest != row.ask_id:
             raise _refused(reason="older_ask_open")
 
+    def _dismiss_kept(self, *, session: Session, row: AskRow, body: object) -> _Reservation:
+        """A kept card's Dismiss, the only answer the answer route takes for one: Ask again and Answer go through a
+        ``kept_ask`` send record (``cowork.factory.kept_asks.claim_kept_line``). A Dismiss after Ask again or Answer
+        queued the line closes the card withdrawn, and the record is refused at its next queued write."""
+        if row.state != "open":
+            raise window_conflict(row=row)
+        try:
+            KeptDismiss.model_validate(body)
+        except ValidationError:
+            raise invalid_answer() from None
+        if row.sent_at is None:
+            settle_in_transaction(session=session, row=row, decision="dismiss", source="window", answered_in="inbox")
+        else:
+            finish_in_transaction(session=session, row=row, state="withdrawn", source="window",
+                                  reason=DISMISSED_WHILE_SENT)
+        return _Reservation(ask_from_row(row=row))
+
     def _reserve(self, *, session: Session, ask_id: str, body: object, owner_for_mcp: Callable[[], str] | None) -> _Reservation:
         row = _require_row(session=session, ask_id=ask_id)
         if answers_in_chat(row=row):
@@ -826,11 +913,15 @@ class AskBroker:
         mcp_question = row.source == "mcp" and row.kind == "question"
         # A draft PR ask's allow pushes with the signed-in account's GitHub connection, and a change card's answer
         # changes the signed-in account's work items.
-        if mcp_question or row.kind in {"rule_proposal", "memory_change", "reaches_people", "work_item_change"}:
+        if mcp_question or row.kind in {
+            "rule_proposal", "memory_change", "reaches_people", "work_item_change", "kept_ask",
+        }:
             if owner_for_mcp is None:
                 raise AskError(status_code=401, body={"detail": "signed_in_account_required"})
             if row.user_id != owner_for_mcp():
                 raise AskError(status_code=404, body={"detail": "Ask not found"})
+        if row.kind == "kept_ask":
+            return self._dismiss_kept(session=session, row=row, body=body)
         if row.state != "open" or row.sent_at is not None:
             raise window_conflict(row=row)
         now = datetime.now(UTC)

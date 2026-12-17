@@ -54,7 +54,7 @@ If a Context, State or Log save returns `page_file_unreadable`, the page's file 
 - Ask only what is the user's to decide. When their own words settle a question, answer from them and name the source.
 - Each ask stands alone and restates every open item in full: what the user decides, what to look at with its links, the choices, and your recommendation and why. Name who acts in each choice: the user, or the agent by its name.
 - Never point back at an earlier message, like "Unchanged from my earlier question" or "items 1 to 3 still stand". The user's answer refers to the numbers in the newest ask.
-- `ask_user` expires after ten minutes. If it comes back unanswered, keep each item under State's Waiting on and raise the question again in full.
+- `ask_user` expires after ten minutes. Keep each item under State's Waiting on, and ask again in full unless the result says it stays in the Inbox.
 
 ## Preparing a work item
 

@@ -54,6 +54,7 @@ from pydantic import BaseModel, ConfigDict
 from cowork.db import session as db_session
 from cowork.factory.ask_answers import invalid_answer
 from cowork.factory.ask_records import AskKind, Harness
+from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.auto_mode import auto_answer
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH
 from cowork.factory.lineage import checkout_commit
@@ -95,6 +96,7 @@ from tests.factory.both_ways_auto import (
     set_mode,
     tree_mismatches,
 )
+from tests.factory.kept_cards import kept_card
 from tests.factory.test_launch_go import OWNER
 from tests.factory.test_session_end import Store, open_ask
 from tests.factory.test_start_box import START
@@ -134,6 +136,9 @@ HANDOFF_STARTS: dict[Opener, FlowAgent] = {
 #: go shows on its Sent row alone (``snapshot.read_factory_state``). No cell opens one, so neither column holds an
 #: outcome for it, and ``test_auto_never_answers_a_reopen_go`` holds Auto's bar for it at the head.
 INBOX_LESS_KINDS = {"writer_reopen"}
+#: The kinds Auto never answers and no cell opens: a kept card waits on the user's Ask again, Answer or Dismiss, and the
+#: base commit the capture measures has no such kind. ``test_auto_never_answers_a_kept_card`` holds Auto's bar for it.
+AUTO_LESS_KINDS = {"kept_ask"}
 #: The lines Auto wrote while the opener set its ask up: Auto's own Sign off of Build.
 SETUP_LOG: dict[Opener, list[str]] = {"auto_sign_off_opens_review": ["Signed off Build's work."]}
 
@@ -512,7 +517,7 @@ def _misses(head: AutoOutcome, base: AutoOutcome) -> list[str]:
 def test_cells_cover_every_kind_path_mode_setting_and_variant():
     """The cells open every kind of ask the code has, on every harness path, in every mode, under every setting,
     with every variant."""
-    assert {SPECS[cell.opener].kind for cell in CELLS} == set(get_args(AskKind)) - INBOX_LESS_KINDS
+    assert {SPECS[cell.opener].kind for cell in CELLS} == set(get_args(AskKind)) - INBOX_LESS_KINDS - AUTO_LESS_KINDS
     assert {cell.asker for cell in CELLS} - {None} == set(ASKER_PATHS)
     assert {harness for harness, _ in HARNESS_OF.values()} == set(get_args(Harness))
     assert {cell.next_path for cell in CELLS} - {None} == set(START_PATHS)
@@ -769,5 +774,35 @@ async def test_auto_never_answers_a_reopen_go(api, bench_parts: BenchParts):
     with read_transaction(db_uri=bench.db_uri) as db:
         row = db.get(AskRow, ask_id)
         assert (row.state, row.go_by, row.go_recorded_at) == ("open", None, None)
+        assert auto_answer(session=db, row=row) is None
+    assert auto_log(bench, agent.item_id) == []
+
+
+async def test_auto_never_answers_a_kept_card(api, bench_parts: BenchParts):
+    """A kept card on a work item in Auto waits on the user too. The snapshot serves it with no Auto answer, and a
+    Dismiss marked ``by_auto`` is refused before anything is written: the card stays open, and the work item's Auto
+    decision log holds no line."""
+    async with api as client:
+        bench = Bench(web=client, db_uri=bench_parts.home.db_uri, project_id=bench_parts.project_id,
+                      folder=bench_parts.folder / "transcripts")
+        agent = plant(bench, kind="feature", flow_agent="build", asker="claude_mindshub")
+        set_mode(bench, agent.item_id, "auto")
+        opened = get_ask_broker(db_uri=bench.db_uri).open(
+            ask=kept_card(original_id="cut-plan", session_id=agent.session_id, work_item_id=agent.item_id),
+            user_id=OWNER, project_id=bench.project_id, source="sidecar",
+        )
+        assert opened is not None
+
+        (served,) = [ask for ask in read_factory_state(db_uri=bench.db_uri, owner_user_id=OWNER).open_asks
+                     if ask.ask_id == opened.ask_id]
+        assert served.auto is None
+
+        sent = await client.post(f"/api/v1/factory/asks/{opened.ask_id}/answer", headers=START,
+                                 json={"decision": "dismiss", "by_auto": True})
+        assert (sent.status_code, sent.json()) == (422, {"detail": "Invalid answer for this ask"})
+
+    with read_transaction(db_uri=bench.db_uri) as db:
+        row = db.get(AskRow, opened.ask_id)
+        assert (row.state, row.decision) == ("open", None)
         assert auto_answer(session=db, row=row) is None
     assert auto_log(bench, agent.item_id) == []

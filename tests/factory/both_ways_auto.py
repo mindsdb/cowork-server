@@ -1415,7 +1415,8 @@ async def _coordinator_card(bench: Bench, cell: AutoCell) -> Opened:
     seq = _launch(bench, item_id=None, session_id=session_id, asker="claude_mindshub", flow_agent="coordinator")
     with write_transaction(db_uri=bench.db_uri) as db:
         launch = db.exec(select(FactoryEventRow).where(FactoryEventRow.seq == seq)).one()
-        ask_id = coordinator_lifecycle._open_card(db, launch, cell.opener, datetime.now(UTC)).ask_id
+        reason = "four_hours" if cell.opener == "coordinator_replace" else None
+        ask_id = coordinator_lifecycle._open_card(db, launch, cell.opener, datetime.now(UTC), reason).ask_id
 
     def answer(row: AskRow, by_auto: bool) -> Send:
         return Send(FACTORY_COORDINATOR_LIFECYCLE_PATH, _marked({

@@ -65,13 +65,16 @@ InterventionActor = Literal["user", "coordinator", "auto"]
 
 #: Which intervention an answered ask writes. A next-agent answer is a start,
 #: recorded in the next agent's ``launch``, or a Not now, which starts nothing,
-#: so it writes none, and neither does any other kind this map leaves out.
+#: so it writes none, and neither does any other kind this map leaves out. A
+#: kept card's Ask again or Answer reaches its agent as a line, and its Dismiss
+#: reaches no agent, so only the first two count.
 ASK_INTERVENTIONS: dict[AskKind, InterventionKind] = {
     "permission": "approval",
     "question": "answer",
     "plan_review": "answer",
     "sign_off": "answer",
     "rule_proposal": "answer",
+    "kept_ask": "answer",
 }
 
 #: The kinds this module reads. Every other kind skips the record write.
@@ -586,6 +589,8 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
             # A completion observes the tool, not who approved it. User-configured
             # Claude hooks can answer the same native prompt as a person.
             if ask is not None and ask.hook_match is not None and event.data.answered_in == "tab":
+                kind = None
+            if ask is not None and ask.kind == "kept_ask" and event.data.decision == "dismiss":
                 kind = None
             if kind is not None:
                 _add_intervention(

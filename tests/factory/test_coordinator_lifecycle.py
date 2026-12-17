@@ -6,19 +6,31 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import event
 
+from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory import events as ev
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import ask_from_row
+from cowork.factory.claude_hook_adapter import store_hook_with_permissions
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT,
 )
-from cowork.factory.coordinator_lifecycle import INTERVAL, CoordinatorChanged, _due, check_thresholds, propose_replacement
+from cowork.factory.coordinator_lifecycle import (
+    INTERVAL, CoordinatorChanged, _due, _open_card, check_thresholds, current_launch, propose_replacement,
+)
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
+from cowork.factory.hook_inputs import HOOK_INPUT
+from cowork.factory.hooks import ReceivedHook
+from cowork.factory.models import AskRow
 from cowork.factory.records_delete import delete_all_records
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_coordinator import _start
-from tests.factory.test_hosted_tab_relaunch import Agent, hook_scope, spawned, worked, stop_now
-from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, START_HEADERS, _client, check, store  # noqa: F401
+from tests.factory.test_hosted_tab_relaunch import Agent, hook_scope, relaunch, spawned, state_of, worked, stop_now
+from tests.factory.test_launch_go import (  # noqa: F401
+    BEARER, DESKTOP, HARNESS_VERSION, OWNER, START_HEADERS, _client, check, store,
+)
 from tests.factory.test_session_resume import write_note
 
 
@@ -27,11 +39,12 @@ def signed_in(monkeypatch):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
 
 
-async def coordinator(client, store, at, *, wait_for_prompt=True):
+async def coordinator(client, store, at, *, wait_for_prompt=True, harness_version=HARNESS_VERSION):
     opened = await client.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS, json=_start(store.project_id))
     assert opened.status_code == 201, opened.text
     session_id = str(uuid4())
-    answer = await check(client, session_id=session_id, ask_id=opened.json()["proposal_ask_id"])
+    answer = await check(client, session_id=session_id, ask_id=opened.json()["proposal_ask_id"],
+                         harness_version=harness_version)
     assert answer.status_code == 200, answer.text
     agent = Agent(session_id, answer.json()["launch_seq"], str(uuid4()))
     await spawned(client=client, agent=agent)
@@ -88,6 +101,57 @@ async def test_first_start_clock_cancel_and_compaction(store):
         assert read_factory_state(db_uri=store.db_uri, owner_user_id="somebody-else").open_asks == []
 
 
+def _lifecycle_cards(store) -> list[tuple[str, str | None]]:
+    """Each open lifecycle card's kind and the reason its proposal gives for the offer, as the state route answers."""
+    return [(ask.kind, ask.model_dump(mode="json")["proposal"]["replace_reason"] if ask.proposal else None)
+            for ask in read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
+            if ask.kind in ("coordinator_replace", "coordinator_restart")]
+
+
+@pytest.mark.parametrize("reason", ["four_hours", "compacted", "second_start", "proposed"])
+async def test_a_replace_card_says_why_it_was_offered_and_keeps_its_first_reason(store, reason):
+    async with _client() as client:
+        now = datetime.now(UTC)
+        agent = await coordinator(client, store, now - INTERVAL)
+        if reason == "four_hours":
+            check_thresholds(db_uri=store.db_uri, now=now)
+        elif reason == "compacted":
+            append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
+                                                                 data=ev.CompactedData(trigger="auto")))
+        elif reason == "second_start":
+            second = await client.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS, json=_start(store.project_id))
+            assert second.status_code == 409, second.text
+        else:
+            propose_replacement(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id)
+        assert _lifecycle_cards(store) == [("coordinator_replace", reason)]
+        # Every later signal finds the open card and leaves its reason as it was.
+        check_thresholds(db_uri=store.db_uri, now=now)
+        append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
+                                                             data=ev.CompactedData(trigger="manual")))
+        propose_replacement(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id)
+        assert _lifecycle_cards(store) == [("coordinator_replace", reason)]
+
+
+async def test_a_restart_card_gives_no_replace_reason(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        write_note(store=store, agent=agent, text="Resume here", coordinator=True)
+        await stop_now(client=client, agent=agent)
+        assert _lifecycle_cards(store) == [("coordinator_restart", None)]
+
+
+async def test_a_proposal_that_replaces_nothing_keeps_its_shape(store):
+    """Only a Replace card says why it was offered, so the coordinator's start card stores and answers no
+    ``replace_reason`` key."""
+    async with _client() as client:
+        opened = await client.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS, json=_start(store.project_id))
+        assert opened.status_code == 201, opened.text
+        with read_transaction(db_uri=store.db_uri) as db:
+            start = db.get(AskRow, opened.json()["proposal_ask_id"])
+        assert "replace_reason" not in start.proposal
+        assert "replace_reason" not in ask_from_row(row=start).model_dump(mode="json")["proposal"]
+
+
 async def test_replace_on_idle_requests_fresh_note_once(store):
     async with _client() as client:
         agent = await coordinator(client, store, datetime.now(UTC))
@@ -127,6 +191,75 @@ async def test_replace_on_idle_requests_fresh_note_once(store):
         ))
         assert await card(client, store) is None
         assert (await answer(client, store, opened, "replace")).status_code == 409
+
+
+class _CoordinatorHooks:
+    """The coordinator's tab on Claude Code 2.1.337, whose hooks reach the hook adapter and its permission asks."""
+
+    def __init__(self, store, agent) -> None:
+        self.store = store
+        self.agent = agent
+        self.permissions = ClaudePermissions(store.db_uri)
+        self.capability = CapabilityRecord(purpose="hooks", session_id=agent.session_id, scope=SessionScope(
+            db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=None, harness="claude_code",
+            flow_agent="coordinator", launch_mode="own_login", launch_seq=agent.launch_seq,
+        ))
+
+    def send(self, kind: str, **fields) -> HookWait | None:
+        _, wait = store_hook_with_permissions(ReceivedHook(
+            capability=self.capability, received_at=datetime.now(UTC), payload=HOOK_INPUT.validate_python(
+                {"session_id": self.agent.conversation, "hook_event_name": kind, "cwd": "/work/wt", **fields},
+            ),
+        ), permissions=self.permissions)
+        return wait
+
+    def allowed(self, *, prompt_id: str, command: str) -> None:
+        """A Bash prompt the Inbox allows: the held hook gets the allow, and the tool runs."""
+        wait = self.send("PermissionRequest", prompt_id=prompt_id, tool_name="Bash", tool_input={"command": command})
+        assert wait is not None
+        ask, = [ask for ask in read_factory_state(db_uri=self.store.db_uri, owner_user_id=OWNER).open_asks
+                if ask.kind == "permission"]
+        assert (ask.work_item_id, ask.session_id, ask.grant.command, ask.answerable_in) == (
+            None, self.agent.session_id, command, ["inbox", "tab"],
+        )
+        get_ask_broker(db_uri=self.store.db_uri).answer(ask_id=ask.ask_id, body={"decision": "allow_once"})
+        decided = wait.response.result(timeout=1)
+        assert decided is not None and decided.body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+        self.send("PostToolUse", prompt_id=prompt_id, tool_name="Bash", tool_use_id=f"tool-{prompt_id}",
+                  tool_input={"command": command}, tool_response={"stdout": ""})
+
+
+async def test_the_coordinators_permission_before_and_during_an_accepted_replace_is_answered_in_the_inbox(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC), harness_version="2.1.337")
+        hooks = _CoordinatorHooks(store, agent)
+        hooks.send("UserPromptSubmit", prompt="Check the build", prompt_id="p2")
+        append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
+                                                             data=ev.CompactedData(trigger="auto")))
+        offered = await card(client, store)
+        assert (offered["kind"], offered["stage"]) == ("coordinator_replace", "offer")
+        hooks.allowed(prompt_id="p2", command="make test")
+        hooks.send("Stop", prompt_id="p2", last_assistant_message="Built")
+        selected = await answer(client, store, offered, "replace")
+        assert selected.status_code == 200, selected.text
+        command, = selected.json()["commands"]
+        for outcome in ("authorized", "dispatched"):
+            receipt = await client.post(STOP_OBSERVATION_PATH, headers=DESKTOP, json={
+                "session_id": agent.session_id, "attempt_id": command["attempt_id"], "outcome": outcome,
+                "at": datetime.now(UTC).isoformat(),
+            })
+            assert receipt.status_code == 204, receipt.text
+        hooks.send("UserPromptSubmit", prompt=WRAP_UP_TEXT, prompt_id="p3")
+        assert (await card(client, store))["stage"] == "writing"
+        # The wrap-up asks to run a command before it writes its note.
+        hooks.allowed(prompt_id="p3", command="git status")
+        assert (await card(client, store))["stage"] == "writing"
+        write_note(store=store, agent=agent, text="Hand off the build", coordinator=True)
+        hooks.send("Stop", prompt_id="p3", last_assistant_message="Wrote the note")
+        ready = await card(client, store)
+        assert (ready["ask_id"], ready["stage"], ready["note"]["markdown"]) == (
+            offered["ask_id"], "review", "Hand off the build",
+        )
 
 
 async def test_change_of_conversation_abandons_accepted_replacement(store):
@@ -232,6 +365,98 @@ async def test_stop_with_note_shows_restart_until_same_session_works(store):
         assert await card(client, store) is None
         check_thresholds(db_uri=store.db_uri, now=first + INTERVAL)
         assert (await card(client, store))["kind"] == "coordinator_replace"
+
+
+def _closed(store, ask_id: str) -> tuple[str, str | None, str | None, datetime | None]:
+    with read_transaction(db_uri=store.db_uri) as db:
+        row = db.get(AskRow, ask_id)
+    return row.state, row.decision, row.answered_in, row.closed_at
+
+
+async def test_leave_it_stopped_closes_the_restart_card_until_the_next_stop(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        write_note(store=store, agent=agent, text="Resume here", coordinator=True)
+        await stop_now(client=client, agent=agent)
+        offered = await card(client, store)
+        assert offered["kind"] == "coordinator_restart"
+        assert (await answer(client, store, offered, "cancel", headers=BEARER)).status_code == 403
+        left = await answer(client, store, offered, "cancel")
+        assert left.status_code == 200, left.text
+        assert (left.json()["commands"], left.json()["pending"]) == ([], False)
+        closed = _closed(store, offered["ask_id"])
+        assert closed[:3] == ("answered", "cancel", "inbox")
+        # A second click finds the card closed as it asked, and changes nothing.
+        assert (await answer(client, store, offered, "cancel")).status_code == 200
+        assert _closed(store, offered["ask_id"]) == closed
+        # The periodic check, a later event of the same stop and a stale Start find the same stop, so none offers
+        # Restart again.
+        assert list(_due_now(store)) == []
+        check_thresholds(db_uri=store.db_uri)
+        write_note(store=store, agent=agent, text="A later note", coordinator=True)
+        stale = await client.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS, json=_start(store.project_id))
+        assert stale.status_code == 409, stale.text
+        assert await card(client, store) is None
+        assert _lifecycle_cards(store) == []
+        # The person types in its terminal, and a later Stop offers Restart again.
+        scope = hook_scope(store=store, agent=agent)
+        append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+            **scope, data=ev.TurnStartedData(turn_index=2, opened_by="user"),
+        ))
+        append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
+        await stop_now(client=client, agent=agent)
+        again = await card(client, store)
+        assert (again["kind"], again["note"]["markdown"]) == ("coordinator_restart", "A later note")
+        assert again["ask_id"] != offered["ask_id"]
+
+
+def _due_now(store):
+    with read_transaction(db_uri=store.db_uri) as db:
+        return list(_due(db, datetime.now(UTC)))
+
+
+async def test_the_start_box_resumes_a_coordinator_left_stopped(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        write_note(store=store, agent=agent, text="Resume here", coordinator=True)
+        await stop_now(client=client, agent=agent)
+        assert (await answer(client, store, await card(client, store), "cancel")).status_code == 200
+        # The Start box resumes a Stopped coordinator on its own conversation, with no card.
+        resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
+        assert resumed.status_code == 200, resumed.text
+    assert state_of(store=store, session_id=agent.session_id) == "starting"
+
+
+async def test_leave_it_stopped_never_holds_back_the_four_hour_replace(store):
+    """Leave it stopped closes only the Restart card. Once the coordinator runs again past its four hours, the
+    periodic check offers Replace, since only Keep this one on a Replace card holds that offer to the next mark."""
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC) - INTERVAL)
+        write_note(store=store, agent=agent, text="Resume here", coordinator=True)
+        await stop_now(client=client, agent=agent)
+        assert (await answer(client, store, await card(client, store), "cancel")).status_code == 200
+        scope = hook_scope(store=store, agent=agent)
+        append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+            **scope, data=ev.TurnStartedData(turn_index=2, opened_by="user"),
+        ))
+        check_thresholds(db_uri=store.db_uri)
+        assert _lifecycle_cards(store) == [("coordinator_replace", "four_hours")]
+
+
+async def test_leave_it_stopped_answers_only_a_stopped_coordinators_card(store):
+    """A Restart card answers one stop. Once its coordinator runs again, Leave it stopped on it is refused, as
+    Restart is, and the card stays as it was."""
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        with write_transaction(db_uri=store.db_uri) as db:
+            launch = current_launch(session=db, owner=OWNER, project_id=store.project_id)
+            ask_id = _open_card(db, launch, "coordinator_restart", datetime.now(UTC), None).ask_id
+        running = {"ask_id": ask_id, "session_id": agent.session_id}
+        refused = await answer(client, store, running, "cancel")
+        assert (refused.status_code, refused.json()) == (409, {"detail": "coordinator_changed"})
+        assert _closed(store, ask_id)[:2] == ("open", None)
+        # Replace never answers a Restart card.
+        assert (await answer(client, store, running, "replace")).status_code == 409
 
 
 async def test_replace_from_a_stale_start_waits_for_the_first_prompt(store):

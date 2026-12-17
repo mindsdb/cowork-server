@@ -8,9 +8,12 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from sqlmodel import select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.project_models import RepositoryResource
+from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_records import Ask, AskQuestion, OpenAsk
 from cowork.factory.codex_hook_adapter import store_hook
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.contract import GO_CHECK_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, SESSION_END_PATH
@@ -688,6 +691,11 @@ def approved_plan_seq(writer: HostedWriter) -> int | None:
         return db.get(FactoryHostedTab, writer.session_id).approved_plan_seq
 
 
+def kept_cards_of(writer: HostedWriter) -> list[AskRow]:
+    with read_transaction(db_uri=writer.db_uri) as db:
+        return list(db.exec(select(AskRow).where(AskRow.session_id == writer.session_id, AskRow.kind == "kept_ask")))
+
+
 def withdrawal_reasons(writer: HostedWriter, plan: AskRow) -> list[str]:
     return [event.data["reason"] for event in events_after(db_uri=writer.db_uri, after=0)
             if event.kind == "ask.withdrawn" and event.data.get("ask_id") == plan.ask_id]
@@ -705,11 +713,17 @@ async def test_a_hosted_writers_restore_takes_the_write_setting_only_after_its_p
         # work_item_get reads it withdrawn, which step_done's description answers with the same report again.
         assert (await approve_plan(client, pending)).status_code == 409
         assert withdrawal_reasons(writer, pending) == ["Agent relaunched"]
+        # The restore followed no exit receipt, so the plan it cut off comes back in the Inbox as a kept card.
+        kept = kept_cards_of(writer)
+        assert [(card.state, card.kept_from, card.kept["cut"]) for card in kept] == [("open", pending.ask_id, "restart")]
         decisions = read_gate_decisions(db_uri=writer.db_uri, item=item_of(factory_home, writer.item_id),
                                         session_id=writer.session_id)
         assert (decisions["plan_review"]["gate_ask_id"], decisions["plan_review"]["state"]) == (pending.ask_id, "withdrawn")
         current = report_plan(writer)
         assert current.opened_seq > pending.opened_seq
+        # The agent's new plan closes the kept copy of its old one.
+        (card,) = kept_cards_of(writer)
+        assert (card.state, withdrawal_reasons(writer, card)) == ("withdrawn", ["Superseded by a newer request"])
         assert (await approve_plan(client, current)).status_code == 200
         assert approved_plan_seq(writer) == current.opened_seq
         await codex_exits(client, writer.session_id, writer.seq, exit_code=1)
@@ -989,13 +1003,12 @@ async def test_a_codex_builds_submitted_sign_off_outlives_a_restore(
         assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
 
 
-@pytest.mark.parametrize("exit_code", [0, 1, None])
-async def test_a_codex_builds_submitted_sign_off_outlives_a_trust_step_in_place_of_its_restore(
-    api, body, factory_home, tmp_path, add_work_item_project_resources, exit_code,
-):
-    """Build waits at its sign-off when Cowork quits, and Codex doesn't trust Cowork's hooks, so desktop main runs
-    Codex's trust step in place of the restore's ``codex resume``. That process runs no agent, so its own exit keeps
-    the sign-off the restore kept, and Start again resumes Build with the sign-off still open."""
+async def build_in_a_trust_step_in_place_of_its_restore(
+    client, body, home, tmp_path, add_work_item_project_resources,
+) -> tuple[str, str, int, OpenAsk]:
+    """A Codex tab Build that waits at its submitted sign-off when Cowork quits. Codex doesn't trust Cowork's hooks,
+    so desktop main runs Codex's trust step in place of the restore's ``codex resume``. It returns the work item's
+    id, Build's session id, the trust step's launch seq and the sign-off."""
     from tests.factory.test_handoff_answers import _submit_draft
 
     checkout = make_repository(tmp_path, "parser")
@@ -1003,29 +1016,40 @@ async def test_a_codex_builds_submitted_sign_off_outlives_a_trust_step_in_place_
         id="parser", name="parser", source_url="https://github.com/example/parser",
         local_path=str(checkout), default_branch="staging",
     ))
+    item_id, _ = await _start_item(client, body, "feature")
+    await _gate(client, item_id)
+    card = _only_card(home)
+    assert (await _branch_start(client, card, pick=CODEX)).status_code == 200, card.ask_id
+    build, seq = await codex_go(client, card.ask_id)
+    prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+        "work_item_id": item_id, "flow_agent": "build", "ask_id": card.ask_id, "opened_seq": card.opened_seq,
+        "session_id": build, "expected_holder_session_id": None, "env": {},
+    })
+    assert prepared.status_code == 200, prepared.text
+    folder = prepared.json()["worktrees"][0]
+    spawn = {"cwd": folder["path"], "worktree": folder["worktree_id"], "harness_session_id": CODEX_CONVERSATION}
+    await codex_registers(client, build, seq, **spawn)
+    sign_off = _submit_draft(db_uri=home.db_uri, item=item_of(home, item_id), sid=build,
+                             draft="Built the parser change; tests pass.")
+    posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=build), headers=seq_headers(seq=seq),
+                               json={"quitting": True, "exit_code": None, "pid": PID})
+    assert posted.status_code == 204, posted.text
+    restored = await relaunch(client=client, session_id=build, intent="restore", seq=seq)
+    assert restored.status_code == 200, restored.text
+    seq = restored.json()["launch_seq"]
+    await codex_registers(client, build, seq, **spawn, trust_step=True)
+    return item_id, build, seq, sign_off
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, None])
+async def test_a_codex_builds_submitted_sign_off_outlives_a_trust_step_in_place_of_its_restore(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, exit_code,
+):
+    """The trust step that desktop main runs in place of Build's restore runs no agent, so its own exit keeps the
+    sign-off the restore kept, and Start again resumes Build with the sign-off still open."""
     async with api as client:
-        item_id, _ = await _start_item(client, body, "feature")
-        await _gate(client, item_id)
-        card = _only_card(factory_home)
-        assert (await _branch_start(client, card, pick=CODEX)).status_code == 200, card.ask_id
-        build, seq = await codex_go(client, card.ask_id)
-        prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
-            "work_item_id": item_id, "flow_agent": "build", "ask_id": card.ask_id, "opened_seq": card.opened_seq,
-            "session_id": build, "expected_holder_session_id": None, "env": {},
-        })
-        assert prepared.status_code == 200, prepared.text
-        folder = prepared.json()["worktrees"][0]
-        spawn = {"cwd": folder["path"], "worktree": folder["worktree_id"], "harness_session_id": CODEX_CONVERSATION}
-        await codex_registers(client, build, seq, **spawn)
-        sign_off = _submit_draft(db_uri=factory_home.db_uri, item=item_of(factory_home, item_id), sid=build,
-                                 draft="Built the parser change; tests pass.")
-        posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=build), headers=seq_headers(seq=seq),
-                                   json={"quitting": True, "exit_code": None, "pid": PID})
-        assert posted.status_code == 204, posted.text
-        restored = await relaunch(client=client, session_id=build, intent="restore", seq=seq)
-        assert restored.status_code == 200, restored.text
-        seq = restored.json()["launch_seq"]
-        await codex_registers(client, build, seq, **spawn, trust_step=True)
+        _, build, seq, sign_off = await build_in_a_trust_step_in_place_of_its_restore(
+            client, body, factory_home, tmp_path, add_work_item_project_resources)
         await codex_exits(client, build, seq, exit_code=exit_code)
         assert _row(factory_home, sign_off.ask_id).state == "open"
         resumed = await relaunch(client=client, session_id=build, intent="resume", seq=seq)
@@ -1033,3 +1057,28 @@ async def test_a_codex_builds_submitted_sign_off_outlives_a_trust_step_in_place_
         assert (resumed.json()["trust_step"], resumed.json()["harness_session_id"]) == (False, CODEX_CONVERSATION)
         assert _only_card(factory_home).ask_id == sign_off.ask_id
         assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
+
+
+async def test_a_quit_of_a_trust_step_keeps_a_codex_builds_submitted_sign_off_beside_a_page_question(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    """A Library page's question outlives relaunches, so the quit of the trust step in place of Build's restore
+    interrupts the agent. That process ran no agent, so the quit keeps the sign-off, as the trust step's own exit
+    does."""
+    async with api as client:
+        item_id, build, seq, sign_off = await build_in_a_trust_step_in_place_of_its_restore(
+            client, body, factory_home, tmp_path, add_work_item_project_resources)
+        page_question = get_ask_broker(db_uri=factory_home.db_uri).open(
+            ask=Ask(ask_id="pq_findings", kind="question", session_id=build, work_item_id=item_id, harness=None,
+                    summary="Which parser?", questions=[AskQuestion(text="Which parser?")], answerable_in=["inbox"],
+                    page_id="pg_findings", item_key="q1", line=3),
+            user_id=OWNER, project_id=item_of(factory_home, item_id).project_id, source="sidecar",
+        )
+        assert page_question is not None
+        posted = await client.post(HOSTED_TAB_EXIT_PATH.format(session_id=build), headers=seq_headers(seq=seq),
+                                   json={"quitting": True, "exit_code": None, "pid": PID})
+        assert posted.status_code == 204, posted.text
+    assert [event.kind for event in events_after(db_uri=factory_home.db_uri, after=0)
+            if event.session_id == build and event.seq > seq][-1:] == ["interrupted"]
+    assert (_row(factory_home, page_question.ask_id).state, _row(factory_home, sign_off.ask_id).state) == (
+        "open", "open")

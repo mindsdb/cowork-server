@@ -98,6 +98,9 @@ from cowork.factory.launches import (
     reinstall_mcp_shim_if_missing, relaunch_plugin_skills, skill_refusal_headers, unique_launch_name,
 )
 from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
+from cowork.factory.kept_asks import (
+    keep_relaunch_closes_in_transaction, keep_withdrawn_in_transaction, kept_on_quit, relaunch_keeps,
+)
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow,
 )
@@ -423,6 +426,9 @@ def restorable_tabs(*, db_uri: str, owner: str, include_stopped: bool = False) -
                 conversation_empty=empty, inspect_only=inspect_only, cwd=tab.cwd, worktree=tab.worktree,
                 claude_config_dir=tab.claude_config_dir if launch.harness == "claude_code" and tab.launch_seq == launch.seq else None,
                 harness_session_id=tab.harness_session_id, harness=launch.harness,
+                kept_on_quit=kept_on_quit(open_asks=db.exec(select(AskRow).where(
+                    AskRow.user_id == owner, AskRow.session_id == tab.tab_id, AskRow.state == "open",
+                )).all()),
             ))
     return RestorableTabs(tabs=listed)
 
@@ -599,6 +605,7 @@ def _relaunch_in_transaction(
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step, reopen_send_id=reopen_send_id,
+            first_run_setup=request.first_run_setup and not codex,
             replaces=started.replaces if go is not None and go.go_used_at is None else None,
         ),
     )
@@ -606,6 +613,12 @@ def _relaunch_in_transaction(
     if closed_followup:
         retain_followup_skills(session=session, launch=launched.row)
     withdrawn = withdraw_for_session_event(session=session, event=event)
+    if relaunch_keeps(intent=request.intent, previous=launch, receipt=newest.receipt):
+        # What a crash or a quit cut off stays in the Inbox as kept cards: what this relaunch withdraws, and what
+        # the previous launch's process and Cowork's next start closed.
+        keep_withdrawn_in_transaction(session=session, ask_ids=withdrawn, cut="restart",
+                                      reason=RELAUNCH_WITHDRAW_REASON)
+        keep_relaunch_closes_in_transaction(session=session, previous=launch, relaunch_seq=launched.row.seq)
     withdrawn += _withdraw_ended_recovery(session=session, launch=launch)
     created_page_ids: list[str] = []
     if started.flow_agent == "coordinator" and launch.work_item_id is None:
@@ -762,6 +775,7 @@ def reopen(
             request=RelaunchRequest(
                 intent="reopen", harness_version=request.harness_version, telemetry=request.telemetry,
                 shell_effort_override=request.shell_effort_override, skill_paging=skill_paging,
+                first_run_setup=request.first_run_setup,
             ),
             reopen_send_id=request.send_id, started=started,
         )

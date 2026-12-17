@@ -19,9 +19,10 @@ from starlette.responses import JSONResponse
 
 from cowork.capability_tokens import SessionScope
 from cowork.factory.ask_answers import AskError, QuestionAnswer, WindowAnswer, prepare_opening
-from cowork.factory.ask_broker import COWORK_RESTARTED, AskHold, HoldLost, get_ask_broker
+from cowork.factory.ask_broker import AGENT_DISCONNECTED, COWORK_RESTARTED, AskHold, HoldLost, get_ask_broker
 from cowork.factory.ask_records import Ask, AskOption, AskQuestion
 from cowork.factory.contract import ASK_USER_TIMEOUT_SECONDS
+from cowork.factory.kept_asks import kept_card_opened
 from cowork.factory.mcp_bridge import CONNECT_SECONDS, MAX_MESSAGE_BYTES
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.write_path import read_transaction, writer_lock
@@ -78,6 +79,15 @@ class RecentCancellations:
 
 class QuestionError(Exception):
     """A public MCP tool refusal."""
+
+
+#: What an ``ask_user`` call whose question waited its ten minutes returns, once the deadline kept the question as a
+#: card in the user's Inbox (``cowork.factory.kept_asks``). The user's answer from that card reaches the agent later
+#: as a line Cowork types.
+ASK_USER_TIMEOUT_TEXT = (
+    "no_answer: the user didn't answer within ten minutes. The question stays in the user's Inbox, and the user's"
+    " answer may come later as a message from Cowork. Don't ask the same question again."
+)
 
 
 class QuestionInput(BaseModel):
@@ -233,7 +243,7 @@ class QuestionCalls:
             hold = self._live.get(retry_ask_id(call_id=call_id)) or self._live.get(call_id)
             if hold is not None:
                 if disconnected:
-                    self.broker.withdraw(ask_id=hold.wait.ask_id, reason="Agent disconnected")
+                    self.broker.withdraw(ask_id=hold.wait.ask_id, reason=AGENT_DISCONNECTED)
                 else:
                     self.broker.answered_in_tab(ask_id=hold.wait.ask_id, source="mcp")
             else:
@@ -299,6 +309,14 @@ class QuestionCalls:
             self._live[ask_id] = hold
             return hold.wait
 
+    def _kept_at_deadline(self, *, ask_id: str) -> bool:
+        """Whether the deadline expired the call's question and kept it as a card in the user's Inbox. Either clock
+        may fire first: the call's own timer, or a snapshot's ``settle_deadlines`` on the wall clock."""
+        with read_transaction(db_uri=self.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            expired = row is not None and row.state == "expired"
+        return expired and kept_card_opened(db_uri=self.db_uri, original_ask_id=ask_id)
+
     async def ask(self, *, session_id: str, scope: SessionScope, request: QuestionRequest, args: QuestionInput) -> dict:
         if scope.work_item_id is None and scope.flow_agent != "coordinator":
             raise QuestionError("not_your_work_item")
@@ -313,6 +331,10 @@ class QuestionCalls:
             await asyncio.to_thread(self.broker.settle_deadlines, ask_ids=[hold.ask_id], now=hold.expires_at)
             answer = await result
         if answer is None:
+            # A quit or a restart that kept the question returns plain no_answer: only the deadline's card tells the
+            # agent that its question waits in the Inbox.
+            if await asyncio.to_thread(self._kept_at_deadline, ask_id=hold.ask_id):
+                raise QuestionError(ASK_USER_TIMEOUT_TEXT)
             raise QuestionError("no_answer")
         request.receipt = hold.receipt
         return {"answer": answer.text, "answered_in": answer.answered_in}

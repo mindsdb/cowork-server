@@ -13,12 +13,13 @@ from cowork import app_secret
 from cowork.capability_tokens import SessionScope
 from cowork.factory import mcp_questions
 from cowork.factory.ask_answers import AskError
-from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.mcp_bridge import QUESTION_DELIVERED, QUESTION_RECEIPT_HEADER, QUESTION_RECEIPTS_SUPPORTED
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.event_stream import events_after
+from cowork.factory.kept_asks import keep_withdrawn_in_transaction
 from cowork.factory.models import AskRow
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
@@ -160,11 +161,49 @@ async def test_expiry_closes_the_hosted_call_even_without_a_snapshot(caller, mon
     scope, _, client = caller
     token = mcp_fixture.agent_token(scope, "tab", harness="codex_tab")
     monkeypatch.setattr(mcp_questions, "ASK_USER_TIMEOUT_SECONDS", 0.03)
+    # The question stays in the Inbox as a kept card, and the agent reads that it should not ask it again.
+    assert await asyncio.wait_for(call(client, token), timeout=2) == mcp_questions.ASK_USER_TIMEOUT_TEXT
+    row, kept = rows(scope)
+    assert (row.state, row.expiry_effect, row.answer_chars) == ("expired", "no_answer", None)
+    assert (kept.kind, kept.state, kept.kept_from, kept.kept["cut"]) == ("kept_ask", "open", row.ask_id, "timeout")
+    # The agent asked through the tool, so the card's answer can reach it as a line.
+    assert kept.kept["actions"] == ["answer", "ask_again", "dismiss"]
+    events = [e for e in events_after(db_uri=scope.db_uri, after=0) if e.kind.startswith("ask.")]
+    assert [event.kind for event in events] == ["ask.opened", "ask.expired", "ask.opened"]
+
+
+async def test_a_snapshot_that_expires_the_question_first_still_says_it_stays_in_the_inbox(caller):
+    """A window's snapshot expires the question on the wall clock before the call's own timer fires, as after the
+    machine slept. The deadline kept the question as a card all the same, so the agent reads the timeout text."""
+    scope, _, client = caller
+    token = mcp_fixture.agent_token(scope, "claude", harness="claude_code")
+    waiting = asyncio.create_task(call(client, token))
+    question, = await wait_for_open(scope)
+    await asyncio.to_thread(get_ask_broker(db_uri=scope.db_uri).settle_deadlines, ask_ids=[question.ask_id],
+                            now=datetime.now(UTC) + timedelta(minutes=11))
+    assert await asyncio.wait_for(waiting, timeout=2) == mcp_questions.ASK_USER_TIMEOUT_TEXT
+    row, kept = rows(scope)
+    assert (row.state, kept.kept_from, kept.kept["cut"]) == ("expired", row.ask_id, "timeout")
+
+
+async def test_an_engine_agents_expired_question_keeps_no_card_and_returns_plain_no_answer(caller, monkeypatch):
+    scope, _, client = caller
+    token = mcp_fixture.agent_token(scope, "engine", harness="codex_engine")
+    monkeypatch.setattr(mcp_questions, "ASK_USER_TIMEOUT_SECONDS", 0.03)
     assert await asyncio.wait_for(call(client, token), timeout=2) == "no_answer"
     row, = rows(scope)
-    assert (row.state, row.expiry_effect, row.answer_chars) == ("expired", "no_answer", None)
-    events = [e for e in events_after(db_uri=scope.db_uri, after=0) if e.kind.startswith("ask.")]
-    assert [event.kind for event in events] == ["ask.opened", "ask.expired"]
+    assert row.state == "expired"
+
+
+async def test_a_cancelled_call_returns_plain_no_answer_and_keeps_no_card(caller):
+    scope, _, client = caller
+    token = mcp_fixture.agent_token(scope, "claude", harness="claude_code")
+    waiting = asyncio.create_task(call(client, token))
+    await wait_for_open(scope)
+    await cancel(client, token)
+    assert await waiting == "no_answer"
+    row, = rows(scope)
+    assert row.state != "open"
 
 
 @pytest.mark.parametrize(("budget", "remaining"), [(0.25, 0.075), (3, 1.95), (600, 598.95)])
@@ -326,3 +365,18 @@ async def test_older_bridges_keep_their_tools_without_opening_an_unconfirmable_q
     request.update(method="tools/call", params={"name": "ask_user", "arguments": QUESTION})
     result = (await client.post(MCP_PATH, headers=headers, json=request)).json()
     assert result["error"]["code"] == -32602 and not rows(scope)
+
+
+async def test_a_call_a_quit_cut_off_returns_plain_no_answer_though_its_question_is_kept(caller):
+    """Only the ten-minute limit tells the agent that its question stays in the Inbox: a call that a quit or a
+    restart ended returns before its card's line can reach the agent."""
+    scope, _, client = caller
+    token = mcp_fixture.agent_token(scope, "claude", harness="claude_code")
+    waiting = asyncio.create_task(call(client, token))
+    question, = await wait_for_open(scope)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        row = db.get(AskRow, question.ask_id)
+        finish_in_transaction(session=db, row=row, state="withdrawn", source="sidecar", reason="Agent interrupted")
+        assert keep_withdrawn_in_transaction(session=db, ask_ids=[row.ask_id], cut="quit", reason="Agent interrupted")
+    get_ask_broker(db_uri=scope.db_uri).release_closed(ask_ids=[question.ask_id])
+    assert await waiting == "no_answer"

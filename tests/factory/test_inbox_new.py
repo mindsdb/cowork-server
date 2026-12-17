@@ -249,6 +249,12 @@ def test_the_start_boxs_own_proposal_marks_nothing(store):
 
 @pytest.mark.parametrize(("event", "line"), [
     (lambda s: ev.SessionTrustPending(**s.scope(), source="sidecar"), ("trust_pending", {"agent": "build"})),
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view",
+                                      data=ev.SessionTrustPendingData(prompt="workspace_trust")),
+     ("trust_pending", {"agent": "build"})),
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view",
+                                      data=ev.SessionTrustPendingData(prompt="first_run_setup")),
+     ("setup_pending", {"agent": "build"})),
     (lambda s: ev.WaitingUser(**s.scope(), source="hook", data=ev.WaitingUserData(marked_new=True)),
      ("waiting", {"agent": "build"})),
     (lambda s: ev.LimitResumeNeeded(**s.scope(), source="hook",

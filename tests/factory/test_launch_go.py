@@ -354,6 +354,19 @@ async def test_the_launch_records_the_users_own_telemetry_exporter(store):
     assert launch.data["telemetry"] == "user_exporter"
 
 
+@pytest.mark.parametrize("first_run_setup", [None, False, True])
+async def test_the_launch_records_claude_codes_unfinished_first_run_setup_as_desktop_main_found_it(store, first_run_setup):
+    recorded_go(store)
+    body = {"ask_id": ASK, "session_id": _session(), "telemetry": "cowork", "harness_version": HARNESS_VERSION,
+            **({"first_run_setup": first_run_setup} if first_run_setup is not None else {})}
+    async with _client() as client:
+        response = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=body)
+        assert response.status_code == 200, response.text
+    (launch,) = launches_of(store)
+    # The launch stores the key only when the setup is unfinished, so every other launch keeps its keys.
+    assert launch.data.get("first_run_setup") is (True if first_run_setup else None)
+
+
 @pytest.mark.parametrize(("clicked", "exported", "took"), [("low", "high", "prefill"), ("high", "low", "own_pick")])
 async def test_docs_go_attributes_the_click_and_records_the_effective_shell_effort(store, monkeypatch, clicked, exported, took):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)

@@ -201,6 +201,7 @@ STATE_ANSWERS: dict[SessionState, WriterAnswer] = {
     "starting": "no_input_state",
     "waiting_on_trust": "needs_you",
     "waiting_on_approval": "needs_you",
+    "waiting_on_setup": "needs_you",
     "working": "working",
     "needs_you": "needs_you",
     "waiting_outside": "no_input_state",
@@ -308,10 +309,11 @@ def writer_answer(
     *, projection: SessionProjection, terminal_running: bool, screen: TrayScreenTurn | None = None,
 ) -> WriterAnswer:
     """What the writer's Agents row answers a send. A dialog, as a
-    ``needs_you``, ``waiting_on_trust`` or ``waiting_on_approval`` row or an
-    ask the writer waits on, answers ``needs_you``, and a writer waiting
-    for Resume answers ``stopped``, whatever the row's watch level: the agent
-    list alone opens the trust and approval states, and a sidecar restart
+    ``needs_you``, ``waiting_on_trust``, ``waiting_on_approval`` or
+    ``waiting_on_setup`` row or an ask the writer waits on, answers
+    ``needs_you``, and a writer waiting for Resume answers ``stopped``,
+    whatever the row's watch level: the agent list alone opens the trust,
+    approval and setup states, and a sidecar restart
     keeps the asks it found open.
 
     A Codex tab's own screen, ``screen``, then decides the turn of a row that

@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.factory import ask_records, contract, hook_inputs, schemas, send_record_contracts, tray, tray_contracts
-from cowork.factory.events import TraySendChangedData
+from cowork.factory.events import SessionLaunchingData, SessionTrustPendingData, TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 from cowork.factory.schemas import WorkItemEventsPage
 
@@ -298,7 +298,7 @@ def test_the_tray_literals_and_bodies():
     assert list(tray_contracts.TrayReopen.model_fields) == ["ask_id", "opened_seq", "go", "off", "held_by"]
     assert list(tray_contracts.TrayReopenGoAnswer.model_fields) == ["decision", "opened_seq"]
     assert list(tray_contracts.TrayReopenRequest.model_fields) == [
-        "send_id", "harness_version", "telemetry", "shell_effort_override", "notes",
+        "send_id", "harness_version", "telemetry", "shell_effort_override", "first_run_setup", "notes",
     ]
     assert list(tray_contracts.TrayReopenAnswer.model_fields) == ["launch", "send"]
     assert get_args(tray_contracts.TrayPartKind) == ("typed", "pasted")
@@ -485,6 +485,7 @@ def test_the_send_record_literals_and_bodies():
     records = send_record_contracts
     assert get_args(records.SendBox) == (
         "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
+        "kept_ask",
     )
     assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
     assert records.COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Plan"
@@ -513,8 +514,8 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
-        "ask_id", "box", "entered_at", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state", "text",
-        "work_item_id",
+        "ask_id", "box", "entered_at", "kept", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state",
+        "text", "work_item_id",
     ]
     with pytest.raises(ValidationError):
         records.SendRecordWrite.model_validate({
@@ -1030,7 +1031,7 @@ def test_a_windows_sidecar_takes_a_codex_home_only_with_its_drive(monkeypatch, h
 def test_the_launch_bodies():
     assert list(contract.GoCheckRequest.model_fields) == [
         "ask_id", "session_id", "telemetry", "harness_version", "skill_warning_revision", "skill_paging", "expected_opened_seq",
-        "harness", "allow_failed_setup", "shell_effort_override", "trust_step",
+        "harness", "allow_failed_setup", "shell_effort_override", "trust_step", "first_run_setup",
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
@@ -1099,7 +1100,7 @@ def test_the_launch_bodies():
     assert contract.GoCheckAnswer.model_validate(_go_answer(**fallback)).model_dump(include=set(fallback)) == fallback
     assert contract.HostedTabSpawned.model_fields["cowork_tools"].is_required()
     assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "factory_plugin_enabled", "project_folder"]
-    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid"]
+    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid", "hung_up_at"]
     assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
     assert list(contract.SessionEndRequest.model_fields) == ["ask_ids", "close"]
     assert list(contract.SessionCloseEnd.model_fields) == ["work_item_id", "launch_seq"]
@@ -1136,20 +1137,47 @@ def test_the_relaunch_routes_and_values():
         "checkout_unavailable",
     )
     assert get_args(contract.SessionState) == (
-        "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
-        "limit_reached", "idle", "stopping", "stopped", "interrupted", "failed", "done",
+        "starting", "waiting_on_trust", "waiting_on_setup", "waiting_on_approval", "working", "needs_you",
+        "waiting_outside", "limit_reached", "idle", "stopping", "stopped", "interrupted", "failed", "done",
     )
+
+
+@pytest.mark.parametrize(("model", "body"), [
+    (contract.GoCheckRequest, {"ask_id": "ask-1", "session_id": CLAUDE_SESSION, "telemetry": "cowork",
+                               "harness_version": "2.1.336"}),
+    (contract.RelaunchRequest, {"intent": "restore", "harness_version": None, "telemetry": "cowork"}),
+    (tray_contracts.TrayReopenRequest, {"send_id": "snd_" + "0" * 32, "harness_version": None, "telemetry": "cowork"}),
+])
+def test_a_launch_request_says_whether_claude_codes_first_run_setup_is_unfinished(model, body):
+    # A desktop that doesn't send the field launches as before; a value that isn't a boolean is refused.
+    assert model.model_validate(body).first_run_setup is False
+    assert model.model_validate({**body, "first_run_setup": True}).first_run_setup is True
+    for refused in ("true", 1, None):
+        with pytest.raises(ValidationError):
+            model.model_validate({**body, "first_run_setup": refused})
+
+
+def test_a_launch_stores_first_run_setup_only_when_it_is_true():
+    # A launch stored before the field, or by any launch without the setup, keeps the keys it always had.
+    stored = {"name": "Build", "flow_agent": "build", "mode": "manual"}
+    assert SessionLaunchingData.model_validate(stored).first_run_setup is False
+    assert "first_run_setup" not in SessionLaunchingData.model_validate(stored).model_dump(mode="json")
+    setup = SessionLaunchingData.model_validate({**stored, "first_run_setup": True})
+    assert setup.model_dump(mode="json")["first_run_setup"] is True
+    assert SessionTrustPendingData.model_validate({"prompt": "first_run_setup"}).prompt == "first_run_setup"
 
 
 def test_the_relaunch_bodies():
     assert list(contract.RestorableTab.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "work_item_title", "project_label",
         "state", "interrupted_step", "inspect_only", "cwd", "worktree", "claude_config_dir", "project_id", "launch_mode", "conversation_empty",
-        "tab_open", "pid", "harness_session_id", "harness",
+        "tab_open", "pid", "harness_session_id", "harness", "kept_on_quit",
     ]
+    assert list(contract.KeptOnQuit.model_fields) == ["plans", "questions", "requests"]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
         "intent", "skill_paging", "launch_mode", "harness_version", "telemetry", "shell_effort_override",
+        "first_run_setup",
     ]
     # Only Claude needs a billing path and the project owning its config.
     fields = sorted([

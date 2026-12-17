@@ -23,7 +23,8 @@ from datetime import UTC, datetime, timedelta
 from typing import get_args
 
 from pydantic import ValidationError
-from sqlalchemy import Select, and_, case, func, or_
+from sqlalchemy import Select, and_, case, exists, func, or_
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
@@ -53,7 +54,7 @@ from cowork.factory.handoffs import (
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryRuleTurn, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow,
+    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow,
 )
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
@@ -78,7 +79,13 @@ logger = logging.getLogger(__name__)
 
 
 #: The kinds of open ask the snapshot lists only to their owner.
-OWNER_ONLY_ASK_KINDS = ("rule_proposal", "memory_change", "work_item_change", "coordinator_replace", "coordinator_restart")
+OWNER_ONLY_ASK_KINDS = (
+    "rule_proposal", "memory_change", "work_item_change", "coordinator_replace", "coordinator_restart", "kept_ask",
+)
+
+_kept_card = aliased(AskRow)
+#: Not an original ask that a cut kept as a card, which shows it in its place (``cowork.factory.kept_asks``).
+NOT_KEPT = ~exists().where(_kept_card.kept_from == AskRow.ask_id)
 
 
 def _asks_with_agent_name():
@@ -146,7 +153,7 @@ def _recent_expired_asks(*, session: Session, owner: str | None) -> list[OpenAsk
         return []
     rows = session.exec(
         _asks_with_agent_name().where(
-            AskRow.user_id == owner, AskRow.state == "expired",
+            AskRow.user_id == owner, AskRow.state == "expired", NOT_KEPT,
             or_(
                 and_(AskRow.source == "mcp", AskRow.kind == "question", AskRow.expiry_effect == "no_answer"),
                 and_(AskRow.source == "engine", AskRow.harness == "codex_engine"),
@@ -236,7 +243,7 @@ def read_answer_history(*, db_uri: str, owner_user_id: str | None, query: Answer
         subject = AskRow.session_id == query.session_id
     newest = select(AskRow.ask_id).where(
         AskRow.user_id == owner_user_id, col(AskRow.state).in_(_CLOSED_STATES), AskRow.opened_seq > 0, NOT_IN_INBOX,
-        col(AskRow.closed_at).is_not(None), subject,
+        col(AskRow.closed_at).is_not(None), subject, NOT_KEPT,
     )
     if (cursor := query.cursor) is not None:
         newest = newest.where(or_(
@@ -445,6 +452,17 @@ def _shows_permission_line(
     return (row.project_id, row.work_item_id, proposal.flow_agent) in open_handoffs
 
 
+def _kept_send_holds(*, session: Session, ask_ids: list[str]) -> dict[str, str]:
+    """The hold reason of each Sent kept card's queued ``kept_ask`` record, by the card's id."""
+    if not ask_ids:
+        return {}
+    record = FactorySendRecordRow
+    return {ask_id: reason for ask_id, reason in session.exec(select(record.ask_id, record.reason).where(
+        record.box == "kept_ask", record.state == "queued", col(record.ask_id).in_(ask_ids),
+        col(record.reason).is_not(None),
+    )).all()}
+
+
 def _open_asks(
     *, session: Session, now: datetime, owner: str | None = None, stopped_waiting: Callable[[str], bool] = lambda _: False,
 ) -> list[OpenAsk]:
@@ -497,6 +515,9 @@ def _open_asks(
         and handoff is not None and handoff.kind == "next"
     }
     settings = _AskSettings(session)
+    send_holds = _kept_send_holds(session=session, ask_ids=[
+        row.ask_id for row, *_ in rows if row.kind == "kept_ask" and row.sent_at is not None
+    ])
     queued: set[tuple[str, str, str | None]] = set()
     result: list[OpenAsk] = []
     for row, name, proposal, handoff in rows:
@@ -517,8 +538,11 @@ def _open_asks(
             session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
             write_approval=settings.anton_write_approval, anton_payer=settings.anton_on_mindshub,
         )
+        kept = row.kept
+        if kept is not None and row.ask_id in send_holds:
+            kept = {**kept, "send_hold": send_holds[row.ask_id]}
         result.append(OpenAsk(
-            **(row.model_dump() | {"proposal": proposal, "handoff": handoff}),
+            **(row.model_dump() | {"proposal": proposal, "handoff": handoff, "kept": kept}),
             terminal_reason=terminal_reason(row=row), agent_name=name,
             coordinator_writing=(
                 row.kind == "coordinator_replace" and row.sent_at is not None and not reviewing_replacement(

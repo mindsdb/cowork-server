@@ -18,6 +18,7 @@ from cowork.coding.integrations import DeveloperIntegrationService
 from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_CONNECTION_UNUSABLE, LINEAR_TEAM_MISSING
 from cowork.factory.contract import LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+from cowork.factory.event_stream import events_after
 from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearTextChange, LinearUpdateInput
 from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import AskRow, FactoryProjectLinearTeam, FactoryWorkItemRow, LinearWriteReceipt
@@ -679,16 +680,36 @@ async def test_a_cancelled_call_stops_before_its_card_opens_or_its_write(caller,
     _, scope, sid = await signed(caller, factory_work_item_project)
     request = QuestionRequest(client="window", request_id=1, retry=False)
     # The cancellation has its own socket, so it can come first.
-    linear_writes.cancel(db_uri=scope.db_uri, call_id=request.ask_id(scope=scope, session_id=sid))
+    linear_writes.cancel(db_uri=scope.db_uri, call_id=request.ask_id(scope=scope, session_id=sid), disconnected=False)
     with pytest.raises(LinearRefusal, match="no_answer"):
         await asyncio.wait_for(call(scope, sid, CREATE), 4)
     assert not any(row.linear_write for row in asks(scope))
     task = call(scope, sid, CREATE, 2)
     row = await wait_for_ask(scope, task)
-    linear_writes.cancel(db_uri=scope.db_uri, call_id=row.ask_id)
+    linear_writes.cancel(db_uri=scope.db_uri, call_id=row.ask_id, disconnected=False)
     with pytest.raises(LinearRefusal, match="no_answer"):
         await asyncio.wait_for(task, 4)
     assert [ask.state for ask in asks(scope) if ask.linear_write] == ["withdrawn"]
+    assert provider.created == []
+
+
+@pytest.mark.parametrize(("harness", "reason"), [
+    ("claude_code", "Hold lost"), ("codex_tab", "Hold lost"), ("codex_engine", "Agent withdrew the request"),
+])
+async def test_a_canceled_task_withdraws_its_card_as_a_lost_hold(
+    caller, factory_work_item_project, provider, harness, reason,
+):
+    """The call's own task ends while its card waits, as at a graceful shutdown: the task ends canceled, and a tab's
+    card closes with "Hold lost", since nothing waits on it any more. A Codex engine withdrew its own request."""
+    _, scope, sid = await signed(caller, factory_work_item_project, harness=harness)
+    task = call(scope, sid, CREATE)
+    row = await wait_for_ask(scope, task)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [ask.state for ask in asks(scope) if ask.linear_write] == ["withdrawn"]
+    assert [event.data["reason"] for event in events_after(db_uri=scope.db_uri, after=0)
+            if event.kind == "ask.withdrawn" and event.data.get("ask_id") == row.ask_id] == [reason]
     assert provider.created == []
 
 

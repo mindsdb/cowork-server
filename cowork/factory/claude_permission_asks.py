@@ -26,13 +26,14 @@ from cowork.factory.ask_answers import (
     PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer, WindowAnswer, invalid_answer, prepare_opening,
 )
 from cowork.factory.ask_broker import (
-    AskBroker, AskHold, HoldLost, awaits_draft_pr_call, finish_in_transaction, get_ask_broker, record_opening_in_transaction,
+    AskBroker, AskHold, HoldLost, awaits_draft_pr_call, finish_in_transaction, get_ask_broker, prompt_gone_in_transaction,
+    record_opening_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
 from cowork.factory.claude_hook_decisions import (
-    DIALOG_TOOLS, QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text,
-    question_decision, question_display, question_fits, restart_stop,
+    QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text, question_decision,
+    question_display, question_fits, restart_stop,
 )
 from cowork.factory.claude_permission_choices import OfferedChoice, hook_decision, offered_choices
 from cowork.factory.claude_permission_grants import permission_grant
@@ -105,7 +106,7 @@ class ClaudePermissions:
         *, exact_prompt_only: bool = False,
     ) -> None:
         scope = hook.capability.scope
-        # The coordinator joins no work item. Only its own questions and plans open asks (``_observe_hook``).
+        # The coordinator joins no work item, and its dialogs open asks as any agent's do, with no work item.
         if (scope is None or scope.db_uri != self.db_uri or scope.launch_seq != launch.seq
                 or not (scope.work_item_id or scope.flow_agent == "coordinator")
                 or (launch.user_id, launch.project_id, launch.harness, launch.work_item_id) != (
@@ -123,6 +124,8 @@ class PermissionChanges:
     closed: list[str] = field(default_factory=list)
     opened: bool = False
     enriched: bool = False
+    #: An open ask changed where it is answered, as when the prompt an Inbox allow left showing is gone.
+    state_changed: bool = False
     wait: HookWait | LinearHookWait | None = None
     #: The hook's answer when it needs no ask.
     settled: SettledHook | None = None
@@ -133,7 +136,7 @@ class PermissionChanges:
             get_ask_broker(db_uri=db_uri).release_closed(ask_ids=self.closed)
         if isinstance(self.wait, HookWait):
             self.wait.broker.attach_hold(self.wait.ask_id, self.wait)
-        if self.enriched:
+        if self.enriched or self.state_changed:
             notifier_for(db_uri=db_uri).publish_state_change()
         elif observed or self.opened or self.closed:
             notifier_for(db_uri=db_uri).publish()
@@ -363,7 +366,7 @@ def _agent_list_card(
 
     A PermissionRequest or an Elicitation fires as its dialog opens, so the list's card for that dialog opened
     after the hook's shim started (``began``). A card that opened before then showed an earlier wait that no hook
-    reported, such as the coordinator's permission prompt, and Claude Code has moved on from it. That card closes as
+    reported, such as a sandbox network prompt, and Claude Code has moved on from it. That card closes as
     answered in the Terminal, and the hook opens its own ask, whose transcript match and wait count from its own
     opening. A notification reminds the user of a dialog about 6 s after it opens, so the list's card for that
     dialog can come first."""
@@ -600,8 +603,9 @@ def _verdict(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bo
     return "unknown"
 
 
-def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
-    """Settle only correlated dialogs. The source ID and the resulting receipts commit together.
+def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: PermissionChanges) -> list[str]:
+    """Settle only correlated dialogs, and return the closed asks. The source ID and the resulting receipts commit
+    together.
 
     A sent answer settles as the user's only when the transcript shows Claude Code applied it.
     The terminal's dialog stays open beside the held hook, and its answer looks the same in every
@@ -673,6 +677,10 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
                     # before the window ends the process, and the report settles the ask as the window's.
                     verdict = "applied"
                 if verdict == "pending":
+                    if mark.terminal_reason == "still_asks":
+                        # The tool ran, so the prompt the allow left showing is gone.
+                        prompt_gone_in_transaction(session=db, row=row, at=hook.received_at, source="hook")
+                        changes.state_changed = True
                     continue
         elif sent[row.ask_id] and (_sent_behavior(row) == "deny" or mark.reported_tool_id is not None):
             turn_ended = ends_turn and _ends_with_turn(row, payload)
@@ -744,15 +752,20 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook) -> list[str]:
     return closed
 
 
-def _still_asks(*, db: Session, session_id: str, tool: str) -> bool:
-    """Whether Claude Code kept showing its permission prompt after an Inbox allow for this tool in this session.
+def _remind_sent_allow(*, rows: list[AskRow], payload: Notification, began: datetime, at: datetime) -> None:
+    """Record on a sent allow that Claude Code reminded the user of its prompt after the allow, at ``at``.
 
-    What kept it asking, such as a hook or a setting of the user's, usually outlives a relaunch."""
-    marks = db.exec(select(AskRow.hook_match).where(
-        AskRow.session_id == session_id, AskRow.source == "hook",
-        col(AskRow.hook_match)["terminal_reason"].as_string() == "still_asks",
-    )).all()
-    return any(HookMatch.model_validate(mark).tool == tool for mark in marks)
+    The reminder names no tool, so it counts only when the allow's prompt is the one it can mean: the writer's own,
+    of the same prompt, and the conversation's only open ask, since a subagent's or a teammate's dialog, a parallel
+    prompt or an unanswered request would each be on screen too. A reminder whose shim started before the send says
+    nothing of the prompt after it."""
+    if payload.notification_type != "permission_prompt" or payload.agent_id is not None or len(rows) != 1:
+        return
+    row, = rows
+    if (row.kind != "permission" or _sent_behavior(row) != "allow" or row.sent_at is None or began < row.sent_at
+            or not _writers_own(row) or not _dialog_match(row, payload)):
+        return
+    row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(update={"reminded_at": at}).model_dump(mode="json")
 
 
 def _requires_user_interaction(payload: PermissionRequest) -> bool:
@@ -817,7 +830,7 @@ def _observe_hook(
             # Ordinary elicitations carry their stable ID on ask.opened.
             return
     rows = list(db.exec(owned.where(AskRow.state == "open").order_by(AskRow.opened_seq)).all())
-    changes.closed = _settle(db, rows, hook)
+    changes.closed = _settle(db, rows, hook, changes)
     if isinstance(payload, PostToolUse):
         changes.settled = _restart_stop(rows=rows, closed=changes.closed, payload=payload, flow_agent=scope.flow_agent)
     if isinstance(payload, Interrupt):
@@ -832,9 +845,6 @@ def _observe_hook(
     unresolved_notice = any(row.state != "open" and row.hook_match.get("permission_notice") and row.sent_at is None
                             for row in rows)
     rows = [row for row in rows if row.state == "open"]
-    if not scope.work_item_id and not (isinstance(payload, PermissionRequest) and payload.tool_name in DIALOG_TOOLS):
-        # The coordinator's own questions and plans open asks. Its permissions and forms stay in its tab.
-        return
     kind: AskKind = "permission"
     grant = None
     draft_pr: DraftPr | None = None
@@ -896,10 +906,9 @@ def _observe_hook(
             offered = offered_choices(payload)
             if grant is not None:
                 grant.choices = [item.choice for item in offered]
-            if tool is not None and (_still_asks(db=db, session_id=session_id, tool=tool)
-                                     or _requires_user_interaction(payload)):
-                # An Inbox allow for this tool left the prompt showing (cowork.factory.claude_agent_view), or
-                # would leave it.
+            if tool is not None and _requires_user_interaction(payload):
+                # An Inbox allow would leave the prompt showing. An allow that another hook holds sends only its own
+                # prompt back to the Terminal (cowork.factory.claude_agent_view), never the tool's later requests.
                 terminal_reason = "still_asks"
             actionable = (tool is not None and grant is not None and bool(payload.prompt_id) and terminal_reason is None
                           and inbox_answers(launch.data.get("harness_version")))
@@ -931,7 +940,11 @@ def _observe_hook(
             # Claude Code reminds the user of the dialog on screen about 6 s
             # after it opens, so a notification that finds a dialog's card open
             # is that dialog's reminder, as desktop main reads it, and changes
-            # nothing: the dialog's own hooks close its card.
+            # no card: the dialog's own hooks close it. It comes only while a
+            # dialog shows, so after an Inbox allow it says the allow's prompt
+            # still shows, when nothing else can (``_remind_sent_allow``).
+            _remind_sent_allow(rows=rows, payload=payload, began=hook.relay_started_at() or hook.received_at,
+                               at=hook.received_at)
             return
         kind = "question" if origin in _ELICITATION_NOTICES else "permission"
         summary = "Permission" if kind == "permission" else "MCP"

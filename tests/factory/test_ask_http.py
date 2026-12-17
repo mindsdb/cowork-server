@@ -214,7 +214,9 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     body = route["requestBody"]
     content = body["content"]["application/json"]
     (permission, question, draft_pr, linear_ticket, claude_plan, handoff, plan, first, not_now, proposal, rules, retry,
-     memory, changes) = content["schema"]["anyOf"]
+     memory, changes, kept) = content["schema"]["anyOf"]
+    # A kept card takes only Dismiss here: its Ask again and Answer go through a send record.
+    assert kept["required"] == ["decision"] and kept["properties"]["decision"]["const"] == "dismiss"
     # A draft PR ask takes Allow once or Deny, with no note, though the body names the other decision its kind has.
     assert draft_pr["required"] == ["decision"] and set(draft_pr["properties"]) == {"decision", "note"}
     assert draft_pr["properties"]["decision"]["enum"] == ["allow_once", "deny", "send_back"]
