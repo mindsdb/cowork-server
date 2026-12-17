@@ -269,6 +269,25 @@ LibraryFolderLimit = Literal[
     "entries",
 ]
 
+#: Why a listing of a project's own Library folder made no page for a Markdown
+#: file it found, as each of a listing's ``skipped_files`` names it.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LibrarySkipReason = Literal[
+    # The file holds more than ``LIBRARY_MAX_BODY_BYTES``.
+    "too_large",
+    # The file's bytes aren't valid UTF-8 text.
+    "not_utf8",
+    # The sidecar could not read the file, or found a link where the walk found the file.
+    "unreadable",
+    # A page's path can't hold the file's name or path.
+    "name",
+]
+
+#: The most skipped files one listing's answer names in ``skipped_files``,
+#: the first by path; its ``unlisted_files`` still counts them all.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_SKIPPED_FILES_LIMIT = 1000
+
 #: What kind of folder a Library folder Save's overlap refusal clashed with, which its detail names as
 #: ``folder_kind`` beside the folder itself (``library_folder.LibraryFolderProjectRefused``).
 #: Mirrored in cowork's src/shared/factory-contract.ts.
