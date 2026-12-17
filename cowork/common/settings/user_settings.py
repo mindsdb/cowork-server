@@ -123,6 +123,15 @@ def provider_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     return val.get_secret_value() if isinstance(val, SecretStr) else ""
 
 
+def mindshub_url_configured(settings: "UserSettings") -> bool:
+    """Whether ``minds_url`` may be used as a MindsHub fallback. A self-hosted
+    server uses it only when the operator set it (``MINDS_URL`` or a stored row),
+    never the default MindsHub host."""
+    if get_app_settings().deployment_kind != "self-hosted":
+        return True
+    return "minds_url" in settings.model_fields_set and bool(settings.minds_url.strip())
+
+
 def inference_api_key_str(settings: "UserSettings", provider: "Provider") -> str:
     """The key an LLM call or model listing sends: on a desktop, the turn key pinned to its organization.
 
@@ -1293,6 +1302,8 @@ class UserSettings(Settings):
     _image_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
     # Same, for `minds_role_defaults` (see `_minds_role_default_map`).
     _role_default_cache: dict[str, str] | None = PrivateAttr(default=None)
+    # The role models apply_model_defaults filled in, which the operator never chose.
+    _prefilled_role_models: frozenset[str] = PrivateAttr(default=frozenset())
 
     @field_validator("harness", "channels_harness")
     @classmethod
@@ -1478,6 +1489,7 @@ class UserSettings(Settings):
                 enabled_map,
                 blocked,
             )
+        prefilled = {name for name in ("coding_model", "router_model") if getattr(self, name) is None}
         if self.coding_model is None:
             self.coding_model = _enabled_aware_default(
                 self.coding_provider.value,
@@ -1494,6 +1506,7 @@ class UserSettings(Settings):
             )
         if self.image_model is None:
             self.image_model = self._image_model_default()
+        self._prefilled_role_models = frozenset(prefilled)
         return self
 
     def _image_model_default(self) -> str:
@@ -1516,6 +1529,9 @@ class UserSettings(Settings):
         # stored; else a fresh org resolves to the pod's ambient ANTHROPIC key.
         if p is Provider.MINDS_CLOUD and get_app_settings().tenancy_mode == "org":
             return True
+        # A self-hosted server always holds a MindsHub key, so the key alone is no opt-in.
+        if p is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            return False
         # An openai-compatible endpoint's credential is its base URL — a local
         # model server usually wants no key at all, and the Settings UI lets one
         # be saved that way. Judged keyless, the resolver below walks straight
@@ -1562,15 +1578,36 @@ class UserSettings(Settings):
         ):
             if self._has_key(p):
                 return p
+        # Unkeyed, MindsHub would still run on the default host; the local default fails closed instead.
+        if preferred is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            return _default_provider()
         return preferred
 
     @property
     def resolved_planning_provider(self) -> Provider:
         return self._resolve_provider(self.planning_provider)
 
+    def _follows_planning(self, role_provider: Provider) -> bool:
+        """A self-hosted server runs a role with no key of its own on the planning role's
+        provider, so it never lands on another keyed provider, such as OpenAI with no base URL."""
+        return get_app_settings().deployment_kind == "self-hosted" and not self._has_key(role_provider)
+
+    def _role_provider(self, role_provider: Provider) -> Provider:
+        if self._follows_planning(role_provider):
+            return self.resolved_planning_provider
+        return self._resolve_provider(role_provider)
+
+    def _followed_role_model(self, role: str, provider_default: str | None) -> str | None:
+        """The model of a role that follows planning: the operator's own pick when they set none of
+        its provider, else the provider's default, else the planning model (an endpoint with no default)."""
+        own = getattr(self, f"{role}_model")
+        if own and f"{role}_provider" not in self.model_fields_set and f"{role}_model" not in self._prefilled_role_models:
+            return own
+        return provider_default or self.resolved_planning_model
+
     @property
     def resolved_coding_provider(self) -> Provider:
-        return self._resolve_provider(self.coding_provider)
+        return self._role_provider(self.coding_provider)
 
     @property
     def resolved_planning_model(self) -> str | None:
@@ -1604,7 +1641,7 @@ class UserSettings(Settings):
         # wallet_aware: the coding role (completion verifier, scratchpad) is
         # invisible in default mode — a wallet-locked pin here 402s every turn
         # with no way for the user to see or fix it (ENG-1632).
-        return _resolved_model(
+        model = _resolved_model(
             self.resolved_coding_provider,
             self.coding_provider,
             self.coding_model,
@@ -1614,17 +1651,20 @@ class UserSettings(Settings):
             blocked=self._minds_zdr_blocked_ids(),
             routers=self._minds_router_ids(),
         )
+        if self._follows_planning(self.coding_provider):
+            return self._followed_role_model("coding", model)
+        return model
 
     @property
     def resolved_router_provider(self) -> Provider:
-        return self._resolve_provider(self.router_provider)
+        return self._role_provider(self.router_provider)
 
     @property
     def resolved_router_model(self) -> str | None:
         # wallet_aware: same rationale as resolved_coding_model — the router
         # role (history summarization; the route gate resolves its own model,
         # see resolved_gate_model) is invisible in default mode (ENG-1632).
-        return _resolved_model(
+        model = _resolved_model(
             self.resolved_router_provider,
             self.router_provider,
             self.router_model,
@@ -1634,6 +1674,9 @@ class UserSettings(Settings):
             blocked=self._minds_zdr_blocked_ids(),
             routers=self._minds_router_ids(),
         )
+        if self._follows_planning(self.router_provider):
+            return self._followed_role_model("router", model)
+        return model
 
     @property
     def resolved_image_model(self) -> str:
@@ -1768,7 +1811,9 @@ class UserSettings(Settings):
         needs_base = oc in (p, self.resolved_coding_provider)
         has_base = bool(self.openai_base_url) if needs_base else True
         label = p.label
-        if not has_key:
+        if not has_key and self.planning_provider is Provider.MINDS_CLOUD and not mindshub_url_configured(self):
+            error = "Set MINDS_URL to use MindsHub, or configure another provider."
+        elif not has_key:
             error = f"Configure an API key for {label}."
         elif not planning_model:
             error = f"Select a model for {label}."
