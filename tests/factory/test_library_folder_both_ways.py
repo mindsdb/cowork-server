@@ -49,6 +49,7 @@ from cowork.factory.contract import (
     LIBRARY_MAX_BODY_BYTES,
     LIBRARY_WATCH_ENTRY_LIMIT,
     ExtraFoldersWrite,
+    LibraryFolderClashKind,
     LibraryFolderRefusal,
     WorktreesFolderRefusal,
 )
@@ -169,6 +170,14 @@ class Row:
     run: Callable[[Scene], Seen]
 
 
+class Clash(NamedTuple):
+    """The folder an overlap refusal names: as stored, its kind, and whether it is the saving project's own."""
+
+    folder: Path | str
+    kind: LibraryFolderClashKind
+    this_project: bool = False
+
+
 @dataclass(frozen=True)
 class Pick:
     """One Save: the folder the person picked and the project it is for, with
@@ -178,6 +187,7 @@ class Pick:
     folder: Path | str
     project_id: str | None = None
     project_name: str | None = None
+    clash: Clash | None = None
     limit: int | None = None
     path: str | None = None
     listed: tuple[str, ...] = ()
@@ -274,6 +284,10 @@ def _answered(scene: Scene, *, response: Response, project_id: str, before: str 
         # Every refusal leaves the setting as it was.
         assert _setting(scene, project_id=project_id) == before
         extras = {"project_name": pick.project_name, "limit": pick.limit, "path": pick.path}
+        if pick.clash is not None:
+            extras |= {
+                "folder": str(pick.clash.folder), "folder_kind": pick.clash.kind, "this_project": pick.clash.this_project,
+            }
         want = {"error": refused.error, **{name: value for name, value in extras.items() if value is not None}}
         return Seen(refused.error, got=detail, want=want)
     assert response.status_code == 200, response.text
@@ -526,7 +540,7 @@ def _a_sibling_of_another_projects_folder(scene: Scene) -> Pick:
 
 def _another_projects_folder_in_another_case(scene: Scene) -> Pick:
     _case_insensitive(scene)
-    return Pick(folder=scene.projects / "WORK", project_name="work")
+    return Pick(folder=scene.projects / "WORK", project_name="work", clash=Clash(scene.projects / "work", "location"))
 
 
 def _named_by_work(scene: Scene, resource: ProjectResource) -> None:
@@ -547,6 +561,12 @@ def _a_folder_work_lists(scene: Scene) -> Path:
     return drafts
 
 
+def _work_lists_pick(scene: Scene, *, pick: Callable[[Path], Path]) -> Pick:
+    """A Save of ``pick`` of the folder the project ``work`` lists, refused for that folder."""
+    drafts = _a_folder_work_lists(scene)
+    return Pick(folder=pick(drafts), project_name="work", clash=Clash(drafts, "listed"))
+
+
 def _a_sibling_of_a_folder_work_lists(scene: Scene) -> Pick:
     sibling = _a_folder_work_lists(scene).parent / "Personal drafts"
     _put(folder=sibling, path="letter.md", body=b"# Letter\n")
@@ -562,7 +582,7 @@ def _a_checkout_with_no_remote_work_names(scene: Scene) -> Pick:
     _named_by_work(scene, RepositoryResource(
         id="scratch", name="scratch", local_path=str(scratch), computer_id="this-mac",
     ))
-    return Pick(folder=scratch, project_name="work")
+    return Pick(folder=scratch, project_name="work", clash=Clash(scratch, "repository"))
 
 
 def _the_notes_repository_work_names_with_its_remote(scene: Scene) -> Pick:
@@ -587,7 +607,8 @@ def _shared_prompts(scene: Scene, *, project_id: str) -> Path:
 def _a_folder_another_project_lists_as_an_extra_folder(scene: Scene) -> Pick:
     with Session(db_session.get_engine(scene.store.db_uri)) as session:
         work = ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project_by_name("work")
-    return Pick(folder=_shared_prompts(scene, project_id=str(work.id)), project_name="work")
+    shared = _shared_prompts(scene, project_id=str(work.id))
+    return Pick(folder=shared, project_name="work", clash=Clash(shared, "extra"))
 
 
 def _a_folder_this_project_lists_as_an_extra_folder(scene: Scene) -> Pick:
@@ -612,7 +633,7 @@ def _a_folder_another_stores_project_lists(scene: Scene) -> Pick:
             ProjectService(scoped).get_project_by_name("clients"),
             LocalFolderResource(id="briefs", name="Client briefs", path=str(briefs), computer_id="this-mac"),
         )
-    return Pick(folder=briefs, project_name="clients")
+    return Pick(folder=briefs, project_name="clients", clash=Clash(briefs, "listed"))
 
 
 def _another_stores_library_folder(scene: Scene) -> Pick:
@@ -622,7 +643,7 @@ def _another_stores_library_folder(scene: Scene) -> Pick:
     with Session(db_session.get_engine(db_uri)) as session:
         clients = ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project_by_name("clients")
     _set_folder(db_uri=db_uri, project_id=str(clients.id), folder=shared)
-    return Pick(folder=shared, project_name="clients")
+    return Pick(folder=shared, project_name="clients", clash=Clash(shared, "library"))
 
 
 def _a_sibling_of_another_stores_library_folder(scene: Scene) -> Pick:
@@ -1371,28 +1392,41 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("a-folder-named-cowork-factory-notes", "allow", _save_row(_a_folder_named_cowork_factory_notes)), ()),
     # Another project's folder beside its sibling folder.
     (Row("another-projects-folder", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=scene.projects / "work", project_name="work"))), ()),
+         _save_row(lambda scene: Pick(
+             folder=scene.projects / "work", project_name="work", clash=Clash(scene.projects / "work", "location"),
+         ))), ()),
     (Row("a-folder-inside-another-projects-folder", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=scene.projects / "work" / "docs", project_name="work"))), ()),
+         _save_row(lambda scene: Pick(
+             folder=scene.projects / "work" / "docs", project_name="work",
+             clash=Clash(scene.projects / "work", "location"),
+         ))), ()),
     (Row("the-projects-folder-that-holds-them", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=scene.projects, project_name="alpha"))), ()),
+         _save_row(lambda scene: Pick(
+             folder=scene.projects, project_name="alpha", clash=Clash(scene.projects / "app", "location", True),
+         ))), ()),
     (Row("another-projects-folder-in-another-case", "library_folder_project_folder",
          _save_row(_another_projects_folder_in_another_case)), ()),
     (Row("a-sibling-of-another-projects-folder", "allow", _save_row(_a_sibling_of_another_projects_folder)), ()),
     # A repository's docs/ with a remote beside the project's own folder.
     (Row("this-projects-own-folder", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=scene.projects / "app", project_name="alpha"))), ()),
+         _save_row(lambda scene: Pick(
+             folder=scene.projects / "app", project_name="alpha",
+             clash=Clash(scene.projects / "app", "location", True),
+         ))), ()),
     (Row("docs-in-this-projects-own-repository", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=scene.projects / "app" / "docs", project_name="alpha"))), ()),
+         _save_row(lambda scene: Pick(
+             folder=scene.projects / "app" / "docs", project_name="alpha",
+             clash=Clash(scene.projects / "app", "location", True),
+         ))), ()),
     (Row("docs-of-a-repository-with-a-remote", "allow", _save_row(_docs_of_a_repository_with_a_remote)), ()),
     # Folders another project lists, where its agents work in place, beside a folder next to them and the notes
     # repository it names with its remote.
     (Row("a-folder-another-project-lists", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=_a_folder_work_lists(scene), project_name="work"))), ()),
+         _save_row(lambda scene: _work_lists_pick(scene, pick=lambda drafts: drafts))), ()),
     (Row("a-folder-inside-a-folder-another-project-lists", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=_a_folder_work_lists(scene) / "pitch", project_name="work"))), ()),
+         _save_row(lambda scene: _work_lists_pick(scene, pick=lambda drafts: drafts / "pitch"))), ()),
     (Row("the-documents-folder-that-holds-it", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=_a_folder_work_lists(scene).parent, project_name="work"))), ()),
+         _save_row(lambda scene: _work_lists_pick(scene, pick=lambda drafts: drafts.parent))), ()),
     (Row("a-checkout-with-no-remote-another-project-names", "library_folder_project_folder",
          _save_row(_a_checkout_with_no_remote_work_names)), ()),
     (Row("a-sibling-of-a-folder-another-project-lists", "allow", _save_row(_a_sibling_of_a_folder_work_lists)), ()),
@@ -1480,11 +1514,18 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("that-folder-for-a-second-project", "allow", _save_row(_that_folder_for_a_second_project)), ()),
     # Another project's Library folder beside its sibling.
     (Row("another-projects-library-folder", "library_folder_in_use",
-         _save_row(lambda scene: Pick(folder=scene.team_notes, project_name="team"))), ()),
+         _save_row(lambda scene: Pick(
+             folder=scene.team_notes, project_name="team", clash=Clash(_real(scene.team_notes), "library"),
+         ))), ()),
     (Row("a-folder-inside-another-projects-library-folder", "library_folder_in_use",
-         _save_row(lambda scene: Pick(folder=scene.team_notes / "standups", project_name="team"))), ()),
+         _save_row(lambda scene: Pick(
+             folder=scene.team_notes / "standups", project_name="team",
+             clash=Clash(_real(scene.team_notes), "library"),
+         ))), ()),
     (Row("the-dropbox-folder-that-holds-it", "library_folder_in_use",
-         _save_row(lambda scene: Pick(folder=scene.user / DROPBOX, project_name="team"))), ()),
+         _save_row(lambda scene: Pick(
+             folder=scene.user / DROPBOX, project_name="team", clash=Clash(_real(scene.team_notes), "library"),
+         ))), ()),
     (Row("a-sibling-of-another-projects-library-folder", "allow",
          _save_row(_a_sibling_of_another_projects_library_folder)), ()),
     # Another organization's store on this Mac keeps its project's Library in Dropbox too.
