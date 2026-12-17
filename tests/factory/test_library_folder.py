@@ -3494,12 +3494,22 @@ def test_a_listed_page_with_something_of_cowork_on_it_stays_when_its_file_is_ign
 
 
 def test_a_project_note_stays_when_its_file_is_ignored(folder_api, factory_home, factory_work_item_project, notes):
-    """A top-level README.md lists as the project's README, which stays
-    whatever the ignore files name; a ``source`` page beside it goes."""
+    """A top-level README.md the Save hands over is the project's README,
+    which stays whatever the ignore files name; a ``source`` page beside it
+    goes. The README's versions are rewritten as an outside writer's, so
+    only its kind keeps it, not the hand-over's version by the user."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
     _put(folder=notes, path="README.md", body=b"# Notes\n")
     _put(folder=notes, path="draft.md", body=b"# Draft\n")
-    assert _save(folder_api, project_id=project, folder=notes).json()["listed"] == 2
+    offers = _plan(folder_api, project_id=project, folder=notes).json()["project_page_files"]
+    assert [offer["path"] for offer in offers] == ["README.md"]
+    assert _save_handing_over(folder_api, project_id=project, folder=notes, offers=offers).status_code == 200
+    listed = _pages(db_uri=db_uri, project_id=project)
+    assert {path: page.kind for path, page in listed.items()} == {"README.md": "readme", "draft.md": "source"}
+    with write_transaction(db_uri=db_uri) as session:
+        for version in session.exec(select(PageVersionRow).where(PageVersionRow.page_id == listed["README.md"].page_id)):
+            version.actor = PageActor(kind="external", id=None).model_dump()
+            session.add(version)
     _put(folder=notes, path=".coworkignore", body=b"*.md\n")
 
     assert _look(folder_api, project_id=project).status_code == 200
