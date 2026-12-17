@@ -32,7 +32,7 @@ from cowork.coding.skill_folder_contract import (
     SkillFolderRefused,
 )
 from cowork.coding.skill_layers import SkillLayers, TeamLayerSource, layer_candidates
-from cowork.coding.skill_library import MAX_DOCUMENT_BYTES, ReadableFile
+from cowork.coding.skill_library import MAX_DOCUMENT_BYTES, ReadableFile, readable_files
 from cowork.coding.skill_models import TeamSkillFolderWrite, TeamSkillSource
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.settings.app_settings import get_app_settings
@@ -295,7 +295,7 @@ class UnstartableGit(GitSpy):
         return super().run(cwd, *args, **kwargs)
 
 
-@pytest.mark.parametrize("command", ["status", "rev-parse"])
+@pytest.mark.parametrize("command", ["status", "rev-parse", "cat-file"])
 def test_a_status_read_git_could_not_start_or_finish_answers_its_code_redacted(
     api, team: Team, command: str,
 ) -> None:
@@ -627,9 +627,9 @@ def test_a_listed_file_that_turns_into_a_link_or_binary_before_its_read(api, tea
     team.skill_file("image.bin").write_bytes(b"\x89PNG\x00\x00")
     listed = skill_folder.readable_files_in
 
-    def stale_listing(directory):
+    def stale_listing(directory, **kwargs):
         return [
-            *listed(directory), *(ReadableFile(path=name, size=1, sha256="0" * 64) for name in ("link.md", "image.bin")),
+            *listed(directory, **kwargs), *(ReadableFile(path=name, size=1, sha256="0" * 64) for name in ("link.md", "image.bin")),
         ]
 
     monkeypatch.setattr(skill_folder, "readable_files_in", stale_listing)
@@ -643,8 +643,8 @@ def test_a_listed_file_that_goes_or_turns_into_a_link_before_its_write(api, team
     team.skill_file("link.md").symlink_to(team.repo / "README.md")
     listed = skill_folder.readable_files_in
 
-    def stale_listing(directory):
-        return [*listed(directory), *(ReadableFile(path=name, size=1, sha256=sha(readme)) for name in ("link.md", "gone.md"))]
+    def stale_listing(directory, **kwargs):
+        return [*listed(directory, **kwargs), *(ReadableFile(path=name, size=1, sha256=sha(readme)) for name in ("link.md", "gone.md"))]
 
     monkeypatch.setattr(skill_folder, "readable_files_in", stale_listing)
     for path in ("link.md", "gone.md"):
@@ -769,8 +769,8 @@ def test_a_skill_folder_swapped_during_the_listing_refuses_as_changed(
     listed = skill_folder.readable_files_in
     swaps: list[Path] = []
 
-    def swapping_listing(directory):
-        files = listed(directory)
+    def swapping_listing(directory, **kwargs):
+        files = listed(directory, **kwargs)
         shutil.move(folder, moved)
         if swap == "another folder":
             shutil.copytree(moved, folder)
@@ -825,8 +825,8 @@ def test_a_listed_files_folder_that_turns_into_a_link_or_goes_before_the_write(
     (outside / "lint.md").write_text("Lint first.\n", encoding="utf-8")
     listed = skill_folder.readable_files_in
 
-    def swapping_listing(directory):
-        files = listed(directory)
+    def swapping_listing(directory, **kwargs):
+        files = listed(directory, **kwargs)
         shutil.rmtree(references)
         if swap == "link":
             references.symlink_to(outside, target_is_directory=True)
@@ -863,6 +863,43 @@ def test_a_folder_on_the_skills_path_closed_to_this_account(api, team: Team) -> 
 
 
 @needs_permissions
+@pytest.mark.parametrize("closed", ["references", "references/lint.md", "SKILL.md"])
+def test_a_folder_or_file_closed_before_the_listing(api, team: Team, closed: str) -> None:
+    """A subfolder or a file closed to this account before the walk reaches it: the listing raises rather than
+    leave it out, so the read and the write answer an unreadable folder, never a listing that lacks the file or a
+    file the read doesn't list, and every file stays as it is."""
+    target = team.skill_file(closed)
+    mode = stat.S_IMODE(target.stat().st_mode)
+    before = {path: team.skill_file(path).read_bytes() for path in ("SKILL.md", "references/lint.md")}
+    body = write_body(team)
+    target.chmod(0)
+    try:
+        refused(api.get(FOLDER, params={"itemId": team.item_id}), SkillFolderRefusal.FOLDER_UNREADABLE)
+        refused(
+            api.get(FOLDER, params={"itemId": team.item_id, "path": "references/lint.md"}),
+            SkillFolderRefusal.FOLDER_UNREADABLE,
+        )
+        refused(api.put(FOLDER, json=body, headers=WINDOW), SkillFolderRefusal.FOLDER_UNREADABLE)
+    finally:
+        target.chmod(mode)
+    assert {path: team.skill_file(path).read_bytes() for path in before} == before
+
+
+@needs_permissions
+def test_the_librarys_own_listing_still_passes_over_a_closed_folder(team: Team) -> None:
+    """Only the folder editor's listing is strict: the library's listing of a skill leaves out a subfolder closed
+    to this account and still lists the rest."""
+    folder = team.skill_file("references")
+    folder.chmod(0)
+    try:
+        listed = [file.path for file in readable_files(team.skill_file("SKILL.md").parent)]
+    finally:
+        folder.chmod(0o755)
+    assert "SKILL.md" in listed
+    assert "references/lint.md" not in listed
+
+
+@needs_permissions
 @pytest.mark.parametrize("closed", ["references", "references/lint.md"])
 def test_a_listed_folder_or_file_closed_after_the_listing(api, team: Team, monkeypatch, closed: str) -> None:
     """A subfolder or a file closed to this account between the listing and its open: the read, and the write
@@ -872,8 +909,8 @@ def test_a_listed_folder_or_file_closed_after_the_listing(api, team: Team, monke
     base = sha(team.skill_file("references/lint.md").read_bytes())
     listed = skill_folder.readable_files_in
 
-    def closing_listing(directory):
-        files = listed(directory)
+    def closing_listing(directory, **kwargs):
+        files = listed(directory, **kwargs)
         target.chmod(0)
         return files
 
@@ -897,8 +934,8 @@ def test_the_skill_folder_closed_before_the_listings_second_open(api, team: Team
     skills = team.repo / "skills"
     listed = skill_folder.readable_files_in
 
-    def closing_listing(directory):
-        files = listed(directory)
+    def closing_listing(directory, **kwargs):
+        files = listed(directory, **kwargs)
         skills.chmod(0)
         return files
 
@@ -919,7 +956,7 @@ def test_a_listing_that_fails_mid_walk(api, team: Team, monkeypatch, code: int, 
     it looked is a folder that changed under it."""
     before = team.skill_file().read_bytes()
 
-    def failing(_directory):
+    def failing(_directory, **_kwargs):
         raise OSError(code, os.strerror(code))
 
     monkeypatch.setattr(skill_folder, "readable_files_in", failing)

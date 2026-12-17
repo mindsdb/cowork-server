@@ -54,8 +54,11 @@ MAX_DOCUMENT_FILES = 100
 CLONE_ENVIRONMENT = {"GIT_DEFAULT_REF_FORMAT": "files"}
 #: The most characters of a source's diff the library answers, in its status's ``diff`` and an update's patch.
 DIFF_MAX_CHARS = 32_000
-#: A subfolder the listing passes over: gone, swapped for a link or a file since its lstat, or one it may not open.
-_GONE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM})
+#: An open that finds nothing there: no entry, a path through a file, or a link it refused.
+NOTHING_THERE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+#: A subfolder or file the library's listing passes over: nothing there, or one it may not open. A strict listing
+#: (``readable_files_in``) passes over only ``NOTHING_THERE_ERRNOS``.
+_GONE_ERRNOS = NOTHING_THERE_ERRNOS | {errno.EACCES, errno.EPERM}
 
 
 #: A full Git object id, SHA-1 or SHA-256, as ``rev-parse`` records a source's revisions. ``update_patch`` refuses any
@@ -93,13 +96,18 @@ def readable_files(root: Path) -> list[ReadableFile]:
         return readable_files_in(directory)
 
 
-def readable_files_in(directory: PinnedDir) -> list[ReadableFile]:
+def readable_files_in(directory: PinnedDir, *, strict: bool = False) -> list[ReadableFile]:
     """The files under the opened folder ``directory`` that the library shows, ``SKILL.md`` first and the rest by
     path, at most ``MAX_DOCUMENT_FILES``. The walk goes through the opened folder's descriptor and opens each folder
     and file below it without following a link, so a link, or a folder swapped for one mid-walk, adds nothing. It
     leaves out links, anything but folders and regular files, any path with a part that starts with ``.``,
-    ``stats.json``, and files ``document_text`` refuses."""
+    ``stats.json``, and files ``document_text`` refuses.
+
+    The library's own listing also leaves out a folder or file it may not open or read. A ``strict`` listing, which
+    the folder editor reads, leaves out only what isn't there (``NOTHING_THERE_ERRNOS``) and raises the ``OSError``
+    of any other failed open or read, so a folder Cowork can't read never lists as one missing those files."""
     files: list[ReadableFile] = []
+    skipped = NOTHING_THERE_ERRNOS if strict else _GONE_ERRNOS
 
     def visit(folder: PinnedDir, prefix: tuple[str, ...]) -> None:
         with dir_scandir(folder) as entries:
@@ -119,8 +127,9 @@ def readable_files_in(directory: PinnedDir) -> list[ReadableFile]:
                 try:
                     child = open_pinned_child(folder, name)
                 except OSError as error:
-                    # Gone, swapped for a link or a file since the lstat, or closed to this account.
-                    if error.errno in _GONE_ERRNOS:
+                    # Gone, swapped for a link or a file since the lstat, or, outside a strict listing, closed to
+                    # this account.
+                    if error.errno in skipped:
                         continue
                     raise
                 try:
@@ -128,7 +137,7 @@ def readable_files_in(directory: PinnedDir) -> list[ReadableFile]:
                 finally:
                     child.close()
             elif stat.S_ISREG(info.st_mode) and info.st_size <= MAX_DOCUMENT_BYTES:
-                sample = _read_regular_file(folder, name)
+                sample = _read_regular_file(folder, name, skipped=skipped)
                 if sample is None:
                     continue
                 try:
@@ -147,21 +156,25 @@ def readable_files_in(directory: PinnedDir) -> list[ReadableFile]:
     return files
 
 
-def _read_regular_file(folder: PinnedDir, name: str) -> bytes | None:
+def _read_regular_file(folder: PinnedDir, name: str, *, skipped: frozenset[int]) -> bytes | None:
     """The bytes of the regular file ``name`` in ``folder``, opened without following a link, up to
-    ``MAX_DOCUMENT_BYTES``; None when it is gone, a link, anything but a regular file, past the cap, or unreadable,
-    as the listing leaves such a file out."""
+    ``MAX_DOCUMENT_BYTES``; None when it is anything but a regular file, past the cap, or its open or read fails with
+    an errno in ``skipped``, as the listing leaves such a file out. Any other failed open or read raises."""
     try:
         fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-    except OSError:
-        return None
+    except OSError as error:
+        if error.errno in skipped:
+            return None
+        raise
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DOCUMENT_BYTES:
             return None
         return b"".join(read_bounded(fd, info.st_size))
-    except OSError:
-        return None
+    except OSError as error:
+        if error.errno in skipped:
+            return None
+        raise
     finally:
         os.close(fd)
 
