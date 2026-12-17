@@ -88,9 +88,9 @@ def test_self_hosted_with_no_minds_url_never_falls_back_to_mindshub(self_hosted)
     assert _own_endpoint_and_a_mindshub_key().resolved_router_provider is Provider.OPENAI_COMPATIBLE
 
 
-def test_self_hosted_with_minds_url_set_falls_back_to_mindshub(self_hosted, monkeypatch):
+def test_self_hosted_with_minds_url_set_runs_an_unkeyed_role_on_the_planning_provider(self_hosted, monkeypatch):
     monkeypatch.setenv("MINDS_URL", "https://hub.example.com/v1")
-    assert _own_endpoint_and_a_mindshub_key().resolved_router_provider is Provider.MINDS_CLOUD
+    assert _own_endpoint_and_a_mindshub_key().resolved_router_provider is Provider.OPENAI_COMPATIBLE
 
 
 def test_a_desktop_falls_back_to_mindshub():
@@ -210,3 +210,38 @@ def test_self_hosted_code_mode_refusal_without_minds_url_names_it(self_hosted):
     # The renderer reads the prefix; the key is always set on a self-hosted server.
     message = runtime_credential.missing_minds_key_message()
     assert message.startswith("MindsHub is not connected") and "MINDS_URL" in message
+
+
+@pytest.fixture
+def no_role_env(monkeypatch):
+    for name in ("PLANNING_PROVIDER", "CODING_PROVIDER", "ROUTER_PROVIDER", "PLANNING_MODEL", "CODING_MODEL", "ROUTER_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _own_endpoint_only(**keys) -> UserSettings:
+    return UserSettings(
+        minds_api_key="mdb_x", openai_base_url="http://llm.internal/v1",
+        planning_provider=Provider.OPENAI_COMPATIBLE, planning_model="big", **keys,
+    )
+
+
+def test_self_hosted_router_with_no_provider_set_runs_on_the_planning_endpoint_with_its_model(
+    self_hosted, no_role_env
+):
+    settings = _own_endpoint_only(openai_compatible_api_key="k", router_model="fast")
+    assert settings.resolved_router_provider is Provider.OPENAI_COMPATIBLE
+    assert settings.resolved_coding_provider is Provider.OPENAI_COMPATIBLE
+    assert (settings.resolved_router_model, settings.resolved_gate_model) == ("fast", "fast")
+
+
+def test_self_hosted_unkeyed_router_never_falls_back_to_openai_on_a_shared_key(self_hosted, no_role_env):
+    # Without OPENAI_BASE_URL in the environment, OpenAI here would mean api.openai.com.
+    settings = _own_endpoint_only(openai_api_key="sk-shared")
+    assert settings.resolved_router_provider is Provider.OPENAI_COMPATIBLE
+    assert settings.resolved_coding_provider is Provider.OPENAI_COMPATIBLE
+
+
+def test_self_hosted_router_set_to_an_unkeyed_provider_drops_that_providers_model(self_hosted, no_role_env):
+    settings = _own_endpoint_only(openai_compatible_api_key="k", router_provider=Provider.ANTHROPIC, router_model="claude-x")
+    assert settings.resolved_router_provider is Provider.OPENAI_COMPATIBLE
+    assert settings.resolved_router_model is None

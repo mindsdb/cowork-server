@@ -1578,9 +1578,27 @@ class UserSettings(Settings):
     def resolved_planning_provider(self) -> Provider:
         return self._resolve_provider(self.planning_provider)
 
+    def _follows_planning(self, role_provider: Provider) -> bool:
+        """A self-hosted server runs a role with no key of its own on the planning role's
+        provider, so it never lands on another keyed provider, such as OpenAI with no base URL."""
+        return get_app_settings().deployment_kind == "self-hosted" and not self._has_key(role_provider)
+
+    def _role_provider(self, role_provider: Provider) -> Provider:
+        if self._follows_planning(role_provider):
+            return self.resolved_planning_provider
+        return self._resolve_provider(role_provider)
+
+    def _role_model_provider(self, field: str) -> Provider:
+        """The provider a role's own model was picked for. A role whose provider the operator
+        never set picked its model for the planning provider it follows."""
+        role_provider = getattr(self, field)
+        if self._follows_planning(role_provider) and field not in self.model_fields_set:
+            return self.planning_provider
+        return role_provider
+
     @property
     def resolved_coding_provider(self) -> Provider:
-        return self._resolve_provider(self.coding_provider)
+        return self._role_provider(self.coding_provider)
 
     @property
     def resolved_planning_model(self) -> str | None:
@@ -1616,7 +1634,7 @@ class UserSettings(Settings):
         # with no way for the user to see or fix it (ENG-1632).
         return _resolved_model(
             self.resolved_coding_provider,
-            self.coding_provider,
+            self._role_model_provider("coding_provider"),
             self.coding_model,
             self._defaults_for_role("coding", CODING_MODEL_DEFAULTS),
             self._minds_enabled_map(),
@@ -1627,7 +1645,7 @@ class UserSettings(Settings):
 
     @property
     def resolved_router_provider(self) -> Provider:
-        return self._resolve_provider(self.router_provider)
+        return self._role_provider(self.router_provider)
 
     @property
     def resolved_router_model(self) -> str | None:
@@ -1636,7 +1654,7 @@ class UserSettings(Settings):
         # see resolved_gate_model) is invisible in default mode (ENG-1632).
         return _resolved_model(
             self.resolved_router_provider,
-            self.router_provider,
+            self._role_model_provider("router_provider"),
             self.router_model,
             self._defaults_for_role("router", ROUTER_MODEL_DEFAULTS),
             self._minds_enabled_map(),
