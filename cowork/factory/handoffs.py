@@ -270,6 +270,15 @@ def current_flow_session(*, session: Session, item: WorkItem, same_part_as: str 
     return None
 
 
+def wrote_closing_note(*, session: Session, session_id: str) -> bool:
+    """Whether the agent's newest hand-off is its closing note, which the last agent of a flow writes with ``step_done``
+    and no next (``finish_final_handoff``), or with the person's End of its chat hand-off (``close_chat_handoff``)."""
+    newest = session.exec(select(AskRow.handoff).where(
+        AskRow.session_id == session_id, col(AskRow.handoff).is_not(None),
+    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+    return newest is not None and newest.get("kind") == "final"
+
+
 def _subject_asks(*, item: WorkItem, subject_session_id: str):
     return select(AskRow).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
@@ -1389,6 +1398,16 @@ def close_chat_handoff(*, session: Session, item: WorkItem, subject_session_id: 
     finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
     if item.agent_step != LAST_STEPS[item.flow_step]:
         report_agent_step(session=session, item=item, agent_step=LAST_STEPS[item.flow_step])
+
+
+def end_leaves_answer(*, session: Session, item: WorkItem, session_id: str, flow_agent: FlowAgent, harness: Harness) -> bool:
+    """Whether the person's End of the agent ``session_id`` would leave its General work item's answer as its closing
+    note, so that the End closes the question (``work_item_lifecycle.close_answered``): the agent is the open work
+    item's Answer, and it has written its closing note or hands off in its chat, where the End is the note
+    (``close_chat_handoff``)."""
+    if flow_agent != "answer" or item.state != "in_progress":
+        return False
+    return wrote_closing_note(session=session, session_id=session_id) or _hands_off_in_chat(item=item, harness=harness)
 
 
 def agent_ended(*, session: Session, event: SessionEnded, row: FactoryEventRow) -> None:

@@ -103,6 +103,9 @@ class CloseCheck(BaseModel):
     recurring_crons: NonNegativeInt
     #: The latest Stop's session crons, one-shot or recurring.
     pending_wakeups: NonNegativeInt
+    #: The End closes the agent's work item, a General work item whose Answer this agent is
+    #: (``handoffs.end_leaves_answer``), unless Close finds something else still open on it.
+    closes_question: bool = False
 
 
 class CloseRequest(BaseModel):
@@ -151,8 +154,22 @@ def read_close_check(*, session: Session, session_id: str) -> CloseCheck:
         # A records delete leaves idle a row whose agent may still run its turn.
         running_turn=row.state in _RUNNING_TURN_STATES or row.deleted_turn_index is not None,
         background_tasks=row.background_tasks, recurring_crons=row.recurring_crons,
-        pending_wakeups=row.pending_wakeups,
+        pending_wakeups=row.pending_wakeups, closes_question=_closes_question(session=session, stored=stored, row=row),
     )
+
+
+def _closes_question(*, session: Session, stored: FactorySessionRow, row: SessionProjection) -> bool:
+    from cowork.factory.handoffs import end_leaves_answer
+    from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
+
+    if row.work_item_id is None:
+        return False
+    try:
+        item = get_work_item_in_transaction(session=session, owner_user_id=stored.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        return False
+    return end_leaves_answer(session=session, item=item, session_id=row.session_id, flow_agent=row.flow_agent,
+                             harness=row.harness)
 
 
 def close_check(*, db_uri: str, session_id: str) -> CloseCheck:
@@ -331,6 +348,20 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
             release_in_transaction(session=db, session_id=row.session_id, owner=owner)
         if key is not None:
             remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=key)
+    if row.work_item_id is not None:
+        _close_answered(db_uri=db_uri, owner=owner, work_item_id=row.work_item_id, session_id=row.session_id)
+
+
+def _close_answered(*, db_uri: str, owner: str, work_item_id: str, session_id: str) -> None:
+    """Close the work item whose Answer the person ended (``work_item_lifecycle.close_answered``). The End has
+    committed, so a close that fails leaves the work item open for the person's Close and fails no End."""
+    from cowork.factory.work_item_lifecycle import close_answered
+
+    try:
+        close_answered(db_uri=db_uri, owner=owner, work_item_id=work_item_id, session_id=session_id)
+    except Exception as error:
+        logger.warning("factory_answer_end_left_work_item_open",
+                       extra={"work_item_id": work_item_id, "session_id": session_id, "error": type(error).__name__})
 
 
 def keep_running(*, db_uri: str, session_id: str) -> None:

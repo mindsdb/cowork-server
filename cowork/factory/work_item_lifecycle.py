@@ -7,7 +7,7 @@ import logging
 import re
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -22,8 +22,10 @@ from cowork.factory.ask_answers import hook_question_texts
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import draft_pr_of, linear_kind_of
 from cowork.factory.branch_worktrees import branch_operation_lock
-from cowork.factory.contract import SESSION_ID_PATTERN
+from cowork.factory.contract import SESSION_ID_PATTERN, SessionCloseEnd
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.handoffs import wrote_closing_note
+from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
     Action, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
 )
@@ -37,10 +39,12 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
-from cowork.factory.work_item_close_ends import close_ends
+from cowork.factory.work_item_close_ends import close_ends, processless_ends
 from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
-from cowork.factory.work_items import _change_in_transaction, _owned_row, _read, get_work_item
+from cowork.factory.work_items import (
+    WorkItemNotFound, _change_in_transaction, _owned_row, _read, get_work_item, get_work_item_in_transaction,
+)
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 
@@ -60,6 +64,9 @@ class Check:
     agents: list[SessionProjection]
     inventory: CleanupInventory | None
     cleanup_only: bool
+    #: The Idle agents that the close ends with the work item and that hold up nothing (``transition``'s
+    #: ``end_idle_agents``).
+    finished: list[SessionProjection] = field(default_factory=list)
 
 
 def _lifecycle_ask(ask: AskRow) -> bool:
@@ -104,7 +111,8 @@ def _todo_check(*, item: WorkItem, action: Action) -> Check:
     raise InvalidTransition(item.state)
 
 
-def _check(session: Session, *, item: WorkItem, action: Action, inventory: CleanupInventory | None) -> Check:
+def _check(session: Session, *, item: WorkItem, action: Action, inventory: CleanupInventory | None,
+           end_idle: bool = False) -> Check:
     if item.item_type == "todo":
         return _todo_check(item=item, action=action)
     if item.item_type != "work_item":
@@ -115,7 +123,10 @@ def _check(session: Session, *, item: WorkItem, action: Action, inventory: Clean
     if action != "reopen" and item.state == dest and item.pending_close == "cleanup":
         return Check(item, [], [], inventory, True)
     if (action == "done" and item.state == "in_progress") or (action == "drop" and item.state in {"draft", "in_progress"}):
-        return Check(item, _asks(session, item, action), _agents(session, item), inventory, False)
+        agents = _agents(session, item)
+        finished = [agent for agent in agents if end_idle and agent.state == "idle"]
+        return Check(item, _asks(session, item, action), [a for a in agents if a not in finished], inventory, False,
+                     finished)
     raise InvalidTransition(item.state)
 
 
@@ -212,6 +223,7 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                     "folders": [[t.resource_id, t.branch, t.worktree_id] for t in check.inventory.targets if t.worktree_id]
                                if check.inventory else [],
                     "launches": {a.session_id: a.launch_seq for a in check.agents},
+                    "finished": {a.session_id: a.launch_seq for a in check.finished},
                     "stop_capabilities": {a.session_id: lifecycle_stop_capability(a) for a in check.agents},
                     # The agents whose process the close ends, and when it closed (``work_item_close_ends``).
                     "closed_at": when.isoformat(),
@@ -225,6 +237,8 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                                if check.inventory and (check.inventory.targets or members) else None)
 
     result = _change_in_transaction(session=db, owner_user_id=check.item.owner_user_id, work_item_id=check.item.id, apply=change)
+    if action != "reopen" and not check.cleanup_only:
+        read_waiting_line(session=db, user_id=check.item.owner_user_id, work_item_id=check.item.id)
     for ask in check.asks:
         withdraw_in_transaction(session=db, row=ask, reason="withdrawn at close" if action == "done" else "work item dropped")
     return result
@@ -374,7 +388,11 @@ def _replay(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action:
 
 
 def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choice: Confirmation,
-               merge_check: bool = False, undo_token: str | None = None) -> LifecycleResult:
+               merge_check: bool = False, undo_token: str | None = None, end_idle_agents: bool = False) -> LifecycleResult:
+    """Close, drop or reopen the work items ``ids`` once their checks pass or the user confirms what they found.
+
+    ``end_idle_agents`` counts an Idle agent as done with its step: the close ends it with the work item
+    (``work_item_close_ends``) instead of listing it as running."""
     ordered = sorted(ids)
     selection = _selection_key(action, ordered)
     request_scope = selection if choice.pending is None else hashlib.sha256(
@@ -430,7 +448,7 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             if not active:
                 raise InvalidTransition(rows[0].state)
             for row in active:
-                _check(db, item=_read(session=db, row=row), action=action, inventory=None)
+                _check(db, item=_read(session=db, row=row), action=action, inventory=None, end_idle=end_idle_agents)
             active_ids = [row.id for row in active]
             item_types = {row.id: row.item_type for row in active}
             # A to-do has no checkout to inspect or clean up.
@@ -459,7 +477,8 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                     # Start made a to-do a work item after the first read skipped its checkouts, so this check
                     # would run with no inventory. The window reads the item again.
                     return LifecycleResult(kind="stale")
-                checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id)))
+                checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id),
+                                     end_idle=end_idle_agents))
             result, token = _findings(checks, action, selection)
             hazards = result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches
             stale = choice.confirm and choice.confirmation_token != token
@@ -516,6 +535,32 @@ def undo_group(*, db_uri: str, owner: str, undo_token: str) -> LifecycleResult:
     if not ids:
         raise InvalidTransition("undo_expired")
     return transition(db_uri=db_uri, owner=owner, ids=ids, action="reopen", choice=Confirmation(), undo_token=undo_token)
+
+
+def close_answered(*, db_uri: str, owner: str, work_item_id: str, session_id: str) -> None:
+    """Close a General work item as Done after the person's End of its Answer, once Answer wrote its answer as its
+    closing note: no agent follows Answer, and its hand-off tells the person that End closes the question. An Answer
+    that Run again replaced holds the Run again's ask as its newest hand-off, so its End closes nothing. The close
+    ends the agents that sit Idle with it, such as the Plan that signed off: desktop main ends a hosted one once the
+    Undo toast would be over, and an engine or Anton agent, which runs no process, ends here with reason
+    ``work_item_closed``. Anything else Close finds, such as an open ask, an agent in a turn or uncommitted files,
+    leaves the work item open for the person's own Close. The end a close owes Answer, once the work item is Done,
+    closes nothing more."""
+    from cowork.factory.session_end import end_session
+    with read_transaction(db_uri=db_uri) as db:
+        try:
+            item = get_work_item_in_transaction(session=db, owner_user_id=owner, work_item_id=work_item_id)
+        except WorkItemNotFound:
+            return
+        if (item.state != "in_progress" or item.flow_step != "answer"
+                or not wrote_closing_note(session=db, session_id=session_id)):
+            return
+    transition(db_uri=db_uri, owner=owner, ids=[work_item_id], action="done", choice=Confirmation(), end_idle_agents=True)
+    with read_transaction(db_uri=db_uri) as db:
+        ending = processless_ends(session=db, item=db.get(FactoryWorkItemRow, work_item_id), at=datetime.now(UTC))
+    for agent in ending:
+        end_session(db_uri=db_uri, session_id=agent.session_id,
+                    close=SessionCloseEnd(work_item_id=agent.work_item_id, launch_seq=agent.launch_seq))
 
 
 def check_merged_item(*, db_uri: str, owner: str, work_item_id: str) -> None:
