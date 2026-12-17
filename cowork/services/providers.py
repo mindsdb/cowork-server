@@ -1492,6 +1492,11 @@ def _provider_error_message(resp: httpx.Response) -> Optional[str]:
 _ZDR_RESTRICTED = "zdr_restricted"
 
 
+# MindsHub's deny detail for a key whose owner may only view the key's workspace.
+WORKSPACE_READ_ONLY_DETAIL = "workspace_read_only"
+_WORKSPACE_READ_ONLY_FALLBACK = "This key's workspace is view-only for you"
+
+
 def _deny_detail(resp: httpx.Response) -> Optional[str]:
     """MindsHub's deny detail on a 403, from the header or the body's ``error.deny_detail``."""
     if resp.status_code != 403:
@@ -1784,8 +1789,8 @@ async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
         if _zdr_restricted(r):
             return {"ok": True}
         # A real key whose owner may only view its workspace: say so rather than "invalid".
-        if _deny_detail(r) == "workspace_read_only":
-            return {"ok": False, "error": _provider_error_message(r) or "This key's workspace is view-only for you"}
+        if _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
+            return {"ok": False, "error": _provider_error_message(r) or _WORKSPACE_READ_ONLY_FALLBACK}
         if r.status_code in (401, 403):
             return {"ok": False, "error": "Invalid API key"}
         if 200 <= r.status_code < 300:
@@ -1847,6 +1852,9 @@ async def validate_openai_compatible(api_key: str, base_url: str = "https://api.
             # opaque "HTTP 400" the user can't act on. Tight match: a permission
             # or quota message also contains "api key" but is not a bad key
             # (ENG-1145 review).
+            # A real key whose owner may only view its workspace: not an invalid key.
+            if is_minds_host(normalized) and _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
+                return {"ok": False, "error": msg or _WORKSPACE_READ_ONLY_FALLBACK}
             if _is_auth_error(r.status_code, msg):
                 return {"ok": False, "error": "Invalid API key"}
             return {"ok": False, "error": msg or f"HTTP {r.status_code}"}
