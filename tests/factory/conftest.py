@@ -38,6 +38,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import connection_rules, launches, lineage, relaunch, write_path
 from cowork.factory.library_contracts import NameFolding
 from cowork.factory.models import FactoryWorkItemRow
+from cowork.factory.shared_context import SharedContextWrite, save_shared_context
 from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository
 from cowork.models.setting import Setting
@@ -194,6 +195,13 @@ def factory_work_item_project(factory_home) -> str:
         session.add(project)
         session.commit()
         return str(project.id)
+
+
+@pytest.fixture
+def shared_context_off(store) -> None:
+    """Save the store's project with Shared context off, for a test that pins a launch text without the
+    shared-context line. A project that never saved the setting reads as on."""
+    save_shared_context(db_uri=store.db_uri, project_id=UUID(store.project_id), write=SharedContextWrite(enabled=False))
 
 
 @pytest.fixture

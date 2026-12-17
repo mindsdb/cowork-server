@@ -55,7 +55,7 @@ def go_launched(store: Store, *, session_id: str, part_label: str | None, ask_id
 
 
 @pytest.mark.parametrize("memory", ["on", "off"])
-def test_a_codex_builds_instructions_open_with_its_frame(store, stored_memory_enabled, memory):
+def test_a_codex_builds_instructions_open_with_its_frame(store, stored_memory_enabled, shared_context_off, memory):
     plant_memory(store)
     stored_memory_enabled("true" if memory == "on" else "false")
     instructions = engine_memory_instructions(
@@ -77,7 +77,7 @@ def test_a_session_with_no_launch_gets_no_frame(store):
     assert instructions.startswith("Own words.")
 
 
-def test_a_codex_build_part_opens_with_its_child_frame(store):
+def test_a_codex_build_part_opens_with_its_child_frame(store, shared_context_off):
     session_id = launched_build(store)
     go_launched(store, session_id=session_id, part_label="api")
     instructions = engine_memory_instructions(
