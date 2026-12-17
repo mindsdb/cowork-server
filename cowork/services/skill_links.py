@@ -331,6 +331,34 @@ def remove_skill_links(slug: str) -> None:
             )
 
 
+def remove_store_links(*, project_dir: Path) -> None:
+    """Remove the links into the skill store from a folder that stays behind.
+
+    For a deleted project whose folder the user chose: the folder stays, and
+    once its row is gone no fan-out (`_all_projects`) visits it again. A link
+    left in its `skills/` would let anything that later works in the folder,
+    such as an agent of the project that lists it as its Library folder,
+    write through it into the live store. Only a link that resolves into
+    `_canon_root()` goes; a real directory and a link the user pointed
+    elsewhere stay. A `skills` that is itself a link is not followed.
+    One link that can't be removed is logged and skipped.
+    """
+    skills_dir = project_dir / "skills"
+    if _is_dir_link(skills_dir) or not skills_dir.is_dir():
+        return
+    store = _canon_root().resolve()
+    for entry in sorted(skills_dir.iterdir()):
+        try:
+            if _is_dir_link(entry) and entry.resolve().is_relative_to(store):
+                _unlink_dir_link(entry)
+        except Exception:
+            logger.warning(
+                "Could not remove skill link %r from a deleted project's folder",
+                entry.name,
+                exc_info=True,
+            )
+
+
 def reconcile_project(
     project_dir: Path, skills: list[Skill], *, project_name: str | None = None
 ) -> None:

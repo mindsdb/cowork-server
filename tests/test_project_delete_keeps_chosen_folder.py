@@ -128,3 +128,141 @@ def test_keeping_the_folder_is_not_logged_as_a_warning(engine, tmp_path, caplog)
 def test_a_missing_project_still_returns_falsy(engine):
     """The 404 branch and the create rollback both test this for truthiness."""
     assert _svc(engine).delete_project(uuid4()) is False
+
+
+def _store_with_skill(tmp_path, monkeypatch) -> Path:
+    import cowork.services.skill_links as skill_links
+
+    store = tmp_path / "skill-store"
+    (store / "safe-skill").mkdir(parents=True)
+    (store / "safe-skill" / "SKILL.md").write_text("live store copy")
+    monkeypatch.setattr(skill_links, "_canon_root", lambda: store)
+    return store
+
+
+def _link_like_create(folder: Path, name: str, monkeypatch) -> None:
+    """The links create makes in a chosen folder, by create's own call.
+
+    Discovery reads the rows through its own session, so it is pointed at
+    this folder only while the links are made."""
+    from types import SimpleNamespace
+
+    import cowork.services.skill_links as skill_links
+
+    skill = SimpleNamespace(name="safe-skill", enabled=True, projects=[], metadata={})
+    with monkeypatch.context() as patch:
+        patch.setattr(skill_links, "_project_dirs", lambda: [])
+        patch.setattr(skill_links, "_external_project_dirs", lambda: {name: folder})
+        skill_links.reconcile_project(folder, [skill], project_name=name)
+
+
+def test_the_store_links_cowork_made_go_with_the_project(engine, tmp_path, monkeypatch):
+    """Left behind, a link lets an agent that later works in the folder (as a
+    Library folder or an extra folder) write into the live skill store."""
+    store = _store_with_skill(tmp_path, monkeypatch)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    creating = _svc(engine)
+    project = creating.create_project("notes", path=folder)
+    _link_like_create(folder, "notes", monkeypatch)
+    link = folder / "skills" / "safe-skill"
+    assert link.is_symlink() and link.resolve() == (store / "safe-skill").resolve()
+
+    assert _svc(engine).delete_project(project.id) is True
+
+    assert not link.is_symlink() and not link.exists()
+    assert (store / "safe-skill" / "SKILL.md").read_text() == "live store copy"
+
+
+def test_the_users_own_skills_stay(engine, tmp_path, monkeypatch):
+    """A real folder under skills/ and a link the user pointed outside the
+    store are the user's, as is every other file."""
+    store = _store_with_skill(tmp_path, monkeypatch)
+    folder = tmp_path / "notes"
+    (folder / "skills" / "my-skill").mkdir(parents=True)
+    (folder / "skills" / "my-skill" / "SKILL.md").write_text("mine")
+    elsewhere = tmp_path / "prompts" / "shared-skill"
+    elsewhere.mkdir(parents=True)
+    (folder / "skills" / "shared-skill").symlink_to(elsewhere, target_is_directory=True)
+    (folder / "draft.md").write_text("keep me")
+    creating = _svc(engine)
+    project = creating.create_project("notes", path=folder)
+    _link_like_create(folder, "notes", monkeypatch)
+
+    _svc(engine).delete_project(project.id)
+
+    assert sorted(p.name for p in (folder / "skills").iterdir()) == ["my-skill", "shared-skill"]
+    assert (folder / "skills" / "my-skill" / "SKILL.md").read_text() == "mine"
+    assert (folder / "skills" / "shared-skill").resolve() == elsewhere.resolve()
+    assert (folder / "draft.md").read_text() == "keep me"
+    assert (store / "safe-skill").is_dir()
+
+
+def test_a_dangling_store_link_goes_too(engine, tmp_path, monkeypatch):
+    """A skill deleted from the store after the link was made."""
+    import shutil
+
+    store = _store_with_skill(tmp_path, monkeypatch)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    creating = _svc(engine)
+    project = creating.create_project("notes", path=folder)
+    _link_like_create(folder, "notes", monkeypatch)
+    shutil.rmtree(store / "safe-skill")
+
+    _svc(engine).delete_project(project.id)
+
+    assert not (folder / "skills" / "safe-skill").is_symlink()
+
+
+def test_a_skills_folder_that_is_a_link_is_not_followed(engine, tmp_path, monkeypatch):
+    """`skills` itself linked into the store: the store's own entries are not
+    links, but nothing under a linked `skills` is touched either way."""
+    store = _store_with_skill(tmp_path, monkeypatch)
+    (store / "store-link").symlink_to(store / "safe-skill", target_is_directory=True)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    (folder / "skills").symlink_to(store, target_is_directory=True)
+    creating = _svc(engine)
+    project = creating.create_project("notes", path=folder)
+
+    _svc(engine).delete_project(project.id)
+
+    assert (store / "store-link").is_symlink()
+    assert (folder / "skills").is_symlink()
+
+
+def test_an_allocated_project_delete_never_reaches_the_link_cleanup(engine, monkeypatch):
+    """Cowork's own folder goes whole; the cleanup is only for a kept folder."""
+    import cowork.services.skill_links as skill_links
+
+    calls: list[Path] = []
+    monkeypatch.setattr(skill_links, "remove_store_links", lambda *, project_dir: calls.append(project_dir))
+    creating = _svc(engine)
+    project = creating.create_project("notes")
+
+    _svc(engine).delete_project(project.id)
+
+    assert calls == []
+
+
+def test_a_failed_cleanup_still_deletes_the_project(engine, tmp_path, monkeypatch, caplog):
+    """The row is committed before the cleanup, so a failure is logged, not raised."""
+    import cowork.services.skill_links as skill_links
+
+    def broken(*, project_dir):
+        raise OSError("read-only volume")
+
+    monkeypatch.setattr(skill_links, "remove_store_links", broken)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    creating = _svc(engine)
+    project = creating.create_project("notes", path=folder)
+
+    with caplog.at_level(logging.ERROR, logger="cowork.services.projects"):
+        assert _svc(engine).delete_project(project.id) is True
+
+    assert _svc(engine).get_project_by_name_or_none("notes") is None
+    assert [r.getMessage() for r in caplog.records if r.name == "cowork.services.projects"] == [
+        "Could not remove skill links from the deleted project's folder"
+    ]
