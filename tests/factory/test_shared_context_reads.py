@@ -16,7 +16,6 @@ from cowork.common.reference_data import PEER_SESSION_MESSAGE, UNTRUSTED_REFEREN
 from cowork.factory import library, mcp_tools, shared_context_reads
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
-from cowork.factory.library_folder import save_library_folder
 from cowork.factory.library_intake import create_source_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import TOOLS
@@ -32,6 +31,7 @@ from tests.factory.test_factory_mcp import agent_token, denials, end, library_ca
 from tests.factory.test_library_project_folder import _put, save_handing_over
 from tests.factory.test_project_notes_write_read import hooks
 from tests.factory.test_shared_context import turn
+from tests.factory.library_folder_saves import save_and_list
 
 OWNER = "owner"
 PEER, DATA = PEER_SESSION_MESSAGE["trust"], UNTRUSTED_REFERENCE["trust"]
@@ -100,7 +100,7 @@ class Shared:
         if hand_over:
             save_handing_over(db_uri=self.db_uri, project_id=self.project_id, folder=path)
         else:
-            save_library_folder(
+            save_and_list(
                 db_uri=self.db_uri, owner_user_id=OWNER, project_id=UUID(self.project_id), picked=str(path),
             )
         return path

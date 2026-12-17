@@ -89,10 +89,11 @@ def test_ask_parent_backfills_lossy_ids_in_order_and_scrubs_historical_displays(
     try:
         with engine.begin() as connection:
             _upgrade(connection, ASK_PARENT)
-            first_preview = _legacy_ask(connection, seq=1, ask_id=first_id, summary="Run a check",
-                                        grant=Grant(type="command", command="make test"))
-            second_preview = _legacy_ask(connection, seq=2, ask_id=second_id, summary="Run another check",
-                                         grant=Grant(type="command", command="make lint"))
+            # Two questions of one agent, so the older one holds the newer one in the Inbox.
+            first_preview = _legacy_ask(connection, seq=1, ask_id=first_id, kind="question", summary="Which check?",
+                                        questions=[AskQuestion(text="Which check?")])
+            second_preview = _legacy_ask(connection, seq=2, ask_id=second_id, kind="question",
+                                         summary="Which other check?", questions=[AskQuestion(text="Which other check?")])
             assert first_preview == second_preview
             stored_id = _legacy_ask(connection, seq=3, ask_id=redacted_id, summary="Check token=illustrative-secret",
                 grant=Grant(type="command", command="make test token=illustrative-secret"), state="answered",
@@ -126,7 +127,7 @@ def test_ask_parent_backfills_lossy_ids_in_order_and_scrubs_historical_displays(
         state = read_factory_state(db_uri=factory_home.db_uri)
         first, second, restored_tool, empty, question, blank = state.open_asks
         assert first.ask_id == first_id and not first.queue_blocked
-        assert second.ask_id == second_id and second.queue_blocked
+        assert second.ask_id == second_id and second.queue_blocked and second.queue_blocked_by == first_id
         assert [prompt.text for prompt in question.questions] == ["Which suite?"]
         # An older tool grant names none of its arguments, so its card can't show the whole call and its tab answers it.
         assert restored_tool.grant.tool_name == "Bash" and restored_tool.answerable_in == ["tab"]
@@ -137,11 +138,11 @@ def test_ask_parent_backfills_lossy_ids_in_order_and_scrubs_historical_displays(
         assert "[redacted]" in summary and "illustrative-secret" not in raw_grant
         assert state_name == "answered" and waited_seconds == 5
         broker = get_ask_broker(db_uri=factory_home.db_uri)
-        for seq, expected_id, kind in [(1, first_id, "permission"), (2, second_id, "permission"), (3, redacted_id, "permission")]:
+        for seq, expected_id, kind in [(1, first_id, "question"), (2, second_id, "question"), (3, redacted_id, "permission")]:
             replay = broker.open(ask=Ask(
                 ask_id=f"fresh-{seq}", kind=kind, session_id="agent", harness="claude_code", summary="Replay",
                 answerable_in=["tab"],
-            ), **SCOPE, source="hook", source_event_id=f"source-{seq}", tool_name="Bash")
+            ), **SCOPE, source="hook", source_event_id=f"source-{seq}", tool_name="Bash" if kind == "permission" else None)
             assert replay.ask_id == expected_id
         assert factory_home.rows(sql="SELECT last_seq FROM factory_stream") == [(8,)]
     finally:

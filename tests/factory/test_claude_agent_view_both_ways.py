@@ -210,6 +210,27 @@ async def parallel_prompt(tab: Tab) -> None:
     await tab.poll_after_allow(sent, 6, "waiting", "permission prompt")
 
 
+async def newer_prompt_allowed_first(tab: Tab) -> None:
+    tab.hook(1, "SessionStart", source="startup")
+    tab.prompt(2, "p1")
+    # Two parallel calls ask at once. Claude Code shows the older one's dialog and keeps the newer one behind it.
+    tab.ask(3)
+    tab.ask(3.4, tool="Write")
+    sent = tab.allow(index=1)
+    await tab.poll_after_allow(sent, 6, "waiting", "permission prompt")
+
+
+async def oldest_prompt_allowed_last(tab: Tab) -> None:
+    tab.hook(1, "SessionStart", source="startup")
+    tab.prompt(2, "p1")
+    tab.ask(3)
+    tab.ask(3.4, tool="Write")
+    tab.allow(index=1)
+    # Another hook of the user's holds the older call's prompt on screen after its allow.
+    sent = tab.allow(index=0)
+    await tab.poll_after_allow(sent, 5, "waiting", "permission prompt")
+
+
 async def stop_beside_idle(tab: Tab) -> None:
     tab.hook(1, "SessionStart", source="startup")
     tab.prompt(2, "p1")
@@ -314,6 +335,15 @@ CASES = [
          facts=[STARTED, FIRST_TURN, BASH, ("ask.sent", "window"), ("ask.opened", "hook", "permission", "Write")],
          row=("needs_you", "full", None, 1, CONVERSATION),
          asks=[("hook", "permission", "open", ["inbox", "tab"], None), ("hook", "permission", "open", ["inbox", "tab"], None)]),
+    Case("an allow of the newer of two prompts while the older shows", "must_stay_free", newer_prompt_allowed_first,
+         facts=[STARTED, FIRST_TURN, BASH, ("ask.opened", "hook", "permission", "Write"), ("ask.sent", "window")],
+         row=("needs_you", "full", None, 1, CONVERSATION),
+         asks=[("hook", "permission", "open", ["inbox", "tab"], None), ("hook", "permission", "open", ["inbox", "tab"], None)]),
+    Case("the oldest of two allowed prompts still shows", "must_hold", oldest_prompt_allowed_last,
+         facts=[STARTED, FIRST_TURN, BASH, ("ask.opened", "hook", "permission", "Write"), ("ask.sent", "window"),
+                ("ask.sent", "window"), ("ask.returned", "agent_view")],
+         row=("needs_you", "full", None, 1, CONVERSATION),
+         asks=[("hook", "permission", "open", ["tab"], "still_asks"), ("hook", "permission", "open", ["inbox", "tab"], None)]),
     Case("a normal Stop next to an idle poll", "must_stay_free", stop_beside_idle,
          facts=[STARTED, FIRST_TURN, ("tool.used", "hook"), ("turn.ended", "hook", 1, "stop", 23.3)],
          row=("idle", "full", None, 1, CONVERSATION), asks=[]),

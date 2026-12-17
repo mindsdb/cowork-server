@@ -754,7 +754,14 @@ class OpenAsk(Ask):
     page_title: str | None = Field(default=None, exclude_if=lambda value: value is None)
     repeatedly_asking: bool
     repeatedly_asking_until: AwareDatetime | None
+    #: Whether an older open ask of the same agent holds this one in the Inbox: ``queue_blocked_by`` names one.
     queue_blocked: bool
+    #: The ``ask_id`` of the older open ask of the same agent that holds this one in the Inbox, its holder
+    #: (``ask_broker.ask_holders``), or None when nothing holds it. The same snapshot lists the holder. The answer
+    #: route refuses an answer to a held ask with ``older_ask_open`` (``AskBroker._require_oldest``), but a
+    #: next-agent card, whose agent keeps working, takes its answer. Mirrored in cowork's
+    #: src/renderer/cowork/factory/asks/types.ts.
+    queue_blocked_by: str | None = None
     #: When an ask in ``recent_expired_asks`` expired, one in ``recent_restarted_asks`` was withdrawn, or one in
     #: the answer history closed (``cowork.factory.schemas.AnswerHistory``); an open ask sends none.
     closed_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)

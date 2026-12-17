@@ -1535,6 +1535,7 @@ async def proxy(token: str, rel_path: str, request: Request, scope: ScopeDep):
 def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
     try:
         from cowork.services.publish import (
+            PublishUrlMissing,
             desktop_artifact_and_base,
             desktop_publish_credential,
         )
@@ -1543,7 +1544,11 @@ def delete_artifact_endpoint(scope: ScopeDep, path: str = Query(...)):
         # Credential resolved after the path so an unresolvable artifact still
         # reports 404 rather than "configure your API key". Only needed at all
         # because delete unpublishes first.
-        api_key, publish_url = desktop_publish_credential()
+        try:
+            api_key, publish_url = desktop_publish_credential()
+        except PublishUrlMissing:
+            # No publisher: a live page refuses at its take-down, anything else deletes.
+            api_key, publish_url = "", ""
         _delete_artifact(
             found.artifact, artifacts_base=found.artifacts_base,
             api_key=api_key, publish_url=publish_url, scope=scope,

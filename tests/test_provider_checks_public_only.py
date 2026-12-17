@@ -26,7 +26,7 @@ import pytest
 from cowork.api.v1.endpoints import settings as settings_endpoint
 from cowork.common.settings.app_settings import default_minds_api_host, get_app_settings
 from cowork.common.settings.user_settings import UserSettings
-from cowork.db.scoped import TenantScope
+from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.handlers import turn_errors as te
 from cowork.handlers.turn_errors import GatewayDenial
 from cowork.schemas.settings import ProviderProbeCard
@@ -146,7 +146,7 @@ def local_mode(monkeypatch):
 
 async def _validate(provider: str, base_url: str | None, *, api_key: str = "sk-x") -> dict:
     body = settings_endpoint._ValidateProviderBody(provider=provider, api_key=api_key, base_url=base_url)
-    return await settings_endpoint.validate_provider_endpoint(body)
+    return await settings_endpoint.validate_provider_endpoint(body, LOCAL_SCOPE)
 
 
 async def _test_providers(monkeypatch, cards: list[dict]) -> dict:

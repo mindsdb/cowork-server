@@ -94,10 +94,19 @@ from cowork.factory.library_contracts import (
     PROJECT_NOTE_KINDS,
     NameFolding,
     ProjectNoteKind,
+    SkippedFile,
     created_page_id,
     path_key,
 )
-from cowork.factory.library_watcher import refresh_watch_targets
+from cowork.factory.library_folder_runs import (
+    WATCHES_WAIT_SECONDS,
+    LibraryFolderRun,
+    Run,
+    begin_run,
+    drop_run,
+    library_folder_run,
+)
+from cowork.factory.library_watcher import WatchRefresh, refresh_watch_targets, wait_for_watch_targets
 from cowork.factory.models import (
     AskRow,
     FactoryHostedTab,
@@ -129,8 +138,9 @@ from cowork.services.projects import display_label
 logger = logging.getLogger(__name__)
 
 #: The most pages one write transaction of a listing adds, so a large folder
-#: lists in a few transactions and never holds the writer for long.
-LISTING_BATCH_PAGES = 500
+#: never holds the writer for long, and a run's count of written pages moves
+#: within a second.
+LISTING_BATCH_PAGES = 100
 #: The most file bytes a listing holds in memory for one batch.
 _LISTING_BATCH_BYTES = 64 * 1024 * 1024
 
@@ -217,14 +227,9 @@ class ProjectLibraryFolder(BaseModel):
     #: Each top-level file in the folder that is one of the project's own pages, which the person handed over at
     #: the Save, in ``PROJECT_NOTE_KINDS`` order (``_project_page_files``).
     project_page_files: list[ProjectPageFile] = Field(default_factory=list)
-
-
-class SkippedFile(BaseModel):
-    """A Markdown file a listing found but made no page for, and why."""
-
-    #: Its path in the folder, ``/``-separated, with each byte of a name that isn't valid UTF-8 shown as U+FFFD.
-    path: str
-    reason: LibrarySkipReason
+    #: The run over the folder that goes now, or the last one that ended in this sidecar: a Save, a Look or the
+    #: start listing (``library_folder_runs``). None before the first.
+    run: LibraryFolderRun | None = None
 
 
 class ProjectLibraryFolderListing(ProjectLibraryFolder):
@@ -808,6 +813,7 @@ class _Walker:
 
     def __init__(
         self, *, folder: Path, device: int, managed: _FolderId | None, stop: threading.Event | None,
+        found: FolderWalk | None = None,
     ) -> None:
         self.folder = folder
         #: The device number of the Library folder's volume, where its Save learned how names compare.
@@ -816,7 +822,8 @@ class _Walker:
         self.managed = managed
         #: Set at shutdown, which ends the walk at its next entry or folder.
         self.stop = stop
-        self.found = FolderWalk()
+        #: What the walk found, which a run's GET reads while the walk counts.
+        self.found = FolderWalk() if found is None else found
 
     def _stopped(self) -> bool:
         """Whether a set stop ends the walk, which the walk then records."""
@@ -936,7 +943,9 @@ class _Walker:
         return True
 
 
-def walk_library_folder(*, folder: Path, stop: threading.Event | None = None) -> FolderWalk:
+def walk_library_folder(
+    *, folder: Path, stop: threading.Event | None = None, found: FolderWalk | None = None,
+) -> FolderWalk:
     """Every Markdown file in ``folder`` that a page may hold, without
     opening one but the folder's ignore files.
 
@@ -983,7 +992,8 @@ def walk_library_folder(*, folder: Path, stop: threading.Event | None = None) ->
     (``FolderWalk.over_limit``). It counts a Markdown file under a name a
     page can't hold, or whose modification time it can't read, among
     ``skipped``. A set ``stop`` ends the walk at its next entry or
-    folder (``FolderWalk.stopped``).
+    folder (``FolderWalk.stopped``). ``found`` is an empty record the walk
+    fills as it goes, so a run's GET can count the files found so far.
 
     Raises ``LibraryFolderError`` ``library_folder_not_found`` when the
     folder isn't there or isn't a folder, ``library_folder_link`` when it is
@@ -997,7 +1007,7 @@ def walk_library_folder(*, folder: Path, stop: threading.Event | None = None) ->
     try:
         with _page_folder(folder=_own_folder(folder=folder), create=False) as pinned:
             info = os.fstat(pinned.fd) if pinned.fd is not None else pinned.path.lstat()
-            walker = _Walker(folder=folder, device=info.st_dev, managed=managed, stop=stop)
+            walker = _Walker(folder=folder, device=info.st_dev, managed=managed, stop=stop, found=found)
             walker.walk(pinned=pinned, parts=())
     except PageLocationError as error:
         raise LibraryFolderError(code="library_folder_not_found") from error
@@ -1143,11 +1153,13 @@ def _answer(*, session: Session, project_id: UUID) -> ProjectLibraryFolder:
 
 
 def read_library_folder(*, db_uri: str, project_id: UUID) -> ProjectLibraryFolder:
-    """The project's Library folder setting. Raises
-    ``LibraryFolderProjectNotFound`` for an unknown project."""
+    """The project's Library folder setting, with its run in this sidecar
+    (``library_folder_run``). Raises ``LibraryFolderProjectNotFound`` for an
+    unknown project."""
     with read_transaction(db_uri=db_uri) as session:
         _project(session=session, project_id=project_id)
-        return _answer(session=session, project_id=project_id)
+        answer = _answer(session=session, project_id=project_id)
+    return answer.model_copy(update={"run": library_folder_run(db_uri=db_uri, project_id=str(project_id))})
 
 
 def _picked_folder(*, picked: str) -> Path:
@@ -1227,7 +1239,7 @@ def _saved_setting(*, session: Session, project_id: UUID, picked: str) -> Projec
     return _answer(session=session, project_id=project_id)
 
 
-def _in_place_folders(*, session: Session) -> list[ProjectFolder]:
+def _in_place_folders(*, session: Session, project_id: UUID | None) -> list[ProjectFolder]:
     """Each folder a project in this store has its agents work in in place,
     by project name: its own folder (``Project.path``), which Anton's chats
     get whole, and each folder it lists and each checkout with no remote
@@ -1236,7 +1248,19 @@ def _in_place_folders(*, session: Session) -> list[ProjectFolder]:
     worktrees of it, so a notes repository a project names may still be a
     Library folder. The Library's own code runs no git there, while Factory's
     worktree commands for that repository, such as ``git worktree add``,
-    still run in its checkout."""
+    still run in its checkout.
+
+    ``project_id``'s own folder is left out, so a project may keep its
+    Library in its own Location (``None``, for a project not made yet,
+    leaves none out): its agents' edits there list as outside
+    versions, as they do in the project's own extra folders. A folder it
+    lists still counts, since Factory's agents work there in place and the
+    folder's own check refuses a Library folder from its side
+    (``ProjectRepositoryService._refuse_a_library_folder``). Deleting a
+    project removes only a folder Cowork made for it in the projects root
+    (``ProjectService.delete_project``), and that root is one of Cowork's
+    data folders (``private_stores``), which the data-folder refusal takes
+    first, so no Library folder sits where a delete removes it."""
     projects = list(session.exec(select(Project).order_by(Project.name)))
     codes = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_projects_for(projects)
     folders = []
@@ -1245,9 +1269,12 @@ def _in_place_folders(*, session: Session) -> list[ProjectFolder]:
             (folder, in_place_kind(resource=resource)) for resource in code.resources
             if (folder := in_place_folder(resource=resource)) is not None
         ]
+        own: tuple[tuple[str, LibraryFolderClashKind], ...] = (
+            () if project.id == project_id else ((project.path, "location"),)
+        )
         folders += [
             ProjectFolder(folder=Path(folder), project_name=display_label(project), kind=kind, project_id=project.id)
-            for folder, kind in ((project.path, "location"), *listed)
+            for folder, kind in (*own, *listed)
         ]
     return folders
 
@@ -1320,6 +1347,8 @@ def _refuse_overlaps(
     A project's agents work unasked in the folders it has them work in in
     place (``_in_place_folders``), this project's included, and in another
     project's extra folders, in this store and the other stores of this build.
+    This project's own folder doesn't count, so a project may keep its
+    Library in its own Location, as ``_in_place_folders`` says.
     The files they work on would list as this project's pages, as a
     worktree's would, and a page edit would rewrite a file in their work.
     This project's own extra folders are the person's own grant to its
@@ -1378,7 +1407,8 @@ def _refuse_overlaps(
     if any(real_folders_overlap(left=real, right=root) for root in worktrees):
         raise LibraryFolderError(code="library_folder_worktrees_folder")
     agents_work = [
-        *_in_place_folders(session=session), *_other_projects_extra_folders(session=session, project_id=project_id),
+        *_in_place_folders(session=session, project_id=project_id),
+        *_other_projects_extra_folders(session=session, project_id=project_id),
         *others.project_folders, *others.extra_folders,
     ]
     for each in agents_work:
@@ -1600,13 +1630,16 @@ class _CheckedPick(NamedTuple):
     walk: FolderWalk
 
 
-def _check_pick(*, db_uri: str, project_id: UUID, picked: str) -> ProjectLibraryFolder | _CheckedPick:
+def _check_pick(
+    *, db_uri: str, project_id: UUID, picked: str, found: FolderWalk | None = None,
+) -> ProjectLibraryFolder | _CheckedPick:
     """A Save's checks before its write, which its plan runs too, so the plan
     refuses what the Save would, in the same order: the setting
     (``_saved_setting``), the picked folder (``_picked_folder``), the
     overlaps (``_refuse_overlaps``), then the walk, with no lock held, and
     the size limits (``_refuse_too_large``). Answers the project's setting
-    when ``picked`` names the folder it already has."""
+    when ``picked`` names the folder it already has. The walk fills
+    ``found`` as it goes (``walk_library_folder``)."""
     with read_transaction(db_uri=db_uri) as session:
         _project(session=session, project_id=project_id)
         saved = _saved_setting(session=session, project_id=project_id, picked=picked)
@@ -1616,7 +1649,7 @@ def _check_pick(*, db_uri: str, project_id: UUID, picked: str) -> ProjectLibrary
         others = other_stores_folders(db_uri=db_uri)
         _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder, others=others)
         to_copy = _save_copy(session=session, project_id=project_id)
-    walk = walk_library_folder(folder=folder)
+    walk = walk_library_folder(folder=folder, found=found)
     _refuse_too_large(folder=folder, walk=walk, copy=to_copy)
     return _CheckedPick(folder=folder, others=others, to_copy=to_copy, walk=walk)
 
@@ -1726,13 +1759,28 @@ def _check_hand_over(
 def save_library_folder(
     *, db_uri: str, owner_user_id: str, project_id: UUID, picked: str,
     hand_over: Sequence[ProjectPageHandOver] = (),
-) -> ProjectLibraryFolderListing:
+) -> ProjectLibraryFolder:
     """Save ``picked`` as the project's Library folder, copy the project's
-    earlier pages into it, and list it.
+    earlier pages into it, answer the saved setting, and list the folder on
+    a thread of its own, whose run the setting's ``run`` reports
+    (``library_folder_runs``).
+
+    The Save starts its run before it walks the folder, so the folder's GET
+    counts the files the walk finds while the request goes. Every refusal
+    below comes before the write commits, so the request answers it and the
+    run is dropped. Once the write commits, the run's thread lists the
+    folder, then waits for the file watcher to watch its pages, and the run
+    ends ``listed``, or ``failed`` with the phase it stopped in, the pages
+    its writes committed and its refusal. A failed listing leaves the
+    folder saved, and "Look for new files" lists the rest.
+
+    While a run over the project's folder goes, a Save starts nothing and
+    answers the setting with that run, so a second window never walks the
+    folder twice.
 
     A Save of the folder the project already has, in any spelling the
     folder's volume opens as that folder (``same_folder``), answers the
-    setting with ``listed`` 0 and changes nothing: it copies no page, lists
+    setting and changes nothing: it copies no page, lists
     nothing and keeps ``saved_at`` (``_saved_setting``). So does a Save that finds, under the
     writer lock, the same folder saved while it walked.
 
@@ -1782,11 +1830,42 @@ def save_library_folder(
     other file lists as an ordinary page. Raises
     ``LibraryFolderProjectNotFound`` for an unknown project.
     """
+    run = begin_run(db_uri=db_uri, project_id=str(project_id), kind="save")
+    if run is None:
+        return read_library_folder(db_uri=db_uri, project_id=project_id)
+    try:
+        saved = _save_and_copy(
+            db_uri=db_uri, owner_user_id=owner_user_id, project_id=project_id, picked=picked, hand_over=hand_over,
+            run=run,
+        )
+    except BaseException:
+        drop_run(db_uri=db_uri, project_id=str(project_id), run=run)
+        raise
+    if saved is not None:
+        drop_run(db_uri=db_uri, project_id=str(project_id), run=run)
+        return saved.model_copy(update={"run": library_folder_run(db_uri=db_uri, project_id=str(project_id))})
+    # The walk's files, until the listing learns which of them are new, so the answer already reads as a listing.
+    run.count.total = len(run.walk.files)
+    run.thread = threading.Thread(
+        target=_list_after_save, name="library-folder-save", daemon=True,
+        kwargs={"db_uri": db_uri, "project_id": project_id, "owner_user_id": owner_user_id, "run": run},
+    )
+    run.thread.start()
+    return read_library_folder(db_uri=db_uri, project_id=project_id)
+
+
+def _save_and_copy(
+    *, db_uri: str, owner_user_id: str, project_id: UUID, picked: str, hand_over: Sequence[ProjectPageHandOver],
+    run: Run,
+) -> ProjectLibraryFolder | None:
+    """A Save's checks, walk and write (``save_library_folder``). Answers the
+    setting when the project already has the picked folder, and None once
+    the write saved it, with the walk in ``run.walk``."""
     from cowork.factory.library_purge import drop_untouched_project_page_in_transaction, remove_dropped_store_file
 
-    checked = _check_pick(db_uri=db_uri, project_id=project_id, picked=picked)
+    checked = _check_pick(db_uri=db_uri, project_id=project_id, picked=picked, found=run.walk)
     if isinstance(checked, ProjectLibraryFolder):
-        return ProjectLibraryFolderListing(**checked.model_dump(), listed=0)
+        return checked
     folder, others, walk = checked.folder, checked.others, checked.walk
     at = datetime.now(UTC)
     copy: FolderCopy | None = None
@@ -1796,7 +1875,7 @@ def save_library_folder(
             saved = _saved_setting(session=session, project_id=project_id, picked=picked)
             if saved is not None:
                 # A Save of the same folder landed while this one walked it.
-                return ProjectLibraryFolderListing(**saved.model_dump(), listed=0)
+                return saved
             _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder, others=others)
             # The folder, or a folder above it, may have become a link since the
             # check: the write check and the copy then write nothing.
@@ -1861,32 +1940,74 @@ def save_library_folder(
             "handed_over": len(hand_over), "templates_dropped": len(dropped),
         },
     )
+    return None
+
+
+def _list_after_save(*, db_uri: str, project_id: UUID, owner_user_id: str, run: Run) -> None:
+    """A saved folder's run, on its own thread: list the folder from the
+    Save's walk, then wait for the file watcher to watch its pages. A
+    failure ends the run ``failed`` and leaves the folder saved, since its
+    write committed; "Look for new files" lists it again. A project deleted
+    meanwhile drops its run."""
     try:
         # Every page of the project now has its file in the new folder.
-        refresh_watch_targets(db_uri=db_uri)
+        copied = refresh_watch_targets(db_uri=db_uri)
         notifier_for(db_uri=db_uri).publish_state_change()
         # The Save's own walk, so the folder is walked once. The copy wrote only
         # the project's own pages, which the listing never lists again, and a file
         # added since the walk lists at the next listing.
-        listed = list_library_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id, walk=walk)
+        listed = list_library_folder(
+            db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id, stop=run.stop, walk=run.walk, run=run,
+        )
+        if run.count.stopped:
+            # The sidecar's shutdown stopped the listing; its start listing lists the rest.
+            run.fail(reason=None)
+            return
+        run.waiting_for_watches = True
+        _wait_for_watches(refreshes=(copied, run.count.watch_refresh), run=run, project_id=project_id)
+        run.ended = listed
+    except LibraryFolderProjectNotFound:
+        drop_run(db_uri=db_uri, project_id=str(project_id), run=run)
     except Exception as error:
-        # The folder is saved, so the Save answers it; "Look for new files"
-        # lists it again. A refusal such as ``library_folder_unreadable``
-        # logs its code, and an error no refusal names, such as EIO, or a
-        # batch's write that SQLite refuses on a full disk or a writer
-        # another process holds past the busy timeout, logs none. A failed
-        # refresh of the watch or wake of the windows skips the listing and
-        # logs the same way.
+        # A refusal such as ``library_folder_unreadable`` logs its code, and an
+        # error no refusal names, such as EIO, or a batch's write that SQLite
+        # refuses on a full disk or a writer another process holds past the
+        # busy timeout, logs none. A failed refresh of the watch or wake of the
+        # windows ends the run the same way.
+        reason = error.code if isinstance(error, LibraryFolderError) else None
         logger.warning(
             "Could not list a project's Library folder after its Save",
             extra={
                 "event": "factory_library_folder_list_after_save", "project_id": str(project_id),
-                "reason": error.code if isinstance(error, LibraryFolderError) else None,
-                "error_class": type(error).__name__,
+                "reason": reason, "error_class": type(error).__name__, "phase": run.phase(),
+                "listed": run.count.committed,
             },
         )
-        listed = LibraryFolderListed()
-    return _listing(db_uri=db_uri, project_id=project_id, listed=listed)
+        run.fail(reason=reason)
+    finally:
+        try:
+            # The windows read the run's end from the folder's GET.
+            notifier_for(db_uri=db_uri).publish_state_change()
+        except Exception as error:
+            logger.warning(
+                "Could not wake the windows after a Library folder's run",
+                extra={"event": "factory_library_folder_run_wake_failed", "error_class": type(error).__name__},
+            )
+
+
+def _wait_for_watches(*, refreshes: tuple[WatchRefresh | None, ...], run: Run, project_id: UUID) -> None:
+    """Wait for the newest watcher refresh the Save asked for, which covers
+    the ones before it. A wait that times out ends the run anyway and logs
+    it, so a stuck watcher never holds the row on its watches line."""
+    asked = [refresh for refresh in refreshes if refresh is not None]
+    if not asked:
+        return
+    newest = max(asked, key=lambda refresh: refresh.ticket)
+    if not wait_for_watch_targets(refresh=newest, timeout=WATCHES_WAIT_SECONDS, stop=run.stop):
+        logger.warning(
+            "The Library folder's watches were not set up before its Save's run ended",
+            extra={"event": "factory_library_folder_watches_not_ready", "project_id": str(project_id)},
+        )
 
 
 def _listing(*, db_uri: str, project_id: UUID, listed: LibraryFolderListed) -> ProjectLibraryFolderListing:
@@ -2028,7 +2149,13 @@ class _ReadFile(NamedTuple):
 
 @dataclass
 class _ListingCount:
+    #: The files the listing reads, once ``_new_files`` has picked them; None while the walk goes.
+    total: int | None = None
+    #: The files of ``total`` taken up so far, before their batch's write: read, skipped, or gone since the walk.
+    read: int = 0
     listed: int = 0
+    #: The pages whose batch's write committed.
+    committed: int = 0
     #: Files that were links or over the size limit when read, or couldn't be read. A file gone or replaced by
     #: something other than a file since the walk is in neither list: the folder no longer holds it.
     unread: list[SkippedFile] = field(default_factory=list)
@@ -2038,6 +2165,8 @@ class _ListingCount:
     taken: int = 0
     #: Whether a set stop ended the listing before its last batch's write.
     stopped: bool = False
+    #: The watcher refresh the listing asked for after it added or deleted pages (``refresh_watch_targets``).
+    watch_refresh: WatchRefresh | None = None
 
 
 #: What a read that found no bytes to list answers, as the reason a listing
@@ -2062,6 +2191,7 @@ def _read_batches(
         if stop is not None and stop.is_set():
             count.stopped = True
             return
+        count.read += 1
         try:
             snapshot = _page_snapshot(location=folder_page_location(folder=folder, path=file.path))
         except (OSError, PageLocationError):
@@ -2253,7 +2383,7 @@ def _remove_ignored_listed_pages(
 
 def list_library_folder(
     *, db_uri: str, project_id: UUID, owner_user_id: str, stop: threading.Event | None = None,
-    walk: FolderWalk | None = None,
+    walk: FolderWalk | None = None, run: Run | None = None,
 ) -> LibraryFolderListed:
     """Add a page for each Markdown file in the project's Library folder that
     no page holds yet, and answer how many it added and what it left out.
@@ -2273,7 +2403,9 @@ def list_library_folder(
     its read found it (``_read_batches``). A file another listing added
     first, or one no page keeps, is skipped. Every listing that ends sets
     ``listed_at``. ``walk`` is a Save's own walk of the folder, which the
-    listing takes instead of walking the folder again.
+    listing takes instead of walking the folder again. ``run`` is the run
+    whose GET reports the listing: the walk fills its ``walk`` and the
+    listing its ``count`` as they go.
 
     Every listing whose walk ends, one over a limit too, then deletes each
     page a listing made from a file that the folder's ignore files now
@@ -2307,12 +2439,14 @@ def list_library_folder(
     """
     saved = _saved_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id)
     if walk is None:
-        walk = walk_library_folder(folder=saved.folder, stop=stop)
-    count = _ListingCount(stopped=walk.stopped)
+        walk = walk_library_folder(folder=saved.folder, stop=stop, found=None if run is None else run.walk)
+    count = _ListingCount() if run is None else run.count
+    count.stopped = walk.stopped
     if not walk.stopped and walk.over_limit is None:
         with read_transaction(db_uri=db_uri) as session:
             known = _known(session=session, project_id=project_id, walk=walk)
         new_files = _new_files(folder=saved.folder, walk=walk, known=known, names=saved.names)
+        count.total = len(new_files)
         for batch in _read_batches(folder=saved.folder, files=new_files, count=count, stop=stop):
             if stop is not None and stop.is_set():
                 count.stopped = True
@@ -2322,6 +2456,7 @@ def list_library_folder(
                 if row is None:
                     break
                 _list_batch(session=session, row=row, batch=batch, at=datetime.now(UTC), count=count)
+            count.committed = count.listed
     removed = 0 if walk.stopped else _remove_ignored_listed_pages(
         db_uri=db_uri, project_id=project_id, saved=saved, walk=walk, stop=stop,
     )
@@ -2353,7 +2488,7 @@ def list_library_folder(
         },
     )
     if count.listed or removed:
-        refresh_watch_targets(db_uri=db_uri)
+        count.watch_refresh = refresh_watch_targets(db_uri=db_uri)
     if not walk.stopped:
         notifier_for(db_uri=db_uri).publish_state_change()
     if walk.over_limit is not None:
@@ -2367,12 +2502,23 @@ def list_library_folder(
 
 def list_project_library_folder(*, db_uri: str, project_id: UUID, owner_user_id: str) -> ProjectLibraryFolderListing:
     """"Look for new files": list the project's Library folder and answer the
-    setting with what the listing did (``LibraryFolderListed``). Raises as
-    ``list_library_folder`` does, and ``LibraryFolderProjectNotFound`` for an
-    unknown project."""
+    setting with what the listing did (``LibraryFolderListed``). The listing
+    is a run (``library_folder_runs``), so the folder's GET counts it while
+    the request goes. While another run over the folder goes, it lists
+    nothing and answers that run. Raises as ``list_library_folder`` does,
+    and ``LibraryFolderProjectNotFound`` for an unknown project; the
+    request answers a refusal, so its run is dropped."""
     with read_transaction(db_uri=db_uri) as session:
         _project(session=session, project_id=project_id)
-    listed = list_library_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id)
+    run = begin_run(db_uri=db_uri, project_id=str(project_id), kind="look")
+    if run is None:
+        return _listing(db_uri=db_uri, project_id=project_id, listed=LibraryFolderListed())
+    try:
+        listed = list_library_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id, run=run)
+    except BaseException:
+        drop_run(db_uri=db_uri, project_id=str(project_id), run=run)
+        raise
+    run.ended = listed
     return _listing(db_uri=db_uri, project_id=project_id, listed=listed)
 
 
@@ -2403,9 +2549,19 @@ def list_library_folders_at_start(*, db_uri: str, stop: threading.Event | None =
     for project_id in project_ids:
         if stop is not None and stop.is_set():
             return
+        run = begin_run(db_uri=db_uri, project_id=str(project_id), kind="start")
+        if run is None:
+            # A Look or a Save that came first lists the folder.
+            continue
         try:
-            list_library_folder(db_uri=db_uri, project_id=project_id, owner_user_id=owner, stop=stop)
+            listed = list_library_folder(
+                db_uri=db_uri, project_id=project_id, owner_user_id=owner, stop=stop, run=run,
+            )
         except Exception as error:
+            if isinstance(error, LibraryFolderProjectNotFound):
+                drop_run(db_uri=db_uri, project_id=str(project_id), run=run)
+            else:
+                run.fail(reason=error.code if isinstance(error, LibraryFolderError) else None)
             logger.warning(
                 "Could not list a project's Library folder at start",
                 extra={
@@ -2414,6 +2570,11 @@ def list_library_folders_at_start(*, db_uri: str, stop: threading.Event | None =
                     "reason": error.code if isinstance(error, LibraryFolderError) else None,
                 },
             )
+            continue
+        if run.count.stopped:
+            run.fail(reason=None)
+        else:
+            run.ended = listed
 
 
 async def list_library_folders_after_start(*, db_uri: str) -> None:

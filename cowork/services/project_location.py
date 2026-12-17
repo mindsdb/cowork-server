@@ -76,7 +76,7 @@ def refuse_location(*, session: Session, folder: Path, others: OtherStoresFolder
     real = real_folder(folder=folder)
     factory = _has_factory_tables(session=session)
     agents_work: list[ProjectFolder] = [
-        *_in_place_folders(session=session),
+        *_in_place_folders(session=session, project_id=None),
         *(_other_projects_extra_folders(session=session, project_id=None) if factory else []),
         *others.project_folders, *others.extra_folders,
     ]

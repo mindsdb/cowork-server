@@ -997,6 +997,11 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(mindshub_reads)
         await _cancel_and_wait(library_watch)
         await _cancel_and_wait(library_folder_listing)
+        if factory_store is not None:
+            from cowork.factory.library_folder_runs import stop_library_folder_runs
+
+            # A Save lists its folder on a thread of its own, which writes to the store until it stops.
+            await asyncio.to_thread(stop_library_folder_runs)
         await _cancel_and_wait(price_refresh)
         await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:

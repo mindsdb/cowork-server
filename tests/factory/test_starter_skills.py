@@ -617,7 +617,7 @@ def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs()
              "finish the merge in each affected repository", "part_set", "merged", "checks on the combined result",
              "parts passed separately", "failing combined check blocks the sign-off, draft pr requests and hand-off",
              "fix the failure", "ask_user", "repository and failing command", "repeat the checks",
-             "pass in every repository", "after the sign-off", "one draft pr per", "pr_create_draft", "merge order", "allow once")
+             "pass in every repository", "after the sign-off", "one draft pr per", "pr_create_draft", "merge_after", "allow once")
     in_order(parent, "tool is missing", "no git push or gh", "no draft pr opened")
 
 

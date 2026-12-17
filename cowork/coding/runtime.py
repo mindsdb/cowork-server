@@ -49,6 +49,8 @@ def _zdr_known_on(credentials: EngineCredentials) -> bool:
     """Codex runs on MindsHub, which drops web search under ZDR: asked only for a session that wants it."""
     from cowork.services.mindshub_zdr import zdr_known_on_blocking
 
+    if not credentials.reads_zdr:
+        return False
     return zdr_known_on_blocking(
         bearer_token=credentials.minds_api_key, org_id=credentials.org_id, user_id=credentials.user_id,
     )
@@ -255,6 +257,7 @@ class RuntimeManager:
                 extra_folders = tuple(launch_extra_folders(
                     db_uri=self._factory_db_uri, project_id=session.project_id or "",
                     besides=(*(item.workspace_path for item in workspaces), *session.additional_dirs),
+                    codex=True,
                 ))
                 instructions = engine_memory_instructions(
                     db_uri=self._factory_db_uri, session_id=session.id, project_id=session.project_id,

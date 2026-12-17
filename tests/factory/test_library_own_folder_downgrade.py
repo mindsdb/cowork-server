@@ -17,8 +17,8 @@ import pytest
 from cowork.common.paths import rejoined_path
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import library, library_files, write_path
-from cowork.factory.library_folder import save_library_folder
 from tests.factory.conftest import _set_folder
+from tests.factory.library_folder_saves import save_and_list
 from tests.factory.library_own_folder_deletes import (
     _archived_page_in_own_folder,
     _crash_after_the_move,
@@ -421,7 +421,7 @@ def test_a_marker_in_a_library_folder_at_a_volumes_root_settles_past_its_trashes
     removes the page's file, Cowork's own bytes; or the documented downgrade finds nothing to give back and reaches
     the preceding build's head."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
-    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project), picked=str(volume_root))
+    save_and_list(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project), picked=str(volume_root))
     page_id = _store_page(db_uri=db_uri, project_id=project, kind="source")
     file = volume_root / _row(db_uri=db_uri, page_id=page_id).path
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
@@ -459,7 +459,7 @@ def test_a_refused_downgrade_run_again_or_a_start_settles_the_marker_of_a_file_i
     comes back at its page's name."""
     db_uri = factory_home.db_uri
     alpha, beta = factory_work_item_project, add_factory_project(name="beta")
-    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(alpha), picked=str(volume_root))
+    save_and_list(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(alpha), picked=str(volume_root))
     beta_notes = tmp_path / "Beta notes"
     beta_notes.mkdir()
     _set_folder(db_uri=db_uri, project_id=beta, folder=beta_notes)
