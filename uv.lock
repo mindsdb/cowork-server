@@ -142,8 +142,8 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.17.1rc5.dev10+g9310d2231"
-source = { git = "https://github.com/mindsdb/anton?rev=9310d2231bfc18c76024d95d0b6d732e0fb7ec57#9310d2231bfc18c76024d95d0b6d732e0fb7ec57" }
+version = "2.26.12.17.1rc5.dev11+gb26338d2d"
+source = { git = "https://github.com/mindsdb/anton?rev=b26338d2db2c630f08fdda7307ffb861b6c7d957#b26338d2db2c630f08fdda7307ffb861b6c7d957" }
 dependencies = [
     { name = "anthropic" },
     { name = "anyio" },
@@ -459,7 +459,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'channels'", specifier = ">=3.9.0" },
     { name = "alembic", specifier = ">=1.17.0" },
-    { name = "anton-agent", git = "https://github.com/mindsdb/anton?rev=9310d2231bfc18c76024d95d0b6d732e0fb7ec57" },
+    { name = "anton-agent", git = "https://github.com/mindsdb/anton?rev=b26338d2db2c630f08fdda7307ffb861b6c7d957" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "beautifulsoup4", specifier = "==4.15.0" },
     { name = "cryptography", specifier = ">=48.0.0,<51" },
