@@ -2,9 +2,10 @@
 
 The project holds a README, Context, State and Log, the coordinator's findings page, two sources (one added for a
 work item), and two agents, Build on one work item and Review on another, each with a note, a findings page and a
-plan. A third agent belongs to another project. Every caller reads every page. With the setting off, each answer is
-the one ``library_read`` gives without the setting, so ``OFF`` holds at the commit before the setting too. Turning it
-on opens the README, Context and State to every agent of the project and nothing else."""
+plan. A third agent belongs to another project. Every caller reads every page. With the setting saved off, each
+answer is the one ``library_read`` gives without the setting, so ``OFF`` holds at the commit before the setting too.
+The setting is on until the project saves it off: a project that never saved it reads as ``ON``, which opens the
+README, Context and State to every agent of the project and nothing else."""
 
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -47,6 +48,8 @@ OFF = {
 #: What turning it on adds: the README, Context and State, for each agent of the project that read none of them.
 ADDED = {caller: {"readme", "context", "state"} for caller in CALLERS
          if caller not in ("current coordinator", "another project's agent")}
+#: What each caller reads with the setting on, saved or never saved.
+ON = {caller: OFF[caller] | ADDED.get(caller, set()) for caller in CALLERS}
 
 
 @pytest.fixture
@@ -117,13 +120,19 @@ async def readable(mcp, *, tokens: dict[str, str], pages: dict[str, str]) -> dic
     return found
 
 
-async def test_with_the_setting_off_each_caller_reads_what_it_did_before_the_setting(
-    store, factory_work_item_project, add_factory_project,
+@pytest.mark.parametrize(("saved", "expected"), [(None, ON), (False, OFF), (True, ON)],
+                         ids=["never saved", "saved off", "saved on"])
+async def test_each_caller_reads_what_the_projects_saved_setting_allows(
+    store, factory_work_item_project, add_factory_project, saved, expected,
 ):
+    """A project that never saved the setting reads as on; one saved off reads what it did before the setting."""
+    from tests.factory.test_shared_context import save_or_leave
+
     async with hooks(store) as mcp:
         tokens, pages = await project(mcp, db_uri=store.db_uri, project_id=factory_work_item_project,
                                       other_project_id=add_factory_project(name="beta"))
-        assert await readable(mcp, tokens=tokens, pages=pages) == OFF
+        save_or_leave(db_uri=store.db_uri, project_id=factory_work_item_project, saved=saved)
+        assert await readable(mcp, tokens=tokens, pages=pages) == expected
 
 
 async def test_turning_it_on_opens_the_readme_context_and_state_and_nothing_else(
@@ -134,16 +143,19 @@ async def test_turning_it_on_opens_the_readme_context_and_state_and_nothing_else
     other = add_factory_project(name="beta")
     async with hooks(store) as mcp:
         tokens, pages = await project(mcp, db_uri=store.db_uri, project_id=factory_work_item_project, other_project_id=other)
+        turn(db_uri=store.db_uri, project_id=factory_work_item_project, enabled=False)
+        off = await readable(mcp, tokens=tokens, pages=pages)
         turn(db_uri=store.db_uri, project_id=factory_work_item_project, enabled=True)
         on = await readable(mcp, tokens=tokens, pages=pages)
-        # Another project's setting opens that project's pages alone.
-        turn(db_uri=store.db_uri, project_id=other, enabled=True)
-        both_on = await readable(mcp, tokens=tokens, pages=pages)
+        # Another project's setting opens or closes that project's pages alone.
+        turn(db_uri=store.db_uri, project_id=other, enabled=False)
+        other_off = await readable(mcp, tokens=tokens, pages=pages)
         turn(db_uri=store.db_uri, project_id=factory_work_item_project, enabled=False)
         off_again = await readable(mcp, tokens=tokens, pages=pages)
+    assert off == OFF
     assert {caller: on[caller] - OFF[caller] for caller in CALLERS if on[caller] != OFF[caller]} == ADDED
     assert all(OFF[caller] <= on[caller] for caller in CALLERS)
-    assert both_on == on
+    assert other_off == on
     assert off_again == OFF
 
 

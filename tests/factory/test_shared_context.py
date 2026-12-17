@@ -4,7 +4,7 @@ from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
-from sqlmodel import Session, delete
+from sqlmodel import Session, create_engine, delete
 
 from cowork.db.session import get_engine
 from cowork.factory import launch_routes
@@ -46,6 +46,13 @@ def turn(*, db_uri: str, project_id: str, enabled: bool) -> None:
     save_shared_context(db_uri=db_uri, project_id=UUID(project_id), write=SharedContextWrite(enabled=enabled))
 
 
+def save_or_leave(*, db_uri: str, project_id: str, saved: bool | None) -> bool:
+    """Save the setting, or leave a project that never saved it when ``saved`` is None. Answers whether it is on."""
+    if saved is not None:
+        turn(db_uri=db_uri, project_id=project_id, enabled=saved)
+    return saved is not False
+
+
 def _is_on(*, db_uri: str, project_id: str) -> bool:
     with read_transaction(db_uri=db_uri) as session:
         return shared_context_is_on(session=session, project_id=project_id)
@@ -54,26 +61,39 @@ def _is_on(*, db_uri: str, project_id: str) -> bool:
 # The setting.
 
 
-async def test_the_setting_is_off_until_the_window_turns_it_on_and_off_again(api, body):
+async def test_the_setting_is_on_until_the_window_turns_it_off_and_on_again(api, body):
     project_id = body["project_id"]
     async with api as client:
-        assert (await client.get(_path(project_id), headers=BEARER)).json() == {"project_id": project_id, "enabled": False}
-        for enabled in (True, True, False):
+        assert (await client.get(_path(project_id), headers=BEARER)).json() == {"project_id": project_id, "enabled": True}
+        for enabled in (False, False, True):
             saved = await client.patch(_path(project_id), headers=START, json={"enabled": enabled})
             assert (saved.status_code, saved.json()) == (200, {"project_id": project_id, "enabled": enabled})
             assert (await client.get(_path(project_id), headers=BEARER)).json()["enabled"] is enabled
 
 
-async def test_one_projects_setting_leaves_another_projects_off(api, body, factory_home, add_factory_project):
+async def test_one_projects_setting_leaves_another_projects_on(api, body, factory_home, add_factory_project):
     other = add_factory_project(name="beta")
     async with api as client:
-        await client.patch(_path(body["project_id"]), headers=START, json={"enabled": True})
-        assert (await client.get(_path(other), headers=BEARER)).json()["enabled"] is False
-    assert not _is_on(db_uri=factory_home.db_uri, project_id=other)
+        await client.patch(_path(body["project_id"]), headers=START, json={"enabled": False})
+        assert (await client.get(_path(other), headers=BEARER)).json()["enabled"] is True
+    assert _is_on(db_uri=factory_home.db_uri, project_id=other)
+    assert not _is_on(db_uri=factory_home.db_uri, project_id=body["project_id"])
+
+
+def test_a_project_saved_off_stays_off_after_a_restart(store):  # noqa: F811
+    """A fresh engine reads the stored row, as Cowork does after a restart, so a saved off never falls back to on."""
+    turn(db_uri=store.db_uri, project_id=store.project_id, enabled=False)
+    restarted = create_engine(store.db_uri)
+    try:
+        with Session(restarted) as session:
+            assert not shared_context_is_on(session=session, project_id=store.project_id)
+    finally:
+        restarted.dispose()
 
 
 async def test_a_caller_without_the_windows_proof_turns_nothing_on(api, body, factory_home):
     """An agent that reads the sidecar's bearer token from its environment can't share the project with itself."""
+    turn(db_uri=factory_home.db_uri, project_id=body["project_id"], enabled=False)
     async with api as client:
         refused = await client.patch(_path(body["project_id"]), headers=BEARER, json={"enabled": True})
     assert refused.status_code == 403, refused.text
@@ -86,6 +106,7 @@ async def test_a_caller_without_the_windows_proof_turns_nothing_on(api, body, fa
 ])
 async def test_an_agents_mcp_token_turns_nothing_on(api, body, factory_home, token):
     """The switch takes the window's bearer token alone, so an agent's own token gets 401 however it sends it."""
+    turn(db_uri=factory_home.db_uri, project_id=body["project_id"], enabled=False)
     async with api as client:
         refused = await client.patch(_path(body["project_id"]), headers=token, json={"enabled": True})
     assert refused.status_code == 401, refused.text
@@ -94,6 +115,7 @@ async def test_an_agents_mcp_token_turns_nothing_on(api, body, factory_home, tok
 
 @pytest.mark.parametrize("sent", [{}, {"enabled": "true"}, {"enabled": 1}, {"enabled": None}, {"enabled": True, "x": 1}])
 async def test_a_body_other_than_one_boolean_is_refused(api, body, factory_home, sent):
+    turn(db_uri=factory_home.db_uri, project_id=body["project_id"], enabled=False)
     async with api as client:
         assert (await client.patch(_path(body["project_id"]), headers=START, json=sent)).status_code == 422
     assert not _is_on(db_uri=factory_home.db_uri, project_id=body["project_id"])
@@ -166,9 +188,9 @@ async def test_a_claude_code_agents_relaunch_reads_the_setting_again(store, monk
     assert texts["off again"] == texts["off"]
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_a_claude_code_go_carries_the_line_after_its_frame(store, enabled):  # noqa: F811
-    turn(db_uri=store.db_uri, project_id=store.project_id, enabled=enabled)
+@pytest.mark.parametrize("saved", [False, True, None])
+async def test_a_claude_code_go_carries_the_line_after_its_frame(store, saved):  # noqa: F811
+    enabled = save_or_leave(db_uri=store.db_uri, project_id=store.project_id, saved=saved)
     recorded_go(store)
     async with _client() as client:
         answer = await check(client, session_id=_session())
@@ -181,9 +203,9 @@ async def test_a_claude_code_go_carries_the_line_after_its_frame(store, enabled)
     assert without_the_plugin is None or (SHARED_CONTEXT_INSTRUCTION in without_the_plugin) is enabled
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_a_codex_tabs_memory_carries_the_line_though_it_takes_no_frame(store, enabled):  # noqa: F811
-    turn(db_uri=store.db_uri, project_id=store.project_id, enabled=enabled)
+@pytest.mark.parametrize("saved", [False, True, None])
+async def test_a_codex_tabs_memory_carries_the_line_though_it_takes_no_frame(store, saved):  # noqa: F811
+    enabled = save_or_leave(db_uri=store.db_uri, project_id=store.project_id, saved=saved)
     recorded_go(store, pick=CODEX_PICK)
     async with _client() as client:
         answer = await codex_check(client, session_id=_session())
@@ -191,9 +213,9 @@ async def test_a_codex_tabs_memory_carries_the_line_though_it_takes_no_frame(sto
     assert answer.json()["memory_md"].startswith(SHARED_CONTEXT_INSTRUCTION) is enabled
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_a_coordinators_memory_carries_the_line(api, body, factory_home, enabled):
-    turn(db_uri=factory_home.db_uri, project_id=body["project_id"], enabled=enabled)
+@pytest.mark.parametrize("saved", [False, True, None])
+async def test_a_coordinators_memory_carries_the_line(api, body, factory_home, saved):
+    enabled = save_or_leave(db_uri=factory_home.db_uri, project_id=body["project_id"], saved=saved)
     async with api as client:
         go = await start_and_go(client, project_id=body["project_id"])
     assert go.answer.status_code == 200, go.answer.text
@@ -203,12 +225,13 @@ async def test_a_coordinators_memory_carries_the_line(api, body, factory_home, e
 def test_a_codex_engine_agents_instructions_carry_the_line_after_its_frame(store):  # noqa: F811
     session_id = launched_build(store)
     texts = {}
-    for enabled in (False, True):
-        turn(db_uri=store.db_uri, project_id=store.project_id, enabled=enabled)
-        texts[enabled] = engine_memory_instructions(
+    for saved in (None, False, True):
+        save_or_leave(db_uri=store.db_uri, project_id=store.project_id, saved=saved)
+        texts[saved] = engine_memory_instructions(
             db_uri=store.db_uri, session_id=session_id, project_id=store.project_id, instructions="Own words.",
         )
     _adds_the_line_alone(off=texts[False], on=texts[True])
+    assert texts[None] == texts[True]
     assert texts[True].startswith(f"{build_frame(store)}\n\n{SHARED_CONTEXT_INSTRUCTION}\n\nOwn words.")
 
 
@@ -219,12 +242,12 @@ def test_an_engine_session_factory_never_launched_gets_no_line(store):  # noqa: 
     )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("saved", [False, True, None])
 async def test_an_anton_agents_first_message_carries_the_line_before_its_start_line(
-    api, body, factory_home, app_store, starts, monkeypatch, enabled,
+    api, body, factory_home, app_store, starts, monkeypatch, saved,
 ):
     (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
-    turn(db_uri=factory_home.db_uri, project_id=body["project_id"], enabled=enabled)
+    enabled = save_or_leave(db_uri=factory_home.db_uri, project_id=body["project_id"], saved=saved)
     sent = []
 
     async def send(*, turn, ui_locale):
