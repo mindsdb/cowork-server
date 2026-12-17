@@ -1049,7 +1049,9 @@ URL carrying a path still matches a body sending the host alone. A URL the guard
 cannot parse names no origin, so it is refused rather than raising. Omitting the URL
 stays legal: a `minds-cloud` probe then goes to the vendor host, and an
 `openai-compatible` one answers `missing base URL`, which is what it did before this
-guard. A key the caller supplied may go anywhere, since nothing stored is at risk.
+guard. A key the caller supplied skips this guard, since nothing stored is at
+risk. On the hosted server, the public-address rule in the next section still
+applies to it.
 On a self-hosted server (`COWORK_DEPLOYMENT_KIND=self-hosted`) a `minds-cloud` stored
 key has one host, the operator's `MINDS_URL` (or a stored `minds_url`): saved cards and
 the default host don't count. A probe that omits the URL goes there, and without either
@@ -1076,6 +1078,29 @@ MindsHub onboarding path signs in through Keycloak rather than validating a past
 key, so main's `validateMinds` has no live caller today, and it is the
 openai-compatible and anthropic validators there that a packaged build actually
 runs.
+
+### On the hosted server, a provider check reaches only a public address
+
+In org tenancy, a member chooses the URL that `validate-provider` and `test-providers` check, and the pod can reach addresses the member can't, such as the cluster's services and the cloud's metadata address. So every check there goes through `PublicAddressTransport` (`cowork/services/connectors/egress.py`), unless it goes to this deployment's own MindsHub. The transport sends a request only over https. It resolves the host, refuses it when any of its addresses is not public (`vetted_public_addresses`), and then dials the vetted address with the hostname kept on SNI and `Host`. The client hands every redirect hop to the transport, so a public host that redirects to a private address is refused at the redirect. The transport reads no proxy from the environment. It resolves and dials an international name in its `xn--` form, as httpx does, and it resolves in a thread pool of its own, so a name whose lookup hangs never holds a connector's thread.
+
+This deployment's own MindsHub is the origin of `COWORK_TURN_MINDS_BASE_URL`, of the turn host and of the environment's MindsHub host, all three from the operator's configuration (`_own_minds_origins` in `cowork/services/providers.py`). A URL an organization stored is never one of them, so any other `*.mindshub.ai` name is vetted like any other host. A check to this deployment's own MindsHub goes as before and keeps the gateway's message and reason, but follows no redirect, since a hop it named would reach an address nothing vetted.
+
+A vetted check answers a fixed failure, never the upstream's own text:
+
+| What happened | `validate-provider` `error` | `test-providers` detail |
+|---|---|---|
+| The URL is not https, its host resolves to an address that is not public, or the name does not resolve | `Can't check this address: use a public https address` | the same |
+| No connection opened | `Cannot connect` | `Cannot connect` |
+| 401 or 403, or a message shaped like a bad key | `Invalid API key` | `HTTP <status>: Invalid API key` |
+| Any other error status | `HTTP <status>` | `HTTP <status>` |
+
+The three causes of a refusal share one answer, so a caller can't learn which names exist inside the cluster. A public name whose lookup fails for a moment answers the refusal too. A refusal logs one WARNING line, `provider_probe_refused`, with the checked URL's `host` and the `error_type`. A vetted `test-providers` check names no gateway reason in `providerStatusReasons`.
+
+In org tenancy, `GET /settings/recommended-models` never fetches a stored openai-compatible card's `baseUrl`. An organization can neither save nor run that provider (`_reject_own_model_in_org`), so the picker keeps that provider's static list.
+
+On the desktop and a self-hosted stack (local tenancy), every check goes as before, because a private model host such as `http://localhost:11434/v1` is a normal setup there. The desktop's own validators run on the person's machine and need no change.
+
+Vetting resolves the name before it refuses it, so a DNS-based alert can still see a refused name being looked up, even though no connection opens.
 
 ### Organization permission enforcement
 
