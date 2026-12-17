@@ -375,6 +375,8 @@ class CodingTurnOperations:
             busy = self._shared_folder_conflict(session_id, self._shared_roots(session))
             if busy:
                 raise RuntimeError(busy)
+            if session.next_permission_mode and self.runtimes.terminal_is_running(session_id):
+                raise RuntimeError("Stop the task terminal to use the new permissions")
             engine_attachments = validate_references(session, attachments)
             # Mode changes must finish preflight before allocating a new run.
             if continue_completed:

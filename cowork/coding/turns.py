@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
-from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
+from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, SessionStatus
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineInputReference,
@@ -64,6 +64,16 @@ class RunningTurn:
 def mark_running(session: CodingSession) -> None:
     session.status = SessionStatus.running
     session.last_error = None
+
+
+def use_next_permission(session: CodingSession) -> None:
+    if session.next_permission_mode is None:
+        return
+    session.permission_mode = session.next_permission_mode
+    session.next_permission_mode = None
+    session.command_approval_grants = []
+    if session.permission_mode == PermissionMode.full_access:
+        session.network_access = True
 
 
 def record_engine_session(session: CodingSession, engine_session_id: str) -> None:
@@ -186,7 +196,7 @@ class TurnExecutor:
         reservation_released = False
         model = ""
         try:
-            session = self._get_session(session_id)
+            session = self._session_for_turn(session_id)
             model = session.model
             # A new turn re-reads ZDR, so a runtime opened before ZDR came on loses web search.
             engine_session = self._runtimes.open(session, credentials, recheck_zdr=True)
@@ -263,6 +273,17 @@ class TurnExecutor:
                 self._runtimes.discard_if_closed(session_id, engine_session)
             if finished_status == SessionStatus.completed:
                 self._continue_queue(session_id, credentials)
+
+    def _session_for_turn(self, session_id: str) -> CodingSession:
+        """The session with any permission chosen during the last turn applied.
+
+        The runtime is closed because its sandbox can be fixed at launch.
+        """
+        with self._runtimes.session_lock(session_id):
+            if self._get_session(session_id).next_permission_mode is not None:
+                self._runtimes.close_locked(session_id)
+                self._store.update_session(session_id, use_next_permission)
+            return self._get_session(session_id)
 
     def interrupt(self, session_ids: list[str]) -> int:
         """Persist app-shutdown interruptions before closing owned runtimes."""
