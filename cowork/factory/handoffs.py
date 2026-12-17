@@ -578,7 +578,7 @@ def _sent_back_opening(*, session: Session, item: WorkItem, redo_of: str) -> Sta
     sent-back attempt ``redo_of`` launched on, in the work item's mode now. None when its launch left no record, or
     when a Start can't launch those picks now, such as a model its harness no longer takes."""
     record = session.get(FactorySessionRecordRow, redo_of)
-    if record is None or record.work_item_id != item.id or record.user_id != item.owner_user_id:
+    if record is None:
         return None
     try:
         launched = LaunchPick.model_validate(record.launch).launched.model_copy(update={"mode": item.mode})

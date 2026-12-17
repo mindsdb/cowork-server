@@ -222,7 +222,6 @@ def branch_start(
     # Before Git makes the branch, so a start Auto declines makes none. The record checks it again.
     if not recorded:
         _require_auto_start(session=session, row=row, proposal=proposal, answer=answer, routed=routed)
-        _require_send_back_start(row=row, proposal=proposal, answer=answer, routed=routed)
     # Before Git makes the branch: the go itself checks the Project's mode again when it records.
     if not recorded and not engine_go_holds(
         session=session, project_id=row.project_id, pick=answer.pick.go_pick(flow_agent=flow_agent, mode=item.mode),
@@ -278,7 +277,8 @@ def _record_start(
             proposed=proposal.harness, picked=pick.harness,
         )
     _require_auto_start(session=session, row=row, proposal=proposal, answer=answer, routed=routed)
-    # The person's Send back is their go, so its start records as their click, as the card's Start would.
+    # The person's Send back is their go, so its start records as their click, as the card's Start would. On the
+    # branch route this runs after Git, and a refusal removes the branch the call made.
     _require_send_back_start(row=row, proposal=proposal, answer=answer, routed=routed)
     auto = AutoAnswer(decision="start") if answer.by_auto else None
     try:

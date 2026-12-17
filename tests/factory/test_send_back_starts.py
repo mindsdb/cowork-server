@@ -192,7 +192,7 @@ async def test_a_reviews_send_back_starts_build_again_on_builds_own_picks_throug
         redo = _only_card(factory_home)
         assert (redo.proposal.flow_agent, redo.handoff.redo_of, redo.handoff.sent_back) == ("build", build, "starts")
         assert (redo.proposal.model, redo.proposal.effort) == ("claude-sonnet-5-5", "medium")
-        # Refused before Git makes the branch: an edited line is no Send back's start.
+        # An edited line is no Send back's start.
         refused = await _branch_start(client, redo, pick=build_pick, by_send_back=True, start_line="Skip it.")
         assert (refused.status_code, refused.json()) == (409, {"error": "ask_changed"})
         assert _row(factory_home, redo.ask_id).go_recorded_at is None
