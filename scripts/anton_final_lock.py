@@ -1,20 +1,25 @@
-"""Name the final anton-agent that should replace a release candidate in the lock.
+"""Name the final anton-agent staging should lock, and check the release PR locks it.
 
 Staging may lock an anton release candidate to test new agent code. A
-production release may not: desktop installs exactly the anton the
-lock names, and `release_contract.py --require-final` refuses a candidate on
-every PR into main. Once anton's weekly release publishes a final, staging
-should lock it before cowork-server's release is cut.
+production release may not: desktop installs exactly the anton the lock names.
 
-This prints the newest final anton on PyPI that is newer than the locked
-candidate, or nothing when the lock already names a final or no newer final
-exists yet. `.github/workflows/anton-final-lock.yml` relocks to it, raises a
-candidate `anton-agent` floor in pyproject.toml to it, removes anton-agent's
-production pre-release allowance, and opens the PR. A
-newer version number does not prove the final carries the candidate's code;
-the PR's CI is that check, and a person merges it.
+With no argument this prints the final `.github/workflows/anton-final-lock.yml`
+relocks staging to, or nothing. Outside the release freeze that is the newest
+final that sorts above a locked candidate. While staging is frozen it is PyPI's
+newest final whenever the locked version was uploaded before it, so an older
+final, or a candidate that sorts above the final but came before it, is
+replaced too. A candidate cut after the final stays: it ships only under an
+allowance. A newer final does
+not prove it carries the candidate's code; the relock PR's CI is that check,
+and a person merges it.
+
+With `--check-release` it fails unless the lock names PyPI's newest final. A
+candidate that `[tool.cowork.release.allow-prerelease]` names passes only while
+anton has published no final since it. The `final-release-lock` check runs this
+on the staging -> main release PR.
 """
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -28,7 +33,7 @@ from packaging.version import InvalidVersion, Version
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from release_contract import ALLOWANCE_TABLE, CONTRACT, PIN, allowed_prereleases  # noqa: E402
+from release_contract import ALLOWANCE_TABLE, CONTRACT, PIN, PYPROJECT, allowed_prereleases  # noqa: E402
 
 PACKAGE = "anton-agent"
 # The listing `uv lock` resolves from. PyPI's JSON API can list an upload
@@ -82,20 +87,58 @@ def replacement(locked: str, releases: dict[str, list[dict]]) -> str | None:
     return max(finals, key=sort_key, default=None)
 
 
+def uploaded(files: list[dict]) -> datetime | None:
+    """When PyPI first listed a version: its earliest file's upload time."""
+    times = [datetime.fromisoformat(file["upload-time"]) for file in files if file.get("upload-time")]
+    return min(times, default=None)
+
+
+def newest_final(releases: dict[str, list[dict]]) -> str | None:
+    """The newest final PyPI can install. A tag with no file never counts."""
+    finals = [version for version, files in releases.items() if is_final(version) and installable(files)]
+    return max(finals, key=sort_key, default=None)
+
+
+def published_since(locked: str, final: str, releases: dict[str, list[dict]]) -> bool:
+    """Whether `final` was uploaded after `locked`; True when PyPI has no time for `locked`."""
+    locked_at, final_at = uploaded(releases.get(locked, [])), uploaded(releases.get(final, []))
+    return locked_at is None or final_at is None or final_at > locked_at
+
+
+def frozen_replacement(locked: str, releases: dict[str, list[dict]]) -> str | None:
+    """During the freeze: PyPI's newest final, if it was uploaded after `locked`.
+
+    Upload order, not version order, so an older final, and a candidate that
+    sorts above the final but was uploaded before it, are replaced as well. A
+    candidate uploaded after the final, such as `2.26.12.7.2rc1` after
+    `2.26.12.7.1`, is newer work and stays.
+    """
+    newest = newest_final(releases)
+    if newest is None or newest == locked or not published_since(locked, newest, releases):
+        return None
+    return newest
+
+
+def choose(locked: str, releases: dict[str, list[dict]], *, frozen: bool) -> str | None:
+    return frozen_replacement(locked, releases) if frozen else replacement(locked, releases)
+
+
 def raise_floor(pyproject: str, final: str) -> str:
-    """Raise a release-candidate anton-agent floor to `final`.
+    """Set a release-candidate anton-agent floor to `final`.
 
     A final floor stays: it names the oldest anton the server starts with. A
     candidate floor lets pip and uv pick newer candidates, and
     `release_contract.py --require-final` refuses it in a production release.
+    During the freeze the final can sort below the candidate floor, which then
+    drops to it.
     """
     floors = FLOOR.findall(pyproject)
     if len(floors) != 1:
         raise ValueError(f"Expected one {PACKAGE}>= floor in pyproject.toml, found {len(floors)}")
     if is_final(floors[0]):
+        if sort_key(final) < sort_key(floors[0]):
+            raise ValueError(f"{PACKAGE} {final} is older than the final floor {floors[0]}")
         return pyproject
-    if sort_key(final) <= sort_key(floors[0]):
-        raise ValueError(f"{PACKAGE} {final} is not newer than the floor {floors[0]}")
     return FLOOR.sub(f'"{PACKAGE}>={final}', pyproject)
 
 
@@ -173,13 +216,70 @@ def releases_listing(announced: str | None, *, fetch=fetch_releases, sleep=time.
     return releases
 
 
+def select(locked: str, *, frozen: bool, listing=None) -> str | None:
+    """The final to relock `locked` to, read from PyPI only when one could apply."""
+    if is_final(locked) and not frozen:
+        return None
+    announced = announced_final(os.environ.get("ANNOUNCED_VERSION", ""))
+    return choose(locked, (listing or releases_listing)(announced), frozen=frozen)
+
+
+def is_frozen() -> bool:
+    """The workflow's reading of the `staging_frozen` repository property."""
+    return os.environ.get("FROZEN", "").strip().lower() == "true"
+
+
+def _when(files: list[dict]) -> str:
+    at = uploaded(files)
+    return at.strftime("%Y-%m-%d %H:%M UTC") if at else "an unknown time"
+
+
+def release_verdict(locked: str, releases: dict[str, list[dict]], allowed: str | None) -> tuple[bool, list[str]]:
+    """Whether a release may ship `locked`, and the lines that say why."""
+    kind = "final" if is_final(locked) else "release candidate"
+    lines = [f"Locked: `{PACKAGE}=={locked}` ({kind})."]
+    newest = newest_final(releases)
+    if newest is None:
+        return False, lines + [f"PyPI lists no installable final {PACKAGE}."]
+    lines.append(f"PyPI's newest final: `{newest}`, uploaded {_when(releases[newest])}.")
+    if locked == newest:
+        return True, lines + ["The release ships anton's newest final."]
+    if not installable(releases.get(locked, [])):
+        return False, lines + [f"PyPI has no installable file for `{locked}`. Lock `{newest}`."]
+    if is_final(locked):
+        return False, lines + [f"anton has published a newer final. Merge the anton relock PR into staging "
+                               f"if one is open, or lock `{newest}`."]
+    since = published_since(locked, newest, releases)
+    lines.append(f"anton {'has' if since else 'has not'} published a final since `{locked}`.")
+    if allowed == locked and not since:
+        return True, lines + [f"The release ships release candidate `{locked}` under the "
+                              f"[{'.'.join(ALLOWANCE_TABLE)}] allowance."]
+    if allowed == locked:
+        return False, lines + [f"The allowance for `{locked}` no longer applies because a final has been "
+                               f"published since. Merge the anton relock PR into staging if one is open, "
+                               f"or lock `{newest}`."]
+    return False, lines + [f"No allowance names `{locked}`. Lock `{newest}`, or add the candidate to "
+                           f"[{'.'.join(ALLOWANCE_TABLE)}] to ship it on purpose."]
+
+
+def check_release() -> int:
+    locked = locked_version(CONTRACT.read_text())
+    allowed = allowed_prereleases(PYPROJECT.read_text()).get(PACKAGE)
+    ok, lines = release_verdict(locked, fetch_releases(), allowed)
+    report = "\n".join(f"- {line}" for line in lines)
+    print(report, file=sys.stderr)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as handle:
+            handle.write(f"### anton-agent in this release\n\n{report}\n")
+    return 0 if ok else 1
+
+
 def main() -> int:
     locked = locked_version(CONTRACT.read_text())
-    version = None
-    if not is_final(locked):
-        announced = announced_final(os.environ.get("ANNOUNCED_VERSION", ""))
-        version = replacement(locked, releases_listing(announced))
-    print(f"locked {PACKAGE}=={locked}; replacement: {version or 'none'}", file=sys.stderr)
+    frozen = is_frozen()
+    version = select(locked, frozen=frozen)
+    print(f"locked {PACKAGE}=={locked}; frozen: {frozen}; replacement: {version or 'none'}", file=sys.stderr)
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a") as handle:
@@ -190,4 +290,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-release"]:
+        raise SystemExit(check_release())
+    if sys.argv[1:]:
+        raise SystemExit(f"Unknown arguments: {sys.argv[1:]}")
     raise SystemExit(main())

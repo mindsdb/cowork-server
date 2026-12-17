@@ -76,7 +76,7 @@ def test_empty_relock_is_refused(repo):
 
 
 @pytest.mark.parametrize("final, reason", [
-    ("true", "already locks a final"), ("false", "newer than any final"),
+    ("true", "which nothing replaces now"), ("false", "which no final replaces"),
 ])
 def test_an_open_pr_with_nothing_to_propose_is_closed(monkeypatch, final, reason):
     calls = []
@@ -315,3 +315,187 @@ def test_retry_does_not_reset_checkout_for_non_staging_failure(monkeypatch):
     monkeypatch.setattr(pr, "refresh_staging", refresh)
     with pytest.raises(subprocess.CalledProcessError):
         pr.retry_staging()
+
+
+def rerun_calls(monkeypatch, *, prs, runs, jobs, should_pass=True, rerun_fails=False, sleeps=None):
+    """Drive rerun_release_check; `runs` and `jobs` may be lists of successive answers."""
+    calls, answers = [], {"runs": list(runs) if runs and isinstance(runs[0], list) else [runs]}
+    def run(*args):
+        calls.append(args)
+        if args[1:3] == ("pr", "list"):
+            return json.dumps(prs)
+        if "--method" in args:
+            if rerun_fails:
+                raise subprocess.CalledProcessError(1, list(args))
+            return ""
+        if "/jobs?" in args[2]:
+            return json.dumps(jobs[args[2].split("/runs/")[1].split("/")[0]])
+        current = answers["runs"][0]
+        if len(answers["runs"]) > 1:
+            answers["runs"].pop(0)
+        return json.dumps(current)
+    monkeypatch.setattr(pr, "run", run)
+    monkeypatch.setattr(pr, "release_should_pass", lambda repo, sha: should_pass)
+    pr.rerun_release_check("mindsdb/cowork-server", sleep=(sleeps if sleeps is not None else []).append,
+                           attempts=3, interval=1)
+    return [c[4] for c in calls if "--method" in c]
+
+
+RELEASE_PR = [{"number": 1160, "headRefOid": "abc"}]
+DONE = [{"id": 1, "status": "completed"}]
+
+
+@pytest.mark.parametrize("conclusion, should_pass, reruns", [
+    # A stale green: anton published a newer final since the check ran.
+    ("success", False, True),
+    # A stale red: staging relocked, or the final became installable.
+    ("failure", True, True),
+    # Current either way: no rerun, so the 50-rerun cap isn't spent.
+    ("success", True, False),
+    ("failure", False, False),
+])
+def test_the_release_check_is_rerun_only_when_out_of_date(monkeypatch, conclusion, should_pass, reruns):
+    jobs = {"1": [{"id": 10, "status": "completed", "conclusion": conclusion}]}
+    done = rerun_calls(monkeypatch, prs=RELEASE_PR, runs=DONE, jobs=jobs, should_pass=should_pass)
+    assert done == (["repos/mindsdb/cowork-server/actions/jobs/10/rerun"] if reruns else [])
+
+
+def test_the_newest_run_that_ran_the_check_is_used(monkeypatch):
+    runs = [{"id": 2, "status": "completed"}, {"id": 1, "status": "completed"}]
+    jobs = {"2": [{"id": 20, "status": "completed", "conclusion": "skipped"}],
+            "1": [{"id": 10, "status": "completed", "conclusion": "success"}]}
+    reruns = rerun_calls(monkeypatch, prs=RELEASE_PR, runs=runs, jobs=jobs, should_pass=False)
+    assert reruns == ["repos/mindsdb/cowork-server/actions/jobs/10/rerun"]
+
+
+def test_a_run_in_progress_is_waited_for_then_rerun(monkeypatch):
+    # The check finishes in minutes while the run's tests go on; GitHub reruns only finished runs.
+    running = [{"id": 1, "status": "in_progress"}]
+    jobs = {"1": [{"id": 10, "status": "completed", "conclusion": "success"}]}
+    sleeps = []
+    reruns = rerun_calls(monkeypatch, prs=RELEASE_PR, runs=[running, running, DONE], jobs=jobs,
+                         should_pass=False, sleeps=sleeps)
+    assert sleeps == [1, 1]
+    assert reruns == ["repos/mindsdb/cowork-server/actions/jobs/10/rerun"]
+
+
+def test_a_run_that_never_finishes_is_left_to_the_next_run(monkeypatch, capsys):
+    jobs = {"1": [{"id": 10, "status": "completed", "conclusion": "success"}]}
+    reruns = rerun_calls(monkeypatch, prs=RELEASE_PR, runs=[{"id": 1, "status": "in_progress"}], jobs=jobs,
+                         should_pass=False)
+    assert reruns == []
+    assert "::warning::#1160's run 1 is still in progress" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("prs, jobs", [
+    ([], {}),
+    (RELEASE_PR, {"1": [{"id": 10, "status": "completed", "conclusion": "cancelled"}]}),
+])
+def test_nothing_is_rerun_without_a_release_pr_or_a_check(monkeypatch, prs, jobs):
+    assert rerun_calls(monkeypatch, prs=prs, runs=DONE, jobs=jobs, should_pass=False) == []
+
+
+def test_a_refused_rerun_fails_the_step(monkeypatch):
+    # For example GitHub's 50-rerun cap: a stale green must not pass silently.
+    jobs = {"1": [{"id": 10, "status": "completed", "conclusion": "success"}]}
+    with pytest.raises(subprocess.CalledProcessError):
+        rerun_calls(monkeypatch, prs=RELEASE_PR, runs=DONE, jobs=jobs, should_pass=False, rerun_fails=True)
+
+
+def test_the_rerun_targets_the_release_prs_pipeline(monkeypatch):
+    calls = []
+    def run(*args):
+        calls.append(args)
+        return json.dumps(RELEASE_PR) if args[1:3] == ("pr", "list") else "[]"
+    monkeypatch.setattr(pr, "run", run)
+    pr.rerun_release_check("mindsdb/cowork-server")
+    assert ("--base", "main", "--head", "staging") == calls[0][5:9]
+    assert calls[1][2].startswith(
+        "repos/mindsdb/cowork-server/actions/workflows/dev-build-deploy.yml/runs?head_sha=abc&event=pull_request")
+
+
+def test_only_the_newest_final_step_is_compared(monkeypatch):
+    # The pre-release step failed on its own; a rerun can't change it, so none is spent.
+    steps = [{"name": "Refuse a lock that pins a pre-release", "conclusion": "failure"},
+             {"name": pr.CHECK_STEP, "conclusion": "success"}]
+    jobs = {"1": [{"id": 10, "status": "completed", "conclusion": "failure", "steps": steps}]}
+    assert rerun_calls(monkeypatch, prs=RELEASE_PR, runs=DONE, jobs=jobs, should_pass=True) == []
+    assert rerun_calls(monkeypatch, prs=RELEASE_PR, runs=DONE, jobs=jobs, should_pass=False) == [
+        "repos/mindsdb/cowork-server/actions/jobs/10/rerun"]
+
+
+def test_the_jobs_listing_reads_past_the_first_page(monkeypatch):
+    asked = []
+    def run(*args):
+        asked.append(args[2])
+        return json.dumps(DONE) if "/runs?" in args[2] else "[]"
+    monkeypatch.setattr(pr, "run", run)
+    pr.latest_check("mindsdb/cowork-server", "abc")
+    assert any("jobs?filter=latest&per_page=100" in path for path in asked)
+
+
+def test_a_moved_head_stops_the_wait(monkeypatch):
+    heads = iter([RELEASE_PR, [{"number": 1160, "headRefOid": "def"}]])
+    calls = []
+    def run(*args):
+        calls.append(args)
+        if args[1:3] == ("pr", "list"):
+            return json.dumps(next(heads))
+        if "/jobs?" in args[2]:
+            return json.dumps([{"id": 10, "status": "completed", "conclusion": "success"}])
+        return json.dumps([{"id": 1, "status": "in_progress"}])
+    monkeypatch.setattr(pr, "run", run)
+    monkeypatch.setattr(pr, "release_should_pass", lambda repo, sha: False)
+    pr.rerun_release_check("mindsdb/cowork-server", sleep=lambda _: None, attempts=3, interval=0)
+    assert not any("--method" in c for c in calls)
+
+
+def test_a_fork_pr_from_a_branch_named_staging_is_ignored(monkeypatch):
+    fork = [{"number": 9, "headRefOid": "x", "isCrossRepository": True}]
+    monkeypatch.setattr(pr, "run", lambda *args: json.dumps(fork + RELEASE_PR))
+    assert pr.release_pr("mindsdb/cowork-server") == (1160, "abc")
+
+
+def test_the_verdict_reads_the_release_prs_own_files(monkeypatch):
+    files = {
+        "cowork/release-requirements.txt": "anton-agent==1.1rc1 \\\n    --hash=sha256:b\n",
+        "pyproject.toml": '[project]\ndependencies = []\n[tool.cowork.release.allow-prerelease]\nanton-agent = "1.1rc1"\n',
+    }
+    asked = []
+    def run(*args):
+        asked.append(args[-1])
+        return files[args[-1].split("contents/")[1].split("?")[0]]
+    monkeypatch.setattr(pr, "run", run)
+    listing = {"1.0": [{"yanked": False, "upload-time": "2026-12-07T00:43:00Z"}],
+               "1.1rc1": [{"yanked": False, "upload-time": "2026-12-07T13:24:00Z"}]}
+    monkeypatch.setattr(pr.selection, "fetch_releases", lambda: listing)
+    assert pr.release_should_pass("mindsdb/cowork-server", "abc")
+    assert all(path.endswith("?ref=abc") for path in asked)
+    listing["1.1"] = [{"yanked": False, "upload-time": "2026-12-08T00:00:00Z"}]
+    assert not pr.release_should_pass("mindsdb/cowork-server", "abc")
+
+
+def test_a_frozen_retry_relocks_only_a_candidate_uploaded_before_the_final(repo, tmp_path, monkeypatch):
+    """refresh_staging applies the freeze rule: upload order, not version order."""
+    remote = tmp_path / "remote.git"
+    pr.run("git", "init", "--bare", "-q", str(remote))
+    pr.run("git", "remote", "add", "origin", str(remote))
+    write_lock("1.0.1rc1", "1")
+    pr.run("git", "commit", "-qam", "candidate cut after the final")
+    pr.run("git", "push", "origin", "HEAD:refs/heads/staging")
+    monkeypatch.setattr(pr.selection, "CONTRACT", tmp_path / "cowork/release-requirements.txt")
+    listing = {"1.0": [{"yanked": False, "upload-time": "2026-12-07T00:43:00Z"}],
+               "1.0.1rc1": [{"yanked": False, "upload-time": "2026-12-07T13:24:00Z"}]}
+    monkeypatch.setattr(pr.selection, "releases_listing", lambda announced: listing)
+    monkeypatch.setattr(pr, "relock", lambda version: None)
+    for frozen, expected in (("false", ""), ("true", "")):
+        monkeypatch.setenv("FROZEN", frozen)
+        pr.refresh_staging()
+        assert pr.os.environ["VERSION"] == expected
+    # Uploaded before the final: the freeze relocks it.
+    listing["1.0.1rc1"] = [{"yanked": False, "upload-time": "2026-12-06T21:00:00Z"}]
+    pr.refresh_staging()
+    assert pr.os.environ["VERSION"] == "1.0"
+    monkeypatch.setenv("FROZEN", "false")
+    pr.refresh_staging()
+    assert pr.os.environ["VERSION"] == ""
