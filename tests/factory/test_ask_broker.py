@@ -116,13 +116,14 @@ def test_replayed_openings_and_simultaneous_answers_settle_once(broker):
     assert answered.data["waited_seconds"] >= 0 and answered.data["answered_in"] == "inbox"
 
 
-def _dialog(*, prompt: str | None = "p1", command: str = "make test", agent_id: str | None = None) -> dict:
+def _dialog(*, prompt: str | None = "p1", command: str | None = "make test", agent_id: str | None = None) -> dict:
     """The hook mark of a Claude Code permission dialog for ``command`` in ``prompt``, as
-    ``claude_permission_asks`` stores it: digests of the prompt, of the tool and its input, and of a subagent's id."""
+    ``claude_permission_asks`` stores it: digests of the prompt, of the tool and its input, and of a subagent's id.
+    With no command, the mark has no input, as a permission notification's placeholder card has none."""
     return HookMatch(
         launch=1, conversation=id_digest("conversation"), prompt=id_digest(prompt),
-        input=tool_key("Bash", {"command": command}), origin="PermissionRequest", tool="Bash",
-        agent=agent_id is not None, agent_id=id_digest(agent_id),
+        input=tool_key("Bash", {"command": command}) if command is not None else None, origin="PermissionRequest",
+        tool="Bash", agent=agent_id is not None, agent_id=id_digest(agent_id),
     ).model_dump(mode="json")
 
 
@@ -190,11 +191,16 @@ def test_the_inbox_answers_two_claude_code_permission_dialogs_in_any_order(broke
     (_dialog(prompt="p1", agent_id="explore-1"), _dialog(prompt="p1", agent_id="explore-2"), True),
     (_dialog(prompt="p1"), _dialog(prompt="p2"), False),
     (_dialog(command="make test"), _dialog(command="make lint"), False),
-    (_dialog(), _dialog(agent_id="explore-1"), True),
+    # A writer's report never settles a subagent's dialog, nor a subagent's report a writer's.
+    (_dialog(), _dialog(agent_id="explore-1"), False),
+    (_dialog(agent_id="explore-1"), _dialog(), False),
     (_dialog(prompt="p1", agent_id="explore-1"), _dialog(prompt="p2", agent_id="explore-2"), False),
     (_dialog(prompt=None), _dialog(prompt=None), False),
+    # A permission notification's placeholder has no input, so no tool report settles it.
+    (_dialog(command=None), _dialog(command=None), False),
 ], ids=["same-prompt-and-input", "subagents-own-later-prompt", "two-subagents-one-prompt", "later-prompt",
-        "other-command", "writer-then-subagent", "two-subagents-two-prompts", "no-prompt-id"])
+        "other-command", "writer-then-subagent", "subagent-then-writer", "two-subagents-two-prompts", "no-prompt-id",
+        "no-input"])
 def test_a_claude_code_permission_dialog_waits_only_behind_its_unsent_twin(broker, older, newer, held):
     """A PermissionRequest carries no tool_use_id, so the tool's report settles the oldest open dialog it matches
     (``claude_permission_asks._settle``). A newer dialog whose report could settle the older one waits until the
@@ -219,6 +225,45 @@ def test_a_claude_code_permission_dialog_waits_only_behind_its_unsent_twin(broke
     assert ([answer.decision for answer in first.deliveries], [answer.decision for answer in second.deliveries]) == (
         ["allow_once"], ["deny"],
     )
+
+
+def test_a_codex_tabs_hook_permissions_for_one_command_answer_in_any_order(broker):
+    """A Codex tab's subagent marks its calls with its agent too, yet each held call is its own MCP call, so two
+    calls for one command are no twins."""
+    first, second = Hold(), Hold()
+    mark = _dialog(agent_id="explore-1")
+    _open(broker=broker, ask=_ask(ask_id="older", harness="codex_tab"), hold=first, hook_match=mark)
+    _open(broker=broker, ask=_ask(ask_id="newer", harness="codex_tab", opened_at=START + timedelta(seconds=1)),
+          hold=second, hook_match=mark)
+    assert _queue(broker=broker) == [("older", False, None), ("newer", False, None)]
+    assert broker.answer(ask_id="newer", body={"decision": "allow_once"}).sent_at is not None
+    assert (len(second.deliveries), first.deliveries) == (1, [])
+
+
+def test_a_claude_code_permission_the_agent_list_opened_keeps_its_place_behind_the_agents_question(broker):
+    """Only a dialog the agent's hooks opened answers in any order. One the agent list opened, which only the
+    Terminal answers, shows its place in the agent's queue as before."""
+    _open(broker=broker, ask=_hook_question(ask_id="question"), hold=Hold())
+    _open(broker=broker, ask=_ask(ask_id="listed", answerable_in=["tab"], opened_at=START + timedelta(seconds=1)),
+          source="agent_view")
+    assert _queue(broker=broker) == [("question", False, None), ("listed", True, "question")]
+
+
+def test_a_library_page_question_and_a_sessionless_ask_wait_behind_nothing(broker):
+    """A question on the agent's Library page waits on the user, never on the agent, and an ask of no session has
+    no agent whose queue it could join."""
+    _open(broker=broker, ask=_hook_question(ask_id="question"), hold=Hold())
+    page = _ask(ask_id="page", kind="question", page_id="findings", item_key="q1", line=3,
+                opened_at=START + timedelta(seconds=1),
+                questions=[AskQuestion(text="Who reviews?", options=[], multi_select=False)])
+    _open(broker=broker, ask=page, source="sidecar")
+    # The sidecar settles an ask of no session, so it has no harness hold.
+    _open(broker=broker, ask=_hook_question(ask_id="no-session", session_id=None, harness=None), source="sidecar")
+    _open(broker=broker, ask=_hook_question(ask_id="no-session-later", session_id=None, harness=None,
+                                            opened_at=START + timedelta(seconds=1)), source="sidecar")
+    assert {ask_id: blocked_by for ask_id, _, blocked_by in _queue(broker=broker)} == {
+        "question": None, "page": None, "no-session": None, "no-session-later": None,
+    }
 
 
 def test_three_twins_answer_in_the_order_they_opened(broker):

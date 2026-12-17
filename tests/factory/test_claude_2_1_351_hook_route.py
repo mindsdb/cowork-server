@@ -13,7 +13,7 @@ moves to just after that answer's ``sent_at``.
 
 import asyncio
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
@@ -51,10 +51,7 @@ class RouteReplay(Replay):
         response = await self.server.api.post(f"/api/v1/factory/asks/{ask_id}/answer", headers=WINDOW, json=_body(
             hook.body["tool_name"], hook.decision, hook.body["tool_input"]))
         assert response.status_code == 200, response.text
-        sent_at = datetime.fromisoformat(response.json()["sent_at"])
-        # The person answered now, so what Claude Code wrote after the recorded answer comes after this one.
-        self.delays.append((hook.t_decided, sent_at - (self.start + timedelta(seconds=hook.t_decided))
-                            + timedelta(milliseconds=5)))
+        self.answered(at=hook.t_decided, sent_at=datetime.fromisoformat(response.json()["sent_at"]))
 
 
 class HookAskRow(NamedTuple):

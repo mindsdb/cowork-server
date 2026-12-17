@@ -254,6 +254,11 @@ def _open_waits(*, db: Session, session_id: str) -> list[AskRow]:
     return [row for row in rows if not opened_ahead(kind=row.kind, source=row.source)]
 
 
+def _reported(wait: AskRow) -> bool:
+    """Whether the wait's tool already ran and reported, so its dialog is gone (``claude_permission_asks._settle``)."""
+    return wait.hook_match is not None and HookMatch.model_validate(wait.hook_match).reported_tool_id is not None
+
+
 @dataclass
 class _Step:
     """One matched session in one poll."""
@@ -387,10 +392,15 @@ class _Step:
         allow, so a reminder the ask recorded (``reminded_at``) doesn't count as
         one. The ask keeps its answer and its hold: Claude Code applies the
         allow once its other hooks let go, which a held hook makes late, and its
-        record then settles the ask as the Inbox's answer."""
-        if not waits or any(wait.sent_at is None for wait in waits[1:]):
+        record then settles the ask as the Inbox's answer. A wait whose tool
+        already reported (``reported_tool_id``) has no dialog left, and stays
+        open only until Claude Code's record settles it, so it never counts as
+        the prompt that shows. An allowed tool that runs and hasn't reported yet
+        can't be told from a dialog that still shows, so its wait still counts."""
+        on_screen = [wait for wait in waits if not _reported(wait)]
+        if not on_screen or any(wait.sent_at is None for wait in on_screen[1:]):
             return
-        row = waits[0]
+        row = on_screen[0]
         mark = HookMatch.model_validate(row.hook_match) if row.hook_match is not None else None
         if (mark is not None and mark.terminal_reason is None and mark.launch == self.launch.seq and row.source == "hook"
                 and row.kind == "permission" and row.sent_at is not None and row.decision in ALLOWS

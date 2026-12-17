@@ -75,6 +75,7 @@ from tests.factory.both_ways_auto import (
     HARNESS_OF,
     MODES,
     OPTIONS,
+    PLAN,
     QUESTION,
     SPECS,
     START_PATHS,
@@ -326,6 +327,24 @@ PERMISSIONS_ANY_ORDER = Reason(may_change=frozenset(), why=(
     "permission, so its side is as it was."
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
+DIALOG_HOLDS_NO_QUESTION = Reason(may_change={"auto"}, why=(
+    "A Claude Code permission dialog no longer holds its agent's later asks, so the agent's question beside an older "
+    "dialog takes a click at once, and Auto's send reaches Auto's own check, which leaves a Claude Code question to "
+    "the person. The base refused both with older_ask_open."
+), click=SendResult(status=200, ask=AskAfter(state="open", decision=OPTIONS[0], sent=True), delivered={
+    "behavior": "allow", "updatedInput": {"questions": [{
+        "question": QUESTION, "header": "Replica", "multiSelect": False,
+        "options": [{"label": option, "description": f"The {option} replica"} for option in OPTIONS],
+    }], "answers": {QUESTION: OPTIONS[0]}},
+}))
+DIALOG_HOLDS_NO_PLAN = Reason(may_change=AUTO_SIDE, why=(
+    "A Claude Code permission dialog no longer holds its agent's later asks, so the agent's plan beside an older "
+    "dialog takes a click at once, and Auto approves it as it approves a plan that opens alone. The base refused "
+    "both with older_ask_open."
+), click=SendResult(status=200, ask=AskAfter(state="open", decision="plan_accepted", sent=True), delivered={
+    "behavior": "allow", "updatedInput": {"plan": f"# Plan\n\n{PLAN}", "planFilePath": "/plans/retry.md"},
+    "updatedPermissions": [{"type": "setMode", "mode": "default", "destination": "session"}],
+}))
 QUEUED = Reason(may_change={"offered"}, why=(
     "The snapshot offers no Auto answer for an ask behind an older ask of its agent, since the broker refuses every "
     "answer to it until that ask closes. The base offered one, which the broker refused."
@@ -359,7 +378,7 @@ ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
 REASONS = (ANY_ANTON_AGENT, CODE_SPANS, PLAN_BUILD, QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN,
-           AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER)
+           AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION, DIALOG_HOLDS_NO_PLAN)
 
 
 def _base_started_anton(cell: AutoCell) -> bool:
@@ -375,6 +394,10 @@ def why_changed(cell: AutoCell) -> Reason | None:
     """Why Auto's side of the cell (``AUTO_SIDE``) differs from the base's, or None where it is the same."""
     if cell.variant == "behind_older_ask" and auto_answers(cell.model_copy(update={"variant": "none"})) is not None:
         return QUEUED
+    if cell.variant == "beside_older_permission" and cell.opener == "claude_question_hook":
+        return DIALOG_HOLDS_NO_QUESTION
+    if cell.variant == "beside_older_permission" and cell.opener == "claude_plan_hook":
+        return DIALOG_HOLDS_NO_PLAN
     if cell.variant in ("beside_older_permission", "beside_older_question"):
         return PERMISSIONS_ANY_ORDER
     if cell.variant == "edited_while_waiting":

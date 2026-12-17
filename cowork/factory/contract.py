@@ -73,6 +73,8 @@ PastedImageRefusal = Literal[
 #: hold, and the session events that end the agent's wait. It also writes
 #: "Superseded by a newer request" when ``pr_create_draft`` withdraws a Claude
 #: Code tab's hook ask that a newer ask for the same draft PR replaces, and
+#: "Agent interrupted" when the window's own Deny stops a Claude Code tab's
+#: turn, which ends its other open dialogs unanswered, and
 #: "Request canceled" when the MCP client of a Claude Code or Codex tab
 #: cancels its ``pr_create_draft`` or Linear call, as the user's Esc does. The
 #: answer history reports only these reasons, and the desktop labels each one.

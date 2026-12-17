@@ -7,11 +7,11 @@ answer and applied each answer to its own call at once, while the older call's d
 sends each answer from the Inbox at its recorded time, in the order the probe answered.
 """
 
-from datetime import timedelta
 from pathlib import Path
 
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import get_ask_broker
+from cowork.factory.event_stream import events_after
 from cowork.factory.snapshot import read_factory_state
 from tests.factory.test_claude_2_1_337_recordings import Replay, _body, asks, home  # noqa: F401
 
@@ -48,15 +48,15 @@ class AnsweredLate(Replay):
                     self.waits[hook.t] = wait
                 continue
             wait = self.waits[hook.t]
-            path = hook.body["tool_input"]["file_path"]
+            # A Read names its file, and any other call its tool.
+            path = hook.body["tool_input"].get("file_path", hook.body["tool_name"])
             try:
                 sent = broker.answer(ask_id=wait.ask_id, body=_body(hook.body["tool_name"], hook.decision,
                                                                      hook.body["tool_input"]))
             except AskError as refused:
                 answers.append((path, wait.ask_id, refused.body, refused.status_code))
                 break
-            self.delays.append((seconds, sent.sent_at - (self.start + timedelta(seconds=seconds))
-                                + timedelta(milliseconds=5)))
+            self.answered(at=seconds, sent_at=sent.sent_at)
             decided = wait.response.result(timeout=1)
             assert decided is not None
             answers.append((path, wait.ask_id, decided.body()["hookSpecificOutput"]["decision"], 200))
@@ -101,3 +101,49 @@ def test_twin_reads_answer_in_the_order_they_opened(home, tmp_path):
     broker.answer(ask_id=older, body={"decision": "allow_once"})
     assert _queue(home) == [(older, False, None), (newer, False, None)]
     assert broker.answer(ask_id=newer, body={"decision": "allow_once"}).sent_at is not None
+
+
+def test_a_deny_with_a_note_of_the_newer_read_rejects_only_its_call(home, tmp_path):
+    """The probe denied the newer Read with a note while the older Read's dialog showed. Claude Code rejected only the
+    newer call and went on, the older dialog stayed, and the older call ran on its own allow."""
+    replay = AnsweredLate(home, tmp_path, "two_reads_deny_note_newer_first")
+    answers = replay.run_until()
+    older, newer = (wait.ask_id for wait in replay.waits.values())
+    assert [(path.rsplit("/", 2)[-2], ask_id, status) for path, ask_id, _, status in answers] == [
+        ("beta", newer, 200), ("alpha", older, 200),
+    ]
+    assert [(ask.ask_id, ask.state, ask.answered_in, ask.decision) for ask in asks(home)] == [
+        (older, "answered", "inbox", "allow_once"), (newer, "answered", "inbox", "deny"),
+    ]
+
+
+def test_a_plain_deny_of_the_newer_read_stops_the_turn_and_closes_the_older_dialog(home, tmp_path):
+    """The probe denied the newer Read with Cowork's plain Deny while the older Read's dialog showed. The deny's
+    interrupt stopped the turn as Esc does: Claude Code rejected both calls, ended the older call's hook unanswered,
+    and fired its Interrupt hook. No one answered the older dialog, so its ask ends withdrawn, not answered in the
+    Terminal."""
+    replay = AnsweredLate(home, tmp_path, "two_reads_deny_newer_first")
+    answers = replay.run_until()
+    older, newer = (wait.ask_id for wait in replay.waits.values())
+    assert [(path.rsplit("/", 2)[-2], ask_id, status) for path, ask_id, _, status in answers] == [("beta", newer, 200)]
+    assert [(ask.ask_id, ask.state, ask.answered_in, ask.decision) for ask in asks(home)] == [
+        (older, "withdrawn", None, None), (newer, "answered", "inbox", "deny"),
+    ]
+    assert [(event.data["ask_id"], event.data["reason"]) for event in events_after(db_uri=home.db_uri, after=0)
+            if event.kind == "ask.withdrawn"] == [(older, "Agent interrupted")]
+
+
+def test_a_question_answered_while_an_older_read_shows_takes_its_own_answer(home, tmp_path):
+    """The probe answered the agent's question while the older Read's dialog showed, then allowed the Read. Claude Code
+    took the question's answer at once and ran the Read on its own allow."""
+    replay = AnsweredLate(home, tmp_path, "read_and_question_question_first")
+    replay.run_until(20)
+    read, question = (wait.ask_id for wait in replay.waits.values())
+    assert _queue(home) == [(read, False, None), (question, False, None)]
+    answers = replay.run_until()
+    assert [(call, ask_id, status) for call, ask_id, _, status in answers] == [
+        ("AskUserQuestion", question, 200), ("/probe/outside/alpha/SKILL.md", read, 200),
+    ]
+    assert [(ask.ask_id, ask.kind, ask.state, ask.answered_in, ask.decision) for ask in asks(home)] == [
+        (read, "permission", "answered", "inbox", "allow_once"), (question, "question", "answered", "inbox", "Red"),
+    ]

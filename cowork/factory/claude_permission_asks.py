@@ -26,8 +26,8 @@ from cowork.factory.ask_answers import (
     PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer, WindowAnswer, invalid_answer, prepare_opening,
 )
 from cowork.factory.ask_broker import (
-    AskBroker, AskHold, HoldLost, awaits_draft_pr_call, finish_in_transaction, get_ask_broker, prompt_gone_in_transaction,
-    record_opening_in_transaction,
+    AGENT_INTERRUPTED, AskBroker, AskHold, HoldLost, awaits_draft_pr_call, finish_in_transaction, get_ask_broker,
+    prompt_gone_in_transaction, record_opening_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
@@ -643,6 +643,11 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
     began = hook.relay_started_at() or hook.received_at
     calls = Counter((mark.prompt, mark.input) for mark in marks.values())
     ends_turn = isinstance(payload, (Stop, StopFailure, Interrupt, SubagentStop))
+    # The window's own Deny stopped the turn, as Esc does, so Claude Code rejected every other call whose dialog the
+    # turn showed. No one answered those (``fixtures/claude_2_1_351/two_reads_deny_newer_first.jsonl``).
+    denied_here = ends_turn and any(
+        sent[row.ask_id] and _ends_with_turn(row, payload) and _stopped_by_sent_deny(row, marks[row.ask_id], payload)
+        for row in rows)
     hook_prompt = id_digest(payload.prompt_id)
     closed = []
     for row in rows:
@@ -652,7 +657,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
         # The main thread moved to another prompt, so Claude Code has written every result of this one. A teammate's
         # dialog outlives the lead's turns, so only its own hooks settle it.
         later_prompt = not same_prompt and payload.agent_id is None and _writers_own(row)
-        verdict: Verdict | Literal["ended"]
+        verdict: Verdict | Literal["ended", "interrupted"]
         if isinstance(payload, SessionEnd):
             if not sent[row.ask_id]:
                 verdict = "ended"
@@ -698,7 +703,10 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
             # the dialog.
             if isinstance(payload, Interrupt):
                 _interrupted(row)
-            verdict = _verdict(row, mark, transcript, twins=twins) if sent[row.ask_id] else "terminal"
+            if sent[row.ask_id]:
+                verdict = _verdict(row, mark, transcript, twins=twins)
+            else:
+                verdict = "interrupted" if denied_here else "terminal"
         elif sent[row.ask_id] and later_prompt:
             verdict = _verdict(row, mark, transcript, twins=twins)
         elif (isinstance(payload, UserPromptSubmit) and payload.agent_id is None and _writers_own(row)
@@ -746,6 +754,8 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
         elif verdict == "ended":
             finish_in_transaction(session=db, row=row, state="withdrawn", source="hook",
                                   reason="Conversation ended" if payload.reason in ("clear", "resume") else "Agent ended")
+        elif verdict == "interrupted":
+            finish_in_transaction(session=db, row=row, state="withdrawn", source="hook", reason=AGENT_INTERRUPTED)
         else:
             finish_in_transaction(session=db, row=row, state="withdrawn", source="hook", reason="Answer source unconfirmed")
         closed.append(row.ask_id)

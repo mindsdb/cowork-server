@@ -24,6 +24,7 @@ from sqlmodel import select
 from cowork import capability_tokens
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask
+from cowork.factory.claude_permission_choices import DENY_NOTE
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FactoryHostedTab, FactoryInterventionRecordRow
 from cowork.factory.work_item_contracts import FlowAgent
@@ -94,6 +95,8 @@ def _body(tool: str, decision: dict, tool_input: dict) -> dict:
     if tool == "ExitPlanMode":
         return {"decision": "plan_accepted"} if decision["behavior"] == "allow" else {
             "decision": "send_back", "note": decision["message"]}
+    if decision["behavior"] == "deny" and str(decision.get("message", "")).startswith(DENY_NOTE):
+        return {"decision": "deny", "note": str(decision["message"]).removeprefix(DENY_NOTE)}
     return {"decision": "allow_once" if decision["behavior"] == "allow" else "deny"}
 
 
@@ -129,6 +132,11 @@ class Replay:
     def _delay(self, seconds: float) -> timedelta:
         return max(delay for since, delay in self.delays if since <= seconds)
 
+    def answered(self, *, at: float, sent_at: datetime) -> None:
+        """The person answered at ``sent_at`` the hook the recording answered ``at`` seconds in, so what Claude Code
+        did after the recorded answer comes after this one."""
+        self.delays.append((at, sent_at - (self.start + timedelta(seconds=at)) + timedelta(milliseconds=5)))
+
     def _at(self, seconds: float) -> datetime:
         return self.start + timedelta(seconds=seconds) + self._delay(seconds)
 
@@ -159,8 +167,7 @@ class Replay:
                 continue
             sent = broker.answer(ask_id=wait.ask_id,
                                  body=_body(hook.body["tool_name"], hook.decision, hook.body["tool_input"]))
-            # The person answered now, so what Claude Code did next comes after the answer.
-            self.delays.append((hook.t, sent.sent_at - (self.start + timedelta(seconds=hook.t)) + timedelta(milliseconds=5)))
+            self.answered(at=hook.t, sent_at=sent.sent_at)
             decided = wait.response.result(timeout=1)
             assert decided is not None
             pairs.append((hook.decision, decided.body()["hookSpecificOutput"]["decision"]))

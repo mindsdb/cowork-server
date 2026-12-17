@@ -111,8 +111,9 @@ Pruned combinations, and why:
   Claude · MindsHub's ``bash_permission``, beside an older dialog for another command
   (``beside_older_permission``), beside an older question (``beside_older_question``) and behind its twin, an older
   dialog for the same command in the same prompt (``behind_older_ask``); on ``claude_question_hook`` behind an older
-  question with a dialog between (``behind_older_ask``); and on ``engine_approval`` and ``anton_approval_card``
-  behind an older ask of their agent (``behind_older_ask``). ``asked_again_after_restart`` runs in
+  question with a dialog between (``behind_older_ask``); on ``claude_question_hook`` and ``claude_plan_hook`` beside
+  an older dialog (``beside_older_permission``); and on ``engine_approval`` and ``anton_approval_card`` behind an
+  older ask of their agent (``behind_older_ask``). ``asked_again_after_restart`` runs in
   ``auto_after`` too, where the question was open when the person switched to Auto.
 
 The cells set up their starting states the same way at both commits:
@@ -524,6 +525,9 @@ def _targeted() -> Iterator[AutoCell]:
     for variant in ("beside_older_permission", "beside_older_question", "behind_older_ask"):
         yield AutoCell(opener="bash_permission", **ON_HUB, variant=variant)
     yield AutoCell(opener="claude_question_hook", **ON_HUB, variant="behind_older_ask")
+    # Claude Code's question and plan beside an older dialog, which no longer holds them.
+    for opener in ("claude_question_hook", "claude_plan_hook"):
+        yield AutoCell(opener=opener, **ON_HUB, variant="beside_older_permission")
     # A Codex engine's approval behind the engine's own question, and an Anton card behind an older one.
     yield AutoCell(opener="engine_approval", asker="codex_engine", mode="auto", variant="behind_older_ask")
     yield AutoCell(opener="anton_approval_card", asker="anton", mode="auto", variant="behind_older_ask")
@@ -1249,10 +1253,16 @@ def _plan_answer(cell: AutoCell) -> Callable[[AskRow, bool], Send]:
     return _body({"decision": "plan_accepted"}, auto_body={"decision": "plan_accepted", **wrong.get(cell.variant, {})})
 
 
+#: The agent's older dialog for another command, which ``beside_older_permission`` opens first.
+OTHER_COMMAND = {"command": "make lint"}
+
+
 async def _claude_plan_hook(bench: Bench, cell: AutoCell) -> Opened:
     flow_agent, kind = PLAN_HOOK_AGENTS[cell.opener]
+    older = ((_permission_request("Bash", OTHER_COMMAND, permission_mode="plan"),)
+             if cell.variant == "beside_older_permission" else ())
     planted, ask_id, wait = _hook(bench, cell, mode="plan", payload=_exit_plan_mode(), flow_agent=flow_agent,
-                                  kind=kind)
+                                  kind=kind, older=older)
     return Opened(ask_id, planted.item_id, _plan_answer(cell), wait)
 
 
@@ -1329,9 +1339,12 @@ OLDER_QUESTION = "Which job should retry?"
 
 
 async def _claude_question_hook(bench: Bench, cell: AutoCell) -> Opened:
-    # Behind the agent's older question, with a permission dialog between that holds neither.
-    older = ((_hook_question(OLDER_QUESTION), _permission_request("Bash", {"command": "make test"}))
-             if cell.variant == "behind_older_ask" else ())
+    # Behind the agent's older question, with a permission dialog between that holds neither; or beside an older
+    # dialog alone.
+    older = {
+        "behind_older_ask": (_hook_question(OLDER_QUESTION), _permission_request("Bash", {"command": "make test"})),
+        "beside_older_permission": (_permission_request("Bash", OTHER_COMMAND),),
+    }.get(cell.variant, ())
     planted, ask_id, wait = _hook(bench, cell, payload=_hook_question(QUESTION), older=older)
     _suggest(bench, ask_id, OPTIONS[1])
     return Opened(ask_id, planted.item_id, _body(_option(OPTIONS[0]), auto_body=_option(OPTIONS[1])), wait)
@@ -1400,7 +1413,7 @@ def _older_requests(cell: AutoCell, payload: dict) -> tuple[dict, ...]:
     if cell.variant == "behind_older_ask":
         return (payload,)
     if cell.variant == "beside_older_permission":
-        return (_permission_request("Bash", {"command": "make lint"}),)
+        return (_permission_request("Bash", OTHER_COMMAND),)
     if cell.variant == "beside_older_question":
         return (_hook_question(OLDER_QUESTION),)
     return ()

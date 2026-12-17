@@ -411,7 +411,7 @@ def _from_page(*, row: AskRow | Ask) -> bool:
 def claude_permission_dialog(*, row: AskRow) -> bool:
     """Whether the ask is a Claude Code tab's permission dialog, which its hooks opened and settle
     (``cowork.factory.claude_permission_asks``)."""
-    return row.harness == "claude_code" and row.source == "hook" and row.kind == "permission"
+    return claude_dialog(row=row) and row.kind == "permission"
 
 
 def answers_in_any_order(*, row: AskRow) -> bool:
@@ -458,14 +458,14 @@ def _waits_in_queue(*, row: AskRow) -> bool:
 
 
 def _twins(*, older: HookMatch, newer: HookMatch) -> bool:
-    """Whether two Claude Code permission dialogs of one agent are twins: they ask for the same input in the same
-    prompt, or for the same input from the same subagent or teammate.
+    """Whether two Claude Code permission dialogs of one agent are twins, whose tool reports Cowork can't tell apart.
 
     A PermissionRequest carries no ``tool_use_id``, so ``claude_permission_asks._settle`` binds a PostToolUse to
-    the oldest open dialog with the call's input and the report's prompt, or with the agent a subagent's or a
-    teammate's report names, whatever its prompt. The report of the newer twin's call could then settle the older
-    twin in its place."""
-    if newer.input is None or older.input != newer.input:
+    the oldest open dialog that has the call's input, was opened by the same kind of reporter (the writer, or a
+    subagent or teammate), and has the report's prompt or, for a subagent's or teammate's report, its agent. The
+    report of the newer twin's call could then settle the older twin in its place. A dialog with no input matches
+    no report."""
+    if newer.input is None or older.input != newer.input or older.agent != newer.agent:
         return False
     return (newer.prompt is not None and older.prompt == newer.prompt) or (
         newer.agent_id is not None and older.agent_id == newer.agent_id)
@@ -475,12 +475,13 @@ def ask_holders(*, rows: Iterable[AskRow], stopped_waiting: Callable[[str], bool
     """The ask that holds each held open ask in the Inbox, its holder, by the held ask's id.
 
     ``rows`` are open asks in the order they opened (``opened_at``, ``opened_seq``, ``ask_id``), of any agents. An
-    ask holds only asks of its own agent, and only while its harness still waits on it (``stopped_waiting``). The
-    agent's oldest ask that queues the Inbox's answers (``queues_inbox_answers``) holds each later ask of the agent
-    that can wait behind it (``_waits_in_queue``). A Claude Code permission dialog takes no part in that queue
+    ask holds only asks of its own agent. The agent's oldest ask that queues the Inbox's answers
+    (``queues_inbox_answers``) and that its harness still waits on (``stopped_waiting``) holds each later ask of the
+    agent that can wait behind it (``_waits_in_queue``). A Claude Code permission dialog takes no part in that queue
     (``answers_in_any_order``). Only its twin holds it: the oldest older twin (``_twins``) with no answer sent, even
     one only the Terminal answers. So twins answer in the order they opened, and each tool's report settles the
-    dialog it belongs to.
+    dialog it belongs to. Only an engine's hold stops waiting while its ask is open (``AskHold.waiting``), so a
+    twin's hold never does.
 
     ``AskBroker._require_oldest`` refuses an answer to a held ask with ``older_ask_open``, and the snapshot names
     each holder in ``queue_blocked_by``, so the two never disagree about which ask holds which.
@@ -500,7 +501,7 @@ def ask_holders(*, rows: Iterable[AskRow], stopped_waiting: Callable[[str], bool
             holder = next((ask_id for ask_id, older in unsent if _twins(older=older, newer=mark)), None)
             if holder is not None:
                 holders[row.ask_id] = holder
-            if row.sent_at is None and not stopped_waiting(row.ask_id):
+            if row.sent_at is None:
                 unsent.append((row.ask_id, mark))
             continue
         head = heads.get(agent)
