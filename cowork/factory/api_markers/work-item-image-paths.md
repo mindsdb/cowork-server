@@ -1,0 +1,1 @@
+The go check's and the relaunch's answers carry read_folders, the real path of the project's Library images/ folder, which desktop main gives a Claude Code or Codex tab to read; it is left out when empty. The MCP tool work_item_get answers note.images, the absolute path of each pasted image the description links, and a first agent's start line names those paths.

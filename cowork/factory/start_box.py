@@ -49,7 +49,9 @@ from cowork.factory.go_records import (
 )
 from cowork.factory.kind_of_work import resolve_start_prefill, starting_mode
 from cowork.factory.kind_pick_contract import StartPrefill
-from cowork.factory.library import LibraryError, publish_pending_page, save_note_text_in_transaction
+from cowork.factory.library import (
+    LibraryError, note_image_files, publish_pending_page, save_note_text_in_transaction,
+)
 from cowork.factory.library_contracts import PageId
 from cowork.factory.library_update import check_update_page
 from cowork.factory.mail import write_notice_in_transaction
@@ -335,11 +337,25 @@ def _source(*, url: str) -> SourceLink | None:
     return None
 
 
+#: A Markdown image link, as a pasted or dropped image's link reads: ``![alt](path)``.
+_IMAGE_LINK = re.compile(r"!\[([^\]\n]*)\]\(([^)\n]*)\)")
+#: A line that holds only image links and whitespace.
+_IMAGE_LINKS_LINE = re.compile(rf"\s*(?:{_IMAGE_LINK.pattern}\s*)+")
+
+
 def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -> WorkItemCreate:
+    """The work item the Start box's ``text`` describes. Its description keeps the whole text. Its title leaves out
+    each line that holds only one provider link and each line that holds only image links. When nothing is left,
+    the title is the one provider item's reference, else the first image's alt text, else "Image"."""
     sources = {}
     kept_lines = []
     removed_link = False
+    image_alts: list[str] = []
     for line in text.splitlines(keepends=True):
+        if _IMAGE_LINKS_LINE.fullmatch(line):
+            image_alts.extend(match[1] for match in _IMAGE_LINK.finditer(line))
+            removed_link = True
+            continue
         only_link = False
         for match in _URL.finditer(line):
             url = match[0].rstrip(".,;:!?)]}")
@@ -358,6 +374,8 @@ def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -
             title = sentence
         elif len(sources) == 1:
             title = next(iter(sources.values())).ref
+        elif image_alts:
+            title = image_alts[0].strip() or "Image"
     # Fix my PR works in the PR's repository alone, from the PR's own base.
     repositories = [RepositorySelection(resource_id=pr.resource_id, base_branch=pr.base)] if pr else None
     return WorkItemCreate(
@@ -390,8 +408,8 @@ def _open_start(
     own_effort = OwnEffort(effort=request.pick.effort, ultracode=request.pick.ultracode) if (
         own_picks is not None and own_picks.effort) else None
     proposal = first_proposal(
-        item=item, pick=proposal_pick, update_page_id=request.update_page_id, own_picks=own_picks,
-        own_effort=own_effort,
+        item=item, pick=proposal_pick, images=note_image_files(session=session, page_id=item.notes_page_id),
+        update_page_id=request.update_page_id, own_picks=own_picks, own_effort=own_effort,
     )
     row = _open_proposal(
         session=session, ask_id=ask_id, owner=item.owner_user_id, project_id=item.project_id, proposal=proposal,
@@ -500,7 +518,10 @@ def _record_click(
         if pick.harness != proposal.harness:
             # The Start box's line names its first agent's skills for the harness the box showed, and the box never
             # lets the user edit it, so a click on another harness records the line for that harness.
-            start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
+            start_line = first_proposal(
+                item=item, pick=pick, images=note_image_files(session=session, page_id=item.notes_page_id),
+                update_page_id=row.update_page_id,
+            ).start_line
         _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item)
     try:
         # A coordinator runs on no work item, so its start has no mode to keep.

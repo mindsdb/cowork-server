@@ -36,6 +36,7 @@ from pydantic import BaseModel
 
 from cowork.coding.contracts import PermissionMode, SessionStatus
 from cowork.coding.engines.codex_config import PERMISSIONS_PROFILE, prepare_launch, toml_string
+from cowork.common.settings.app_settings import get_app_settings
 from tests.factory import both_ways_engine
 from tests.factory.both_ways_engine import REPORTED_AGENTS, run_agents
 from tests.support.coding.service_fakes import wait_for_status
@@ -103,10 +104,17 @@ def extra_folder_fixture(*, commit: str, runs: list[EngineLaunches]) -> ExtraFol
 
 def use_test_home(*, tmp_path: Path, monkeypatch) -> list[Path]:
     """Make ``tmp_path/user`` the user's home folder, with no settings folder a variable moves, so no path from
-    the real home reaches a capture, and make the two folders a run may list there, which it returns."""
+    the real home reaches a capture, and make the two folders a run may list there, which it returns.
+
+    The store's Library folder moves out of Cowork's home to ``tmp_path/library``. Every agent at the head reads its
+    project's Library ``images/`` (``library.agent_images_folder``), which the profile grants only inside Cowork's
+    private storage, so a Library in the home would change every table the base captured. The grant has its own
+    tests (``test_coding_private_state``)."""
     home = tmp_path / "user"
     home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(home.resolve()))
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", str((tmp_path / "library").resolve()))
+    get_app_settings.cache_clear()
     for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
         monkeypatch.delenv(name, raising=False)
     folders = [home.resolve() / name for name in EXTRA_FOLDER_NAMES]

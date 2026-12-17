@@ -969,6 +969,19 @@ def test_the_launch_answers_carry_every_library_folder_on_this_desktop():
         contract.GoCheckAnswer.model_validate(without)
 
 
+def test_the_launch_answers_carry_the_folders_a_tab_reads_only_when_there_are_some():
+    """Desktop main gives a tab each of ``read_folders`` to read: the project's Library images/. An answer with none,
+    a Codex engine session's or an Anton agent's, leaves the field out, and one that lacks it reads as none."""
+    for model in (contract.GoCheckAnswer, contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
+        field = model.model_fields["read_folders"]
+        assert (field.annotation, field.is_required()) == (list[str], False), model.__name__
+    images = ["/Users/me/.cowork-factory/library/p1/images"]
+    answer = contract.GoCheckAnswer.model_validate(_go_answer(read_folders=images))
+    assert (answer.read_folders, answer.model_dump(mode="json")["read_folders"]) == (images, images)
+    empty = contract.GoCheckAnswer.model_validate(_go_answer())
+    assert (empty.read_folders, "read_folders" in empty.model_dump(mode="json")) == ([], False)
+
+
 def test_the_launch_routes_and_codes():
     """The Claude Code launch's routes and codes, as desktop main sends and reads them."""
     assert contract.GO_CHECK_PATH == "/api/v1/factory/launches/go"
@@ -1074,8 +1087,9 @@ def test_the_launch_bodies():
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md",
-        "auto_memory_directory", "extra_folders", "library_folders", "plugin_skills", "plugin_skills_next",
-        "sideload_locked", "start_line_without_plugin", "memory_without_plugin", "factory_plugin_enabled",
+        "auto_memory_directory", "extra_folders", "library_folders", "read_folders", "plugin_skills",
+        "plugin_skills_next", "sideload_locked", "start_line_without_plugin", "memory_without_plugin",
+        "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
     assert list(contract.PluginSkillFile.model_fields) == ["path", "text", "executable"]
@@ -1222,8 +1236,8 @@ def test_the_relaunch_bodies():
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders",
-        "library_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports", "sideload_locked",
-        "memory_without_plugin", "factory_plugin_enabled", "start_line",
+        "library_folders", "read_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports",
+        "sideload_locked", "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go. Auto

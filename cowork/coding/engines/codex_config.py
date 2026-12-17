@@ -373,6 +373,13 @@ def task_private_rules(
         if within(path=folder, roots=roots) and not within(path=folder, roots=protected)
     }
     granted.update(library_grants)
+    # A Factory agent's project Library images/ (``library.agent_images_folder``), whatever Shared context says.
+    # ``:root`` reads the disk, so a grant opens only one inside Cowork's private storage, as the store's Library
+    # folder is, and never one a protected store holds. It is no workspace: nothing here makes it writable.
+    granted.update(
+        folder for folder in (Path(path).resolve() for path in config.read_folders)
+        if within(path=folder, roots=roots) and not within(path=folder, roots=protected)
+    )
     allowed_workspaces = managed | factory_reads | library_grants
     for path in (workspace, *map(Path, config.additional_dirs)):
         selected = path.resolve()

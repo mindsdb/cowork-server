@@ -20,7 +20,9 @@ import errno
 import os
 import re
 import uuid
-from typing import Literal
+from datetime import date
+from pathlib import Path
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel
 
@@ -31,12 +33,15 @@ from cowork.factory.library import (
     _NEW_FOLDER_FILE_MODE,
     PASTED_IMAGES_DIRNAME,
     LibraryError,
+    LibraryFolder,
     _page_folder,
     _refuse_without_room,
     library_roots,
     owned_page,
     pasted_image_link,
 )
+from cowork.factory.library_contracts import initial_path
+from cowork.factory.work_item_repositories import WorkItemProjectNotFound, local_project_in_transaction
 from cowork.factory.write_path import read_transaction
 from cowork.schemas.artifact_export import OmittedReason
 from cowork.services.artifact_files import (
@@ -259,6 +264,21 @@ class PastedImage(BaseModel):
     media_type: Literal["image/png", "image/jpeg", "image/gif", "image/webp"]
 
 
+class ProjectImage(PastedImage):
+    """An image pasted where no page exists yet, as stored: ``link`` is the
+    one a work item's note page writes, and ``absolute_path`` is the image's
+    file on this machine, for a surface that hands the image to an agent by
+    its path."""
+
+    absolute_path: str
+
+
+#: A work item's note page, as ``initial_path`` places every page of kind
+#: ``note``: ``note/<day>-<slug>-<page id>.md``. Only its folder shapes the
+#: link a project image answers with.
+_NOTE_PAGE_PATH = initial_path(kind="note", title="page", day=date.min, page_id="page")
+
+
 def _write_new_image(*, folder: PinnedDir, name: str, data: bytes, mode: int) -> None:
     """Write *data* to a new file at *name* in *folder*, refusing one that exists.
 
@@ -283,47 +303,31 @@ def _write_new_image(*, folder: PinnedDir, name: str, data: bytes, mode: int) ->
         dir_fsync(folder)
 
 
-def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: bytes) -> PastedImage:
-    """Store *data* under ``images/`` in the project Library folder of the owner's listed page: the
-    project's own Library folder when it has one, else its folder in the store's
-    (``LibraryRoots.project_folder``), as the page file route reads it.
-
-    The file's name comes from the sidecar alone, never from the request, so
-    every write lands in ``images/`` and no name overwrites another. Raises
-    ``LibraryError("too_large", max_bytes=...)`` past
-    ``LIBRARY_MAX_FILE_BYTES``, ``LibraryError("unsupported_image")`` for
-    bytes that are no PNG, JPEG, GIF or WebP, ``LibraryError("not_found")``
-    for an unknown, archived or another owner's page, and
-    ``LibraryError("disk_full")`` when the disk has no room. On the way to
-    ``images/``, a link in place of the Library folder, the project's folder
-    or ``images/`` raises ``LibraryError("images_folder_link")``, and a file,
-    FIFO or socket in place of one raises
-    ``LibraryError("images_folder_not_a_folder")``. A folder the sidecar may
-    not write, or a read-only volume, raises
-    ``LibraryError("images_folder_read_only")``. A project's own Library
-    folder that isn't there, as on a drive that is away, raises
-    ``LibraryError("images_folder_missing")``, since Cowork never makes that
-    folder; ``images/`` inside it is made when it is missing. Each refusal
-    writes nothing. In the store's Library folder the image is private, as
-    the store's page files are; in a project's own Library folder it takes
-    the bits a new file there gets, as the page files Cowork writes there do
-    (``_NEW_FOLDER_FILE_MODE``), so whoever reads a page there reads its
-    images too.
-    The image is not a page version: the page's next save keeps the link the
-    window inserts.
-    """
+def _pasted_image_type(*, data: bytes) -> str:
+    """The type a pasted image's bytes show. Raises ``LibraryError("too_large",
+    max_bytes=...)`` past ``LIBRARY_MAX_FILE_BYTES`` and
+    ``LibraryError("unsupported_image")`` for bytes that are no PNG, JPEG, GIF
+    or WebP."""
     if len(data) > LIBRARY_MAX_FILE_BYTES:
         raise LibraryError("too_large", max_bytes=LIBRARY_MAX_FILE_BYTES)
     media_type = sniff_image_type(data)
     if media_type is None:
         raise LibraryError("unsupported_image")
-    with read_transaction(db_uri=db_uri) as session:
-        page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
-        project_folder = library_roots(session=session, db_uri=db_uri).project_folder(project_id=page.project_id)
-        page_path = page.path
+    return media_type
+
+
+class _StoredImage(NamedTuple):
+    """A pasted image as written: its name in ``images/`` and its file's absolute path."""
+
+    name: str
+    file: Path
+
+
+def _write_pasted_image(*, project_folder: LibraryFolder, data: bytes, media_type: str) -> _StoredImage:
+    """Write *data* as a new file under ``images/`` in ``project_folder``, at a
+    name the sidecar draws (``<uuid4 hex>.<extension of media_type>``).
+    Refuses as ``store_pasted_image`` says, and writes nothing then."""
     name = f"{uuid.uuid4().hex}.{IMAGE_EXTENSIONS[media_type]}"
-    path = f"{PASTED_IMAGES_DIRNAME}/{name}"
-    link = pasted_image_link(page_path=page_path, name=name)
     images = project_folder.below(PASTED_IMAGES_DIRNAME)
     # The room check reads the deepest folder that already exists on the way
     # to ``images/``, before the walk creates any, so a disk without room
@@ -362,4 +366,75 @@ def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: b
         if error.errno in CANNOT_WRITE_IMAGES_FOLDER:
             raise LibraryError("images_folder_read_only") from None
         raise
-    return PastedImage(path=path, link=link, size=len(data), media_type=media_type)
+    # The store's Library folder is expanded and absolute (``store_library_folder``), and a project's own is
+    # absolute (``LibraryRoots.project_folder``), so the file's path is too.
+    return _StoredImage(name=name, file=images.path() / name)
+
+
+def store_pasted_image(*, db_uri: str, owner_user_id: str, page_id: str, data: bytes) -> PastedImage:
+    """Store *data* under ``images/`` in the project Library folder of the owner's listed page: the
+    project's own Library folder when it has one, else its folder in the store's
+    (``LibraryRoots.project_folder``), as the page file route reads it.
+
+    The file's name comes from the sidecar alone, never from the request, so
+    every write lands in ``images/`` and no name overwrites another. Raises
+    ``LibraryError("too_large", max_bytes=...)`` past
+    ``LIBRARY_MAX_FILE_BYTES``, ``LibraryError("unsupported_image")`` for
+    bytes that are no PNG, JPEG, GIF or WebP, ``LibraryError("not_found")``
+    for an unknown, archived or another owner's page, and
+    ``LibraryError("disk_full")`` when the disk has no room. On the way to
+    ``images/``, a link in place of the Library folder, the project's folder
+    or ``images/`` raises ``LibraryError("images_folder_link")``, and a file,
+    FIFO or socket in place of one raises
+    ``LibraryError("images_folder_not_a_folder")``. A folder the sidecar may
+    not write, or a read-only volume, raises
+    ``LibraryError("images_folder_read_only")``. A project's own Library
+    folder that isn't there, as on a drive that is away, raises
+    ``LibraryError("images_folder_missing")``, since Cowork never makes that
+    folder; ``images/`` inside it is made when it is missing. Each refusal
+    writes nothing. In the store's Library folder the image is private, as
+    the store's page files are; in a project's own Library folder it takes
+    the bits a new file there gets, as the page files Cowork writes there do
+    (``_NEW_FOLDER_FILE_MODE``), so whoever reads a page there reads its
+    images too.
+    The image is not a page version: the page's next save keeps the link the
+    window inserts.
+    """
+    media_type = _pasted_image_type(data=data)
+    with read_transaction(db_uri=db_uri) as session:
+        page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+        project_folder = library_roots(session=session, db_uri=db_uri).project_folder(project_id=page.project_id)
+        page_path = page.path
+    stored = _write_pasted_image(project_folder=project_folder, data=data, media_type=media_type)
+    return PastedImage(
+        path=f"{PASTED_IMAGES_DIRNAME}/{stored.name}", link=pasted_image_link(page_path=page_path, name=stored.name),
+        size=len(data), media_type=media_type,
+    )
+
+
+def store_project_image(*, db_uri: str, project_id: str, data: bytes) -> ProjectImage:
+    """Store *data* under ``images/`` in the project's Library folder, for a
+    surface with no page yet, such as the Start box before its work item
+    exists or an agent's terminal. The size, the type, the name and every
+    refusal are ``store_pasted_image``'s, and the image's type and size are
+    checked before the project is read, as there. Raises
+    ``LibraryError("not_found")`` for an id that names no project in the
+    desktop's active store (``local_project_in_transaction``), which the
+    desktop opens for the signed-in account alone; it writes nothing then.
+
+    The answer's link is the one a work item's note page gives the image, and
+    ``absolute_path`` is the image's file on this machine.
+    """
+    media_type = _pasted_image_type(data=data)
+    with read_transaction(db_uri=db_uri) as session:
+        try:
+            project = local_project_in_transaction(session=session, project_id=project_id)
+        except WorkItemProjectNotFound:
+            raise LibraryError("not_found") from None
+        project_folder = library_roots(session=session, db_uri=db_uri).project_folder(project_id=str(project.id))
+    stored = _write_pasted_image(project_folder=project_folder, data=data, media_type=media_type)
+    return ProjectImage(
+        path=f"{PASTED_IMAGES_DIRNAME}/{stored.name}",
+        link=pasted_image_link(page_path=_NOTE_PAGE_PATH, name=stored.name),
+        size=len(data), media_type=media_type, absolute_path=str(stored.file),
+    )

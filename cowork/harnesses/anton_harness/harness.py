@@ -1382,12 +1382,17 @@ def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
     )
 
 
-def _factory_file_access_rules(*, folders: tuple[Path, ...], folder_paths: list[str], sandboxed: bool) -> str:
+def _factory_file_access_rules(
+    *, folders: tuple[Path, ...], folder_paths: list[str], sandboxed: bool, read_folders: tuple[Path, ...],
+) -> str:
     """The prompt sentences that say which files a Factory agent may reach: every folder Factory assigned it, read
-    and write, then what _file_access_rules allows beside an ordinary chat's project."""
+    and write, then what _file_access_rules allows beside an ordinary chat's project, and the images its project's
+    Library holds (``AntonTurnWorkspace.read_folders``), read only."""
     others = "any items that are attached to the conversation"
     if folder_paths:
         others += " and the files in the working folders below"
+    if read_folders:
+        others += f", the images in {', '.join(f'`{folder}`' for folder in read_folders)}, which you may read only"
     shared = ""
     if sandboxed:
         others += f", and the files in the shared folder at `{shared_files_dir()}`"
@@ -2440,7 +2445,7 @@ class AntonHarness:
         file_access_rules = (
             _file_access_rules(folder_paths, sandboxed=sandboxed) if factory_workspace is None
             else _factory_file_access_rules(folders=factory_workspace.folders, folder_paths=folder_paths,
-                                            sandboxed=sandboxed)
+                                            sandboxed=sandboxed, read_folders=factory_workspace.read_folders)
         )
         project_context = (
             project_paragraph
@@ -2830,6 +2835,9 @@ class AntonHarness:
                 ),
             ]
             read_only_dirs += anton_settings.skills_extra_roots
+            if factory_workspace is not None:
+                # The project's pasted images, which the work item's description links.
+                read_only_dirs += factory_workspace.read_folders
             attachment_dirs = [Path(row.path).parent for row in attachment_rows or () if row.path]
             # None with the sandbox off, and then not passed at all. Built in a
             # worker thread: it lists every person's partition and opens the

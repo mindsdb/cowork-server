@@ -208,11 +208,16 @@ def test_a_factory_agent_also_reaches_its_working_folders_and_the_shared_folder(
     folders = (Path("/work/first"), Path("/work/second"))
     monkeypatch.setattr(harness, "shared_files_dir", lambda: Path("/srv/shared"))
 
-    plain = harness._factory_file_access_rules(folders=folders, folder_paths=[], sandboxed=False)
-    with_folders = harness._factory_file_access_rules(folders=folders, folder_paths=["/docs"], sandboxed=False)
-    sandboxed = harness._factory_file_access_rules(folders=folders, folder_paths=[], sandboxed=True)
+    plain = harness._factory_file_access_rules(folders=folders, folder_paths=[], sandboxed=False, read_folders=())
+    with_folders = harness._factory_file_access_rules(
+        folders=folders, folder_paths=["/docs"], sandboxed=False, read_folders=(),
+    )
+    sandboxed = harness._factory_file_access_rules(folders=folders, folder_paths=[], sandboxed=True, read_folders=())
+    images = harness._factory_file_access_rules(
+        folders=folders, folder_paths=[], sandboxed=False, read_folders=(Path("/store/library/p1/images"),),
+    )
 
-    for rules in (plain, with_folders, sandboxed):
+    for rules in (plain, with_folders, sandboxed, images):
         assert rules.startswith("You may read and write the files in every folder assigned to you: /work/first, "
                                 "/work/second. ")
         assert rules.endswith("Access to any other file is strictly forbidden. ")
@@ -226,6 +231,10 @@ def test_a_factory_agent_also_reaches_its_working_folders_and_the_shared_folder(
     assert "any items that are attached to the conversation and the files in the working folders below," in with_folders
     assert "and the files in the shared folder at `/srv/shared`," in sandboxed
     assert harness._SHARED_FOLDER_USE in sandboxed
+    # The project's Library images/, which the work item's description links, is the agent's to read, never to change.
+    assert ("attached to the conversation, the images in `/store/library/p1/images`, which you may read only, and the "
+            "artifacts") in images
+    assert "images" not in plain
 
     monkeypatch.setattr(harness, "code_sandbox_on", lambda: True)
     affordance = harness._attachment_affordance(factory=True)

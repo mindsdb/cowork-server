@@ -151,6 +151,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/pages/{page_id}/images", ("POST",)): (
         "store an image in the project's Library folder as the person's paste, which the page's next version links"
     ),
+    ("/api/v1/factory/library/projects/{project_id}/images", ("POST",)): (
+        "store an image in the project's Library folder as the person's paste or drop, and learn its path on this"
+        " computer, which the person's Start box or terminal then hands an agent"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/versions", ("POST",)): (
         "save the agent's own words as a Library page version by the person, on any of the person's pages, a source"
         " page that every agent in the Cowork project reads included, so the page's history says the person wrote them"

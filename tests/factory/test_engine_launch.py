@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import shutil
 import threading
 from pathlib import Path
@@ -33,6 +34,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ReasonData, SessionEnded
 from cowork.factory.go_records import GoPick, engine_task_mode
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
+from cowork.factory.library import store_library_folder
 from cowork.factory.memory_versions import save_standard
 from cowork.factory.models import AskRow, FactoryLaunchCancellation, FactoryWorkItemRow, KindOfWorkRow
 from cowork.factory.records import read_interventions, read_session_record
@@ -210,9 +212,13 @@ async def test_hosted_start_hands_a_general_item_to_an_engine_answer(api, body, 
         assert started.status_code == 200, started.text
         # The engine reads its standards in its instructions, so the answer's memory.md holds none.
         assert started.json()["memory_md"] == ""
+        # Its runtime grants the project's Library images/ itself, so the answer names no folder for desktop main.
+        assert "read_folders" not in started.json()
         task = await asyncio.to_thread(wait_for_status, service, answer_id, SessionStatus.completed)
         assert (task.task_mode, task.permission_mode.value, task.factory_reads_only) == ("build", "read_only", True)
         assert engine.configs[0].factory_mcp.name == "cowork"
+        images = store_library_folder(db_uri=factory_home.db_uri) / body["project_id"] / "images"
+        assert engine.configs[0].read_folders == (os.path.realpath(images),)
         # The answer agent takes the writing standard alone.
         assert "## Writing register\nWrite full sentences." in engine.configs[0].developer_instructions
         assert "Prefer typed models." not in engine.configs[0].developer_instructions

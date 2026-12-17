@@ -95,7 +95,7 @@ from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_pat
 from cowork.factory.repository_memory import work_item_repository_tiers
 from cowork.factory.launches import (
     GoRefused, TeamSourcesUnreadable, check_skill_delivery, hosted_prompt_memory, hosted_skill_names, hosted_skill_runtime,
-    reinstall_mcp_shim_if_missing, relaunch_plugin_skills, skill_refusal_headers, unique_launch_name,
+    launch_read_folders, reinstall_mcp_shim_if_missing, relaunch_plugin_skills, skill_refusal_headers, unique_launch_name,
 )
 from cowork.factory.library import AfterResponse, create_project_pages_in_transaction, publish_new_pages_after
 from cowork.factory.kept_asks import (
@@ -503,10 +503,11 @@ class _Relaunched(NamedTuple):
 def _relaunch_in_transaction(
     *, session: Session, owner: str, session_id: str, request: RelaunchRequest, expected_seq: int | None,
     memory_md: str, extra_folders: list[str], library_folders: list[str], auto_memory_directory: str | None,
-    rollback: ExitStack, reopen_send_id: str | None = None,
+    read_folders: list[str], rollback: ExitStack, reopen_send_id: str | None = None,
 ) -> _Relaunched | TrayStale:
     """The relaunch's write. ``auto_memory_directory`` is the Claude Code memory folder ``relaunch`` read and
-    checked before the write, and ``library_folders`` every saved Library folder of this build's stores, which it read
+    checked before the write, ``library_folders`` every saved Library folder of this build's stores, and
+    ``read_folders`` the folders the tab reads and never writes (``launches.launch_read_folders``), which it read
     then too. ``reopen_send_id`` names the Proposed tray send whose recorded go this reopen uses
     (``tray_reopen.claim_reopen_go``)."""
     launch, active = _owned_newest_launch(
@@ -683,6 +684,7 @@ def _relaunch_in_transaction(
         auto_memory_directory=None if codex else auto_memory_directory,
         extra_folders=extra_folders,
         library_folders=library_folders,
+        read_folders=read_folders,
         plugin_skills=files, plugin_skills_next=next_offset,
         tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),
         sideload_locked=locked, factory_plugin_enabled=plugin_enabled if not codex else None,
@@ -850,13 +852,15 @@ def _relaunch(
     extra_folders = launch_extra_folders(
         db_uri=db_uri, project_id=launch.project_id, besides=own_folders, others=others,
     )
+    read_folders = launch_read_folders(db_uri=db_uri, project_id=launch.project_id)
     with writer_lock(db_uri=db_uri), ExitStack() as rollback:
         with write_transaction(db_uri=db_uri) as db:
             relaunched = _relaunch_in_transaction(
                 session=db, owner=owner, session_id=session_id, request=request, expected_seq=expected_seq,
                 memory_md=memory_md, extra_folders=extra_folders,
                 library_folders=[str(folder) for folder in library_folders],
-                auto_memory_directory=auto_memory_directory, rollback=rollback, reopen_send_id=reopen_send_id,
+                auto_memory_directory=auto_memory_directory, read_folders=read_folders, rollback=rollback,
+                reopen_send_id=reopen_send_id,
             )
             if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                 raise RelaunchRefused(status_code=503, detail="relaunch_late")
