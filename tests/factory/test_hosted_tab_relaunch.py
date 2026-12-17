@@ -228,6 +228,7 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "memory_without_plugin": start_work_frame(store, skill_available=False) + answer["memory_md"].removeprefix(start_work_frame(store)),
             "auto_memory_directory": None,
             "extra_folders": [],
+            "claude_trust": {"trusted_resources": [], "declined_resources": [], "trusted_folders": [], "declined_folders": []},
             "library_folders": [],
             "plugin_skills": answer["plugin_skills"],
             "tab_open": True, "ports": {}, "sideload_locked": False, "start_line": None, "trust_step": False, "ask_first": False,

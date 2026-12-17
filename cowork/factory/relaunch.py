@@ -71,6 +71,7 @@ from cowork.factory.contract import (
     GO_CHECK_BUDGET_SECONDS,
     HOSTED_HARNESSES,
     ClaudeRelaunchAnswer,
+    ClaudeTrust,
     ClaudeStartEffort,
     CodexConversationIdText,
     CodexEffort,
@@ -109,6 +110,7 @@ from cowork.factory.other_stores import other_stores_library_folders
 from cowork.factory.otlp_store import skill_switches
 from cowork.factory.claude_permission_asks import go_mode, id_digest
 from cowork.factory.plan_picks import held_plan_go
+from cowork.factory.claude_trust import launch_claude_trust
 from cowork.factory.project_extra_folders import launch_extra_folders
 from cowork.factory.records import (
     has_recorded_conversation_in_transaction, latest_conversation_empty_in_transaction, latest_conversation_reseeded_in_transaction,
@@ -682,6 +684,8 @@ def _relaunch_in_transaction(
         # Only Claude Code has a memory folder setting, as at the go.
         auto_memory_directory=None if codex else auto_memory_directory,
         extra_folders=extra_folders,
+        claude_trust=launch_claude_trust(session=session, project_id=launch.project_id)
+        if launch.harness == "claude_code" else ClaudeTrust(),
         library_folders=library_folders,
         plugin_skills=files, plugin_skills_next=next_offset,
         tab_open=tab.tab_open, ports=session_ports(session=session, session_id=session_id),

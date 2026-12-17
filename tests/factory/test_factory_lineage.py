@@ -1242,7 +1242,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
                                "factory_coordinator_suggestions", "factory_linear_writes",
-                               "factory_project_shared_contexts"} | {"factory_work_item_counters"})
+                               "factory_project_shared_contexts", "factory_project_claude_trust"} | {"factory_work_item_counters"})
             assert send_columns(connection) == head_send_columns - {
                 "release_attempt_id", "check_due_at", "recipient_kind", "recipient_reason", "intent", "summary",
                 "writer_context", "engine_instruction_id", "transfer_attempt_id", "reopen_ask_id",
@@ -1622,6 +1622,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_coordinator_suggestions", "factory_pull_requests", "asks",
         "factory_project_linear_teams", "factory_linear_writes",
         "factory_project_worktree_folders", "factory_project_extra_folders", "factory_project_shared_contexts",
+        "factory_project_claude_trust",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
         "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         *THREAD_TABLES,
@@ -2122,7 +2123,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
     later_tables = {
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
-        "factory_project_shared_contexts",
+        "factory_project_shared_contexts", "factory_project_claude_trust",
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
@@ -2174,7 +2175,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
     tray_tables = {
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_project_extra_folders",
         "factory_send_records", "factory_project_library_folders", "library_unlisted_files",
-        "factory_project_shared_contexts",
+        "factory_project_shared_contexts", "factory_project_claude_trust",
     }
     engine = migration_engine(db_uri=factory_home.db_uri)
 
@@ -2281,6 +2282,7 @@ def test_the_tray_send_note_count_revision_counts_each_stored_send_s_notes(facto
             # but the UUID revision and brings back the work item counters.
             assert set(inspect(connection).get_table_names()) == tables - HARNESS_MEASUREMENT_TABLES - {
                 "factory_project_worktree_folders", "factory_project_extra_folders", "factory_send_records",
+                "factory_project_claude_trust",
                 "factory_memory_folders", "factory_lifecycle_operations", "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                 "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings", "factory_coordinator_suggestions",
             } | {"factory_work_item_counters"}

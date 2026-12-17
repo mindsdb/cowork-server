@@ -31,6 +31,7 @@ from cowork.factory.contract import (
     CONTINUE_ON_ITS_WAY,
     CONTINUE_UNAVAILABLE,
     ERROR_CODE_HEADER,
+    FACTORY_PROJECT_CLAUDE_TRUST_PATH,
     FACTORY_PROJECT_EXTRA_FOLDERS_PATH,
     FACTORY_SIGNED_IN_HEADER,
     SESSION_CONTINUE_PATH,
@@ -41,6 +42,8 @@ from cowork.factory.contract import (
     SESSION_PICKS_LOCKED,
     SESSION_PICKS_PATH,
     SIGNED_IN_ACCOUNT_REQUIRED,
+    ClaudeTrustAnswers,
+    ClaudeTrustWrite,
     ExtraFolders,
     ExtraFoldersWrite,
     SessionContinue,
@@ -80,6 +83,7 @@ from cowork.factory.project_connections import (
     get_connections,
     update_connections,
 )
+from cowork.factory.claude_trust import ClaudeTrustTargetUnknown, get_claude_trust, save_claude_trust
 from cowork.factory.project_extra_folders import (
     ExtraFolderRefused,
     get_extra_folders,
@@ -259,6 +263,43 @@ def edit_project_extra_folders(
         raise HTTPException(
             status_code=422, detail=refused.detail.model_dump(mode="json"),
             headers=refusal_headers(code=refused.detail.code, folder=refused.detail.folder),
+        ) from None
+
+
+_CLAUDE_TRUST_ROUTE = factory_route(FACTORY_PROJECT_CLAUDE_TRUST_PATH)
+
+
+@router.get(_CLAUDE_TRUST_ROUTE, dependencies=[Depends(require_single_user)], response_model=ClaudeTrustAnswers)
+def project_claude_trust(*, project_id: UUID) -> ClaudeTrustAnswers:
+    try:
+        return get_claude_trust(db_uri=_db_uri(), project_id=project_id)
+    except ProjectNotFoundError:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+
+
+@router.put(
+    _CLAUDE_TRUST_ROUTE,
+    dependencies=[Depends(require(WindowProof)), Depends(require_single_user)],
+    response_model=ClaudeTrustAnswers,
+    responses={422: {"description": "ClaudeTrustRefusalDetail: a target the Project doesn't hold; nothing changed"}},
+)
+def edit_project_claude_trust(
+    *, project_id: UUID, write: ClaudeTrustWrite, request: Request,
+    signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
+) -> ClaudeTrustAnswers:
+    """Save the person's answers to whether Claude Code agents may work in the Project's repositories and extra
+    folders. Only the window's own request carries the window proof, so no agent can answer for the person."""
+    if app_secret.held_handoff() is None:
+        raise WindowProof.refusal(request=request)
+    require_signed_in_owner(request=request, signed_in=signed_in)
+    try:
+        return save_claude_trust(db_uri=_db_uri(), project_id=project_id, write=write)
+    except ProjectNotFoundError:
+        raise HTTPException(status_code=404, detail="project_not_found") from None
+    except ClaudeTrustTargetUnknown as refused:
+        raise HTTPException(
+            status_code=422, detail=refused.detail.model_dump(mode="json"),
+            headers={ERROR_CODE_HEADER: refused.detail.code},
         ) from None
 
 

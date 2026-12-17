@@ -1086,7 +1086,7 @@ def test_the_launch_bodies():
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md",
-        "auto_memory_directory", "extra_folders", "library_folders", "plugin_skills", "plugin_skills_next",
+        "auto_memory_directory", "extra_folders", "claude_trust", "library_folders", "plugin_skills", "plugin_skills_next",
         "sideload_locked", "start_line_without_plugin", "memory_without_plugin", "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
@@ -1233,7 +1233,7 @@ def test_the_relaunch_bodies():
     fields = sorted([
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
-        "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders",
+        "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "claude_trust",
         "library_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports", "sideload_locked",
         "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
@@ -1255,6 +1255,7 @@ def test_the_relaunch_bodies():
     assert RELAUNCH_ANSWER.dump_python(claude, mode="json") == {
         **CLAUDE_ANSWER, "launch_mode": "own_login", "ports": {}, "extra_folders": [], "start_line": None, "trust_step": False, "ask_first": False,
         "plan_approved": False, "pick_hint": None,
+        "claude_trust": {"trusted_resources": [], "declined_resources": [], "trusted_folders": [], "declined_folders": []},
     }
     codex = RELAUNCH_ANSWER.validate_python(CODEX_ANSWER)
     assert (type(codex), codex.harness_session_id, codex.effort) == (

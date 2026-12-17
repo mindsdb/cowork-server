@@ -34,6 +34,7 @@ from uuid import UUID
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
+from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemMode
 
@@ -1554,6 +1555,80 @@ class ExtraFoldersWrite(BaseModel):
 
     folders: list[str] = Field(max_length=EXTRA_FOLDERS_MAX)
 
+# A Project's answers, per repository and per extra folder, to whether Claude Code agents may work there. A yes makes
+# desktop main record Claude Code's own lasting trust for that folder before a Claude Code agent starts, and a no keeps
+# the folder off a Claude Code agent's --add-dir list. Codex launches ignore them
+# (``cowork.factory.claude_trust``). Mirrored in cowork's src/shared/factory-contract.ts, whose test checks these
+# names and values.
+
+#: Where the window reads and saves a Project's answers.
+FACTORY_PROJECT_CLAUDE_TRUST_PATH = "/api/v1/factory/projects/{project_id}/claude-trust"
+
+#: The longest target: an extra folder's resolved path.
+CLAUDE_TRUST_TARGET_MAX_CHARS = EXTRA_FOLDER_MAX_CHARS
+
+#: The most answers one Project holds: each repository, each extra folder, and the Project's own Library folder.
+CLAUDE_TRUST_ANSWERS_MAX = MAX_PROJECT_RESOURCES + EXTRA_FOLDERS_MAX + 1
+
+#: The 422 ``detail.code`` of a save that names a target the Project doesn't hold. The save stored nothing.
+CLAUDE_TRUST_TARGET_UNKNOWN = "claude_trust_target_unknown"
+
+
+class ClaudeTrustTargetKind(StrEnum):
+    """What a Claude Code trust answer names. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: One of the Project's repositories, named by its resource id.
+    repository = "repository"
+    #: One of the Project's extra folders, or its own Library folder, named by its resolved path as stored.
+    extra_folder = "extra_folder"
+
+
+class ClaudeTrustAnswer(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: ClaudeTrustTargetKind
+    target: str = Field(min_length=1, max_length=CLAUDE_TRUST_TARGET_MAX_CHARS)
+    trusted: bool
+
+
+class ClaudeTrustAnswers(BaseModel):
+    """The Project's answers, in the order they were first given. A target with no answer is absent."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    project_id: str
+    answers: list[ClaudeTrustAnswer]
+
+
+class ClaudeTrustWrite(BaseModel):
+    """Save's body. Each answer replaces the target's earlier one, and targets the body leaves out keep theirs."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    answers: list[ClaudeTrustAnswer] = Field(min_length=1, max_length=CLAUDE_TRUST_ANSWERS_MAX)
+
+
+class ClaudeTrustRefusalDetail(BaseModel):
+    """The 422 ``detail`` of a save that named a target the Project doesn't hold."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: str = CLAUDE_TRUST_TARGET_UNKNOWN
+    kind: ClaudeTrustTargetKind
+    target: str
+
+
+class ClaudeTrust(BaseModel):
+    """The answers a Claude Code launch acts on, carried in the go check's and the relaunch's answers. A target with
+    no answer is in none of the lists, and the agent gets its folder as before."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    trusted_resources: list[str] = Field(default_factory=list, max_length=MAX_PROJECT_RESOURCES)
+    declined_resources: list[str] = Field(default_factory=list, max_length=MAX_PROJECT_RESOURCES)
+    trusted_folders: list[str] = Field(default_factory=list, max_length=CLAUDE_TRUST_ANSWERS_MAX)
+    declined_folders: list[str] = Field(default_factory=list, max_length=CLAUDE_TRUST_ANSWERS_MAX)
+
 
 #: Why a launch ended after the go check's yes.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
@@ -1862,6 +1937,9 @@ class GoCheckAnswer(BaseModel):
     #: one of its ``extra_dirs``. Empty for a Codex engine session, whose
     #: runtime reads the list itself when it opens.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
+    #: The Project's Claude Code trust answers (``cowork.factory.claude_trust.launch_claude_trust``), which desktop
+    #: main acts on for a Claude Code tab alone. Empty for every Codex launch.
+    claude_trust: ClaudeTrust = Field(default_factory=ClaudeTrust)
     #: Every Project's own Library folder saved in any store of this build, as
     #: saved, read before the go's write as Claude Code's memory folder's
     #: ``PUT`` reads them (``cowork.factory.standards.desktop_library_folders``).
@@ -2254,6 +2332,8 @@ class RelaunchAnswerFields(BaseModel):
     #: The Project's extra folders as the list stands now, as
     #: ``GoCheckAnswer.extra_folders`` carries them.
     extra_folders: list[str] = Field(default_factory=list, max_length=EXTRA_FOLDERS_MAX)
+    #: As ``GoCheckAnswer.claude_trust``, read when the relaunch writes. Always empty on a Codex tab.
+    claude_trust: ClaudeTrust = Field(default_factory=ClaudeTrust)
     #: As ``GoCheckAnswer.library_folders``, read when the relaunch writes. A
     #: store whose database can't be read is left out on purpose, as there.
     library_folders: list[str]
@@ -2480,6 +2560,7 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="GET", path="/api/v1/factory/memory/repositories"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/memory/repositories/remove"),
     FactorySignedInRoute(method="PUT", path=FACTORY_MODEL_MENU_PATH),
+    FactorySignedInRoute(method="PUT", path=FACTORY_PROJECT_CLAUDE_TRUST_PATH),
     FactorySignedInRoute(method="PATCH", path="/api/v1/factory/projects/{project_id}/connections"),
     FactorySignedInRoute(method="PUT", path=FACTORY_PROJECT_EXTRA_FOLDERS_PATH),
     FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_LIBRARY_FOLDER_PATH),

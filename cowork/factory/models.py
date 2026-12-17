@@ -122,6 +122,21 @@ class FactoryProjectExtraFolders(FactoryModel, table=True):
     updated_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
 
 
+class FactoryProjectClaudeTrust(FactoryModel, table=True):
+    """The person's answer to whether Claude Code agents may work in one of the Project's repositories or extra
+    folders (``cowork.factory.claude_trust``). A target with no row has no answer yet."""
+
+    __tablename__ = "factory_project_claude_trust"
+
+    project_id: UUID = Field(primary_key=True)
+    #: A ``ClaudeTrustTargetKind`` value.
+    target_kind: str = Field(primary_key=True)
+    #: The repository's resource id, or the extra folder's resolved path as stored.
+    target: str = Field(primary_key=True)
+    trusted: bool
+    answered_at: datetime = Field(sa_type=sa.DateTime(timezone=True))  # type: ignore[call-overload]
+
+
 class FactoryProjectSharedContext(FactoryModel, table=True):
     """Whether the Project's agents may read its pages and each other's notes and findings. A Project with no row
     never saved the setting and reads as on (``cowork.factory.shared_context``)."""
