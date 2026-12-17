@@ -778,6 +778,16 @@ All endpoints live under `/api/v1/`. Key resource groups:
 
 Hosted Cowork limits the entire HTTP request, including multipart headers and boundaries. File, project file, and conversation attachment requests can use up to 500 MiB. Skill uploads can use 208 MiB, comment images can use 5 MiB plus 64 KiB of framing, and other requests can use 32 MiB. The server returns HTTP 413 when a request exceeds its limit. Desktop uploads use the same chunked storage copy and skill validation. Only hosted Cowork applies the request caps. See [request size limits](deployment/cowork-server/README.md#request-size-limits).
 
+### A project's Location
+
+On the desktop, `POST /api/v1/projects` can take an existing folder as the new project's Location (`path`). A project's chats and agents edit the files there without asking, so create refuses a folder that is, holds or sits inside one of these:
+
+- an agent config or key folder: `~/.claude`, `~/.codex`, `~/.agents`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config` or `~/Library/Keychains`, or a folder that `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` or `GNUPGHOME` names. The home folder holds them, so it is refused too.
+- Cowork's own data (`app_data_roots` in `cowork/common/private_stores.py`), such as Cowork's home and `~/.anton`.
+- a folder where another project's agents work in place: that project's folder, a folder it lists as an extra folder, a checkout it lists with no remote, or a folder where Factory keeps worktrees. This counts the other stores of this build too. A checkout another project lists with a remote is still allowed.
+
+The refusal is a `400`. Its `detail` names the folder and says why, and its `X-MindsHub-Error-Code` header holds a `ProjectLocationRefusal` code (`cowork/schemas/projects.py`), with the folder in `X-MindsHub-Error-Folder`. A refused create stores no project and writes nothing in the folder. Code mode's create and the Code Project import adopt a folder by their own rules.
+
 ### A project's repositories
 
 A project holds up to 64 repositories and local folders. Each one is a `RepositoryResource` or `LocalFolderResource` (`cowork/coding/project_models.py`), the shapes Code mode's projects use, stored as a row of `project_repositories`.
