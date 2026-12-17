@@ -23,8 +23,9 @@ frame tells it to read its sign-off first whatever starts its next turn (``cowor
 
 Continue, on the agent's page, carries the same click again when the line never reached the agent
 (``cowork.factory.contract.SESSION_CONTINUE_PATH``). The line is due while the agent's newest sign-off is a Sign off
-that asked for it, and no ``turn.started`` of the session has a ``seq`` past that answer's ``ask.answered``
-(continue_due): a turn after the answer means the line, or something else, already moved the agent on. Continue
+that asked for it, and no turn that moved the agent on started past that answer's ``ask.answered``
+(``plan_line.moved_on_since``, continue_due): such a turn means the line, or the person in the tab, already moved the
+agent on, while a turn that the person's chat message or another agent's mail started leaves the line due. Continue
 checks again at the click. For a hosted tab it clears the ask's ``go_used_at`` in the write that checks, so the
 window's next ``sign_off_delivery`` send record claims the line again (claim_typed_line). Desktop main is the only
 sender of a hosted line, so nothing else takes that claim. That claim is the one guard that keeps a hosted line to one
@@ -64,7 +65,7 @@ from cowork.factory.engine_plan_go import (
 from cowork.factory.engine_wrap_up import EngineTexts
 from cowork.factory.event_stream import UnknownSession
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySendRecordRow, FactorySessionRow
-from cowork.factory.plan_line import carries_line, due_plan_line, plan_line_asks
+from cowork.factory.plan_line import carries_line, due_plan_line, moved_on_since, plan_line_asks
 from cowork.factory.send_record_contracts import SIGN_OFF_LINE
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
@@ -321,11 +322,11 @@ def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
     transaction: a sign-off, or else a Codex tab writer's plan (``plan_line.due_plan_line``). None when no line is due.
 
     A sign-off's line is due while the agent's newest sign-off is a Sign off that asked for it (_line_asks), on a
-    harness Cowork has a sender for (LINE_HARNESSES), and no ``turn.started`` of the session has a ``seq`` past that
-    answer's ``ask.answered``. Every event kind takes the stream's ``seq``, so the order holds whatever the events' own
-    clocks say, and a restore, which moves the agent's ``state_since``, changes nothing. Both lines can't be due at
-    once, since the agent's turns after one answer are what bring it to the other. Raises ``UnknownSession`` for a
-    session that isn't one of ``owner``'s agents.
+    harness Cowork has a sender for (LINE_HARNESSES), and no turn that moved the agent on (``plan_line.moved_on_since``)
+    has a ``seq`` past that answer's ``ask.answered``. Every event kind takes the stream's ``seq``, so the order holds
+    whatever the events' own clocks say, and a restore, which moves the agent's ``state_since``, changes nothing. Both
+    lines can't be due at once, since the agent's turns after one answer are what bring it to the other. Raises
+    ``UnknownSession`` for a session that isn't one of ``owner``'s agents.
     """
     agent = db.get(FactorySessionRow, session_id)
     if agent is None or agent.user_id != owner:
@@ -342,11 +343,9 @@ def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
     )).one()
     if answered is None:
         return None
-    turned = db.exec(select(FactoryEventRow.seq).where(
-        FactoryEventRow.user_id == owner, FactoryEventRow.session_id == session_id,
-        FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > answered,
-    ).limit(1)).first()
-    return row if turned is None else due_plan_line(db=db, owner=owner, session_id=session_id)
+    if not moved_on_since(db=db, row=row, seq=answered):
+        return row
+    return due_plan_line(db=db, owner=owner, session_id=session_id)
 
 
 def continue_due(*, db_uri: str, owner: str, session_id: str) -> SessionContinue:

@@ -392,7 +392,8 @@ def write_send_record(
             record.state = "queued"
             if (write.box == "plan_delivery" and outcome.delivered != "held" and write.ask_id is not None
                     and not line_still_due(session=session, ask_id=write.ask_id, session_id=write.session_id)):
-                # A revised plan, a new turn or another conversation made the line stale since it queued.
+                # A revised plan, a turn that moved the agent on or another conversation made the line stale since it
+                # queued (plan_line.moved_on_since).
                 _close(record=record, state="removed", reason="not_due")
             elif plan_hold is not None:
                 record.writer_state = None

@@ -8,27 +8,34 @@ the agent, never a turn Cowork starts on its own. Keep planning's note stays in 
 with ``work_item_get`` (``handoffs.read_gate_decisions``), so no word the person typed is ever typed as a command.
 
 The line goes only while it is due (_line_due): the ask is the session's newest plan, the tab still runs the
-conversation that reported it, and no turn of the agent started after the answer, since such a turn means the line, or
-the person in the tab, already moved the agent on. The send record's create claims the ask's ``go_used_at`` as a
-compare-and-set (claim_plan_line), so one answer types one line. Each ``queued`` write of the record checks the line
-again (line_still_due), so desktop main's release check drops a line that a revised plan or a new turn made stale.
-The line never types into a running turn: the record waits as ``writer_working`` until the turn ends
-(``send_records.write_send_record``).
+conversation that reported it, and nothing moved the agent on after the answer (moved_on_since). A turn the person
+typed in the tab, or the one the line itself typed, moves it on. A turn that Cowork's send of another text started,
+as the person's chat message or another agent's mail, doesn't: the line waits for that turn to end and types then,
+even when the chat message was queued before the answer and typed after it. The send record's create claims the
+ask's ``go_used_at`` as a compare-and-set (claim_plan_line), so one answer types one line. Each ``queued`` write of the
+record checks the line again (line_still_due), so desktop main's release check drops a line that a revised plan or a
+turn that moved the agent on made stale. The line never types into a running turn: the record waits as
+``writer_working`` until the turn ends (``send_records.write_send_record``).
 
 Continue carries the same answer again when the line never reached the agent, as after a quit, which closes a queued
 record unsent (``cowork.factory.sign_off_line.send_continue_line``).
 """
 
+from collections import Counter
 from datetime import UTC, datetime
 
 from sqlalchemy import func
 from sqlmodel import Session, col, select
 
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySendRecordRow
 from cowork.factory.send_record_contracts import PLAN_LINES
 
 #: The answers to a Codex tab writer's plan that carry a line: Approve build plan and Keep planning.
 LINE_DECISIONS = tuple(PLAN_LINES)
+
+#: The send boxes whose fixed line carries a person's answer on to the agent: the turn such a line types moves the
+#: agent on from the answer.
+ANSWER_LINE_BOXES = ("plan_delivery", "sign_off_delivery")
 
 
 def plan_line_asks():
@@ -47,18 +54,31 @@ def answered_seq(*, db: Session, row: AskRow) -> int | None:
     )).one()
 
 
-def turned_since(*, db: Session, row: AskRow, seq: int) -> bool:
-    """Whether a turn of ``row``'s agent started after the stream ``seq``, read in the caller's transaction."""
-    return db.exec(select(FactoryEventRow.seq).where(
+def moved_on_since(*, db: Session, row: AskRow, seq: int) -> bool:
+    """Whether a turn that moved ``row``'s agent on from its answer started after the stream ``seq``, read in the
+    caller's transaction. Each such turn moves it on, as one the person typed in the tab or one an answer's line typed,
+    unless a send of Cowork's that carries no answer typed its prompt, as the person's chat message or another agent's
+    mail: the prompt's typed mark keeps that turn as the send's reading turn (``send_records.typed_record_labels``),
+    one turn per send. A turn seen without its prompt keeps no mark, so it moves the agent on."""
+    started = db.exec(select(col(FactoryEventRow.data)["turn_index"].as_integer()).where(
         FactoryEventRow.user_id == row.user_id, FactoryEventRow.session_id == row.session_id,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > seq,
-    ).limit(1)).first() is not None
+    )).all()
+    if not started or row.answered_at is None:
+        return bool(started)
+    record = FactorySendRecordRow
+    carried = db.exec(select(record.reading_turn_index).where(
+        record.owner_user_id == row.user_id, record.session_id == row.session_id,
+        col(record.box).not_in(ANSWER_LINE_BOXES), col(record.reading_turn_index).in_(started),
+        col(record.typed_at) >= row.answered_at,
+    )).all()
+    return bool(Counter(started) - Counter(carried))
 
 
 def _line_due(*, db: Session, row: AskRow) -> bool:
     """Whether the line of the answered plan ``row`` is still due, read in the caller's transaction: no later plan of
-    its agent exists, its tab hasn't moved to another conversation, and no turn of its agent started after the
-    answer."""
+    its agent exists, its tab hasn't moved to another conversation, and nothing moved its agent on after the answer
+    (moved_on_since)."""
     newest = db.exec(select(AskRow.ask_id).where(
         AskRow.user_id == row.user_id, AskRow.session_id == row.session_id, AskRow.kind == "plan_review",
         AskRow.source == "sidecar",
@@ -71,7 +91,7 @@ def _line_due(*, db: Session, row: AskRow) -> bool:
             and tab.harness_session_id != row.conversation_id):
         return False
     seq = answered_seq(db=db, row=row)
-    return seq is not None and not turned_since(db=db, row=row, seq=seq)
+    return seq is not None and not moved_on_since(db=db, row=row, seq=seq)
 
 
 def due_plan_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:

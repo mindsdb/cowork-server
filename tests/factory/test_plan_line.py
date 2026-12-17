@@ -3,10 +3,11 @@
 A Codex tab never shows its own plan ask, so Approve build plan and Keep planning in the Inbox each carry a line that
 the window types through desktop main's send queue, box ``plan_delivery``: the approval sends the agent on, and Keep
 planning names the note the agent reads in ``plan_review``. The line never joins a running turn, goes once per answer,
-goes stale when a revised plan, a new turn or another conversation follows the answer, and Continue carries it again
-when it never reached the agent.
+goes stale when a revised plan, a turn typed in the tab or another conversation follows the answer, waits behind the
+turn of a chat message that typed after the answer, and Continue carries it again when it never reached the agent.
 """
 
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -20,11 +21,13 @@ from cowork.factory.send_record_contracts import KEEP_PLANNING_LINE, PLAN_APPROV
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.both_ways_sign_off import MAIN
 from tests.factory.engine_plan_steps import PLAN, approve_plan
+from tests.factory.test_codex_tab import CODEX_CONVERSATION
 from tests.factory.test_codex_tab_handoffs import (  # noqa: F401 - api, body, parser_checkout and store are fixtures
     HostedWriter,
     api,
     approved_plan_seq,
     body,
+    codex_hook,
     hosted_codex_writer,
     item_of,
     move_tab,
@@ -36,6 +39,7 @@ from tests.factory.test_launch_go import OWNER
 from tests.factory.test_start_box import START
 
 NOTE = "Cover the empty file too."
+CHAT = "Before you start, run the tests and tell me which ones fail."
 
 
 async def keep_planning(client, plan: AskRow, note: str | None = NOTE, **fields):
@@ -175,6 +179,43 @@ async def test_a_plans_line_never_joins_a_running_turn(api, body, factory_home, 
         released = await put_line(client, writer, plan, record_id=record_id)
         assert released.status_code == 200, released.text
         assert released.json()["delivered"] == "to_type"
+
+
+async def test_a_chat_message_that_types_after_the_approval_holds_the_line_until_its_turn_ends(
+    api, body, factory_home, parser_checkout,
+):
+    """The person sends a chat message while the plan waits on them, then approves the plan. The answer releases the
+    message, which types first, and its turn starts after the answer. That turn carries no answer, so the line waits
+    for it to end and types then."""
+    async with api as client:
+        writer = await hosted_codex_writer(client, body, factory_home)
+        plan = report_plan(writer)
+        chat = _new_record()
+        chat_queued = {
+            "state": "queued", "session_id": writer.session_id, "box": "chat_view", "text": CHAT,
+            "screen": {"session_id": writer.session_id, "turn": "idle"},
+        }
+        held_chat = await client.put(_record_path(chat), headers=MAIN, json=chat_queued)
+        assert (held_chat.json()["delivered"], held_chat.json()["record"]["reason"]) == ("queued", "needs_you")
+        assert (await approve_plan(client, plan)).status_code == 200
+        line = _new_record()
+        assert (await put_line(client, writer, plan, record_id=line)).json()["delivered"] == "to_type"
+        released_chat = await client.put(_record_path(chat), headers=MAIN, json=chat_queued)
+        assert released_chat.json()["delivered"] == "to_type", released_chat.text
+        # Desktop main types the chat message first, and its prompt starts the writer's turn.
+        written = await client.put(_record_path(chat), headers=MAIN, json={
+            "state": "written", "session_id": writer.session_id, "box": "chat_view",
+            "entered_at": datetime.now(UTC).isoformat(),
+        })
+        assert written.status_code == 200, written.text
+        codex_hook(writer, "UserPromptSubmit", CODEX_CONVERSATION, turn_id="turn-chat", prompt=CHAT)
+        assert record(writer, chat).reading_turn_index is not None
+        held = await put_line(client, writer, plan, record_id=line, turn="working")
+        assert held.status_code == 200, held.text
+        assert (held.json()["delivered"], held.json()["record"]["reason"]) == ("queued", "writer_working")
+        # The chat message's turn ends: desktop main's release check types the line.
+        released = await put_line(client, writer, plan, record_id=line)
+        assert released.json()["delivered"] == "to_type", released.text
 
 
 @pytest.mark.parametrize("change", ["turn", "revised", "conversation"])

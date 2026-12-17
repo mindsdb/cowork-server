@@ -1,8 +1,8 @@
 """Continue on an agent's page carries a person's Sign off to the agent again, once, when its line never reached it.
 
-The line is due while the agent's newest sign-off is a Sign off that asked for it (``continue_line``) and no
-``turn.started`` of the session came after that answer: a turn after the answer means the line, or something else,
-already moved the agent on. A hosted tab's Continue re-arms the line's claim, so desktop main's next
+The line is due while the agent's newest sign-off is a Sign off that asked for it (``continue_line``) and no turn
+that moved the agent on came after that answer: a turn the line, or the person in the tab, started means the agent
+went on, while one that Cowork's send of the person's chat message started doesn't. A hosted tab's Continue re-arms the line's claim, so desktop main's next
 ``sign_off_delivery`` send record types it, unless the line is still on its way: a record of the agent's newest launch
 waits in desktop main's queue, or Cowork's Enter typed one within the submit check. A Codex engine agent's Continue
 claims the line and gives it to Code, so neither the answer route's retries nor the sweep send it a second time. Each
@@ -270,6 +270,29 @@ async def test_a_turn_after_the_answer_ends_continue(api, factory_home, factory_
             agent.hands_off(next_agent=None)
         assert await _due(client, agent) == {"due": False, "ask_id": None, "line": None}
         _refused(await client.post(agent.path, headers=START), 409, CONTINUE_NOT_DUE)
+
+
+async def test_a_turn_a_chat_message_started_after_the_answer_keeps_continue(
+    api, factory_home, factory_work_item_project, monkeypatch,
+):
+    """Cowork typed the person's chat message after the Sign off, and its prompt's typed mark keeps that turn as the
+    message's reading turn: the turn carries no answer, so the line stays due. A turn typed in the tab still ends it."""
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
+        now = datetime.now(UTC)
+        with write_transaction(db_uri=agent.db_uri) as db:
+            launch = active_launch_in_transaction(session=db, session_id=agent.session_id)
+            assert launch is not None
+            db.add(FactorySendRecordRow(
+                record_id=f"rec_{uuid4().hex}", owner_user_id=OWNER, project_id=agent.project_id,
+                session_id=agent.session_id, agent_name=agent.flow_agent, harness=agent.harness, box="chat_view",
+                state="answered", text_sha256="0" * 64, text_length=12, launch_seq=launch.seq, typed_at=now,
+                written_at=now, reading_turn_index=1, created_at=now, updated_at=now,
+            ))
+        agent.turn_starts(index=1)
+        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
+        agent.turn_starts(index=2)
+        assert await _due(client, agent) == {"due": False, "ask_id": None, "line": None}
 
 
 @pytest.mark.parametrize("case", ["send_back", "no_line_asked", "answer_without_the_mark", "newer_sign_off_open",
