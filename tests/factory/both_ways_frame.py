@@ -6,7 +6,7 @@ here, never written into the fixture. Each substitution first asserts that the b
 
 import json
 
-from cowork.factory.launch_frame import SIGN_OFF_STOP_TEXT, note_append_text
+from cowork.factory.launch_frame import FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text
 
 #: Review's and PR review's sign-off stop as the base's frame wrote it, before Sign off sent its agent a line.
 BASE_SIGN_OFF_STOP_TEXT = (
@@ -158,3 +158,11 @@ def with_head_send_back(fixture: str) -> str:
         assert base in fixture, f"the base no longer holds the words this substitution replaces: {before}"
         fixture = fixture.replace(base, _json_text(after))
     return fixture
+
+
+def with_factory_safety_rules(text: str) -> str:
+    """Add the shared rules after the captured work-item frame, or first when this launch had none."""
+    paragraphs = text.split("\n\n") if text else []
+    position = 1 if text.startswith("You are ") else 0
+    paragraphs.insert(position, FACTORY_SAFETY_RULES)
+    return "\n\n".join(paragraphs)

@@ -44,15 +44,19 @@ from cowork.factory.codex_permission_asks import codex_permissions, permission_a
 from cowork.factory.codex_rollout import reset_time
 from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, HostedTabExit, HostedTabSpawned
 from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH, MCP_HOOKS_PATH, MCP_TOKEN_HEADER
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.hooks import ReceivedHook
+from cowork.factory.launch_frame import FACTORY_SAFETY_RULES
 from cowork.factory.mcp_bridge import QUESTION_DELIVERED, QUESTION_RECEIPT_HEADER
 from cowork.factory.records import launch_pick
+from tests.factory.both_ways_standards import CASES, _fit_kind, _go, case_id
 from tests.factory.test_claude_hook_integration import rows
 from tests.factory.test_codex_permission_asks import ALLOW, DENY, recorded_calls
 from tests.factory.test_codex_tab import CODEX_CONVERSATION, PID, codex_spawn
 from tests.factory.test_factory_hooks_transport import BEARER
 from tests.factory.test_factory_hooks_transport import sidecar as desktop_sidecar
+from tests.factory.test_launch_go import OWNER, store  # noqa: F401 - pytest fixture
 from tests.factory.test_otlp_receiver import _attribute, _export, _register, _token
 
 sidecar = desktop_sidecar
@@ -216,9 +220,9 @@ def batch(conversation, *, name="codex.conversation_starts"):
     }]}]}]}
 
 
-async def post(server, payload, *, context=None):
+async def post(server, payload, *, context=None, session=SESSION):
     response = await server.hooks.post(
-        HOOKS_PATH, headers={HOOK_TOKEN_HEADER: _token(session=SESSION, purpose="hooks")}, json=payload,
+        HOOKS_PATH, headers={HOOK_TOKEN_HEADER: _token(session=session, purpose="hooks")}, json=payload,
     )
     expected = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}} if context else {}
     assert (response.status_code, response.json()) == (200, expected), response.text
@@ -262,6 +266,22 @@ def write_launch_memory(home, session_id, text):
     path.write_text(text, encoding="utf-8")
     path.chmod(0o600)
     return path
+
+
+@pytest.mark.parametrize("case", [case for case in CASES if case.harness == "codex_tab" and not case.memory_enabled],
+                         ids=case_id)
+async def test_session_start_delivers_the_factory_rules_from_each_go(sidecar, store, stored_memory_enabled, monkeypatch, case):
+    """Ship the actual go's memory.md through the authenticated hook, with no standards or team skills installed."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    stored_memory_enabled("false")
+    _fit_kind(store, case.flow_agent)
+    start, _ = capture("memory_session_starts")
+    async with sidecar() as server:
+        launched, session_id = await _go(client=server.api, store=store, case=case)
+        assert FACTORY_SAFETY_RULES in launched.memory_md
+        write_launch_memory(store.home, session_id, launched.memory_md)
+        await _register(server=server, session=session_id)
+        await post(server, start, context=launched.memory_md, session=session_id)
 
 
 async def test_session_start_and_compaction_return_the_authenticated_launch_snapshot(sidecar, factory_home):

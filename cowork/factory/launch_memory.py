@@ -15,7 +15,7 @@ from cowork.common.paths import desktop_coding_root
 from cowork.factory.contract import SESSION_ID_PATTERN
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.factory.events import SessionLaunchingData
-from cowork.factory.launch_frame import agent_frame, launch_part_label, with_frame
+from cowork.factory.launch_frame import factory_frame, launch_part_label, with_frame
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.repository_memory import RepositoryTier, repository_facts_line, work_item_repository_tiers
@@ -87,7 +87,7 @@ def _engine_frame(*, session: Session, launch: FactoryEventRow, flow_agent: Flow
         return ""
     role = bundle.agent_skill if bundle else None
     available = bundle is None or role is None or any(node.name == role for node in bundle.skills)
-    return agent_frame(
+    return factory_frame(
         item=item, flow_agent=flow_agent, harness="codex_engine", skill_slug=role, skill_available=available,
         part_label=launch_part_label(session=session, session_id=launch.session_id),
     )

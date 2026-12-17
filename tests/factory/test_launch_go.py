@@ -62,7 +62,7 @@ from cowork.factory.go_records import GoPick, record_go
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.kind_of_work import seed_kind_of_work
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
-from cowork.factory.launch_frame import agent_frame
+from cowork.factory.launch_frame import factory_frame
 from cowork.factory.library import write_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.measurement_rollups import get_run_rollup
@@ -470,7 +470,7 @@ async def test_a_check_without_a_readable_version_field_is_refused_and_marks_not
 
 def start_work_frame(store: Store, *, skill_available: bool = True) -> str:
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
-    return agent_frame(item=item, flow_agent="start_work", harness="claude_code", skill_available=skill_available)
+    return factory_frame(item=item, flow_agent="start_work", harness="claude_code", skill_available=skill_available)
 
 
 @pytest.mark.parametrize(("managed", "edited_head"), [(None, False), (False, False), (None, True)])

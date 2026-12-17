@@ -7,8 +7,8 @@ from typing import get_args
 import pytest
 
 from cowork.factory.ask_answers import prepare_opening
-from cowork.factory.ask_records import Ask
-from cowork.factory.contract import ASK_PLAN_MAX_CHARS
+from cowork.factory.ask_records import Ask, Harness
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS, HOSTED_HARNESSES
 from cowork.factory import launch_frame
 from cowork.factory.contract import DRAFT_PR_TOOL
 from cowork.factory.handoffs import flow_agents
@@ -22,6 +22,7 @@ from cowork.factory.launch_frame import (
     Stop,
     _stop_text,
     agent_frame,
+    factory_frame,
     served_tools,
     with_frame,
 )
@@ -429,6 +430,25 @@ def test_a_frame_names_no_push_when_the_sidecar_serves_no_pr_create_draft(flow_a
         assert "On Sign off, Cowork offers Start Review." in line_starting(frame, "To hand off:")
 
 
+@pytest.mark.parametrize(("agent", "harness"), [
+    (agent, harness) for agent in get_args(FlowAgent) for harness in get_args(Harness)
+    if agent != "coordinator" or harness in HOSTED_HARNESSES
+])
+def test_the_factory_rules_reach_each_supported_launch_without_a_job_skill(agent, harness):
+    kind = {"debug": "debug", "answer": "general", "pr_review": "pr_review"}.get(agent, "feature")
+    item = None if agent == "coordinator" else work_item(kind=kind)
+    text = factory_frame(item=item, flow_agent=agent, harness=harness, skill_available=False)
+    for instruction in (
+        "Before each read or print of a secrets file like .env, name the file and wait for user approval",
+        "Use the native permission prompt when available, even for shell reads",
+        "Read templates like .env.example normally",
+        "Never write to production. Show the command for the user to run",
+        "Before stopping, changing or deleting a shared resource, check who uses it",
+        "explain the impact and wait for approval",
+    ):
+        assert text.count(instruction) == 1
+
+
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_coordinator_and_missing_item_get_no_frame(harness):
     assert agent_frame(item=work_item(kind="feature"), flow_agent="coordinator", harness=harness) == ""
@@ -661,11 +681,12 @@ def test_every_stop_in_the_table_has_its_own_text():
     *((agent, kind, None) for agent, kind in EVERY_RUN),
     *(("build", kind, "api") for kind in get_args(WorkKind) if "build" in flow_agents(kind)),
 ])
-def test_frame_keeps_its_size_bound_with_a_long_title(flow_agent, kind, part_label, harness):
-    long_title = "x" * 10_000
-    frame = agent_frame(
-        item=work_item(kind=kind, title=long_title), flow_agent=flow_agent, harness=harness, part_label=part_label,
-    )
+def test_delivered_frame_keeps_its_size_bound_with_a_long_title_and_skill_name(flow_agent, kind, part_label, harness):
+    repo = WorkItemRepository(resource_id="repo-1", repo="acme/app", base_branch="main")
+    item = work_item(kind=kind, title="x" * 10_000).model_copy(update={"repositories": [repo]})
+    # A selected team skill may use the full 64-character plugin name.
+    frame = factory_frame(item=item, flow_agent=flow_agent, harness=harness, part_label=part_label,
+                          skill_slug="s" * 64)
 
     assert len(frame) <= FRAME_MAX_CHARS
     assert f"\"{'x' * (FRAME_TITLE_MAX_CHARS - 1)}…\"" in frame
