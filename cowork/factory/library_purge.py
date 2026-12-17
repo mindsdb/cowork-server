@@ -45,7 +45,7 @@ from cowork.common.paths import (
     read_bounded,
 )
 from cowork.db.migration_backup import failure_reason
-from cowork.factory.contract import LIBRARY_FOLDER_WALK_ENTRY_LIMIT, LIBRARY_MAX_BODY_BYTES
+from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library import (
     LibraryFolder,
     LibraryRoots,
@@ -597,6 +597,13 @@ def _left_out(*, error: OSError, parts: tuple[str, ...], kept: tuple[str, ...]) 
     return parts != kept[:len(parts)] and error.errno in _UNREADABLE_ERRNOS
 
 
+#: The most entries one walk for a marker's hidden name lists before it
+#: gives up (``_holders_below``). The walk holds SQLite's writer the whole
+#: time, so it stops well before the Library's own walk would
+#: (``LIBRARY_FOLDER_WALK_ENTRY_LIMIT``), which holds no lock.
+SET_ASIDE_SEARCH_ENTRY_LIMIT = 200_000
+
+
 @dataclass
 class _Visited:
     """How many entries one walk for a marker's hidden name has listed (``_holders_below``)."""
@@ -622,16 +629,17 @@ def _holders_below(
     theirs, so it goes back there as a visible file. Any error of the root
     or of a folder on ``kept``, the marker's own path, raises, and so does
     any other error. The walk runs while the caller holds SQLite's writer,
-    so once it has listed more than ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT``
-    entries, as many as the Library's own walk reads, it raises ``EFBIG``
-    and the page keeps its marker."""
+    so once it has listed more than ``SET_ASIDE_SEARCH_ENTRY_LIMIT``
+    entries, it raises ``EFBIG`` and the page keeps its marker. It reads no
+    ``.gitignore`` or ``.coworkignore`` file: a hidden file the person moved
+    into a folder those files name is still theirs."""
     try:
         holds = dir_exists(folder, name)
         below = []
         with dir_scandir(folder) as entries:
             for entry in entries:
                 visited.entries += 1
-                if visited.entries > LIBRARY_FOLDER_WALK_ENTRY_LIMIT:
+                if visited.entries > SET_ASIDE_SEARCH_ENTRY_LIMIT:
                     raise OSError(errno.EFBIG, "The Library folder holds more entries than a walk reads", name)
                 if (entry.is_dir(follow_symlinks=False) and not entry.is_junction()
                         and not walk_skips_folder(name=entry.name)):
@@ -1366,7 +1374,9 @@ def delete_archived_page(
     return True
 
 
-def delete_page(*, session: Session, page: LibraryPageRow, marked: SetAsideMarker | None) -> None:
+def delete_page(
+    *, session: Session, page: LibraryPageRow, marked: SetAsideMarker | None, record_unlisted: bool = True,
+) -> None:
     """Delete one page that isn't archived for good in the caller's write,
     under the writer lock, as a deleted to-do's note goes
     (``delete_work_item_note_in_transaction``): its file first, through the
@@ -1388,7 +1398,11 @@ def delete_page(*, session: Session, page: LibraryPageRow, marked: SetAsideMarke
     away, raises ``PageFileKept``, so the caller's write rolls back and the
     page stays. A file the delete can't remove or give back raises
     ``OSError``, and a stored path no Library folder holds raises
-    ``PageLocationError``, so the caller's write rolls back the rows."""
+    ``PageLocationError``, so the caller's write rolls back the rows.
+    Without ``record_unlisted``, a file the Save or a listing found stays
+    with no record, so the next listing that finds it lists it again, as
+    for a listed page whose file the folder's ignore files now name
+    (``library_folder._remove_ignored_listed_pages``)."""
     digests = _stored_versions(session=session, page_id=page.page_id)
     written = _written_versions(session=session, page_id=page.page_id)
     location = _location(session=session, page=page)
@@ -1401,7 +1415,7 @@ def delete_page(*, session: Session, page: LibraryPageRow, marked: SetAsideMarke
     )
     if kept and not persons:
         raise PageFileKept
-    if persons:
+    if persons and record_unlisted:
         record_unlisted_file_in_transaction(session=session, page=page, at=datetime.now(UTC))
     if location.folder.picked:
         _remove_store_copy(session=session, page=page)

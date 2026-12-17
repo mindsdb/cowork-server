@@ -46,7 +46,6 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import library_folder
 from cowork.factory.contract import (
     FACTORY_LIBRARY_PAGES_PATH,
-    LIBRARY_FOLDER_FILE_LIMIT,
     LIBRARY_MAX_BODY_BYTES,
     LIBRARY_WATCH_ENTRY_LIMIT,
     ExtraFoldersWrite,
@@ -113,6 +112,9 @@ NOTES = {
 COMMITTED = b"# Q4 planning\n\nWhat the team committed to.\n"
 #: The entry limit the "scaled" rows run.
 SCALED_ENTRY_LIMIT = 50
+#: The Markdown file limit the full-size rows run: a boundary as large as a
+#: person's notes repository, at a size one test run builds in seconds.
+FULL_SIZE_FILE_LIMIT = 10_000
 #: A writable folder on a volume other than the one that holds ``tmp_path``,
 #: such as a mounted disk image, for the row that saves a folder there.
 OTHER_VOLUME_VAR = "COWORK_TEST_OTHER_VOLUME"
@@ -649,13 +651,15 @@ def _journal(scene: Scene, *, entries: int) -> tuple[Path, tuple[str, ...]]:
 
 
 def _exactly_the_file_limit(scene: Scene) -> Pick:
-    journal, paths = _journal(scene, entries=LIBRARY_FOLDER_FILE_LIMIT)
+    scene.monkeypatch.setattr(library_folder, "LIBRARY_FOLDER_FILE_LIMIT", FULL_SIZE_FILE_LIMIT)
+    journal, paths = _journal(scene, entries=FULL_SIZE_FILE_LIMIT)
     return Pick(folder=journal, listed=paths)
 
 
 def _one_file_past_the_limit(scene: Scene) -> Pick:
-    journal, _ = _journal(scene, entries=LIBRARY_FOLDER_FILE_LIMIT + 1)
-    return Pick(folder=journal, limit=LIBRARY_FOLDER_FILE_LIMIT)
+    scene.monkeypatch.setattr(library_folder, "LIBRARY_FOLDER_FILE_LIMIT", FULL_SIZE_FILE_LIMIT)
+    journal, _ = _journal(scene, entries=FULL_SIZE_FILE_LIMIT + 1)
+    return Pick(folder=journal, limit=FULL_SIZE_FILE_LIMIT)
 
 
 def _site(scene: Scene, *, vendor_files: int) -> Path:

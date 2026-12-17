@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from cowork.factory import library, library_actions, library_purge
+from cowork.factory import library, library_actions, library_folder, library_purge
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.library_action_contracts import LibraryActionPage, LibraryActionRequest
 from cowork.factory.models import FactoryProjectLibraryFolder
@@ -1365,8 +1365,8 @@ def test_a_give_back_syncs_the_folder_before_its_write_clears_the_marker(
 def test_a_walk_past_the_entry_limit_keeps_the_marker_until_a_start_within_it(
     factory_home, factory_work_item_project, tmp_path, monkeypatch, caplog, next_run,
 ):
-    """The start's walk for a hidden file runs while it holds SQLite's writer, so it reads at most as many entries as
-    the Library's own walk (``LIBRARY_FOLDER_WALK_ENTRY_LIMIT``). Past that, the warning gives ``EFBIG`` and the page
+    """The start's walk for a hidden file runs while it holds SQLite's writer, so it reads at most a set number of
+    entries (``SET_ASIDE_SEARCH_ENTRY_LIMIT``). Past that, the warning gives ``EFBIG`` and the page
     keeps its marker, and a Restore or a delete meanwhile walks nothing. A start once the folder is within the limit
     finds the file in the renamed kind folder and gives it back there."""
     db_uri = factory_home.db_uri
@@ -1384,7 +1384,7 @@ def test_a_walk_past_the_entry_limit_keeps_the_marker_until_a_start_within_it(
     marker = _marker(db_uri=db_uri, page_id=page_id)
 
     with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
-        patch.setattr(library_purge, "LIBRARY_FOLDER_WALK_ENTRY_LIMIT", 6)
+        patch.setattr(library_purge, "SET_ASIDE_SEARCH_ENTRY_LIMIT", 6)
         library.recover_pending_pages(db_uri=db_uri)
         if next_run == "restore":
             library.restore_trashed_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
@@ -1420,6 +1420,31 @@ def test_the_starts_walk_gives_a_file_back_in_a_folder_whose_name_no_page_path_h
     _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
     renamed = file.parent.with_name("back\\slash")
     file.parent.rename(renamed)
+
+    library.recover_pending_pages(db_uri=db_uri)
+
+    assert _marker(db_uri=db_uri, page_id=page_id) is None
+    assert _left_in(renamed) == {file.name: words}
+    assert _hidden_below(own) == {}
+
+
+@pytest.mark.parametrize("ignore_file", [".gitignore", ".coworkignore"])
+def test_the_starts_walk_gives_a_file_back_in_a_folder_the_ignore_files_name(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch, ignore_file,
+):
+    """A crash after the delete moved the person's edit aside, then the person renames the kind folder and names it in
+    the Library folder's ignore file, so the Library's own walk never enters it. The start's walk for the hidden name
+    reads no ignore file, so it still enters that folder and gives the edit back there as a visible file."""
+    db_uri = factory_home.db_uri
+    own = tmp_path / "Team notes"
+    page_id, file = _archived_page_in_own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    words = b"# source\n\nThe person's own notes, in no version.\n"
+    _edit(file=file, body=words)
+    _crash_after_the_move(home=factory_home, page_id=page_id, file=file, monkeypatch=monkeypatch)
+    renamed = file.parent.with_name("Evidence")
+    file.parent.rename(renamed)
+    (own / ignore_file).write_bytes(b"Evidence/\n")
+    assert "Evidence" in library_folder.walk_library_folder(folder=own).ignored_folders
 
     library.recover_pending_pages(db_uri=db_uri)
 
