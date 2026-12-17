@@ -1260,6 +1260,7 @@ class ResponsesHandler:
                     first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
+                    is_computer=request.computer,
                 )
                 self.turn_zdr = await self._zdr_state_quietly(turn_llm)
             except BaseException:
@@ -1645,6 +1646,7 @@ class ResponsesHandler:
             is_comparison_side=comparison_pin is not None,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
+            is_computer=request.computer,
         ) is None
         attached_files = False
         project_path = None
@@ -1805,6 +1807,7 @@ class ResponsesHandler:
         first_take: bool = False,
         has_doc: bool = False,
         doc_open: bool = False,
+        is_computer: bool = False,
     ) -> tuple[RouteDecision, dict | None]:
         """Run Cowork's narrow pre-Anton gate with only safe text context.
 
@@ -1834,6 +1837,7 @@ class ResponsesHandler:
             is_comparison_side=is_comparison_side,
             is_pinned_schedule=is_pinned_schedule,
             has_doc=has_doc,
+            is_computer=is_computer,
         )
         if reason:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None

@@ -156,6 +156,13 @@ def health_probe(request: Request, nonce: str | None = None) -> dict:
     return body
 
 
+def _computer_tool_available() -> bool:
+    """Whether the installed anton has the computer tool (ENG-5748)."""
+    from cowork.services.computer import computer_config_class
+
+    return computer_config_class() is not None
+
+
 def health() -> dict:
     """/health's body, apart from the proof."""
     settings = get_user_settings()
@@ -181,11 +188,12 @@ def health() -> dict:
         # keep it open without the server's children inheriting it.
         # computer_control: PUT/DELETE /runtime-credential/computer,
         # GET /computer/status, `computer: true` on /responses and voice
-        # mode "computer" (ENG-5748).
+        # mode "computer" (ENG-5748); listed only with an anton that has
+        # the computer tool.
         "capabilities": [
             "coding", "pending-credential-clear", "health-proof",
             app_secret.STDIN_WATCH_CAPABILITY, app_secret.CONNECTOR_SECRETS_CAPABILITY,
-            "computer_control",
+            *(["computer_control"] if _computer_tool_available() else []),
         ],
         "anton_available": True,
         "mode": "anton",

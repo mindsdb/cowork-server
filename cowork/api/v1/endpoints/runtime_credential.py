@@ -254,7 +254,22 @@ class ComputerBridgeBody(BaseModel):
 def put_computer_bridge(body: ComputerBridgeBody) -> dict[str, bool]:
     """Hold the bridge in memory. The desktop's main process sends it at
     startup and again whenever this server restarts. Answers only ``ok``: the
-    key is never read back, and never logged."""
+    key is never read back, and never logged.
+
+    Refused, 409 ``no_window_proof``, by a server that holds no launch
+    hand-off (one started from a terminal or by an older desktop app), where
+    WindowProof checks nothing: driving the Mac is more than the browser,
+    so it doesn't take the bearer token alone."""
+    from cowork import app_secret
+
+    if app_secret.held_handoff() is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "no_window_proof",
+                "message": "Computer control needs the desktop app's launch hand-off. Restart the app.",
+            },
+        )
     set_computer_bridge(LocalComputerBridge(
         url=body.url, key=body.key, version=body.version, platform=body.platform, permissions=body.permissions,
     ))

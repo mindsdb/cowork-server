@@ -11,10 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
 import json
 import logging
-import re
 import sys
 import types
 from pathlib import Path
@@ -97,9 +95,41 @@ def anton_without_decisions(monkeypatch):
 
 @pytest.fixture
 def anton_lacks_computer(monkeypatch):
-    """An anton without the computer tool: importing its config fails."""
+    """An anton without the computer tool, like the one this server pins
+    until anton#989 ships: importing its config fails."""
     monkeypatch.setitem(sys.modules, "anton.core.computer", None)
     monkeypatch.setattr(svc, "_missing_logged", False)
+
+
+@pytest.fixture(autouse=True)
+def _anton_with_the_tool(monkeypatch):
+    """Each test here runs on an anton with the computer tool unless it asks
+    for another (anton_lacks_computer, anton_without_decisions)."""
+    _install_anton_computer(monkeypatch, _AntonComputerConfig)
+
+
+_REAL_ORGANIZATION_OFF = svc.organization_off
+
+
+@pytest.fixture(autouse=True)
+def org_switch(monkeypatch):
+    """The organization's switch: on (``state.off`` False) unless a test turns
+    it off; ``state.asked`` counts the reads."""
+    state = SimpleNamespace(off=False, asked=0)
+
+    async def organization_off():
+        state.asked += 1
+        return state.off
+
+    monkeypatch.setattr(svc, "organization_off", organization_off)
+    return state
+
+
+def _proof_headers() -> dict[str, str]:
+    """What the desktop's main process sends: its bearer token and the window proof."""
+    from tests._launch_handoff import PROOF, TOKEN
+
+    return {"Authorization": f"Bearer {TOKEN}", "X-Cowork-Window-Proof": PROOF}
 
 
 def _loopback_client(**kwargs) -> TestClient:
@@ -201,8 +231,8 @@ def test_computer_control_is_off_by_default_and_the_persons_own(client):
 # ── registering the bridge ─────────────────────────────────────────────────
 
 
-def test_the_contract_fixture_registers_and_delete_clears():
-    client = _loopback_client()
+def test_the_contract_fixture_registers_and_delete_clears(handoff_held):
+    client = _loopback_client(headers=_proof_headers())
 
     response = client.put(ROUTE, json=REGISTRATION)
     assert response.status_code == 200 and response.json() == {"ok": True}
@@ -217,9 +247,9 @@ def test_the_contract_fixture_registers_and_delete_clears():
     assert runtime_credential.get_computer_bridge() is None
 
 
-def test_the_key_is_never_logged(caplog):
+def test_the_key_is_never_logged(handoff_held, caplog):
     with caplog.at_level(logging.DEBUG):
-        assert _loopback_client().put(ROUTE, json=REGISTRATION).status_code == 200
+        assert _loopback_client(headers=_proof_headers()).put(ROUTE, json=REGISTRATION).status_code == 200
         svc.desktop_computer_config()
     assert KEY not in caplog.text
 
@@ -286,6 +316,25 @@ def test_registering_and_clearing_need_the_window_proof(handoff_held):
     assert runtime_credential.get_computer_bridge() is None
 
 
+def test_registration_is_refused_without_a_launch_hand_off():
+    """A server started from a terminal or by an older desktop app holds no
+    hand-off, so WindowProof checks nothing there. Driving the Mac doesn't
+    take the bearer token alone: 409 no_window_proof. Clearing still works."""
+    from cowork import app_secret
+
+    assert app_secret.held_handoff() is None
+    client = _loopback_client()
+    refused = client.put(ROUTE, json=REGISTRATION)
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "no_window_proof"
+    assert KEY not in refused.text
+    assert runtime_credential.get_computer_bridge() is None
+
+    runtime_credential.set_computer_bridge(BRIDGE)
+    assert client.delete(ROUTE).status_code == 200
+    assert runtime_credential.get_computer_bridge() is None
+
+
 def test_registration_refuses_a_caller_that_is_not_loopback():
     from cowork.server import create_app
 
@@ -340,14 +389,11 @@ def _status(client) -> dict:
     return response.json()
 
 
-def test_status_says_disabled_then_not_registered_then_available(client, zdr, live_voice, on_mindshub):
-    quiet = {"decisions_model": None, "voice_available": False, "voice_reason": "unavailable"}
+def test_status_says_disabled_then_not_registered_then_available(client, zdr, live_voice):
     answer = _status(client)
-    assert {k: answer[k] for k in ("available", "enabled", "reason", "permissions")} == {
+    assert answer == {
         "available": False, "enabled": False, "reason": "disabled", "permissions": {},
-    }
-    assert {k: answer[k] for k in ("voice_available", "voice_reason")} == {
-        "voice_available": False, "voice_reason": "unavailable",
+        "decisions_model": None, "voice_available": False, "voice_reason": "unavailable",
     }
     assert zdr.asked == 0 and live_voice.asked == []
 
@@ -361,31 +407,70 @@ def test_status_says_disabled_then_not_registered_then_available(client, zdr, li
     assert (answer["available"], answer["enabled"], answer["reason"]) == (True, True, None)
     assert answer["permissions"] == REGISTRATION["permissions"]
     assert (answer["voice_available"], answer["voice_reason"]) == (True, None)
-    assert set(answer) == {"available", "enabled", "reason", "permissions", *quiet}
     assert KEY not in json.dumps(answer)
     assert zdr.asked == 1 and len(live_voice.asked) == 1
 
 
-@pytest.mark.parametrize(("voice_zdr", "live", "mindshub", "reason"), [
-    (ZdrState.ON, True, True, "zdr_restricted"),
-    (ZdrState.UNKNOWN, True, True, "zdr_restricted"),
-    (ZdrState.OFF, True, False, "provider_unsupported"),
-    (ZdrState.OFF, False, True, "unavailable"),
-])
-def test_status_says_when_the_widget_cant_listen(client, zdr, live_voice, monkeypatch, voice_zdr, live, mindshub, reason):
-    """The widget then takes typed input; the computer itself stays available."""
-    from cowork.common.settings.user_settings import Provider, UserSettings
+def test_status_on_an_anton_without_the_tool_is_agent_unsupported(client, zdr, live_voice, anton_lacks_computer):
+    """The pinned anton has no ComputerConfig: no turn could get the tool,
+    so status must not say available."""
+    assert svc.computer_config_class() is None
+    client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+    runtime_credential.set_computer_bridge(BRIDGE)
+    answer = _status(client)
+    assert (answer["available"], answer["reason"]) == (False, "agent_unsupported")
+    assert answer["decisions_model"] is None and answer["voice_available"] is False
+    assert svc.desktop_computer_config() is None
+    assert zdr.asked == 0
 
-    provider = Provider.MINDS_CLOUD if mindshub else Provider.ANTHROPIC
-    monkeypatch.setattr(UserSettings, "resolved_planning_provider", property(lambda self: provider))
+
+def test_status_says_org_disabled_where_the_organization_turned_the_browser_off(client, zdr, live_voice, org_switch):
+    client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+    runtime_credential.set_computer_bridge(BRIDGE)
+    org_switch.off = True
+    answer = _status(client)
+    assert (answer["available"], answer["reason"]) == (False, "org_disabled")
+    assert zdr.asked == 0
+
+
+async def test_the_organizations_switch_is_the_browsers(monkeypatch):
+    """Until a dedicated switch exists, the browser's organization switch
+    (browser.desktop_organization_off) turns the computer off too."""
+    from cowork.services import browser
+
+    for off in (True, False):
+        async def desktop_organization_off(off=off):
+            return off
+
+        monkeypatch.setattr(browser, "desktop_organization_off", desktop_organization_off)
+        assert await _REAL_ORGANIZATION_OFF() is off
+
+
+@pytest.mark.parametrize(("voice_zdr", "live", "reason"), [
+    (ZdrState.ON, True, "zdr_restricted"),
+    (ZdrState.UNKNOWN, True, "zdr_restricted"),
+    (ZdrState.OFF, False, "unavailable"),
+])
+def test_status_says_when_the_widget_cant_listen(client, zdr, live_voice, voice_zdr, live, reason):
+    """Exactly /voice/status's rules: ZDR, then MindsHub's live voice. The
+    widget then takes typed input; the computer itself stays available."""
     live_voice.zdr, live_voice.live = voice_zdr, live
     client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
     runtime_credential.set_computer_bridge(BRIDGE)
     answer = _status(client)
     assert answer["available"] is True
     assert (answer["voice_available"], answer["voice_reason"]) == (False, reason)
-    if reason != "unavailable":
-        assert live_voice.asked == []
+    assert len(live_voice.asked) == (1 if voice_zdr is ZdrState.OFF else 0)
+
+
+def test_voice_in_status_takes_no_provider_check(client, zdr, live_voice, monkeypatch):
+    """/voice doesn't check the LLM's provider, so neither does status."""
+    from cowork.common.settings.user_settings import Provider, UserSettings
+
+    monkeypatch.setattr(UserSettings, "resolved_planning_provider", property(lambda self: Provider.ANTHROPIC))
+    client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+    runtime_credential.set_computer_bridge(BRIDGE)
+    assert _status(client)["voice_available"] is True
 
 
 @pytest.mark.parametrize("value", [ZdrState.ON, RuntimeError("auth down")])
@@ -417,21 +502,34 @@ def test_status_names_what_scores_the_steps(client, zdr, live_voice, decisions, 
     assert answer["available"] is (zdr_state is ZdrState.OFF)
 
 
-def test_status_off_the_desktop_is_not_desktop(monkeypatch):
-    monkeypatch.setenv("COWORK_TRUST_IDENTITY_HEADERS", "true")
-    get_app_settings.cache_clear()
-    try:
-        answer = svc.computer_status(_settings(computer_control_enabled=True), zdr=ZdrState.OFF)
-    finally:
-        get_app_settings.cache_clear()
-    assert (answer.available, answer.reason, answer.permissions) == (False, "not_desktop", {})
+@pytest.mark.parametrize("why", ["no_key", "older_config"])
+def test_status_names_no_decisions_model_a_turn_wouldnt_attach(client, zdr, live_voice, decisions, monkeypatch, why):
+    """Jev on MindsHub with no key to ask it with, or a ComputerConfig
+    without ``decisions``: a turn attaches nothing, so status names nothing."""
+    decisions.kind = "mindshub"
+    if why == "no_key":
+        monkeypatch.setattr("cowork.common.settings.user_settings.inference_api_key_str", lambda s, p: "")
+    else:
+        _install_anton_computer(monkeypatch, _OlderComputerConfig)
+    client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+    runtime_credential.set_computer_bridge(BRIDGE)
+    answer = _status(client)
+    assert answer["available"] is True and answer["decisions_model"] is None
 
-    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
-    get_app_settings.cache_clear()
-    try:
-        assert svc.unavailable_reason(_settings(computer_control_enabled=True), zdr=None) == "not_desktop"
-    finally:
-        get_app_settings.cache_clear()
+
+def test_status_off_the_desktop_is_not_desktop(monkeypatch):
+    for env in ({"COWORK_TRUST_IDENTITY_HEADERS": "true"}, {"COWORK_TENANCY_MODE": "org"}):
+        with monkeypatch.context() as patch:
+            for name, value in env.items():
+                patch.setenv(name, value)
+            get_app_settings.cache_clear()
+            try:
+                user = _settings(computer_control_enabled=True)
+                assert svc.unavailable_reason(user) == "not_desktop"
+                answer = svc.computer_status(user, reason="not_desktop", zdr=None)
+                assert (answer.available, answer.reason, answer.permissions) == (False, "not_desktop", {})
+            finally:
+                get_app_settings.cache_clear()
 
 
 def test_zdr_blocks_on_and_an_unreadable_answer_only_with_a_mindshub_account(monkeypatch):
@@ -534,15 +632,6 @@ def test_an_older_config_without_decisions_still_gets_the_bridge(anton_without_d
     assert config == anton_without_decisions(url=REGISTRATION["url"], key=KEY, version=1)
 
 
-def test_the_turn_keeps_the_persons_coding_model():
-    """The fast planner is the session's coding model, from the provider
-    settings every turn gets; the computer path names no model of its own."""
-    from cowork.harnesses.anton_harness import harness
-
-    source = inspect.getsource(harness._computer_config) + inspect.getsource(svc)
-    assert "coding_model" not in re.sub(r"#.*|\"\"\"[\s\S]*?\"\"\"", "", source)
-
-
 def _turn_config(user, *, channel_context=None, zdr=ZdrState.OFF):
     from cowork.harnesses.anton_harness.harness import _computer_config
 
@@ -556,11 +645,12 @@ def test_a_turn_gets_the_bridge_as_antons_computer_config(anton_has_computer):
     assert config.key.get_secret_value() == KEY and KEY not in repr(config)
 
 
-@pytest.mark.parametrize("missing", ["setting", "bridge", "zdr_on", "zdr_unknown", "channel"])
-def test_a_turn_gets_no_computer_unless_every_condition_holds(anton_has_computer, monkeypatch, missing):
+@pytest.mark.parametrize("missing", ["setting", "bridge", "zdr_on", "zdr_unknown", "channel", "org"])
+def test_a_turn_gets_no_computer_unless_every_condition_holds(anton_has_computer, monkeypatch, org_switch, missing):
     from cowork.harnesses.base import ChannelContext
 
     monkeypatch.setattr(svc, "zdr_blocks", lambda user, state: state is not ZdrState.OFF)
+    org_switch.off = missing == "org"
     if missing != "bridge":
         runtime_credential.set_computer_bridge(BRIDGE)
     user = _settings(computer_control_enabled=missing != "setting")
@@ -604,35 +694,114 @@ def test_a_config_anton_refuses_is_logged_without_the_key(monkeypatch, caplog):
     assert "refused" in caplog.text and KEY not in caplog.text
 
 
-def test_the_session_builder_passes_the_config_guarded_with_its_prompt_note():
-    """``computer`` goes through supported_kwargs, so an anton whose
-    ChatSessionConfig lacks the field drops it rather than failing every
-    turn, and the widget note joins only a turn that kept it."""
-    from cowork.harnesses.anton_harness import harness
-
-    source = inspect.getsource(harness.AntonHarness._build_turn_session)
-    assert re.search(r"turn_computer = await _computer_config\(user, channel_context=channel_context, zdr=zdr\)", source)
-    assert "supported_kwargs(ChatSessionConfig, computer=turn_computer)" in source
-    assert "**computer_kwargs," in source
-    assert "(_COMPUTER_WIDGET_CONTEXT if computer_kwargs else \"\")" in source
-    note = harness._COMPUTER_WIDGET_CONTEXT
-    assert "floating" in note and "`computer` tool" in note and "one or two short sentences" in note
+# ── ZDR, end to end ─────────────────────────────────────────────────────────
 
 
-def test_supported_kwargs_drops_computer_on_an_anton_without_the_field():
-    from anton.core.session import ChatSessionConfig
+@pytest.fixture
+def mindshub_permissions(monkeypatch):
+    """MindsHub's permissions read, the one network call under the real ZDR
+    rules (mindshub_zdr.zdr_state): ``state.zdr`` it answers, an exception
+    it raises. Records the bearer it was asked with."""
+    from cowork.services import mindshub_zdr
 
-    from cowork.build_info import supported_kwargs
+    state = SimpleNamespace(zdr=ZdrState.OFF, bearers=[])
 
-    declared = {f.name for f in dataclasses.fields(ChatSessionConfig)}
-    expected = {"computer": "cfg"} if "computer" in declared else {}
-    assert supported_kwargs(ChatSessionConfig, computer="cfg") == expected
+    async def fetch(*, bearer_token, org_id, user_id):
+        state.bearers.append(bearer_token)
+        if isinstance(state.zdr, Exception):
+            raise state.zdr
+        return SimpleNamespace(zdr_state=state.zdr)
+
+    monkeypatch.setattr(mindshub_zdr, "fetch_mindshub_permissions", fetch)
+    monkeypatch.setattr(mindshub_zdr, "recent_org_zdr_state", lambda org_id, max_age_s: ZdrState.UNKNOWN)
+    return state
+
+
+@pytest.mark.parametrize(("answer", "minds_key", "gets_it"), [
+    (ZdrState.OFF, "mdb_person", True),
+    (ZdrState.ON, "mdb_person", False),
+    # MindsHub couldn't answer: a MindsHub account may be under ZDR.
+    (ZdrState.UNKNOWN, "mdb_person", False),
+    (RuntimeError("auth down"), "mdb_person", False),
+    # No MindsHub account at all: nothing is asked, and there is no ZDR to be under.
+    (ZdrState.ON, "", True),
+])
+def test_a_turn_without_its_own_zdr_read_follows_the_real_zdr_rules(mindshub_permissions, answer, minds_key, gets_it):
+    """harness._computer_config with no ZDR read from the handler: it reads
+    ZDR itself through mindshub_zdr with the stored MindsHub key, and only the
+    MindsHub permissions call is faked."""
+    from cowork.common.settings.user_settings import Provider
+
+    mindshub_permissions.zdr = answer
+    runtime_credential.set_computer_bridge(BRIDGE)
+    user = _settings(
+        computer_control_enabled=True, planning_provider=Provider.MINDS_CLOUD,
+        **({"minds_api_key": SecretStr(minds_key)} if minds_key else {}),
+    )
+    config = _turn_config(user, zdr=None)
+    assert (config is not None) is gets_it
+
+
+# ── what the session gets ──────────────────────────────────────────────────
+
+
+def _chat_session_config_with_computer(monkeypatch):
+    """anton's ChatSessionConfig with anton#989's ``computer`` field, which
+    the pinned anton lacks."""
+    import anton.core.session as session_module
+
+    @dataclasses.dataclass
+    class WithComputer(session_module.ChatSessionConfig):
+        computer: object = None
+
+    monkeypatch.setattr(session_module, "ChatSessionConfig", WithComputer)
+
+
+@pytest.mark.parametrize("field", [True, False])
+async def test_a_built_turn_hands_anton_the_computer_with_its_prompt_note(monkeypatch, tmp_path, field):
+    """A real _build_chat_session: with the setting on and a bridge, anton's
+    ChatSessionConfig gets ``computer`` and the widget note joins the prompt.
+    An anton whose ChatSessionConfig lacks the field builds the turn as
+    before: no keyword, no note. The person's coding model (the fast
+    planner) is the one their settings name."""
+    from tests._turns import built_turn
+
+    if field:
+        _chat_session_config_with_computer(monkeypatch)
+    runtime_credential.set_computer_bridge(BRIDGE)
+    async with built_turn(
+        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, settings={"computer_control_enabled": True},
+    ) as turn:
+        config = turn.config
+        suffix = config.system_prompt_context.suffix
+        assert config.settings.coding_model == "c"
+        if field:
+            assert isinstance(config.computer, _AntonComputerConfig)
+            assert config.computer.url == REGISTRATION["url"]
+            assert config.computer.key.get_secret_value() == KEY
+            assert "floating voice widget" in suffix and "`computer` tool" in suffix
+            assert "one or two short sentences" in suffix
+        else:
+            assert not hasattr(config, "computer")
+            assert "floating voice widget" not in suffix
+
+
+async def test_a_built_turn_without_the_setting_gets_no_computer(monkeypatch, tmp_path):
+    from tests._turns import built_turn
+
+    _chat_session_config_with_computer(monkeypatch)
+    runtime_credential.set_computer_bridge(BRIDGE)
+    async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None) as turn:
+        assert turn.config.computer is None
+        assert "floating voice widget" not in turn.config.system_prompt_context.suffix
 
 
 # ── health ─────────────────────────────────────────────────────────────────
 
 
-def test_health_lists_the_computer_control_capability():
+def test_health_lists_computer_control_only_with_an_anton_that_has_the_tool(monkeypatch):
     from cowork.api.v1.endpoints.health import health
 
     assert "computer_control" in health()["capabilities"]
+    monkeypatch.setitem(sys.modules, "anton.core.computer", None)
+    assert "computer_control" not in health()["capabilities"]

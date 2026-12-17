@@ -2,17 +2,22 @@
 
 GET /computer/status  whether the widget's turns can drive this Mac, and if not, why
 
-The answer's ``reason`` is the first that applies: ``not_desktop`` off the
-desktop app (org tenancy, or a server that serves several people),
-``disabled`` while ``computer_control_enabled`` is off, ``not_registered``
-until the app registers its bridge (``PUT /runtime-credential/computer``), and
-``zdr_restricted`` under zero data retention, since the tool sends screenshots
-of the Mac to the model. ZDR is read only once the other checks pass.
+The answer's ``reason`` is the first that applies, from the same check a
+turn's tool is built on (``computer.computer_reason``): ``not_desktop`` off
+the desktop app (org tenancy, or a server that serves several people),
+``agent_unsupported`` on an anton without the computer tool, ``disabled``
+while ``computer_control_enabled`` is off, ``not_registered`` until the app
+registers its bridge (``PUT /runtime-credential/computer``), ``org_disabled``
+where the organization turned the agent's browser off (its switch stands for
+the computer's for now), and ``zdr_restricted`` under zero data retention,
+since the tool sends screenshots of the Mac to the model. The organization's
+switch and ZDR are read only once the local checks pass.
 ``permissions`` repeats what the bridge last reported about macOS's
 permissions. ``decisions_model`` says what scores a step's risk ("own",
 "mindshub", or null, when anton confirms every risky-looking step), and
-``voice_available`` / ``voice_reason`` whether the widget can listen, under
-the /voice routes' own rules, or falls back to typed input. Voice is checked
+``voice_available`` / ``voice_reason`` whether the widget can listen, as
+/voice/status answers it (ZDR, then MindsHub's live voice), or falls back to
+typed input. Voice is checked
 only for a computer that can otherwise run. Nothing here calls the bridge
 (cowork.services.computer).
 """
@@ -62,15 +67,15 @@ async def _zdr_state(request: Request, scope: TenantScope, user) -> ZdrState:
 )
 async def computer_status(request: Request, scope: ScopeDep) -> computer_service.ComputerStatus:
     user = await run_on_unit_threads(partial(get_user_settings, scope))
-    zdr = None
+    reason, zdr = await computer_service.computer_reason(
+        user, read_zdr=partial(_zdr_state, request, scope, user),
+    )
     voice_reason: computer_service.VoiceUnavailableReason | None = "unavailable"
-    if computer_service.unavailable_reason(user, zdr=None) is None:
-        zdr = await _zdr_state(request, scope, user)
-        # Voice as /voice/status answers it: ZDR read with the caller's own
-        # credential, then MindsHub asked whether it serves live voice.
+    if reason is None:
+        # Voice exactly as /voice/status answers it: ZDR read with the
+        # caller's own credential, then MindsHub asked whether it serves live
+        # voice. Unavailable, the widget takes typed input.
         voice_zdr = await voice_endpoint._zdr_state(request, scope)
-        live = False
-        if computer_service.voice_unavailable_reason(user, zdr=voice_zdr, live_voice=True) is None:
-            live = await voice.available(mindshub_credential(request))
-        voice_reason = computer_service.voice_unavailable_reason(user, zdr=voice_zdr, live_voice=live)
-    return computer_service.computer_status(user, zdr=zdr, voice_reason=voice_reason)
+        live = voice_zdr is ZdrState.OFF and await voice.available(mindshub_credential(request))
+        voice_reason = computer_service.voice_unavailable_reason(zdr=voice_zdr, live_voice=live)
+    return computer_service.computer_status(user, reason=reason, zdr=zdr, voice_reason=voice_reason)

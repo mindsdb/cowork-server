@@ -10,10 +10,13 @@ anton's `computer` tool takes, as ``cowork.services.browser`` does for the
 browser. Nothing here calls the bridge: only anton does, in-process.
 
 A turn gets the tool only when every one of these holds
-(``computer_runs``): the request says ``computer: true``, the person turned
-``computer_control_enabled`` on, the app registered a bridge, the turn is no
-channel turn, and the account is not under zero data retention, since the
-tool sends screenshots of the Mac to the model.
+(``computer_reason``): the request says ``computer: true``, anton has the
+tool, the person turned ``computer_control_enabled`` on, the app registered a
+bridge, the turn is no channel turn, the organization didn't turn the agent's
+browser off (its switch stands for the computer's too, for now), and the
+account is not under zero data retention, since the tool sends screenshots of
+the Mac to the model. Such a turn always goes to the agent: the route gate
+never answers it directly.
 
 anton's config class, ``anton.core.computer.ComputerConfig``, is newer
 than the anton this server may run with, so it is imported lazily and an anton
@@ -33,6 +36,7 @@ own rules (``voice_unavailable_reason``).
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
@@ -47,11 +51,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ComputerUnavailableReason = Literal[
-    "not_desktop", "not_registered", "disabled", "zdr_restricted", "provider_unsupported",
+    "not_desktop", "agent_unsupported", "disabled", "not_registered", "org_disabled", "zdr_restricted",
+    "provider_unsupported",
 ]
 
-
-VoiceUnavailableReason = Literal["zdr_restricted", "provider_unsupported", "unavailable"]
+#: The voice routes' own reasons: ZDR (an unreadable answer included), or
+#: MindsHub not serving live voice to the caller.
+VoiceUnavailableReason = Literal["zdr_restricted", "unavailable"]
 
 
 class ComputerStatus(BaseModel):
@@ -63,8 +69,9 @@ class ComputerStatus(BaseModel):
     enabled: bool
     reason: ComputerUnavailableReason | None = None
     permissions: dict[str, bool] = {}
-    # What scores a step's risk, as /browse/status names the browser's:
-    # "own", "mindshub", or None, when anton confirms every risky-looking step.
+    # What scores a step's risk, exactly as a turn would attach it
+    # (``attached_decisions_model``): "own", "mindshub", or None, when anton
+    # confirms every risky-looking step.
     decisions_model: Literal["mindshub", "own"] | None = None
     voice_available: bool = False
     voice_reason: VoiceUnavailableReason | None = None
@@ -95,55 +102,87 @@ def zdr_blocks(user_settings: "UserSettings", zdr: ZdrState) -> bool:
     return bool(provider_api_key_str(user_settings, Provider.MINDS_CLOUD))
 
 
-def unavailable_reason(
-    user_settings: "UserSettings", *, zdr: ZdrState | None,
-) -> ComputerUnavailableReason | None:
-    """The first reason the computer can't run, or None. *zdr* None skips the
-    ZDR check, for a caller that reads ZDR only once the cheap checks pass."""
+def unavailable_reason(user_settings: "UserSettings") -> ComputerUnavailableReason | None:
+    """The first reason the computer can't run that needs no network read,
+    or None: off the desktop, an anton without the tool, the person's switch
+    off, or no bridge registered. ``computer_reason`` adds the
+    organization's switch and ZDR."""
     if not on_desktop():
         return "not_desktop"
+    if computer_config_class() is None:
+        return "agent_unsupported"
     if not user_settings.computer_control_enabled:
         return "disabled"
     if get_computer_bridge() is None:
         return "not_registered"
-    if zdr is not None and zdr_blocks(user_settings, zdr):
-        return "zdr_restricted"
     return None
 
 
+async def organization_off() -> bool:
+    """Whether the signed-in desktop's organization turned the computer off.
+    Reuses the browser's organization switch until there is a dedicated one."""
+    from cowork.services.browser import desktop_organization_off
+
+    return await desktop_organization_off()
+
+
+async def computer_reason(
+    user_settings: "UserSettings", *, read_zdr: Callable[[], Awaitable[ZdrState]],
+) -> tuple[ComputerUnavailableReason | None, ZdrState | None]:
+    """The first reason the computer can't run, or None, and the ZDR answer
+    when one was read. The one check behind both a turn's tool
+    (harness._computer_config) and ``GET /computer/status``, so they never
+    disagree. The organization's switch and ZDR (*read_zdr*) are read only
+    once the local checks pass."""
+    reason = unavailable_reason(user_settings)
+    if reason is not None:
+        return reason, None
+    if await organization_off():
+        return "org_disabled", None
+    zdr = await read_zdr()
+    return ("zdr_restricted" if zdr_blocks(user_settings, zdr) else None), zdr
+
+
+def attached_decisions_model(user_settings: "UserSettings", *, zdr: ZdrState | None) -> Literal["mindshub", "own"] | None:
+    """What a turn would attach as ``ComputerConfig.decisions``, named as
+    /browse/status names the browser's: from ``computer_decisions`` itself,
+    so None exactly when nothing is attached (anton then confirms every
+    risky-looking step). *zdr* None (not read) counts as on."""
+    config_cls = computer_config_class()
+    if config_cls is None or "decisions" not in (getattr(config_cls, "model_fields", None) or {}):
+        return None
+    decisions = computer_decisions(user_settings, zdr_on=zdr is not ZdrState.OFF)
+    if decisions is None:
+        return None
+    target, _model = decisions
+    return "mindshub" if target.mindshub_gateway else "own"
+
+
 def computer_status(
-    user_settings: "UserSettings", *, zdr: ZdrState | None,
+    user_settings: "UserSettings", *, reason: ComputerUnavailableReason | None, zdr: ZdrState | None,
     voice_reason: VoiceUnavailableReason | None = "unavailable",
 ) -> ComputerStatus:
-    """*zdr* None: not read, which ``decisions_model`` takes as on, so it
-    never names Jev on MindsHub without a read that said ZDR is off."""
-    from cowork.handlers.jev_route import decisions_model
-
-    reason = unavailable_reason(user_settings, zdr=zdr)
+    """*reason* and *zdr*: ``computer_reason``'s answer."""
     bridge = get_computer_bridge() if on_desktop() else None
     return ComputerStatus(
         available=reason is None,
         enabled=bool(user_settings.computer_control_enabled),
         reason=reason,
         permissions=dict(bridge.permissions) if bridge is not None else {},
-        decisions_model=decisions_model(user_settings, zdr_on=zdr is not ZdrState.OFF),
+        decisions_model=attached_decisions_model(user_settings, zdr=zdr),
         voice_available=voice_reason is None,
         voice_reason=voice_reason,
     )
 
 
-def voice_unavailable_reason(user_settings: "UserSettings", *, zdr: ZdrState, live_voice: bool) -> VoiceUnavailableReason | None:
-    """Why the widget can't listen, or None: the voice routes' own rules.
-    Voice is GPT-Live through MindsHub, so it needs ZDR off (``zdr_restricted``,
-    an unreadable answer included, as /voice refuses it), the person's LLM on
-    MindsHub (``provider_unsupported``), and MindsHub serving live voice to
-    them (*live_voice*, ``voice.available``). No other speech provider."""
-    from cowork.common.settings.user_settings import Provider
-
+def voice_unavailable_reason(*, zdr: ZdrState, live_voice: bool) -> VoiceUnavailableReason | None:
+    """Why the widget can't listen, or None: exactly what /voice/status and
+    /voice/session decide. Voice is GPT-Live through MindsHub, so ZDR must be
+    off (an unreadable answer refuses too) and MindsHub must serve live voice
+    to the caller (*live_voice*, ``voice.available``). No other speech
+    provider."""
     if zdr is not ZdrState.OFF:
         return "zdr_restricted"
-    if user_settings.resolved_planning_provider is not Provider.MINDS_CLOUD:
-        return "provider_unsupported"
     return None if live_voice else "unavailable"
 
 

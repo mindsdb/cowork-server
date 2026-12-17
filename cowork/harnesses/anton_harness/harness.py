@@ -2777,31 +2777,30 @@ async def _computer_config(
     """anton's computer for an in-process turn: the desktop app's bridge, or None.
 
     None for a channel turn, whose chat people other than the Mac's owner can
-    write to; when computer_control_enabled is off, which it is for every
-    turn that didn't ask for the computer (the handler runs those on a copy
-    with it off); when the app registered no bridge, always the case where
-    more than one person shares this process; under zero data retention
-    (cowork.services.computer.zdr_blocks), since the tool sends the screen to
-    the model; and on an anton without the computer tool.
+    write to; and whenever cowork.services.computer.computer_reason gives a
+    reason, the same check /computer/status answers with: an anton without
+    the tool, computer_control_enabled off (as it is for every turn that
+    didn't ask for the computer: the handler runs those on a copy with it
+    off), no bridge registered (always so where more than one person shares
+    this process), the organization's switch off, or zero data retention,
+    since the tool sends the screen to the model.
     """
-    from cowork.services.computer import (
-        computer_decisions,
-        desktop_computer_config,
-        unavailable_reason,
-        zdr_blocks,
-    )
+    from cowork.services.computer import computer_decisions, computer_reason, desktop_computer_config
 
-    if channel_context is not None or unavailable_reason(user, zdr=None) is not None:
+    if channel_context is not None:
         return None
-    # *zdr*: the turn's read, when it has one; else read here.
-    if zdr is None:
-        zdr = await _turn_zdr_state(user)
-    if zdr_blocks(user, zdr):
+
+    async def read_zdr() -> ZdrState:
+        # The turn's read, when it has one; else read here.
+        return zdr if zdr is not None else await _turn_zdr_state(user)
+
+    reason, turn_zdr = await computer_reason(user, read_zdr=read_zdr)
+    if reason is not None:
         return None
     # The browser's decisions model scores the steps' risk; under ZDR only
     # the organization's own. The fast planner is the session's coding model,
     # from the same provider settings as every turn: nothing overrides it here.
-    return desktop_computer_config(decisions=computer_decisions(user, zdr_on=zdr is not ZdrState.OFF))
+    return desktop_computer_config(decisions=computer_decisions(user, zdr_on=turn_zdr is not ZdrState.OFF))
 
 
 async def _browser_config(
