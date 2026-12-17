@@ -1766,6 +1766,11 @@ _REMOTE_TYPE_MAPPINGS: dict[str, _RemoteTypeMapping] = {
         ZDR_RESTRICTED_CODE, ZDR_RESTRICTED_USER_MESSAGE,
         passes_message_through=True,
     ),
+    # The key's owner may only view its MindsHub workspace; anton's copy says what to do.
+    "WorkspaceReadOnlyError": _RemoteTypeMapping(
+        GENERIC_TURN_ERROR_CODE, WORKSPACE_READ_ONLY_USER_MESSAGE,
+        passes_message_through=True,
+    ),
     PROVIDER_AUTH_ERROR_TYPE_NAME: _RemoteTypeMapping(AUTH_ERROR_CODE, AUTH_ERROR_USER_MESSAGE),
     # Unlike its sibling below, the message is passed through: anton built
     # it around the provider's own "resize the image" sentence, which is

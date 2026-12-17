@@ -3755,3 +3755,14 @@ def test_gateway_error_attribution_uses_the_launch_origin_when_settings_are_unav
 
     monkeypatch.setattr(user_settings, "get_user_settings", unavailable)
     assert te._configured_minds_host() == urlsplit(private_inference_launch).hostname
+
+
+
+def test_a_hosted_view_only_refusal_shows_its_copy():
+    copy = "You can only view the MindsHub workspace this key belongs to, so it can't run models."
+    code, message = te.remote_turn_error(f"WorkspaceReadOnlyError: {copy}")
+    assert code == te.GENERIC_TURN_ERROR_CODE
+    assert message == copy
+    assert te.remote_turn_error("WorkspaceReadOnlyError: ") == (
+        te.GENERIC_TURN_ERROR_CODE, te.WORKSPACE_READ_ONLY_USER_MESSAGE,
+    )
