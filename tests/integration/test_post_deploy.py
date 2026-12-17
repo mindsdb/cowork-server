@@ -94,13 +94,16 @@ CONTROLLED_TEST_EMAIL_SUFFIX = "@mindshub.ai"
 
 
 class _Identity(dict[str, str]):
-    """A test identity whose repr can safely appear in a pytest traceback."""
+    """A test identity whose repr can safely appear in a pytest traceback.
+
+    Auth decides which fields it returns, and this repo's CI logs are public, so
+    only the fields named here are shown.
+    """
+
+    _SHOWN = frozenset({"user_id", "organization_id", "email"})
 
     def __repr__(self) -> str:
-        redacted = dict(self)
-        if "api_key" in redacted:
-            redacted["api_key"] = "***"
-        return repr(redacted)
+        return repr({name: value if name in self._SHOWN else "***" for name, value in self.items()})
 
 
 def _base_url() -> str:

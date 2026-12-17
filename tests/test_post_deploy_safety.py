@@ -45,9 +45,10 @@ class _Peer:
         return _Response(payload)
 
 
-def test_identity_repr_never_renders_the_api_key():
+@pytest.mark.parametrize("field", ["api_key", "turn_key", "a_field_auth_adds_later"])
+def test_identity_repr_never_renders_a_credential(field):
     identity = test_post_deploy._Identity({
-        "api_key": "mdb_do-not-print-me",
+        field: "mdb_do-not-print-me",
         "user_id": "user-1",
         "organization_id": "org-1",
     })
@@ -55,7 +56,7 @@ def test_identity_repr_never_renders_the_api_key():
     rendered = repr(identity)
 
     assert "mdb_do-not-print-me" not in rendered
-    assert "'api_key': '***'" in rendered
+    assert f"'{field}': '***'" in rendered
     assert "user-1" in rendered
 
 
