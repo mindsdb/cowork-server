@@ -91,11 +91,12 @@ dependencies = [
     # 2.26.12.16.1rc3 records in an artifact's metadata whether it was built as a
     # slide deck, which the deck Export menu reads (mindsdb/anton#937, ENG-5330),
     # and refuses an artifact edit that breaks the page (mindsdb/anton#978, ENG-5298).
-    # 2.26.12.17.1rc5 gives a scheduled run that declined all or part of its task its
-    # own stop reason, which the scheduler counts (mindsdb/anton#976, ENG-5475).
+    # 2.26.12.17.1rc6 gives a scheduled run that declined all or part of its task its
+    # own stop reason, which the scheduler counts (mindsdb/anton#976, ENG-5475), and
+    # ends the turn when a page builder question times out (mindsdb/anton#991, ENG-5551).
     # Desktop installs the anton this lock names, so a production release
     # names a final anton, never a release candidate.
-    "anton-agent>=2.26.12.17.1rc5,<3",
+    "anton-agent>=2.26.12.17.1rc6,<3",
     # Floor for GHSA-8bx3-mgpq-m8m9 (IDNA 2003 vs IDNA 2009 host-name encoding
     # mismatch in TLSStream/connect_tcp() lets a hijacked connection to an
     # internationalized domain present a certificate that validates against
