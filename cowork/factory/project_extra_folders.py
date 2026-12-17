@@ -20,7 +20,9 @@ there a user may list. The private stores no grant opens, such as the
 database and the keys, stay refused even there.
 
 A Project's own Library folder may be, hold or sit inside one of its extra
-folders: the person grants its agents write access to its own pages. Another
+folders, and every launch grants it beside them while the Project's Shared
+context is on (``_granted_library_folder``), so its agents write its pages'
+files whether or not the person lists it. Another
 Project's Library folder may not (``overlaps_library_folder``), in this store
 or another store of this build, since a listing would add each Markdown file
 this Project's agents write there as that Project's page. That Project's
@@ -61,6 +63,7 @@ from cowork.factory.contract import (
 from cowork.factory.library import _library_directory
 from cowork.factory.models import AskRow, FactoryProjectExtraFolders, FactoryProjectLibraryFolder, FactoryWorktree
 from cowork.factory.other_stores import ProjectFolder, other_stores_library_folders
+from cowork.factory.shared_context import shared_context_is_on
 from cowork.factory.worktree_folder_settings import saved_worktree_roots
 from cowork.factory.worktree_roots import legacy_root
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -124,12 +127,14 @@ class _Checked(NamedTuple):
 
 class _Reads(NamedTuple):
     """What a check reads from the store: the Project's list as Save stored it, the folders no extra folder may
-    overlap (``overlap_roots``), and every other Project's own Library folder in the store, as saved
-    (``_other_library_folders``)."""
+    overlap (``overlap_roots``), every other Project's own Library folder in the store, as saved
+    (``_other_library_folders``), and the Project's own Library folder, as saved, which a launch grants its agents
+    while the Project's Shared context is on (``_granted_library_folder``)."""
 
     stored: list[str]
     overlaps: list[Path]
     library_folders: list[Path]
+    library_folder: str | None = None
 
 
 def refusal_headers(*, code: str, folder: str) -> dict[str, str]:
@@ -162,12 +167,17 @@ def _reads(*, session: Session, project_id: str) -> _Reads:
         key = UUID(project_id)
     except ValueError:
         return _Reads(stored=[], overlaps=[], library_folders=[])
+    own = session.get(FactoryProjectLibraryFolder, key)
+    # With Shared context off, the Project's agents don't read each other's pages through Cowork's tools, so they
+    # don't get the folder that holds those pages either (``shared_context``).
+    shared = own is not None and shared_context_is_on(session=session, project_id=project_id)
+    library_folder = own.folder if shared else None
     row = session.get(FactoryProjectExtraFolders, key)
     if row is None or not row.folders:
-        return _Reads(stored=[], overlaps=[], library_folders=[])
+        return _Reads(stored=[], overlaps=[], library_folders=[], library_folder=library_folder)
     return _Reads(
         stored=list(row.folders), overlaps=overlap_roots(session=session),
-        library_folders=_other_library_folders(session=session, project_id=key),
+        library_folders=_other_library_folders(session=session, project_id=key), library_folder=library_folder,
     )
 
 
@@ -372,39 +382,67 @@ def save_extra_folders(*, db_uri: str, project_id: UUID, write: ExtraFoldersWrit
     return ExtraFolders(project_id=str(project_id), folders=folders)
 
 
+def _granted_library_folder(*, folder: str, codex: bool) -> _Checked | None:
+    """The Project's own Library folder as a launch grants it, or None when it no longer opens at the path its Save
+    stored: missing, not a folder, closed to Cowork, or reached through a link that appeared since. The Save stored the
+    folder with its parent's links resolved and refused a folder that is itself a link
+    (``library_folder._picked_folder``), so a path that resolves elsewhere now goes through a new link and may lead
+    to a folder the Save never checked. The Save also refused the user's agent settings and keys, which a variable
+    such as ``CODEX_HOME`` can move into the folder since, so a folder that now overlaps them is left out too. For a
+    Codex · MindsHub engine (``codex``), so is a folder whose path holds a character the engine can't take
+    (``_UNSUPPORTED_CHARACTERS``), which a Claude Code agent takes. A folder left out never stops the launch: the
+    agent still reaches its pages through the Library's tools."""
+    try:
+        checked = _resolved(folder=folder)
+    except ExtraFolderRefused:
+        return None
+    if checked.path != Path(folder) or folders_overlap(path=checked.path, folders=_user_config_folders()):
+        return None
+    if codex and _UNSUPPORTED_CHARACTERS & set(folder):
+        return None
+    return checked
+
+
 def _launch_folders(
-    *, db_uri: str, reads: _Reads, besides: Iterable[str], others: Sequence[ProjectFolder] | None,
+    *, db_uri: str, reads: _Reads, besides: Iterable[str], others: Sequence[ProjectFolder] | None, codex: bool,
 ) -> list[str]:
-    if not reads.stored:
-        return []
-    library_folders = _library_folders(db_uri=db_uri, reads=reads, others=others)
-    library = _library_folder(db_uri=db_uri)
     seen = _identities(paths=besides)
     folders = []
-    for folder in reads.stored:
-        try:
-            checked = _checked(
-                folder=folder, overlaps=reads.overlaps, library_folders=library_folders, library=library,
-            )
-        except ExtraFolderRefused:
-            raise ExtraFolderUnavailable(folder=folder) from None
-        if checked.identity not in seen:
-            seen.add(checked.identity)
-            folders.append(str(checked.path))
+    if reads.stored:
+        library_folders = _library_folders(db_uri=db_uri, reads=reads, others=others)
+        library = _library_folder(db_uri=db_uri)
+        for folder in reads.stored:
+            try:
+                checked = _checked(
+                    folder=folder, overlaps=reads.overlaps, library_folders=library_folders, library=library,
+                )
+            except ExtraFolderRefused:
+                raise ExtraFolderUnavailable(folder=folder) from None
+            if checked.identity not in seen:
+                seen.add(checked.identity)
+                folders.append(str(checked.path))
+    library_folder = reads.library_folder
+    granted = None if library_folder is None else _granted_library_folder(folder=library_folder, codex=codex)
+    if granted is not None and granted.identity not in seen:
+        folders.append(str(granted.path))
     return folders
 
 
 def launch_extra_folders(
     *, db_uri: str, project_id: str, besides: Iterable[str] = (), others: Sequence[ProjectFolder] | None = None,
+    codex: bool = False,
 ) -> list[str]:
     """The Project's extra folders for a launch: each checked again as Save checks it and resolved again, minus
     any that is one of ``besides`` (the agent's own folders). Raises ``ExtraFolderUnavailable`` naming the first
-    stored folder that fails. Empty for a Project with no list. ``others`` are the other stores' Library folders
+    stored folder that fails. The Project's own Library folder comes last, unless the list or ``besides`` already
+    names that same folder or the Project's Shared context is off: a Project's agents read and write its Library
+    folder's files as they do an extra folder's (``_granted_library_folder``, which ``codex`` asks for a Codex ·
+    MindsHub engine). Empty for a Project with neither. ``others`` are the other stores' Library folders
     (``other_stores.other_stores_library_folders``) when the caller has read them already, as the relaunch does for
     its answer; None reads them here, while the Project lists a folder."""
     with read_transaction(db_uri=db_uri) as session:
         reads = _reads(session=session, project_id=project_id)
-    return _launch_folders(db_uri=db_uri, reads=reads, besides=besides, others=others)
+    return _launch_folders(db_uri=db_uri, reads=reads, besides=besides, others=others, codex=codex)
 
 
 def go_extra_folders(*, db_uri: str, ask_id: str, others: Sequence[ProjectFolder] | None = None) -> list[str]:
@@ -413,4 +451,4 @@ def go_extra_folders(*, db_uri: str, ask_id: str, others: Sequence[ProjectFolder
     with read_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
         reads = _reads(session=session, project_id=row.project_id) if row is not None else _Reads([], [], [])
-    return _launch_folders(db_uri=db_uri, reads=reads, besides=(), others=others)
+    return _launch_folders(db_uri=db_uri, reads=reads, besides=(), others=others, codex=False)

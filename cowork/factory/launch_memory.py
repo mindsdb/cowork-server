@@ -17,7 +17,7 @@ from cowork.common.settings.user_settings import get_user_settings
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.launch_frame import factory_frame, launch_part_label, with_frame
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
-from cowork.factory.models import FactoryEventRow
+from cowork.factory.models import FactoryEventRow, FactoryProjectLibraryFolder
 from cowork.factory.repository_memory import RepositoryTier, repository_facts_line, work_item_repository_tiers
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.shared_context import shared_context_instruction
@@ -124,10 +124,11 @@ def engine_memory_instructions(
                 work_item_id=launch.work_item_id,
             )
         path = memory_project_path(session=session, project_id=project_id) if project_id else None
+        library_folder = _own_library_folder(session=session, project_id=project_id)
     memory = FactoryLaunchMemory().compose(project_path=path, repositories=tiers)
     if flow_agent is not None:
         memory = with_standards(memory_md=memory, standards=standards, flow_agent=flow_agent)
-    folders = extra_folders_instruction(folders=extra_folders)
+    folders = extra_folders_instruction(folders=extra_folders, library_folder=library_folder)
     return with_frame(frame, shared, instructions, memory, folders, MEMORY_PROPOSAL_INSTRUCTION)
 
 
@@ -135,13 +136,40 @@ def engine_memory_instructions(
 _UNESCAPED_BREAKS = str.maketrans({"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
 
 
-def extra_folders_instruction(*, folders: Sequence[str]) -> str:
-    """The paragraph that names an engine agent's extra folders, or "" for none. Each path is JSON-quoted, with
-    every line break escaped, so a path can't add a line of its own."""
-    if not folders:
-        return ""
-    listed = "\n".join(f"- {json.dumps(folder, ensure_ascii=False).translate(_UNESCAPED_BREAKS)}" for folder in folders)
-    return (
-        "The Project lists these extra folders outside your working folders. You can read them, and change files "
-        f"in them when your task may write:\n{listed}"
-    )
+def _own_library_folder(*, session: Session, project_id: str | None) -> str | None:
+    """The Project's own Library folder as its Save stored it, or None for a Project that keeps its pages in
+    Cowork's data folder or an id that names none."""
+    try:
+        key = UUID(project_id or "")
+    except ValueError:
+        return None
+    row = session.get(FactoryProjectLibraryFolder, key)
+    return row.folder if row is not None else None
+
+
+def _quoted(folder: str) -> str:
+    """``folder`` JSON-quoted, with every line break escaped, so a path can't add a line of its own."""
+    return json.dumps(folder, ensure_ascii=False).translate(_UNESCAPED_BREAKS)
+
+
+def extra_folders_instruction(*, folders: Sequence[str], library_folder: str | None = None) -> str:
+    """The paragraphs that name an engine agent's extra folders, or "" for none. The Project's own Library folder,
+    which a launch grants beside them (``project_extra_folders.launch_extra_folders``), gets a paragraph of its own
+    when ``folders`` holds it, so the agent knows its edits there change the Project's pages. Each path is
+    JSON-quoted, with every line break escaped."""
+    granted = library_folder if library_folder is not None and library_folder in folders else None
+    extra = [folder for folder in folders if folder != granted]
+    paragraphs = []
+    if extra:
+        listed = "\n".join(f"- {_quoted(folder)}" for folder in extra)
+        paragraphs.append(
+            "The Project lists these extra folders outside your working folders. You can read them, and change files "
+            f"in them when your task may write:\n{listed}"
+        )
+    if granted is not None:
+        paragraphs.append(
+            "The Project keeps its Library in this folder. You can read its files, and change them when your task "
+            "may write. Cowork keeps each change to a page's file as a new version of the page. Write a new page "
+            f"with `library_write`, not as a new file:\n- {_quoted(granted)}"
+        )
+    return "\n\n".join(paragraphs)

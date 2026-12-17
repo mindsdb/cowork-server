@@ -735,7 +735,6 @@ REFUSALS = [
     ("project-folder", _clash(project_name="work", kind="location")),
     ("inside-project-folder", _clash(project_name="work", kind="location")),
     ("holds-project-folder", _clash(project_name="work", kind="location")),
-    ("this-projects-folder", _clash(project_name="alpha", kind="location", this_project=True)),
     ("listed-folder", _clash(project_name="work", kind="listed")),
     ("inside-listed-folder", _clash(project_name="work", kind="listed")),
     ("holds-listed-folder", _clash(project_name="work", kind="listed")),
@@ -835,15 +834,6 @@ def _picked(
             session.add(project)
             session.commit()
         return str(tmp_path / "all")
-    if case == "this-projects-folder":
-        mine = tmp_path / "alpha work"
-        mine.mkdir()
-        with Session(db_session.get_engine(factory_home.db_uri)) as session:
-            project = session.get(Project, UUID(project_id))
-            project.path = str(mine)
-            session.add(project)
-            session.commit()
-        return str(mine)
     if case in ("this-projects-listed-folder", "this-projects-checkout-with-no-remote"):
         mine = tmp_path / ("alpha drafts" if case == "this-projects-listed-folder" else "alpha scratch")
         mine.mkdir()
