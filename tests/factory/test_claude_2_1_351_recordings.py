@@ -147,3 +147,26 @@ def test_a_question_answered_while_an_older_read_shows_takes_its_own_answer(home
     assert [(ask.ask_id, ask.kind, ask.state, ask.answered_in, ask.decision) for ask in asks(home)] == [
         (read, "permission", "answered", "inbox", "allow_once"), (question, "question", "answered", "inbox", "Red"),
     ]
+
+
+def test_an_older_read_that_another_hook_denied_closes_before_anyone_answers_it(home, tmp_path):
+    """Another PermissionRequest hook of the user's, as a plugin adds, denied the older Read 1.5 s after it asked,
+    while Cowork's hook still held it, and Claude Code applied that deny at once. No hook reports the denial, so the
+    next hook of the agent, the reminder of the newer Read's dialog, closes the older ask from the transcript before
+    anyone answered it, and its held hook gets no answer. The newer Read runs on its own allow."""
+    replay = AnsweredLate(home, tmp_path, "two_reads_other_hook_denies_older")
+    # Before the reminder, Cowork has had no hook since the deny, and both asks are open.
+    replay.run_until(17)
+    older_wait, newer_wait = replay.waits.values()
+    older, newer = older_wait.ask_id, newer_wait.ask_id
+    assert _queue(home) == [(older, False, None), (newer, False, None)]
+    replay.run_until(18)
+    assert _queue(home) == [(newer, False, None)]
+    assert older_wait.released.is_set()
+    answers = replay.run_until()
+    assert [(path.rsplit("/", 2)[-2], ask_id, status) for path, ask_id, _, status in answers] == [("beta", newer, 200)]
+    assert [(ask.ask_id, ask.state, ask.answered_in, ask.decision) for ask in asks(home)] == [
+        (older, "withdrawn", None, None), (newer, "answered", "inbox", "allow_once"),
+    ]
+    assert [(event.data["ask_id"], event.data["reason"]) for event in events_after(db_uri=home.db_uri, after=0)
+            if event.kind == "ask.withdrawn"] == [(older, "Denied by another hook")]

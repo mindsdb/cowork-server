@@ -48,6 +48,9 @@ logger = logging.getLogger(__name__)
 #: Why an open ask closed when its agent's turn was interrupted, and when Cowork quit or restarted.
 AGENT_INTERRUPTED: EngineWithdrawal = "Agent interrupted"
 COWORK_RESTARTED: EngineWithdrawal = "Cowork restarted"
+#: Why a Claude Code ask closed with no answer sent when another PermissionRequest hook of the user's, such as a
+#: plugin's, denied its call first (``claude_permission_asks._denied_by_another_hook``).
+DENIED_BY_ANOTHER_HOOK: EngineWithdrawal = "Denied by another hook"
 #: Why an open ask closed when its harness no longer waits for any answer to it.
 HOLD_LOST: EngineWithdrawal = "Hold lost"
 #: Why a Claude Code or Codex tab's ``pr_create_draft`` or Linear call withdrew its ask when its MCP client
