@@ -252,7 +252,12 @@ def migrate_unserved_store(*, db_uri: str) -> None:
     own files.
     """
     with _migration_transaction(db_uri=db_uri) as connection:
-        _upgrade_on(config=_alembic_config(db_uri), connection=connection, before_commit=_check_unserved_foreign_keys)
+        # A migrated copy of another store never upgrades an unstamped store in place: it refuses, and the
+        # store's records delete waits for that store's own start.
+        _upgrade_on(
+            config=_alembic_config(db_uri), connection=connection, before_commit=_check_unserved_foreign_keys,
+            upgrade_unstamped_store=False,
+        )
     with _migration_transaction(db_uri=db_uri) as connection:
         record_lineage_commit(connection=connection)
     run_factory_migrations(db_uri=db_uri)

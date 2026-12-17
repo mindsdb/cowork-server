@@ -75,7 +75,10 @@ def run_dev_setup() -> str | None:
     engine = get_engine(db_uri)
     with migration_script_inventory():
         factory_start.before_public_migrations(db_uri=db_uri)
-        run_schema_migrations(engine, db_uri, before_commit=factory_start.public_foreign_key_check(db_uri=db_uri))
+        run_schema_migrations(
+            engine, db_uri, before_commit=factory_start.public_foreign_key_check(db_uri=db_uri),
+            upgrade_unstamped_store=settings.upgrade_unstamped_store,
+        )
         factory_start.after_public_migrations(db_uri=db_uri)
     factory_store = local_factory_store()
     if factory_store is not None:
