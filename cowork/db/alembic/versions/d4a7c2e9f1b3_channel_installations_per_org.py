@@ -105,6 +105,7 @@ def upgrade() -> None:
         where="direction = 'inbound' AND dedupe_key IS NOT NULL AND org_id IS NOT NULL",
     )
 
+
 def downgrade() -> None:
     """Downgrade schema. Preflights rows that would violate the old
     single-installation-per-channel_type constraint and aborts (schema

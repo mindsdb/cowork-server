@@ -101,6 +101,7 @@ def upgrade() -> None:
         bind=bind, name="uq_settings_key_user", columns=["key", "org_id", "user_id"], where="scope = 'user'"
     )
 
+
 def downgrade() -> None:
     """Downgrade schema. Preflights duplicate keys and aborts (schema intact)
     before dropping anything if restoring UNIQUE(key) is impossible."""

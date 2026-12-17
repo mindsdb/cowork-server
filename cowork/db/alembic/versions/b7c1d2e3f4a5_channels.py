@@ -105,6 +105,7 @@ def upgrade() -> None:
             postgresql_where=sa.text("direction = 'inbound' AND dedupe_key IS NOT NULL"),
         )
 
+
 def downgrade() -> None:
     """Downgrade schema."""
     op.drop_index("uq_channel_events_inbound_dedupe", table_name="channel_events")
