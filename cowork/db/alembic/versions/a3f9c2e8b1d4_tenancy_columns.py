@@ -2,9 +2,9 @@
 
 Additive only, all nullable, no backfill: desktop rows keep NULL (local mode
 never filters by org); cloud databases start empty and every cloud write is
-stamped by the scoped session layer. Deterministic on purpose — Alembic
-tracks applied revisions, so an unexpectedly different schema should fail
-loudly here rather than be tolerated.
+stamped by the scoped session layer. Each column and index is added only
+where it is missing, so a database first built from the models, which
+already has them, upgrades too.
 
 Revision ID: a3f9c2e8b1d4
 Revises: f7d2b9e4a1c6
@@ -66,12 +66,23 @@ _INDEXES: list[tuple[str, str, list[str]]] = [
 ]
 
 
+def _columns(table: str) -> set[str]:
+    return {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}
+
+
+def _indexes(table: str) -> set[str]:
+    return {index["name"] for index in sa.inspect(op.get_bind()).get_indexes(table)}
+
+
 def upgrade() -> None:
     """Upgrade schema."""
+    # Guarded: a database first built from the models already has them.
     for table, column, type_ in _COLUMNS:
-        op.add_column(table, sa.Column(column, type_, nullable=True))
+        if column not in _columns(table):
+            op.add_column(table, sa.Column(column, type_, nullable=True))
     for name, table, columns in _INDEXES:
-        op.create_index(name, table, columns)
+        if name not in _indexes(table):
+            op.create_index(name, table, columns)
 
 
 def downgrade() -> None:

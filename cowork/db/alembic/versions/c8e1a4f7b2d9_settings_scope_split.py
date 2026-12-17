@@ -41,55 +41,65 @@ def _key_unique_constraint(bind) -> tuple[bool, str | None]:
     return False, None
 
 
+def _indexes(bind) -> set[str]:
+    return {index["name"] for index in sa.inspect(bind).get_indexes("settings")}
+
+
+def _has_shape_check(bind) -> bool:
+    return any(
+        check["name"] == "ck_settings_scope_shape" for check in sa.inspect(bind).get_check_constraints("settings")
+    )
+
+
+def _create_partial_unique_index(*, bind, name: str, columns: list[str], where: str) -> None:
+    if name in _indexes(bind):
+        return
+    op.create_index(
+        name, "settings", columns, unique=True, sqlite_where=sa.text(where), postgresql_where=sa.text(where)
+    )
+
+
 def upgrade() -> None:
-    """Upgrade schema."""
+    """Upgrade schema.
+
+    Each step is guarded: a database first built from the models already has
+    the CHECK, the plain lookup index and the three partial uniques, and
+    never had the table-level UNIQUE(key).
+    """
     bind = op.get_bind()
     # Old unique index goes first (both dialects).
-    op.drop_index("ix_settings_key", table_name="settings")
+    if "ix_settings_key" in _indexes(bind):
+        op.drop_index("ix_settings_key", table_name="settings")
 
-    # Drop the table-level UNIQUE(key) constraint (only if present — a DB built
-    # from the current model via create_all won't have it) + add the CHECK.
+    # Drop the table-level UNIQUE(key) constraint and add the CHECK, each
+    # only where the table needs it.
     has_key_uc, uq_name = _key_unique_constraint(bind)
+    add_shape_check = not _has_shape_check(bind)
     if bind.dialect.name == "sqlite":
-        # init's UNIQUE(key) is unnamed (reflects as name=None); a naming
-        # convention lets batch drop it by alembic's default uq_<table>_<col>.
-        naming = {"uq": "uq_%(table_name)s_%(column_0_name)s"}
-        with op.batch_alter_table("settings", schema=None, naming_convention=naming) as batch:
-            if has_key_uc:
-                batch.drop_constraint("uq_settings_key", type_="unique")
-            batch.create_check_constraint("ck_settings_scope_shape", _SHAPE_CHECK)
+        if has_key_uc or add_shape_check:
+            # init's UNIQUE(key) is unnamed (reflects as name=None); a naming
+            # convention lets batch drop it by alembic's default uq_<table>_<col>.
+            naming = {"uq": "uq_%(table_name)s_%(column_0_name)s"}
+            with op.batch_alter_table("settings", schema=None, naming_convention=naming) as batch:
+                if has_key_uc:
+                    batch.drop_constraint("uq_settings_key", type_="unique")
+                if add_shape_check:
+                    batch.create_check_constraint("ck_settings_scope_shape", _SHAPE_CHECK)
     else:
         if has_key_uc:
             op.drop_constraint(uq_name or "settings_key_key", "settings", type_="unique")
-        op.create_check_constraint("ck_settings_scope_shape", "settings", _SHAPE_CHECK)
+        if add_shape_check:
+            op.create_check_constraint("ck_settings_scope_shape", "settings", _SHAPE_CHECK)
 
     # Plain lookup index (reads resolve by key) + the three partial uniques.
     op.create_index("ix_settings_key", "settings", ["key"], unique=False)
-    op.create_index(
-        "uq_settings_key_global",
-        "settings",
-        ["key"],
-        unique=True,
-        sqlite_where=sa.text("scope IS NULL"),
-        postgresql_where=sa.text("scope IS NULL"),
+    _create_partial_unique_index(bind=bind, name="uq_settings_key_global", columns=["key"], where="scope IS NULL")
+    _create_partial_unique_index(
+        bind=bind, name="uq_settings_key_org", columns=["key", "org_id"], where="scope = 'org'"
     )
-    op.create_index(
-        "uq_settings_key_org",
-        "settings",
-        ["key", "org_id"],
-        unique=True,
-        sqlite_where=sa.text("scope = 'org'"),
-        postgresql_where=sa.text("scope = 'org'"),
+    _create_partial_unique_index(
+        bind=bind, name="uq_settings_key_user", columns=["key", "org_id", "user_id"], where="scope = 'user'"
     )
-    op.create_index(
-        "uq_settings_key_user",
-        "settings",
-        ["key", "org_id", "user_id"],
-        unique=True,
-        sqlite_where=sa.text("scope = 'user'"),
-        postgresql_where=sa.text("scope = 'user'"),
-    )
-
 
 def downgrade() -> None:
     """Downgrade schema. Preflights duplicate keys and aborts (schema intact)

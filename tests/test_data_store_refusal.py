@@ -1,0 +1,286 @@
+"""The start refuses a data store this build can't open, with a line that
+names why, and upgrades an unstamped one in place only when asked to."""
+
+import contextlib
+import hashlib
+import logging
+import sqlite3
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import StaticPool
+from sqlmodel import SQLModel
+
+from cowork.db import migrations
+from cowork.db.data_store_refusal import (
+    UPGRADE_UNSTAMPED_STORE_ENV,
+    DataStoreRefusal,
+    DataStoreRefusedError,
+    refusal_line,
+)
+from cowork.db.migrations import (
+    INITIAL_REVISION,
+    INITIAL_SCHEMA_TABLES,
+    DatabaseSchemaAheadError,
+    UnstampedDataStoreError,
+    run_schema_migrations,
+)
+from tests.test_schema_migrations import _upgrade_to, expected_head
+
+BACKUP_NAME = "cowork.db.pre-migration"
+SEEDED_PROJECT = ("p1", "alpha", "/projects/alpha")
+
+
+def _uri(path: Path) -> str:
+    return f"sqlite:///{path}"
+
+
+def _model_built_store(folder: Path) -> Path:
+    """A store whose tables come straight from the models, as a test run's
+    ``create_all`` makes them: every table, no ``alembic_version``. The
+    session's ``db_schema`` fixture has imported every model module."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "cowork.db"
+    engine = create_engine(_uri(path))
+    try:
+        SQLModel.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    _seed_project(path)
+    return path
+
+
+def _first_schema_store(folder: Path) -> Path:
+    """A pre-Alembic store: the first revision's tables and no stamp."""
+    path = folder / "cowork.db"
+    engine = create_engine(_uri(path))
+    try:
+        _upgrade_to(engine, _uri(path), INITIAL_REVISION)
+    finally:
+        engine.dispose()
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        connection.execute("DROP TABLE alembic_version")
+        connection.commit()
+    assert _tables(path) == INITIAL_SCHEMA_TABLES
+    _seed_project(path)
+    return path
+
+
+def _seed_project(path: Path) -> None:
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        connection.execute("INSERT INTO projects (id, name, path, is_active) VALUES (?, ?, ?, 1)", SEEDED_PROJECT)
+        connection.commit()
+
+
+def _migrate(path: Path, *, upgrade_unstamped_store: bool = False) -> None:
+    engine = create_engine(_uri(path))
+    try:
+        run_schema_migrations(engine, _uri(path), upgrade_unstamped_store=upgrade_unstamped_store)
+    finally:
+        engine.dispose()
+
+
+def _tables(path: Path) -> set[str]:
+    return _names(path, kind="table")
+
+
+def _names(path: Path, *, kind: str) -> set[str]:
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        rows = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite~_%' ESCAPE '~'", (kind,)
+        )
+        return {row[0] for row in rows}
+
+
+def _stamp(path: Path) -> list[str]:
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        return [row[0] for row in connection.execute("SELECT version_num FROM alembic_version")]
+
+
+def _seeded_project(path: Path) -> tuple[str, str, str] | None:
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        return connection.execute("SELECT id, name, path FROM projects WHERE id = ?", SEEDED_PROJECT[:1]).fetchone()
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _entries_beside(path: Path) -> list[str]:
+    return sorted(entry.name for entry in path.parent.iterdir() if entry.name != path.name)
+
+
+def _refusal_lines(captured: str) -> list[str]:
+    return [line for line in captured.splitlines() if line.startswith("cowork-server: ")]
+
+
+def test_the_refusal_codes_and_the_line_the_desktop_app_reads():
+    """The desktop app holds these codes, the line's shape and the setting's
+    name (src/shared/server-launch.ts), so a change here changes it there."""
+    assert {refusal.name: refusal.value for refusal in DataStoreRefusal} == {
+        "UNSTAMPED": "data_store_unstamped",
+        "NEWER": "data_store_newer",
+        "MIGRATION_FAILED": "data_store_migration_failed",
+    }
+    assert UPGRADE_UNSTAMPED_STORE_ENV == "COWORK_UPGRADE_UNSTAMPED_STORE"
+    for refusal in DataStoreRefusal:
+        line = refusal_line(refusal=refusal)
+        assert line.startswith(f"cowork-server: [{refusal.value}] ")
+        assert "\n" not in line
+
+
+def test_an_unstamped_store_past_the_first_schema_is_refused_and_left_as_it_was(tmp_path, capfd, caplog):
+    path = _model_built_store(tmp_path)
+    backup = tmp_path / BACKUP_NAME
+    backup.write_bytes(b"the copy an earlier start took")
+    before = _digest(path)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(UnstampedDataStoreError) as refused:
+        _migrate(path)
+
+    assert refused.value.refusal is DataStoreRefusal.UNSTAMPED
+    assert _refusal_lines(capfd.readouterr().err) == [refusal_line(refusal=DataStoreRefusal.UNSTAMPED)]
+    assert _digest(path) == before
+    assert "alembic_version" not in _tables(path)
+    # No copy is written, and the one an earlier start left stays.
+    assert _entries_beside(path) == [BACKUP_NAME]
+    assert backup.read_bytes() == b"the copy an earlier start took"
+    logged = [
+        record
+        for record in caplog.records
+        if record.name == "cowork.db.migrations" and record.levelno == logging.ERROR
+    ]
+    assert [record.event for record in logged] == ["data_store_unstamped"]
+
+
+def test_the_upgrade_setting_updates_an_unstamped_store_in_place(tmp_path, capfd):
+    """Every revision adds only what the store lacks, so a store built from
+    this build's models ends at the head with the tables and indexes a
+    migrated store has. A revision that creates something without looking
+    first fails here."""
+    path = _model_built_store(tmp_path / "unstamped")
+    unstamped_tables = _tables(path)
+    fresh = tmp_path / "fresh" / "cowork.db"
+    fresh.parent.mkdir()
+    _migrate(fresh)
+
+    _migrate(path, upgrade_unstamped_store=True)
+
+    assert _refusal_lines(capfd.readouterr().err) == []
+    assert _stamp(path) == [expected_head()]
+    assert _seeded_project(path) == SEEDED_PROJECT
+    assert _tables(path) == _tables(fresh)
+    assert _names(path, kind="index") == _names(fresh, kind="index")
+    # The copy taken first holds the store as it was.
+    assert _entries_beside(path) == [BACKUP_NAME]
+    assert _tables(path.parent / BACKUP_NAME) == unstamped_tables
+
+
+@pytest.mark.parametrize("upgrade_unstamped_store", [False, True])
+def test_a_store_with_only_the_first_schema_is_stamped_and_upgraded(tmp_path, capfd, upgrade_unstamped_store):
+    path = _first_schema_store(tmp_path)
+
+    _migrate(path, upgrade_unstamped_store=upgrade_unstamped_store)
+
+    assert _refusal_lines(capfd.readouterr().err) == []
+    assert _stamp(path) == [expected_head()]
+    assert _seeded_project(path) == SEEDED_PROJECT
+
+
+def test_one_table_past_the_first_schema_is_enough_to_refuse(tmp_path, capfd):
+    path = _first_schema_store(tmp_path)
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE notices (id VARCHAR PRIMARY KEY)")
+        connection.commit()
+
+    with pytest.raises(UnstampedDataStoreError):
+        _migrate(path)
+
+    assert _refusal_lines(capfd.readouterr().err) == [refusal_line(refusal=DataStoreRefusal.UNSTAMPED)]
+    assert _entries_beside(path) == []
+
+
+def test_a_store_from_a_newer_build_prints_its_own_line(tmp_path, capfd):
+    path = tmp_path / "cowork.db"
+    _migrate(path)
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        connection.execute("UPDATE alembic_version SET version_num = 'ffffffffffff_from_the_future'")
+        connection.commit()
+    capfd.readouterr()
+
+    with pytest.raises(DatabaseSchemaAheadError) as refused:
+        _migrate(path)
+
+    assert refused.value.refusal is DataStoreRefusal.NEWER
+    assert _refusal_lines(capfd.readouterr().err) == [refusal_line(refusal=DataStoreRefusal.NEWER)]
+
+
+def test_a_migration_that_fails_rolls_back_and_prints_its_own_line(tmp_path, capfd, caplog, monkeypatch):
+    path = _first_schema_store(tmp_path)
+
+    def create_a_table_then_fail(config, revision):
+        config.attributes["connection"].exec_driver_sql("CREATE TABLE half_done (id INTEGER)")
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(migrations.command, "upgrade", create_a_table_then_fail)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        _migrate(path)
+
+    assert _refusal_lines(capfd.readouterr().err) == [refusal_line(refusal=DataStoreRefusal.MIGRATION_FAILED)]
+    # Neither the stamp nor the table the failed run made was kept.
+    assert _tables(path) == INITIAL_SCHEMA_TABLES
+    assert _seeded_project(path) == SEEDED_PROJECT
+    assert _entries_beside(path) == [BACKUP_NAME]
+    logged = [
+        record
+        for record in caplog.records
+        if record.name == "cowork.db.migrations" and record.levelno == logging.ERROR
+    ]
+    assert [(record.event, record.error_type) for record in logged] == [
+        ("data_store_migration_failed", "OperationalError")
+    ]
+
+
+def test_a_store_with_part_of_the_first_schema_fails_its_migration_by_name(tmp_path, capfd):
+    """No stamp and not every first table: the first revision runs, meets
+    the table already there and fails, which rolls back."""
+    path = tmp_path / "cowork.db"
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE projects (id VARCHAR PRIMARY KEY)")
+        connection.commit()
+
+    with pytest.raises(OperationalError, match="table projects already exists"):
+        _migrate(path)
+
+    assert _refusal_lines(capfd.readouterr().err) == [refusal_line(refusal=DataStoreRefusal.MIGRATION_FAILED)]
+    assert _tables(path) == {"projects"}
+
+
+@pytest.mark.parametrize("upgrade_unstamped_store", [False, True])
+def test_an_in_memory_store_follows_the_same_rule(capfd, upgrade_unstamped_store):
+    """In-memory SQLite migrates on the app's engine, not on a file's own
+    connection, and that path refuses and upgrades alike."""
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    try:
+        SQLModel.metadata.create_all(engine)
+        if not upgrade_unstamped_store:
+            with pytest.raises(UnstampedDataStoreError):
+                run_schema_migrations(engine, "sqlite://")
+            assert _refusal_lines(capfd.readouterr().err) == [refusal_line(refusal=DataStoreRefusal.UNSTAMPED)]
+            return
+        run_schema_migrations(engine, "sqlite://", upgrade_unstamped_store=True)
+        with engine.connect() as connection:
+            stamped = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
+        assert stamped == [expected_head()]
+    finally:
+        engine.dispose()
+
+
+def test_a_refusal_before_any_write_is_one_error_family():
+    for error in (DatabaseSchemaAheadError, UnstampedDataStoreError):
+        assert issubclass(error, DataStoreRefusedError)
+    assert DatabaseSchemaAheadError.refusal is DataStoreRefusal.NEWER
+    assert UnstampedDataStoreError.refusal is DataStoreRefusal.UNSTAMPED

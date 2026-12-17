@@ -21,9 +21,15 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _columns(table: str) -> set[str]:
+    return {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}
+
+
 def upgrade() -> None:
     """Upgrade schema."""
-    op.add_column("channel_bindings", sa.Column("instructions", sa.Text(), nullable=True))
+    # Guarded: a database first built from the models already has it.
+    if "instructions" not in _columns("channel_bindings"):
+        op.add_column("channel_bindings", sa.Column("instructions", sa.Text(), nullable=True))
 
 
 def downgrade() -> None:

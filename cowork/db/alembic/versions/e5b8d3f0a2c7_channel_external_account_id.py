@@ -24,19 +24,30 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _columns(table: str) -> set[str]:
+    return {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}
+
+
+def _indexes(table: str) -> set[str]:
+    return {index["name"] for index in sa.inspect(op.get_bind()).get_indexes(table)}
+
+
 def upgrade() -> None:
     """Upgrade schema."""
-    op.add_column(
-        "channel_installations", sa.Column("external_account_id", sa.String(length=255), nullable=True)
-    )
-    op.create_index(
-        "uq_channel_installations_external_account",
-        "channel_installations",
-        ["channel_type", "external_account_id"],
-        unique=True,
-        sqlite_where=sa.text("external_account_id IS NOT NULL"),
-        postgresql_where=sa.text("external_account_id IS NOT NULL"),
-    )
+    # Guarded: a database first built from the models already has both.
+    if "external_account_id" not in _columns("channel_installations"):
+        op.add_column(
+            "channel_installations", sa.Column("external_account_id", sa.String(length=255), nullable=True)
+        )
+    if "uq_channel_installations_external_account" not in _indexes("channel_installations"):
+        op.create_index(
+            "uq_channel_installations_external_account",
+            "channel_installations",
+            ["channel_type", "external_account_id"],
+            unique=True,
+            sqlite_where=sa.text("external_account_id IS NOT NULL"),
+            postgresql_where=sa.text("external_account_id IS NOT NULL"),
+        )
 
 
 def downgrade() -> None:
