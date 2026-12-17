@@ -15,6 +15,7 @@ import asyncio
 import logging
 from concurrent.futures import Future
 from contextlib import ExitStack
+from functools import partial
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -349,7 +350,10 @@ def end_session(*, db_uri: str, session_id: str, ask_ids: list[str] | None = Non
         if key is not None:
             remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=key)
     if row.work_item_id is not None:
-        _close_answered(db_uri=db_uri, owner=owner, work_item_id=row.work_item_id, session_id=row.session_id)
+        # Called through a partial, as the Close route calls transition (lifecycle_routes._transition).
+        close = partial(_close_answered, db_uri=db_uri, owner=owner, work_item_id=row.work_item_id,
+                        session_id=row.session_id)
+        close()
 
 
 def _close_answered(*, db_uri: str, owner: str, work_item_id: str, session_id: str) -> None:

@@ -36,6 +36,15 @@ class DefaultPickWrite(BaseModel):
             raise ValueError("Only Claude Code takes a Claude path or Ultracode")
 
 
+class RecommendedPick(BaseModel):
+    """The model and effort a harness recommends, with Ultracode off."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: ModelId
+    effort: Effort
+
+
 class UserDefaultPick(DefaultPickWrite):
     harness: DefaultFamily
 

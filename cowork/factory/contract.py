@@ -14,7 +14,8 @@ names, the quarantine bucket's prefix, the variable that names the process's
 own bucket, the codes that refuse Start work's Sign off, and a change card's
 outcomes, refusals and ``card_changed`` are mirrored, under the same names, in
 cowork's ``src/shared/factory-contract.ts``.
-``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``.
+``FACTORY_SIGNED_IN_HEADER`` is mirrored in cowork's ``src/shared/server-launch.ts``,
+and ``FACTORY_SIGNED_IN_ROUTES`` in cowork's desktop main.
 Change both sides together. Desktop main shows the last stderr line that starts
 with ``SERVER_REFUSAL_PREFIX`` after a failed start (``serverStartRefusal`` in
 cowork's ``src/main/update-logic.ts``), so the other lines here reach the dev
@@ -33,6 +34,7 @@ from uuid import UUID
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
+from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItemMode
 
 # The Factory MCP question hold and the Codex engine's cowork tool timeout.
@@ -179,8 +181,22 @@ class RestoreMarker(BaseModel):
 
 #: Desktop main sets this header on the proved window's request while its
 #: current account still owns the running sidecar's store.
+#: ``FACTORY_SIGNED_IN_ROUTES``, at the end of this module, lists the routes
+#: that need it.
 #: Mirrored in cowork's src/shared/server-launch.ts.
 FACTORY_SIGNED_IN_HEADER = "X-Cowork-Factory-Signed-In"
+
+#: The 401's detail and its request-log reason when a route in
+#: ``FACTORY_SIGNED_IN_ROUTES`` finds no Factory owner on the sidecar: its
+#: window is signed out, or it runs outside the Factory desktop.
+SIGNED_IN_ACCOUNT_REQUIRED = "signed_in_account_required"
+
+#: The 401's detail and its request-log reason when the sidecar holds a
+#: Factory owner but a request to a route in ``FACTORY_SIGNED_IN_ROUTES``
+#: lacks ``FACTORY_SIGNED_IN_HEADER`` with the value 1
+#: (``cowork.factory.environment.require_signed_in_owner``), so the request
+#: log tells a request desktop main didn't mark from a signed-out window.
+FACTORY_ASSERTION_REQUIRED = "factory_assertion_required"
 
 #: Mirrored in cowork's src/shared/factory-contract.ts. Identifies the desktop's recorded launch.
 PROJECT_SKILLS_OFF_HEADER = "X-Cowork-Project-Skills-Off"
@@ -229,16 +245,18 @@ LIBRARY_WATCH_ENTRY_LIMIT = 10_000
 
 #: Maximum Markdown files, at any depth, in a project's own Library folder. A
 #: folder that holds more is refused at Save, and a listing that finds more
-#: lists no new file. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something else: the
-#: direct entries of each folder the watcher watches.
+#: lists no new file. A file the folder's ``.gitignore`` and ``.coworkignore``
+#: files name doesn't count. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something
+#: else: the direct entries of each folder the watcher watches.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-LIBRARY_FOLDER_FILE_LIMIT = 10_000
+LIBRARY_FOLDER_FILE_LIMIT = 50_000
 
 #: Maximum entries of any kind a walk of a project's own Library folder visits
 #: before it stops, so a folder that holds a large code tree can't hold up a
-#: Save or a start.
+#: Save or a start. A folder that its ignore files name counts as one
+#: entry, and nothing below it counts, since the walk never enters it.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 200_000
+LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 1_000_000
 
 #: The limit a listing found a project's own Library folder over, which it
 #: keeps beside ``over_limit_at`` and ``ProjectLibraryFolder`` answers as
@@ -2324,3 +2342,125 @@ class CodexRelaunchAnswer(RelaunchAnswerFields):
 #: What desktop main needs to start the agent again, by the session's
 #: harness. Mirrored in cowork's src/shared/factory-contract.ts.
 RelaunchAnswer = Annotated[ClaudeRelaunchAnswer | CodexRelaunchAnswer, Field(discriminator="harness")]
+
+
+class FactorySignedInRoute(BaseModel):
+    """One route that needs ``FACTORY_SIGNED_IN_HEADER`` on the window's request."""
+
+    model_config = ConfigDict(frozen=True)
+
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+    #: The full path template FastAPI registers, router prefix included, with
+    #: its ``{param}`` placeholders as written, such as ``FACTORY_MODEL_MENU_PATH``.
+    path: str
+
+
+#: Every route that reads ``FACTORY_SIGNED_IN_HEADER``, sorted by path and then
+#: method. A route needs the header when it takes its owner from
+#: ``cowork.factory.start_routes.start_owner``, or when the route reads the
+#: header itself through a ``Header`` parameter, as the Library's
+#: ``signed_in_owner`` and the work item, connections and extra folders writes
+#: in ``cowork.factory.router`` do. Each one checks it with
+#: ``cowork.factory.environment.require_signed_in_owner``: 401
+#: ``SIGNED_IN_ACCOUNT_REQUIRED`` on a sidecar with no owner, and 401
+#: ``FACTORY_ASSERTION_REQUIRED`` on one with an owner when the header is
+#: missing or isn't 1.
+#: tests/factory/test_factory_signed_in_routes.py holds this list to the app's
+#: routes both ways, and calls every listed route in both cases.
+#: Desktop main in cowork mirrors this list and adds the header to each listed
+#: call while its current account owns the sidecar's store.
+FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
+    # The three Code mode turn routes need the header only when the body
+    # carries ``factory_input`` (``cowork.factory.prompt_origins.allow_engine_input``).
+    FactorySignedInRoute(method="POST", path="/api/v1/coding/sessions/{session_id}/queue"),
+    FactorySignedInRoute(method="POST", path="/api/v1/coding/sessions/{session_id}/steer"),
+    FactorySignedInRoute(method="POST", path="/api/v1/coding/sessions/{session_id}/turns"),
+    # An answer needs the header only where the route takes the owner: a tray
+    # send's Reopen, a hand-off decision, and an ask the broker checks against
+    # the owner, such as an MCP question or a rule card
+    # (``cowork.factory.ask_routes.answer_ask``).
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/asks/{ask_id}/answer"),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/asks/{ask_id}/hunks"),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/asks/{ask_id}/memory-change/diff"),
+    FactorySignedInRoute(method="POST", path=ASK_MORE_TIME_PATH),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/asks/{ask_id}/rules/{index}/source"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/asks/{ask_id}/undo"),
+    FactorySignedInRoute(method="POST", path=FACTORY_COORDINATOR_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_COORDINATOR_LIFECYCLE_PATH),
+    FactorySignedInRoute(method="DELETE", path="/api/v1/factory/default-picks/{harness}"),
+    FactorySignedInRoute(method="PUT", path="/api/v1/factory/default-picks/{harness}"),
+    FactorySignedInRoute(method="PUT", path="/api/v1/factory/inbox/in-view"),
+    FactorySignedInRoute(method="DELETE", path="/api/v1/factory/kind-of-work/{work_kind}"),
+    FactorySignedInRoute(method="PUT", path="/api/v1/factory/kind-of-work/{work_kind}"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/kind-of-work/{work_kind}/reset"),
+    FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_PAGES_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_ATTACHMENT_PATH),
+    FactorySignedInRoute(method="GET", path=FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_THREADS_PATH),
+    FactorySignedInRoute(method="PATCH", path=FACTORY_LIBRARY_THREAD_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_NOTES_PATH),
+    FactorySignedInRoute(method="DELETE", path=FACTORY_TRAY_NOTE_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_PREVIEW_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_SEND_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_COORDINATOR_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_DELIVERY_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_SEND_NOTES_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_RELEASE_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_REOPEN_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_RESOLVE_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_RETRY_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_TAKE_BACK_PATH),
+    FactorySignedInRoute(method="DELETE", path="/api/v1/factory/memory-folder"),
+    FactorySignedInRoute(method="PUT", path="/api/v1/factory/memory-folder"),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/memory/repositories"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/memory/repositories/remove"),
+    FactorySignedInRoute(method="PUT", path=FACTORY_MODEL_MENU_PATH),
+    FactorySignedInRoute(method="PATCH", path="/api/v1/factory/projects/{project_id}/connections"),
+    FactorySignedInRoute(method="PUT", path=FACTORY_PROJECT_EXTRA_FOLDERS_PATH),
+    FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_LIBRARY_FOLDER_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH),
+    FactorySignedInRoute(method="POST", path=REPOSITORY_IMPORT_ADD_PATH),
+    FactorySignedInRoute(method="POST", path=REPOSITORY_IMPORT_PREVIEW_PATH),
+    FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_SHARED_CONTEXT_PATH),
+    FactorySignedInRoute(method="GET", path=FACTORY_QUEUED_SENDS_PATH),
+    FactorySignedInRoute(method="DELETE", path=FACTORY_RECORDS_PATH),
+    FactorySignedInRoute(method="PUT", path=FACTORY_SEND_RECORD_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_SEND_RECORD_RESOLVE_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_SEND_RECORD_TAKEN_PATH),
+    FactorySignedInRoute(method="POST", path=SESSION_CONTINUE_PATH),
+    FactorySignedInRoute(method="PUT", path=SESSION_PICKS_PATH),
+    FactorySignedInRoute(method="DELETE", path=SESSION_RECORDS_PATH),
+    FactorySignedInRoute(method="GET", path=SESSION_RESUME_PATH),
+    FactorySignedInRoute(method="POST", path=SESSION_RESUME_CONFIRM_PATH),
+    FactorySignedInRoute(method="POST", path=SESSION_RESUME_CONTINUATION_PATH),
+    FactorySignedInRoute(method="POST", path=SESSION_RESUME_MISSING_TRANSCRIPT_PATH),
+    FactorySignedInRoute(method="POST", path=SESSION_RESUME_RECEIPT_PATH),
+    FactorySignedInRoute(method="GET", path=SESSION_RESUME_SIGNAL_PATH),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/sessions/{session_id}/submitted-input"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/sessions/{session_id}/submitted-input"),
+    FactorySignedInRoute(method="DELETE", path="/api/v1/factory/standards/{kind}"),
+    FactorySignedInRoute(method="PUT", path="/api/v1/factory/standards/{kind}"),
+    FactorySignedInRoute(method="POST", path=FACTORY_WORK_ITEMS_PATH),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/bulk"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/bulk/undo"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/todos"),
+    FactorySignedInRoute(method="DELETE", path="/api/v1/factory/work-items/{work_item_id}"),
+    FactorySignedInRoute(method="PATCH", path="/api/v1/factory/work-items/{work_item_id}"),
+    # A branch request needs the header only when the body carries
+    # ``approval`` or ``resume_opened_seq`` (``cowork.factory.branch_routes.post_branch``).
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/branch"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/comments"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/done"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/drop"),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/first-start"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/gate"),
+    FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/launch-opening"),
+    FactorySignedInRoute(method="POST", path=WORK_ITEM_NEXT_AGENT_PATH),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/read"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/reopen"),
+    FactorySignedInRoute(method="PUT", path="/api/v1/factory/work-items/{work_item_id}/snooze"),
+    FactorySignedInRoute(method="GET", path=FACTORY_TRAY_ANTON_RESPONSE_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_TRAY_ANTON_RESPONSE_PATH),
+    FactorySignedInRoute(method="GET", path="/api/v1/search/factory"),
+)

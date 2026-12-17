@@ -98,6 +98,7 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.first_start import first_agent, is_original_opening, reopen_for_kind
 from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, auto_needs_click, engine_go_holds
 from cowork.factory.hook_listener import install_mcp_shim
+from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import factory_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
@@ -371,7 +372,7 @@ def hosted_prompt_memory(
     """The launch frame, the line that says the project shares its pages when it does, and the shared memory, plus
     Claude's alternative if desktop omits the selected skill."""
     memory = with_frame(
-        shared_context_instruction(session=session, project_id=project_id),
+        shared_context_instruction(session=session, project_id=project_id, flow_agent=flow_agent),
         with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent),
     )
     frame = partial(factory_frame, item=item, flow_agent=flow_agent, harness=harness, part_label=part_label,
@@ -957,6 +958,14 @@ def go_write_in_transaction(
             prefill = HarnessPick.model_validate({**proposal.model_dump(), "mode": "manual"})
     if row.start_opening is not None:
         opening = StartPrefill.model_validate(row.start_opening)
+        prefill, prefill_source = opening.prefill, opening.prefill_source
+    elif work_item is None and row.start_request_digest is not None:
+        # Only the coordinator's own start is a Start request with no work item. Its card sends no opening, and
+        # its picks open on the defaults for its harness with no kind of work, so the launch records that read.
+        opening = resolve_start_prefill(
+            session=session, owner=row.user_id, project_id=row.project_id, work_kind=None, mode=pick.mode,
+            harness=pick.harness, supported_harnesses=tuple(HOSTED_HARNESSES),
+        )
         prefill, prefill_source = opening.prefill, opening.prefill_source
 
     continues = None

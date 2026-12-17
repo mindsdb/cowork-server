@@ -570,3 +570,20 @@ def test_factory_checkout_read_spawns_no_process_and_answers_in_org_mode(org_mod
         assert checkout.read_checkout_revision() == checkout.CheckoutRevision(branch="factory-m0", commit=commit)
     finally:
         checkout.read_checkout_revision.cache_clear()
+
+
+def test_the_library_watch_helper_refused_in_org_mode(org_mode, monkeypatch, tmp_path):
+    """The Factory sidecar's Library watcher starts its helper process only on a desktop."""
+    import subprocess
+
+    from cowork.factory.library_watch_runner import watch_in_child
+
+    def _boom(*_a, **_k):
+        raise AssertionError("the helper must not start in org mode")
+
+    monkeypatch.setattr(subprocess, "Popen", _boom)
+    with pytest.raises(RuntimeError, match="not available"):
+        watch_in_child(
+            tmp_path, recursive=False, watch_filter=None, force_polling=False, debounce=180, step=40,
+            rust_timeout=200, yield_on_timeout=True, raise_interrupt=False, ignore_permission_denied=True,
+        )

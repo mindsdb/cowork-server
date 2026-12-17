@@ -19,7 +19,7 @@ from cowork.factory.ask_records import Harness
 from cowork.factory.contract import MODEL_ID_PATTERN, ClaudeStartEffort, CodexEffort, StartHarness, start_launch_mode
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_pick_contract import (
-    CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, ResolvedKindPick, StartPrefill,
+    CODEX_START_EFFORTS, DefaultFamily, KindOfWorkPick, KindPickWrite, RecommendedPick, ResolvedKindPick, StartPrefill,
 )
 from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
 from cowork.factory.work_item_contracts import WorkItemMode, WorkKind
@@ -38,17 +38,23 @@ _DEFAULT_FAMILY: dict[Harness, DefaultFamily] = {
 }
 
 
+_OPUS = "claude-opus-5-5"
+_SONNET = "claude-sonnet-5-5"
+#: MindsHub's id for the model the Codex engine's shipped rows run.
+_ENGINE_SOL = "gpt-sol-6-1"
+#: The same model under the id the user's own Codex lists it by.
+_CODEX_TAB_SOL = "gpt-6.1-sol"
+
+
 def _claude(model: str, effort: str, *, auto: bool = False, ultracode: bool = False) -> HarnessPick:
     return HarnessPick(harness="claude_code", launch_mode="own_login", model=model, effort=effort,
                        mode="auto" if auto else "manual", ultracode=ultracode)
 
 
 def _codex(effort: str, *, auto: bool = False) -> HarnessPick:
-    return HarnessPick(harness="codex_engine", model="gpt-sol-6-1", effort=effort, mode="auto" if auto else "manual")
+    return HarnessPick(harness="codex_engine", model=_ENGINE_SOL, effort=effort, mode="auto" if auto else "manual")
 
 
-_OPUS = "claude-opus-5-5"
-_SONNET = "claude-sonnet-5-5"
 SHIPPED_PICKS: dict[WorkKind, HarnessPick] = {
     "feature": _claude(_OPUS, "high"),
     "small_fix": _claude(_SONNET, "medium"),
@@ -63,6 +69,16 @@ SHIPPED_PICKS: dict[WorkKind, HarnessPick] = {
     "ops": _claude(_SONNET, "medium"),
     "architecture": _claude(_OPUS, "xhigh", ultracode=True),
     "general": HarnessPick(harness="anton", model=_SONNET, effort="medium", mode="manual"),
+}
+
+#: The model and effort each harness recommends, which a start opens on when no kind's row, Code Project default or
+#: saved default pick fills them (``resolve_start_prefill``). Both Claude paths read the ``claude_code`` line, as
+#: they read one saved default.
+RECOMMENDED_PICKS: dict[Harness, RecommendedPick] = {
+    "claude_code": RecommendedPick(model=_OPUS, effort="high"),
+    "codex_engine": RecommendedPick(model=_ENGINE_SOL, effort="medium"),
+    "codex_tab": RecommendedPick(model=_CODEX_TAB_SOL, effort="medium"),
+    "anton": RecommendedPick(model=_SONNET, effort="medium"),
 }
 
 
@@ -191,6 +207,19 @@ def _usable_pick(pick: HarnessPick, engine_efforts: EngineStartEfforts) -> bool:
     return pick.launch_mode is None and not pick.ultracode
 
 
+def _menu_offers_model_at_effort(*, session: Session, owner: str, harness: Harness, model: str, effort: str) -> bool:
+    """Whether a start on ``harness`` can pick ``model`` at ``effort``. When the newest model menu the window named
+    is that harness's, the menu must list the model and offer it the effort. With no menu known, or with another
+    harness's, the effort must be among the harness's own levels for the model (``model_menu.model_levels``)."""
+    # model_menu imports this module.
+    from cowork.factory.model_menu import model_levels, model_menu_in_transaction
+
+    menu = model_menu_in_transaction(session=session, owner=owner)
+    if menu is not None and menu.harness == harness and model not in menu.ids:
+        return False
+    return effort in model_levels(session=session, menu=menu, harness=harness, model=model)
+
+
 def startable_pick(*, session: Session, pick: HarnessPick) -> bool:
     """Whether a Start can launch ``pick`` now: a harness a Start launches, with a model, effort, launch mode and
     Ultracode that harness takes, as ``resolve_start_prefill`` checks each source's pick."""
@@ -218,6 +247,11 @@ def resolve_start_prefill(
 ) -> StartPrefill:
     """Choose the first launchable pick. A harness selection narrows every source to that harness. With no kind of
     work, the kind-of-work table is skipped, since its read with no kind returns every kind's rows.
+
+    Below the kind's row, the Code Project's default and the saved default pick, a start opens on the harness's
+    recommended pick (``RECOMMENDED_PICKS``) when the harness's model menu lists its model and the model takes
+    that effort. A saved default line with nothing picked is the person's choice of the harness's own model and
+    effort, so it opens on those, as does a recommendation the harness can't take.
 
     ``mode`` is the work item's mode at this start, which the pick reports whatever its source: for a new work
     item the mode it starts in (``starting_mode``), and for one that exists its own mode. No Start picks it."""
@@ -260,14 +294,25 @@ def resolve_start_prefill(
         if model is not None or effort is not None:
             pick = HarnessPick(harness=selected, model=model, effort=effort, mode=mode)
             return StartPrefill(prefill=pick, prefill_source="project_default")
+    launch_mode = start_launch_mode(harness=selected)
+    keeps_harness_defaults = False
     if default is None:
         stored = session.get(UserDefaultPickRow, (owner, _DEFAULT_FAMILY[selected]))
         if stored is not None and (stored.model is not None or stored.effort is not None or stored.ultracode):
-            candidate = HarnessPick(harness=selected, launch_mode=start_launch_mode(harness=selected),
+            candidate = HarnessPick(harness=selected, launch_mode=launch_mode,
                                     model=stored.model, effort=stored.effort, ultracode=stored.ultracode, mode=mode)
             if available(candidate):
                 default = candidate
+        else:
+            keeps_harness_defaults = stored is not None
     if default is not None:
         return StartPrefill(prefill=default.model_copy(update={"mode": mode}), prefill_source="user_default")
-    pick = HarnessPick(harness=selected, launch_mode=start_launch_mode(harness=selected), mode=mode)
+    if not keeps_harness_defaults:
+        recommended = RECOMMENDED_PICKS[selected]
+        pick = HarnessPick(harness=selected, launch_mode=launch_mode, mode=mode, **recommended.model_dump())
+        if available(pick) and _menu_offers_model_at_effort(
+            session=session, owner=owner, harness=selected, model=recommended.model, effort=recommended.effort,
+        ):
+            return StartPrefill(prefill=pick, prefill_source="recommended")
+    pick = HarnessPick(harness=selected, launch_mode=launch_mode, mode=mode)
     return StartPrefill(prefill=pick, prefill_source="harness_default")

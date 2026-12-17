@@ -162,8 +162,8 @@ async def put_work_settings(client, **settings) -> None:
 
 
 async def _general_on_claude_code(client) -> None:
-    """Remove the General kind's row, which starts its agents on Anton, so Answer's ask opens on Claude Code's own
-    defaults, as tests/factory/test_handoffs.py does."""
+    """Remove the General kind's row, which starts its agents on Anton, so Answer's ask opens on Claude Code's
+    recommendation, as tests/factory/test_handoffs.py does."""
     removed = await client.delete(f"{FACTORY_KIND_OF_WORK_PATH}/general", headers=START)
     assert removed.status_code == 204, removed.text
 
@@ -200,7 +200,7 @@ async def test_a_sign_offs_suggestion_opens_the_next_agents_ask_and_the_setting_
     # With the setting off, the ask opens on the prefill and stores no suggestion.
     assert dropped_sign_off.handoff.suggested is None
     unsuggested = _opened_on(dropped)
-    assert unsuggested == {"harness": "claude_code", "launch_mode": "own_login", "model": None, "effort": None,
+    assert unsuggested == {"harness": "claude_code", "launch_mode": "own_login", "model": OPUS, "effort": "high",
                            "ultracode": False}
     assert {**unsuggested, "mode": "manual"} == _start_opening(factory_home, dropped.ask_id)
     assert _suggestion_of(dropped) == dict.fromkeys(SUGGESTION_FIELDS)
@@ -263,7 +263,9 @@ async def test_a_hand_offs_suggestion_opens_its_ask(caller, factory_work_item_pr
     assert row.ask_id == receipt["gate_ask_id"]
     proposal = row.proposal
     prefill = row.start_opening["prefill"]
-    assert (prefill["harness"], prefill["launch_mode"], prefill["effort"]) == ("claude_code", "own_login", None)
+    assert (prefill["harness"], prefill["launch_mode"], prefill["model"], prefill["effort"]) == (
+        "claude_code", "own_login", OPUS, "high",
+    )
     # Review's own picks run Claude Code on the user's sign-in. The suggestion keeps that path, though Build,
     # which suggests it, runs on Codex · MindsHub.
     opened = {**prefill, "effort": "max"}
@@ -357,28 +359,30 @@ async def test_a_coordinators_suggestion_is_never_the_launchs_recommendation(
     api, body, factory_home, work_settings_store, suggest,
 ):
     """A coordinator's ``session_propose`` stores its suggestion with the proposal, with no ``suggested_by``, and
-    its card opens on Claude Code's own defaults. A Start on the very picks it suggested is the person's own pick,
-    so the launch records no recommendation, whatever the setting says."""
+    its card opens on Claude Code's defaults with no kind of work, here its recommendation, not on the suggestion.
+    A Start on the very picks it suggested is the person's own pick, so the launch records no recommendation,
+    whatever the setting says."""
     item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=body["project_id"],
                             item=WorkItemCreate(title="Fix the login test", work_kind="tests"))
     ask_id = propose_agent(
         db_uri=factory_home.db_uri, owner=OWNER, project_id=body["project_id"], proposed_by_session_id="coord",
         proposed_by_name="coord-alpha", proposal=AgentProposal(
             flow_agent="start_work", work_item_id=item.id, start_line="Work on the login test.",
-            recommended_model=OPUS, recommended_effort="high",
+            recommended_model=SONNET, recommended_effort="low",
         ),
     )
+    suggested = {**PICK, "model": SONNET, "effort": "low"}
     async with api as client:
         if not suggest:
             await put_work_settings(client, suggest_picks=False)
         with read_transaction(db_uri=factory_home.db_uri) as db:
             stored = db.get(AskRow, ask_id).proposal
         assert (stored["recommended_model"], stored["recommended_effort"], stored.get("suggested_by")) == (
-            OPUS, "high", None,
+            SONNET, "low", None,
         )
         card = _card(factory_home, ask_id)
-        assert (PICK["model"], PICK["effort"]) == (OPUS, "high")
-        started = await _answer(client, card, "start", pick=PICK, memory_level=None)
+        assert (card.proposal.model, card.proposal.effort) == (OPUS, "high")
+        started = await _answer(client, card, "start", pick=suggested, memory_level=None)
         assert started.status_code == 200, started.text
         session_id = str(uuid4())
         launched = await check(client, session_id=session_id, ask_id=ask_id, expected_opened_seq=card.opened_seq)

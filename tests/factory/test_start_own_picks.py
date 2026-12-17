@@ -30,6 +30,8 @@ MODEL = {"harness": True, "model": True, "effort": False}
 EFFORT = {"harness": False, "model": False, "effort": True}
 EVERY = {"harness": True, "model": True, "effort": True}
 CODEX = {"harness": "codex_tab", "model": None, "effort": None, "ultracode": False}
+#: The model a Codex tab recommends.
+CODEX_SOL = "gpt-6.1-sol"
 
 
 def _card(home, receipt: dict):
@@ -87,16 +89,21 @@ async def test_codex_picked_in_the_start_box_opens_the_card_and_one_start_runs_c
         reopened = _card(factory_home, receipt)
         assert (reopened.launch_failure_reason, reopened.proposal.work_kind) == ("work_kind_changed", "small_fix")
         assert (reopened.proposal.harness, reopened.proposal.own_picks.model_dump()) == ("codex_tab", HARNESS)
+        # Small fix has no row on Codex, so the card reopens on Codex's recommendation, and the suggestion lays
+        # Lean's effort over it.
+        assert (reopened.proposal.model, reopened.proposal.effort) == (CODEX_SOL, "medium")
         # The line names the agent's skills as Codex loads them.
         assert reopened.proposal.start_line == reopened.proposal.start_line_heads["codex_tab"]
-        await _answer(client, reopened, {**CODEX, "effort": "low"})
+        await _answer(client, reopened, {**CODEX, "model": CODEX_SOL, "effort": "low"})
         session_id = str(uuid4())
         launch = await codex_check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
     assert record.launch.launched.harness == "codex_tab"
     # The suggestion was read over Codex's own opening, as the card showed it, so this start took it.
-    assert (record.launch.recommended.model_dump(), record.launch.took) == ({"model": None, "effort": "low"}, "recommendation")
+    assert (record.launch.recommended.model_dump(), record.launch.took) == (
+        {"model": CODEX_SOL, "effort": "low"}, "recommendation",
+    )
 
 
 @pytest.mark.parametrize(("case", "own", "pick", "kind", "expected", "kept"), [

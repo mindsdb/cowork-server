@@ -1625,6 +1625,7 @@ class ProjectService:
         # left behind instead — an orphaned directory beats a wrong-target rm.
         path = Path(project.path)
         staged_path: Path | None = None
+        kept_folder: Path | None = None
         try:
             safe = self._project_path(project.name)
         except ValueError:
@@ -1647,6 +1648,7 @@ class ProjectService:
                     "root; leaving it in place",
                     project.name,
                 )
+                kept_folder = path
             else:
                 logger.warning(
                     "delete_project: stored path %s does not match the derived "
@@ -1717,6 +1719,21 @@ class ProjectService:
                 "Could not remove the deleted project's memory tiers",
                 extra=log_context(project_id=project_id),
             )
+        if kept_folder is not None:
+            # After the commit, so no fan-out that reads the project rows
+            # (skill_links._all_projects) links into the folder again.
+            from cowork.services.skill_links import links_apply_to, remove_store_links
+
+            try:
+                if links_apply_to(self.session.scope):
+                    remove_store_links(project_dir=kept_folder)
+            except Exception:
+                # Committed already: a link left behind must not turn the
+                # delete into a 500 the client retries against a missing row.
+                logger.exception(
+                    "Could not remove skill links from the deleted project's folder",
+                    extra=log_context(project_id=project_id),
+                )
         if staged_path is not None and staged_path.exists():
             try:
                 self._rmtree_in_root(staged_path)

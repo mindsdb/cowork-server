@@ -190,8 +190,8 @@ async def test_preview_and_add_require_the_signed_in_window_and_refuse_the_data_
     async with api as client:
         no_proof = await client.post(path, json=body, headers={**BEARER, FACTORY_SIGNED_IN_HEADER: "1"})
         assert (no_proof.status_code, no_proof.json()["detail"]) == (403, "window_proof_required")
-        signed_out = await client.post(path, json=body, headers=WINDOW)
-        assert (signed_out.status_code, signed_out.json()["detail"]) == (401, "signed_in_account_required")
+        unmarked = await client.post(path, json=body, headers=WINDOW)
+        assert (unmarked.status_code, unmarked.json()["detail"]) == (401, "factory_assertion_required")
         refused = await _post(client, path, json=body)
     assert refused.status_code == 422
     assert refused.json()["detail"] == {"code": "inside_private_storage", "folder": str(factory_home.home)}

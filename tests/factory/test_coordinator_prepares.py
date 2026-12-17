@@ -13,7 +13,10 @@ from sqlmodel import Session, func, select
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import events
-from cowork.factory.contract import FACTORY_MODEL_MENU_PATH, FACTORY_WORK_ITEMS_PATH
+from cowork.factory.contract import (
+    FACTORY_ASSERTION_REQUIRED, FACTORY_MODEL_MENU_PATH, FACTORY_SIGNED_IN_ROUTES, FACTORY_WORK_ITEMS_PATH,
+    FactorySignedInRoute,
+)
 from cowork.factory.coordinator_suggestions import store_suggestion, suggested_recommendation
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import HarnessPick
@@ -310,14 +313,16 @@ async def _start_the_card(client, home, receipt: dict, pick: dict) -> str:
 async def test_a_no_kind_start_records_the_suggestion_over_the_suggested_kinds_row(
     api, body, factory_home, kind_first,
 ):
-    """A Start with no kind of work opens on the no-kind row. The coordinator then suggests Small fix at Lean with no
-    model, so the card shows Small fix's row at Lean's effort: Sonnet at low. A Start on those picks takes the
+    """A Start with no kind of work opens on Claude Code's recommendation. The coordinator then suggests Small fix at
+    Lean with no model, so the card shows Small fix's row at Lean's effort: Sonnet at low. A Start on those picks takes the
     suggestion whether the card applied the suggested kind before its Start or not, and the suggestion's absent
     model keeps Small fix's own."""
     _launch_coordinator(factory_home.db_uri, body["project_id"])
     async with api as client:
         no_kind = await _opening(client, body["project_id"], None)
-        assert (no_kind["prefill"]["model"], no_kind["prefill"]["effort"]) == (None, None)
+        assert (no_kind["prefill_source"], no_kind["prefill"]["model"], no_kind["prefill"]["effort"]) == (
+            "recommended", OPUS, "high",
+        )
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
             **body, "work_kind": None, "opening": no_kind, "coordinator_prepares": True,
         })
@@ -630,7 +635,10 @@ async def test_the_window_names_the_default_harness_model_menu(api, factory_home
                     {"harness": "claude_code", "models": [7]}):
             refused = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json=bad)
             assert refused.status_code == 422, bad
-        # Without the window's proof, or without a signed-in account, nothing is kept.
+        # Without the window's proof, or without desktop main's signed-in header, nothing is kept. Desktop main adds
+        # the header to this route because FACTORY_SIGNED_IN_ROUTES lists it.
+        assert FactorySignedInRoute(method="PUT", path=FACTORY_MODEL_MENU_PATH) in FACTORY_SIGNED_IN_ROUTES
         assert (await client.put(FACTORY_MODEL_MENU_PATH, headers=BEARER, json=menu)).status_code == 403
-        assert (await client.put(FACTORY_MODEL_MENU_PATH, headers=WINDOW, json=menu)).status_code == 401
+        unmarked = await client.put(FACTORY_MODEL_MENU_PATH, headers=WINDOW, json=menu)
+        assert (unmarked.status_code, unmarked.json()["detail"]) == (401, FACTORY_ASSERTION_REQUIRED)
         assert model_menu(db_uri=factory_home.db_uri, owner=OWNER) == FactoryModelMenu(harness="codex_tab", models=[])
