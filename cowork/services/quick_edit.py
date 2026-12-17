@@ -508,6 +508,7 @@ async def _minted_backend(
     from anton.core.llm.openai import OpenAIProvider
 
     from cowork.common.settings.app_settings import MINDS_FREE_MODEL
+    from cowork.services.providers import router_model_ids
     from cowork.turnqueue.producer import mint_llm_block, turn_coding_model, turn_zdr_blocked
 
     corr = f"quick-edit-{uuid4()}"
@@ -523,18 +524,25 @@ async def _minted_backend(
     )
     backend = QuickEditBackend(llm=None, minted_correlation_id=corr)
     try:
-        provider = OpenAIProvider(
-            api_key=block["api_key"],
-            base_url=block["base_url"],
-            flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH,
-            **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
-        )
+        routers = router_model_ids(settings, org_id=scope.org_id, user_id=scope.user_id)
+
+        def _provider(role_model: str) -> Any:
+            # A router takes no effort, so its role gets a provider without one.
+            effort = reasoning_effort if role_model not in routers else None
+            return OpenAIProvider(
+                api_key=block["api_key"],
+                base_url=block["base_url"],
+                flavor=OpenAIProvider.FLAVOR_MINDS_PASSTHROUGH,
+                **({"reasoning_effort": effort} if effort else {}),
+            )
+
         planning_model = model or settings.resolved_planning_model or MINDS_FREE_MODEL
+        coding_model = model or block.get("coding_model") or planning_model
         backend.llm = LLMClient(
-            planning_provider=provider,
+            planning_provider=_provider(planning_model),
             planning_model=planning_model,
-            coding_provider=provider,
-            coding_model=model or block.get("coding_model") or planning_model,
+            coding_provider=_provider(coding_model),
+            coding_model=coding_model,
         )
         if decisions.available:
             backend.route_base_url = block["base_url"]

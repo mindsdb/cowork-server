@@ -99,6 +99,7 @@ from cowork.coding.project_models import (
     SourceContextRequest,
     WorkItemSearchRequest,
     canonical_model_id,
+    refuse_router_model,
 )
 from cowork.coding.reasoning import advertised_levels, check_reasoning_effort
 from cowork.coding.repository_setup import RepositorySetupService
@@ -128,7 +129,7 @@ from cowork.common.settings.user_settings import Provider, inference_api_key_str
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
 from cowork.services.mindshub_zdr import self_hosted_skips_zdr, zdr_org_id
-from cowork.services.providers import cached_minds_models
+from cowork.services.providers import cached_minds_models, router_model_ids
 from cowork.services.settings import SettingService
 from cowork.services.skills import CodeSkillService
 
@@ -196,6 +197,13 @@ def _model_levels(settings):
     """The cached MindsHub listing, fetched with the key turns bill with."""
     return cached_minds_models(
         settings.minds_url, api_key=inference_api_key_str(settings, Provider.MINDS_CLOUD)
+    )
+
+
+def _routers(settings, scope: TenantScope | None) -> frozenset[str]:
+    """The router ids (Auto) this caller can see; Code never runs on one."""
+    return router_model_ids(
+        settings, org_id=scope.org_id if scope else None, user_id=scope.user_id if scope else None
     )
 
 
@@ -492,6 +500,8 @@ def list_code_projects():
 
 @router.post("/projects", dependencies=[Depends(require(WindowProof))])
 def create_code_project(body: ProjectCreateRequest, session: SessionDep, scope: ScopeDep):
+    if body.default_model:
+        _call(refuse_router_model, canonical_model_id(body.default_model), _routers(_settings(session, scope), scope))
     if body.default_reasoning_effort is not None:
         settings = _settings(session, scope)
         model = canonical_model_id(body.default_model or settings.coding_agent_model)
@@ -506,6 +516,8 @@ def get_code_project(project_id: str):
 
 @router.patch("/projects/{project_id}", dependencies=[Depends(require(WindowProof))])
 def update_code_project(project_id: str, body: ProjectUpdateRequest, session: SessionDep, scope: ScopeDep):
+    if body.default_model:
+        _call(refuse_router_model, canonical_model_id(body.default_model), _routers(_settings(session, scope), scope))
     if body.default_reasoning_effort is not None:
         current = _call(_service().projects.get, project_id)
         model = canonical_model_id(body.default_model) if body.default_model else current.default_model
@@ -650,6 +662,7 @@ def create_session(body: SessionCreateRequest, session: SessionDep, scope: Scope
         default_model=settings.coding_agent_model,
         code_skills=CodeSkillService(scope),
         model_levels=_model_levels(settings),
+        routers=_routers(settings, scope),
     )
 
 
@@ -750,6 +763,8 @@ def setup_windows_sandbox(session_id: str, session: SessionDep, scope: ScopeDep)
 
 @router.patch("/sessions/{session_id}", dependencies=[Depends(require(WindowProof))])
 def update_session(session_id: str, body: SessionUpdateRequest, session: SessionDep, scope: ScopeDep):
+    if body.model:
+        _call(refuse_router_model, canonical_model_id(body.model), _routers(_settings(session, scope), scope))
     if body.model or body.reasoning_effort is not None:
         current = _call(_service().get_session, session_id)
         model = canonical_model_id(body.model) if body.model else current.model

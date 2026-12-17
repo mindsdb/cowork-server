@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from cowork.coding.contracts import PermissionMode
-from cowork.coding.engines import codex, codex_config, codex_models
+from cowork.coding.engines import codex, codex_client, codex_config, codex_models
 from cowork.coding.engines.base import EngineCredentials, EngineSessionConfig
 
 
@@ -178,6 +178,8 @@ def _install_fake_codex_sdk(*, monkeypatch, client: type) -> None:
     sdk.CodexConfig = _FakeCodexConfig
     sdk.CodexClient = client
     monkeypatch.setitem(sys.modules, "openai_codex.client", sdk)
+    # The engine builds its client from codex_client, which this module imports before the fake.
+    monkeypatch.setattr(codex_client, "PatchFilesCodexClient", client)
     monkeypatch.setattr(codex.CodexEngineSession, "_register_skill_roots", lambda self: None)
     monkeypatch.setattr(codex.CodexEngineSession, "_route_global_notifications", lambda self: None)
     monkeypatch.setattr(codex.CodexEngineSession, "_app_server_pid", lambda self: None)

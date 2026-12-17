@@ -908,7 +908,9 @@ class AntonChannelRuntime:
             )
             remote_failure: RemoteTurnFailed | None = None
             try:
-                async for _chunk in harness.formatter(stream, harness_id, event_sink):
+                async for _chunk in harness.formatter(
+                    stream, harness_id, event_sink, routers=setup.settings._minds_router_ids(),
+                ):
                     pass
             except RemoteTurnFailed as exc:
                 remote_failure = exc
