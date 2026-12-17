@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import os
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from cowork.common.launch_environment import launch_value
-from cowork.factory.contract import PROCESS_QUARANTINE_BUCKET_ENV
+from cowork.factory.contract import (
+    FACTORY_ASSERTION_REQUIRED, PROCESS_QUARANTINE_BUCKET_ENV, SIGNED_IN_ACCOUNT_REQUIRED,
+)
 
 # Desktop main sets this from the account whose organization store it opens.
 FACTORY_OWNER_USER_ID_VAR = "COWORK_FACTORY_OWNER_USER_ID"
@@ -26,6 +28,22 @@ def require_factory_owner() -> str:
     owner = factory_owner_user_id()
     if owner is None:
         raise HTTPException(status_code=401, detail="signed_in_account_required")
+    return owner
+
+
+def require_signed_in_owner(*, request: Request, signed_in: str | None) -> str:
+    """The owner for a route in ``FACTORY_SIGNED_IN_ROUTES``, where ``signed_in`` is the request's
+    ``FACTORY_SIGNED_IN_HEADER``. Answers 401 ``SIGNED_IN_ACCOUNT_REQUIRED`` when the sidecar holds no owner, whatever
+    the header says, and 401 ``FACTORY_ASSERTION_REQUIRED`` when it holds one and the header isn't 1: desktop main
+    didn't mark the request as the owner's. The request log names each reason, so a request desktop main didn't mark
+    never reads as a signed-out window."""
+    owner = factory_owner_user_id()
+    if owner is None:
+        request.state._request_log_reason = SIGNED_IN_ACCOUNT_REQUIRED
+        raise HTTPException(status_code=401, detail=SIGNED_IN_ACCOUNT_REQUIRED)
+    if signed_in != "1":
+        request.state._request_log_reason = FACTORY_ASSERTION_REQUIRED
+        raise HTTPException(status_code=401, detail=FACTORY_ASSERTION_REQUIRED)
     return owner
 
 

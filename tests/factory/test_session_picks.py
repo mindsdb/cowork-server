@@ -297,9 +297,9 @@ async def test_a_signed_out_window_gets_401(store, monkeypatch):
         unasserted_bad_body = await put(client, agent.session_id, {"effort": "ultra"}, headers=WINDOW)
         monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "")
         signed_out = await put(client, agent.session_id, body)
-    assert (unasserted.status_code, unasserted.json()) == (401, {"detail": "signed_in_account_required"})
+    assert (unasserted.status_code, unasserted.json()) == (401, {"detail": "factory_assertion_required"})
     assert (unasserted_bad_body.status_code, unasserted_bad_body.json()) == (
-        401, {"detail": "signed_in_account_required"},
+        401, {"detail": "factory_assertion_required"},
     )
     assert (signed_out.status_code, signed_out.json()) == (401, {"detail": "signed_in_account_required"})
     assert last_seq(store) == before

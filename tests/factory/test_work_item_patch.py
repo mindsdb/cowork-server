@@ -109,7 +109,8 @@ def test_lost_desktop_session_keeps_record_and_cursor_unchanged(work_item_api, f
         f"/api/v1/factory/work-items/{item.id}", headers={app_secret.WINDOW_PROOF_HEADER: PROOF},
         json={"title": "Changed title"},
     )
-    assert (response.status_code, response.json()) == (401, {"detail": "signed_in_account_required"})
+    # The sidecar still holds its owner, so the request lacks only desktop main's assertion.
+    assert (response.status_code, response.json()) == (401, {"detail": "factory_assertion_required"})
     assert get_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id) == item
     assert stream_position(db_uri=factory_home.db_uri) == cursor
 

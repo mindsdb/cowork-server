@@ -363,8 +363,8 @@ async def test_save_needs_the_window_proof_and_a_signed_in_account(api, body, us
     async with api as client:
         no_proof = await client.put(path, headers={**BEARER, FACTORY_SIGNED_IN_HEADER: "1"}, json=folders)
         assert (no_proof.status_code, no_proof.json()["detail"]) == (403, "window_proof_required")
-        signed_out = await client.put(path, headers=WINDOW, json=folders)
-        assert (signed_out.status_code, signed_out.json()["detail"]) == (401, "signed_in_account_required")
+        unmarked = await client.put(path, headers=WINDOW, json=folders)
+        assert (unmarked.status_code, unmarked.json()["detail"]) == (401, "factory_assertion_required")
         monkeypatch.delenv(FACTORY_OWNER_USER_ID_VAR)
         no_account = await client.put(path, headers=START, json=folders)
         assert (no_account.status_code, no_account.json()["detail"]) == (401, "signed_in_account_required")

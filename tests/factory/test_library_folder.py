@@ -179,9 +179,10 @@ def test_an_unknown_project_and_a_signed_out_window_are_refused(folder_api, fact
     # "Look for new files" on a project that keeps its pages in Cowork's data folder.
     assert _look(folder_api, project_id=factory_work_item_project).json() == {"detail": "not_found"}
 
+    # The sidecar holds an owner, so a request without desktop main's signed-in header gets its own refusal.
     del folder_api.headers[FACTORY_SIGNED_IN_HEADER]
-    signed_out = _save(folder_api, project_id=factory_work_item_project, folder=notes)
-    assert (signed_out.status_code, signed_out.json()) == (401, {"detail": "signed_in_account_required"})
+    unmarked = _save(folder_api, project_id=factory_work_item_project, folder=notes)
+    assert (unmarked.status_code, unmarked.json()) == (401, {"detail": "factory_assertion_required"})
     assert _look(folder_api, project_id=factory_work_item_project).status_code == 401
 
 

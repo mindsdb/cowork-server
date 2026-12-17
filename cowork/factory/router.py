@@ -40,6 +40,7 @@ from cowork.factory.contract import (
     SESSION_PICKS_EFFORT_REQUIRED,
     SESSION_PICKS_LOCKED,
     SESSION_PICKS_PATH,
+    SIGNED_IN_ACCOUNT_REQUIRED,
     ExtraFolders,
     ExtraFoldersWrite,
     SessionContinue,
@@ -47,7 +48,9 @@ from cowork.factory.contract import (
     SessionIdText,
 )
 from cowork.factory.coverage_routes import router as coverage_router
-from cowork.factory.environment import factory_desktop_owner, factory_owner_user_id, require_factory_owner
+from cowork.factory.environment import (
+    factory_desktop_owner, factory_owner_user_id, require_factory_owner, require_signed_in_owner,
+)
 from cowork.factory.event_stream import (
     SessionEventsPage,
     UnknownSession,
@@ -212,8 +215,7 @@ def edit_project_connections(
 ) -> ProjectConnections:
     if app_secret.held_handoff() is None:
         raise WindowProof.refusal(request=request)
-    if signed_in != "1" or factory_owner_user_id() is None:
-        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    require_signed_in_owner(request=request, signed_in=signed_in)
     try:
         return update_connections(db_uri=_db_uri(), project_id=project_id, patch=patch)
     except ProjectNotFoundError:
@@ -248,8 +250,7 @@ def edit_project_extra_folders(
     """Replace the Project's extra folders, which every agent of the Project may read and write."""
     if app_secret.held_handoff() is None:
         raise WindowProof.refusal(request=request)
-    if signed_in != "1" or factory_owner_user_id() is None:
-        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    require_signed_in_owner(request=request, signed_in=signed_in)
     try:
         return save_extra_folders(db_uri=_db_uri(), project_id=project_id, write=write)
     except ProjectNotFoundError:
@@ -265,12 +266,13 @@ def edit_project_extra_folders(
 def edit_work_item(
     work_item_id: str,
     patch: WorkItemPatch,
+    request: Request,
     signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
 ) -> WorkItem | JSONResponse:
-    owner = factory_owner_user_id()
     # Outside a v2 desktop launch WindowProof has no handoff to validate.
-    if owner is None or app_secret.held_handoff() is None or signed_in != "1":
-        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    if app_secret.held_handoff() is None:
+        raise HTTPException(status_code=401, detail=SIGNED_IN_ACCOUNT_REQUIRED)
+    owner = require_signed_in_owner(request=request, signed_in=signed_in)
     try:
         return patch_work_item(db_uri=_db_uri(), owner_user_id=owner, work_item_id=work_item_id, patch=patch)
     except (WorkItemNotFound, WorkItemProjectNotFound):

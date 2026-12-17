@@ -1480,7 +1480,7 @@ def test_every_refusal_code_has_its_status_and_the_tray_raises_no_other():
     assert raised and raised <= allowed, raised - allowed
 
 
-@pytest.mark.parametrize("refusal", ["no-assertion", "signed-out", "tenant-scope"])
+@pytest.mark.parametrize("refusal", ["no-assertion", "wrong-assertion", "tenant-scope"])
 def test_every_tray_write_needs_the_signed_in_assertion_and_no_tenant_scope(
     *, factory_home, library_api, page, writer, monkeypatch, refusal,
 ):
@@ -1495,7 +1495,7 @@ def test_every_tray_write_needs_the_signed_in_assertion_and_no_tenant_scope(
     for headers in (window, main):
         if refusal == "no-assertion":
             del headers[FACTORY_SIGNED_IN_HEADER]
-        elif refusal == "signed-out":
+        elif refusal == "wrong-assertion":
             headers[FACTORY_SIGNED_IN_HEADER] = "0"
     writes = [
         ("POST", FACTORY_TRAY_NOTES_PATH, note_body(page_id=page), window),
@@ -1512,9 +1512,11 @@ def test_every_tray_write_needs_the_signed_in_assertion_and_no_tenant_scope(
         ("POST", _back_to_tray(send_id=typed["send_id"]), None, window),
     ]
     events = tray_events(db_uri=factory_home.db_uri)
+    # The sidecar holds an owner, so only a tenant scope reads as signed out.
+    detail = "signed_in_account_required" if refusal == "tenant-scope" else "factory_assertion_required"
     for method, path, body, headers in writes:
         response = library_api.request(method, path, json=body, headers=headers)
-        assert (response.status_code, response.json()) == (401, {"detail": "signed_in_account_required"}), path
+        assert (response.status_code, response.json()) == (401, {"detail": detail}), path
     assert tray_notes(client=library_api, page_id=page) == [removable["note_id"], unsent["note_id"]]
     assert [(row["send_id"], row["state"]) for row in sends(client=library_api, page_id=page)] == [
         (typed["send_id"], "typed"), (sending["send_id"], "sending"),

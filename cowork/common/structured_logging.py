@@ -110,6 +110,9 @@ EVENT_FIELDS = frozenset(
         "share",
         "step",
         "steps",
+        # Whether the sidecar held a Factory owner at the end of startup,
+        # never the owner's id (cowork.server._StartupClock.finished).
+        "factory_owner_present",
         # A desktop turn key's client-side id, desktop-<uuid>; not a secret
         # (cowork.services.inference_key).
         "instance_id",

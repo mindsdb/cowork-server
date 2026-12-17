@@ -853,7 +853,7 @@ def test_the_take_needs_the_window_proof_and_the_launch_app_secret(*, store, lib
     assert (_record(store=store).text, _record(store=store).taken_at) == (TEXT, None)
 
 
-@pytest.mark.parametrize("refusal", ["no-app-secret", "no-assertion", "signed-out", "tenant-scope"])
+@pytest.mark.parametrize("refusal", ["no-app-secret", "no-assertion", "wrong-assertion", "tenant-scope"])
 def test_the_start_read_takes_the_guards_of_a_write_and_a_refused_read_closes_nothing(
     *, store, library_api, monkeypatch, refusal,
 ):
@@ -865,15 +865,17 @@ def test_the_start_read_takes_the_guards_of_a_write_and_a_refused_read_closes_no
     headers = dict(WINDOW) if refusal == "no-app-secret" else dict(MAIN)
     if refusal == "no-assertion":
         del headers[FACTORY_SIGNED_IN_HEADER]
-    elif refusal == "signed-out":
+    elif refusal == "wrong-assertion":
         headers[FACTORY_SIGNED_IN_HEADER] = "0"
     elif refusal == "tenant-scope":
         monkeypatch.setattr("cowork.factory.library_routes.tenant_scope_required", lambda: True)
     refused = library_api.get(FACTORY_QUEUED_SENDS_PATH, headers=headers)
-    assert (refused.status_code, refused.json()) == (
-        (403, {"detail": "app_secret_required"}) if refusal == "no-app-secret"
-        else (401, {"detail": "signed_in_account_required"})
-    )
+    assert (refused.status_code, refused.json()) == {
+        "no-app-secret": (403, {"detail": "app_secret_required"}),
+        "no-assertion": (401, {"detail": "factory_assertion_required"}),
+        "wrong-assertion": (401, {"detail": "factory_assertion_required"}),
+        "tenant-scope": (401, {"detail": "signed_in_account_required"}),
+    }[refusal]
     stored = _record(store=store)
     assert (stored.state, stored.text) == ("queued", TEXT)
 
