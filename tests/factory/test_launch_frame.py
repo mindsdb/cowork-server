@@ -439,12 +439,12 @@ def test_the_factory_rules_reach_each_supported_launch_without_a_job_skill(agent
     item = None if agent == "coordinator" else work_item(kind=kind)
     text = factory_frame(item=item, flow_agent=agent, harness=harness, skill_available=False)
     for instruction in (
-        "Before each read or print of a secrets file like .env, name the file and wait for user approval",
-        "Use the native permission prompt when available, even for shell reads",
+        "For each read or print of a secrets file like .env, name it and await user approval",
+        "Use native prompts if available, even for shell reads",
         "Read templates like .env.example normally",
-        "Never write to production. Show the command for the user to run",
-        "Before stopping, changing or deleting a shared resource, check who uses it",
-        "explain the impact and wait for approval",
+        "Never write to production. Never run production-named scripts, even in tests. Show the user what to run",
+        "Before changing, stopping or deleting a shared resource, check who uses it",
+        "explain impact and await approval",
     ):
         assert text.count(instruction) == 1
 

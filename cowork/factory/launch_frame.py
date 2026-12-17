@@ -34,10 +34,10 @@ FrameHarness = Literal["claude_code", "codex_engine", "anton"]
 
 #: The shared part of every Factory launch, independent of the selected skills, memory and personal standards.
 FACTORY_SAFETY_RULES = (
-    "Before each read or print of a secrets file like .env, name the file and wait for user approval. "
-    "Use the native permission prompt when available, even for shell reads. Read templates like .env.example normally. "
-    "Never write to production. Show the command for the user to run. Before stopping, changing or deleting a shared resource, "
-    "check who uses it, explain the impact and wait for approval."
+    "For each read or print of a secrets file like .env, name it and await user approval. "
+    "Use native prompts if available, even for shell reads. Read templates like .env.example normally. "
+    "Never write to production. Never run production-named scripts, even in tests. Show the user what to run. "
+    "Before changing, stopping or deleting a shared resource, check who uses it, explain impact and await approval."
 )
 
 #: The complete Factory frame, including the shared safety rules, stays within this bound.
