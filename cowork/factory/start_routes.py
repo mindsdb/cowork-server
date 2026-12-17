@@ -17,7 +17,7 @@ from cowork.factory.contract import (
 from cowork.factory.coordinator import FactoryCoordinator, read_coordinator
 from cowork.factory.coordinator_lifecycle import CoordinatorChanged, LifecycleAction, act
 from cowork.factory.stop_commands import StopBatch
-from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.environment import factory_owner_user_id, require_signed_in_owner
 from cowork.factory.first_start import FactoryFirstStart, FactoryLaunchOpening
 from cowork.factory.launch_routes import LaunchRoute
 from cowork.factory.model_menu import FactoryModelMenu, record_model_menu
@@ -36,9 +36,6 @@ from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkI
 
 router = APIRouter(route_class=LaunchRoute)
 
-#: The 401's detail and its request-log reason when no signed-in account owns the window.
-SIGNED_IN_ACCOUNT_REQUIRED = "signed_in_account_required"
-
 
 def start_owner(*, request: Request) -> str:
     # WindowProof is optional on public servers without a launch hand-off.
@@ -46,11 +43,7 @@ def start_owner(*, request: Request) -> str:
     if app_secret.held_handoff() is None:
         raise WindowProof.refusal(request=request)
     require_single_user()
-    owner = factory_owner_user_id()
-    if owner is None or request.headers.get(FACTORY_SIGNED_IN_HEADER) != "1":
-        request.state._request_log_reason = SIGNED_IN_ACCOUNT_REQUIRED
-        raise HTTPException(status_code=401, detail=SIGNED_IN_ACCOUNT_REQUIRED)
-    return owner
+    return require_signed_in_owner(request=request, signed_in=request.headers.get(FACTORY_SIGNED_IN_HEADER))
 
 
 @router.post(

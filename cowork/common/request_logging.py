@@ -41,11 +41,15 @@ _REFUSAL_REASONS = frozenset(
         "draft_token_expired",
         "draft_token_identity",
         # A Factory route that acts for the signed-in person refused a window
-        # without one (cowork.factory.start_routes.start_owner), a records
+        # without one, or a request without desktop main's signed-in header
+        # on a sidecar that holds an owner
+        # (cowork.factory.start_routes.start_owner and
+        # cowork.factory.contract.FACTORY_ASSERTION_REQUIRED), a records
         # delete refused an agent (cowork.factory.contract.RecordsDeleteRefusal),
         # and a records delete committed and a step after it failed
         # (cowork.factory.contract.RECORDS_DELETE_CLEANUP_FAILED).
         "signed_in_account_required",
+        "factory_assertion_required",
         "agent_running",
         "unknown_agent",
         "records_delete_cleanup_failed",

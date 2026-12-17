@@ -13,7 +13,10 @@ from sqlmodel import Session, func, select
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import events
-from cowork.factory.contract import FACTORY_MODEL_MENU_PATH, FACTORY_WORK_ITEMS_PATH
+from cowork.factory.contract import (
+    FACTORY_ASSERTION_REQUIRED, FACTORY_MODEL_MENU_PATH, FACTORY_SIGNED_IN_ROUTES, FACTORY_WORK_ITEMS_PATH,
+    FactorySignedInRoute,
+)
 from cowork.factory.coordinator_suggestions import store_suggestion, suggested_recommendation
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import HarnessPick
@@ -630,7 +633,10 @@ async def test_the_window_names_the_default_harness_model_menu(api, factory_home
                     {"harness": "claude_code", "models": [7]}):
             refused = await client.put(FACTORY_MODEL_MENU_PATH, headers=START, json=bad)
             assert refused.status_code == 422, bad
-        # Without the window's proof, or without a signed-in account, nothing is kept.
+        # Without the window's proof, or without desktop main's signed-in header, nothing is kept. Desktop main adds
+        # the header to this route because FACTORY_SIGNED_IN_ROUTES lists it.
+        assert FactorySignedInRoute(method="PUT", path=FACTORY_MODEL_MENU_PATH) in FACTORY_SIGNED_IN_ROUTES
         assert (await client.put(FACTORY_MODEL_MENU_PATH, headers=BEARER, json=menu)).status_code == 403
-        assert (await client.put(FACTORY_MODEL_MENU_PATH, headers=WINDOW, json=menu)).status_code == 401
+        unmarked = await client.put(FACTORY_MODEL_MENU_PATH, headers=WINDOW, json=menu)
+        assert (unmarked.status_code, unmarked.json()["detail"]) == (401, FACTORY_ASSERTION_REQUIRED)
         assert model_menu(db_uri=factory_home.db_uri, owner=OWNER) == FactoryModelMenu(harness="codex_tab", models=[])

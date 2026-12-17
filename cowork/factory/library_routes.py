@@ -16,7 +16,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.db.units import busy_retry_seconds, run_to_completion
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, LIBRARY_MAX_FILE_BYTES, PastedImageRefusal, SaveRefusal
-from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.environment import factory_owner_user_id, require_signed_in_owner
 from cowork.factory.library import (
     LibraryError,
     delete_archived,
@@ -341,9 +341,11 @@ def signed_in_owner(
     request: Request, signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
 ) -> str:
     refuse_without_handoff(request)
-    if signed_in != "1" or tenant_scope_required():
+    # A deployment that scopes each request to a tenant holds no Factory owner, so it refuses as a signed-out window
+    # does, whatever the header says.
+    if tenant_scope_required():
         raise HTTPException(status_code=401, detail="signed_in_account_required")
-    return library_owner()
+    return require_signed_in_owner(request=request, signed_in=signed_in)
 
 
 @contextmanager

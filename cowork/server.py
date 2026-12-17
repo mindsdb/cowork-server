@@ -174,7 +174,12 @@ class _StartupClock:
         self._name = None
 
     def finished(self) -> None:
-        """End the running step and log the boot's length and every step's."""
+        """End the running step and log the boot's length, every step's, and
+        whether the sidecar holds a Factory owner, which says whether its
+        signed-in routes can answer anything but 401
+        ``signed_in_account_required``. The line never names the owner."""
+        from cowork.factory.environment import factory_owner_user_id
+
         self._end()
         logger.warning(
             "Startup finished",
@@ -182,6 +187,7 @@ class _StartupClock:
                 "event": "startup_finished",
                 "duration_ms": round((time.time() - _PROCESS_STARTED_AT) * 1000),
                 "steps": ", ".join(self._steps),
+                "factory_owner_present": factory_owner_user_id() is not None,
             },
         )
 

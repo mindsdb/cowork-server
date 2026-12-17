@@ -181,8 +181,8 @@ def test_back_to_tray_on_a_send_a_take_back_returned_is_refused(*, factory_home,
 @pytest.mark.parametrize(("refusal", "status", "detail"), [
     ("no-proof", 403, "window_proof_required"),
     ("app-secret-only", 403, "window_proof_required"),
-    ("no-assertion", 401, "signed_in_account_required"),
-    ("signed-out", 401, "signed_in_account_required"),
+    ("no-assertion", 401, "factory_assertion_required"),
+    ("wrong-assertion", 401, "factory_assertion_required"),
 ])
 def test_back_to_tray_needs_the_window_proof_and_the_signed_in_assertion(
     *, factory_home, library_api, writer, refusal, status, detail,

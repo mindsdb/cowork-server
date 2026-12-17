@@ -252,8 +252,8 @@ def test_attachment_requires_the_proved_signed_in_window(library_api, factory_wo
     assert unproved.status_code == 403
     assert unproved.headers["X-Cowork-Reason"] == "window_proof_required"
     del library_api.headers[FACTORY_SIGNED_IN_HEADER]
-    signed_out = library_api.post(PATH + "/attachment", data=data, files=file, headers=PROOF_HEADERS)
-    assert (signed_out.status_code, signed_out.json()["detail"]) == (401, "signed_in_account_required")
+    unmarked = library_api.post(PATH + "/attachment", data=data, files=file, headers=PROOF_HEADERS)
+    assert (unmarked.status_code, unmarked.json()["detail"]) == (401, "factory_assertion_required")
     assert list(project_folder.iterdir()) == []
 
 
@@ -360,7 +360,8 @@ def test_a_lost_desktop_session_creates_nothing(library_api, factory_home, facto
     if signed_in is not None:
         library_api.headers[FACTORY_SIGNED_IN_HEADER] = signed_in
     response = _add(library_api, project_id=factory_work_item_project, title="t", source={"type": "text", "markdown": "x"})
-    assert (response.status_code, response.json()) == (401, {"detail": "signed_in_account_required"})
+    # The sidecar still holds its owner, so the request lacks only desktop main's assertion.
+    assert (response.status_code, response.json()) == (401, {"detail": "factory_assertion_required"})
     assert _pages(factory_home.db_uri) == []
 
 

@@ -91,7 +91,7 @@ async def test_the_page_opens_the_next_agents_ask_once_and_names_the_ask_that_ho
         refused = await _next(client, item_id, "answer", headers=BEARER)
         assert (refused.status_code, refused.json()["detail"]) == (403, "window_proof_required")
         refused = await _next(client, item_id, "answer", headers=WINDOW)
-        assert (refused.status_code, refused.json()) == (401, {"detail": "signed_in_account_required"})
+        assert (refused.status_code, refused.json()) == (401, {"detail": "factory_assertion_required"})
         for unknown in (str(uuid4()), "not-a-work-item"):
             refused = await _next(client, unknown, "answer")
             assert (refused.status_code, refused.json()) == (404, {"detail": "work_item_not_found"})

@@ -24,6 +24,7 @@ from cowork.factory import events as ev
 from cowork.factory import records_delete
 from cowork.factory.contract import (
     ERROR_CODE_HEADER,
+    FACTORY_ASSERTION_REQUIRED,
     FACTORY_RECORDS_PATH,
     FACTORY_SIGNED_IN_HEADER,
     PENDING_RECORDS_DELETE_MARKER,
@@ -180,16 +181,28 @@ async def test_the_row_route_refuses_another_accounts_agent_and_deletes_nothing(
     assert not sqlite_database_file(db_uri=store.db_uri).with_name(records_delete.DELETIONS_LOG).exists()
 
 
-async def test_both_routes_need_a_signed_in_account(store, caplog):
+async def test_both_routes_need_a_signed_in_account(store, caplog, monkeypatch):
+    """A sidecar with an owner refuses a request without desktop main's signed-in header with its own reason, and a
+    sidecar with no owner refuses even a marked one as signed out."""
     session_id = _agent(store, ended=True)
     async with _client() as client:
         with caplog.at_level(logging.WARNING, logger="cowork.common.request_logging"):
-            row = await client.delete(SESSION_RECORDS_PATH.format(session_id=session_id), headers=WINDOW)
-            every = await client.delete(FACTORY_RECORDS_PATH, headers=WINDOW)
-    assert [(r.status_code, r.json()["detail"]) for r in (row, every)] == [
+            unmarked_row = await client.delete(SESSION_RECORDS_PATH.format(session_id=session_id), headers=WINDOW)
+            unmarked_every = await client.delete(FACTORY_RECORDS_PATH, headers=WINDOW)
+            monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "")
+            signed_out_row = await client.delete(
+                SESSION_RECORDS_PATH.format(session_id=session_id), headers=SIGNED_IN_WINDOW,
+            )
+            signed_out_every = await client.delete(FACTORY_RECORDS_PATH, headers=SIGNED_IN_WINDOW)
+    answers = (unmarked_row, unmarked_every, signed_out_row, signed_out_every)
+    assert [(r.status_code, r.json()["detail"]) for r in answers] == [
+        (401, FACTORY_ASSERTION_REQUIRED), (401, FACTORY_ASSERTION_REQUIRED),
         (401, "signed_in_account_required"), (401, "signed_in_account_required"),
     ]
-    assert _refusals(caplog) == ["signed_in_account_required", "signed_in_account_required"]
+    assert _refusals(caplog) == [
+        FACTORY_ASSERTION_REQUIRED, FACTORY_ASSERTION_REQUIRED,
+        "signed_in_account_required", "signed_in_account_required",
+    ]
     assert read_session_record(db_uri=store.db_uri, session_id=session_id) is not None
 
 
