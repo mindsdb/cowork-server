@@ -26,11 +26,11 @@ from cowork.factory.library_folder import (
     ProjectLibraryFolderListing,
     ProjectPageHandOver,
     plan_library_folder,
-    save_library_folder,
 )
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile, PageVersionRow
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.conftest import _set_folder, _tree
+from tests.factory.library_folder_saves import save_and_list
 
 OWNER = "owner"
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="links and permission bits on POSIX")
@@ -59,7 +59,7 @@ def own_folder(factory_home, factory_work_item_project, tmp_path) -> OwnFolder:
 def save_handing_over(*, db_uri: str, project_id: str, folder: Path) -> ProjectLibraryFolderListing:
     """Save the project's own Library folder as the person does who answers yes for each file its plan may take."""
     plan = plan_library_folder(db_uri=db_uri, project_id=UUID(project_id), picked=str(folder))
-    return save_library_folder(
+    return save_and_list(
         db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder),
         hand_over=[
             ProjectPageHandOver(path=offer.path, sha256=offer.sha256)
@@ -644,7 +644,7 @@ def test_a_file_the_save_found_at_a_pages_path_is_the_persons_and_delete_for_goo
     finding takes ``file_origin`` ``folder``, the person's file, and only the pages whose files the Save made stay
     ``cowork``. Delete for good then says the finding's file stays, keeps it byte for byte, and no later listing
     lists it again."""
-    from cowork.factory.library_folder import list_project_library_folder, save_library_folder
+    from cowork.factory.library_folder import list_project_library_folder
 
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
     finding = _path_of(earlier_pages=earlier_pages, kind="findings")
@@ -652,7 +652,7 @@ def test_a_file_the_save_found_at_a_pages_path_is_the_persons_and_delete_for_goo
     committed = _put(folder=folder, path=finding, body=earlier_pages[finding] if held == "head" else b"finding v1")
     found = _identity(file=committed)
 
-    save_library_folder(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
+    save_and_list(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
 
     saved = _identity(file=committed)
     assert saved[3] == earlier_pages[finding]

@@ -175,6 +175,41 @@ class DraftPrInput(BaseModel):
                        merge_after=self.merge_after, agent=agent, published_body_tail=published_body_tail)
 
 
+#: A field name an agent may give in place of one of ``DraftPrInput``'s, and the field it means.
+_FIELD_MEANT = {
+    "branch": "head", "head_branch": "head", "base_branch": "base", "target": "base", "description": "body",
+    "repository": "repo", "depends_on": "merge_after",
+}
+#: A field name the refusal repeats. Any other name is the caller's text, which the refusal leaves out.
+_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def input_refusal(*, error: ValidationError) -> str:
+    """``invalid_argument`` for arguments ``DraftPrInput`` refuses, naming each wrong or missing field and the fields
+    the tool takes, so the agent can fix its call without asking anyone. A value check's hint, such as a blank title,
+    is Cowork's own text; a field name the refusal repeats is a short identifier, never the caller's other text."""
+    problems: list[str] = []
+    for detail in error.errors():
+        field = detail["loc"][0] if detail["loc"] else None
+        if detail["type"] == "extra_forbidden":
+            if isinstance(field, str) and _FIELD_NAME.fullmatch(field):
+                meant = _FIELD_MEANT.get(field.lower())
+                problems.append(f"no field {field}" + (f" (use {meant})" if meant else ""))
+            else:
+                problems.append("an unknown field")
+        elif detail["type"] == "missing":
+            problems.append(f"{field} is missing")
+        elif field is None:
+            problems.append("its arguments must be one object")
+        elif detail["type"] == "value_error":
+            problems.append(f"{field}: {detail['ctx']['error']}")
+        else:
+            problems.append(f"{field}: {detail['msg']}")
+    fields = [name + ("" if info.is_required() else " (optional)") for name, info in DraftPrInput.model_fields.items()]
+    takes = ", ".join(fields[:-1]) + f" and {fields[-1]}"
+    return f"invalid_argument: {'; '.join(dict.fromkeys(problems))}. {DRAFT_PR_TOOL} takes {takes}."
+
+
 class DraftPrResult(BaseModel):
     repo: str
     number: int
@@ -211,13 +246,17 @@ def ask_summary(*, draft: DraftPr) -> str:
 
 def hook_refusal(*, session_id: str, scope: SessionScope, fields: dict[str, JsonValue]) -> HookAnswer | None:
     """A tab's PermissionRequest hook's deny for a call that no answer could let push, or None for any other call: the
-    Project has no usable GitHub connection for the repository, as its saved records and connections tell, or the
-    repository's host isn't GitHub. No card opens, and the agent reads the refusal the tool itself would give. Every
-    other check stays the tool's, and so does a call from an agent the tool refuses."""
+    call's fields don't fit the tool (``input_refusal``), the Project has no usable GitHub connection for the
+    repository, as its saved records and connections tell, or the repository's host isn't GitHub. No card opens, and
+    the agent reads the refusal the tool itself would give, so it can retry without asking anyone. Every other check
+    stays the tool's, and so does a call from an agent the tool refuses."""
     if scope.work_item_id is None or scope.flow_agent not in DRAFT_PR_AGENTS:
         return None
     try:
         args = DraftPrInput.model_validate(fields)
+    except ValidationError as error:
+        return HookAnswer.of(PermissionDecision(behavior="deny", message=input_refusal(error=error)))
+    try:
         item = get_agent_work_item(
             db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
             work_item_id=scope.work_item_id, session_id=session_id, coordinator=False,
