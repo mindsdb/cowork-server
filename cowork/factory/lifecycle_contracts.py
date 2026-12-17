@@ -12,6 +12,10 @@ from cowork.factory.work_item_contracts import WorkItem
 Action = Literal["done", "drop", "reopen"]
 #: The stop a Close dialog offers a running launch. ``graceful`` is Stop: the agent writes its note, then stops.
 StopCapability = Literal["graceful"]
+#: Why Close could not compare a local branch with its remote: ``remote_unreachable`` when the remote did not list its
+#: branches, ``fetch_failed`` when it listed commits this clone lacks and their fetch failed. The branch then counts as
+#: unpushed, and its commit count is against the clone's own remote-tracking refs for that remote.
+CompareError = Literal["remote_unreachable", "fetch_failed"]
 
 
 class PendingCheck(BaseModel):
@@ -27,6 +31,9 @@ class Confirmation(BaseModel):
     replay_only: bool = False
     confirm: bool = False
     confirmation_token: str | None = Field(default=None, max_length=64)
+    #: Whether a confirmed Close or Drop keeps each unpushed local branch, and with it the work item's ownership of
+    #: it, while it retires the branch's worktree folder. False deletes them. The confirmation token leaves it out.
+    keep_branches: bool = True
 
 
 class BulkChange(Confirmation):
@@ -81,6 +88,10 @@ class LocalBranch(BaseModel):
     work_item_id: str
     repo: str
     branch: str
+    #: The branch's commits the remote lacks. With ``compare_error``, the ones the clone's remote-tracking refs for
+    #: that remote lack.
+    commits: int
+    compare_error: CompareError | None = None
 
 
 class Unavailable(BaseModel):

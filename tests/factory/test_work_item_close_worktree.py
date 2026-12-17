@@ -401,3 +401,69 @@ async def test_closed_engine_writer_uses_its_runtime_admission_guard(
             assert (await client.post(route, headers=headers, json=release)).status_code == 200
             await asyncio.wait_for(swept.wait(), timeout=15)
         assert not folder.exists() and not git(repo.checkout, "branch", "--list", branch)
+
+
+async def test_reopen_after_a_close_that_keeps_the_branch_starts_on_its_kept_tip(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    from cowork.factory.snapshot import read_factory_state
+    from tests.factory.test_handoff_answers import _answer, _next_gates
+
+    repo = Repository(tmp_path, "kept")
+    add_work_item_project_resources(RepositoryResource(
+        id="kept", name="kept", source_url="https://github.com/example/kept",
+        local_path=str(repo.checkout), default_branch="staging",
+    ))
+    branch = "factory-kept"
+
+    def folder_of_branch() -> Path | None:
+        return next((Path(entry["worktree"]) for entry in worktree_list(repo.checkout)
+                     if entry.get("branch") == "refs/heads/" + branch), None)
+
+    async with api as client:
+        item_id, _ = await _start_item(client, body, "feature")
+        await _gate(client, item_id)
+        card = _only_card(factory_home)
+        started = await _branch_start(client, card, pick=test_start_box.PICK, name=branch)
+        assert started.status_code == 200, started.text
+        session_id = await _launch_writer(client, card)
+        checkout = folder_of_branch()
+        assert checkout is not None
+        (checkout / "work.txt").write_text("the agent's work\n")
+        git(checkout, "add", "work.txt")
+        git(checkout, "commit", "-q", "-m", "the agent's work")
+        tip = git(checkout, "rev-parse", "HEAD")
+        await _release(client, session_id)
+
+        root = f"/api/v1/factory/work-items/{item_id}"
+        check = (await client.post(root + "/done", headers=START, json={})).json()
+        assert check["unpushed_branches"] == [
+            {"work_item_id": item_id, "repo": "example/kept", "branch": branch, "commits": 1, "compare_error": None},
+        ]
+        closed = await client.post(root + "/done", headers=START, json={
+            "confirm": True, "confirmation_token": check["confirmation_token"], "keep_branches": True,
+        })
+        assert closed.status_code == 200 and closed.json()["closed"], closed.text
+        assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id).pending_close is None
+        assert not checkout.exists() and folder_of_branch() is None
+        assert git(repo.checkout, "rev-parse", "refs/heads/" + branch) == tip
+
+        reopened = await client.post(root + "/reopen", headers=START, json={})
+        assert reopened.status_code == 200, reopened.text
+        # A send-back proposes Build again, whose Start runs the branch step and then prepares its folder.
+        await _gate(client, item_id, "sign_off")
+        sign_off, = [ask for ask in read_factory_state(db_uri=factory_home.db_uri).open_asks if ask.work_item_id == item_id]
+        assert (await _answer(client, sign_off, "send_back", note="Finish the work")).status_code == 200
+        again, = _next_gates(factory_home.db_uri, item_id)
+        assert again.proposal.flow_agent == "build"
+        assert (await client.post(root + "/branch-check", headers=START, json={
+            "flow_agent": "build", "name": branch, "environment": {},
+        })).json()["repositories"][0]["state"] == "own"
+        restarted = await _branch_start(client, again, pick=test_start_box.PICK, name=branch)
+        assert restarted.status_code == 200, restarted.text
+        assert restarted.json()["repositories"][0]["state"] == "own"
+        await _launch_writer(client, again)
+        folder = folder_of_branch()
+        assert folder is not None and folder == checkout
+        assert git(folder, "rev-parse", "HEAD") == tip == git(repo.checkout, "rev-parse", "refs/heads/" + branch)
+        assert (folder / "work.txt").read_text() == "the agent's work\n"
