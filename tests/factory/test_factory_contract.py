@@ -37,6 +37,8 @@ def test_the_mirrored_values():
     assert contract.LIBRARY_FOLDER_FILE_LIMIT == 50_000
     assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 1_000_000
     assert get_args(contract.LibraryFolderLimit) == ("markdown_files", "entries")
+    assert get_args(contract.LibrarySkipReason) == ("too_large", "not_utf8", "unreadable", "name")
+    assert contract.LIBRARY_SKIPPED_FILES_LIMIT == 1000
     assert get_args(contract.LibraryFolderRefusal) == (
         "library_folder_not_found", "library_folder_link", "library_folder_data_folder",
         "library_folder_project_folder", "library_folder_in_use", "library_folder_too_large",
@@ -716,7 +718,8 @@ def test_the_library_folder_routes_and_bodies():
     """A project's own Library folder, as cowork's src/shared/factory-contract.ts mirrors it: the
     routes the setting row calls, their bodies, a refusal's detail, and the page summary's file origin.
     The project-library-folder contract marker stands for all of them, library-folder-project-pages for the
-    Save's plan and hand-over, and library-folder-save-progress for the run the setting reports."""
+    Save's plan and hand-over, library-skipped-files for the listing's ``skipped_files``, and
+    library-folder-save-progress for the run the setting reports."""
     from fastapi.routing import APIRoute
 
     from cowork.factory.library_contracts import LibraryPage
@@ -739,6 +742,7 @@ def test_the_library_folder_routes_and_bodies():
         ProjectPageFile,
         ProjectPageFileOffer,
         ProjectPageHandOver,
+        SkippedFile,
     )
     from cowork.factory.library_folder_runs import LibraryFolderRun
     from cowork.factory.schemas import factory_api_markers
@@ -747,6 +751,7 @@ def test_the_library_folder_routes_and_bodies():
     assert "project-library-folder" in factory_api_markers()
     assert "library-folder-review" in factory_api_markers()
     assert "library-folder-project-pages" in factory_api_markers()
+    assert "library-skipped-files" in factory_api_markers()
     assert "library-folder-save-progress" in factory_api_markers()
     served = {
         (route.path, method)
@@ -766,8 +771,8 @@ def test_the_library_folder_routes_and_bodies():
     assert list(ProjectPageFile.model_fields) == ["path", "kind"]
     assert ProjectLibraryFolder.model_fields["run"].annotation == LibraryFolderRun | None
     assert list(LibraryFolderRun.model_fields) == [
-        "id", "kind", "phase", "found", "total", "done", "listed", "unlisted_files", "unread_folders", "failed_in",
-        "reason",
+        "id", "kind", "phase", "found", "total", "done", "listed", "unlisted_files", "unread_folders", "skipped_files",
+        "failed_in", "reason",
     ]
     assert LibraryFolderRun.model_fields["kind"].annotation == contract.LibraryFolderRunKind
     assert LibraryFolderRun.model_fields["phase"].annotation == contract.LibraryFolderRunPhase
@@ -777,8 +782,11 @@ def test_the_library_folder_routes_and_bodies():
     assert ProjectLibraryFolder.model_fields["file_limit"].default == contract.LIBRARY_FOLDER_FILE_LIMIT
     assert ProjectLibraryFolder.model_fields["entry_limit"].default == contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT
     assert list(ProjectLibraryFolderListing.model_fields) == [
-        *ProjectLibraryFolder.model_fields, "listed", "unlisted_files", "unread_folders",
+        *ProjectLibraryFolder.model_fields, "listed", "unlisted_files", "unread_folders", "skipped_files",
     ]
+    assert ProjectLibraryFolderListing.model_fields["skipped_files"].annotation == list[SkippedFile]
+    assert list(SkippedFile.model_fields) == ["path", "reason"]
+    assert SkippedFile.model_fields["reason"].annotation == contract.LibrarySkipReason
     assert list(ProjectLibraryFolderSave.model_fields) == ["folder", "hand_over"]
     assert list(ProjectPageHandOver.model_fields) == ["path", "sha256"]
     assert list(ProjectLibraryFolderPlanRequest.model_fields) == ["folder"]

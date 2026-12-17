@@ -416,3 +416,21 @@ def test_a_failed_run_says_how_far_it_got_and_why(
     assert (ended.phase, ended.failed_in, ended.total, ended.listed) == ("failed", "listing", 3, 2)
     assert ended.reason == ("library_folder_unreadable" if refusal else None)
     assert _listed_paths(db_uri=db_uri, project_id=project) == ["a.md", "b.md"]
+
+
+def test_a_saves_run_ends_with_the_files_it_skipped_and_every_file_taken_up(
+    factory_home, factory_work_item_project, notes,
+):
+    """The Save answers no listing, so its run carries what the listing skipped, each file with its reason, and
+    ``done`` counts a skipped file too, so it reaches ``total``."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _put(folder=notes, path="a.md", body=b"# A\n")
+    _put(folder=notes, path="latin-1.md", body=b"# Caf\xe9\n")
+
+    with _saving(db_uri=db_uri, project_id=project, folder=notes) as saved:
+        saved()
+    ended = wait_for_library_folder_run(db_uri=db_uri, project_id=project, timeout=WAIT)
+
+    assert ended is not None
+    assert (ended.phase, ended.total, ended.done, ended.listed, ended.unlisted_files) == ("listed", 2, 2, 1, 1)
+    assert [(file.path, file.reason) for file in ended.skipped_files] == [("latin-1.md", "not_utf8")]

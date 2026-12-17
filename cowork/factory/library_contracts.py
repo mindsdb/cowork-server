@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
-from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
+from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, LibrarySkipReason
 from cowork.factory.models import FactoryProjectLibraryFolder, PageFileOrigin
 from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.work_item_contracts import FlowAgent
@@ -248,6 +248,14 @@ def path_key(*, path: str) -> str:
 def description_markdown(*, title: str, urls: Iterable[str]) -> str:
     links = "\n".join(urls)
     return f"{title}\n\n{links}" if links else title
+
+
+class SkippedFile(BaseModel):
+    """A Markdown file a listing found but made no page for, and why."""
+
+    #: Its path in the folder, ``/``-separated, with each byte of a name that isn't valid UTF-8 shown as U+FFFD.
+    path: str
+    reason: LibrarySkipReason
 
 
 class LibraryPreferences(BaseModel):

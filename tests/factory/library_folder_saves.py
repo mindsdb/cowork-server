@@ -2,7 +2,7 @@
 
 A Save answers once its write commits and lists the folder on a thread of its own (``save_library_folder``). These
 helpers wait for that run and answer what the Save answered before it listed on a thread: the setting with the run's
-``listed``, ``unlisted_files`` and ``unread_folders``.
+``listed``, ``unlisted_files``, ``unread_folders`` and ``skipped_files``.
 """
 
 from uuid import UUID
@@ -34,6 +34,7 @@ def listing_after_run(*, db_uri: str, project_id: str, before: int | None) -> Pr
         return ProjectLibraryFolderListing(**setting, listed=0)
     return ProjectLibraryFolderListing(
         **setting, listed=run.listed, unlisted_files=run.unlisted_files, unread_folders=run.unread_folders,
+        skipped_files=run.skipped_files,
     )
 
 

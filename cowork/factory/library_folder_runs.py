@@ -11,9 +11,10 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cowork.factory.contract import LibraryFolderRefusal, LibraryFolderRunKind, LibraryFolderRunPhase
+from cowork.factory.library_contracts import SkippedFile
 
 if TYPE_CHECKING:
     from cowork.factory.library_folder import FolderWalk, LibraryFolderListed, _ListingCount
@@ -39,7 +40,7 @@ class LibraryFolderRun(BaseModel):
     found: int
     #: The files the listing reads and lists, once the walk ends and the listing knows which are new.
     total: int | None
-    #: The files of ``total`` the listing has read so far, the ones it could not read included.
+    #: The files of ``total`` the listing has taken up so far, the ones it skipped or found gone included.
     done: int
     #: The pages the listing has written. A failed run answers only those its writes committed.
     listed: int
@@ -47,6 +48,8 @@ class LibraryFolderRun(BaseModel):
     unlisted_files: int = 0
     #: Folders the walk could not open or read, once it ends.
     unread_folders: int = 0
+    #: The first ``LIBRARY_SKIPPED_FILES_LIMIT`` files of ``unlisted_files``, each with its reason, once it ends.
+    skipped_files: list[SkippedFile] = Field(default_factory=list)
     #: The phase a failed run stopped in.
     failed_in: LibraryFolderRunPhase | None = None
     #: The refusal a failed run stopped on, or None for an error no refusal names, such as a full disk.
@@ -95,10 +98,11 @@ class Run:
         ended = self.ended
         return LibraryFolderRun(
             id=self.id, kind=self.kind, phase=phase, found=self.walk.markdown_files, total=self.count.total,
-            done=self.count.read + self.count.unread,
+            done=self.count.read,
             listed=ended.listed if ended is not None else self.count.committed,
             unlisted_files=ended.unlisted_files if ended is not None else 0,
             unread_folders=ended.unread_folders if ended is not None else 0,
+            skipped_files=list(ended.skipped_files) if ended is not None else [],
             failed_in=self.failed_in, reason=self.reason,
         )
 
