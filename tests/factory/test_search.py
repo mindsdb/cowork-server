@@ -39,6 +39,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.conversations import ConversationService
 from tests._launch_handoff import PROOF
 from tests.factory.conftest import _set_folder
+from tests.factory.kept_cards import kept_card
 
 WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF, FACTORY_SIGNED_IN_HEADER: "1"}
 
@@ -232,9 +233,11 @@ def test_work_item_needs_you_matches_the_inbox_ask_kinds(factory_home, factory_w
     for kind in get_args(AskKind):
         item = create_work_item(db_uri=uri, owner_user_id="owner", project_id=project,
                                 item=WorkItemCreate(title=f"Ask category {kind}"))
+        ask = (kept_card(original_id=f"original-{kind}", ask_id=kind, work_item_id=item.id, summary=kind)
+               if kind == "kept_ask" else
+               Ask(ask_id=kind, kind=kind, work_item_id=item.id, summary=kind, answerable_in=["inbox"]))
         with write_transaction(db_uri=uri) as db:
-            db.add(ask_row(ask=Ask(ask_id=kind, kind=kind, work_item_id=item.id, summary=kind, answerable_in=["inbox"]),
-                           user_id="owner", project_id=project, source="sidecar"))
+            db.add(ask_row(ask=ask, user_id="owner", project_id=project, source="sidecar"))
     hits = _search(client=library_api, q="Ask category")
     assert {hit["title"].removeprefix("Ask category "): hit["needs_you"] for hit in hits} == {
         kind: kind in SEARCH_BLOCKING_ASK_KINDS for kind in get_args(AskKind)

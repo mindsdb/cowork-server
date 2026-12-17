@@ -31,8 +31,8 @@ from cowork.factory.write_path import read_transaction
 # The desktop mirrors the route and these four hit kinds.
 FACTORY_SEARCH_PATH = "/api/v1/search/factory"
 _GROUP_LIMIT = 25
-# A session-close prompt still needs the user's answer while its agent keeps running.
-SEARCH_BLOCKING_ASK_KINDS = frozenset(get_args(AskKind)) - NONBLOCKING_ASK_KINDS | {"session_close"}
+# A session-close prompt and a kept card still need the user's answer while their agent keeps running.
+SEARCH_BLOCKING_ASK_KINDS = frozenset(get_args(AskKind)) - NONBLOCKING_ASK_KINDS | {"session_close", "kept_ask"}
 
 
 class _Hit(BaseModel):

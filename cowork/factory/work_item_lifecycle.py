@@ -76,7 +76,8 @@ def _asks(session: Session, item: WorkItem, action: Action) -> list[AskRow]:
             col(AskRow.work_item_id).is_(None) & col(AskRow.session_id).in_(item.session_ids)),
     ).order_by(col(AskRow.ask_id))).all()
     if action == "drop":
-        return [row for row in found if row.kind == "next_agent"]
+        # A kept card waits for the user, not for an agent Drop ends, so it closes with the item.
+        return [row for row in found if row.kind in ("next_agent", "kept_ask")]
     return list(found)
 
 

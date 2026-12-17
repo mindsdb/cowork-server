@@ -41,6 +41,9 @@ EXPECTED = {
     "combined_part": (["invalid_argument: part_label names no part of the approved split"], "open", []),
     "read_after_deny": (["ok", "ask_denied", "ok"], "answered", []),
 }
+#: The cases whose request the call's deadline keeps as a card in the Inbox: a Claude Code agent's. A Codex engine
+#: agent's request (``update_timeout``) is never kept.
+KEPT_AT_DEADLINE = {"terminal_only"}
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -53,6 +56,8 @@ async def test_each_linear_gate_and_ordinary_read(case, caller, factory_work_ite
     assert "Unknown tool" in before["results"] and before["writes"] == []
     results, state, writes = EXPECTED[case]
     cards = [{"kind": "reaches_people", "state": state}] if state else []
+    if case in KEPT_AT_DEADLINE:
+        cards.append({"kind": "kept_ask", "state": "open"})
     assert after == {"results": results, "cards": cards, "writes": writes}
     if case == "read_after_deny":
         # Both the same reads succeed, one while the write waits and one after the user declines.

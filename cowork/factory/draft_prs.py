@@ -41,7 +41,7 @@ from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, sanitize
 from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.ask_answers import ReachesPeopleAnswer, WindowAnswer, prepare_opening
-from cowork.factory.ask_broker import HOLD_LOST, AskHold, HoldLost, finish_in_transaction, get_ask_broker
+from cowork.factory.ask_broker import AskHold, HoldLost, call_cancel_reason, finish_in_transaction, get_ask_broker
 from cowork.factory.ask_records import Ask, DraftPr, DraftPrFailure, DraftPrMissing, Grant, draft_pr_of
 from cowork.factory.branch_worktrees import branch_leases
 from cowork.factory.claude_hook_decisions import HookAnswer, PermissionDecision
@@ -80,9 +80,6 @@ DRAFT_PR_HOOK_TOOL = f"mcp__{COWORK_MCP_SERVER}__{DRAFT_PR_TOOL}"
 DRAFT_PR_AGENTS: frozenset[FlowAgent] = WRITERS
 #: The window's two answers to a draft PR ask. Only Allow once pushes.
 DraftPrDecision = Literal["allow_once", "deny"]
-#: Why a Codex engine's cancelled call withdrew its ask: the engine withdrew its own request. On every other harness a
-#: cancel or the bridge's exit withdraws the ask with ``HOLD_LOST``, since the agent stopped waiting.
-_ENGINE_CANCELLED: EngineWithdrawal = "Agent withdrew the request"
 #: Why the call withdraws a tab's hook ask for its draft: the agent's retry raised a newer one, which answers the
 #: call, or the call opens its own ask with the Depends-On lines that the hook's card lacked. The card names it.
 _SUPERSEDED: EngineWithdrawal = "Superseded by a newer request"
@@ -318,10 +315,11 @@ class _Wait:
 
 
 class _Held(NamedTuple):
-    """The ask a waiting call holds, and the reason a cancel of the call gives when it withdraws that ask."""
+    """The ask a waiting call holds, and whether a Codex engine's call holds it, which decides the reason a cancel of
+    the call withdraws that ask with (``ask_broker.call_cancel_reason``)."""
 
     ask_id: str
-    cancel_reason: EngineWithdrawal
+    engine: bool
 
 
 def _names(text: str, repo: str) -> bool:
@@ -668,11 +666,13 @@ class DraftPrCalls:
         # A cancel can reach the listener before its call does.
         self._cancelled: OrderedDict[str, float] = OrderedDict()
 
-    def cancel(self, *, call_id: str) -> None:
+    def cancel(self, *, call_id: str, disconnected: bool) -> None:
+        """The MCP client's cancel of the call, or the bridge's exit when ``disconnected``."""
         with writer_lock(db_uri=self.db_uri):
             held = self._live.get(call_id)
             if held is not None:
-                self.broker.withdraw(ask_id=held.ask_id, reason=held.cancel_reason)
+                self.broker.withdraw(ask_id=held.ask_id,
+                                     reason=call_cancel_reason(engine=held.engine, disconnected=disconnected))
                 return
             if call_id in self._checking:
                 self._checking[call_id] = True
@@ -793,8 +793,7 @@ class DraftPrCalls:
                     raise DraftPrRefusal("unknown_session", shown=(
                         "The agent's session ended before Cowork could ask, so Cowork pushed nothing."
                     ))
-            cancel_reason = _ENGINE_CANCELLED if scope.harness == "codex_engine" else HOLD_LOST
-            self._live[call_id] = _Held(ask_id=ask_id, cancel_reason=cancel_reason)
+            self._live[call_id] = _Held(ask_id=ask_id, engine=scope.harness == "codex_engine")
             return _Wait(ask_id=ask_id, hold=hold, expires_at=expires_at)
 
     async def _answer(self, *, wait: _Wait, call_id: str) -> DraftPrDecision | None:

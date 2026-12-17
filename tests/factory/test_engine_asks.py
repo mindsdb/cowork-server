@@ -1330,13 +1330,15 @@ def test_a_restart_replays_the_chats_answer_before_it_closes_what_is_left(factor
 def test_every_withdrawal_a_card_names_is_in_the_contract_the_desktop_labels():
     from typing import get_args
 
-    from cowork.factory.ask_broker import AGENT_FAILED, AGENT_INTERRUPTED, COWORK_RESTARTED, HOLD_LOST, SESSION_WITHDRAWALS
+    from cowork.factory.ask_broker import (
+        AGENT_FAILED, AGENT_INTERRUPTED, COWORK_RESTARTED, HOLD_LOST, REQUEST_CANCELED, SESSION_WITHDRAWALS,
+    )
     from cowork.factory.contract import EngineWithdrawal
     from cowork.factory.draft_prs import _SUPERSEDED
     from cowork.factory.engine_asks import _ENGINE_WITHDRAWALS, QUESTION_WITHDRAWN
 
     written = {AGENT_INTERRUPTED, COWORK_RESTARTED, HOLD_LOST, QUESTION_WITHDRAWN, AGENT_FAILED, _SUPERSEDED,
-               *_ENGINE_WITHDRAWALS.values(), *SESSION_WITHDRAWALS.values()}
+               REQUEST_CANCELED, *_ENGINE_WITHDRAWALS.values(), *SESSION_WITHDRAWALS.values()}
     assert written == set(get_args(EngineWithdrawal))
 
 

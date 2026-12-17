@@ -71,15 +71,40 @@ PastedImageRefusal = Literal[
 #: Every reason the sidecar writes when it withdraws a Codex engine's ask
 #: that no one answered: the engine's own closes, a Stop, a quit, a lost
 #: hold, and the session events that end the agent's wait. It also writes
-#: the last one when ``pr_create_draft`` withdraws a Claude Code tab's hook
-#: ask that a newer ask for the same draft PR replaces. The answer history
-#: reports only these reasons, and the desktop labels each one.
+#: "Superseded by a newer request" when ``pr_create_draft`` withdraws a Claude
+#: Code tab's hook ask that a newer ask for the same draft PR replaces, and
+#: "Request canceled" when the MCP client of a Claude Code or Codex tab
+#: cancels its ``pr_create_draft`` or Linear call, as the user's Esc does. The
+#: answer history reports only these reasons, and the desktop labels each one.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 EngineWithdrawal = Literal[
     "Agent withdrew the request", "Approval could not start", "Agent withdrew the question", "Agent interrupted",
     "Cowork restarted", "Hold lost", "Agent ended", "Agent relaunched", "Agent failed",
-    "Superseded by a newer request",
+    "Superseded by a newer request", "Request canceled",
 ]
+
+#: Why a record holds or closed: the sidecar's answer of the writer's state
+#: on a queued record (``needs_you``, ``no_input_state``, ``stopped``), the
+#: other holds as ``TrayHoldReason`` names them, and on a removed record,
+#: why desktop main took it out of its queue: the user's Remove, a restart,
+#: a sign-out or account switch, or ``not_delivered``, when Cowork's typing
+#: stopped after its first key. ``send_record_contracts`` names it with the
+#: records' other literals, and a kept card's ``send_hold`` reads it too.
+SendRecordReason = Literal[
+    "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
+    "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+    "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
+    "turn_error", "writer_ended",
+]
+
+#: What cut a kept card's original ask off: a crash or a relaunch (``restart``), a quit's exit receipt
+#: (``quit``), or the ten-minute limit of a tool call that waits on the user (``timeout``). Mirrored in
+#: cowork's src/shared/factory-contract.ts (KEPT_CUTS).
+KeptCut = Literal["restart", "quit", "timeout"]
+#: What a kept card offers. Mirrored as KEPT_ACTIONS.
+KeptAction = Literal["ask_again", "answer", "dismiss"]
+#: What a kept card shows, the discriminator of ``ask_records.KeptShown``. Mirrored as KEPT_SHOWS.
+KeptShows = Literal["plan", "questions", "draft_pr", "linear_write"]
 
 #: The reason the sidecar closes a flow's last hand-off with, in the write that
 #: records it (``handoffs.finish_final_handoff``): the agent's closing note is
@@ -1891,6 +1916,16 @@ class HostedTabExit(BaseModel):
     quitting: bool
     exit_code: int | None = None
     pid: int | None = Field(default=None, gt=0)
+    #: When desktop main hung the process up for a quit, a sign-out, an account switch or a relaunch, read from the
+    #: machine's clock just before the hang-up. Only with ``quitting``; None from an older desktop, whose receipt
+    #: then keeps only what it withdraws itself.
+    hung_up_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def _hung_up_only_when_quitting(self) -> Self:
+        if self.hung_up_at is not None and not self.quitting:
+            raise ValueError("hung_up_at comes only with quitting")
+        return self
 
 
 class HostedTabVisibility(BaseModel):
@@ -1998,6 +2033,18 @@ RelaunchRefusal = Literal[
 ]
 
 
+class KeptOnQuit(BaseModel):
+    """What a quit keeps of an agent as kept cards, and the kept cards it already has, by what each shows.
+    Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    plans: int = Field(ge=0)
+    questions: int = Field(ge=0)
+    #: Draft PR and Linear requests.
+    requests: int = Field(ge=0)
+
+
 class RestorableTab(BaseModel):
     """One agent the restorable list names. Mirrored in cowork's src/shared/factory-contract.ts."""
 
@@ -2031,6 +2078,8 @@ class RestorableTab(BaseModel):
     pid: int | None
     harness_session_id: str | None
     harness: HostedHarness
+    #: The kept cards a quit now would open for the agent, and the ones it already has, for the quit dialog's line.
+    kept_on_quit: KeptOnQuit
 
 
 class RestorableTabs(BaseModel):
