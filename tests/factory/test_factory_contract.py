@@ -34,8 +34,8 @@ def test_the_mirrored_values():
     assert PAGE_ID_PATTERN == r"^pg_[0-9a-f]{32}$"
     assert contract.FACTORY_REDIRECTS_PATH == "/api/v1/factory/sessions/{session_id}/redirects"
     assert contract.LIBRARY_MAX_BODY_BYTES == 2 * 1024 * 1024
-    assert contract.LIBRARY_FOLDER_FILE_LIMIT == 10_000
-    assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 200_000
+    assert contract.LIBRARY_FOLDER_FILE_LIMIT == 50_000
+    assert contract.LIBRARY_FOLDER_WALK_ENTRY_LIMIT == 1_000_000
     assert get_args(contract.LibraryFolderLimit) == ("markdown_files", "entries")
     assert get_args(contract.LibrarySkipReason) == ("too_large", "not_utf8", "unreadable", "name")
     assert contract.LIBRARY_SKIPPED_FILES_LIMIT == 1000

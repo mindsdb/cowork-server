@@ -241,16 +241,18 @@ LIBRARY_WATCH_ENTRY_LIMIT = 10_000
 
 #: Maximum Markdown files, at any depth, in a project's own Library folder. A
 #: folder that holds more is refused at Save, and a listing that finds more
-#: lists no new file. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something else: the
-#: direct entries of each folder the watcher watches.
+#: lists no new file. A file the folder's ``.gitignore`` and ``.coworkignore``
+#: files name doesn't count. ``LIBRARY_WATCH_ENTRY_LIMIT`` counts something
+#: else: the direct entries of each folder the watcher watches.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-LIBRARY_FOLDER_FILE_LIMIT = 10_000
+LIBRARY_FOLDER_FILE_LIMIT = 50_000
 
 #: Maximum entries of any kind a walk of a project's own Library folder visits
 #: before it stops, so a folder that holds a large code tree can't hold up a
-#: Save or a start.
+#: Save or a start. A folder that its ignore files name counts as one
+#: entry, and nothing below it counts, since the walk never enters it.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 200_000
+LIBRARY_FOLDER_WALK_ENTRY_LIMIT = 1_000_000
 
 #: The limit a listing found a project's own Library folder over, which it
 #: keeps beside ``over_limit_at`` and ``ProjectLibraryFolder`` answers as

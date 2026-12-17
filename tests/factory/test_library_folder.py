@@ -36,7 +36,15 @@ from cowork.common.paths import BUILD_HOME_NAMES, electron_app_data
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import connection_rules, library, library_folder, start, worktree_folder_settings, write_path
+from cowork.factory import (
+    connection_rules,
+    library,
+    library_folder,
+    library_purge,
+    start,
+    worktree_folder_settings,
+    write_path,
+)
 from cowork.factory.contract import (
     ACCOUNTS_FOLDER,
     FACTORY_LIBRARY_PAGES_PATH,
@@ -54,7 +62,15 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.library import LibraryError
 from cowork.factory.library_contracts import NameFolding, PageActor, initial_path
 from cowork.factory.library_folder import markdown_title, real_folder, real_folders_overlap
-from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
+from cowork.factory.models import (
+    AskRow,
+    FactoryProjectLibraryFolder,
+    LibraryPageRow,
+    LibraryThreadRow,
+    LibraryTrayNoteRow,
+    LibraryTraySendRow,
+    PageVersionRow,
+)
 from cowork.factory.windows_hunk_file import HeldFolder, held_folders
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
@@ -2590,7 +2606,7 @@ def _fill(*, folder: Path, count: int) -> None:
         (folder / _cowork_named(title=f"n {index}")).write_bytes(b"")
 
 
-#: The file limit the boundary test below runs; the both-ways table builds the real 10,000-file boundary.
+#: The file limit the boundary test below runs; the both-ways table builds a 10,000-file boundary.
 SCALED_FILE_LIMIT = 20
 
 
@@ -3171,6 +3187,723 @@ def test_a_file_no_page_keeps_is_skipped_and_the_rest_list(folder_api, factory_h
     assert _save(folder_api, project_id=factory_work_item_project, folder=notes).json()["listed"] == 1
 
     assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == ["fine.md"]
+
+
+# --- The ignore files ----------------------------------------------------------
+
+
+class IgnoreCase(NamedTuple):
+    """A Library folder's ignore files and Markdown files, the files a walk
+    lists, and the folders it opens."""
+
+    ignore_files: dict[str, str]
+    files: tuple[str, ...]
+    listed: tuple[str, ...]
+    opened: tuple[str, ...]
+    ignored_files: tuple[str, ...] = ()
+    ignored_folders: tuple[str, ...] = ()
+
+
+IGNORE_CASES = {
+    "a-root-gitignore": IgnoreCase(
+        ignore_files={".gitignore": "drafts/\n*.tmp.md\n"},
+        files=("keep.md", "drafts/a.md", "plan.tmp.md", "notes/b.tmp.md"),
+        listed=("keep.md",), opened=("notes",),
+        ignored_files=("notes/b.tmp.md", "plan.tmp.md"), ignored_folders=("drafts",),
+    ),
+    "a-nested-gitignore-matches-from-its-own-folder": IgnoreCase(
+        ignore_files={"projects/.gitignore": "/old.md\nanalysis/\n"},
+        files=("old.md", "projects/old.md", "projects/a/old.md", "projects/analysis/x.md",
+               "projects/b/analysis/y.md"),
+        listed=("old.md", "projects/a/old.md"), opened=("a", "b", "projects"),
+        ignored_files=("projects/old.md",), ignored_folders=("projects/analysis", "projects/b/analysis"),
+    ),
+    "a-coworkignore": IgnoreCase(
+        ignore_files={".coworkignore": "**/analysis/*/\n"},
+        files=("projects/p/analysis/r1/e.md", "projects/p/analysis/top.md", "analysis/r2/f.md"),
+        listed=("projects/p/analysis/top.md",), opened=("analysis", "analysis", "p", "projects"),
+        ignored_folders=("analysis/r2", "projects/p/analysis/r1"),
+    ),
+    "a-pattern-with-a-slash-before-its-end-matches-from-its-own-folder": IgnoreCase(
+        ignore_files={".coworkignore": "analysis/*/\n"},
+        files=("projects/p/analysis/r1/e.md", "analysis/r2/f.md"),
+        listed=("projects/p/analysis/r1/e.md",), opened=("analysis", "analysis", "p", "projects", "r1"),
+        ignored_folders=("analysis/r2",),
+    ),
+    "a-coworkignore-overrides-the-gitignore-beside-it": IgnoreCase(
+        ignore_files={".gitignore": "*.md\n", ".coworkignore": "!keep.md\n"},
+        files=("keep.md", "other.md"), listed=("keep.md",), opened=(), ignored_files=("other.md",),
+    ),
+    "a-deeper-file-brings-back-what-a-shallower-one-names": IgnoreCase(
+        ignore_files={".gitignore": "*.md\n", "docs/.gitignore": "!*.md\n"},
+        files=("a.md", "docs/b.md"), listed=("docs/b.md",), opened=("docs",), ignored_files=("a.md",),
+    ),
+    "nothing-below-an-ignored-folder-comes-back": IgnoreCase(
+        ignore_files={".gitignore": "build/\n!build/keep.md\n", "build/.gitignore": "!keep.md\n"},
+        files=("a.md", "build/keep.md"), listed=("a.md",), opened=(), ignored_folders=("build",),
+    ),
+    "a-pattern-ending-in-a-slash-names-only-folders": IgnoreCase(
+        ignore_files={".gitignore": "secrets*/\n"},
+        files=("secrets.md", "team/secrets/keys.md"), listed=("secrets.md",), opened=("team",),
+        ignored_folders=("team/secrets",),
+    ),
+    "a-pattern-with-a-leading-slash-names-only-its-own-folders-entry": IgnoreCase(
+        ignore_files={".gitignore": "/README.md\n/docs/draft.md\n"},
+        files=("README.md", "sub/README.md", "docs/draft.md", "x/docs/draft.md"),
+        listed=("sub/README.md", "x/docs/draft.md"), opened=("docs", "docs", "sub", "x"),
+        ignored_files=("README.md", "docs/draft.md"),
+    ),
+    "everything-inside-a-folder-but-what-a-later-pattern-brings-back": IgnoreCase(
+        ignore_files={".gitignore": "docs/**\n!docs/keep.md\n"},
+        files=("docs/keep.md", "docs/other.md", "docs/sub/a.md"), listed=("docs/keep.md",), opened=("docs",),
+        ignored_files=("docs/other.md",), ignored_folders=("docs/sub",),
+    ),
+    "a-folder-brought-back-keeps-its-files-out-under-a-double-star": IgnoreCase(
+        ignore_files={".gitignore": "docs/**\n!docs/sub/\n"},
+        files=("docs/sub/a.md",), listed=(), opened=("docs", "sub"), ignored_files=("docs/sub/a.md",),
+    ),
+    "a-line-git-cant-read-is-left-out-and-the-rest-count": IgnoreCase(
+        ignore_files={".gitignore": "!\n# a comment\n\nb.md\n"},
+        files=("a.md", "b.md"), listed=("a.md",), opened=(), ignored_files=("b.md",),
+    ),
+    "a-reversed-character-range-is-left-out-and-the-rest-count": IgnoreCase(
+        ignore_files={"sub/.gitignore": "[z-a].md\nc.md\n"},
+        files=("a.md", "sub/b.md", "sub/c.md"), listed=("a.md", "sub/b.md"), opened=("sub",),
+        ignored_files=("sub/c.md",),
+    ),
+    "a-pattern-ending-in-a-double-star-and-a-slash-names-only-the-folders-below": IgnoreCase(
+        ignore_files={".gitignore": "a/**/  \n"},
+        files=("a/x.md", "a/b/y.md"), listed=("a/x.md",), opened=("a",), ignored_folders=("a/b",),
+    ),
+    "a-folder-brought-back-under-a-double-star-and-a-slash-keeps-its-folders-out": IgnoreCase(
+        ignore_files={".gitignore": "a/**/\n!a/b/\n"},
+        files=("a/x.md", "a/b/y.md", "a/b/c/z.md"), listed=("a/b/y.md", "a/x.md"), opened=("a", "b"),
+        ignored_folders=("a/b/c",),
+    ),
+    "every-folder-but-one-brought-back-and-the-folders-below-it": IgnoreCase(
+        ignore_files={".gitignore": "**/\n!a/\n"},
+        files=("e.md", "a/d.md", "a/b/c.md"), listed=("a/d.md", "e.md"), opened=("a",),
+        ignored_folders=("a/b",),
+    ),
+    "a-line-with-as-many-wildcards-as-the-walk-takes-counts": IgnoreCase(
+        ignore_files={".gitignore": "**/x/**/*.md\n"},
+        files=("a.md", "x/y/z.md"), listed=("a.md",), opened=("x", "y"), ignored_files=("x/y/z.md",),
+    ),
+}
+
+
+def _opened_folders(monkeypatch) -> list[str]:
+    """The name of each folder the walk opens from here on."""
+    opened: list[str] = []
+    open_pinned_child = library_folder.open_pinned_child
+
+    def opening(pinned, name, **options):
+        opened.append(name)
+        return open_pinned_child(pinned, name, **options)
+
+    monkeypatch.setattr(library_folder, "open_pinned_child", opening)
+    return opened
+
+
+@pytest.mark.parametrize("case", list(IGNORE_CASES.values()), ids=list(IGNORE_CASES))
+def test_the_walk_follows_the_folders_ignore_files_and_never_opens_a_folder_they_name(notes, monkeypatch, case):
+    """The ``.gitignore`` and ``.coworkignore`` files of the Library folder
+    and of each folder below it name files and folders by git's rules. A
+    file they name neither counts nor lists, and the walk never opens a
+    folder they name. Each case lists what ``git ls-files --others
+    --exclude-standard`` lists for the same tree, with a ``.coworkignore``
+    read as the end of the ``.gitignore`` beside it."""
+    for path in case.files:
+        _put(folder=notes, path=path, body=b"# Note\n")
+    for path, patterns in case.ignore_files.items():
+        _put(folder=notes, path=path, body=patterns.encode())
+    opened = _opened_folders(monkeypatch)
+
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    assert [file.path for file in walk.files] == sorted(case.listed)
+    assert walk.markdown_files == len(case.listed)
+    assert sorted(opened) == sorted(case.opened)
+    assert (sorted(walk.ignored_files), sorted(walk.ignored_folders)) == (
+        sorted(case.ignored_files), sorted(case.ignored_folders),
+    )
+
+
+def test_an_ignored_folder_counts_as_one_entry(notes, monkeypatch):
+    """The walk never enters an ignored folder, so its entries cost nothing
+    toward the entry limit, and a folder whose build tree would pass the
+    limit is under it once its ignore files name that tree."""
+    monkeypatch.setattr(library_folder, "LIBRARY_FOLDER_WALK_ENTRY_LIMIT", 10)
+    _put(folder=notes, path="a.md", body=b"# A\n")
+    for index in range(20):
+        _put(folder=notes, path=f"build/{index}.o", body=b"")
+    assert library_folder.walk_library_folder(folder=notes).over_limit == "entries"
+    _put(folder=notes, path=".coworkignore", body=b"build/\n")
+
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    # ``.coworkignore``, ``a.md`` and ``build``.
+    assert (walk.over_limit, walk.entries, [file.path for file in walk.files]) == (None, 3, ["a.md"])
+
+
+def test_a_save_the_ignore_files_bring_under_the_file_limit_is_saved(
+    folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    monkeypatch.setattr(library_folder, "LIBRARY_FOLDER_FILE_LIMIT", 2)
+    for name in ("a.md", "b.md", "evidence/c.md", "evidence/d.md"):
+        _put(folder=notes, path=name, body=f"# {name}\n".encode())
+
+    refused = _save(folder_api, project_id=factory_work_item_project, folder=notes)
+    _put(folder=notes, path=".coworkignore", body=b"evidence/\n")
+    saved = _save(folder_api, project_id=factory_work_item_project, folder=notes)
+
+    assert refused.json() == {"detail": {"error": "library_folder_too_large", "limit": 2}}
+    assert (saved.status_code, saved.json()["listed"], saved.json()["over_limit"]) == (200, 2, None)
+    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == ["a.md", "b.md"]
+
+
+@pytest.mark.parametrize("kind", [
+    pytest.param("link", id="a-link", marks=POSIX_ONLY),
+    pytest.param("folder", id="a-folder"),
+    pytest.param("oversized", id="one-byte-over-the-bound"),
+    pytest.param("unreadable", id="unreadable", marks=PERMISSION_BITS),
+])
+def test_an_ignore_file_the_walk_cant_take_counts_as_empty(notes, tmp_path, kind):
+    """An ignore file that is a link, not a regular file, larger than the
+    walk reads or one the sidecar may not read names nothing, so the walk
+    leaves nothing out for it. The link's target is never read."""
+    _put(folder=notes, path="a.md", body=b"# A\n")
+    patterns = b"a.md\n"
+    ignore = notes / ".gitignore"
+    if kind == "link":
+        ignore.symlink_to(_put(folder=tmp_path / "elsewhere", path="patterns", body=patterns))
+    elif kind == "folder":
+        _put(folder=ignore, path="a.md", body=patterns)
+    elif kind == "oversized":
+        ignore.write_bytes(patterns + b"#" * (library_folder._IGNORE_FILE_MAX_BYTES + 1 - len(patterns)))
+    else:
+        ignore.write_bytes(patterns)
+        ignore.chmod(0o000)
+
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    assert ([file.path for file in walk.files], walk.ignored_files) == (["a.md"], [])
+
+
+def test_an_ignore_file_at_the_bound_is_read(notes):
+    """A file of exactly ``_IGNORE_FILE_MAX_BYTES`` bytes is read whole, and
+    a UTF-8 byte order mark at its start is dropped, as git drops it."""
+    _put(folder=notes, path="a.md", body=b"# A\n")
+    patterns = b"\xef\xbb\xbfa.md\n"
+    (notes / ".gitignore").write_bytes(patterns + b"#" * (library_folder._IGNORE_FILE_MAX_BYTES - len(patterns)))
+
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    assert (walk.files, walk.ignored_files) == ([], ["a.md"])
+
+
+def test_a_line_with_more_wildcards_than_the_walk_takes_is_left_out_and_the_rest_count(notes):
+    """A line with more wildcards than ``_IGNORE_PATTERN_MAX_WILDCARDS``
+    names nothing, though git would read it, since its match of a long name
+    could take minutes. A ``**`` part counts as one wildcard, and every
+    other ``*`` counts as one each, so ``a**b`` holds two. The walk of a
+    name that would make such a line backtrack ends within seconds."""
+    long_name = f"{'a' * 60}.md"
+    for name in ("banana.md", "b.md", "cab.md", long_name):
+        _put(folder=notes, path=name, body=b"# Note\n")
+    _put(folder=notes, path=".gitignore", body="\n".join((
+        "*a*a*a*.md", "c**a**b.md", "*a" * 8 + "*b", "b.md",
+    )).encode())
+
+    started = time.monotonic()
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    assert time.monotonic() - started < 5
+    assert ([file.path for file in walk.files], walk.ignored_files) == (
+        [long_name, "banana.md", "cab.md"], ["b.md"],
+    )
+
+
+@pytest.mark.parametrize("code", [errno.EMFILE, errno.EIO])
+def test_an_ignore_file_the_sidecar_fails_to_read_keeps_its_folder_out(notes, monkeypatch, code):
+    """An ignore file whose read fails for a reason other than one that says
+    the file names nothing, such as EMFILE, never counts as empty: below the
+    Library folder its folder is left out and counted as one the walk
+    couldn't read, and in the Library folder itself the walk raises, so no
+    listing ever lists what the file names."""
+    _put(folder=notes, path="a.md", body=b"# A\n")
+    _put(folder=notes, path="sub/b.md", body=b"# B\n")
+    _put(folder=notes, path="sub/.coworkignore", body=b"b.md\n")
+    _put(folder=notes, path=".coworkignore", body=b"c.md\n")
+    dir_open = library_folder.dir_open
+    failing = {"everywhere": False}
+
+    def failing_open(pinned, name, flags, *options):
+        if name in library_folder.IGNORE_FILE_NAMES and (failing["everywhere"] or pinned.path.name == "sub"):
+            raise OSError(code, os.strerror(code))
+        return dir_open(pinned, name, flags, *options)
+
+    monkeypatch.setattr(library_folder, "dir_open", failing_open)
+
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    assert ([file.path for file in walk.files], walk.ignored_files, walk.unread_folders) == (["a.md"], [], 1)
+    failing["everywhere"] = True
+    with pytest.raises(OSError) as raised:
+        library_folder.walk_library_folder(folder=notes)
+    assert raised.value.errno == code
+
+
+@POSIX_ONLY
+def test_an_ignore_file_swapped_for_a_folder_after_its_lstat_counts_as_empty(notes, monkeypatch):
+    """The read checks what it opened again, so an ignore file swapped for a
+    folder between the lstat and the open names nothing."""
+    _put(folder=notes, path="a.md", body=b"# A\n")
+    _put(folder=notes, path=".gitignore/a.md", body=b"a.md\n")
+    regular = os.lstat(notes / "a.md")
+    dir_lstat = library_folder.dir_lstat
+
+    def lstat_before_the_swap(pinned, name):
+        return regular if name == ".gitignore" else dir_lstat(pinned, name)
+
+    monkeypatch.setattr(library_folder, "dir_lstat", lstat_before_the_swap)
+
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    assert ([file.path for file in walk.files], walk.ignored_files, walk.unread_folders) == (["a.md"], [], 0)
+
+
+@POSIX_ONLY
+def test_the_ignore_files_hold_where_a_folder_has_no_descriptor_as_on_windows(notes, tmp_path, monkeypatch):
+    """On Windows a pinned folder has no descriptor and each read joins the
+    name onto its path, where an open follows a link, since Windows has no
+    ``O_NOFOLLOW``. The ignore files still count there, an ignored folder is
+    still never opened, and a link in an ignore file's place still counts as
+    empty."""
+    monkeypatch.setattr(library_folder, "O_NOFOLLOW", 0)
+    for path in ("keep.md", "evidence/e.md", "sub/x.md", "sub/y.md"):
+        _put(folder=notes, path=path, body=b"# Note\n")
+    _put(folder=notes, path=".coworkignore", body=b"evidence/\n")
+    (notes / "sub" / ".gitignore").symlink_to(_put(folder=tmp_path / "elsewhere", path="patterns", body=b"*.md\n"))
+    opened = _opened_folders(monkeypatch)
+
+    @contextmanager
+    def pinned_by_path(*, folder, create):
+        yield paths.PinnedDir(None, folder.path())
+
+    monkeypatch.setattr(library_folder, "_page_folder", pinned_by_path)
+
+    walk = library_folder.walk_library_folder(folder=notes)
+
+    assert [file.path for file in walk.files] == ["keep.md", "sub/x.md", "sub/y.md"]
+    assert (sorted(opened), walk.ignored_folders) == (["sub"], ["evidence"])
+
+
+# --- Listed pages whose files the ignore files name --------------------------
+
+
+def _listed_page(*, db_uri: str, project_id: str, path: str) -> LibraryPageRow:
+    return _pages(db_uri=db_uri, project_id=project_id)[path]
+
+
+def _watched_page_ids(*, db_uri: str) -> set[str]:
+    return {page.page_id for page in library.page_watch_targets(db_uri=db_uri).pages.values()}
+
+
+def test_a_listed_page_whose_file_the_ignore_files_now_name_goes_and_its_file_stays(
+    folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    """A listed page with nothing of Cowork's own goes once the folder's
+    ignore files name its file or a folder above it. Its file stays byte
+    for byte, the watcher's targets are refreshed without it, and the file
+    lists again as a new page once it stops being ignored."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    evidence = _put(folder=notes, path="projects/p/analysis/r1/e.md", body=b"# Evidence\n\nRaw output.\n")
+    named = _put(folder=notes, path="scratch.md", body=b"# Scratch\n")
+    _put(folder=notes, path="projects/p/analysis/top.md", body=b"# Top\n")
+    assert _save(folder_api, project_id=project, folder=notes).json()["listed"] == 3
+    before = {file: _identity(file=file) for file in (evidence, named)}
+    gone = {_listed_page(db_uri=db_uri, project_id=project, path=path).page_id
+            for path in ("projects/p/analysis/r1/e.md", "scratch.md")}
+    assert gone <= _watched_page_ids(db_uri=db_uri)
+    refreshed = []
+    refresh = library_folder.refresh_watch_targets
+
+    def recorded_refresh(**options):
+        refreshed.append(options)
+        refresh(**options)
+
+    monkeypatch.setattr(library_folder, "refresh_watch_targets", recorded_refresh)
+    _put(folder=notes, path=".coworkignore", body=b"**/analysis/*/\n/scratch.md\n")
+
+    look = _look(folder_api, project_id=project)
+
+    assert (look.status_code, look.json()["listed"]) == (200, 0)
+    assert sorted(_pages(db_uri=db_uri, project_id=project)) == ["projects/p/analysis/top.md"]
+    assert {file: _identity(file=file) for file in (evidence, named)} == before
+    assert factory_home.rows(sql="SELECT path FROM library_unlisted_files") == []
+    assert factory_home.rows(
+        sql=f"SELECT COUNT(*) FROM page_versions WHERE page_id IN ({', '.join('?' * len(gone))})",
+        parameters=tuple(gone),
+    ) == [(0,)]
+    assert refreshed == [{"db_uri": db_uri}]
+    assert not gone & _watched_page_ids(db_uri=db_uri)
+
+    (notes / ".coworkignore").unlink()
+    again = _look(folder_api, project_id=project)
+
+    assert again.json()["listed"] == 2
+    pages = _pages(db_uri=db_uri, project_id=project)
+    assert sorted(pages) == ["projects/p/analysis/r1/e.md", "projects/p/analysis/top.md", "scratch.md"]
+    assert not gone & {page.page_id for page in pages.values()}
+
+
+def _user_save(*, db_uri: str, page: LibraryPageRow) -> None:
+    _save_page(db_uri=db_uri, page_id=page.page_id, body=b"# Evidence\n\nThe person's own words.\n")
+
+
+def _agent_write(*, db_uri: str, page: LibraryPageRow) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        row = session.get(LibraryPageRow, page.page_id)
+        library._save_version(
+            session=session, page=row, body=b"# Evidence\n\nAn agent's words.\n",
+            actor=PageActor(kind="session", id="start-12"), base_version=row.head_version, at=datetime.now(UTC),
+        )
+
+
+def _tray_note(*, db_uri: str, page: LibraryPageRow, note: str | None = "Why only on Mondays?") -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        session.add(LibraryTrayNoteRow(
+            note_id=str(uuid4()), owner_user_id=OWNER, project_id=page.project_id, page_id=page.page_id,
+            request_id=str(uuid4()), anchor={"page_id": page.page_id, "version": 1, "quote": "Raw output."},
+            note=note, created_at=datetime.now(UTC),
+        ))
+
+
+def _send(*, db_uri: str, page: LibraryPageRow) -> None:
+    at = datetime.now(UTC)
+    with write_transaction(db_uri=db_uri) as session:
+        session.add(LibraryTraySendRow(
+            send_id=str(uuid4()), owner_user_id=OWNER, project_id=page.project_id, page_id=page.page_id,
+            session_id="start-12", agent_name="start-12", harness="claude_code", state="delivered", inline=False,
+            note_count=1, parts=[], spans=[], created_at=at, updated_at=at,
+        ))
+
+
+def _comment(*, db_uri: str, page: LibraryPageRow) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        session.add(LibraryThreadRow(
+            thread_id=str(uuid4()), page_id=page.page_id, owner_user_id=OWNER,
+            anchor={"page_id": page.page_id, "version": 1, "quote": "Raw output."}, state="open", revision=1,
+            created_at=datetime.now(UTC), comment="Check this run again.",
+        ))
+
+
+def _open_ask(*, db_uri: str, page: LibraryPageRow) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        session.add(AskRow(
+            ask_id=str(uuid4()), user_id=OWNER, project_id=page.project_id, source="sidecar", kind="question",
+            summary="Which run?", questions=[], parts=[], secret=False, rules=[], messages_unchecked=False,
+            changes=[], files=[], answerable_in=["inbox"], state="open", opened_at=datetime.now(UTC),
+            page_id=page.page_id,
+        ))
+
+
+def _archive(*, db_uri: str, page: LibraryPageRow) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        row = session.get(LibraryPageRow, page.page_id)
+        row.trashed_at = datetime.now(UTC)
+        session.add(row)
+
+
+def _ask_to_update(*, db_uri: str, page: LibraryPageRow) -> None:
+    """An open Start whose agent may update the page. Only an analysis page
+    takes one, but the listing keeps a page with one whatever its kind."""
+    with write_transaction(db_uri=db_uri) as session:
+        session.add(AskRow(
+            ask_id=str(uuid4()), user_id=OWNER, project_id=page.project_id, source="sidecar", kind="question",
+            summary="Update the run", questions=[], parts=[], secret=False, rules=[], messages_unchecked=False,
+            changes=[], files=[], answerable_in=["inbox"], state="open", opened_at=datetime.now(UTC),
+            update_page_id=page.page_id,
+        ))
+
+
+def _page_fields(**fields):
+    """Set each of ``fields`` on the page's row, as the write that owns it does."""
+
+    def set_fields(*, db_uri: str, page: LibraryPageRow) -> None:
+        with write_transaction(db_uri=db_uri) as session:
+            row = session.get(LibraryPageRow, page.page_id)
+            for name, value in fields.items():
+                setattr(row, name, value)
+            session.add(row)
+
+    return set_fields
+
+
+@pytest.mark.parametrize("history", [
+    pytest.param(_user_save, id="a-save-by-the-person"),
+    pytest.param(_agent_write, id="an-agents-write"),
+    pytest.param(_tray_note, id="a-tray-note"),
+    pytest.param(lambda **page: _tray_note(**page, note=None), id="a-highlight"),
+    pytest.param(_send, id="a-send"),
+    pytest.param(_comment, id="a-comment"),
+    pytest.param(_open_ask, id="an-open-ask"),
+    pytest.param(_ask_to_update, id="an-open-ask-to-update-it"),
+    pytest.param(_page_fields(open_asks=1), id="an-open-ask-count"),
+    pytest.param(_page_fields(writer_session_id="start-12"), id="a-writer"),
+    pytest.param(_page_fields(work_item_id=str(uuid4())), id="a-work-item"),
+    pytest.param(_page_fields(remind_later={"until": "2026-12-20T09:00:00+00:00"}), id="a-reminder"),
+    pytest.param(_page_fields(docs_artifact_id="docs-1"), id="a-docs-copy"),
+    pytest.param(_page_fields(set_aside_root="/nowhere", set_aside_path=".x.md"), id="a-set-aside-file"),
+    pytest.param(_archive, id="archived"),
+])
+def test_a_listed_page_with_something_of_cowork_on_it_stays_when_its_file_is_ignored(
+    folder_api, factory_home, factory_work_item_project, notes, caplog, history,
+):
+    """Only a page that holds nothing of Cowork's own goes. One the person
+    or an agent saved, one with a note, a highlight, a send, a comment, an
+    open ask of its own or one to update it, a writer, a work item, a
+    reminder, a Docs copy or a set-aside file, and one in the Trash, which
+    waits for the person's Restore or Delete for good, stays as it was. The
+    listing never tries to delete it, so it stays by that check and not by a
+    delete that failed."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _put(folder=notes, path="analysis/r1/e.md", body=b"# Evidence\n\nRaw output.\n")
+    assert _save(folder_api, project_id=project, folder=notes).json()["listed"] == 1
+    page = _listed_page(db_uri=db_uri, project_id=project, path="analysis/r1/e.md")
+    history(db_uri=db_uri, page=page)
+    _put(folder=notes, path=".coworkignore", body=b"analysis/\n")
+
+    with caplog.at_level(logging.WARNING, logger=library_folder.__name__):
+        assert _look(folder_api, project_id=project).status_code == 200
+
+    assert _row(db_uri=db_uri, page_id=page.page_id) is not None
+    assert [record for record in caplog.records
+            if getattr(record, "event", None) == "factory_library_folder_ignored_page_kept"] == []
+
+
+def test_the_plan_offers_no_project_note_the_ignore_files_name(
+    folder_api, factory_work_item_project, notes,
+):
+    """A top-level state.md that the folder's ignore files name is neither
+    walked nor offered for hand-over; the README beside it still is."""
+    _put(folder=notes, path="README.md", body=b"# Notes\n")
+    _put(folder=notes, path="state.md", body=b"# State\n")
+    _put(folder=notes, path=".gitignore", body=b"/state.md\n")
+
+    offers = _plan(folder_api, project_id=factory_work_item_project, folder=notes).json()["project_page_files"]
+
+    assert [offer["path"] for offer in offers] == ["README.md"]
+
+
+def test_a_project_note_stays_when_its_file_is_ignored(folder_api, factory_home, factory_work_item_project, notes):
+    """A top-level README.md the Save hands over is the project's README,
+    which stays whatever the ignore files name; a ``source`` page beside it
+    goes. The README's versions are rewritten as an outside writer's, so
+    only its kind keeps it, not the hand-over's version by the user."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _put(folder=notes, path="README.md", body=b"# Notes\n")
+    _put(folder=notes, path="draft.md", body=b"# Draft\n")
+    offers = _plan(folder_api, project_id=project, folder=notes).json()["project_page_files"]
+    assert [offer["path"] for offer in offers] == ["README.md"]
+    assert _save_handing_over(folder_api, project_id=project, folder=notes, offers=offers).status_code == 200
+    listed = _pages(db_uri=db_uri, project_id=project)
+    assert {path: page.kind for path, page in listed.items()} == {"README.md": "readme", "draft.md": "source"}
+    with write_transaction(db_uri=db_uri) as session:
+        for version in session.exec(select(PageVersionRow).where(PageVersionRow.page_id == listed["README.md"].page_id)):
+            version.actor = PageActor(kind="external", id=None).model_dump()
+            session.add(version)
+    _put(folder=notes, path=".coworkignore", body=b"*.md\n")
+
+    assert _look(folder_api, project_id=project).status_code == 200
+
+    pages = _pages(db_uri=db_uri, project_id=project)
+    assert {path: page.kind for path, page in pages.items()} == {"README.md": "readme"}
+
+
+def test_a_page_a_save_found_at_its_own_path_stays_when_its_file_is_ignored(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """A page Cowork made whose file the Save found in place has the
+    person's file, but its path names its own page id, so no listing made
+    it, and it stays, even when each of its versions is an outside
+    writer's."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    page_id = _store_page(db_uri=db_uri, project_id=project, kind="source", body=b"# Mine\n")
+    path = _row(db_uri=db_uri, page_id=page_id).path
+    _put(folder=notes, path=path, body=b"# Mine\n")
+    assert _save(folder_api, project_id=project, folder=notes).status_code == 200
+    with write_transaction(db_uri=db_uri) as session:
+        for version in session.exec(select(PageVersionRow).where(PageVersionRow.page_id == page_id)):
+            version.actor = PageActor(kind="external", id=None).model_dump()
+            session.add(version)
+    _put(folder=notes, path=".coworkignore", body=b"*.md\n")
+
+    assert _look(folder_api, project_id=project).status_code == 200
+
+    assert (_row(db_uri=db_uri, page_id=page_id).file_origin, (notes / path).read_bytes()) == ("folder", b"# Mine\n")
+
+
+def _two_ignored_listed_pages(*, client: TestClient, db_uri: str, project_id: str, notes: Path) -> set[str]:
+    """Save the folder with two evidence files listed as pages, then name
+    their folder in its ``.coworkignore``, and answer the two pages' ids."""
+    for path in ("analysis/r1/a.md", "analysis/r1/b.md"):
+        _put(folder=notes, path=path, body=b"# Evidence\n\nRaw output.\n")
+    assert _save(client, project_id=project_id, folder=notes).json()["listed"] == 2
+    _put(folder=notes, path=".coworkignore", body=b"analysis/\n")
+    return {page.page_id for page in _pages(db_uri=db_uri, project_id=project_id).values()}
+
+
+def _list(*, db_uri: str, project_id: str, **options) -> None:
+    library_folder.list_library_folder(db_uri=db_uri, project_id=UUID(project_id), owner_user_id=OWNER, **options)
+
+
+def test_an_ignored_path_matches_a_page_by_its_key_under_the_folders_rule(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """The walk records an ignored path in the spelling it has on disk, and
+    it matches a page's ``path_key`` once keyed under the folder's rule, so
+    on a volume that folds case a page goes whatever case the name has."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _put(folder=notes, path="analysis/r1/e.md", body=b"# Evidence\n")
+    _put(folder=notes, path="notes/f.md", body=b"# F\n")
+    assert _save(folder_api, project_id=project, folder=notes).json()["listed"] == 2
+    walk = library_folder.FolderWalk(ignored_files=["NOTES/F.MD"], ignored_folders=["ANALYSIS"])
+
+    def ignored(*, names: NameFolding) -> list[str]:
+        return library_folder._ignored_page_ids(db_uri=db_uri, project_id=UUID(project), walk=walk, names=names)
+
+    pages = _pages(db_uri=db_uri, project_id=project)
+    assert sorted(ignored(names=NameFolding(case=True))) == sorted(page.page_id for page in pages.values())
+    assert ignored(names=NameFolding(case=False)) == []
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_a_listing_whose_walk_a_stop_ended_removes_no_page(
+    folder_api, factory_home, factory_work_item_project, notes, stopped,
+):
+    """A walk a stop ended may have missed a ``!`` pattern deeper down, so
+    its listing removes nothing; the same walk run to its end removes the
+    page."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    ids = _two_ignored_listed_pages(client=folder_api, db_uri=db_uri, project_id=project, notes=notes)
+
+    _list(db_uri=db_uri, project_id=project,
+          walk=library_folder.FolderWalk(ignored_folders=["analysis"], stopped=stopped))
+
+    left = {page.page_id for page in _pages(db_uri=db_uri, project_id=project).values()}
+    assert left == (ids if stopped else set())
+
+
+@pytest.mark.parametrize("limit", ["markdown_files", "entries"])
+def test_a_listing_whose_walk_is_over_a_limit_still_removes_the_ignored_page(
+    folder_api, factory_home, factory_work_item_project, notes, limit,
+):
+    """A walk over a limit still recorded every ignored path it passed, so
+    its listing removes the ignored listed-only pages as a full walk would."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _two_ignored_listed_pages(client=folder_api, db_uri=db_uri, project_id=project, notes=notes)
+    counts = {"markdown_files": library_folder.LIBRARY_FOLDER_FILE_LIMIT + 1} if limit == "markdown_files" else {
+        "entries": library_folder.LIBRARY_FOLDER_WALK_ENTRY_LIMIT + 1}
+    walk = library_folder.FolderWalk(ignored_folders=["analysis"], **counts)
+    assert walk.over_limit == ("markdown_files" if limit == "markdown_files" else "entries")
+
+    _list(db_uri=db_uri, project_id=project, walk=walk)
+
+    assert _pages(db_uri=db_uri, project_id=project) == {}
+
+
+def test_the_start_listing_removes_an_ignored_listed_page_and_its_file_stays(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """The sidecar's start listing removes an ignored listed-only page as
+    Look for new files does, and leaves its file byte for byte."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _two_ignored_listed_pages(client=folder_api, db_uri=db_uri, project_id=project, notes=notes)
+    files = [notes / "analysis/r1/a.md", notes / "analysis/r1/b.md"]
+    before = {file: _identity(file=file) for file in files}
+
+    library_folder.list_library_folders_at_start(db_uri=db_uri)
+
+    assert _pages(db_uri=db_uri, project_id=project) == {}
+    assert {file: _identity(file=file) for file in files} == before
+
+
+def test_a_stop_ends_the_removals_before_their_next_batch(
+    folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
+):
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    ids = _two_ignored_listed_pages(client=folder_api, db_uri=db_uri, project_id=project, notes=notes)
+    monkeypatch.setattr(library_folder, "LISTING_BATCH_PAGES", 1)
+    stop = threading.Event()
+    delete_page = library_purge.delete_page
+
+    def delete_then_stop(**options):
+        delete_page(**options)
+        stop.set()
+
+    monkeypatch.setattr(library_purge, "delete_page", delete_then_stop)
+
+    _list(db_uri=db_uri, project_id=project, stop=stop)
+
+    left = {page.page_id for page in _pages(db_uri=db_uri, project_id=project).values()}
+    assert len(left) == 1 and left < ids
+
+
+def test_a_folder_saved_again_since_the_walk_keeps_every_page(
+    folder_api, factory_home, factory_work_item_project, notes, tmp_path, monkeypatch,
+):
+    """The removals read the folder's row again in their write, and a
+    folder row that names another folder since the walk removes nothing,
+    since its ignore files may name other paths."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    ids = _two_ignored_listed_pages(client=folder_api, db_uri=db_uri, project_id=project, notes=notes)
+    ignored_page_ids = library_folder._ignored_page_ids
+
+    def saved_again_after_the_read(**options):
+        found = ignored_page_ids(**options)
+        with write_transaction(db_uri=db_uri) as session:
+            row = session.get(FactoryProjectLibraryFolder, UUID(project))
+            row.folder = str(tmp_path / "elsewhere")
+            session.add(row)
+        return found
+
+    monkeypatch.setattr(library_folder, "_ignored_page_ids", saved_again_after_the_read)
+
+    _list(db_uri=db_uri, project_id=project)
+
+    assert {page.page_id for page in _pages(db_uri=db_uri, project_id=project).values()} == ids
+
+
+def test_a_page_whose_removal_fails_stays_whole_and_the_others_go(
+    folder_api, factory_home, factory_work_item_project, notes, monkeypatch, caplog,
+):
+    """A delete that fails part way is undone to its savepoint, so its page
+    keeps its row and its versions, the failure is logged, and the next
+    page still goes."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _two_ignored_listed_pages(client=folder_api, db_uri=db_uri, project_id=project, notes=notes)
+    delete_page = library_purge.delete_page
+    failed: list[str] = []
+
+    def delete_then_fail_once(*, session, page, **options):
+        delete_page(session=session, page=page, **options)
+        if not failed:
+            failed.append(page.page_id)
+            raise OSError(errno.EIO, "the disk failed")
+
+    monkeypatch.setattr(library_purge, "delete_page", delete_then_fail_once)
+
+    with caplog.at_level(logging.WARNING, logger=library_folder.__name__):
+        _list(db_uri=db_uri, project_id=project)
+
+    assert [page.page_id for page in _pages(db_uri=db_uri, project_id=project).values()] == failed
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions WHERE page_id = ?", parameters=tuple(failed)) == [
+        (1,),
+    ]
+    assert [(record.page_id, record.error_class) for record in caplog.records
+            if getattr(record, "event", None) == "factory_library_folder_ignored_page_kept"] == [(failed[0], "OSError")]
 
 
 # --- Concurrency and timing --------------------------------------------------
