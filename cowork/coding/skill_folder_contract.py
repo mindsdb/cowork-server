@@ -14,6 +14,9 @@ class SkillFolderRefusal(StrEnum):
 
     #: No source has that id.
     SOURCE_NOT_FOUND = "skill_source_not_found"
+    #: The source's clone in Cowork's store is gone, so Cowork can't list the source's team skills until the person
+    #: reconnects the source in Project settings.
+    SOURCE_UNAVAILABLE = "skill_source_unavailable"
     #: No library item has that id, or the item isn't a team skill.
     ITEM_NOT_FOUND = "skill_item_not_found"
     #: The source is a Git URL source, so there is no folder on this computer to read or edit.
@@ -35,6 +38,7 @@ class SkillFolderRefusal(StrEnum):
 #: The HTTP status each refusal answers with.
 SKILL_FOLDER_REFUSAL_STATUS: dict[SkillFolderRefusal, int] = {
     SkillFolderRefusal.SOURCE_NOT_FOUND: 404,
+    SkillFolderRefusal.SOURCE_UNAVAILABLE: 409,
     SkillFolderRefusal.ITEM_NOT_FOUND: 404,
     SkillFolderRefusal.SOURCE_NOT_FOLDER: 409,
     SkillFolderRefusal.FOLDER_UNAVAILABLE: 409,
@@ -47,6 +51,9 @@ SKILL_FOLDER_REFUSAL_STATUS: dict[SkillFolderRefusal, int] = {
 #: What each refusal says, in the detail of its answer.
 SKILL_FOLDER_REFUSAL_MESSAGE: dict[SkillFolderRefusal, str] = {
     SkillFolderRefusal.SOURCE_NOT_FOUND: "That skill source isn't in the Skills Library.",
+    SkillFolderRefusal.SOURCE_UNAVAILABLE: (
+        "Cowork can't read this skill source's copy. Reconnect the source in Project settings."
+    ),
     SkillFolderRefusal.ITEM_NOT_FOUND: "That team skill isn't in the Skills Library.",
     SkillFolderRefusal.SOURCE_NOT_FOLDER: "This skill source is a Git URL, so it has no folder on this computer to edit.",
     SkillFolderRefusal.FOLDER_UNAVAILABLE: (

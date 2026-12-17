@@ -79,6 +79,15 @@ def _check_parts(*, parts: tuple[str, ...], host_root: bool) -> tuple[str, ...]:
     return tuple(named)
 
 
+def valid_parts(*, parts: tuple[str, ...]) -> bool:
+    """Whether ``named_folder`` and ``open_named_file`` take each of ``parts`` as one name (``_check_parts``)."""
+    try:
+        _check_parts(parts=parts, host_root=False)
+    except ValueError:
+        return False
+    return True
+
+
 def memory_tier_folder(*, directory: Path, project_key: str) -> AbstractContextManager[PinnedDir]:
     root = directory.parent.parent if is_project_key(key=project_key) else directory
     if project_key == MANAGED_PROJECT_KEY:

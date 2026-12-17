@@ -21,10 +21,10 @@ from fastapi.testclient import TestClient
 from cowork import app_secret
 from cowork.api.v1.endpoints import coding
 from cowork.api.v1.router import api_router
+from cowork.coding import skill_folder
 from cowork.coding.contracts import SessionCreateRequest, SessionStatus
 from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder
 from cowork.coding.service import CodingService
-from cowork.coding import skill_folder
 from cowork.coding.skill_folder import UNCOMMITTED_MAX, TeamSkillFolders
 from cowork.coding.skill_folder_contract import (
     SKILL_FOLDER_REFUSAL_STATUS,
@@ -462,6 +462,19 @@ def test_a_folder_that_is_gone(api, team: Team) -> None:
     assert not team.repo.exists()
 
 
+def test_a_folder_source_whose_clone_is_gone(api, team: Team) -> None:
+    """The folder is still there, but Cowork's clone, where the source's team skills are found, went: the person
+    reconnects the source in Project settings."""
+    body = write_body(team)
+    before = team.skill_file().read_bytes()
+    shutil.rmtree(team.clone())
+
+    refused(api.get(STATUS.format(source_id=team.source_id)), SkillFolderRefusal.SOURCE_UNAVAILABLE)
+    refused(api.get(FOLDER, params={"itemId": team.item_id}), SkillFolderRefusal.SOURCE_UNAVAILABLE)
+    refused(api.put(FOLDER, json=body, headers=WINDOW), SkillFolderRefusal.SOURCE_UNAVAILABLE)
+    assert team.skill_file().read_bytes() == before
+
+
 def test_a_folder_that_is_no_longer_a_git_working_tree(api, team: Team) -> None:
     shutil.rmtree(team.repo / ".git")
     refused(api.get(STATUS.format(source_id=team.source_id)), SkillFolderRefusal.FOLDER_UNAVAILABLE)
@@ -514,6 +527,32 @@ def test_a_path_the_read_does_not_list(api, team: Team, path: str) -> None:
 
     assert tree_bytes(team.repo) == before
     assert (team.repo / ".git" / "config").read_bytes() == config
+
+
+#: A folder name macOS and Linux allow and ``named_folder`` refuses.
+UNNAMED_FOLDER = "team\\odd"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no file name with a backslash")
+def test_a_team_skill_under_a_folder_name_the_walk_refuses(api, team: Team) -> None:
+    """The Skills Library lists the skill as not actionable, and the folder routes refuse it as a file they don't
+    list, never as a 400 with no code."""
+    folder = team.repo / UNNAMED_FOLDER / "fix"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("---\nname: fix\ndescription: Fix it.\n---\nFix it.\n", encoding="utf-8")
+    git(team.repo, "add", ".")
+    git(team.repo, "commit", "-m", "fix")
+    team.service.skill_library.refresh(team.source_id)
+    team.service.skill_library.apply_update(team.source_id)
+    item_id = f"{team.source_id}:{UNNAMED_FOLDER}/fix/SKILL.md"
+    before = (folder / "SKILL.md").read_bytes()
+
+    actionable = {item.id: item.actionable for item in team.service.skill_library.list().items}
+    assert (actionable[item_id], actionable[team.item_id]) == (False, True)
+    refused(api.get(FOLDER, params={"itemId": item_id}), SkillFolderRefusal.FILE_NOT_LISTED)
+    body = {**write_body(team, base=sha(before)), "item_id": item_id}
+    refused(api.put(FOLDER, json=body, headers=WINDOW), SkillFolderRefusal.FILE_NOT_LISTED)
+    assert (folder / "SKILL.md").read_bytes() == before
 
 
 def test_a_skill_folder_swapped_for_a_link(api, team: Team, tmp_path: Path) -> None:
@@ -597,6 +636,7 @@ def test_each_refusal_has_its_status() -> None:
     assert set(SKILL_FOLDER_REFUSAL_STATUS) == set(SkillFolderRefusal)
     assert {refusal: SkillFolderRefused(refusal).status for refusal in SkillFolderRefusal} == {
         SkillFolderRefusal.SOURCE_NOT_FOUND: 404,
+        SkillFolderRefusal.SOURCE_UNAVAILABLE: 409,
         SkillFolderRefusal.ITEM_NOT_FOUND: 404,
         SkillFolderRefusal.SOURCE_NOT_FOLDER: 409,
         SkillFolderRefusal.FOLDER_UNAVAILABLE: 409,
@@ -606,7 +646,7 @@ def test_each_refusal_has_its_status() -> None:
         SkillFolderRefusal.FILE_UNWRITABLE: 409,
     }
     assert [refusal.value for refusal in SkillFolderRefusal] == [
-        "skill_source_not_found", "skill_item_not_found", "skill_source_not_folder", "skill_folder_unavailable",
+        "skill_source_not_found", "skill_source_unavailable", "skill_item_not_found", "skill_source_not_folder", "skill_folder_unavailable",
         "skill_file_not_listed", "skill_file_changed", "skill_file_invalid", "skill_file_unwritable",
     ]
 

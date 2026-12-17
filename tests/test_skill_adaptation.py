@@ -21,7 +21,6 @@ import yaml
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-import cowork.services.skill_adaptation as skill_adaptation
 import cowork.services.skills as skills_mod
 from cowork import app_secret
 from cowork.coding.contracts import ResolvedSkill
@@ -39,6 +38,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.db.session import get_open_session
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.schemas.skills import SkillUpdateRequest
+from cowork.services import skill_adaptation
 from cowork.services.skills import SkillStoreFolders
 from cowork.factory.contract import PLUGIN_SKILL_FILES_MAX
 from cowork.services.skill_adaptation import (
@@ -1831,6 +1831,79 @@ def test_a_full_copy_takes_every_file_binary_ones_and_the_executable_bit(api, pa
     assert not (copy / "logo.png").stat().st_mode & 0o111
 
 
+def test_a_full_copy_over_a_factory_built_in_keeps_none_of_the_built_ins_other_files(
+    api, package, team, monkeypatch,
+):
+    """Files that sit in the store's folder for the built-in once its SKILL.md is the person's, as a file that lands
+    there during the adapt does, go: the folder holds exactly the copy's files and the store's usage counters."""
+    service = seeded()
+    folder = service.root / SLUG
+    (folder / "stats.json").write_text('{"uses": 3}\n', encoding="utf-8")
+    write_with_starting_text = skill_adaptation._write_with_starting_text
+
+    def landing(**kwargs):
+        write_with_starting_text(**kwargs)
+        (folder / "notes.md").write_text("The built-in's notes.\n", encoding="utf-8")
+        (folder / "references").mkdir()
+        (folder / "references" / "old.md").write_text("An old reference.\n", encoding="utf-8")
+
+    monkeypatch.setattr(skill_adaptation, "_write_with_starting_text", landing)
+    answer = adapt_team(api, SLUG, item=team.item(SLUG), form="copy", body="Mine.")
+
+    assert answer.status_code == 200, answer.text
+    assert sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file()) == [
+        "SKILL.md", "references/ticket.md", "stats.json",
+    ]
+    assert (folder / "stats.json").read_text(encoding="utf-8") == '{"uses": 3}\n'
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no file name with a backslash")
+@pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
+def test_a_team_skill_under_a_folder_name_the_walk_refuses_is_not_found(api, package, team, form):
+    """A folder name macOS and Linux allow and the no-follow walk (named_folder) refuses: both forms answer as no
+    such team skill, never a 500, and the store keeps the built-in."""
+    folder = team.repo / "team\\odd" / SLUG
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        f'---\nname: {SLUG}\ndescription: Odd.\nmetadata:\n  cowork.builtin: "{SLUG}"\n---\nOdd.\n', encoding="utf-8",
+    )
+    git(team.repo, "add", ".")
+    git(team.repo, "commit", "-m", "odd")
+    team.library.refresh(team.source_id)
+    team.library.apply_update(team.source_id)
+    service = seeded()
+    before = tree(service.root)
+
+    answer = adapt_team(api, SLUG, item=f"{team.source_id}:team\\odd/{SLUG}/SKILL.md", form=form.value, body=team_body(form))
+
+    assert (answer.status_code, answer.headers[CODE]) == (404, "team_skill_not_found")
+    assert tree(service.root) == before
+
+
+@pytest.mark.parametrize("kind", ["git", "folder"])
+def test_a_team_skill_at_the_repositorys_top_level_is_actionable_only_in_a_folder_source(
+    api, package, tmp_path, kind,
+):
+    """A Git URL source's skill at the top level has no folder to name the copy, so Adapt answers not found and the
+    Skills Library lists it as not actionable. A folder source's top-level skill stays editable."""
+    team = connect_team(tmp_path, kind=kind)
+    (team.repo / "SKILL.md").write_text("---\nname: top\ndescription: Top.\n---\nTop.\n", encoding="utf-8")
+    git(team.repo, "add", ".")
+    git(team.repo, "commit", "-m", "top")
+    team.library.refresh(team.source_id)
+    team.library.apply_update(team.source_id)
+    items = {item.id: item for item in team.library.list().items}
+    top = items[f"{team.source_id}:SKILL.md"]
+
+    assert (top.actionable, items[team.item(LINT)].actionable) == (kind == "folder", True)
+    if kind == "git":
+        service = seeded()
+        before = tree(service.root)
+        answer = adapt_team(api, top.name, item=top.id, form="copy", body="Mine.")
+        assert (answer.status_code, answer.headers[CODE]) == (404, "team_skill_not_found")
+        assert tree(service.root) == before
+
+
 def test_a_lowercase_skill_md_adapts_as_discovery_finds_it(api, package, team):
     folder = team.repo / "skills" / "lower"
     folder.mkdir()
@@ -1999,7 +2072,7 @@ def test_a_code_task_leaves_the_stores_usage_counters_out_of_the_persons_copy(ap
     stay the same however often the person uses the skill."""
     service = seeded()
     assert adapt_team(api, LINT, item=team.item(LINT), form="copy", body="My own lint.").status_code == 200
-    item, folder = code_task_skill(team, session_id="unused")
+    item, _ = code_task_skill(team, session_id="unused")
     (service.root / LINT / "stats.json").write_text('{"uses": 3}\n', encoding="utf-8")
 
     used, used_folder = code_task_skill(team, session_id="used")

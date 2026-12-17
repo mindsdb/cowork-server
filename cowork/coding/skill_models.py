@@ -46,6 +46,11 @@ class SkillLibraryItem(BaseModel):
     enabled: bool = True
     enabled_project_ids: list[str] = Field(default_factory=list)
     supersedes: list[SkillLibraryItem] = Field(default_factory=list)
+    #: Whether the Skills page can edit a team skill in a folder source's folder or adapt it from a Git URL source.
+    #: False when a folder on the item's path has a name Cowork's no-follow folder walk refuses, such as one with a
+    #: backslash on macOS or Linux, and for a Git URL source's skill at the repository's top level, which Adapt
+    #: doesn't take. That row offers neither Edit nor Adapt.
+    actionable: bool = True
 
 
 class SkillLibrarySource(BaseModel):

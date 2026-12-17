@@ -85,9 +85,10 @@ class TeamSkillFolders:
         source = self._folder_source(source_id, missing=SkillFolderRefusal.SOURCE_NOT_FOUND)
         tree = self._checked_tree(source)
         branch = self._branch(tree)
-        _, cache = self.library.cache_for(source.id)
         folders = sorted({
-            PurePosixPath(spec.path).parent.as_posix() for spec in discover_guidance_items(cache) if spec.kind == "skill"
+            PurePosixPath(spec.path).parent.as_posix()
+            for spec in discover_guidance_items(self._clone(source))
+            if spec.kind == "skill"
         })
         uncommitted = self._uncommitted(tree, folders)
         return SkillSourceFolderStatus(
@@ -155,14 +156,23 @@ class TeamSkillFolders:
         # A personal item's prefix names no source, so it refuses as an unknown item.
         prefix, _, item_path = item_id.partition(":")
         source = self._folder_source(prefix, missing=SkillFolderRefusal.ITEM_NOT_FOUND)
-        _, cache = self.library.cache_for(source.id)
-        if not any(spec.path == item_path and spec.kind == "skill" for spec in discover_guidance_items(cache)):
+        specs = discover_guidance_items(self._clone(source))
+        if not any(spec.path == item_path and spec.kind == "skill" for spec in specs):
             raise SkillFolderRefused(SkillFolderRefusal.ITEM_NOT_FOUND)
         tree = self._checked_tree(source)
         document = PurePosixPath(item_path)
         return _SkillFolder(
             source=source, item_id=item_id, tree=tree, parts=document.parent.parts, document=document.name,
         )
+
+    def _clone(self, source: TeamSkillSource) -> Path:
+        """The source's clone in Cowork's store, where its team skills are found. A clone that is gone refuses as an
+        unavailable source, which the person fixes by reconnecting the source in Project settings."""
+        try:
+            _, cache = self.library.cache_for(source.id)
+        except WorkspaceError as error:
+            raise SkillFolderRefused(SkillFolderRefusal.SOURCE_UNAVAILABLE) from error
+        return cache
 
     def _checked_tree(self, source: TeamSkillSource) -> Path:
         """The source's folder, once it is a Git working tree whose history holds the source's applied revision.
@@ -236,10 +246,13 @@ class TeamSkillFolders:
     @contextmanager
     def _directory(self, folder: _SkillFolder) -> Iterator[PinnedDir]:
         """The skill folder, opened without following a link at any level below the source's folder. A link or
-        nothing at one of those levels refuses as a file the read doesn't list."""
+        nothing at one of those levels refuses as a file the read doesn't list, and so does a folder on the way whose
+        name ``named_folder`` refuses, such as one with a backslash on macOS or Linux."""
         with ExitStack() as stack:
             try:
                 directory = stack.enter_context(named_folder(base=folder.tree, parts=folder.parts))
+            except ValueError as error:
+                raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED) from error
             except OSError as error:
                 if error.errno not in _NOTHING_THERE:
                     raise

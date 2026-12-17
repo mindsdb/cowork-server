@@ -7,7 +7,7 @@ import re
 import shutil
 import stat
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 from anton.core.tools.skill_format import normalize_name
@@ -32,12 +32,13 @@ from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.common.paths import (
     O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_lstat, dir_open, dir_scandir, open_pinned_child, pinned_dir, read_bounded,
 )
-from cowork.factory.watched_files import is_link
+from cowork.factory.watched_files import is_link, valid_parts
 from cowork.models.skill import Skill
 from cowork.services.skill_adaptation import (
     ADAPTED_TEAM_ITEM_PREFIX,
     AdaptedTeamCopy,
     adapted_team_copy,
+    is_adaptable_team_path,
     team_copy,
     team_copy_store,
 )
@@ -514,7 +515,17 @@ class SkillLibraryService:
             enabled_project_ids=sorted(
                 project_id for project_id, paths in enabled_projects.items() if spec.path in paths
             ),
+            actionable=SkillLibraryService._actionable(source, spec),
         )
+
+    @staticmethod
+    def _actionable(source: TeamSkillSource, spec: GuidanceItemSpec) -> bool:
+        """Whether the Skills page can act on a team skill. Edit opens a folder source's skill wherever the no-follow
+        walk (named_folder) takes every folder name on its path. Adapt takes a Git URL source's skill only where
+        is_adaptable_team_path does, so a skill at the repository's top level isn't actionable there."""
+        if is_local_git_source(source.repository):
+            return valid_parts(parts=PurePosixPath(spec.path).parts)
+        return is_adaptable_team_path(spec.path)
 
     @staticmethod
     def _team_copy(item_id: str) -> AdaptedTeamCopy:

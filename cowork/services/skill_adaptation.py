@@ -80,7 +80,7 @@ from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.factory.contract import PLUGIN_SKILL_FILES_MAX
 from cowork.factory.lineage import CheckoutUnreadable
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
-from cowork.factory.watched_files import named_folder
+from cowork.factory.watched_files import named_folder, valid_parts
 from cowork.models.skill import (
     META_CREATED_AT,
     META_CREATED_BY,
@@ -611,15 +611,26 @@ def _require_applied(*, cache: Path, applied_revision: str) -> None:
         raise TeamSkillUnavailable(TEAM_SOURCE_MOVING)
 
 
-def _team_item_path(item_id: str) -> PurePosixPath:
-    """The skill file path a team library item id ``<source id>:<path>`` names, whose file is ``SKILL.md`` in any
-    case, as discovery finds it (discover_guidance_items); TeamSkillNotFound for an id that names no skill's file,
-    such as a ``personal:`` id or an instructions file."""
-    _, _, path = item_id.partition(":")
+def is_adaptable_team_path(path: str) -> bool:
+    """Whether Adapt takes the team skill at ``path`` in its source's clone. Its file is ``SKILL.md`` in any case, as
+    discovery finds it (discover_guidance_items). It sits in a skill folder below the repository's top level, since a
+    skill at the top level has no folder to name the copy. The no-follow walk of the skill's folder (named_folder)
+    takes every folder name on the path, so a name with a backslash on macOS or Linux fails. The Skills Library
+    lists a Git URL source's skill that fails as not actionable (SkillLibraryItem.actionable)."""
     relative = PurePosixPath(path)
-    if not path or relative.name.casefold() != SKILL_FILE.casefold() or not relative.parent.name:
+    return (
+        bool(path) and relative.name.casefold() == SKILL_FILE.casefold() and bool(relative.parent.name)
+        and valid_parts(parts=relative.parts)
+    )
+
+
+def _team_item_path(item_id: str) -> PurePosixPath:
+    """The skill file path a team library item id ``<source id>:<path>`` names. TeamSkillNotFound for an id whose
+    path Adapt doesn't take (is_adaptable_team_path), such as a ``personal:`` id or an instructions file."""
+    _, _, path = item_id.partition(":")
+    if not is_adaptable_team_path(path):
         raise TeamSkillNotFound(TEAM_SKILL_NOT_FOUND)
-    return relative
+    return PurePosixPath(path)
 
 
 def _team_files(*, cache: Path, item_path: PurePosixPath, document_size: int) -> list[FolderFile]:
@@ -716,8 +727,12 @@ _EXECUTABLE_COPY_MODE = 0o700
 
 
 def _write_team_files(*, folders: SkillStoreFolders, slug: str, files: list[FolderFile]) -> None:
-    """Write a full copy's other files into the store's folder for ``slug``, each without following a link, a file
-    with an executable bit with _EXECUTABLE_COPY_MODE."""
+    """Write a full copy's other files, which a thin version has none of, into the store's folder for ``slug``, each
+    without following a link, a file with an executable bit with _EXECUTABLE_COPY_MODE. Every entry the folder held
+    before, but its SKILL.md and anton's usage sidecar, goes first, as _restore_package clears it, so a copy over a
+    Factory built-in keeps none of the built-in's other files and the folder holds exactly the copy."""
+    with opened_subdir_nofollow(folders.root, _folder_name(slug)) as folder:
+        _remove_entries(folder, _extra_entries(folder))
     for file in files:
         parts = PurePosixPath(file.relative).parts
         if not parts or not all(is_child_name(part) for part in parts):
