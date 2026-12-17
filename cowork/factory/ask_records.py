@@ -634,8 +634,8 @@ class HookMatch(BaseModel):
     permission_notice: bool = False
     #: A detailed report replaced the card's first, generic label.
     enriched: bool = False
-    #: The plan's approval changed its Effort or Ultracode row, so the hook answered a deny that holds the agent
-    #: in plan mode until the window starts its process again (``cowork.factory.plan_picks``).
+    #: The plan's approval changed its Effort or Ultracode row, so the call's PostToolUse stops the agent and the
+    #: window starts its process again (``cowork.factory.plan_picks``).
     held: bool = False
     #: While ``held``: the note the user wrote on that approval, which the start again carries to the agent
     #: (``contract.HeldPlanGo.note``). A discarded hold clears it with ``held``.
@@ -720,11 +720,9 @@ class AutoAnswer(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    #: ``start`` starts the next agent on the pick and start line the ask's proposal opened on.
+    #: ``start`` starts the next agent on the pick and start line the ask's proposal opened on. ``plan_accepted``
+    #: approves the plan for the process as it runs: Auto never restarts an agent.
     decision: Literal["start", "sign_off", "plan_accepted", "approve_review_edits", "answer"]
-    #: ``plan_accepted`` only: the effort and Ultracode the plan suggested, when the agent's process runs at
-    #: another. None approves the plan for the process as it runs.
-    restart: PlanRestart | None = Field(default=None, exclude_if=lambda value: value is None)
     #: ``answer`` only: the option the agent suggested.
     option: str | None = Field(default=None, exclude_if=lambda value: value is None)
 

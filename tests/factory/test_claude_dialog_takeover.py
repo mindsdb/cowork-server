@@ -30,8 +30,8 @@ class PlanCall(BaseModel):
     plan: str
     called: datetime
     settled: datetime | None = None
-    #: Who settled the dialog: the hook's allow or deny, or the person's rejection in the Terminal.
-    settled_by: Literal["hook_allow", "hook_deny", "user_reject"] | None = None
+    #: Who settled the dialog: the hook's allow or deny, or the person's Yes or rejection in the Terminal.
+    settled_by: Literal["hook_allow", "hook_deny", "user_accept", "user_reject"] | None = None
 
 
 def _stamp(moment: datetime) -> str:
@@ -50,6 +50,9 @@ def _lines(call: PlanCall) -> list[dict[str, JsonValue]]:
         return lines
     if call.settled_by == "user_reject":
         decision = {"decision": "reject", "source": "user_reject"}
+    elif call.settled_by == "user_accept":
+        # The Terminal's Yes, as Claude Code 2.1.337 records it for a Bash prompt, with no hook decision beside it.
+        decision = {"decision": "accept", "source": "user_temporary"}
     else:
         allowed = call.settled_by == "hook_allow"
         lines.append({"type": "attachment", "timestamp": _stamp(call.settled), "sessionId": CONVERSATION, "attachment": {
@@ -60,7 +63,7 @@ def _lines(call: PlanCall) -> list[dict[str, JsonValue]]:
     lines.append({"type": "user", "timestamp": _stamp(call.settled), "sessionId": CONVERSATION, "promptId": "p1",
                   "permissionDecision": decision, "message": {"role": "user", "content": [
                       {"type": "tool_result", "tool_use_id": call.tool_use_id, "content": "done",
-                       "is_error": call.settled_by != "hook_allow"},
+                       "is_error": call.settled_by not in ("hook_allow", "user_accept")},
                   ]}})
     return lines
 
@@ -69,9 +72,9 @@ def _write_transcript(path: Path, calls: list[PlanCall]) -> None:
     path.write_text("".join(json.dumps(line) + "\n" for call in calls for line in _lines(call)), encoding="utf-8")
 
 
-def _transcript_path(tmp_path: Path) -> Path:
+def _transcript_path(tmp_path: Path, conversation: str = CONVERSATION) -> Path:
     """Where Claude Code keeps the conversation: ``<config>/projects/<folder>/<session id>.jsonl``."""
-    path = tmp_path / "claude" / "projects" / "-test-project" / f"{CONVERSATION}.jsonl"
+    path = tmp_path / "claude" / "projects" / "-test-project" / f"{conversation}.jsonl"
     path.parent.mkdir(parents=True)
     return path
 
