@@ -75,14 +75,18 @@ PastedImageRefusal = Literal[
 #: hold, and the session events that end the agent's wait. It also writes
 #: "Superseded by a newer request" when ``pr_create_draft`` withdraws a Claude
 #: Code tab's hook ask that a newer ask for the same draft PR replaces, and
+#: "Agent interrupted" when the window's own Deny stops a Claude Code tab's
+#: turn, which ends its other open dialogs unanswered,
 #: "Request canceled" when the MCP client of a Claude Code or Codex tab
-#: cancels its ``pr_create_draft`` or Linear call, as the user's Esc does. The
+#: cancels its ``pr_create_draft`` or Linear call, as the user's Esc does, and
+#: "Denied by another hook" when another PermissionRequest hook of the user's
+#: denied a Claude Code tab's call while its card had no answer sent. The
 #: answer history reports only these reasons, and the desktop labels each one.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 EngineWithdrawal = Literal[
     "Agent withdrew the request", "Approval could not start", "Agent withdrew the question", "Agent interrupted",
     "Cowork restarted", "Hold lost", "Agent ended", "Agent relaunched", "Agent failed",
-    "Superseded by a newer request", "Request canceled",
+    "Superseded by a newer request", "Request canceled", "Denied by another hook",
 ]
 
 #: Why a record holds or closed: the sidecar's answer of the writer's state
