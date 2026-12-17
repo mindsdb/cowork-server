@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import sys
@@ -19,6 +20,18 @@ from cowork.harnesses.anton_harness.harness import (
 )
 from cowork.services import conversation_folders
 from tests.test_harness_connector_usage_notes import _drive_vault, _session_config
+
+
+def _anton_grants_project_folders() -> bool:
+    """Whether the installed anton's Mac sandbox takes ``project_grants``; the locked one may not yet."""
+    try:
+        from anton.core.backends import seatbelt
+    except ImportError:
+        return False
+    return "project_grants" in {field.name for field in dataclasses.fields(seatbelt.SeatbeltSandbox)}
+
+
+_GRANTS_IN_ANTON = _anton_grants_project_folders()
 
 
 _ORDINARY = "/Users/x/docs"
@@ -140,6 +153,7 @@ async def _built(monkeypatch, tmp_path, turn: _TurnFolders):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the project grant is the Mac sandbox's")
+@pytest.mark.skipif(not _GRANTS_IN_ANTON, reason="the locked anton has no project_grants until the lock commit")
 async def test_the_sandbox_holds_exactly_the_chats_project_folders(monkeypatch, tmp_path, desktop_sandbox):
     project_b, plain = tmp_path / "scratch" / "B", tmp_path / "scratch" / "plain"
     for folder in (project_b, plain):
@@ -152,6 +166,7 @@ async def test_the_sandbox_holds_exactly_the_chats_project_folders(monkeypatch, 
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the project grant is the Mac sandbox's")
+@pytest.mark.skipif(not _GRANTS_IN_ANTON, reason="the locked anton has no project_grants until the lock commit")
 async def test_a_grant_the_sandbox_refuses_is_dropped_and_the_turn_runs(monkeypatch, tmp_path, desktop_sandbox, caplog):
     from cowork.common.paths import cowork_home
 
@@ -172,6 +187,7 @@ async def test_a_grant_the_sandbox_refuses_is_dropped_and_the_turn_runs(monkeypa
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the project grant is the Mac sandbox's")
+@pytest.mark.skipif(not _GRANTS_IN_ANTON, reason="the locked anton has no project_grants until the lock commit")
 def test_a_grant_that_resolves_elsewhere_when_the_sandbox_is_built_is_not_given(tmp_path, desktop_sandbox, caplog):
     from cowork.desktop_sandbox import build_seatbelt_sandbox
 
