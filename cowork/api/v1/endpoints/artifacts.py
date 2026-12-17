@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from sqlmodel import Session
 
 from cowork.services.product_permissions import require_product_permission
+from cowork.services.sharing_contract import ShareRole
 from cowork.db.scoped import (
     ScopedSession,
     ScopedSessionDep,
@@ -894,11 +895,13 @@ def _shared_preview_card(found, *, artifact_id: str):
     if card is None or card.id != artifact_id or not card.draft_url:
         raise HTTPException(404, "Artifact not found")
     # The notification opens a read-only preview. Owner controls and sharing
-    # settings belong to the ordinary workspace, not this response.
+    # settings belong to the ordinary workspace, not this response. The
+    # recipient's role is MindsHub's rule's to say, which this read doesn't
+    # ask, so it reads as the least one.
     return {
         "id": card.id, "projectId": card.project_id, "path": card.path, "title": card.title,
         "ext": card.ext, "type": card.type, "draftUrl": card.draft_url, "mtime": card.mtime,
-        "capabilities": {"role": "reviewer", "canEdit": False},
+        "capabilities": {"role": ShareRole.VIEWER.value, "canEdit": False},
     }
 
 

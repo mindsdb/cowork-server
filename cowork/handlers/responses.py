@@ -1154,13 +1154,19 @@ class ResponsesHandler:
         # checked there, so either waits for a file store slot, as a
         # conversation create without a project id does.
         read_unit = run_efs_unit if _carries_attachments(request) or request.project_id is None else run_db
-        start = await read_unit(
-            partial(
-                self._read_turn_start, request=request, has_disabled_connections=bool(disabled),
-                remote_docs=remote_docs,
-            ),
-            scope=self.scope,
-        )
+        from cowork.services.project_access import ProjectRoleRefused
+
+        try:
+            start = await read_unit(
+                partial(
+                    self._read_turn_start, request=request, has_disabled_connections=bool(disabled),
+                    remote_docs=remote_docs,
+                ),
+                scope=self.scope,
+            )
+        except ProjectRoleRefused as exc:
+            # A viewer of the project (ENG-5283): its owner and editors run tasks there.
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         first_take = bool(request.stream) and self.interactive and start.settings.first_take_enabled
         if start.always_on_unread:
             start = await self._settle_always_on(start, read_history=first_take)
@@ -1575,13 +1581,23 @@ class ResponsesHandler:
         # MindsHub mode (ENG-4943): a conversation in a project its owner
         # stopped sharing with this person takes no more turns there. Their
         # next project listing gives it back to their own personal-<project>.
-        from cowork.services.project_access import has_lost_access, visibility_applies
+        from cowork.services.project_access import (
+            VIEWER_RUN_REFUSAL,
+            has_lost_access,
+            require_project_editor,
+            visibility_applies,
+        )
 
-        if visibility_applies(session.scope) and has_lost_access(session, conversation.project_id):
-            raise HTTPException(
-                status_code=404,
-                detail="This conversation's project is no longer shared with you",
-            )
+        if visibility_applies(session.scope):
+            if has_lost_access(session, conversation.project_id):
+                raise HTTPException(
+                    status_code=404,
+                    detail="This conversation's project is no longer shared with you",
+                )
+            # ENG-5283: a viewer of the project takes no turns in it, in a
+            # conversation from before their role changed included.
+            # create_conversation refuses a new one the same way.
+            require_project_editor(session, conversation.project_id, refusal=VIEWER_RUN_REFUSAL)
 
         conversation_id = conversation.id
         side = ComparisonService(session).contained_side(conversation)

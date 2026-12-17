@@ -305,12 +305,15 @@ def test_shared_resource_authorization_and_contract_through_http(client):
     )
     assert instructions_created.status_code == 200, instructions_created.text
     assert instructions_created.json()["attribution"]["createdBy"]["userId"] == USER_A
-    denied = client.put(
+    # The project is shared with everyone as editors, so a peer changes its
+    # instructions too: its owner and its editors do (ENG-5283).
+    peer_edit = client.put(
         instructions_url,
         json={"content": "Peer instructions"},
         headers=A_PEER,
     )
-    assert denied.status_code == 403, denied.text
+    assert peer_edit.status_code == 200, peer_edit.text
+    assert peer_edit.json()["attribution"]["createdBy"]["userId"] == USER_A
     instructions_updated = client.put(
         instructions_url,
         json={"content": "Admin instructions"},

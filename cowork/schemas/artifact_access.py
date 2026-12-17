@@ -34,6 +34,10 @@ PUBLISHER_EMAILS_FIELD = "emails"
 # ArtifactAccessRequest's "Notify people", which applies to one save and is
 # never part of the access a publish stores.
 NOTIFY_FIELD = "notify"
+# ArtifactAccessRequest's roles: each principal of a restricted audience's
+# role (cowork.services.sharing_contract.ShareRole), which MindsHub's rule
+# stores as ``principal_roles``. anton's publisher knows none.
+ROLES_FIELD = "roles"
 _ALLOWED_EMAILS_REFUSAL = (
     f"{PUBLISHER_EMAILS_FIELD} is not an access field; send {AudienceField.ALLOWED_EMAILS}."
 )
@@ -41,10 +45,12 @@ _ALLOWED_EMAILS_REFUSAL = (
 # its mode alone.
 _WEBSITE_EXCLUDED_FIELDS = (
     "password", "allowed_emails", "org_allowed", "allowed_team_ids", "allowed_user_ids", "owner_only", NOTIFY_FIELD,
+    ROLES_FIELD,
 )
 WEBSITE_FIELDS_REFUSAL = (
     "A public website is open to everyone: send its mode alone, with no password, people, teams or notify."
 )
+ROLES_RESTRICTED_REFUSAL = "roles apply only to an artifact shared with specific people (mode restricted)."
 
 
 class ShareNotifyRequest(CamelRequest):
@@ -72,7 +78,12 @@ class ArtifactAccessRequest(CamelRequest):
     leaves out (None) keeps what the artifact's rule holds. ``owner_only``
     keeps a rule that names nobody restricted to its owner. ``notify`` names
     the people a Share dialog save added and chose to tell; it is never
-    stored, and the publish takes it on its own. A website (MindsHub mode only)
+    stored, and the publish takes it on its own. ``roles`` (MindsHub mode, a
+    restricted save by its owner only) gives each principal of the audience
+    its role by principal key (``user:<id>``, ``team:<id>``,
+    ``email:<address>``, ``org``): ``viewer`` or ``commenter``, and
+    ``commenter`` for one it leaves out; None keeps the roles the rule holds
+    (cowork.services.sharing_contract.checked_roles). A website (MindsHub mode only)
     carries ``mode`` alone; ``confirmed_by_owner`` is not a field here, so a
     client or an entry that carries it changes nothing.
 
@@ -91,6 +102,7 @@ class ArtifactAccessRequest(CamelRequest):
     allowed_user_ids: list[str] | None = None
     owner_only: bool | None = None
     notify: ShareNotifyRequest | None = None
+    roles: dict[str, str] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -105,6 +117,8 @@ class ArtifactAccessRequest(CamelRequest):
             getattr(self, name) is not None for name in _WEBSITE_EXCLUDED_FIELDS
         ):
             raise ValueError(WEBSITE_FIELDS_REFUSAL)
+        if self.roles is not None and self.mode is not AccessMode.RESTRICTED:
+            raise ValueError(ROLES_RESTRICTED_REFUSAL)
         return self
 
     @property
@@ -117,8 +131,10 @@ class ArtifactAccessRequest(CamelRequest):
         ``emails``, ``org_allowed``, ``owner_only``), as anton's
         access_from_owner_side rebuilds it from an entry and the desktop
         publish route takes it, read as this model: its ``emails`` under
-        ``allowed_emails``."""
+        ``allowed_emails``. anton's shape has no roles, so none is read: the
+        pod can write the entry this is rebuilt from."""
         fields = dict(access)
+        fields.pop(ROLES_FIELD, None)
         if PUBLISHER_EMAILS_FIELD in fields:
             fields[AudienceField.ALLOWED_EMAILS.value] = fields.pop(PUBLISHER_EMAILS_FIELD)
         return cls.model_validate(fields)
@@ -126,9 +142,9 @@ class ArtifactAccessRequest(CamelRequest):
     def publisher_access(self) -> dict[str, Any]:
         """This access as anton's publisher reads it: the fields it sets,
         ``allowed_emails`` under the publisher's ``emails``, and never
-        ``notify``. publish_artifact hands it over once, at the call into
-        anton's resolve_access."""
-        access = self.model_dump(mode="json", exclude_none=True, exclude={NOTIFY_FIELD})
+        ``notify`` or ``roles``. publish_artifact hands it over once, at the
+        call into anton's resolve_access."""
+        access = self.model_dump(mode="json", exclude_none=True, exclude={NOTIFY_FIELD, ROLES_FIELD})
         if AudienceField.ALLOWED_EMAILS in access:
             access[PUBLISHER_EMAILS_FIELD] = access.pop(AudienceField.ALLOWED_EMAILS)
         return access
@@ -170,13 +186,15 @@ def access_refusal(errors: Iterable[ErrorDetails]) -> str:
 
 class ArtifactAudienceView(CamelResponse):
     """Who a restricted artifact is shared with, under the app's names.
-    ``ownerOnly`` is a restricted rule that names nobody."""
+    ``ownerOnly`` is a restricted rule that names nobody. ``roles`` is each
+    principal's role by principal key (ArtifactRule.roles)."""
 
     access_emails: list[str] = Field(default_factory=list)
     org_allowed: bool = False
     owner_only: bool = False
     allowed_team_ids: list[str] = Field(default_factory=list)
     allowed_user_ids: list[str] = Field(default_factory=list)
+    roles: dict[str, str] = Field(default_factory=dict)
 
     @classmethod
     def of(cls, rule: ArtifactRule | None) -> ArtifactAudienceView:
@@ -190,6 +208,7 @@ class ArtifactAudienceView(CamelResponse):
             owner_only=rule.names_nobody,
             allowed_team_ids=list(rule.allowed_team_ids),
             allowed_user_ids=list(rule.allowed_user_ids),
+            roles=rule.roles(),
         )
 
 
@@ -200,7 +219,7 @@ class ArtifactAccessView(CamelResponse):
     with them.
 
     Who a restricted artifact is shared with goes under ArtifactAudienceView's
-    names, and all five are None when this server doesn't know it
+    names, and all six are None when this server doesn't know it
     (audience_unknown): never an empty audience, which would say the
     artifact is shared with nobody. That is a restricted artifact's state as
     its .published.json says it in MindsHub mode, which keeps no copy of the
@@ -214,6 +233,7 @@ class ArtifactAccessView(CamelResponse):
     owner_only: bool | None = False
     allowed_team_ids: list[str] | None = Field(default_factory=list)
     allowed_user_ids: list[str] | None = Field(default_factory=list)
+    roles: dict[str, str] | None = Field(default_factory=dict)
     access_mode: AccessMode = AccessMode.PUBLIC
     access_protected: bool = False
     access_password: str = ""
@@ -235,6 +255,7 @@ class ArtifactAccessView(CamelResponse):
             owner_only=None,
             allowed_team_ids=None,
             allowed_user_ids=None,
+            roles=None,
         )
 
     def restricted_to(self, rule: ArtifactRule) -> ArtifactAccessView:
@@ -256,8 +277,8 @@ class ArtifactSharedAudienceView(CamelResponse):
     is the owner's alone: never the password (there is no field for it), nor
     the live page's ids. ``names`` says whether the audience is listed: a
     member of the artifact's organization sees the teams, people and
-    addresses; anyone else sees only how it is shared (the mode and the two
-    flags), with every list empty."""
+    addresses, and each one's role; anyone else sees only how it is shared
+    (the mode and the two flags), with every list and the roles empty."""
 
     access_mode: AccessMode = AccessMode.PUBLIC
     owner_only: bool = False
@@ -265,6 +286,7 @@ class ArtifactSharedAudienceView(CamelResponse):
     allowed_team_ids: list[str] = Field(default_factory=list)
     allowed_user_ids: list[str] = Field(default_factory=list)
     access_emails: list[str] = Field(default_factory=list)
+    roles: dict[str, str] = Field(default_factory=dict)
     names: bool = True
 
     @classmethod
@@ -275,6 +297,7 @@ class ArtifactSharedAudienceView(CamelResponse):
             "allowed_team_ids": list(state.allowed_team_ids or []),
             "allowed_user_ids": list(state.allowed_user_ids or []),
             "access_emails": list(state.access_emails or []),
+            "roles": dict(state.roles or {}),
         } if names else {}
         return cls(
             access_mode=state.access_mode,
