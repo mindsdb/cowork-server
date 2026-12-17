@@ -2657,6 +2657,33 @@ def test_a_permission_chosen_mid_turn_starts_with_the_next_turn(
     assert settled.network_access is True
 
 
+def test_permission_changed_after_reservation_waits_for_the_following_turn(tmp_path: Path, monkeypatch) -> None:
+    engine = _reopening_engine()
+    service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)
+    engine.release_events.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+
+    # Hold the worker after the server has accepted the turn but before it opens the runtime.
+    release = threading.Event()
+    execute = service.turns.execute
+
+    def delayed_execute(*args, **kwargs):
+        assert release.wait(timeout=5)
+        execute(*args, **kwargs)
+
+    monkeypatch.setattr(service.turns, "execute", delayed_execute)
+    service.submit_turn(created.id, "Second turn", CREDS)
+    try:
+        service.update_session_config(created.id, SessionUpdateRequest(permission_mode=PermissionMode.full_access))
+    finally:
+        release.set()
+    wait_for_status(service, created.id, SessionStatus.completed)
+    assert engine.configs[-1].permission_mode == PermissionMode.supervised
+    assert service.get_session(created.id).next_permission_mode == PermissionMode.full_access
+    _run_turn(service, created.id, "Third turn")
+    assert engine.configs[-1].permission_mode == PermissionMode.full_access
+
+
 def test_choosing_the_running_permission_again_drops_the_change(tmp_path: Path) -> None:
     engine = _reopening_engine()
     service, created = _task_with_a_running_turn(tmp_path, engine, PermissionMode.supervised)

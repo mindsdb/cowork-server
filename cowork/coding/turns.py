@@ -64,9 +64,7 @@ class RunningTurn:
 def mark_running(session: CodingSession) -> None:
     session.status = SessionStatus.running
     session.last_error = None
-
-
-def use_next_permission(session: CodingSession) -> None:
+    # Consume the choice while reserving this turn. Later edits belong to the next one.
     if session.next_permission_mode is None:
         return
     session.permission_mode = session.next_permission_mode
@@ -189,6 +187,8 @@ class TurnExecutor:
         attachments: tuple[EngineInputReference, ...] = (),
         review: bool = False,
         goal_resume: bool = False,
+        *,
+        restart_runtime: bool = False,
     ) -> None:
         engine_session: EngineSession | None = None
         turn_id = ""
@@ -196,7 +196,10 @@ class TurnExecutor:
         reservation_released = False
         model = ""
         try:
-            session = self._session_for_turn(session_id)
+            if restart_runtime:
+                # The sandbox can be fixed at process launch.
+                self._runtimes.close_session(session_id)
+            session = self._get_session(session_id)
             model = session.model
             # A new turn re-reads ZDR, so a runtime opened before ZDR came on loses web search.
             engine_session = self._runtimes.open(session, credentials, recheck_zdr=True)
@@ -273,17 +276,6 @@ class TurnExecutor:
                 self._runtimes.discard_if_closed(session_id, engine_session)
             if finished_status == SessionStatus.completed:
                 self._continue_queue(session_id, credentials)
-
-    def _session_for_turn(self, session_id: str) -> CodingSession:
-        """The session with any permission chosen during the last turn applied.
-
-        The runtime is closed because its sandbox can be fixed at launch.
-        """
-        with self._runtimes.session_lock(session_id):
-            if self._get_session(session_id).next_permission_mode is not None:
-                self._runtimes.close_locked(session_id)
-                self._store.update_session(session_id, use_next_permission)
-            return self._get_session(session_id)
 
     def interrupt(self, session_ids: list[str]) -> int:
         """Persist app-shutdown interruptions before closing owned runtimes."""
