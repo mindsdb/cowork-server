@@ -34,9 +34,12 @@ ORG = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 @pytest.fixture()
 def projects_root(tmp_path, monkeypatch):
     root = tmp_path / "projects"
-    monkeypatch.setenv("COWORK_HOME", str(tmp_path))
+    # Cowork's home sits beside the folders a test picks, never above them: a
+    # Location inside Cowork's own data is refused (`project_location`).
+    home = tmp_path / "cowork-home"
+    monkeypatch.setenv("COWORK_HOME", str(home))
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(root))
-    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("COWORK_SHARED_DIR", str(home))
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
     from cowork.common.settings.app_settings import get_app_settings
 

@@ -141,9 +141,9 @@ def test_external_project_dirs_reads_real_rows(tmp_path, monkeypatch):
     itself — the part that runs in a deployment — was never exercised."""
     from fastapi.testclient import TestClient
 
-    monkeypatch.setenv("COWORK_HOME", str(tmp_path))
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "cowork-home"))
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
-    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path / "cowork-home"))
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
     from cowork.common.settings.app_settings import get_app_settings
 
