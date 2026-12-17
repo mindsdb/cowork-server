@@ -123,16 +123,24 @@ def _canceled_since(session: Session, record: FactorySessionRow, kind: Lifecycle
                                col(AskRow.closed_at) >= since).limit(1)).first() is not None
 
 
+def left_stopped(session: Session, record: FactorySessionRow) -> bool:
+    """Whether the person closed the coordinator ``record``'s Restart card with Leave it stopped during its current
+    stop. A later stop has a later ``state_since``, so it clears this, and a coordinator that isn't stopped never is."""
+    if record.projection.get("state") != "stopped":
+        return False
+    stopped = SessionProjection.model_validate(record.projection).state_since
+    return _canceled_since(session, record, "coordinator_restart", stopped)
+
+
 def _restart_offered(session: Session, record: FactorySessionRow) -> bool:
     """Whether the stopped coordinator ``record`` gets a Restart card: it has a note to start again from, and the
-    person didn't close this stop's card with Leave it stopped. A later stop has a later ``state_since``, so it
-    offers Restart again, and the Start box resumes a coordinator left stopped with no card."""
+    person didn't close this stop's card with Leave it stopped (``left_stopped``). A later stop offers Restart
+    again, and the Start box resumes a coordinator left stopped with no card."""
     if record.projection.get("line_code") == "stopped_no_note" or not _resume_page(
         session, record.user_id, record.project_id, record.session_id,
     ):
         return False
-    stopped = SessionProjection.model_validate(record.projection).state_since
-    return not _canceled_since(session, record, "coordinator_restart", stopped)
+    return not left_stopped(session, record)
 
 
 def _offer_for_current(session: Session, launch: FactoryEventRow, reason: ReplaceReason) -> AskRow | None:

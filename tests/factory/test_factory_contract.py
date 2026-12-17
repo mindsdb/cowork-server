@@ -1371,8 +1371,9 @@ def test_the_coordinator_values():
     assert list(FactoryCoordinatorStartReceipt.model_fields) == ["proposal_ask_id", "name"]
     assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "lifecycle", "replies", "started"]
     assert list(FactoryCoordinatorSession.model_fields) == [
-        "session_id", "name", "state", "launched_at", "launch_seq", "harness", "launch_mode",
+        "session_id", "name", "state", "launched_at", "launch_seq", "harness", "launch_mode", "left_stopped",
     ]
+    assert FactoryCoordinatorSession.model_fields["left_stopped"].default is False
     assert get_args(FactoryCoordinatorSession.model_fields["harness"].annotation) == ("claude_code", "codex_tab")
     assert FactoryCoordinatorSession.model_fields["launch_mode"].annotation == contract.LaunchMode | None
     assert list(FactoryCoordinatorReply.model_fields) == ["id", "sender", "subject", "body", "sent_at"]

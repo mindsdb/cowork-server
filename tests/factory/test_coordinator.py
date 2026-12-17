@@ -498,7 +498,7 @@ async def test_a_resume_brings_a_stopped_coordinator_back_out_of_stopped_and_a_q
         assert {key: value for key, value in coordinator.items() if key != "launched_at"} == {
             "session_id": session_id, "name": "coord-alpha", "state": "stopped",
             "launch_seq": _launch_seq(factory_home, session_id=session_id), "harness": "claude_code",
-            "launch_mode": payer,
+            "launch_mode": payer, "left_stopped": False,
         }
         resumed = await _resumed(client, session_id=session_id, seq=coordinator["launch_seq"])
         assert resumed.status_code == 200, resumed.text
