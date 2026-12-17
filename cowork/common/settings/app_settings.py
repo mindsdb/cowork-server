@@ -25,6 +25,7 @@ from pydantic_settings.sources.utils import parse_env_vars
 from cowork.common.launch_environment import captured_environment, launch_value
 from cowork.common.paths import cowork_home, uses_default_production_home
 from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
+from cowork.db.data_store_refusal import UPGRADE_UNSTAMPED_STORE_ENV
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
 
@@ -1262,6 +1263,16 @@ class AppSettings(Settings):
         default="",
         validation_alias=AliasChoices("COWORK_DATASOURCE_CAPABILITIES"),
         description="Versioned datasource capability manifest as JSON; empty means nothing is enabled.",
+    )
+
+    upgrade_unstamped_store: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(UPGRADE_UNSTAMPED_STORE_ENV),
+        description=(
+            "Update, in place, a database that has tables past the first schema and no "
+            "migration version, which the server otherwise refuses to start on. The "
+            "desktop app sets it for the one start a person asks for."
+        ),
     )
 
     require_auth: bool = Field(
