@@ -28,6 +28,8 @@ class EngineCredentials:
     # Who the key acts for, so ZDR reads name the org (and fall back to its last answer).
     org_id: str = ""
     user_id: str = ""
+    # False where the key must not ask MindsHub for ZDR (a self-hosted server's unchosen auth host).
+    reads_zdr: bool = True
 
 
 @dataclass(frozen=True)
