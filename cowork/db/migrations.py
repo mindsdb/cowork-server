@@ -43,8 +43,8 @@ class DatabaseSchemaAheadError(DataStoreRefusedError):
 
 
 class UnstampedDataStoreError(DataStoreRefusedError):
-    """The database holds tables past the first schema and no
-    ``alembic_version`` table, so no migration made it and nothing records
+    """The database holds the first schema's tables, at least one more, and
+    no ``alembic_version`` table, so no migration made it and nothing records
     which revisions it has had. Raised before anything is written."""
 
     refusal = DataStoreRefusal.UNSTAMPED
@@ -114,22 +114,26 @@ def _refuse_unstamped_schema(connection: sa.Connection, *, upgrade_unstamped_sto
 
 
 def _refuse_unstamped_store(*, tables: frozenset[str], upgrade_unstamped_store: bool) -> None:
-    """Raise UnstampedDataStoreError when *tables* hold no ``alembic_version``
-    and a table the first schema doesn't have.
+    """Raise UnstampedDataStoreError when *tables* hold no ``alembic_version``,
+    every table of the first schema, and at least one more.
 
-    Every build has made its tables through Alembic since the first schema,
-    so such a store was built some other way, straight from the models, and
-    the revision to stamp it at is unknown. A store with only the first
-    schema's tables is a pre-Alembic one, which _stamp_existing_schema
-    baselines. *upgrade_unstamped_store* lets the store through: it is then
-    stamped at the first revision and upgraded, and each revision adds only
-    what the store lacks.
+    _stamp_existing_schema would stamp such a store at the first revision,
+    and it holds more than that revision made. Every build has made its
+    tables through Alembic since the first schema, so the store was built
+    some other way, straight from the models, and the revision to stamp it
+    at is unknown. A store with exactly the first schema's tables is a
+    pre-Alembic one, which is stamped and upgraded. A store that lacks a
+    first-schema table is not stamped at all, and its upgrade runs from the
+    start: a database that holds only another application's tables gets its
+    schema that way. *upgrade_unstamped_store* lets the refused store
+    through: it is then stamped at the first revision and upgraded, and each
+    revision adds only what the store lacks.
     """
     if upgrade_unstamped_store or "alembic_version" in tables:
         return
-    later_tables = tables - INITIAL_SCHEMA_TABLES
-    if not later_tables:
+    if not INITIAL_SCHEMA_TABLES < tables:
         return
+    later_tables = tables - INITIAL_SCHEMA_TABLES
     logger.error(
         "The database has tables past the first schema and no migration version",
         extra={

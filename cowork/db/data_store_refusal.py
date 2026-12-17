@@ -21,7 +21,7 @@ UPGRADE_UNSTAMPED_STORE_ENV = "COWORK_UPGRADE_UNSTAMPED_STORE"
 class DataStoreRefusal(StrEnum):
     """The refusal codes. The desktop app mirrors each value."""
 
-    #: Tables past the first schema and no ``alembic_version`` table.
+    #: The first schema's tables, at least one more, and no ``alembic_version`` table.
     UNSTAMPED = "data_store_unstamped"
     #: Stamped at a revision this build doesn't ship.
     NEWER = "data_store_newer"

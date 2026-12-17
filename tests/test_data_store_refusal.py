@@ -202,6 +202,29 @@ def test_one_table_past_the_first_schema_is_enough_to_refuse(tmp_path, capfd):
     assert _entries_beside(path) == []
 
 
+@pytest.mark.parametrize("kind", ["file", "in memory"])
+def test_a_database_with_only_another_applications_tables_gets_the_schema(tmp_path, capfd, kind):
+    """No first-schema table, so nothing is stamped and the upgrade runs from
+    the start, beside the tables already there."""
+    path = tmp_path / "cowork.db"
+    uri = _uri(path) if kind == "file" else "sqlite://"
+    engine = create_engine(uri, poolclass=StaticPool, connect_args={"check_same_thread": False})
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE another_applications_rows (id INTEGER PRIMARY KEY)")
+        run_schema_migrations(engine, uri)
+        with engine.connect() as connection:
+            stamped = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
+            tables = set(connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'table'").scalars())
+    finally:
+        engine.dispose()
+
+    assert _refusal_lines(capfd.readouterr().err) == []
+    assert stamped == [expected_head()]
+    assert INITIAL_SCHEMA_TABLES < tables
+    assert "another_applications_rows" in tables
+
+
 def test_a_store_from_a_newer_build_prints_its_own_line(tmp_path, capfd):
     path = tmp_path / "cowork.db"
     _migrate(path)
