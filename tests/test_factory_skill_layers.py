@@ -39,7 +39,14 @@ from cowork.coding.skill_layers import (
     verified_plugin_page,
 )
 from cowork.coding import skill_runtime
-from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
+from cowork.coding.project_models import CodeProject
+from cowork.coding.skill_models import (
+    SKILL_LIBRARY_FOLDER,
+    SNAPSHOTS_FOLDER,
+    ProjectSkillSource,
+    SkillResolution,
+    TeamSkillSource,
+)
 from cowork.coding.skill_runtime import SkillRuntimeResolver, SnapshotTooLarge
 from cowork.common import paths
 from cowork.common.settings import get_app_settings
@@ -1627,6 +1634,31 @@ def test_snapshot_publish_failure_restores_the_original_legacy_session(resolver,
     assert files_of(resolver.snapshots / session_id) == previous
     assert [path.name for path in resolver.snapshots.iterdir()] == [session_id]
 
+
+@pytest.mark.parametrize("factory", [False, True], ids=["code", "factory"])
+def test_a_factory_task_leaves_a_switched_on_github_workflow_out(tmp_path, own, factory):
+    cache = tmp_path / "source"
+    (cache / ".github" / "workflows").mkdir(parents=True)
+    (cache / ".github" / "workflows" / "lint.yml").write_text("name: lint\n", encoding="utf-8")
+    (cache / "AGENTS.md").write_text("Run the linter first.\n", encoding="utf-8")
+    source = TeamSkillSource(
+        id="team", name="factory-skills", repository="sample", applied_revision=REVISION,
+        available_revision=REVISION, cache_path=str(cache),
+    )
+    library = Mock(root=tmp_path / "library")
+    library.cache_for.return_value = (source, cache)
+    project = CodeProject(id="auth", name="auth", skill_sources=[
+        ProjectSkillSource(source_id=source.id, enabled_paths=["AGENTS.md", ".github/workflows/lint.yml"]),
+    ])
+    graph = _graph(own, kind=None, role="coordinator") if factory else None
+
+    resolution = SkillRuntimeResolver(library).resolve("session", project, factory_graph=graph)
+
+    team = [(item.kind, item.source_path) for item in resolution.items if item.origin == "team"]
+    workflow = [] if factory else [("workflow", ".github/workflows/lint.yml")]
+    assert team == [("instructions", "AGENTS.md"), *workflow]
+    assert "## Instructions: AGENTS.md" in resolution.developer_instructions
+    assert ("## Workflow: lint" in resolution.developer_instructions) is not factory
 
 def test_snapshot_name_must_be_one_directory_entry(resolver, own):
     graph = _graph(own, kind=None, role="coordinator")

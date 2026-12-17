@@ -609,6 +609,10 @@ class SkillRuntimeResolver:
                     for spec in discover_guidance_items(cache):
                         if spec.path not in selected:
                             continue
+                        if factory and spec.kind == "workflow":
+                            # Factory's Project settings lists no GitHub workflow, so a path a Code task switched
+                            # on stays out of a Factory agent's instructions.
+                            continue
                         source_file = cache / spec.path
                         content = ""
                         item_id = f"{source.id}:{spec.path}"
