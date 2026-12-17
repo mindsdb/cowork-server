@@ -16,7 +16,8 @@ from cowork.factory.anton_asks import MORE_TIME_SECONDS, more_time_target, recor
 from cowork.factory.anton_ticket_line import send_anton_ticket_lines
 from cowork.agent_warmup import request_agent_warmup
 from cowork.factory.ask_answers import (
-    AnswerItem, AskError, LinearTicketAnswer, PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer,
+    AnswerItem, AskError, KeptDismiss, LinearTicketAnswer, PermissionAnswer, PlanAnswer, QuestionAnswer,
+    ReachesPeopleAnswer,
 )
 from cowork.factory.ask_broker import AnswerConflict, get_ask_broker, hook_plan_ask, refuse_chat_answers
 from cowork.factory.tray_reopen import record_reopen_go, writer_reopen_ask
@@ -49,7 +50,8 @@ router = APIRouter()
 
 class AnswerReceipt(BaseModel):
     ask_id: str
-    state: Literal["open", "answered"]
+    #: ``withdrawn`` only for a kept card's Dismiss after its Ask again or Answer queued the line.
+    state: Literal["open", "answered", "withdrawn"]
     sent_at: AwareDatetime | None = None
     #: True when the answer signed off an agent whose own work goes on after its sign-off, or approved or sent back a
     #: Codex tab writer's plan (``Handoff.continue_line``): the window then types ``SIGN_OFF_LINE``, or the plan
@@ -136,7 +138,7 @@ def _answer_schema() -> dict:
         LinearTicketAnswer.model_json_schema(),
         PlanAnswer.model_json_schema(), HandoffAnswer.model_json_schema(),
         FactoryPlanAnswer.model_json_schema(), first, FactoryProposalNotNow.model_json_schema(), handoff_start,
-        rules, retry, MemoryChangeAnswer.model_json_schema(), changes,
+        rules, retry, MemoryChangeAnswer.model_json_schema(), changes, KeptDismiss.model_json_schema(),
     ]}
 
 
@@ -185,6 +187,7 @@ def _answer_schema() -> dict:
                         "value": {"decision": "not_now", "opened_seq": 12, "memory_level": "warning"}},
             "work_item_change": {"summary": "Apply the first row of a change card and leave the second",
                                  "value": {"items": [{"index": 0, "apply": True}, {"index": 1, "apply": False}]}},
+            "kept_dismiss": {"summary": "Dismiss a kept card", "value": {"decision": "dismiss"}},
         }},
     }}},
 )

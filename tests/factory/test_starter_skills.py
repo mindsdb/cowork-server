@@ -236,7 +236,7 @@ def test_the_coordinator_asks_in_full_and_never_points_back():
     in_order(section, "restates every open item in full", "links", "the choices", "recommendation",
              "who acts in each choice")
     in_order(section, "never point back at an earlier message")
-    in_order(section, "expires", "waiting on", "raise the question again in full")
+    in_order(section, "expires", "waiting on", "ask again in full unless the result says it stays in the inbox")
 
 
 def test_the_coordinator_holds_work_until_its_dependency_merges():

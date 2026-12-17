@@ -473,7 +473,7 @@ def test_the_send_record_literals_and_bodies():
     records = send_record_contracts
     assert get_args(records.SendBox) == (
         "chat_view", "dock", "mail_delivery", "sign_off_delivery", "plan_delivery", "coordinator_prepare",
-        "coordinator_suggest",
+        "coordinator_suggest", "kept_ask",
     )
     assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
     assert records.PLAN_APPROVED_LINE == "Your plan is approved. Read plan_review with work_item_get and go on."
@@ -507,8 +507,8 @@ def test_the_send_record_literals_and_bodies():
     assert records.SEND_RECORD_TEXT_MAX_CHARS == contract.TRAY_TYPED_MAX_CHARS
     assert records.SEND_RECORD_ID_PATTERN == r"^rec_[0-9a-f]{32}$"
     assert sorted(records.SendRecordWrite.model_fields) == [
-        "ask_id", "box", "entered_at", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state", "text",
-        "work_item_id",
+        "ask_id", "box", "entered_at", "kept", "mail_batch_id", "reason", "retry", "screen", "send_now", "session_id", "state",
+        "text", "work_item_id",
     ]
     with pytest.raises(ValidationError):
         records.SendRecordWrite.model_validate({
@@ -1094,7 +1094,7 @@ def test_the_launch_bodies():
     assert contract.GoCheckAnswer.model_validate(_go_answer(**fallback)).model_dump(include=set(fallback)) == fallback
     assert contract.HostedTabSpawned.model_fields["cowork_tools"].is_required()
     assert list(contract.SideloadAnswer.model_fields) == ["sideload_locked", "factory_plugin_enabled", "project_folder"]
-    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid"]
+    assert list(contract.HostedTabExit.model_fields) == ["quitting", "exit_code", "pid", "hung_up_at"]
     assert list(contract.HostedTabVisibility.model_fields) == ["tab_open"]
     assert list(contract.SessionEndRequest.model_fields) == ["ask_ids", "close"]
     assert list(contract.SessionCloseEnd.model_fields) == ["work_item_id", "launch_seq"]
@@ -1140,8 +1140,9 @@ def test_the_relaunch_bodies():
     assert list(contract.RestorableTab.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "work_item_title", "project_label",
         "state", "interrupted_step", "inspect_only", "cwd", "worktree", "claude_config_dir", "project_id", "launch_mode", "conversation_empty",
-        "tab_open", "pid", "harness_session_id", "harness",
+        "tab_open", "pid", "harness_session_id", "harness", "kept_on_quit",
     ]
+    assert list(contract.KeptOnQuit.model_fields) == ["plans", "questions", "requests"]
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
         "intent", "skill_paging", "launch_mode", "harness_version", "telemetry", "shell_effort_override",

@@ -58,7 +58,7 @@ In Factory, Cmd+K searches the signed-in desktop account’s work items by title
 
 The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_item_id}` with the window's proof. A blank title or a `description` field returns 422. `"work_kind": null` clears the kind of a work item no agent has started. The description is a Library note, and edits to it use the Library version route below.
 
-`GET /api/v1/factory/answers` with `work_item_id` or `session_id` lists the user's closed asks for that work item or agent, newest close first, 100 to a page. Pass the page's `next_before` back as `before` for the next page. A typed answer keeps only its length. A work item's list includes its agents' asks that name no work item. A Send back keeps its note on the answered sign-off.
+`GET /api/v1/factory/answers` with `work_item_id` or `session_id` lists the user's closed asks for that work item or agent, newest close first, 100 to a page. Pass the page's `next_before` back as `before` for the next page. A typed answer keeps only its length. A work item's list includes its agents' asks that name no work item. A Send back keeps its note on the answered sign-off. A kept card's answer reaches its agent once, as a fixed line that Cowork types. Its send record drops the words at Cowork's Enter, and the ask keeps only the answer's length. The list leaves out an original ask whose kept card exists.
 
 Factory Review includes teammates’ open GitHub review threads in its findings and Fix plan. After sign-off, each reply or resolution waits for approval on the user’s GitHub tool. [Factory Project connections](FACTORY.md#factory-project-connections)
 

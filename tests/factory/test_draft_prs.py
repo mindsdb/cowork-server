@@ -971,8 +971,8 @@ async def test_a_cancel_that_reaches_the_sidecar_before_its_call_ends_the_call(w
 @pytest.mark.parametrize(("harness", "method", "reason"), [
     # Codex · MindsHub's engine withdrew its own request.
     ("codex_engine", "notifications/cancelled", "Agent withdrew the request"),
-    # Anywhere else no engine runs: the agent stopped waiting, on a cancel and when the bridge's harness exits.
-    ("claude_code", "notifications/cancelled", "Hold lost"),
+    # Anywhere else no engine runs: the user's Esc cancels the call, and the bridge's harness exit loses its hold.
+    ("claude_code", "notifications/cancelled", "Request canceled"),
     ("claude_code", QUESTION_DISCONNECTED, "Hold lost"),
 ])
 async def test_a_cancelled_call_withdraws_its_ask(world, harness, method, reason):
@@ -1030,7 +1030,7 @@ async def test_an_ask_withdrawn_after_the_window_allow_reached_the_call_pushes_n
     get_ask_broker(db_uri=world.db_uri).answer(ask_id=row.ask_id, body=ALLOW.model_dump(mode="json"),
                                                owner_for_mcp=lambda: "owner")
     if withdraw == "cancel":
-        draft_pr_calls(db_uri=world.db_uri).cancel(call_id=call_id(scope, "build-1", 9))
+        draft_pr_calls(db_uri=world.db_uri).cancel(call_id=call_id(scope, "build-1", 9), disconnected=False)
     else:
         relaunch(world, "build-1")
     assert await task == Refused("no_answer")
@@ -1046,7 +1046,7 @@ async def test_a_cancel_after_the_call_woke_on_the_allow_and_before_its_record_p
 
     def cancel_first(*, ask_id):
         # The harness's cancel reaches the sidecar after the allow woke the call and before the record keeps it.
-        calls.cancel(call_id=call_id(scope, "build-1", 9))
+        calls.cancel(call_id=call_id(scope, "build-1", 9), disconnected=False)
         return confirm(ask_id=ask_id)
 
     monkeypatch.setattr(calls.broker, "confirm", cancel_first)
@@ -1240,8 +1240,10 @@ async def test_a_claude_code_tabs_terminal_allow_never_pushes(world, monkeypatch
     row, = asks(world)
     assert (row.state, row.source) == ("open", "hook")
     assert await call(world, token(scope, "build-1")) == Refused("no_answer")
-    closed, = asks(world)
+    closed, kept = asks(world)
     assert (closed.state, closed.source) == ("expired", "mcp")
+    # The deadline keeps the request the call gave up on as a card in the Inbox.
+    assert (kept.kind, kept.state, kept.kept_from, kept.kept["cut"]) == ("kept_ask", "open", closed.ask_id, "timeout")
     assert world.github.pushes == [] and world.github.tip("alpha") is None
 
 
@@ -1337,8 +1339,9 @@ async def test_a_call_with_other_arguments_gets_its_own_ask(world, monkeypatch):
     _, wait = permission_request(world, scope, "build-1", 3)
     await answer(world, asks(world)[0], ALLOW)
     assert await call(world, token(scope, "build-1"), title="Another title") == Refused("no_answer")
-    hook_ask, own = asks(world)
+    hook_ask, own, kept = asks(world)
     assert (hook_ask.state, own.source, own.draft_pr["title"]) == ("open", "mcp", "Another title")
+    assert (kept.kind, kept.kept_from, kept.kept["shown"]["draft_pr"]["title"]) == ("kept_ask", own.ask_id, "Another title")
     assert world.github.pushes == []
 
 
@@ -1364,8 +1367,10 @@ async def test_a_later_prompt_leaves_a_hook_ask_for_the_call(world, monkeypatch)
                                        "hook_event_name": "UserPromptSubmit", "prompt": "And the docs", "prompt_id": "p2"})
     assert asks(world)[0].state == "open"
     assert await call(world, token(scope, "build-1")) == Refused("no_answer")
-    closed, = asks(world)
+    closed, kept = asks(world)
     assert (closed.state, closed.source) == ("expired", "mcp")
+    # The deadline keeps the request the call gave up on as a card in the Inbox.
+    assert (kept.kind, kept.state, kept.kept_from, kept.kept["cut"]) == ("kept_ask", "open", closed.ask_id, "timeout")
 
 
 async def test_a_hooks_late_end_leaves_the_ask_the_call_took_over(world):

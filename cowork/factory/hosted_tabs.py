@@ -8,9 +8,10 @@ from sqlmodel import Session, col, or_, select
 from cowork.coding.skill_runtime import remove_skill_snapshot
 from cowork.common.paths import desktop_coding_root
 from cowork.factory import branch_worktrees
-from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
+from cowork.factory.ask_broker import AGENT_INTERRUPTED, get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned, session_key
 from cowork.factory.event_stream import append_in_transaction
+from cowork.factory.kept_asks import keep_quit_closes_in_transaction, keep_withdrawn_in_transaction
 from cowork.factory.events import (
     TRUST_STEP_REASON, AdapterDegraded, AdapterDegradedData, Failed, FailedData, Interrupted, InterruptedData, ReasonData,
     SessionEnded, SessionLaunchingData, SessionStarted,
@@ -363,6 +364,8 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
             # Desktop main types and reports nothing more after a quit, so its queued and sending sends come back.
             return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at)
             return []
+        # What the dying process closed after desktop main hung it up stays in the Inbox as kept cards.
+        keep_quit_closes_in_transaction(session=db, launch=launch, receipt=receipt)
         # A delayed Stop for a superseded prompt does not close the newest
         # prompt. Every source's end counts, the agent list's and the
         # sidecar's included, but for an end stored historical, which leaves
@@ -387,7 +390,14 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
             return_sends_at_quit(session=db, launch=launch, at=receipt.at)
             return []
         return_unwritten_sends_at_quit(session=db, launch=launch, at=receipt.at)
-        event = Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code))
+        interrupted = Interrupted(**scope, data=InterruptedData(exit_code=receipt.exit_code))
+        append_in_transaction(session=db, event=interrupted)
+        # A quit of Codex's trust step keeps a submitted sign-off, since that process ran no agent.
+        withdrawn = withdraw_for_session_event(session=db, event=interrupted,
+                                               ran_no_agent=runs_the_trust_step(launch=launch, tab=tab))
+        # What the quit itself withdraws stays in the Inbox as kept cards too.
+        keep_withdrawn_in_transaction(session=db, ask_ids=withdrawn, cut="quit", reason=AGENT_INTERRUPTED)
+        return withdrawn
     else:
         # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
         failed = receipt.exit_code != 0 or (
@@ -447,7 +457,7 @@ def record_exit(*, db_uri: str, session_id: str, exited: HostedTabExit, expected
         receipt = db.merge(FactoryHostedExit(
             session_id=session_id, launch_seq=launch.seq, sequence_supplied=expected_seq is not None,
             pid=exited.pid or (row.pid if row else None),
-            quitting=exited.quitting, exit_code=exited.exit_code, at=datetime.now(UTC),
+            quitting=exited.quitting, exit_code=exited.exit_code, at=datetime.now(UTC), hung_up_at=exited.hung_up_at,
         ))
         if row is not None:
             _apply_exit(row, receipt)

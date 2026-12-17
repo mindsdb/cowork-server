@@ -33,9 +33,9 @@ from cowork.factory.send_record_contracts import PLAN_LINES
 #: The answers to a Codex tab writer's plan that carry a line: Approve build plan and Keep planning.
 LINE_DECISIONS = tuple(PLAN_LINES)
 
-#: The send boxes whose fixed line carries a person's answer on to the agent: the turn such a line types moves the
-#: agent on from the answer.
-ANSWER_LINE_BOXES = ("plan_delivery", "sign_off_delivery")
+#: The send boxes whose fixed line carries a person's answer on to the agent, a Sign off's, a plan's or a kept card's
+#: click: the turn such a line types moves the agent on from the answer.
+ANSWER_LINE_BOXES = ("plan_delivery", "sign_off_delivery", "kept_ask")
 
 
 def plan_line_asks():

@@ -657,7 +657,8 @@ def test_snapshot_settles_deadlines_and_unblocks_the_next_ask_once(broker, monke
         ("codex_engine", "engine", False), ("codex_tab", "hook", False), ("next", "hook", False),
     ]
     assert [ask.answerable_in for ask in snapshot.open_asks[:2]] == [["inbox", "tab"], ["tab"]]
-    assert snapshot.as_of_seq == 5
+    # The deadline kept the expired question as a card, which the snapshot lists to its owner only.
+    assert snapshot.as_of_seq == 6
     assert [hold.releases for hold in holds] == [0, 1, 1]
     assert [event.data["ask_id"] for event in _events(broker=broker) if event.kind == "ask.expired"] == ["mcp"]
     with monkeypatch.context() as patch:
