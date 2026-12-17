@@ -1591,12 +1591,33 @@ class ClaudeTrustAnswer(BaseModel):
     trusted: bool
 
 
+class ClaudeTrustTarget(BaseModel):
+    """One folder a Claude Code agent of the Project gets, which the window asks about: a repository or local folder
+    resource with a folder on this computer, an extra folder, or the Project's own Library folder while its Shared
+    context is on (``project_extra_folders._reads``)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: ClaudeTrustTargetKind
+    #: What an answer names: the resource's id, or the folder's path as stored.
+    target: str
+    #: The resource's name, or the folder's last part.
+    name: str
+    #: The folder desktop main reads Claude Code's trust for: the checkout, the local folder or the extra folder.
+    folder: str
+    #: The Project's own Library folder.
+    library: bool = False
+
+
 class ClaudeTrustAnswers(BaseModel):
-    """The Project's answers, in the order they were first given. A target with no answer is absent."""
+    """The folders a Claude Code agent of the Project gets, in the order a launch lists them, and the Project's
+    answers for the folders it holds, in the order they were first given. A target with no answer is absent from
+    ``answers``."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     project_id: str
+    targets: list[ClaudeTrustTarget] = Field(max_length=CLAUDE_TRUST_ANSWERS_MAX)
     answers: list[ClaudeTrustAnswer]
 
 

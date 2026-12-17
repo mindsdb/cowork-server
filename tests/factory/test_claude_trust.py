@@ -23,8 +23,10 @@ from cowork.factory.contract import (
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.models import FactoryProjectClaudeTrust
 from cowork.factory.project_extra_folders import save_extra_folders
+from cowork.factory.shared_context import SharedContextWrite, save_shared_context
 from cowork.factory.write_path import read_transaction
 from tests.factory import test_start_box
+from tests.factory.conftest import _set_folder
 from tests.factory.test_hosted_tab_relaunch import exited, launched, relaunch
 from tests.factory.test_launch_go import BEARER, OWNER, WINDOW, _client, check, recorded_go, store  # noqa: F401
 from tests.factory.test_start_box import START
@@ -73,7 +75,7 @@ def _rows(db_uri: str, project_id: str) -> list[tuple[str, str, bool]]:
 async def test_a_project_with_no_answers_reads_none_and_an_unknown_project_is_not_found(api, body):
     async with api as client:
         read = await client.get(_path(body["project_id"]), headers=BEARER)
-        assert read.json() == {"project_id": body["project_id"], "answers": []}
+        assert read.json() == {"project_id": body["project_id"], "targets": [], "answers": []}
         unknown = _path(str(uuid4()))
         assert (await client.get(unknown, headers=BEARER)).status_code == 404
         saved = await client.put(unknown, headers=START, json={"answers": [_answer("repository", "app", True)]})
@@ -100,6 +102,53 @@ async def test_save_stores_each_answer_and_a_later_answer_replaces_the_earlier_o
     assert sorted((each["kind"], each["target"], each["trusted"]) for each in read.json()["answers"]) == [
         ("extra_folder", str(shared), False), ("repository", "app", True), ("repository", "web", True),
     ]
+
+
+async def test_the_read_lists_the_folders_a_claude_code_agent_gets_in_the_launchs_order(
+    api, body, user, factory_home, add_work_item_project_resources,
+):
+    """The question asks about each folder a launch gives a Claude Code agent: each resource with a folder on this
+    computer, each extra folder, then the Project's own Library folder while its Shared context is on, once."""
+    app = _repository(add_work_item_project_resources, user, "app")
+    add_work_item_project_resources(RepositoryResource(
+        id="remote", name="remote", source_url="https://github.com/example/remote",
+    ))
+    docs = _folder(user / "docs")
+    add_work_item_project_resources(LocalFolderResource(id="docs", name="Docs", path=str(docs), computer_id="local"))
+    shared, notes = _folder(user / "shared"), _folder(user / "Documents" / "notes")
+    project_id = body["project_id"]
+    save_extra_folders(db_uri=factory_home.db_uri, project_id=UUID(project_id),
+                       write=ExtraFoldersWrite(folders=[str(shared)]))
+    _set_folder(db_uri=factory_home.db_uri, project_id=project_id, folder=notes, owner=OWNER)
+
+    def target(kind: str, target: str, name: str, folder: Path, *, library: bool = False) -> dict:
+        return {"kind": kind, "target": target, "name": name, "folder": str(folder), "library": library}
+
+    resources = [target("repository", app, "app", user / "app"), target("repository", "docs", "Docs", docs)]
+    async with api as client:
+        async def listed() -> list[dict]:
+            read = await client.get(_path(project_id), headers=BEARER)
+            assert read.status_code == 200, read.text
+            return read.json()["targets"]
+
+        assert await listed() == [
+            *resources, target("extra_folder", str(shared), "shared", shared),
+            target("extra_folder", str(notes), "notes", notes, library=True),
+        ]
+        # A Library folder the list already names comes once, as the list's.
+        save_extra_folders(db_uri=factory_home.db_uri, project_id=UUID(project_id),
+                           write=ExtraFoldersWrite(folders=[str(notes), str(shared)]))
+        assert await listed() == [
+            *resources, target("extra_folder", str(notes), "notes", notes),
+            target("extra_folder", str(shared), "shared", shared),
+        ]
+        # With Shared context off, a launch doesn't grant the Library folder, so the question doesn't ask about it.
+        save_extra_folders(db_uri=factory_home.db_uri, project_id=UUID(project_id),
+                           write=ExtraFoldersWrite(folders=[str(shared)]))
+        save_shared_context(
+            db_uri=factory_home.db_uri, project_id=UUID(project_id), write=SharedContextWrite(enabled=False),
+        )
+        assert await listed() == [*resources, target("extra_folder", str(shared), "shared", shared)]
 
 
 @pytest.mark.parametrize("case", ["unknown_resource", "folder_not_listed", "parent_of_a_listed_folder", "worktree_path"])

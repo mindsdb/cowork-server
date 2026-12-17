@@ -8,6 +8,7 @@ answer can reach a folder the person never added.
 """
 
 from datetime import UTC, datetime
+from pathlib import PurePath
 from uuid import UUID
 
 from sqlmodel import Session, col, select
@@ -18,10 +19,12 @@ from cowork.factory.contract import (
     ClaudeTrustAnswer,
     ClaudeTrustAnswers,
     ClaudeTrustRefusalDetail,
+    ClaudeTrustTarget,
     ClaudeTrustTargetKind,
     ClaudeTrustWrite,
 )
 from cowork.factory.models import FactoryProjectClaudeTrust, FactoryProjectExtraFolders, FactoryProjectLibraryFolder
+from cowork.factory.shared_context import shared_context_is_on
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import ProjectNotFoundError, ProjectService
@@ -48,6 +51,40 @@ def _targets(*, session: Session, project_id: UUID) -> dict[ClaudeTrustTargetKin
     return {ClaudeTrustTargetKind.repository: resources, ClaudeTrustTargetKind.extra_folder: folders}
 
 
+def _folder_name(folder: str) -> str:
+    return PurePath(folder).name or folder
+
+
+def _listed(*, session: Session, project_id: UUID) -> list[ClaudeTrustTarget]:
+    """The folders a Claude Code agent of the Project gets, in the order a launch lists them: each resource with a
+    folder on this computer, each extra folder, then the Project's own Library folder while its Shared context is on,
+    as ``project_extra_folders._reads`` grants it. Raises ``ProjectNotFoundError`` for an unknown Project."""
+    scoped = ScopedSession(session, LOCAL_SCOPE)
+    project = ProjectService(scoped).get_project(project_id)
+    listed: list[ClaudeTrustTarget] = []
+    for resource in ProjectRepositoryService(scoped).list_resources(project):
+        folder = resource.local_path if resource.kind == "repository" else resource.path
+        if folder:
+            listed.append(ClaudeTrustTarget(
+                kind=ClaudeTrustTargetKind.repository, target=resource.id, name=resource.name, folder=folder,
+            ))
+    extra = session.get(FactoryProjectExtraFolders, project_id)
+    for folder in extra.folders if extra is not None else []:
+        listed.append(ClaudeTrustTarget(
+            kind=ClaudeTrustTargetKind.extra_folder, target=folder, name=_folder_name(folder), folder=folder,
+        ))
+    library = session.get(FactoryProjectLibraryFolder, project_id)
+    shown = {each.target for each in listed if each.kind == ClaudeTrustTargetKind.extra_folder}
+    if library is not None and library.folder not in shown and shared_context_is_on(
+        session=session, project_id=str(project_id),
+    ):
+        listed.append(ClaudeTrustTarget(
+            kind=ClaudeTrustTargetKind.extra_folder, target=library.folder, name=_folder_name(library.folder),
+            folder=library.folder, library=True,
+        ))
+    return listed
+
+
 def _rows(*, session: Session, project_id: UUID) -> list[FactoryProjectClaudeTrust]:
     statement = (
         select(FactoryProjectClaudeTrust)
@@ -68,10 +105,18 @@ def _held(*, session: Session, project_id: UUID) -> list[ClaudeTrustAnswer]:
     ]
 
 
+def _answers(*, session: Session, project_id: UUID) -> ClaudeTrustAnswers:
+    return ClaudeTrustAnswers(
+        project_id=str(project_id), targets=_listed(session=session, project_id=project_id),
+        answers=_held(session=session, project_id=project_id),
+    )
+
+
 def get_claude_trust(*, db_uri: str, project_id: UUID) -> ClaudeTrustAnswers:
-    """The Project's answers for the targets it holds now. Raises ``ProjectNotFoundError`` for an unknown Project."""
+    """The folders a Claude Code agent of the Project gets, and the Project's answers for the targets it holds now.
+    Raises ``ProjectNotFoundError`` for an unknown Project."""
     with read_transaction(db_uri=db_uri) as session:
-        return ClaudeTrustAnswers(project_id=str(project_id), answers=_held(session=session, project_id=project_id))
+        return _answers(session=session, project_id=project_id)
 
 
 def save_claude_trust(*, db_uri: str, project_id: UUID, write: ClaudeTrustWrite) -> ClaudeTrustAnswers:
@@ -97,7 +142,7 @@ def save_claude_trust(*, db_uri: str, project_id: UUID, write: ClaudeTrustWrite)
                 row.answered_at = now
             session.add(row)
         session.flush()
-        return ClaudeTrustAnswers(project_id=str(project_id), answers=_held(session=session, project_id=project_id))
+        return _answers(session=session, project_id=project_id)
 
 
 def launch_claude_trust(*, session: Session, project_id: str | None) -> ClaudeTrust:
