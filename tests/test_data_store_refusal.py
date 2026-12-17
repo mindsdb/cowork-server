@@ -3,8 +3,11 @@ names why, and upgrades an unstamped one in place only when asked to."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -189,6 +192,35 @@ def test_a_store_with_only_the_first_schema_is_stamped_and_upgraded(tmp_path, ca
     assert _seeded_project(path) == SEEDED_PROJECT
 
 
+def test_a_table_no_model_defines_does_not_make_a_pre_alembic_store_refused(tmp_path, capfd):
+    """A person's own table beside the first schema says nothing about which
+    revisions the store has had."""
+    path = _first_schema_store(tmp_path)
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE my_own_notes (id INTEGER PRIMARY KEY, body TEXT)")
+        connection.commit()
+
+    _migrate(path)
+
+    assert _refusal_lines(capfd.readouterr().err) == []
+    assert _stamp(path) == [expected_head()]
+    assert "my_own_notes" in _tables(path)
+
+
+def test_a_later_table_without_the_whole_first_schema_is_refused_too(tmp_path, capfd):
+    path = tmp_path / "cowork.db"
+    with contextlib.closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE projects (id VARCHAR PRIMARY KEY)")
+        connection.execute("CREATE TABLE notices (id VARCHAR PRIMARY KEY)")
+        connection.commit()
+
+    with pytest.raises(UnstampedDataStoreError):
+        _migrate(path)
+
+    assert _refusal_lines(capfd.readouterr().err) == [refusal_line(refusal=DataStoreRefusal.UNSTAMPED)]
+    assert _entries_beside(path) == []
+
+
 def test_one_table_past_the_first_schema_is_enough_to_refuse(tmp_path, capfd):
     path = _first_schema_store(tmp_path)
     with contextlib.closing(sqlite3.connect(path)) as connection:
@@ -300,6 +332,18 @@ def test_an_in_memory_store_follows_the_same_rule(capfd, upgrade_unstamped_store
         assert stamped == [expected_head()]
     finally:
         engine.dispose()
+
+
+def test_the_later_tables_are_read_with_every_model_module_loaded():
+    """In a process that imported only the migration module, as a script
+    does. This session's schema fixture has loaded every model already, so a
+    reader that loaded none would still pass here in-process."""
+    program = "import json; from cowork.db.migrations import _model_tables; print(json.dumps(sorted(_model_tables())))"
+
+    run = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120, check=True)
+
+    assert set(json.loads(run.stdout.splitlines()[-1])) == set(SQLModel.metadata.tables)
+    assert INITIAL_SCHEMA_TABLES < set(SQLModel.metadata.tables)
 
 
 def test_a_refusal_before_any_write_is_one_error_family():

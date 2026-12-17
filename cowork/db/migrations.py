@@ -1,7 +1,9 @@
 """Schema migration helpers."""
 
 import contextlib
+import importlib
 import logging
+import pkgutil
 import sqlite3
 from pathlib import Path
 from typing import NamedTuple
@@ -14,6 +16,7 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import StaticPool
+from sqlmodel import SQLModel
 
 from cowork.db.connection_rules import MIGRATION_RULES, apply_connection_rules, foreign_keys_off
 from cowork.db.data_store_refusal import DataStoreRefusal, DataStoreRefusedError, print_refusal
@@ -43,9 +46,9 @@ class DatabaseSchemaAheadError(DataStoreRefusedError):
 
 
 class UnstampedDataStoreError(DataStoreRefusedError):
-    """The database holds the first schema's tables, at least one more, and
-    no ``alembic_version`` table, so no migration made it and nothing records
-    which revisions it has had. Raised before anything is written."""
+    """The database holds a table that a revision after the first one makes,
+    and no ``alembic_version`` table, so no migration made it and nothing
+    records which revisions it has had. Raised before anything is written."""
 
     refusal = DataStoreRefusal.UNSTAMPED
 
@@ -114,26 +117,29 @@ def _refuse_unstamped_schema(connection: sa.Connection, *, upgrade_unstamped_sto
 
 
 def _refuse_unstamped_store(*, tables: frozenset[str], upgrade_unstamped_store: bool) -> None:
-    """Raise UnstampedDataStoreError when *tables* hold no ``alembic_version``,
-    every table of the first schema, and at least one more.
+    """Raise UnstampedDataStoreError when *tables* hold no ``alembic_version``
+    and a table that a revision after the first one makes.
 
-    _stamp_existing_schema would stamp such a store at the first revision,
-    and it holds more than that revision made. Every build has made its
-    tables through Alembic since the first schema, so the store was built
-    some other way, straight from the models, and the revision to stamp it
-    at is unknown. A store with exactly the first schema's tables is a
-    pre-Alembic one, which is stamped and upgraded. A store that lacks a
-    first-schema table is not stamped at all, and its upgrade runs from the
-    start: a database that holds only another application's tables gets its
-    schema that way. *upgrade_unstamped_store* lets the refused store
-    through: it is then stamped at the first revision and upgraded, and each
-    revision adds only what the store lacks.
+    Every build has made its tables through Alembic since the first schema,
+    so such a store was built some other way, straight from the models, and
+    the revision to stamp it at is unknown. The later tables are the ones
+    this build's models define outside the first schema (_model_tables). A
+    table of another application, or one a person added, is not one of them:
+    a pre-Alembic store that holds one is still stamped and upgraded
+    (_stamp_existing_schema), and a database that holds only such tables gets
+    its schema from the first revision on. *upgrade_unstamped_store* lets
+    the refused store through: it is then stamped at the first revision when
+    it holds the first schema, and upgraded, and each revision adds only what
+    the store lacks.
     """
     if upgrade_unstamped_store or "alembic_version" in tables:
         return
-    if not INITIAL_SCHEMA_TABLES < tables:
+    other_tables = tables - INITIAL_SCHEMA_TABLES
+    if not other_tables:
         return
-    later_tables = tables - INITIAL_SCHEMA_TABLES
+    later_tables = other_tables & _model_tables()
+    if not later_tables:
+        return
     logger.error(
         "The database has tables past the first schema and no migration version",
         extra={
@@ -145,6 +151,15 @@ def _refuse_unstamped_store(*, tables: frozenset[str], upgrade_unstamped_store: 
     raise UnstampedDataStoreError(
         "This database has tables past the first schema and no alembic_version table. Nothing was changed."
     )
+
+
+def _model_tables() -> frozenset[str]:
+    """Every table this build's models define, with each model module loaded."""
+    import cowork.models as models
+
+    for module in pkgutil.iter_modules(models.__path__):
+        importlib.import_module(f"{models.__name__}.{module.name}")
+    return frozenset(SQLModel.metadata.tables)
 
 
 def _assert_db_not_ahead(config: Config, connection: sa.Connection) -> None:
