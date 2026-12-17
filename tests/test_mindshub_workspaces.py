@@ -243,13 +243,42 @@ def test_a_stored_pick_on_a_view_only_workspace_falls_back_to_default(session, c
     assert WS_CLIENT_A not in [w.id for w in view.workspaces]
 
 
-def test_a_listing_without_can_use_counts_every_row_usable(session, calls):
-    # An older MindsHub sends no can_use; nothing changes for it.
-    calls.answers[WORKSPACES] = _rows()
+@pytest.mark.parametrize("can_use", ["absent", None, True])
+def test_a_row_not_marked_view_only_counts_as_usable(session, calls, can_use):
+    # An older MindsHub sends no can_use; a member row carries true; null reads as usable too.
+    rows = _rows()
+    if can_use != "absent":
+        rows["results"] = [{**row, "can_use": can_use} for row in rows["results"]]
+    SettingService(session, _scope()).upsert_setting(ep.SETTING_KEY, WS_CLIENT_A)
+    calls.answers[WORKSPACES] = rows
 
     view = _view(session, _scope())
 
     assert [w.id for w in view.workspaces] == [WS_DEFAULT, WS_CLIENT_A]
+    assert view.active_workspace_id == WS_CLIENT_A
+
+
+def test_with_no_default_the_first_usable_row_is_active():
+    view_only = svc.MindsHubWorkspace(id="w-view", can_use=False)
+    usable = svc.MindsHubWorkspace(id="w-use", can_use=True)
+
+    assert svc.resolve_active([view_only, usable], "").id == "w-use"
+
+
+def test_a_view_only_pick_is_cleared_and_a_desktop_mints_again(session, calls, monkeypatch):
+    # Otherwise the held key stays bound to the view-only workspace until it ages out.
+    SettingService(session, _scope()).upsert_setting(ep.SETTING_KEY, WS_CLIENT_A)
+    calls.answers[f"/organizations/{ORG_A}/workspaces/"] = _view_only_client_a()
+    monkeypatch.setattr(ep.runtime_credential, "get_minds_credential", lambda: "jwt")
+    monkeypatch.setattr(ep.runtime_credential, "get_organization", lambda: ORG_A)
+    minted = []
+    monkeypatch.setattr(ep, "refresh_inference_key", lambda *args: minted.append(args))
+
+    view = _view(session, _scope())
+
+    assert view.active_workspace_id == WS_DEFAULT
+    assert SettingService(session, _scope()).load().hub_workspace_id == ""
+    assert minted == [("jwt", ORG_A)]
 
 
 def test_a_row_with_no_id_is_dropped_without_losing_the_listing(session, calls):

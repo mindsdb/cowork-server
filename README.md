@@ -770,10 +770,11 @@ Skill and artifact sharing never use `mindshub_credential`, for the same reason:
 
 **The listing cache is keyed on the credential, not just the caller.** MindsHub answers the listing per caller: an owner or admin sees every workspace in the organization, a member only the ones they hold a grant on. So a cache keyed on the organization alone would serve one admin's menu to every member for the whole TTL, and the grant check on `PUT /active` reads the same entry. The key is `(MindsHub host, organization, user, credential digest)` (`CallerCacheKey` in `cowork/services/mindshub_client.py`). The digest is not belt-and-braces: `user_id` comes from the gateway-set principal and is `None` on every desktop request, because `scope_from_principal` returns `LOCAL_SCOPE` outside MindsHub mode, so identity alone collapses to one shared entry and a sign-out/sign-in as another account would be served the previous one's workspaces. A new session means a new token means a new entry. Entries are swept on write, since nothing re-reads a departed caller's key and the dict would otherwise grow for the process lifetime. The TTL follows whether **MindsHub answered**, not what it said: a reachable listing keeps the long TTL, and an unreachable one the short failure budget, so a degraded MindsHub does not add a round trip to every menu open without also going stale for a long stretch.
 
-**Two refusals on `PUT /active`, and neither may read the stored pick.** A
+**Three refusals on `PUT /active`, and none may read the stored pick.** A
 workspace missing from the caller's listing is a 403; one in the listing but
 stamped archived is a 409, so the client can say retrying will not help instead
-of offering a loop with no exit. The archived check reads the target row's own
+of offering a loop with no exit; one the caller may only view (`can_use: false`)
+is a 403 naming read-only access, since MindsHub would refuse every turn's key there. The archived check reads the target row's own
 `archived_at` rather than asking whether it is in the set the menu offered, and
 that distinction is load-bearing. `hub_workspace_id` is an untagged
 `UserSettings` field, so `PUT /api/v1/settings/hub_workspace_id` writes it with
