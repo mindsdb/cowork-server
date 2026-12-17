@@ -213,6 +213,8 @@ async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(
 @pytest.mark.parametrize(("kind", "source", "model", "effort", "starts_in"), [
     # The Docs row ships in Auto and General's in Manual.
     ("docs", "kind_of_work_table", "claude-sonnet-5-5", "low", "auto"),
+    ("general", "recommended", "claude-opus-5-5", "high", "manual"),
+    # A saved default line with nothing picked keeps Claude Code's own model and effort.
     ("general", "harness_default", None, None, "manual"),
     ("general", "user_default", "claude-sonnet-5-5", "high", "manual"),
 ])
@@ -223,7 +225,7 @@ async def test_go_and_launch_keep_the_displayed_opening_separate_from_the_final_
     mode, which no Start picks, whatever source the picks come from. The Start takes that opening, and the go and
     the launch carry the same mode beside the final pick."""
     async with api as client:
-        if source == "user_default":
+        if source in ("harness_default", "user_default"):
             saved = await client.put(FACTORY_DEFAULT_PICKS_PATH + "/claude_code", headers=START,
                                      json={"model": model, "effort": effort})
             assert saved.status_code == 200, saved.text

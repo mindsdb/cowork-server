@@ -12,7 +12,9 @@ from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
 from cowork.factory.contract import FINAL_HANDOFF_WITHDRAWAL, START_DRAFT_MAX_CHARS
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ConversationEnded, SessionEnded
-from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH
+from cowork.factory.kind_pick_contract import (
+    FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH, FACTORY_START_PREFILL_PATH,
+)
 from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WorkItemCreate, WorkKind, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item, start_work_item
@@ -419,6 +421,33 @@ async def test_later_gate_resolves_changed_project_model_using_original_harness(
             row = db.get(AskRow, gate)
             assert (row.proposal["harness"], row.proposal["model"]) == ("codex_engine", expected_model)
             assert row.start_opening["prefill_source"] == source
+
+
+async def test_later_gate_keeps_the_harness_of_a_first_start_that_opened_on_its_recommendation(api, body, factory_home):
+    """The first agent opened on the Codex engine's recommended picks, which are no saved default. The next agent's
+    ask keeps that harness and reads its defaults as they stand, which is the recommendation again."""
+    opening = {"prefill": {"harness": "codex_engine", "launch_mode": None, "mode": "manual",
+                           "model": "gpt-sol-6-1", "effort": "medium", "ultracode": False},
+               "prefill_source": "recommended"}
+    async with api as client:
+        removed = await client.delete(FACTORY_KIND_OF_WORK_PATH + "/general", headers=start_box.START)
+        assert removed.status_code == 204, removed.text
+        prefill = await client.get(FACTORY_START_PREFILL_PATH, headers=start_box.START, params={
+            "work_kind": "general", "project_id": body["project_id"], "harness": "codex_engine",
+        })
+        assert prefill.json() == opening
+        first = await client.post(start_box.FACTORY_WORK_ITEMS_PATH, headers=start_box.START,
+                                  json={**body, "opening": opening, "work_kind": "general"})
+        assert first.status_code == 201, first.text
+        receipt = first.json()
+        assert (await start_box.check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])).status_code == 200
+        gate = await _gate(client, receipt["id"])
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, gate)
+            assert (row.proposal["harness"], row.proposal["model"], row.proposal["effort"]) == (
+                "codex_engine", "gpt-sol-6-1", "medium",
+            )
+            assert row.start_opening["prefill_source"] == "recommended"
 
 
 @pytest.mark.parametrize(("kind", "successor"), [("general", "answer"), ("docs", "build"), ("small_fix", "build"), ("debug", "debug")])

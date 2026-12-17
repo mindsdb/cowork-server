@@ -75,9 +75,14 @@ MemoryLevel = Literal["normal", "warning", "critical"]
 #: A launch whose producer doesn't fill it yet writes no session record.
 StartedBy = Literal["user", "flow_step", "proposal", "library_update"]
 
-#: Where a start's prefilled pick came from. ``sent_back_attempt`` is the pick the attempt a Send back sent back
-#: launched on, which the next-agent ask of its new attempt opens on (``cowork.factory.handoffs``).
-PrefillSource = Literal["kind_of_work_table", "project_default", "user_default", "harness_default", "sent_back_attempt"]
+#: Where a start's prefilled pick came from. ``recommended`` is the harness's recommended model and effort
+#: (``cowork.factory.kind_of_work.RECOMMENDED_PICKS``), below the saved default pick and above the harness's own.
+#: ``sent_back_attempt`` is the pick the attempt a Send back sent back launched on, which the next-agent ask of its
+#: new attempt opens on (``cowork.factory.handoffs``). Mirrored in cowork's PREFILL_SOURCES
+#: (src/shared/factory-contract.ts).
+PrefillSource = Literal[
+    "kind_of_work_table", "project_default", "user_default", "recommended", "harness_default", "sent_back_attempt",
+]
 
 #: What opened a conversation: the session's start, or a ``/clear``, ``/resume`` or fork.
 ConversationOpener = Literal["startup", "clear", "resume", "fork"]

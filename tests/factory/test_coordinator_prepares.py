@@ -310,14 +310,16 @@ async def _start_the_card(client, home, receipt: dict, pick: dict) -> str:
 async def test_a_no_kind_start_records_the_suggestion_over_the_suggested_kinds_row(
     api, body, factory_home, kind_first,
 ):
-    """A Start with no kind of work opens on the no-kind row. The coordinator then suggests Small fix at Lean with no
-    model, so the card shows Small fix's row at Lean's effort: Sonnet at low. A Start on those picks takes the
+    """A Start with no kind of work opens on Claude Code's recommendation. The coordinator then suggests Small fix at
+    Lean with no model, so the card shows Small fix's row at Lean's effort: Sonnet at low. A Start on those picks takes the
     suggestion whether the card applied the suggested kind before its Start or not, and the suggestion's absent
     model keeps Small fix's own."""
     _launch_coordinator(factory_home.db_uri, body["project_id"])
     async with api as client:
         no_kind = await _opening(client, body["project_id"], None)
-        assert (no_kind["prefill"]["model"], no_kind["prefill"]["effort"]) == (None, None)
+        assert (no_kind["prefill_source"], no_kind["prefill"]["model"], no_kind["prefill"]["effort"]) == (
+            "recommended", OPUS, "high",
+        )
         posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
             **body, "work_kind": None, "opening": no_kind, "coordinator_prepares": True,
         })

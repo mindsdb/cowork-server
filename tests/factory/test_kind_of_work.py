@@ -16,10 +16,14 @@ from cowork.factory.ask_records import Harness
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, StartHarness
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.events import HarnessPick
-from cowork.factory.kind_of_work import _DEFAULT_FAMILY, list_kind_of_work, resolve_start_prefill, seed_kind_of_work
+from cowork.factory.kind_of_work import (
+    _DEFAULT_FAMILY, RECOMMENDED_PICKS, list_kind_of_work, resolve_start_prefill, seed_kind_of_work,
+)
 from cowork.factory.kind_pick_contract import FACTORY_DEFAULT_PICKS_PATH, FACTORY_KIND_OF_WORK_PATH, FACTORY_START_PREFILL_PATH, DefaultFamily
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow
+from cowork.factory.model_menu import FactoryModelMenu, ModelMenuEntry, record_model_menu
+from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
+from cowork.factory.schemas import factory_api_markers
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
 from cowork.server import create_app
@@ -200,7 +204,7 @@ def test_explicit_harness_must_be_launchable_in_this_build(picks, factory_work_i
         return
     assert response.status_code == 200
     assert response.json()["prefill"]["harness"] == harness
-    source = "kind_of_work_table" if harness == "codex_engine" else "harness_default"
+    source = "kind_of_work_table" if harness == "codex_engine" else "recommended"
     assert response.json()["prefill_source"] == source
 
 
@@ -325,7 +329,11 @@ def test_a_codex_tab_kind_row_opens_the_start_only_with_a_codex_effort(picks, fa
             return resolve_start_prefill(session=session, owner="alex", project_id=project, work_kind="tests",
                                          mode="manual", harness="codex_tab")
 
-        assert resolve().prefill_source == "harness_default"
+        # A row the harness can't start falls through to the harness's recommendation.
+        unusable = resolve()
+        assert (unusable.prefill_source, unusable.prefill.model, unusable.prefill.effort) == (
+            "recommended", "gpt-6.1-sol", "medium",
+        )
         row.effort = "ultra"
         opening = resolve()
         assert (opening.prefill_source, opening.prefill.model, opening.prefill.effort) == (
@@ -333,8 +341,146 @@ def test_a_codex_tab_kind_row_opens_the_start_only_with_a_codex_effort(picks, fa
         )
 
 
+RECOMMENDED = {
+    "claude_code": {"launch_mode": "own_login", "model": "claude-opus-5-5", "effort": "high"},
+    "codex_engine": {"launch_mode": None, "model": "gpt-sol-6-1", "effort": "medium"},
+    "codex_tab": {"launch_mode": None, "model": "gpt-6.1-sol", "effort": "medium"},
+    "anton": {"launch_mode": None, "model": "claude-sonnet-5-5", "effort": "medium"},
+}
+
+
+def test_every_harness_has_a_recommended_model_and_effort():
+    # The window tells a sidecar whose prefill ends on the recommendation by this marker.
+    assert "recommended-harness-picks" in factory_api_markers()
+    assert RECOMMENDED_PICKS.keys() == set(get_args(Harness))
+    for harness, pick in RECOMMENDED_PICKS.items():
+        assert pick.model_dump() == {"model": RECOMMENDED[harness]["model"], "effort": RECOMMENDED[harness]["effort"]}
+
+
+@pytest.mark.parametrize("harness", get_args(StartHarness))
+@pytest.mark.parametrize("kind", [None, "refactor"])
+def test_a_start_with_nothing_above_it_opens_on_the_harness_recommendation(
+    picks, factory_work_item_project, handoff_held, harness, kind,
+):
+    """With no kind of work, and with a kind whose row is gone, each harness opens on its recommended model and
+    effort, in the mode the work item starts in."""
+    assert picks.delete(REFACTOR, headers=WINDOW).status_code == 204
+    params = {"project_id": factory_work_item_project, "harness": harness, **({"work_kind": kind} if kind else {})}
+    reply = picks.get(FACTORY_START_PREFILL_PATH, headers=BEARER, params=params)
+    assert reply.status_code == 200, reply.text
+    assert reply.json() == {
+        "prefill_source": "recommended",
+        "prefill": {"harness": harness, **RECOMMENDED[harness], "ultracode": False, "mode": "manual"},
+    }
+
+
+def test_a_saved_default_and_a_project_default_each_win_over_the_recommendation(
+    picks, factory_home, factory_work_item_project, handoff_held,
+):
+    project = factory_work_item_project
+    assert picks.put(CLAUDE_PATH, headers=WINDOW, json=CLAUDE_LINE).status_code == 200
+    saved = _opening(picks, None, project, "claude_code")
+    assert saved == {"prefill_source": "user_default",
+                     "prefill": {**CLAUDE_LINE, "harness": "claude_code", "launch_mode": "own_login", "mode": "manual"}}
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.get(Project, UUID(project)).code_default_model = "project-model"
+    engine = _opening(picks, None, project, "codex_engine")
+    assert (engine["prefill_source"], engine["prefill"]["model"], engine["prefill"]["effort"]) == (
+        "project_default", "project-model", None,
+    )
+    # A kind's row wins over all of them.
+    assert _opening(picks, "small_fix", project)["prefill_source"] == "kind_of_work_table"
+
+
+def test_a_saved_default_the_harness_cannot_start_falls_to_the_recommendation(picks, factory_home, handoff_held):
+    """Only a saved line with nothing picked keeps the harness's own defaults. A line whose picks can't start,
+    such as an effort Claude Code doesn't take, is no choice of those, so the start opens on the recommendation."""
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        session.add(UserDefaultPickRow(owner_user_id="alex", harness="claude_code", model="claude-sonnet-5-5",
+                                       effort="turbo", ultracode=False))
+    opening = _opening(picks, None, harness="claude_code")
+    assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (
+        "recommended", "claude-opus-5-5", "high",
+    )
+
+
+def test_an_engine_recommendation_its_catalog_model_does_not_take_opens_on_the_harness_defaults(
+    picks, factory_work_item_project, monkeypatch,
+):
+    """MindsHub's catalog lists the recommended engine model without the recommended effort, so the start opens on
+    the engine's own model and effort and never on a pick the engine refuses."""
+    levels = SimpleNamespace(ids=["gpt-sol-6-1"], efforts={"gpt-sol-6-1": {"efforts": ["low", "high"]}})
+    monkeypatch.setattr("cowork.factory.kind_of_work.cached_minds_models", lambda url, *, api_key: levels)
+    opening = _opening(picks, None, factory_work_item_project, "codex_engine")
+    assert opening == {
+        "prefill_source": "harness_default",
+        "prefill": {"harness": "codex_engine", "launch_mode": None, "model": None, "effort": None, "ultracode": False,
+                    "mode": "manual"},
+    }
+    levels.efforts["gpt-sol-6-1"]["efforts"].append("medium")
+    assert _opening(picks, None, factory_work_item_project, "codex_engine")["prefill_source"] == "recommended"
+
+
+@pytest.mark.parametrize(("catalog_efforts", "menu_efforts", "source"), [
+    # The engine launches on what MindsHub's catalog takes, whatever the window's menu lists.
+    (["low", "high"], ["low", "medium", "high"], "harness_default"),
+    (["low", "medium", "high"], ["low", "high"], "harness_default"),
+    (["low", "medium", "high"], ["low", "medium", "high"], "recommended"),
+])
+def test_an_engine_recommendation_needs_its_effort_in_the_catalog_and_in_the_engines_menu(
+    picks, factory_home, factory_work_item_project, monkeypatch, catalog_efforts, menu_efforts, source,
+):
+    levels = SimpleNamespace(ids=["gpt-sol-6-1"], efforts={"gpt-sol-6-1": {"efforts": catalog_efforts}})
+    monkeypatch.setattr("cowork.factory.kind_of_work.cached_minds_models", lambda url, *, api_key: levels)
+    record_model_menu(db_uri=factory_home.db_uri, owner="alex", menu=FactoryModelMenu(
+        harness="codex_engine", models=[ModelMenuEntry(id="gpt-sol-6-1", efforts=menu_efforts)],
+    ))
+    opening = _opening(picks, None, factory_work_item_project, "codex_engine")
+    expected = ("gpt-sol-6-1", "medium") if source == "recommended" else (None, None)
+    assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (source, *expected)
+
+
+@pytest.mark.parametrize(("menu_harness", "source"), [
+    ("claude_code", "harness_default"),
+    # Another harness's menu says nothing about the models Claude Code lists.
+    ("codex_tab", "recommended"),
+])
+def test_a_recommendation_its_harness_menu_does_not_list_opens_on_the_harness_defaults(
+    picks, factory_home, menu_harness, source,
+):
+    """The window's newest model menu lists its newest Opus under another id, and Sonnet at every level, so Claude
+    Code can't pick the recommended model and the start opens on Claude Code's own."""
+    levels = ["low", "medium", "high"]
+    record_model_menu(db_uri=factory_home.db_uri, owner="alex", menu=FactoryModelMenu(harness=menu_harness, models=[
+        ModelMenuEntry(id="claude-opus-5-6", efforts=levels), ModelMenuEntry(id="claude-sonnet-5-5", efforts=levels),
+    ]))
+    opening = _opening(picks, None, harness="claude_code")
+    expected = ("claude-opus-5-5", "high") if source == "recommended" else (None, None)
+    assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (source, *expected)
+
+
+@pytest.mark.parametrize(("menu_harness", "efforts", "source"), [
+    ("claude_code", ["low", "medium"], "harness_default"),
+    ("claude_code", [], "harness_default"),
+    ("claude_code", ["low", "medium", "high"], "recommended"),
+    # Another harness's menu says nothing about what Claude Code's model takes.
+    ("codex_tab", ["low", "medium"], "recommended"),
+])
+def test_a_recommendation_the_model_menu_gives_no_such_effort_opens_on_the_harness_defaults(
+    picks, factory_home, menu_harness, efforts, source,
+):
+    """The window's newest model menu lists the recommended Claude model. The start opens on the recommendation
+    only when that menu offers the model the recommended effort."""
+    record_model_menu(db_uri=factory_home.db_uri, owner="alex", menu=FactoryModelMenu(
+        harness=menu_harness, models=[ModelMenuEntry(id="claude-opus-5-5", efforts=efforts)],
+    ))
+    opening = _opening(picks, None, harness="claude_code")
+    expected = ("claude-opus-5-5", "high") if source == "recommended" else (None, None)
+    assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (source, *expected)
+
+
 def _opening(client, kind, project=None, harness=None):
-    params = {"work_kind": kind}
+    params = {"work_kind": kind} if kind is not None else {}
     if project is not None:
         params["project_id"] = project
     if harness is not None:
@@ -409,7 +555,7 @@ def test_personal_default_survives_restarts_and_applies_to_every_project(
     picks = owner_client
     assert picks.delete(REFACTOR, headers=WINDOW).status_code == 204
     assert picks.delete(REFACTOR, headers=WINDOW).status_code == 204
-    assert _opening(picks, "refactor")["prefill_source"] == "harness_default"
+    assert _opening(picks, "refactor")["prefill_source"] == "recommended"
     line = {**CLAUDE_LINE, "harness": "claude_code"}
     reply = picks.put(CLAUDE_PATH, headers=WINDOW, json=CLAUDE_LINE)
     assert (reply.status_code, reply.json()) == (200, line)
@@ -423,12 +569,17 @@ def test_personal_default_survives_restarts_and_applies_to_every_project(
             "prefill_source": "user_default", "prefill": {**line, "launch_mode": "own_login", "mode": "manual"},
         }
         assert _opening(picks, "small_fix", project)["prefill_source"] == "kind_of_work_table"
+    # A saved line with nothing picked keeps the harness's own model and effort, over the recommendation.
     cleared = picks.put(CLAUDE_PATH, headers=WINDOW, json={"model": None, "effort": None})
     assert cleared.status_code == 200
     opening = _opening(picks, "refactor")
     assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == ("harness_default", None, None)
     assert picks.delete(CLAUDE_PATH, headers=WINDOW).status_code == 204
     assert picks.get(FACTORY_DEFAULT_PICKS_PATH, headers=BEARER).json() == []
+    opening = _opening(picks, "refactor")
+    assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (
+        "recommended", "claude-opus-5-5", "high",
+    )
     restored = picks.post(REFACTOR + "/reset", headers=WINDOW)
     assert restored.status_code == 200
     assert (restored.json()["model"], restored.json()["effort"], restored.json()["mode"]) == ("claude-opus-5-5", "high", "manual")
@@ -445,7 +596,7 @@ def test_each_codex_path_reads_only_its_own_personal_line(
     project = factory_work_item_project
     assert _opening(picks, "general", project, "codex_engine")["prefill_source"] == "user_default"
     own = _opening(picks, "general", project, "codex_tab")
-    assert (own["prefill_source"], own["prefill"]["model"], own["prefill"]["effort"]) == ("harness_default", None, None)
+    assert (own["prefill_source"], own["prefill"]["model"], own["prefill"]["effort"]) == ("recommended", "gpt-6.1-sol", "medium")
     tab_line = {"model": "gpt-5.5", "effort": "ultra", "ultracode": False}
     saved = picks.put(FACTORY_DEFAULT_PICKS_PATH + "/codex_tab", headers=WINDOW, json=tab_line)
     assert (saved.status_code, saved.json()) == (200, {**tab_line, "harness": "codex_tab"})
@@ -529,12 +680,18 @@ def test_codex_start_requires_catalog_support_for_max_and_ultra(picks, monkeypat
         opening = _opening(picks, work_kind, harness="codex_engine")
         assert (opening["prefill_source"], opening["prefill"]["effort"]) == (source, effort)
 
-    for catalog in (SimpleNamespace(ids=[model], efforts={model: {"efforts": ["high"]}}), None):
+    # A catalog that lists the model without the recommended Medium opens on the engine's own effort. With no
+    # catalog, the lower levels stay usable, so the start opens on the recommendation.
+    for catalog, opens_on in (
+        (SimpleNamespace(ids=[model], efforts={model: {"efforts": ["high"]}}), ("harness_default", None)),
+        (None, ("recommended", "medium")),
+    ):
         for path, body in edits:
             refused = picks.put(path, headers=WINDOW, json=body)
             assert refused.status_code == 422, refused.text
         for work_kind in ("refactor", "general"):
-            assert _opening(picks, work_kind, harness="codex_engine")["prefill"]["effort"] is None
+            opening = _opening(picks, work_kind, harness="codex_engine")
+            assert (opening["prefill_source"], opening["prefill"]["effort"]) == opens_on
 
 
 def test_two_owners_get_independent_defaults_and_kind_edits(picks, monkeypatch, handoff_held):
@@ -546,7 +703,7 @@ def test_two_owners_get_independent_defaults_and_kind_edits(picks, monkeypatch, 
         # The first write can precede this account's next development startup.
         assert picks.delete(REFACTOR, headers=WINDOW).status_code == 204
         assert picks.delete(CLAUDE_PATH, headers=WINDOW).status_code == 204
-        assert _opening(picks, "refactor")["prefill_source"] == "harness_default"
+        assert _opening(picks, "refactor")["prefill_source"] == "recommended"
     assert _opening(picks, "refactor")["prefill"]["model"] == CLAUDE_ROW["model"]
     assert picks.get(FACTORY_DEFAULT_PICKS_PATH, headers=BEARER).json() == [{**CLAUDE_LINE, "harness": "claude_code"}]
 

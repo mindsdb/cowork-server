@@ -575,7 +575,9 @@ def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
         original = StartPrefill.model_validate(first.start_opening)
         if original.prefill_source == "user_default":
             default = original.prefill
-        elif original.prefill_source in ("project_default", "harness_default"):
+        elif original.prefill_source in ("project_default", "recommended", "harness_default"):
+            # None of these is a pick the user saved, so the hand-off keeps only the harness and reads its
+            # defaults as they stand now.
             fallback_harness = original.prefill.harness
     return resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
                                  work_kind=item.work_kind, mode=item.mode, user_default=default,
