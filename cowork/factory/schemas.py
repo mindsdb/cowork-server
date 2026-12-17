@@ -18,7 +18,7 @@ from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import CoverageUnpricedReason, Effort, Maker, TurnSource
 from cowork.factory.session_state import SessionRow
-from cowork.factory.work_item_contracts import CoordinatorSuggestion, WorkItem
+from cowork.factory.work_item_contracts import CloseHandoff, CoordinatorSuggestion, WorkItem
 
 #: The folder of contract markers, one ``<marker>.md`` file for each change to
 #: the factory API. It ships in the wheel with the rest of the ``cowork`` package.
@@ -157,6 +157,8 @@ class SnapshotWorkItem(WorkItem):
     #: (``sign_off_line.lines_on_their_way``). The Inbox keeps such an item In progress through the hand-off, when no
     #: agent of it runs and no ask of it is open. cowork mirrors it as ``InboxWorkItem.handoff_under_way``.
     handoff_under_way: bool = False
+    #: The hand-off the person can close instead of starting its successor, echoed to the Done route.
+    close_handoff: CloseHandoff | None = None
 
 
 class LatestPage(BaseModel):
