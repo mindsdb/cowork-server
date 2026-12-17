@@ -16,11 +16,16 @@ from cowork.coding.context import (
     BUDGET_PERIOD_ADJECTIVES,
     BUDGET_SCOPE_PATTERN,
 )
-from cowork.coding.engines.base import EngineCredentials
+from cowork.coding.engines.base import TASK_MODEL_HEADER, EngineCredentials
 from cowork.coding.inference_trace import trace_headers
 from cowork.factory import engine_inference
 
 INFERENCE_PATHS = {"models", "responses", "responses/compact"}
+# Codex reviews approvals with this model unless its catalog names another, and
+# MindsHub doesn't serve it. A session that started without the catalog would
+# have every review fail, so the proxy sends those to the task's own model,
+# which Codex names in TASK_MODEL_HEADER.
+CODEX_REVIEWER_MODEL = "codex-auto-review"
 MAX_INFERENCE_BODY_BYTES = 16 * 1024 * 1024
 MAX_REJECTION_BODY_BYTES = 64 * 1024
 
@@ -94,15 +99,20 @@ def inference_url(minds_url: str, path: str, query: str = "") -> str:
     return f"{url}?{query}" if query else url
 
 
-def inference_body(body: bytes) -> bytes:
-    """Remove Codex transport metadata rejected by MindsHub Inference."""
+def inference_body(body: bytes, task_model: str | None = None) -> bytes:
+    """Drop Codex metadata MindsHub Inference rejects, and review on the task's model."""
     try:
         payload = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return body
-    if not isinstance(payload, dict) or "client_metadata" not in payload:
+    if not isinstance(payload, dict):
         return body
-    payload.pop("client_metadata")
+    reviewing = bool(task_model) and payload.get("model") == CODEX_REVIEWER_MODEL
+    if "client_metadata" not in payload and not reviewing:
+        return body
+    payload.pop("client_metadata", None)
+    if reviewing:
+        payload["model"] = task_model
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
 
@@ -287,7 +297,7 @@ async def proxy_inference(request: Request, path: str, credentials: EngineCreden
     if not credentials.minds_api_key:
         raise HTTPException(status_code=409, detail="MindsHub is not connected")
 
-    body = inference_body(await read_inference_body(request))
+    body = inference_body(await read_inference_body(request), request.headers.get(TASK_MODEL_HEADER))
     headers = {**inference_headers(request, credentials.minds_api_key), **trace_headers(request)}
     headers = await engine_inference.prepare(request=request, path=path, body=body, headers=headers)
     url = inference_url(credentials.minds_url, path, request.url.query)

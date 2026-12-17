@@ -290,6 +290,7 @@ def test_a_member_reads_auths_branding_in_the_apps_keys(org):
     org.auth.branding["appearance"].update(
         accent="#0055ff", background_light="#fafafa", background_dark="#0b0b10", font="mono", radius=8,
         skin="custom", default_theme="dark", greeting="Hi", members_can_choose=False, guidelines="Plain words.",
+        house_style="swiss", allowed_styles=["swiss", "editorial"],
     )
     org.auth.branding["can_edit"] = True
     assert _get(org, ALICE) == {
@@ -303,7 +304,8 @@ def test_a_member_reads_auths_branding_in_the_apps_keys(org):
             "accent": "#0055ff", "background": "#fafafa", "backgroundLight": "#fafafa",
             "backgroundDark": "#0b0b10", "font": "mono", "radius": 8, "skin": "custom",
             "defaultTheme": "dark", "greeting": "Hi", "sidebarTitle": None, "sidebarTitleMode": "company",
-            "membersCanChoose": False, "guidelines": "Plain words.",
+            "membersCanChoose": False, "guidelines": "Plain words.", "houseStyle": "swiss",
+            "allowedStyles": ["swiss", "editorial"],
         },
         # auth's can_edit, not the manage-organization role.
         "canEdit": True,
@@ -1188,3 +1190,154 @@ def test_a_symlinked_skill_folder_pointing_inside_the_store_is_refused_too(org):
     (root / "someone-elses").mkdir(parents=True)
     (root / BRAND_GUIDELINES_SLUG).symlink_to(root / "someone-elses", target_is_directory=True)
     assert org_branding._safe_brand_skill_dir(_org_scope(org)) is None
+
+
+# ── Advanced: house style and allowed styles (ENG-5738) ─────────────────────
+
+
+class _FakeCatalog:
+    """anton's style catalog (anton.core.artifacts.styles.catalog), as far
+    as the server uses it."""
+
+    SLUGS = ("swiss", "editorial", "bauhaus")
+
+    @staticmethod
+    def is_slug(value):
+        return value in _FakeCatalog.SLUGS
+
+
+@pytest.fixture
+def catalog(monkeypatch):
+    monkeypatch.setattr(org_branding, "style_catalog", lambda: _FakeCatalog)
+    return _FakeCatalog
+
+
+def _validate(body: dict) -> int:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+
+    @app.put("/appearance")
+    def appearance(update: OrgAppearanceUpdate):
+        return update.auth_changes()
+
+    return TestClient(app).put("/appearance", json=body).status_code
+
+
+def test_the_advanced_fields_pass_through_to_auth(org):
+    _put(org, ADMIN, house_style="swiss", allowedStyles=["swiss", "editorial"])
+    assert org.auth.calls[-1][3] == {"house_style": "swiss", "allowed_styles": ["swiss", "editorial"]}
+    out = _get(org, ALICE)
+    assert (out["appearance"]["houseStyle"], out["appearance"]["allowedStyles"]) == ("swiss", ["swiss", "editorial"])
+
+
+def test_a_null_house_style_clears_it_and_null_or_empty_styles_allow_all(org):
+    _put(org, ADMIN, house_style="swiss", allowed_styles=["swiss"])
+    _put(org, ADMIN, house_style=None, allowed_styles=None)
+    assert org.auth.calls[-1][3] == {"house_style": None, "allowed_styles": []}
+    assert OrgAppearanceUpdate(house_style="  ", allowed_styles=[]).auth_changes() == {
+        "house_style": None, "allowed_styles": [],
+    }
+
+
+def test_a_stock_appearance_reads_no_house_style_and_all_styles(org):
+    out = _get(org, ALICE)
+    assert (out["appearance"]["houseStyle"], out["appearance"]["allowedStyles"]) == (None, [])
+
+
+def test_malformed_advanced_fields_from_auth_are_left_out(org):
+    _set_look(org.auth, house_style="Not A Slug", allowed_styles=["swiss", "swiss", "x" * 65, 3, "-bad", "editorial"])
+    out = _get(org, ALICE)
+    assert (out["appearance"]["houseStyle"], out["appearance"]["allowedStyles"]) == (None, ["swiss", "editorial"])
+    _set_look(org.auth, allowed_styles="swiss")
+    assert _get(org, ALICE)["appearance"]["allowedStyles"] == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"house_style": "Swiss"},
+        {"house_style": "-swiss"},
+        {"house_style": "x" * 65},
+        {"house_style": 3},
+        {"allowed_styles": "swiss"},
+        {"allowed_styles": ["swiss", "swiss"]},
+        {"allowed_styles": ["swiss", "Not A Slug"]},
+        {"allowed_styles": [f"style-{n}" for n in range(257)]},
+    ],
+)
+def test_advanced_fields_of_the_wrong_shape_are_a_422(body):
+    assert _validate(body) == 422, body
+
+
+def test_up_to_256_allowed_styles_whatever_the_catalogs_size():
+    assert _validate({"allowed_styles": [f"style-{n}" for n in range(256)]}) == 200
+
+
+def test_without_antons_catalog_only_the_shape_is_checked(org, monkeypatch):
+    monkeypatch.setattr(org_branding, "style_catalog", lambda: None)
+    _put(org, ADMIN, house_style="s7", allowed_styles=[f"s{n}" for n in range(200)])
+    assert org.auth.calls[-1][0] == "PATCH"
+
+
+def test_the_catalog_import_is_guarded():
+    """An anton without anton.core.artifacts.styles answers None, never an
+    ImportError, so this server runs on today's anton."""
+    catalog = org_branding.style_catalog()
+    assert catalog is None or callable(catalog.is_slug)
+
+
+def _patches(org) -> list:
+    return [call for call in org.auth.calls if call[0] == "PATCH"]
+
+
+def test_with_antons_catalog_a_slug_it_doesnt_know_is_a_422_and_reaches_no_one(org, catalog):
+    _put(org, ADMIN, house_style="swiss", allowed_styles=["swiss", "editorial"])
+    assert len(_patches(org)) == 1
+    _refused(lambda: _put(org, ADMIN, house_style="made-up"), 422, "'made-up' is not a style in the catalog")
+    _refused(lambda: _put(org, ADMIN, allowed_styles=["swiss", "made-up"]), 422, "made-up")
+    assert len(_patches(org)) == 1
+
+
+def test_the_house_style_must_be_allowed_as_the_look_will_be_saved(org):
+    """Checked against the change over the org's saved look, not only when
+    both fields arrive together."""
+    _refused(lambda: _put(org, ADMIN, house_style="bauhaus", allowed_styles=["swiss"]), 422, "allowed styles")
+    _put(org, ADMIN, house_style="swiss", allowed_styles=["swiss", "editorial"])
+    # Narrowing the allowed styles past the saved house style ...
+    _refused(lambda: _put(org, ADMIN, allowed_styles=["editorial"]), 422, "allowed styles")
+    # ... or a house style outside the saved allowed styles.
+    _refused(lambda: _put(org, ADMIN, house_style="bauhaus"), 422, "allowed styles")
+    assert len(_patches(org)) == 1
+    # Allowing every style, or clearing the house style, is always fine.
+    _put(org, ADMIN, allowed_styles=[])
+    _put(org, ADMIN, house_style="bauhaus")
+    _put(org, ADMIN, allowed_styles=["editorial"], house_style=None)
+    assert len(_patches(org)) == 4
+
+
+def test_auths_message_about_an_advanced_field_is_passed_on(org):
+    org.auth.patch_reply = MindsHubReply(
+        MindsHubAnswer.REFUSED, payload={"allowed_styles": ["Too many."]}, status_code=400,
+    )
+    _refused(lambda: _put(org, ADMIN, allowed_styles=["swiss"]), 422, "allowed_styles: Too many.")
+
+
+# ── the skill's logo advice (ENG-5738) ──────────────────────────────────────
+
+
+def test_the_skill_leaves_pages_to_the_brand_and_keeps_details_for_the_agents_own_files(org):
+    """Pages get the brand from the turn's ``brand``; the skill's colors,
+    type and logo are for the files the agent writes itself."""
+    org.auth.branding["logo_dark_url"] = f"{AUTH}/logo-dark?v=ghi"
+    _set_look(org.auth, accent="#0055ff")
+    _get(org, ALICE)
+    text = _skill_md(_org_scope(org))
+    assert "<img src=" not in text and 'rel="icon"' not in text and "HTML" not in text
+    assert "blocks" not in text
+    assert "get Acme's brand (colors, type, logo, guidelines and styles) automatically" in text
+    assert "generate_artifact or edit_artifact" in text and "don't restate it" in text
+    assert "for files you write yourself: a .pptx, a .docx, a chart image" in text
+    assert "Download the image from these stable public URLs" in text
+    assert f"- Logo (for light backgrounds): {AUTH}/logo\n" in text
