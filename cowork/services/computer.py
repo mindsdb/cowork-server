@@ -52,7 +52,6 @@ logger = logging.getLogger(__name__)
 
 ComputerUnavailableReason = Literal[
     "not_desktop", "agent_unsupported", "disabled", "not_registered", "org_disabled", "zdr_restricted",
-    "provider_unsupported",
 ]
 
 #: The voice routes' own reasons: ZDR (an unreadable answer included), or
