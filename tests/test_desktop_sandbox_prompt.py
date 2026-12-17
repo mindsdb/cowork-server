@@ -7,6 +7,7 @@ must not reach so far that a real system block is blamed on Cowork.
 
 from __future__ import annotations
 
+import re
 import sys
 
 import pytest
@@ -57,7 +58,46 @@ def test_the_rule_passes_the_note_on_with_the_advice(platform):
     rule = _desktop_sandbox_rule(platform)
     assert "`Cowork sandbox:` note" in rule
     assert "with or without a note" in rule
-    assert "open a chat in that project" in rule and "attach it to this chat" in rule
+
+
+@pytest.mark.parametrize(("platform", "project_folders"), [("darwin", False), ("darwin", True), ("win32", False)])
+def test_another_project_s_file_gets_the_move_first_then_a_new_chat(platform, project_folders):
+    rule = _desktop_sandbox_rule(platform, project_folders=project_folders)
+    move = rule.index("moving this chat to that project with \"Move to project\u2026\"")
+    assert move < rule.index("starting a new chat in that project")
+    if project_folders:
+        assert rule.index("starting a new chat in that project") < rule.index(
+            "adding that project's folder to this chat as a working folder")
+    else:
+        assert "adding that project's folder" not in rule
+    assert "open a chat in that project" not in rule
+
+
+@pytest.mark.parametrize(("platform", "project_folders"), [("darwin", False), ("darwin", True), ("win32", False)])
+def test_private_data_is_never_asked_for(platform, project_folders):
+    """A prompt injection can steer a cell to ``~/.anton/.env``: the agent must not ask for it."""
+    rule = _desktop_sandbox_rule(platform, project_folders=project_folders)
+    assert "A file the note calls private Cowork data is private: say so, and never ask them to attach or send it" in rule
+    assert "When the note can't tell another Cowork project from private data" in rule
+    attach = [s for s in rule.split(". ") if re.search(r"\battach\b", s) and "never ask" not in s]
+    if platform == "win32":
+        assert attach == ["Any other refused read is a file outside what this chat can reach: they can attach it to this chat"]
+    else:
+        assert attach == []
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_the_agent_says_cowork_blocked_it_never_the_word_sandbox(platform):
+    rule = _desktop_sandbox_rule(platform)
+    assert "tell the user Cowork blocked it and name the file; never use the word \"sandbox\" with them" in rule
+    assert "Cowork's sandbox blocked it" not in rule
+
+
+def test_on_a_mac_a_project_made_from_the_person_s_folder_reads():
+    for rule in (_desktop_sandbox_rule("darwin"), _desktop_sandbox_rule("darwin", project_folders=True)):
+        assert "other Cowork projects kept there included" in rule
+        assert "made from a folder of their own is not in Cowork's folders: your code can read it but not write" in rule
+    assert "folder of their own" not in _desktop_sandbox_rule("win32")
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
@@ -68,6 +108,7 @@ def test_the_ban_on_privacy_settings_covers_only_the_sandbox_s_refusals(platform
     assert banned == ["Never send them to system privacy settings for it"]
     before = sentences[sentences.index(banned[0]) - 1]
     assert before.startswith("When the sandbox refuses one of those files")
+    assert "name the file; never use the word" in before
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
@@ -94,12 +135,25 @@ def test_on_a_mac_working_folders_are_read_but_not_written():
     assert "You may read files in them" in context
     assert "refuses your code writing in them" in context
     assert "read and write files in them" not in context
+    # Nothing to ask permission for where nothing can be written.
+    assert "ask the user for permission" not in context
+    assert "list, search and read it in the scratchpad" in context
 
 
 def test_on_windows_working_folders_are_neither_read_nor_written():
     context = _working_folders_context(_FOLDERS, platform="win32")
     assert "refuses your code reading or writing them" in context
     assert "You may read" not in context
+    assert "ask the user for permission" not in context
+    assert "list, search and read it in the scratchpad" not in context
+    assert "search the project and every working folder" not in context
+    assert "for a file in a working folder, ask them to attach it" in context
+
+
+def test_without_the_desktop_sandbox_changes_in_working_folders_still_need_permission():
+    context = _working_folders_context(_FOLDERS)
+    assert "Before you change, move or delete any file in a working folder, ask the user for permission first." in context
+    assert "search the project and every working folder" in context
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])

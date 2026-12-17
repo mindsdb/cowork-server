@@ -1347,10 +1347,18 @@ def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
 
 # What the desktop sandbox lets the agent's code reach, by platform
 # (cowork/desktop_sandbox.py; anton's SeatbeltSandbox and AppContainerSandbox).
+#: A project made from a folder of the person's own lies outside Cowork's
+#: folders, so a Mac sandbox reads it like any other file.
+_ADOPTED_PROJECTS = (
+    "A Cowork project the person made from a folder of their own is not in Cowork's folders: your code can read "
+    "it but not write in it."
+)
+
 _DESKTOP_SANDBOX_REACH = {
     "darwin": (
-        "It refuses reading Cowork's own folders, other Cowork projects included, the login keychain "
-        "and `~/.anton`, and it refuses writing anywhere outside this project."
+        "It refuses reading Cowork's own folders, other Cowork projects kept there included, the login keychain "
+        "and `~/.anton`, and it refuses writing anywhere outside this project. "
+        f"{_ADOPTED_PROJECTS}"
     ),
     "win32": (
         "It lets your code read only this project, the conversation's attachments and skills, "
@@ -1379,9 +1387,10 @@ _WITHHELD = "`.anton`, `conversations` and `skills`"
 
 # What the Mac sandbox reaches when it can grant other projects' folders.
 _MAC_REACH_WITH_PROJECT_FOLDERS = (
-    "It refuses reading Cowork's own folders, other Cowork projects included unless one is added below as a "
+    "It refuses reading Cowork's own folders, other Cowork projects kept there included unless one is added below as a "
     "working folder, the login keychain and `~/.anton`, and it refuses writing anywhere outside this project "
-    f"and those added project folders. Inside an added project folder it refuses the {_WITHHELD} folders."
+    f"and those added project folders. Inside an added project folder it refuses the {_WITHHELD} folders. "
+    f"{_ADOPTED_PROJECTS}"
 )
 
 # How another project's folder reads on a Mac: granted, without its withheld folders.
@@ -1410,19 +1419,29 @@ def _desktop_sandbox_rule(platform: str | None, *, project_folders: bool = False
     project_folders = project_folders and platform == "darwin"
     if project_folders:
         reach = _MAC_REACH_WITH_PROJECT_FOLDERS
-    other_project = (
-        "they can open a chat in that project or add that project's folder to this chat as a working folder"
-        if project_folders
-        else "they can open a chat in that project"
+    working_folder = (
+        ", and third, adding that project's folder to this chat as a working folder" if project_folders else ""
+    )
+    other_reads = (
+        "Any other refused read is a file outside what this chat can reach: they can attach it to this chat. "
+        if platform == "win32"
+        else ""
     )
     return (
         f"Your code runs in Cowork's sandbox on this computer. {reach} "
         "A refusal usually comes with a `Cowork sandbox:` note in the scratchpad result: pass its advice on. "
-        "When the sandbox refuses one of those files, with or without a note, tell the user Cowork's sandbox "
-        "blocked it and name the file. Never send them to system privacy settings for it. "
-        f"For a refused read: if the file belongs to another Cowork project, {other_project}; "
-        "otherwise they can attach it to this chat. "
-        "For a refused write: save the file in this project instead and tell them where. "
+        "When the sandbox refuses one of those files, with or without a note, tell the user Cowork blocked it "
+        "and name the file; never use the word \"sandbox\" with them. "
+        "Never send them to system privacy settings for it. "
+        "A file the note calls private Cowork data is private: say so, and never ask them to attach or send it. "
+        "For a file in another Cowork project, suggest first moving this chat to that project with "
+        "\"Move to project\u2026\", which keeps the chat's history, second, starting a new chat in that project"
+        f"{working_folder}. "
+        "When the note can't tell another Cowork project from private data, give that same advice for the "
+        "project case and say that otherwise the file is private; never ask them to attach it. "
+        f"{other_reads}"
+        "For a refused write: save the file in this project instead and tell them where, unless the note says the "
+        "place is in another Cowork project. "
         "A failed read is a real system block only when a note says that read comes from the operating system, "
         "or when the sandbox allows reading that file: then say so, and you may name the privacy setting that "
         "fixes it. A refused write is never fixed by a privacy setting. "
@@ -1458,11 +1477,19 @@ def _working_folders_context(
             + "\n".join(f"  - {path}" for path in projects)
             + _PROJECT_FOLDERS_ACCESS
         )
-    return (
-        context
-        + " Before you change, move or delete any file in a working folder, ask the user for permission first."
-        " Keep creating artifacts in the project as usual."
-        " Leave any .anton/ directory inside a working folder alone."
+    sandboxed = platform in ("darwin", "win32")
+    if not sandboxed:
+        context += " Before you change, move or delete any file in a working folder, ask the user for permission first."
+    elif projects:
+        context += " Before you change, move or delete any file in an added project folder, ask the user for permission first."
+    context += " Keep creating artifacts in the project as usual. Leave any .anton/ directory inside a working folder alone."
+    if platform == "win32":
+        return context + (
+            " When the user names a file without saying which folder, search the project before saying it is"
+            " missing; for a file in a working folder, ask them to attach it."
+            " Never answer about a different file instead."
+        )
+    return context + (
         " To find or read a file in a working folder, list, search and read it in the scratchpad;"
         " do not use read_text_file or select_path for it, because they cannot open working-folder files."
         " When the user names a file without saying which folder, search the project and every working folder"

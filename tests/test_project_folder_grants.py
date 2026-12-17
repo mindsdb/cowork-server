@@ -57,9 +57,15 @@ def test_on_windows_and_without_the_sandbox_a_project_folder_changes_nothing(pla
 
 def test_the_mac_rule_tells_how_to_reach_another_projects_file():
     rule = _desktop_sandbox_rule("darwin", project_folders=True)
-    assert "add that project's folder to this chat as a working folder" in rule
+    assert "adding that project's folder to this chat as a working folder" in rule
     assert "Inside an added project folder it refuses the `.anton`, `conversations` and `skills` folders." in rule
-    assert "add that project's folder" not in _desktop_sandbox_rule("darwin")
+    assert "adding that project's folder" not in _desktop_sandbox_rule("darwin")
+
+
+def test_changes_in_an_added_project_folder_still_need_permission():
+    context = _working_folders_context([_ORDINARY, _PROJECT], platform="darwin", project_folders=[_PROJECT])
+    assert "Before you change, move or delete any file in an added project folder, ask the user for permission first." in context
+    assert "any file in a working folder, ask" not in context
 
 
 # ── each turn's folders ──────────────────────────────────────────────────────
