@@ -200,7 +200,9 @@ def test_a_folder_factory_keeps_worktrees_in_is_refused(engine, home):
 
 def test_another_stores_project_folder_is_refused(engine, home, monkeypatch):
     theirs = _folder(home / "Documents" / "theirs")
-    others = OtherStoresFolders(project_folders=[ProjectFolder(folder=theirs, project_name="Their notes")])
+    others = OtherStoresFolders(
+        project_folders=[ProjectFolder(folder=theirs, project_name="Their notes", kind="location", project_id=None)],
+    )
     monkeypatch.setattr("cowork.factory.other_stores.other_stores_folders", lambda *, db_uri: others)
     with pytest.raises(ProjectLocationRefused) as refused:
         _create(engine, "notes", theirs)

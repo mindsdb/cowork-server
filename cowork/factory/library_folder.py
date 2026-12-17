@@ -1227,7 +1227,7 @@ def _saved_setting(*, session: Session, project_id: UUID, picked: str) -> Projec
     return _answer(session=session, project_id=project_id)
 
 
-def _in_place_folders(*, session: Session, project_id: UUID) -> list[ProjectFolder]:
+def _in_place_folders(*, session: Session, project_id: UUID | None) -> list[ProjectFolder]:
     """Each folder a project in this store has its agents work in in place,
     by project name: its own folder (``Project.path``), which Anton's chats
     get whole, and each folder it lists and each checkout with no remote
@@ -1239,7 +1239,8 @@ def _in_place_folders(*, session: Session, project_id: UUID) -> list[ProjectFold
     still run in its checkout.
 
     ``project_id``'s own folder is left out, so a project may keep its
-    Library in its own Location: its agents' edits there list as outside
+    Library in its own Location (``None``, for a project not made yet,
+    leaves none out): its agents' edits there list as outside
     versions, as they do in the project's own extra folders. A folder it
     lists still counts, since Factory's agents work there in place and the
     folder's own check refuses a Library folder from its side
