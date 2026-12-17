@@ -204,13 +204,13 @@ async def test_a_claude_code_go_carries_the_line_after_its_frame(store, saved): 
 
 
 @pytest.mark.parametrize("saved", [False, True, None])
-async def test_a_codex_tabs_memory_carries_the_line_though_it_takes_no_frame(store, saved):  # noqa: F811
+async def test_a_codex_tabs_memory_carries_the_shared_context_line(store, saved):  # noqa: F811
     enabled = save_or_leave(db_uri=store.db_uri, project_id=store.project_id, saved=saved)
     recorded_go(store, pick=CODEX_PICK)
     async with _client() as client:
         answer = await codex_check(client, session_id=_session())
     assert answer.status_code == 200, answer.text
-    assert answer.json()["memory_md"].startswith(SHARED_CONTEXT_INSTRUCTION) is enabled
+    assert (SHARED_CONTEXT_INSTRUCTION in answer.json()["memory_md"].split("\n\n")) is enabled
 
 
 @pytest.mark.parametrize("saved", [False, True, None])

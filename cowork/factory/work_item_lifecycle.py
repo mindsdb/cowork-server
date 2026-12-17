@@ -24,10 +24,10 @@ from cowork.factory.ask_records import draft_pr_of, linear_kind_of
 from cowork.factory.branch_worktrees import branch_operation_lock
 from cowork.factory.contract import SESSION_ID_PATTERN, SessionCloseEnd
 from cowork.factory.environment import factory_owner_user_id
-from cowork.factory.handoffs import wrote_closing_note
+from cowork.factory.handoffs import starts_on_their_way, wrote_closing_note
 from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
-    Action, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
+    Action, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
 )
 from cowork.factory.lifecycle_wake import cleanup_wake
 from cowork.factory.mail import notify_coordinator_in_transaction
@@ -345,6 +345,13 @@ def _receipt(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action
 
 
 def _pending_matches(db: Session, rows: list[FactoryWorkItemRow], choice: Confirmation, action: Action) -> bool:
+    if choice.close_handoff is not None:
+        from cowork.factory.snapshot import handoff_choices
+
+        item = _read(session=db, row=rows[0])
+        starts = starts_on_their_way(session=db, owner_user_id=item.owner_user_id)
+        _, current = handoff_choices(session=db, item=item, start_pending=item.id in starts)
+        return current == choice.close_handoff
     pending = choice.pending
     if pending is None:
         return True
@@ -393,10 +400,17 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
 
     ``end_idle_agents`` counts an Idle agent as done with its step: the close ends it with the work item
     (``work_item_close_ends``) instead of listing it as running."""
+    if choice.close_handoff is not None and (
+        len(ids) != 1 or action != "done" or isinstance(choice, BulkChange) or choice.pending is not None
+    ):
+        return LifecycleResult(kind="stale")
     ordered = sorted(ids)
     selection = _selection_key(action, ordered)
     request_scope = selection if choice.pending is None else hashlib.sha256(
         json.dumps([selection, choice.pending.model_dump()], sort_keys=True).encode()).hexdigest()
+    if choice.close_handoff is not None:
+        request_scope = hashlib.sha256(json.dumps([request_scope, choice.close_handoff.model_dump()],
+                                                  sort_keys=True).encode()).hexdigest()
     with ExitStack() as locks:
         for item_id in ordered:
             locks.enter_context(work_item_lock(item_id))
@@ -479,7 +493,7 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                     return LifecycleResult(kind="stale")
                 checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id),
                                      end_idle=end_idle_agents))
-            result, token = _findings(checks, action, selection)
+            result, token = _findings(checks, action, request_scope if choice.close_handoff else selection)
             hazards = result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches
             stale = choice.confirm and choice.confirmation_token != token
             prompted = any(c.cleanup_only or (action == "done" and c.item.pending_close == "merge") for c in checks)
