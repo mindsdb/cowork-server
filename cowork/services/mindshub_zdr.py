@@ -47,18 +47,15 @@ async def zdr_on(*, bearer_token: str, org_id: str, user_id: str) -> bool:
     return await zdr_state(bearer_token=bearer_token, org_id=org_id, user_id=user_id) is not ZdrState.OFF
 
 
-def self_hosted_skips_zdr(settings) -> bool:
-    """Whether a self-hosted server must not read ZDR with its stored MindsHub key.
-
-    It reads only for a role on the MindsHub its operator set, and only from an auth host the
-    operator chose: ``AUTH_SERVICE_BASE_URL``, or the default one when ``MINDS_URL`` is its API host.
-    The read never goes to ``MINDS_URL`` itself. Skipping answers UNKNOWN, which only keeps Jev off."""
-    from cowork.common.settings.user_settings import Provider, mindshub_url_configured
+def self_hosted_auth_host_unchosen(settings) -> bool:
+    """Whether a self-hosted server has no auth host the operator chose for a ZDR read with its
+    stored MindsHub key: ``AUTH_SERVICE_BASE_URL``, or the default one when ``MINDS_URL`` is its
+    API host. Without ``MINDS_URL`` there is none. The read never goes to ``MINDS_URL`` itself."""
+    from cowork.common.settings.user_settings import mindshub_url_configured
 
     if get_app_settings().deployment_kind != "self-hosted":
         return False
-    roles = (settings.resolved_planning_provider, settings.resolved_coding_provider, settings.resolved_router_provider)
-    if not mindshub_url_configured(settings) or Provider.MINDS_CLOUD not in roles:
+    if not mindshub_url_configured(settings):
         return True
     if OAuthSettings().auth_service_base_url:
         return False
@@ -66,11 +63,31 @@ def self_hosted_skips_zdr(settings) -> bool:
     return not swapped or auth_host != (urlsplit(default_minds_auth_host()).hostname or "")
 
 
-async def zdr_state_for(*, scope, settings, org_bearer: str = "", turn_key: str = "") -> ZdrState:
-    """``zdr_state`` asked as the caller: their bearer on the web, else the turn's key or the stored MindsHub key."""
+def self_hosted_skips_zdr(settings) -> bool:
+    """Whether a self-hosted server must not read ZDR for the agent's turns: no role runs on
+    MindsHub, or ``self_hosted_auth_host_unchosen``.
+
+    A skipped read answers UNKNOWN, and callers that ask ``zdr_on`` count it as on. So Jev stays
+    off, and when the router runs on MindsHub the first take is skipped and every turn runs the
+    full agent. ``AUTH_SERVICE_BASE_URL`` gives such a server a read of its own."""
+    from cowork.common.settings.user_settings import Provider
+
+    if get_app_settings().deployment_kind != "self-hosted":
+        return False
+    roles = (settings.resolved_planning_provider, settings.resolved_coding_provider, settings.resolved_router_provider)
+    return Provider.MINDS_CLOUD not in roles or self_hosted_auth_host_unchosen(settings)
+
+
+async def zdr_state_for(
+    *, scope, settings, org_bearer: str = "", turn_key: str = "", runs_on_mindshub: bool = False,
+) -> ZdrState:
+    """``zdr_state`` asked as the caller: their bearer on the web, else the turn's key or the stored MindsHub key.
+
+    ``runs_on_mindshub``: the caller (Code mode) runs on MindsHub whatever the agent's roles are."""
     from cowork.common.settings.user_settings import Provider, provider_api_key_str
 
-    if self_hosted_skips_zdr(settings):
+    skip = self_hosted_auth_host_unchosen(settings) if runs_on_mindshub else self_hosted_skips_zdr(settings)
+    if skip:
         return ZdrState.UNKNOWN
     if scope.org_mode and org_bearer:
         bearer = org_bearer

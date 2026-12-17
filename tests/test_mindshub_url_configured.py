@@ -13,6 +13,7 @@ from starlette.requests import Request
 
 import cowork.models.setting  # noqa: F401  (registers the settings table)
 from cowork.api.v1.endpoints import coding, coding_runtime
+from cowork.common.settings import user_settings
 from cowork.coding import runtime
 from cowork.coding.engines.base import EngineCredentials
 from cowork.common.settings import runtime_credential
@@ -245,3 +246,28 @@ def test_self_hosted_router_set_to_an_unkeyed_provider_drops_that_providers_mode
     settings = _own_endpoint_only(openai_compatible_api_key="k", router_provider=Provider.ANTHROPIC, router_model="claude-x")
     assert settings.resolved_router_provider is Provider.OPENAI_COMPATIBLE
     assert settings.resolved_router_model is None
+
+
+def _agent_on_anthropic() -> UserSettings:
+    return UserSettings(
+        minds_api_key="mdb_x", anthropic_api_key="sk-ant", planning_provider=Provider.ANTHROPIC,
+        coding_provider=Provider.ANTHROPIC, router_provider=Provider.ANTHROPIC,
+    )
+
+
+def test_self_hosted_code_mode_reads_zdr_from_mindshub_whatever_the_agent_runs_on(
+    self_hosted, mindshub_asked, monkeypatch
+):
+    # Codex always runs on MindsHub, so its web search follows MindsHub's ZDR answer.
+    monkeypatch.setenv("MINDS_URL", "https://api.mindshub.ai/v1")
+    runtime._zdr_known_on(coding._credentials(_agent_on_anthropic(), LOCAL_SCOPE))
+    assert mindshub_asked == ["mdb_x"]
+
+
+def test_self_hosted_remote_code_run_reads_zdr_from_mindshub_whatever_the_agent_runs_on(
+    self_hosted, mindshub_asked, monkeypatch
+):
+    monkeypatch.setenv("MINDS_URL", "https://api.mindshub.ai/v1")
+    monkeypatch.setattr(user_settings, "get_user_settings", lambda _scope: _agent_on_anthropic())
+    asyncio.run(coding_runtime._zdr_known_on(LOCAL_SCOPE))
+    assert mindshub_asked == ["mdb_x"]

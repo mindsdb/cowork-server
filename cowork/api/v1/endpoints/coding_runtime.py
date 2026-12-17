@@ -146,7 +146,7 @@ async def _zdr_known_on(scope: TenantScope) -> bool:
         settings = await run_on_unit_threads(partial(get_user_settings, scope))
         # Tasks carry no org; on the desktop it's the mounted one, which also enables the recent-answer fallback.
         zdr_scope = replace(scope, org_id=zdr_org_id(scope))
-        return await zdr_state_for(scope=zdr_scope, settings=settings) is ZdrState.ON
+        return await zdr_state_for(scope=zdr_scope, settings=settings, runs_on_mindshub=True) is ZdrState.ON
     except Exception:
         logger.warning("Could not read ZDR for a remote coding run; keeping its web search", exc_info=True)
         return False
