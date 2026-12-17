@@ -27,6 +27,9 @@ class SkillFolderRefusal(StrEnum):
     FILE_CHANGED = "skill_file_changed"
     #: The content isn't UTF-8, holds a NUL, or passes the Skills Library's byte cap.
     FILE_INVALID = "skill_file_invalid"
+    #: The folder refused the write: no permission, a read-only volume, or no room left. A later try can land once
+    #: the person fixes the folder.
+    FILE_UNWRITABLE = "skill_file_unwritable"
 
 
 #: The HTTP status each refusal answers with.
@@ -38,6 +41,7 @@ SKILL_FOLDER_REFUSAL_STATUS: dict[SkillFolderRefusal, int] = {
     SkillFolderRefusal.FILE_NOT_LISTED: 404,
     SkillFolderRefusal.FILE_CHANGED: 409,
     SkillFolderRefusal.FILE_INVALID: 422,
+    SkillFolderRefusal.FILE_UNWRITABLE: 409,
 }
 
 #: What each refusal says, in the detail of its answer.
@@ -52,6 +56,10 @@ SKILL_FOLDER_REFUSAL_MESSAGE: dict[SkillFolderRefusal, str] = {
     SkillFolderRefusal.FILE_NOT_LISTED: "That file isn't one of this skill's editable files.",
     SkillFolderRefusal.FILE_CHANGED: "The file changed on disk since it was read. Reload it and edit again.",
     SkillFolderRefusal.FILE_INVALID: "The content must be UTF-8 text with no NUL, within the Skills Library's size limit.",
+    SkillFolderRefusal.FILE_UNWRITABLE: (
+        "Cowork couldn't save the file in the skill's folder. Check that the folder is writable and the disk has "
+        "room, then try again."
+    ),
 }
 
 

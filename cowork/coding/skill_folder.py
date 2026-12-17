@@ -7,8 +7,10 @@ branch and the Skills Library refreshes and applies the source.
 
 Cowork never runs a Git command that writes in the folder. Its reads pass ``GIT_OPTIONAL_LOCKS=0``, so ``git status``
 leaves the folder's index as it was, and they drop the variables that would point Git at another repository
-(``REPOSITORY_VARIABLES``). A write replaces one file the read lists, through folders opened without following links,
-and only while the file still holds the bytes the edit started from.
+(``REPOSITORY_VARIABLES``). A read and a write list the skill folder through the one folder they opened without following
+links, and a write replaces one file that listing names, below that same opened folder, only while the file still
+holds the bytes the edit started from. A write the folder refuses (no permission, a read-only volume, no room) answers
+``skill_file_unwritable``.
 """
 
 from __future__ import annotations
@@ -21,7 +23,6 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
 
 from cowork.coding.git_transport import is_local_git_source
 from cowork.coding.guidance_items import discover_guidance_items
@@ -32,7 +33,7 @@ from cowork.coding.skill_library import (
     ReadableFile,
     SkillLibraryService,
     document_text,
-    readable_files,
+    readable_files_in,
 )
 from cowork.coding.skill_models import (
     SkillSourceFolderStatus,
@@ -41,14 +42,13 @@ from cowork.coding.skill_models import (
     TeamSkillFolderWrite,
     TeamSkillSource,
 )
-from cowork.coding.workspace import WorkspaceError
-from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_atomic_write, dir_lstat, dir_open, read_bounded
+from cowork.coding.workspace import GitResult, WorkspaceError
+from cowork.common.paths import (
+    O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_atomic_write, dir_lstat, dir_open, dir_stat, open_pinned_child, read_bounded,
+)
 from cowork.factory.lineage import CheckoutUnreadable, checkout_head
-from cowork.factory.watched_files import named_folder, read_named_file
+from cowork.factory.watched_files import named_folder
 from cowork.factory.work_item_branch import REPOSITORY_VARIABLES
-
-if TYPE_CHECKING:
-    import subprocess
 
 #: The most uncommitted paths a folder's status names; ``uncommitted_count`` counts them all.
 UNCOMMITTED_MAX = 50
@@ -101,46 +101,46 @@ class TeamSkillFolders:
 
     def read(self, item_id: str, *, path: str | None = None) -> TeamSkillFolderDocument:
         """One file of a team skill, read from the working tree of its source's folder, with every editable file
-        of the skill folder. ``path`` is relative to the skill folder and defaults to the skill's own file."""
+        of the skill folder. ``path`` is relative to the skill folder and defaults to the skill's own file. The
+        listing and the file come from the one folder the read opened (``_pinned_listing``)."""
         folder = self._skill_folder(item_id)
-        listed = self._listed(folder)
         selected = path or folder.document
-        if selected not in {file.path for file in listed}:
-            raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED)
-        body = read_named_file(
-            base=folder.tree, parts=(*folder.parts, *PurePosixPath(selected).parts), limit=MAX_DOCUMENT_BYTES,
-        )
-        if not isinstance(body, bytes):
+        with self._pinned_listing(folder) as (directory, listed):
+            if selected not in {file.path for file in listed}:
+                raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED)
+            body = _read_listed_file(directory, PurePosixPath(selected).parts)
+        if body is None:
             # The file went, or a link or something other than a file took its name, since the listing.
             raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED)
-        return TeamSkillFolderDocument(
-            item_id=folder.item_id,
-            source_id=folder.source.id,
-            skill_path=PurePosixPath(*folder.parts).as_posix() if folder.parts else ".",
-            files=[TeamSkillFolderFile(path=file.path, size=file.size, sha256=file.sha256) for file in listed],
-            selected_path=selected,
-            content=self._text(body),
-            sha256=hashlib.sha256(body).hexdigest(),
-        )
+        return _document(folder, files=listed, selected=selected, content=self._text(body), data=body)
 
     def write(self, request: TeamSkillFolderWrite) -> TeamSkillFolderDocument:
         """Replace one listed file of a team skill in its source's folder with ``request.content``'s UTF-8 bytes,
         while the file still holds the bytes ``request.base_sha256`` names. The file keeps its permission bits and
-        extended attributes. Nothing is staged or committed."""
+        extended attributes. Nothing is staged or committed. The answer is built from the bytes written, never from a
+        second read of the file, which someone may have changed again since."""
         folder = self._skill_folder(request.item_id)
-        if request.path not in {file.path for file in self._listed(folder)}:
-            raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED)
         data = self._content(request.content)
-        *below, name = PurePosixPath(request.path).parts
-        with self._directory(folder, *below) as directory:
-            try:
-                dir_atomic_write(
-                    directory, name, content=data, mode=_file_mode(directory, name), keep_attributes=True,
-                    may_replace=lambda folder_dir, entry: _holds_digest(folder_dir, entry, expected=request.base_sha256),
-                )
-            except FileExistsError as error:
-                raise SkillFolderRefused(SkillFolderRefusal.FILE_CHANGED) from error
-        return self.read(request.item_id, path=request.path)
+        with self._pinned_listing(folder) as (directory, listed):
+            if request.path not in {file.path for file in listed}:
+                raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED)
+            # Split only a listed path, which has a file name: ``.`` has no parts at all.
+            *below, name = PurePosixPath(request.path).parts
+            with _opened_below(directory, below) as parent:
+                try:
+                    dir_atomic_write(
+                        parent, name, content=data, mode=_file_mode(parent, name), keep_attributes=True,
+                        may_replace=lambda folder_dir, entry: _holds_digest(
+                            folder_dir, entry, expected=request.base_sha256,
+                        ),
+                    )
+                except FileExistsError as error:
+                    raise SkillFolderRefused(SkillFolderRefusal.FILE_CHANGED) from error
+                except OSError as error:
+                    raise SkillFolderRefused(SkillFolderRefusal.FILE_UNWRITABLE) from error
+        written = ReadableFile(path=request.path, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        files = [written if file.path == request.path else file for file in listed]
+        return _document(folder, files=files, selected=request.path, content=request.content, data=data)
 
     def _folder_source(self, source_id: str, *, missing: SkillFolderRefusal) -> TeamSkillSource:
         try:
@@ -216,24 +216,37 @@ class TeamSkillFolders:
             )
         return named.returncode == 0 and named.stdout.strip() != source.applied_revision
 
-    def _listed(self, folder: _SkillFolder) -> list[ReadableFile]:
+    @contextmanager
+    def _pinned_listing(self, folder: _SkillFolder) -> Iterator[tuple[PinnedDir, list[ReadableFile]]]:
+        """The skill folder, opened without following a link, and its editable files, listed through that opened
+        folder (``readable_files_in``). Once the walk ends, the folder's path must still name the folder it opened,
+        the same device and inode, so a folder swapped during the walk refuses as a changed file."""
         with self._directory(folder) as directory:
-            return readable_files(directory.path)
+            listed = readable_files_in(directory)
+            opened = dir_stat(directory, ".")
+            try:
+                with self._directory(folder) as again:
+                    named = dir_stat(again, ".")
+            except SkillFolderRefused as error:
+                raise SkillFolderRefused(SkillFolderRefusal.FILE_CHANGED) from error
+            if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+                raise SkillFolderRefused(SkillFolderRefusal.FILE_CHANGED)
+            yield directory, listed
 
     @contextmanager
-    def _directory(self, folder: _SkillFolder, *below: str) -> Iterator[PinnedDir]:
-        """The skill folder, or a folder ``below`` it, opened without following a link at any level below the
-        source's folder. A link or nothing at one of those levels refuses as a file the read doesn't list."""
+    def _directory(self, folder: _SkillFolder) -> Iterator[PinnedDir]:
+        """The skill folder, opened without following a link at any level below the source's folder. A link or
+        nothing at one of those levels refuses as a file the read doesn't list."""
         with ExitStack() as stack:
             try:
-                directory = stack.enter_context(named_folder(base=folder.tree, parts=(*folder.parts, *below)))
+                directory = stack.enter_context(named_folder(base=folder.tree, parts=folder.parts))
             except OSError as error:
                 if error.errno not in _NOTHING_THERE:
                     raise
                 raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED) from error
             yield directory
 
-    def _git(self, tree: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    def _git(self, tree: Path, *args: str) -> GitResult:
         return self.git.run(tree, *args, check=False, environment=dict(_READ_ENVIRONMENT), unset=REPOSITORY_VARIABLES)
 
     @staticmethod
@@ -253,7 +266,62 @@ class TeamSkillFolders:
         return data
 
 
-def _git_failure(*, result: subprocess.CompletedProcess[str], fallback: str) -> str:
+def _document(
+    folder: _SkillFolder, *, files: list[ReadableFile], selected: str, content: str, data: bytes,
+) -> TeamSkillFolderDocument:
+    """The answer for ``selected``, whose bytes are ``data`` and whose text is ``content``, among ``files``."""
+    return TeamSkillFolderDocument(
+        item_id=folder.item_id,
+        source_id=folder.source.id,
+        skill_path=PurePosixPath(*folder.parts).as_posix() if folder.parts else ".",
+        files=[TeamSkillFolderFile(path=file.path, size=file.size, sha256=file.sha256) for file in files],
+        selected_path=selected,
+        content=content,
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+
+
+@contextmanager
+def _opened_below(directory: PinnedDir, parts: list[str] | tuple[str, ...]) -> Iterator[PinnedDir]:
+    """The folder ``parts`` below the opened ``directory``, each level opened without following a link. A level
+    that went, or turned into a link or a file, since the listing refuses as a changed file."""
+    with ExitStack() as stack:
+        current = directory
+        for name in parts:
+            try:
+                current = open_pinned_child(current, name)
+            except OSError as error:
+                if error.errno not in _NOTHING_THERE:
+                    raise
+                raise SkillFolderRefused(SkillFolderRefusal.FILE_CHANGED) from error
+            stack.callback(current.close)
+        yield current
+
+
+def _read_listed_file(directory: PinnedDir, parts: tuple[str, ...]) -> bytes | None:
+    """The bytes of the regular file at ``parts`` below the opened ``directory``, through no link, up to
+    ``MAX_DOCUMENT_BYTES``; None when nothing, a link, anything but a regular file or a file past the cap is
+    there. Any other failed read raises."""
+    *below, name = parts
+    try:
+        with _opened_below(directory, below) as parent:
+            fd = dir_open(parent, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except SkillFolderRefused:
+        return None
+    except OSError as error:
+        if error.errno in _NOTHING_THERE:
+            return None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DOCUMENT_BYTES:
+            return None
+        return b"".join(read_bounded(fd, info.st_size))
+    finally:
+        os.close(fd)
+
+
+def _git_failure(*, result: GitResult, fallback: str) -> str:
     """What a failed Git read printed, or ``fallback`` when it printed nothing."""
     return (result.stderr or fallback).strip()[:4_000]
 

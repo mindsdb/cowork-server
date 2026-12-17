@@ -50,7 +50,11 @@ from cowork.services.skill_adaptation import (
     AdaptationConflict,
     AdaptationRead,
     AdaptFormUnavailable,
+    AdaptRefusal,
+    TeamSkillInvalid,
     TeamSkillMismatch,
+    TeamSkillNotFound,
+    TeamSkillTooLarge,
     TeamSkillUnavailable,
     ThinHeaderMissing,
     adapt,
@@ -1205,32 +1209,43 @@ def _replaces_a_builtin(service: SkillService, skill: Skill, folders: SkillStore
         return adaptation_of(service, skill, folders=folders) is not None
 
 
+def _refused(status_code: int, detail: str, code: AdaptRefusal | None = None) -> HTTPException:
+    """An adaptation route's refusal, with ``code`` in ERROR_CODE_HEADER when it has one."""
+    return HTTPException(
+        status_code=status_code, detail=detail, headers={ERROR_CODE_HEADER: code} if code is not None else None,
+    )
+
+
 @contextmanager
 def _adaptation_refusals() -> Iterator[None]:
-    """The adaptation routes' answers to each refusal of cowork.services.skill_adaptation."""
+    """The adaptation routes' answers to each refusal of cowork.services.skill_adaptation. Each refusal of a copy of
+    a team's skill carries its AdaptRefusal code, which the desktop turns into its own sentence."""
     try:
         yield
     except AdaptationConflict as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
-    except (ThinHeaderMissing, SkillDocumentInvalid, TeamSkillMismatch) as e:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(e)) from e
+        raise _refused(status.HTTP_409_CONFLICT, str(e), e.code) from e
+    except TeamSkillMismatch as e:
+        raise _refused(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e), e.code) from e
+    except TeamSkillInvalid as e:
+        raise _refused(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e), AdaptRefusal.TEAM_SKILL_INVALID) from e
+    except TeamSkillTooLarge as e:
+        raise _refused(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e), AdaptRefusal.TEAM_SKILL_TOO_LARGE) from e
+    except (ThinHeaderMissing, SkillDocumentInvalid) as e:
+        raise _refused(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     except AdaptFormUnavailable as e:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=ADAPT_FORM_UNAVAILABLE,
-            headers={ERROR_CODE_HEADER: ADAPT_FORM_UNAVAILABLE},
-        ) from e
+        raise _refused(status.HTTP_422_UNPROCESSABLE_CONTENT, ADAPT_FORM_UNAVAILABLE, ADAPT_FORM_UNAVAILABLE) from e
     except SkillAlreadyExistsError as e:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+        raise _refused(status.HTTP_409_CONFLICT, str(e), AdaptRefusal.SKILL_NAME_TAKEN) from e
     except SkillImmutableError as e:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e)) from e
+        raise _refused(status.HTTP_403_FORBIDDEN, str(e)) from e
+    except TeamSkillNotFound as e:
+        raise _refused(status.HTTP_404_NOT_FOUND, str(e), AdaptRefusal.TEAM_SKILL_NOT_FOUND) from e
     except SkillNotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+        raise _refused(status.HTTP_404_NOT_FOUND, str(e)) from e
     except FactorySkillUnavailable as e:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Packaged skill is unavailable."
-        ) from e
+        raise _refused(status.HTTP_503_SERVICE_UNAVAILABLE, "Packaged skill is unavailable.") from e
     except TeamSkillUnavailable as e:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
+        raise _refused(status.HTTP_503_SERVICE_UNAVAILABLE, str(e), AdaptRefusal.TEAM_SKILL_UNAVAILABLE) from e
 
 
 def _adaptation_service(scoped: ScopedSession, viewer: SkillViewer | None) -> SkillService:
@@ -1275,12 +1290,16 @@ async def adapt_skill(
     """Make the caller's own version of a Factory built-in under its name, or with
     ``teamItemId`` of that team library item's skill, read from its source's clone at the
     applied revision (skill_adaptation.adapt_team_skill). 404 for a name outside the Factory
-    set with no ``teamItemId``, and for an item that isn't a team skill in the library; 409
-    when the store already holds the caller's version or a skill of the name; 422 for a thin
-    body without its first line, for an item whose skill has another name or a name no
-    skill may take, and with
-    ADAPT_FORM_UNAVAILABLE for a thin version of a team skill that claims no Factory name;
-    503 while the team's source is changing; 403 where adapting isn't available."""
+    set with no ``teamItemId``; 422 for a thin body without its first line; 403 where
+    adapting isn't available. A team skill's refusals carry their AdaptRefusal code in
+    X-MindsHub-Error-Code: 404 team_skill_not_found for an item that isn't a team skill in
+    the library; 409 skill_name_taken when the store already holds the caller's version or
+    a skill of the name; 409 team_skill_unavailable when the source's clone is gone, and
+    503 while the source is changing or can't be read; 422 team_skill_mismatch for an item
+    whose skill has another name, team_name_unusable for a name no skill may take,
+    team_skill_invalid for a SKILL.md Cowork can't read, team_skill_too_large past a full
+    copy's limits, and adapt_form_unavailable for a thin version of a team skill that
+    claims no Factory name."""
     change = (
         partial(
             adapt_team_skill, team_item_id=body.team_item_id, form=body.form, body=body.instructions,

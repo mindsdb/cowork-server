@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -492,6 +493,8 @@ def test_a_folder_swapped_for_an_unrelated_repository(api, team: Team, tmp_path:
     str(Path("/") / "etc" / "hosts"),
     "../../.git/config",
     "./SKILL.md",
+    ".",
+    "references/..",
     ".notes.md",
     "link.md",
     "missing.md",
@@ -529,12 +532,14 @@ def test_a_listed_file_that_turns_into_a_link_or_binary_before_its_read(api, tea
     """The listing and the open are two reads, so the open itself refuses what the listing would have left out."""
     team.skill_file("link.md").symlink_to(team.repo / "README.md")
     team.skill_file("image.bin").write_bytes(b"\x89PNG\x00\x00")
-    listed = skill_folder.readable_files
+    listed = skill_folder.readable_files_in
 
-    def stale_listing(root: Path):
-        return [*listed(root), *(ReadableFile(path=name, size=1, sha256="0" * 64) for name in ("link.md", "image.bin"))]
+    def stale_listing(directory):
+        return [
+            *listed(directory), *(ReadableFile(path=name, size=1, sha256="0" * 64) for name in ("link.md", "image.bin")),
+        ]
 
-    monkeypatch.setattr(skill_folder, "readable_files", stale_listing)
+    monkeypatch.setattr(skill_folder, "readable_files_in", stale_listing)
     refused(api.get(FOLDER, params={"itemId": team.item_id, "path": "link.md"}), SkillFolderRefusal.FILE_NOT_LISTED)
     refused(api.get(FOLDER, params={"itemId": team.item_id, "path": "image.bin"}), SkillFolderRefusal.FILE_INVALID)
 
@@ -543,12 +548,12 @@ def test_a_listed_file_that_goes_or_turns_into_a_link_before_its_write(api, team
     """The write never creates a file and never writes through a link: the compare under the write refuses both."""
     readme = (team.repo / "README.md").read_bytes()
     team.skill_file("link.md").symlink_to(team.repo / "README.md")
-    listed = skill_folder.readable_files
+    listed = skill_folder.readable_files_in
 
-    def stale_listing(root: Path):
-        return [*listed(root), *(ReadableFile(path=name, size=1, sha256=sha(readme)) for name in ("link.md", "gone.md"))]
+    def stale_listing(directory):
+        return [*listed(directory), *(ReadableFile(path=name, size=1, sha256=sha(readme)) for name in ("link.md", "gone.md"))]
 
-    monkeypatch.setattr(skill_folder, "readable_files", stale_listing)
+    monkeypatch.setattr(skill_folder, "readable_files_in", stale_listing)
     for path in ("link.md", "gone.md"):
         answer = api.put(FOLDER, json=write_body(team, path=path, base=sha(readme)), headers=WINDOW)
         refused(answer, SkillFolderRefusal.FILE_CHANGED)
@@ -598,8 +603,141 @@ def test_each_refusal_has_its_status() -> None:
         SkillFolderRefusal.FILE_NOT_LISTED: 404,
         SkillFolderRefusal.FILE_CHANGED: 409,
         SkillFolderRefusal.FILE_INVALID: 422,
+        SkillFolderRefusal.FILE_UNWRITABLE: 409,
     }
     assert [refusal.value for refusal in SkillFolderRefusal] == [
         "skill_source_not_found", "skill_item_not_found", "skill_source_not_folder", "skill_folder_unavailable",
-        "skill_file_not_listed", "skill_file_changed", "skill_file_invalid",
+        "skill_file_not_listed", "skill_file_changed", "skill_file_invalid", "skill_file_unwritable",
     ]
+
+
+# ── a write the folder refuses, its answer, and the pinned listing ─────────────
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions that bind this account")
+def test_a_folder_that_refuses_the_write_answers_unwritable(api, team: Team) -> None:
+    """A read-only skill folder: the write can't make its copy beside the file, so it answers a code a later try,
+    once the person fixes the folder, can land past."""
+    before = team.skill_file().read_bytes()
+    folder = team.skill_file().parent
+    folder.chmod(0o555)
+    try:
+        refused(api.put(FOLDER, json=write_body(team), headers=WINDOW), SkillFolderRefusal.FILE_UNWRITABLE)
+        assert team.skill_file().read_bytes() == before
+    finally:
+        folder.chmod(0o755)
+    assert api.put(FOLDER, json=write_body(team), headers=WINDOW).status_code == 200
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EROFS, errno.EACCES])
+def test_a_write_error_of_the_volume_answers_unwritable(api, team: Team, monkeypatch, code: int) -> None:
+    before = team.skill_file().read_bytes()
+
+    def full(*_args, **_kwargs):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(skill_folder, "dir_atomic_write", full)
+    refused(api.put(FOLDER, json=write_body(team), headers=WINDOW), SkillFolderRefusal.FILE_UNWRITABLE)
+    assert team.skill_file().read_bytes() == before
+
+
+def test_the_write_answers_from_the_bytes_it_wrote_not_a_second_read(api, team: Team, monkeypatch) -> None:
+    """A save that lands right after the write must not show as the person's own text: the answer holds the
+    content sent and its hash, and the listing's entry for the file takes the written size and hash."""
+    content = "Written by the editor.\r\n"
+
+    def no_second_read(*_args, **_kwargs):
+        raise AssertionError("the write read the file again")
+
+    monkeypatch.setattr(skill_folder, "_read_listed_file", no_second_read)
+    answer = api.put(FOLDER, json=write_body(team, content=content), headers=WINDOW)
+
+    assert answer.status_code == 200, answer.text
+    document = answer.json()
+    data = content.encode("utf-8")
+    assert (document["selected_path"], document["content"], document["sha256"]) == ("SKILL.md", content, sha(data))
+    files = {file["path"]: (file["size"], file["sha256"]) for file in document["files"]}
+    assert files["SKILL.md"] == (len(data), sha(data))
+    assert files["references/lint.md"] == (len(b"Lint first.\n"), sha(b"Lint first.\n"))
+    assert team.skill_file().read_bytes() == data
+
+
+@pytest.mark.parametrize("swap", ["another folder", "nothing"])
+def test_a_skill_folder_swapped_during_the_listing_refuses_as_changed(
+    api, team: Team, monkeypatch, tmp_path, swap: str,
+) -> None:
+    """The listing walks the folder it opened. When the path names another folder, or none, once the walk ends,
+    the read and the write refuse, and neither the folder moved away nor one put in its place changes."""
+    folder = team.skill_file().parent
+    moved = tmp_path / "moved-review"
+    listed = skill_folder.readable_files_in
+    swaps: list[Path] = []
+
+    def swapping_listing(directory):
+        files = listed(directory)
+        shutil.move(folder, moved)
+        if swap == "another folder":
+            shutil.copytree(moved, folder)
+        swaps.append(folder)
+        return files
+
+    def put_back() -> None:
+        shutil.rmtree(folder, ignore_errors=True)
+        shutil.move(moved, folder)
+
+    monkeypatch.setattr(skill_folder, "readable_files_in", swapping_listing)
+    refused(api.get(FOLDER, params={"itemId": team.item_id}), SkillFolderRefusal.FILE_CHANGED)
+    put_back()
+    before = team.skill_file().read_bytes()
+
+    refused(api.put(FOLDER, json=write_body(team), headers=WINDOW), SkillFolderRefusal.FILE_CHANGED)
+
+    assert len(swaps) == 2
+    assert (moved / "SKILL.md").read_bytes() == before
+    assert team.skill_file().is_file() is (swap == "another folder")
+    put_back()
+    assert team.skill_file().read_bytes() == before
+
+
+def test_the_listing_walks_the_opened_folder_not_the_path(team: Team, tmp_path) -> None:
+    """A folder below the skill swapped for a link mid-walk adds nothing from the link's target."""
+    from cowork.common.paths import pinned_dir
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("Not the skill's.\n", encoding="utf-8")
+    references = team.skill_file("references")
+    shutil.rmtree(references)
+    references.symlink_to(outside, target_is_directory=True)
+
+    with pinned_dir(team.skill_file().parent) as directory:
+        paths = [file.path for file in skill_folder.readable_files_in(directory)]
+
+    assert paths == ["SKILL.md", "run.sh"]
+
+
+@pytest.mark.parametrize("swap", ["link", "nothing"])
+def test_a_listed_files_folder_that_turns_into_a_link_or_goes_before_the_write(
+    api, team: Team, monkeypatch, tmp_path, swap: str,
+) -> None:
+    """The write opens each folder below the skill folder without following a link, so a subfolder swapped for a
+    link after the listing refuses as a changed file, and the link's target keeps its bytes."""
+    references = team.skill_file("references")
+    base = sha((references / "lint.md").read_bytes())
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "lint.md").write_text("Lint first.\n", encoding="utf-8")
+    listed = skill_folder.readable_files_in
+
+    def swapping_listing(directory):
+        files = listed(directory)
+        shutil.rmtree(references)
+        if swap == "link":
+            references.symlink_to(outside, target_is_directory=True)
+        return files
+
+    monkeypatch.setattr(skill_folder, "readable_files_in", swapping_listing)
+    answer = api.put(FOLDER, json=write_body(team, path="references/lint.md", base=base), headers=WINDOW)
+
+    refused(answer, SkillFolderRefusal.FILE_CHANGED)
+    assert (outside / "lint.md").read_text(encoding="utf-8") == "Lint first.\n"

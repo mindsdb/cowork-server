@@ -52,10 +52,12 @@ A team skill is a library item with `origin` `team` and `kind` `skill`. Its fold
 
 The editable files follow the Skills Library's preview rules: no links, no path with a part that starts with `.`, no `stats.json`, only UTF-8 text with no NUL, at most 512,000 bytes each and at most 100 files.
 
-`PUT /api/v1/coding/skills/library/folder` saves one file. It asks for the window proof. Its body is `{ item_id, path, content, base_sha256 }`, where `base_sha256` is the `sha256` the edit started from, and it answers the read of that file after the save. The server:
+The server opens the skill folder without following a link and lists it through that opened folder, so a link put in mid-walk adds nothing. After the walk, the folder's path must still name the folder the server opened, the same device and inode. A folder swapped or removed during the walk answers `skill_file_changed`. A read takes its file from the same opened folder, so `files` and `content` always describe one folder.
 
-- writes only a file the read lists, so the write never creates or deletes a file;
-- opens each folder below the source's folder without following a link;
+`PUT /api/v1/coding/skills/library/folder` saves one file. It asks for the window proof. Its body is `{ item_id, path, content, base_sha256 }`, where `base_sha256` is the `sha256` the edit started from. It answers the document of that file built from the bytes it wrote: `content` is the content sent, `sha256` is the hash of its UTF-8 bytes, and the file's entry in `files` takes their size and hash. The server never reads the file again for the answer, so a save someone makes right after the write never shows as the person's own text. The server:
+
+- writes only a file the listing names, so the write never creates or deletes a file;
+- lists the skill folder and writes below that same opened folder, opening each folder without following a link;
 - replaces the file only while it still holds the bytes `base_sha256` names, comparing them under the write itself;
 - writes the UTF-8 bytes of `content` as sent, so CRLF line endings stay, and keeps the file's permission bits and extended attributes;
 - runs no `git add`, commit, checkout or any other Git command that writes.
@@ -71,5 +73,47 @@ Each refusal answers its code in the `X-MindsHub-Error-Code` header and a senten
 | `skill_source_not_folder` | 409 | The source is a Git URL source. |
 | `skill_folder_unavailable` | 409 | The folder is gone, holds no `.git` of its own, or its history lacks the source's applied revision, as when someone replaced it with another repository. |
 | `skill_file_not_listed` | 404 | The path isn't one of the read's files: it leaves the skill folder, is absolute, has a dot segment such as `.git`, or passes through a link. |
-| `skill_file_changed` | 409 | The file on disk no longer holds the bytes `base_sha256` names. The file stays as it is. |
+| `skill_file_changed` | 409 | The file on disk no longer holds the bytes `base_sha256` names, the file went or was replaced by a link since the listing, or the skill folder was swapped during the listing. The file stays as it is. |
 | `skill_file_invalid` | 422 | The content isn't UTF-8, holds a NUL, or passes 512,000 bytes. |
+| `skill_file_unwritable` | 409 | The folder refused the write: no permission, a read-only volume, or no room left. The file stays as it is, and a later try can save once the person fixes the folder. |
+
+## Adapt a team skill
+
+On the Skills page, Adapt on a skill from a Git URL source makes the person's own copy in Cowork's Skills, under the same name. `POST /api/v1/skills/{name}/adapt` takes the team library item's id as `teamItemId`, and the item's skill must have the name `{name}`. Cowork reads the skill from the source's clone at the revision Apply took, not from a folder, and refuses while the clone is at another revision, as during an Apply. It finds a skill whose file is `SKILL.md` in any case, as discovery does. The copy keeps the team `SKILL.md`'s frontmatter and records `team:<source id>@<applied revision>` as `cowork.adapted_from`, with its form as `cowork.adapted_form`.
+
+A copy takes one of two forms:
+
+- **Full copy.** The copy holds the person's whole text and every file of the team skill's folder. It shows "Update available" once Apply takes a newer revision. Review the update shows the change to the team's `SKILL.md`, and Keep mine records the new revision.
+- **Start from the team's version.** The body begins with "Follow `replaced/team.md`, with these changes:" and lists only the person's changes. It is only for a team skill that claims a Factory skill's name, with `cowork.builtin` set to that name, because only Factory's bundle puts the team's `SKILL.md` beside the copy as `replaced/team.md`. Any other name takes the full copy only.
+
+### What a full copy takes
+
+A full copy takes every file the Factory bundle's own copy of a team's skill takes (`skill_folder_files` in `cowork/coding/skill_layers.py`), binary files included. A file with an executable bit keeps it. The copy leaves out:
+
+- links and anything that is neither a folder nor a regular file;
+- any path with a part that starts with `.`;
+- a subfolder that holds a Factory `SKILL.md`;
+- `stats.json`, which Cowork's Skills store keeps beside each skill for its own counts.
+
+The server opens the team skill's folder without following a link and reads each file through it. A team skill past 8 MB, counting its `SKILL.md`, or with more than 256 files beside its `SKILL.md`, refuses with `team_skill_too_large`, and nothing is written.
+
+### Refusals
+
+Each refusal of a team skill's copy answers its code in the `X-MindsHub-Error-Code` header and a sentence in `detail`. The codes live in `AdaptRefusal` in `cowork/services/skill_adaptation.py`. Keep mine and Review the update answer the same codes for a copy of a team skill.
+
+| Code | Status | When |
+|---|---|---|
+| `adapt_form_unavailable` | 422 | A version that starts from the team's text for a team skill that claims no Factory name. `detail` holds the code too. |
+| `team_skill_mismatch` | 422 | The team item's skill has another name than the one in the path. |
+| `team_name_unusable` | 422 | The team skill's name is one no skill in Skills may take, such as one with `_` or capitals. |
+| `team_skill_not_found` | 404 | No team skill in the Skills Library has that item id. Keep mine and Review the update answer 409 when the source no longer holds the skill. |
+| `team_skill_unavailable` | 409, 503 | 409 when the source's clone is gone. 503 while the clone is at another revision than the applied one, or when the source catalog or the skill's folder can't be read. A later try can succeed. |
+| `team_skill_invalid` | 422 | The team's `SKILL.md` isn't text Cowork can read, or has no frontmatter. |
+| `team_skill_too_large` | 422 | The team skill's folder is past 8 MB or 256 files beside its `SKILL.md`. |
+| `skill_name_taken` | 409 | Skills already holds a skill under the name: the person's own, their version of the Factory built-in, or one someone shares with them. |
+
+### Where the copy runs
+
+The copy replaces the team's skill in Factory agents of a Project that switches that skill on, as the person's own skills outrank team skills there. A plain Code task in such a Project loads the copy in place of the team's skill too, when the copy is on, reaches the Project, and claims no Factory name. Turned off, the copy leaves the name to the team's skill again.
+
+Code mode's Skills Library (`GET /api/v1/coding/skills/library?projectId=<id>`) lists what a Code task in that Project loads. Where the task loads the copy, the copy is the item in effect, with the id `adapted:<name>`, origin `personal` and source "Yours", and the team's item sits in its `supersedes`. `GET /api/v1/coding/skills/library/content?itemId=adapted:<name>` reads the copy's files. With no Project picked, nothing is in effect, and the team's item is listed as it is.
