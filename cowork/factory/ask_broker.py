@@ -34,7 +34,7 @@ from cowork.factory.events import (
     AskSentData, AskWithdrawn, AskWithdrawnData,
     END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, USER_END_REASONS, EventSource, FactoryEvent, HarnessPick,
 )
-from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import session_boundary
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, WAITING_ASK_KINDS, SessionProjection
@@ -124,6 +124,11 @@ class AskHold(ABC):
 
     def check(self, *, answer: WindowAnswer) -> None:
         return None
+
+    def grants_worktree_edits(self, *, answer: WindowAnswer) -> bool:
+        """Whether delivering ``answer`` adds the writer's worktree edit rules, which a relaunch of the agent must
+        carry, so the broker records the approval in the answer's transaction."""
+        return False
 
     def waiting(self) -> bool:
         """Whether the harness still waits for an answer through this hold."""
@@ -1075,6 +1080,12 @@ class AskBroker:
             hold_plan_go_in_transaction(
                 session=session, row=row, restart=validated.body.restart, note=validated.body.note,
             )
+        if hold is not None and row.session_id is not None and hold.grants_worktree_edits(answer=validated.body):
+            # The record a relaunch reads (relaunch.claude_plan_approved), as an approved Codex plan's.
+            tab = session.get(FactoryHostedTab, row.session_id)
+            if tab is not None:
+                tab.approved_plan_seq = row.opened_seq
+                session.add(tab)
         row.decision = validated.decision
         row.answered_in = "auto" if by_auto else None
         row.answer_chars = validated.answer_chars

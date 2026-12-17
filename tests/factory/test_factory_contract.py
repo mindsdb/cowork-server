@@ -15,6 +15,7 @@ from cowork.factory import ask_records, contract, hook_inputs, schemas, send_rec
 from cowork.factory.events import SessionLaunchingData, SessionTrustPendingData, StopReceiptReason, TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 from cowork.factory.schemas import WorkItemEventsPage
+from cowork.factory.work_item_contracts import WRITERS
 
 
 def test_the_mirrored_values():
@@ -1085,7 +1086,7 @@ def test_the_launch_bodies():
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
-        "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md",
+        "effort", "ultracode", "mode", "permission_mode", "ask_first", "plan_approved", "start_line", "memory_md",
         "auto_memory_directory", "extra_folders", "library_folders", "plugin_skills", "plugin_skills_next",
         "sideload_locked", "start_line_without_plugin", "memory_without_plugin", "factory_plugin_enabled",
     ]
@@ -1277,12 +1278,20 @@ def test_the_relaunch_bodies():
 @pytest.mark.parametrize("change", [
     *({"harness_session_id": conversation} for conversation in (None, CODEX_CONVERSATION, *REFUSED_CONVERSATIONS)),
     {"effort": "ultra"}, {"resume_effort": "ultra"}, {"resume_effort": "ultrathink"},
-    {"start_line": "Build wi_1"}, {"trust_step": True}, {"ask_first": True}, {"plan_approved": True}, {"pick_hint": "Build wi_1"},
+    {"start_line": "Build wi_1"}, {"trust_step": True}, {"plan_approved": True}, {"pick_hint": "Build wi_1"},
+    {"plan_approved": True, "ask_first": True, "flow_agent": "start_work"},
 ])
 def test_a_claude_code_relaunch_answer_takes_only_what_claude_code_resumes(change):
-    """A recorded v4 session at a Claude Code effort, and no Codex tab field."""
+    """A recorded v4 session at a Claude Code effort, and no Codex tab field. An approved plan needs a writer
+    with Ask in the Inbox."""
     with pytest.raises(ValidationError):
         RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, **change})
+
+
+def test_a_claude_code_relaunch_answer_carries_ask_first_and_a_writers_approved_plan():
+    assert RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "ask_first": True}).plan_approved is False
+    approved = RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "ask_first": True, "plan_approved": True})
+    assert (approved.ask_first, approved.plan_approved, approved.flow_agent in WRITERS) == (True, True, True)
 
 
 @pytest.mark.parametrize("change", [
@@ -1482,6 +1491,21 @@ def _go_answer(**fields):
         "start_line": "Coordinate.", "memory_md": "", "auto_memory_directory": None, "library_folders": [],
         "plugin_skills": [], "sideload_locked": False, **fields,
     }
+
+
+@pytest.mark.parametrize(("fields", "valid"), [
+    ({"ask_first": True}, True),
+    ({"ask_first": False}, False),
+    ({"ask_first": True, "flow_agent": "review"}, False),
+    ({"ask_first": True, "harness": "codex_tab", "launch_mode": None, "permission_mode": None}, False),
+])
+def test_only_a_claude_code_build_parts_go_with_ask_first_carries_an_approved_plan(fields, valid):
+    body = _go_answer(**{"flow_agent": "build", "work_item_id": "wi_1", "plan_approved": True, **fields})
+    if valid:
+        assert contract.GoCheckAnswer.model_validate(body).plan_approved is True
+    else:
+        with pytest.raises(ValidationError):
+            contract.GoCheckAnswer.model_validate(body)
 
 
 def test_only_the_coordinator_launches_on_no_work_item():

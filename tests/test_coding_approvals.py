@@ -203,6 +203,22 @@ def test_a_rules_warning_names_its_program_past_any_assignments(prefix, warning)
 
 
 @pytest.mark.parametrize(
+    "prefix",
+    ["pytest", "pytest tests/test_sample.py", "py.test -q", "jest --watch", "vitest run", "mocha", "rspec spec",
+     "phpunit", "ctest -V", "./node_modules/.bin/vitest", "CI=1 jest"],
+)
+def test_a_rule_for_a_test_runner_warns_that_it_runs_files_the_agent_can_edit(prefix) -> None:
+    """A lasting rule for a test runner runs whatever ``conftest.py`` or test file the agent wrote, so the card
+    warns, as for ``npm test``."""
+    assert command_warning(prefix) == "editable_scripts"
+
+
+@pytest.mark.parametrize("prefix", ["pytester", "jester run", "pyxtest", "ctester"])
+def test_a_program_named_like_a_test_runner_gets_no_warning(prefix) -> None:
+    assert command_warning(prefix) is None
+
+
+@pytest.mark.parametrize(
     ("prefix", "warning"),
     [
         ("npm view *", None),

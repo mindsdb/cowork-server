@@ -5,6 +5,7 @@ go check, the tab row and the relaunch on their own."""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -12,8 +13,9 @@ from sqlmodel import select
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.project_models import RepositoryResource
-from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, AskQuestion, OpenAsk
+from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
+from cowork.factory.ask_records import Ask, AskQuestion, HookMatch, OpenAsk
+from cowork.factory.claude_permission_asks import id_digest
 from cowork.factory.codex_hook_adapter import store_hook
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT
 from cowork.factory.contract import GO_CHECK_PATH, HOSTED_TAB_EXIT_PATH, HOSTED_TAB_PATH, SESSION_END_PATH
@@ -1082,3 +1084,148 @@ async def test_a_quit_of_a_trust_step_keeps_a_codex_builds_submitted_sign_off_be
             if event.session_id == build and event.seq > seq][-1:] == ["interrupted"]
     assert (_row(factory_home, page_question.ask_id).state, _row(factory_home, sign_off.ask_id).state) == (
         "open", "open")
+
+
+async def hosted_claude_writer(client, body, home, *, conversation: str) -> HostedWriter:
+    """A Build started on Claude Code with Ask in the Inbox, in its worktrees, its process registered on
+    ``conversation``."""
+    item_id, _ = await _start_item(client, body, "feature")
+    await _gate(client, item_id)
+    card = _only_card(home)
+    started = await _branch_start(client, card, pick={**PICK, "harness": "claude_code", "launch_mode": "own_login",
+                                                       "ask_first": True})
+    assert started.status_code == 200, started.text
+    session_id = str(uuid4())
+    go = await client.post(GO_CHECK_PATH, headers=DESKTOP, json={
+        "ask_id": card.ask_id, "session_id": session_id, "telemetry": "cowork", "harness_version": "2.1.351",
+    })
+    assert go.status_code == 200, go.text
+    assert (go.json()["ask_first"], go.json()["plan_approved"]) == (True, False)
+    seq = go.json()["launch_seq"]
+    prepared = await client.post("/api/v1/factory/worktrees", headers=WINDOW, json={
+        "work_item_id": card.work_item_id, "flow_agent": "build", "ask_id": card.ask_id,
+        "opened_seq": card.opened_seq, "session_id": session_id, "expected_holder_session_id": None, "env": {},
+    })
+    assert prepared.status_code == 200, prepared.text
+    folders = prepared.json()["worktrees"]
+    spawn = {"harness_session_id": conversation, "pid": PID, "cwd": folders[0]["path"],
+             "worktree": folders[0]["worktree_id"], "extra_dirs": [entry["path"] for entry in folders[1:]],
+             "resume_effort": None, "permission_pick": "default", "cowork_tools": "flags"}
+    put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq), json=spawn)
+    assert put.status_code == 204, put.text
+    return HostedWriter(db_uri=home.db_uri, item_id=item_id, project_id=body["project_id"], session_id=session_id,
+                        role="build", seq=seq, spawn=spawn)
+
+
+def claude_plan(writer: HostedWriter, *, conversation: str, approved: Literal["no", "user", "auto", "unconfirmed"]) -> AskRow:
+    """The writer's ExitPlanMode ask as its hook opens it, and as ``approved`` leaves it: ``user`` once the user's
+    Approve plan reached the hook and the call's PostToolUse confirmed it, answered with its decision and recorded
+    on the tab (``test_factory_hooks_transport`` drives that answer and record through the hook); ``auto`` once
+    Auto approved it; ``unconfirmed`` once the user's answer reached the hook and no PostToolUse came."""
+    mark = HookMatch(launch=writer.seq, conversation=id_digest(conversation), prompt=None, form=None, input=None,
+                     origin="PermissionRequest", tool="ExitPlanMode", terminal_reason=None, agent=False, agent_id=None)
+    opened = get_ask_broker(db_uri=writer.db_uri).open(
+        ask=Ask(ask_id=str(uuid4()), kind="plan_review", summary="Plan", answerable_in=["inbox", "tab"],
+                session_id=writer.session_id, work_item_id=writer.item_id, harness="claude_code", plan="# Plan"),
+        user_id=OWNER, project_id=writer.project_id, source="hook", launch_seq=writer.seq,
+        hook_match=mark.model_dump(mode="json"),
+    )
+    assert opened is not None
+    with write_transaction(db_uri=writer.db_uri) as db:
+        row = db.get(AskRow, opened.ask_id)
+        if approved == "user":
+            settle_in_transaction(session=db, row=row, decision="plan_accepted", source="hook", answered_in="inbox")
+        elif approved == "auto":
+            # Auto's approval records nothing on the tab (AskHold.grants_worktree_edits).
+            settle_in_transaction(session=db, row=row, decision="plan_accepted", source="sidecar", answered_in="auto")
+        elif approved == "unconfirmed":
+            # The answer reached the hook, and no PostToolUse confirmed it before the process ended.
+            row.decision = "plan_accepted"
+        if approved in ("user", "unconfirmed"):
+            db.get(FactoryHostedTab, writer.session_id).approved_plan_seq = row.opened_seq
+        db.add(row)
+        db.flush()
+        db.expunge(row)
+        return row
+
+
+async def claude_relaunched(client, writer: HostedWriter, *, intent: str = "restore") -> dict:
+    response = await relaunch(client=client, session_id=writer.session_id, intent=intent, seq=writer.seq)
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    writer.seq = answer["launch_seq"]
+    put = await client.put(HOSTED_TAB_PATH.format(session_id=writer.session_id), headers=seq_headers(seq=writer.seq),
+                           json=writer.spawn)
+    assert put.status_code == 204, put.text
+    return answer
+
+
+async def test_a_claude_writers_relaunch_carries_the_users_plan_approval_until_a_reopen(
+    api, body, factory_home, parser_checkout,
+):
+    """A Claude Code writer whose go picked Ask in the Inbox comes back with ``ask_first``, and with
+    ``plan_approved`` once the user approved its newest plan in this conversation, so desktop main writes its
+    worktree edit rules again. A newer plan, a moved conversation, a missing record and a Reopen each take it away."""
+    conversation = str(uuid4())
+    async with api as client:
+        writer = await hosted_claude_writer(client, body, factory_home, conversation=conversation)
+        claude_plan(writer, conversation=conversation, approved="no")
+        answer = await claude_relaunched(client, writer)
+        assert (answer["ask_first"], answer["plan_approved"]) == (True, False)
+        claude_plan(writer, conversation=conversation, approved="user")
+        assert (await claude_relaunched(client, writer))["plan_approved"] is True
+        # The plan restart after an Effort change and a Resume after a crash both resume the conversation.
+        await codex_exits(client, writer.session_id, writer.seq, exit_code=1)
+        assert (await claude_relaunched(client, writer, intent="resume"))["plan_approved"] is True
+        # The record is the approval: a store without it, as after a rollback, resumes asking for each edit.
+        with write_transaction(db_uri=writer.db_uri) as db:
+            seq = db.get(FactoryHostedTab, writer.session_id).approved_plan_seq
+            db.get(FactoryHostedTab, writer.session_id).approved_plan_seq = None
+        assert (await claude_relaunched(client, writer))["plan_approved"] is False
+        with write_transaction(db_uri=writer.db_uri) as db:
+            db.get(FactoryHostedTab, writer.session_id).approved_plan_seq = seq
+        assert (await claude_relaunched(client, writer))["plan_approved"] is True
+        # The tab moved to another conversation, as /clear does.
+        move_tab(writer, str(uuid4()))
+        assert (await claude_relaunched(client, writer))["plan_approved"] is False
+        move_tab(writer, conversation)
+        # A newer plan waits for its own approval.
+        claude_plan(writer, conversation=conversation, approved="no")
+        assert (await claude_relaunched(client, writer))["plan_approved"] is False
+        claude_plan(writer, conversation=conversation, approved="user")
+        assert (await claude_relaunched(client, writer))["plan_approved"] is True
+        await codex_exits(client, writer.session_id, writer.seq, exit_code=0)
+        assert (await client.post(SESSION_END_PATH.format(session_id=writer.session_id), headers=DESKTOP)).status_code == 204
+        reopened = await relaunch(client=client, session_id=writer.session_id, intent="reopen", seq=writer.seq)
+        assert reopened.status_code == 200, reopened.text
+        assert reopened.json()["plan_approved"] is False
+        # The reopen is a new start, so a restore after it resumes asking for each edit: before its process
+        # registered, while the tab row still holds the approval's record, and after.
+        writer.seq = reopened.json()["launch_seq"]
+        restored = await relaunch(client=client, session_id=writer.session_id, intent="restore", seq=writer.seq)
+        assert restored.status_code == 200, restored.text
+        with read_transaction(db_uri=writer.db_uri) as db:
+            assert db.get(FactoryHostedTab, writer.session_id).approved_plan_seq is not None
+        assert restored.json()["plan_approved"] is False
+        writer.seq = restored.json()["launch_seq"]
+        put = await client.put(HOSTED_TAB_PATH.format(session_id=writer.session_id), headers=seq_headers(seq=writer.seq),
+                               json=writer.spawn)
+        assert put.status_code == 204, put.text
+        assert (await claude_relaunched(client, writer))["plan_approved"] is False
+
+
+async def test_only_the_users_confirmed_approval_of_the_newest_plan_carries_to_a_claude_writers_relaunch(
+    api, body, factory_home, parser_checkout,
+):
+    """Auto's approval of a newer plan after the user's takes the edits away, since Auto grants no permission. An
+    approval that no PostToolUse confirmed before the process ended never reached the agent: the restore withdraws
+    the plan, so the relaunch asks again."""
+    conversation = str(uuid4())
+    async with api as client:
+        writer = await hosted_claude_writer(client, body, factory_home, conversation=conversation)
+        claude_plan(writer, conversation=conversation, approved="user")
+        assert (await claude_relaunched(client, writer))["plan_approved"] is True
+        claude_plan(writer, conversation=conversation, approved="auto")
+        assert (await claude_relaunched(client, writer))["plan_approved"] is False
+        claude_plan(writer, conversation=conversation, approved="unconfirmed")
+        assert (await claude_relaunched(client, writer))["plan_approved"] is False

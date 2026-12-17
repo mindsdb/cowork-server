@@ -15,6 +15,7 @@ from cowork.factory.handoffs import flow_agents
 from cowork.factory.launch_frame import (
     AFTER_DRAFT_PR_SIGN_OFF_TEXT,
     AGENT_FRAMES,
+    CLAUDE_CODE_READS_APART,
     FRAME_MAX_CHARS,
     FRAME_TITLE_MAX_CHARS,
     SIGN_OFF_STOP_TEXT,
@@ -737,3 +738,14 @@ def test_a_writer_offered_a_draft_pr_reads_its_sign_off_first_whatever_starts_it
         "repository and wait for each answer; never push with git or gh unless its refusal says you may. Then "
     )
     assert line.startswith(f"To hand off: {AFTER_DRAFT_PR_SIGN_OFF_TEXT}")
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_only_claude_codes_frame_tells_the_agent_to_run_reads_in_their_own_call(harness):
+    """Claude Code runs a read alone with no ask, but asks for a whole Bash call when a test shares it, so the
+    reads wait on the test's ask. Codex reads in its sandbox, and Anton has no Bash calls to split."""
+    for agent in ("start_work", "build"):
+        frame = agent_frame(item=work_item(kind="feature"), flow_agent=agent, harness=harness)
+        assert (CLAUDE_CODE_READS_APART in frame) == (harness == "claude_code"), (agent, harness)
+    part = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
+    assert (CLAUDE_CODE_READS_APART in part) == (harness == "claude_code")

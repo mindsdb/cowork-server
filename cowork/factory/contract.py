@@ -1846,6 +1846,12 @@ class GoCheckAnswer(BaseModel):
     #: The user's "Ask in the Inbox for this agent". On a Codex tab, desktop
     #: main then passes the agent's Codex recommendation flags.
     ask_first: bool = False
+    #: A Claude Code Build part's go under Ask in the Inbox, when the user
+    #: approved the split plan that started it in the Inbox
+    #: (``handoffs.split_plan_approved_by_user``): a part never plans, so
+    #: desktop main writes the writer's worktree edit rules into its settings
+    #: at once (``cowork.factory.worktree_edit_rules``). False on every other go.
+    plan_approved: bool = False
     start_line: str
     #: ``memory.md``'s text, composed by the sidecar: on Claude Code the agent's frame
     #: (``cowork.factory.launch_frame.agent_frame``), then on both hosted harnesses the user's memory and the
@@ -1897,6 +1903,8 @@ class GoCheckAnswer(BaseModel):
     def _only_the_coordinator_has_no_work_item(self) -> Self:
         if (self.flow_agent == "coordinator") != (self.work_item_id is None):
             raise ValueError("the coordinator launches on no work item, and every other agent on one")
+        if self.plan_approved and (not self.ask_first or self.flow_agent != "build" or self.harness != "claude_code"):
+            raise ValueError("only a Claude Code Build part's go with Ask in the Inbox carries an approved plan")
         return self
 
     @model_validator(mode="after")
@@ -2332,10 +2340,20 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     held_plan_go: HeldPlanGo | None = Field(default=None, exclude_if=lambda value: value is None)
     start_line: None = None
     trust_step: Literal[False] = False
-    #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.
-    ask_first: Literal[False] = False
-    plan_approved: Literal[False] = False
+    #: The go's Ask in the Inbox. Claude Code resumes its recorded permission flags, so this changes no flag:
+    #: desktop main writes ``useAutoModeDuringPlan: false`` into the session's settings with it, as at the go.
+    ask_first: bool = False
+    #: The user approved the writer's plan in this conversation, or the split plan that started this Build part,
+    #: under Ask in the Inbox, and the tab has only been restored or resumed since. Desktop main then writes the
+    #: writer's worktree edit rules into the session's settings (``cowork.factory.worktree_edit_rules``).
+    plan_approved: bool = False
     pick_hint: None = None
+
+    @model_validator(mode="after")
+    def _approved_only_under_ask_first(self) -> Self:
+        if self.plan_approved and (not self.ask_first or self.flow_agent not in WRITERS):
+            raise ValueError("an approved Claude Code plan requires a writer with Ask in the Inbox")
+        return self
 
 
 class CodexRelaunchAnswer(RelaunchAnswerFields):
