@@ -17,8 +17,10 @@ these in step with the app and with auth.
 The Advanced fields (ENG-5738) name styles of anton's catalog
 (``anton.core.artifacts.styles.catalog``): ``house_style``, the style the
 org's pages start from, and ``allowed_styles``, the only styles its pages
-may use (empty: all). auth checks their shape only; a slug is checked
-against the catalog here when the installed anton has it, else by shape.
+may use (empty: all). auth and this model check their shape only; the
+service checks them against the catalog, when the installed anton has it,
+and the house style against the allowed styles as they will be saved
+(cowork.services.org_branding.check_style_changes).
 """
 
 from __future__ import annotations
@@ -38,39 +40,26 @@ GREETING_MAX_CHARS = 200
 SIDEBAR_TITLE_MAX_CHARS = 40
 GUIDELINES_MAX_CHARS = 8000
 SIDEBAR_CUSTOM_NEEDS_TITLE = "A custom sidebar title needs sidebar_title: 1 to 40 characters."
-HOUSE_STYLE_NOT_ALLOWED = "The house style must be one of the allowed styles."
 
 STYLE_SLUG_MAX_CHARS = 64
-ALLOWED_STYLES_MAX = 85
-UNKNOWN_STYLE = "is not a style in the catalog"
+# Not the catalog's size: the catalog may grow, and auth and the app share this cap.
+ALLOWED_STYLES_MAX = 256
 
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
-STYLE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_STYLE_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
-def style_catalog() -> Any | None:
-    """anton's style catalog module, or None on an anton that predates it.
-    Imported here, not at module load, so this server runs on either."""
-    try:
-        from anton.core.artifacts.styles import catalog
-    except ImportError:
-        return None
-    return catalog
+def is_style_slug(value: object) -> bool:
+    """Whether ``value`` has a style slug's shape: lowercase letters, digits
+    and dashes, at most STYLE_SLUG_MAX_CHARS. Whether the catalog has it is
+    the service's check (cowork.services.org_branding.check_style_changes)."""
+    return isinstance(value, str) and len(value) <= STYLE_SLUG_MAX_CHARS and bool(_STYLE_SLUG.fullmatch(value))
 
 
 def _style_slug(value: object) -> str:
-    """``value`` as a style slug: its shape, and the catalog's own check
-    when the installed anton has one. ValueError otherwise."""
-    if (
-        not isinstance(value, str)
-        or len(value) > STYLE_SLUG_MAX_CHARS
-        or not STYLE_SLUG_RE.fullmatch(value)
-    ):
-        raise ValueError("must be a style slug: lowercase letters, digits and dashes")
-    catalog = style_catalog()
-    if catalog is not None and not catalog.is_slug(value):
-        raise ValueError(f"{value!r} {UNKNOWN_STYLE}")
-    return value
+    if isinstance(value, str) and is_style_slug(value):
+        return value
+    raise ValueError("must be a style slug: lowercase letters, digits and dashes")
 
 
 class OrgAppearanceView(CamelResponse):
@@ -214,8 +203,6 @@ class OrgAppearanceUpdate(CamelRequest):
     def _custom_needs_a_title(self) -> OrgAppearanceUpdate:
         if self.sidebar_title_mode == "custom" and not self.sidebar_title:
             raise ValueError(SIDEBAR_CUSTOM_NEEDS_TITLE)
-        if self.house_style and self.allowed_styles and self.house_style not in self.allowed_styles:
-            raise ValueError(HOUSE_STYLE_NOT_ALLOWED)
         return self
 
     def auth_changes(self) -> dict[str, Any]:

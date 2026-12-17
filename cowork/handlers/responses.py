@@ -171,7 +171,7 @@ from cowork.db.scoped import (
     scope_from_principal,
     unsafe_unscoped_session,
 )
-from cowork.principal import Principal, identity_trace_metadata
+from cowork.principal import Principal, identity_trace_metadata, select_hub_credential
 from cowork.services.connectors.custom_connectors import turn_connector_cards
 from cowork.schemas.connectors import DisabledConnection
 from cowork.services.comparisons import (
@@ -1084,6 +1084,9 @@ class ResponsesHandler:
         self.routing_history: list[dict] | None = None
         # The org's ZDR state read once the turn is routed, recorded on its lifecycle for the push.
         self.turn_zdr: ZdrState | None = None
+        # The org's brand for the turn's artifact builders (_turn_brand), read
+        # beside routing so the turn rarely waits for it; None until started.
+        self.turn_brand: asyncio.Task[dict | None] | None = None
 
     def _get_harness(self):
         if self.harness is None:
@@ -1214,6 +1217,8 @@ class ResponsesHandler:
             memory_enabled=turn_settings.memory_enabled, memory_mode=turn_settings.memory_mode,
         )
         with use_turn_settings(self.scope, turn_settings):
+            # Never raises, and its read is bounded (fetch_turn_brand).
+            self.turn_brand = asyncio.create_task(self._turn_brand())
             try:
                 route, turn_llm = await self._route_request(
                     conversation_id=start.conversation_id,
@@ -1477,7 +1482,7 @@ class ResponsesHandler:
                     schedule_id=self.schedule_id,
                     docs=_client_shows_docs(request),
                     zdr=self.turn_zdr,
-                    brand=await self._turn_brand(),
+                    brand=await self._started_turn_brand(),
                 )
                 return await self._collect(stream, start.conversation_id, request.model, original_content)
 
@@ -1994,19 +1999,31 @@ class ResponsesHandler:
         self-hosted server, which asks MindsHub nothing, and whenever it
         can't be read: the turn runs without a brand, never fails for it."""
         scope = getattr(self, "scope", None)
-        if scope is None or get_app_settings().deployment_kind == "self-hosted":
+        if scope is None:
             return None
-        if scope.org_mode:
-            bearer = (getattr(self, "mindshub_bearer", "") or "") if scope.org_id else ""
-        else:
-            from cowork.common.settings import runtime_credential
+        from cowork.common.settings import runtime_credential
 
-            bearer = runtime_credential.get_minds_credential() or ""
+        # The desktop app sends no MindsHub credential with /responses (it is
+        # no hub call, and Electron overwrites its Authorization), so a
+        # desktop turn reads with the one the app handed over at sign-in
+        # (runtime_credential), as its in-process MindsHub calls do.
+        bearer = select_hub_credential(
+            org_mode=scope.org_mode,
+            org_id=scope.org_id,
+            org_bearer=getattr(self, "mindshub_bearer", "") or "",
+            local_credential=runtime_credential.get_minds_credential() or "",
+        )
         if not bearer:
             return None
         return await fetch_turn_brand(
             bearer_token=bearer, org_id=scope.org_id or "", user_id=scope.user_id or "",
         )
+
+    async def _started_turn_brand(self) -> dict | None:
+        """The brand handle() started reading at the turn's start, or None
+        for a turn that didn't come through it."""
+        task = getattr(self, "turn_brand", None)
+        return await task if task is not None else None
 
     async def _zdr_state_quietly(self, turn_llm: dict | None) -> ZdrState | None:
         """``zdr_state`` for a path that must not fail the turn: None when it can't be asked
@@ -4016,7 +4033,7 @@ class ResponsesHandler:
                 # Rides the queued job, so the pod's anton gets it (ENG-4149).
                 ui_locale=self.ui_locale,
                 # The org's brand for the pod's artifact builders (ENG-5738).
-                brand=await self._turn_brand(),
+                brand=await self._started_turn_brand(),
             ):
                 if kind == "progress" and data.get("phase") == WORKER_ALIVE_PHASE:
                     # The controller relays on a timer, busy or not. Shown
@@ -4581,7 +4598,7 @@ class ResponsesHandler:
                 # Read at the turn's start with the caller's bearer, as the remote producer gets it.
                 zdr=lifecycle.zdr if lifecycle is not None else None,
                 # The org's brand for anton's artifact builders (ENG-5738).
-                brand=await self._turn_brand(),
+                brand=await self._started_turn_brand(),
             )
             event_count = 0
             completed_frame: str | None = None

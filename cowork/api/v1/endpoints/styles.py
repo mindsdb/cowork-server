@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
-from cowork.schemas.org_branding import style_catalog
+from cowork.services.org_branding import style_catalog
 
 logger = logging.getLogger(__name__)
 

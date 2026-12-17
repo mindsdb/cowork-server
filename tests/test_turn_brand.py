@@ -55,10 +55,15 @@ class FakeImages:
     def __init__(self) -> None:
         self.body: bytes = PNG
         self.error: Exception | None = None
+        self.delay = 0.0
         self.urls: list[str] = []
+        self.finished: list[str] = []
 
     async def fetch(self, url: str) -> ProxiedImage:
         self.urls.append(url)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        self.finished.append(url)
         if self.error is not None:
             raise self.error
         return ProxiedImage(media_type=image_proxy.sniff_image_type(self.body) or "x/unknown", body=self.body)
@@ -68,9 +73,9 @@ class FakeImages:
 def images(monkeypatch):
     fake = FakeImages()
     monkeypatch.setattr(image_proxy, "fetch_image", fake.fetch)
-    org_branding._logo_cache.clear()
+    org_branding._failed_logos.clear()
     yield fake
-    org_branding._logo_cache.clear()
+    org_branding._failed_logos.clear()
 
 
 def _data_uri(media_type: str, body: bytes) -> str:
@@ -134,29 +139,29 @@ def test_styles_alone_make_a_brand(images):
 # ── the logo ─────────────────────────────────────────────────────────────────
 
 
-def test_the_logo_is_fetched_once_and_kept(images):
+def test_the_logo_comes_from_the_image_proxy_every_turn(images):
+    """The image proxy caches what it fetched (image_proxy.CACHE_SECONDS);
+    the brand keeps no copy of its own."""
     branding = _branding()
-    for _ in range(3):
+    for _ in range(2):
         assert asyncio.run(turn_brand(branding))["logo_data_uri"] == _data_uri("image/png", PNG)
-    assert images.urls == [f"{AUTH}/logo?v=1"]
+    assert images.urls == [f"{AUTH}/logo?v=1"] * 2
 
 
-def test_the_dark_logo_stands_in_when_theres_no_light_one(images):
-    images.body = SVG
-    brand = asyncio.run(turn_brand(_branding(logo_url=None, logo_dark_url=f"{AUTH}/logo-dark?v=2")))
-    assert brand["logo_data_uri"] == _data_uri("image/svg+xml", SVG)
-    assert images.urls == [f"{AUTH}/logo-dark?v=2"]
+def test_a_dark_only_logo_is_left_out(images):
+    brand = asyncio.run(turn_brand(_branding(logo_url=None, logo_dark_url=f"{AUTH}/logo-dark?v=2", accent="#d43f1e")))
+    assert brand == {"name": "Acme", "accent": "#d43f1e"}
+    assert images.urls == []
+    # A dark logo and nothing else is no brand at all.
+    assert asyncio.run(turn_brand(_branding(logo_url=None, logo_dark_url=f"{AUTH}/logo-dark?v=2"))) is None
 
 
-@pytest.mark.parametrize(
-    "error",
-    [ImageProxyError(502, "down"), ImageProxyError(403, "not public"), TimeoutError(), RuntimeError("boom")],
-)
+@pytest.mark.parametrize("error", [ImageProxyError(502, "down"), ImageProxyError(403, "not public"), RuntimeError("boom")])
 def test_a_logo_that_cant_be_fetched_is_left_out_never_failing_the_turn(images, error):
     images.error = error
     brand = asyncio.run(turn_brand(_branding(accent="#d43f1e")))
     assert brand == {"name": "Acme", "accent": "#d43f1e"}
-    # The failure is kept briefly: the next turn doesn't wait for it again.
+    # The failure is remembered briefly: the next turn doesn't ask again.
     asyncio.run(turn_brand(_branding(accent="#d43f1e")))
     assert len(images.urls) == 1
 
@@ -170,6 +175,20 @@ def test_a_failed_logo_is_asked_again_once_its_short_wait_is_over(images, monkey
     assert len(images.urls) == 2
 
 
+def test_a_slow_logo_is_left_out_and_keeps_fetching_for_the_next_turn(images):
+    images.delay = 0.2
+
+    async def turn_then_wait():
+        brand = await turn_brand(_branding(accent="#d43f1e"), logo_timeout_s=0.01)
+        await asyncio.sleep(0.4)
+        return brand
+
+    assert "logo_data_uri" not in asyncio.run(turn_then_wait())
+    # It went on to the end (filling the proxy's cache), and isn't counted a failure.
+    assert images.finished == [f"{AUTH}/logo?v=1"]
+    assert org_branding._failed_logos == {}
+
+
 def test_a_logo_of_a_type_pages_dont_take_is_left_out(images):
     images.body = GIF
     assert "logo_data_uri" not in asyncio.run(turn_brand(_branding(accent="#d43f1e")))
@@ -179,7 +198,7 @@ def test_a_logo_over_the_cap_is_left_out(images):
     images.body = PNG + b"\x00" * (BRAND_LOGO_MAX_CHARS * 3 // 4)
     assert "logo_data_uri" not in asyncio.run(turn_brand(_branding(accent="#d43f1e")))
     images.body = PNG + b"\x00" * 1000
-    org_branding._logo_cache.clear()
+    org_branding._failed_logos.clear()
     assert len(asyncio.run(turn_brand(_branding(accent="#d43f1e")))["logo_data_uri"]) <= BRAND_LOGO_MAX_CHARS
 
 
@@ -192,29 +211,84 @@ def test_a_new_logo_version_is_a_new_fetch(images):
 # ── reading it as the caller ─────────────────────────────────────────────────
 
 
-def test_fetch_turn_brand_reads_auth_with_the_callers_credential(images, monkeypatch):
-    seen = []
-
-    async def get(path, bearer):
-        seen.append((path, bearer))
-        return MindsHubReply(MindsHubAnswer.OK, payload={
+class _Auth:
+    def __init__(self) -> None:
+        self.reply = MindsHubReply(MindsHubAnswer.OK, payload={
             "org_name": "Acme", "logo_url": None,
             "appearance": {"accent": "#d43f1e", "house_style": "swiss"},
         }, status_code=200)
+        self.delay = 0.0
+        self.seen: list[tuple[str, str]] = []
 
-    monkeypatch.setattr(org_branding, "get_mindshub_reply", get)
+    async def get(self, path, bearer):
+        self.seen.append((path, bearer))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return self.reply
+
+
+@pytest.fixture
+def auth(monkeypatch):
+    fake = _Auth()
+    monkeypatch.setattr(org_branding, "get_mindshub_reply", fake.get)
     org_branding._branding_cache.clear()
-    try:
-        brand = asyncio.run(fetch_turn_brand(bearer_token="tok", org_id=ORG_ID, user_id=USER_ID))
-        assert brand == {"name": "Acme", "accent": "#d43f1e", "house_style": "swiss"}
-        # Cached per caller, as the app's own read is.
-        asyncio.run(fetch_turn_brand(bearer_token="tok", org_id=ORG_ID, user_id=USER_ID))
-        assert seen == [("/organizations/current/branding/", "tok")]
-        # No credential is no org: auth isn't asked.
-        assert asyncio.run(fetch_turn_brand(bearer_token="", org_id=ORG_ID, user_id=USER_ID)) is None
-        assert len(seen) == 1
-    finally:
-        org_branding._branding_cache.clear()
+    org_branding._turn_unreachable.clear()
+    yield fake
+    org_branding._branding_cache.clear()
+    org_branding._turn_unreachable.clear()
+
+
+def _read() -> dict | None:
+    return asyncio.run(fetch_turn_brand(bearer_token="tok", org_id=ORG_ID, user_id=USER_ID))
+
+
+BRAND = {"name": "Acme", "accent": "#d43f1e", "house_style": "swiss"}
+
+
+def test_fetch_turn_brand_reads_auth_with_the_callers_credential(images, auth):
+    assert _read() == BRAND
+    # Cached per caller, as the app's own read is.
+    _read()
+    assert auth.seen == [("/organizations/current/branding/", "tok")]
+    # No credential is no org: auth isn't asked.
+    assert asyncio.run(fetch_turn_brand(bearer_token="", org_id=ORG_ID, user_id=USER_ID)) is None
+    assert len(auth.seen) == 1
+
+
+def test_auth_not_answering_is_remembered_on_the_turn_path_only(images, auth):
+    assert _read() == BRAND
+    org_branding._branding_cache.clear()
+    auth.reply = MindsHubReply(MindsHubAnswer.UNREACHABLE, status_code=503)
+    assert _read() is None
+    # The next turn doesn't ask auth again while the miss is fresh ...
+    assert _read() is None
+    assert len(auth.seen) == 2
+    # ... but the app's own read does.
+    asyncio.run(org_branding.fetch_auth_branding(bearer_token="tok", org_id=ORG_ID, user_id=USER_ID))
+    assert len(auth.seen) == 3
+
+
+def test_a_turn_serves_the_callers_last_answer_while_auth_is_down(images, auth, monkeypatch):
+    assert _read() == BRAND
+    # The answer goes stale, and auth stops answering.
+    monkeypatch.setattr(org_branding._branding_cache, "fresh", lambda key: None)
+    auth.reply = MindsHubReply(MindsHubAnswer.UNREACHABLE, status_code=503)
+    assert _read() == BRAND
+    assert _read() == BRAND
+    assert len(auth.seen) == 2
+
+
+def test_a_slow_auth_costs_a_turn_at_most_its_budget(images, auth, monkeypatch):
+    import time
+
+    monkeypatch.setattr(org_branding, "TURN_BRAND_READ_S", 0.05)
+    auth.delay = 1.0
+    started = time.monotonic()
+    assert _read() is None
+    assert time.monotonic() - started < 0.5
+    # Remembered: the next turn doesn't wait at all.
+    assert _read() is None
+    assert len(auth.seen) == 1
 
 
 def test_fetch_turn_brand_never_raises(monkeypatch):
@@ -236,6 +310,7 @@ def _handler(scope: TenantScope, bearer: str = ""):
 
 @pytest.fixture
 def turn_brand_reads(monkeypatch):
+    from cowork import principal
     from cowork.handlers import responses
 
     calls = []
@@ -245,7 +320,7 @@ def turn_brand_reads(monkeypatch):
         return {"name": "Acme"}
 
     monkeypatch.setattr(responses, "fetch_turn_brand", fake)
-    monkeypatch.setattr(responses, "get_app_settings", lambda: SimpleNamespace(deployment_kind=None))
+    monkeypatch.setattr(principal, "get_app_settings", lambda: SimpleNamespace(deployment_kind=None))
     return calls
 
 
@@ -275,21 +350,47 @@ def test_a_desktop_turn_reads_with_the_credential_the_app_handed_over(turn_brand
 
 
 def test_a_self_hosted_turn_asks_mindshub_nothing(turn_brand_reads, monkeypatch):
-    from cowork.handlers import responses
+    from cowork import principal
 
-    monkeypatch.setattr(responses, "get_app_settings", lambda: SimpleNamespace(deployment_kind="self-hosted"))
+    monkeypatch.setattr(principal, "get_app_settings", lambda: SimpleNamespace(deployment_kind="self-hosted"))
     scope = TenantScope(org_mode=True, org_id=ORG_ID, user_id=USER_ID)
     assert asyncio.run(_handler(scope, "jwt")._turn_brand()) is None
     assert turn_brand_reads == []
 
 
-def test_every_turn_path_hands_the_brand_on():
-    """The remote producer's request, and the in-process harness on both
-    the streaming and non-streaming paths."""
+def test_the_turn_and_the_branding_routes_choose_the_credential_alike():
+    from cowork.handlers.responses import ResponsesHandler
+    from cowork.principal import hub_credential_for
+
+    assert "select_hub_credential(" in inspect.getsource(hub_credential_for)
+    assert "select_hub_credential(" in inspect.getsource(ResponsesHandler._turn_brand)
+
+
+def test_the_brand_is_read_beside_routing_and_awaited_on_every_turn_path():
+    """Started with the turn, beside routing and the ZDR read; awaited by
+    the remote producer's request and the in-process harness on the
+    streaming and non-streaming paths."""
     from cowork.handlers.responses import ResponsesHandler
 
     source = inspect.getsource(ResponsesHandler)
-    assert source.count("brand=await self._turn_brand()") == 3
+    assert source.count("brand=await self._started_turn_brand()") == 3
+    assert "self.turn_brand = asyncio.create_task(self._turn_brand())" in inspect.getsource(ResponsesHandler.handle)
+
+
+def test_a_started_brand_is_awaited_once_read():
+    handler = _handler(LOCAL_SCOPE)
+
+    async def run():
+        assert await handler._started_turn_brand() is None
+
+        async def brand():
+            return {"name": "Acme"}
+
+        handler.turn_brand = asyncio.ensure_future(brand())
+        return [await handler._started_turn_brand(), await handler._started_turn_brand()]
+
+    handler.turn_brand = None
+    assert asyncio.run(run()) == [{"name": "Acme"}] * 2
 
 
 # ── the desktop: ChatSessionConfig.brand ─────────────────────────────────────
@@ -406,6 +507,7 @@ def test_the_brands_logo_goes_after_on_demand_skills_and_before_project_memory(m
     monkeypatch.setattr(producer, "_REQUEST_BYTES_MARGIN", 0)
     logo = "data:image/png;base64," + "A" * 400
     brand = {"name": "Acme", "accent": "#d43f1e", "logo_data_uri": logo}
+    no_logo = {"name": "Acme", "accent": "#d43f1e"}
     memory = {"project": {"rules": "m" * 200}}
     skills = {
         "rule": {"files": {"SKILL.md": "r" * 100}, "always_on": True},
@@ -419,35 +521,31 @@ def test_the_brands_logo_goes_after_on_demand_skills_and_before_project_memory(m
         monkeypatch.setattr(producer, "_MAX_REQUEST_BYTES", budget)
         return _fit_request(params(), "conv")
 
-    no_logo = {"name": "Acme", "accent": "#d43f1e"}
     # Room for all but the on-demand skill: it goes, the logo stays.
     fitted = fit(_request_wire_size(params(skills={"rule": skills["rule"]})))
     assert (list(fitted["skills"]), fitted["brand"], fitted["memory"]) == (["rule"], brand, memory)
     # A byte less: the logo goes, the memory and the rest of the brand stay.
     fitted = fit(_request_wire_size(params(skills={"rule": skills["rule"]})) - 1)
     assert (fitted["brand"], fitted["memory"]) == (no_logo, memory)
-    # Room for nothing but the input and the brand's look: the memory and the
-    # always-on skill go first, and the brand's look stays.
-    fitted = fit(_request_wire_size({"input": "hi", "brand": no_logo, "skills": {}}))
+    # Room for nothing: the memory and the always-on skill go, the brand's look stays.
+    fitted = fit(10)
     assert (fitted["brand"], "memory" in fitted, fitted["skills"]) == (no_logo, False, {})
-    # Less still: the brand goes too.
-    fitted = fit(_request_wire_size({"input": "hi", "brand": no_logo, "skills": {}}) - 1)
-    assert "brand" not in fitted
     # The caller's brand is left as it was.
     assert brand["logo_data_uri"] == logo
 
 
-def test_dropping_the_brand_is_logged_with_its_conversation(monkeypatch, caplog):
+def test_dropping_the_logo_is_logged_with_its_conversation_and_sizes(monkeypatch, caplog):
     from cowork.turnqueue import producer
-    from cowork.turnqueue.producer import _fit_request
+    from cowork.turnqueue.producer import _fit_request, _request_wire_size
 
     monkeypatch.setattr(producer, "_MAX_REQUEST_BYTES", 100)
     monkeypatch.setattr(producer, "_REQUEST_BYTES_MARGIN", 0)
     params = {"input": "hi", "brand": {"name": "Acme", "logo_data_uri": "data:image/png;base64," + "A" * 400}}
+    size = _request_wire_size(params)
     with caplog.at_level(logging.WARNING, logger="cowork.turnqueue.producer"):
         _fit_request(params, "conv-9")
-    dropped = [r for r in caplog.records if getattr(r, "event", None) == "turn_brand_dropped"]
-    assert [(r.conversation_id, r.whole) for r in dropped] == [("conv-9", False)]
+    [dropped] = [r for r in caplog.records if getattr(r, "event", None) == "turn_brand_logo_dropped"]
+    assert (dropped.conversation_id, dropped.request_bytes, dropped.cap_bytes, dropped.args) == ("conv-9", size, 100, ())
 
 
 # ── GET /styles ──────────────────────────────────────────────────────────────

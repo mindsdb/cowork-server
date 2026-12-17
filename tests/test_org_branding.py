@@ -1208,9 +1208,7 @@ class _FakeCatalog:
 
 @pytest.fixture
 def catalog(monkeypatch):
-    from cowork.schemas import org_branding as schema
-
-    monkeypatch.setattr(schema, "style_catalog", lambda: _FakeCatalog)
+    monkeypatch.setattr(org_branding, "style_catalog", lambda: _FakeCatalog)
     return _FakeCatalog
 
 
@@ -1266,34 +1264,57 @@ def test_malformed_advanced_fields_from_auth_are_left_out(org):
         {"allowed_styles": "swiss"},
         {"allowed_styles": ["swiss", "swiss"]},
         {"allowed_styles": ["swiss", "Not A Slug"]},
-        {"allowed_styles": [f"style-{n}" for n in range(86)]},
-        {"house_style": "bauhaus", "allowed_styles": ["swiss"]},
+        {"allowed_styles": [f"style-{n}" for n in range(257)]},
     ],
 )
 def test_advanced_fields_of_the_wrong_shape_are_a_422(body):
     assert _validate(body) == 422, body
 
 
-def test_without_antons_catalog_only_the_shape_is_checked(monkeypatch):
-    from cowork.schemas import org_branding as schema
+def test_up_to_256_allowed_styles_whatever_the_catalogs_size():
+    assert _validate({"allowed_styles": [f"style-{n}" for n in range(256)]}) == 200
 
-    monkeypatch.setattr(schema, "style_catalog", lambda: None)
-    assert _validate({"house_style": "s7", "allowed_styles": [f"s{n}" for n in range(85)]}) == 200
+
+def test_without_antons_catalog_only_the_shape_is_checked(org, monkeypatch):
+    monkeypatch.setattr(org_branding, "style_catalog", lambda: None)
+    _put(org, ADMIN, house_style="s7", allowed_styles=[f"s{n}" for n in range(200)])
+    assert org.auth.calls[-1][0] == "PATCH"
 
 
 def test_the_catalog_import_is_guarded():
     """An anton without anton.core.artifacts.styles answers None, never an
     ImportError, so this server runs on today's anton."""
-    from cowork.schemas.org_branding import style_catalog
-
-    catalog = style_catalog()
+    catalog = org_branding.style_catalog()
     assert catalog is None or callable(catalog.is_slug)
 
 
-def test_with_antons_catalog_a_slug_it_doesnt_know_is_a_422(catalog):
-    assert _validate({"house_style": "swiss", "allowed_styles": ["swiss", "editorial"]}) == 200
-    assert _validate({"house_style": "made-up"}) == 422
-    assert _validate({"allowed_styles": ["swiss", "made-up"]}) == 422
+def _patches(org) -> list:
+    return [call for call in org.auth.calls if call[0] == "PATCH"]
+
+
+def test_with_antons_catalog_a_slug_it_doesnt_know_is_a_422_and_reaches_no_one(org, catalog):
+    _put(org, ADMIN, house_style="swiss", allowed_styles=["swiss", "editorial"])
+    assert len(_patches(org)) == 1
+    _refused(lambda: _put(org, ADMIN, house_style="made-up"), 422, "'made-up' is not a style in the catalog")
+    _refused(lambda: _put(org, ADMIN, allowed_styles=["swiss", "made-up"]), 422, "made-up")
+    assert len(_patches(org)) == 1
+
+
+def test_the_house_style_must_be_allowed_as_the_look_will_be_saved(org):
+    """Checked against the change over the org's saved look, not only when
+    both fields arrive together."""
+    _refused(lambda: _put(org, ADMIN, house_style="bauhaus", allowed_styles=["swiss"]), 422, "allowed styles")
+    _put(org, ADMIN, house_style="swiss", allowed_styles=["swiss", "editorial"])
+    # Narrowing the allowed styles past the saved house style ...
+    _refused(lambda: _put(org, ADMIN, allowed_styles=["editorial"]), 422, "allowed styles")
+    # ... or a house style outside the saved allowed styles.
+    _refused(lambda: _put(org, ADMIN, house_style="bauhaus"), 422, "allowed styles")
+    assert len(_patches(org)) == 1
+    # Allowing every style, or clearing the house style, is always fine.
+    _put(org, ADMIN, allowed_styles=[])
+    _put(org, ADMIN, house_style="bauhaus")
+    _put(org, ADMIN, allowed_styles=["editorial"], house_style=None)
+    assert len(_patches(org)) == 4
 
 
 def test_auths_message_about_an_advanced_field_is_passed_on(org):
@@ -1306,15 +1327,17 @@ def test_auths_message_about_an_advanced_field_is_passed_on(org):
 # ── the skill's logo advice (ENG-5738) ──────────────────────────────────────
 
 
-def test_the_skill_never_tells_the_agent_to_link_the_logo_in_a_page(org):
-    """The preview loads no outside image: pages get the logo from the
-    turn's brand as data:, and the skill keeps the URLs only for files the
-    agent makes itself."""
+def test_the_skill_leaves_pages_to_the_brand_and_keeps_details_for_the_agents_own_files(org):
+    """Pages get the brand from the turn's ``brand``; the skill's colors,
+    type and logo are for the files the agent writes itself."""
     org.auth.branding["logo_dark_url"] = f"{AUTH}/logo-dark?v=ghi"
     _set_look(org.auth, accent="#0055ff")
     _get(org, ALICE)
     text = _skill_md(_org_scope(org))
-    assert "<img src=" not in text and 'rel="icon"' not in text
-    assert "never put these URLs in a page" in text
-    assert "download it" in text
+    assert "<img src=" not in text and 'rel="icon"' not in text and "HTML" not in text
+    assert "blocks" not in text
+    assert "get Acme's brand (colors, type, logo, guidelines and styles) automatically" in text
+    assert "generate_artifact or edit_artifact" in text and "don't restate it" in text
+    assert "for files you write yourself: a .pptx, a .docx, a chart image" in text
+    assert "Download the image from these stable public URLs" in text
     assert f"- Logo (for light backgrounds): {AUTH}/logo\n" in text
