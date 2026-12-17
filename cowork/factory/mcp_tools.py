@@ -1287,8 +1287,10 @@ STEP_DONE = Tool(
         f"summary under {MAX_SANITIZED_STRING_CHARS:,} characters and leave credential-shaped name: value or "
         "name=value text out of it: Cowork opens only a plan it can show in full. Then end your turn. In Code, the approval "
         "starts your build turn, and Code refuses a move to build until then. In a Codex tab in the person's "
-        "terminal, the person approves the plan in Cowork's Inbox and then tells you to go on, so read plan_review "
-        "with work_item_get before you build: the decision approve_review_edits is the approval. While you wait for it, "
+        "terminal, the person answers the plan in Cowork's Inbox, and Cowork types a line into your tab that tells you "
+        "to go on or to keep planning, so read plan_review with work_item_get before you build: the decision "
+        "approve_review_edits is the approval, and send_back carries the person's note, which your revised plan "
+        "follows before you report it again with the same agent_step. While you wait for it, "
         "a plan_review whose state is withdrawn, as after Cowork restores your tab, needs the same report again."
     ),
     allowed_agents=frozenset(get_args(FlowAgent)) - {"coordinator"},

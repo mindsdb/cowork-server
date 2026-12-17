@@ -1243,8 +1243,9 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
 
 def read_gate_decisions(*, db_uri: str, item: WorkItem, session_id: str) -> dict:
     """The answer to the session's newest sign-off and to its newest plan, as ``work_item_get`` reads them to an
-    agent. A Start work that runs again and goes on with the draft signed before it reads that sign-off, so it creates
-    the ticket instead of writing a second draft (``carried_start_draft``)."""
+    agent, with Keep planning's note on a plan sent back. A Start work that runs again and goes on with the draft signed
+    before it reads that sign-off, so it creates the ticket instead of writing a second draft
+    (``carried_start_draft``)."""
     with read_transaction(db_uri=db_uri) as db:
         asks = _subject_asks(item=item, subject_session_id=session_id)
         result = {}
@@ -1255,6 +1256,9 @@ def read_gate_decisions(*, db_uri: str, item: WorkItem, session_id: str) -> dict
             if row is not None:
                 result[kind] = {"gate_ask_id": row.ask_id, "opened_seq": row.opened_seq,
                                 "state": row.state, "decision": row.decision}
+                if kind == "plan_review" and row.decision == "send_back":
+                    # Keep planning on a Codex tab's plan: the agent revises its plan to the person's note.
+                    result[kind]["note"] = Handoff.model_validate(row.handoff).note
         return result
 
 

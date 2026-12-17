@@ -232,7 +232,8 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     assert memory["properties"]["decision"]["enum"] == ["keep", "revert"]
     assert first["required"] == ["decision", "opened_seq", "pick", "memory_level"]
     assert "start_line" not in first["properties"] and "start_line" in proposal["properties"]
-    assert plan["properties"]["decision"]["const"] == "approve_review_edits"
+    # A Factory plan takes its approval, or, on a Codex tab writer's plan, Keep planning with the person's note.
+    assert plan["properties"]["decision"]["enum"] == ["approve_review_edits", "send_back"] and "note" in plan["properties"]
     from cowork.factory.start_box import FactoryProposalAnswer
     first_start = TypeAdapter(FactoryProposalAnswer).validate_python(content["examples"]["first_start"]["value"])
     assert first_start.memory_level == "normal"

@@ -768,6 +768,7 @@ def _projection(*, factory_home) -> SessionProjection:
 
 @pytest.mark.parametrize(("prompt", "state"), [
     ("workspace_trust", "waiting_on_trust"), ("server_managed_settings", "waiting_on_approval"),
+    ("first_run_setup", "waiting_on_setup"),
 ])
 def test_a_trust_or_approval_dialog_the_agent_list_found_holds_a_send_now(
     *, factory_home, library_api, page, prompt, state,

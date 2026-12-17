@@ -67,7 +67,9 @@ def _open_question(*, db: Session, send: LibraryTraySendRow) -> bool:
     if row is None or (row.user_id, row.project_id) != (send.owner_user_id, send.project_id):
         return False
     projection = SessionProjection.model_validate(row.projection)
-    return bool(projection.blocking_asks or projection.state in {"needs_you", "waiting_on_approval", "waiting_on_trust"})
+    return bool(projection.blocking_asks or projection.state in {
+        "needs_you", "waiting_on_approval", "waiting_on_trust", "waiting_on_setup",
+    })
 
 
 def factory_question_pending(*, db_uri: str, send_id: str) -> bool:

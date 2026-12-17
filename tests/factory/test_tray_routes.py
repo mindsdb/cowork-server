@@ -1149,8 +1149,8 @@ def _projection(
 
 
 EXPECTED_ANSWERS: dict[str, str] = {
-    "starting": "no_input_state", "waiting_on_trust": "needs_you", "waiting_on_approval": "needs_you",
-    "working": "working", "needs_you": "needs_you", "waiting_outside": "no_input_state",
+    "starting": "no_input_state", "waiting_on_trust": "needs_you", "waiting_on_setup": "needs_you",
+    "waiting_on_approval": "needs_you", "working": "working", "needs_you": "needs_you", "waiting_outside": "no_input_state",
     "limit_reached": "no_input_state", "idle": "idle", "stopping": "no_input_state", "stopped": "stopped",
     "interrupted": "stopped", "failed": "stopped", "done": "tab_gone",
 }
@@ -1813,6 +1813,7 @@ def test_a_note_list_or_send_body_the_route_cannot_read_answers_invalid_argument
 @pytest.mark.parametrize(("state", "watch_level", "blocking", "reason"), [
     ("needs_you", "full", False, "needs_you"),
     ("waiting_on_approval", "full", False, "needs_you"),
+    ("waiting_on_setup", "agent_list", False, "needs_you"),
     ("working", "full", True, "needs_you"),
     ("stopped", "full", False, "stopped"),
     ("interrupted", "full", False, "stopped"),

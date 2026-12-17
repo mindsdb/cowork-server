@@ -258,7 +258,7 @@ def act(*, db_uri: str, owner: str, request: LifecycleAction) -> StopBatch:
             request_stop = StopRequest(session_id=request.session_id, how="wrap_up")
             ask.sent_at = now
             session.add(ask)
-            if record.projection["state"] in ("starting", "waiting_on_trust"):
+            if record.projection["state"] in ("starting", "waiting_on_trust", "waiting_on_setup"):
                 # A stale Start can reach the offer before its incumbent gets a prompt.
                 ask.decision = "replace_on_start"
             else:

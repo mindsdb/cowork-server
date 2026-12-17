@@ -22,13 +22,14 @@ from cowork.factory.tray_contracts import TrayPrompt, TrayScreenRead, TraySendRo
 from cowork.factory.work_item_contracts import canonical_work_item_id, short_work_item_id
 
 #: The box a text send came from: Chat or the coordinator's panel, a Deliver now or Continue click on held mail, a
-#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``), the Start box's Start and
-#: Capture's Add or Start work, which ask the project's coordinator to prepare a new work item or to suggest picks for
-#: a new to-do (``cowork.factory.coordinator_suggestions``), or a kept card's Ask again or Answer, whose line the
-#: sidecar builds (``cowork.factory.kept_asks``).
+#: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``), the answer to a Codex tab
+#: writer's plan (``cowork.factory.plan_line``), the Start box's Start and Capture's Add or Start work, which ask the
+#: project's coordinator to prepare a new work item or to suggest picks for a new to-do
+#: (``cowork.factory.coordinator_suggestions``), or a kept card's Ask again or Answer, whose line the sidecar builds
+#: (``cowork.factory.kept_asks``).
 SendBox = Literal[
-    "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
-    "kept_ask",
+    "chat_view", "dock", "mail_delivery", "sign_off_delivery", "plan_delivery", "coordinator_prepare",
+    "coordinator_suggest", "kept_ask",
 ]
 #: The boxes whose fixed line names a work item or a to-do by its short id (``coordinator_line``).
 COORDINATOR_LINE_BOXES = ("coordinator_prepare", "coordinator_suggest")
@@ -37,6 +38,18 @@ FACTORY_MAIL_DELIVERY_TEXT = "Read your new messages with mail_read."
 #: The fixed line a Sign off sends an agent whose own work goes on after its sign-off. Mirrored in cowork's
 #: src/shared/factory-send-queue.ts.
 SIGN_OFF_LINE = "Sign off is recorded. Read sign_off with work_item_get and go on."
+#: The fixed line an approval of a Codex tab writer's plan types into its tab, box ``plan_delivery``
+#: (``cowork.factory.plan_line``). Mirrored in cowork's src/shared/factory-send-queue.ts.
+PLAN_APPROVED_LINE = "Your plan is approved. Read plan_review with work_item_get and go on."
+#: The fixed line Keep planning on a Codex tab writer's plan types into its tab, box ``plan_delivery``. The person's
+#: note stays in ``plan_review``, so no word of it is ever typed as a command. Mirrored in cowork's
+#: src/shared/factory-send-queue.ts.
+KEEP_PLANNING_LINE = "Keep planning. Read the note in plan_review with work_item_get, then report your revised plan."
+#: The fixed lines of box ``plan_delivery``, by the plan's answer.
+PLAN_LINES: dict[str, str] = {"approve_review_edits": PLAN_APPROVED_LINE, "send_back": KEEP_PLANNING_LINE}
+#: The boxes whose fixed line carries the answer to an ask or a kept card's click, which their record names
+#: (``SendRecordWrite.ask_id``).
+_ASK_LINE_BOXES = ("sign_off_delivery", "plan_delivery", "kept_ask")
 #: The lines a kept card's Ask again and Answer type into its agent (``cowork.factory.kept_asks.kept_line``). The
 #: sidecar builds them, and desktop main types the record's text, so cowork mirrors none of them. ``{time}`` is when
 #: the original opened, in the machine's local zone, and ``{tool}`` is the Linear tool the request called.
@@ -185,8 +198,9 @@ class SendRecordWrite(BaseModel):
     #: It must stay the record's box after the first write.
     box: SendBox
     mail_batch_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    #: The answered sign-off whose line a ``sign_off_delivery`` record types, or the kept card whose line a
-    #: ``kept_ask`` record types: required with a queued write of those boxes, and refused otherwise.
+    #: The answered sign-off whose line a ``sign_off_delivery`` record types, the answered plan whose line a
+    #: ``plan_delivery`` record types, or the kept card whose line a ``kept_ask`` record types: required with a queued
+    #: write of those boxes, and refused otherwise.
     ask_id: str | None = Field(default=None, min_length=1, max_length=ASK_ID_MAX_CHARS)
     #: The kept card's click whose line a ``kept_ask`` record types: required with a queued write of that box, and
     #: refused otherwise. The sidecar reads it only on the write that creates the record.
@@ -231,12 +245,14 @@ class SendRecordWrite(BaseModel):
             raise ValueError("text comes with a queued write of a box other than kept_ask, and only with it")
         if self.box == "mail_delivery" and self.state == "queued" and self.text != FACTORY_MAIL_DELIVERY_TEXT:
             raise ValueError("manual mail delivery requires its fixed text")
-        if (self.ask_id is not None) != (self.state == "queued" and self.box in ("sign_off_delivery", "kept_ask")):
-            raise ValueError("an ask comes with a queued sign-off delivery or kept line, and only with it")
+        if (self.ask_id is not None) != (self.state == "queued" and self.box in _ASK_LINE_BOXES):
+            raise ValueError("an ask comes with a queued sign-off, plan or kept line, and only with it")
         if (self.kept is not None) != ((self.state, self.box) == ("queued", "kept_ask")):
             raise ValueError("a kept card's click comes with a queued kept line, and only with it")
         if self.box == "sign_off_delivery" and self.state == "queued" and self.text != SIGN_OFF_LINE:
             raise ValueError("a sign-off delivery requires its fixed line")
+        if self.box == "plan_delivery" and self.state == "queued" and self.text not in PLAN_LINES.values():
+            raise ValueError("a plan delivery requires one of its fixed lines")
         coordinator_line_write = self.state == "queued" and self.box in COORDINATOR_LINE_BOXES
         if (self.work_item_id is not None) != coordinator_line_write:
             raise ValueError("a work item comes with a queued coordinator line, and only with it")
