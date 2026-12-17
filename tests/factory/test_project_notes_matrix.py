@@ -11,7 +11,9 @@ from typing import Literal
 
 from tests.factory.test_factory_mcp import library_call
 from tests.factory.test_project_notes_template import api  # noqa: F401
-from tests.factory.test_project_notes_write_read import coordinator, end_agent, hooks, page_ids, reopen, start_work_agent
+from tests.factory.test_project_notes_write_read import (
+    coordinator, end_agent, hooks, page_ids, reopen, shared_context_off, start_work_agent,
+)
 
 PROJECT_KINDS = ("readme", "context", "state", "log")
 TITLES = {"readme": "README", "context": "Context", "state": "State", "log": "Log"}
@@ -161,6 +163,7 @@ async def test_each_caller_saves_and_reads_the_project_pages_as_its_row_says(
     api, factory_home, factory_work_item_project,  # noqa: F811
 ):
     project_id = factory_work_item_project
+    shared_context_off(factory_home, project_id=project_id)
     async with api as client, hooks(factory_home) as mcp:
         gone = await coordinator(client, factory_home, project_id=project_id)
         await end_agent(client, gone)

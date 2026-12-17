@@ -26,6 +26,7 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.contract import SESSION_END_PATH
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.library import LibraryError, set_page_read_state, write_page
+from cowork.factory.shared_context import SharedContextWrite, save_shared_context
 from tests.factory.test_factory_mcp import _page_file, call, denials, kept_versions, library_call, started_from_the_box
 from tests.factory.test_hosted_tab_relaunch import exited, relaunch
 from tests.factory.test_launch_go import DESKTOP, OWNER
@@ -388,10 +389,17 @@ async def test_only_the_project_coordinator_saves_its_context_state_and_log(
     assert denials(factory_home, coord.session_id) == [REFUSED_WRITE] * len(own)
 
 
+def shared_context_off(factory_home, *, project_id: str) -> None:
+    """Save the Project with Shared context off. A Project that never saved the setting reads as on (ENG-5696),
+    and these tests pin who reads and saves the project pages while it is off."""
+    save_shared_context(db_uri=factory_home.db_uri, project_id=UUID(project_id), write=SharedContextWrite(enabled=False))
+
+
 async def test_the_newest_open_coordinator_saves_and_every_coordinator_lands_on_the_same_page(
     api, factory_home, factory_work_item_project,
 ):
     project_id = factory_work_item_project
+    shared_context_off(factory_home, project_id=project_id)
     write = {"kind": "state", "title": "State"}
     async with api as client, hooks(factory_home) as mcp:
         first = await coordinator(client, factory_home, project_id=project_id)
@@ -511,6 +519,7 @@ async def test_project_addresses_read_the_project_pages_for_its_coordinator_alon
     api, factory_home, factory_work_item_project,
 ):
     project_id = factory_work_item_project
+    shared_context_off(factory_home, project_id=project_id)
     async with api as client, hooks(factory_home) as mcp:
         coord = await coordinator(client, factory_home, project_id=project_id)
         pages = page_ids(factory_home, project_id=project_id)
