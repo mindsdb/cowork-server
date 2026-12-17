@@ -64,13 +64,14 @@ def read_project_library_folder(*, project_id: str) -> ProjectLibraryFolder:
 
 @router.patch(
     factory_route(FACTORY_PROJECT_LIBRARY_FOLDER_PATH), dependencies=[Depends(require(WindowProof))],
-    response_model=ProjectLibraryFolderListing,
+    response_model=ProjectLibraryFolder,
 )
 def save_project_library_folder(
     *, project_id: str, body: ProjectLibraryFolderSave, owner: WindowOwner,
-) -> ProjectLibraryFolderListing:
-    # Points the project's pages at a folder of the person's and lists its files as source pages, each version 1
-    # recorded as changed outside Cowork, since the listing can't know who wrote a file it finds there. Only the
+) -> ProjectLibraryFolder:
+    # Points the project's pages at a folder of the person's and answers once it is saved; a thread then lists its
+    # files as source pages, each version 1 recorded as changed outside Cowork, since the listing can't know who
+    # wrote a file it finds there, and the answer's ``run`` and each GET after it report that listing. Only the
     # top-level files the body hands over become the project's own pages, which the coordinator then writes.
     with _folder_errors():
         return save_library_folder(
