@@ -8,6 +8,12 @@ audience lives in the ``project_access`` table (cowork.models.project_access).
 A project with no row is private to its ``created_by``; the org's General
 (the one ``general`` row of an org) is org-wide and owned by nobody.
 
+Each person, team and everyone a project is shared with has a role
+(cowork.services.sharing_contract.ShareRole): a ``viewer`` reads it, an
+``editor`` also runs tasks in it and changes its files and instructions, and
+its owner does everything (ProjectViewer.role). The best role the caller
+holds wins; one with no role reads as ``viewer``.
+
 A project the caller can't see is not found, everywhere: ProjectService's
 lookups filter by ``visible_projects`` / ``is_visible``. Org admins get no
 extra read access. Desktop, the operator view and a personal partition are
@@ -30,7 +36,7 @@ selected project (``project_selections``), instead of the org-wide
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -44,6 +50,19 @@ from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope
 from cowork.models.project import Project
 from cowork.models.project_access import ProjectAccess, ProjectSelection
 from cowork.principal import caller_bearer
+from cowork.services.sharing_contract import (
+    ORG_PRINCIPAL,
+    ROLE_RANK,
+    ShareRole,
+    SharedKind,
+    allows,
+    best_role,
+    joined_roles,
+    role_or_viewer,
+    split_roles,
+    team_principal,
+    user_principal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +86,20 @@ def is_org_general(project: Project) -> bool:
     return project.name == GENERAL_PROJECT
 
 
+ORG_GENERAL_INSTRUCTIONS_REFUSAL = (
+    "Only an organization admin can edit the organization's General project instructions"
+)
+
+
+def instructions_take_an_admin(project: Project) -> bool:
+    """Whether ``project``'s instructions are an org admin's alone to change
+    (ENG-5283): the org's General. Every member edits it, so its tasks and
+    files are everyone's, but its instructions shape every member's tasks
+    there, and nobody owns it to choose who may change them. Its recorded
+    creator (whoever first reached the org) gets no say."""
+    return is_org_general(project)
+
+
 @dataclass(frozen=True)
 class ProjectAudience:
     """Who one project is shared with, as its row records it (or its
@@ -79,6 +112,13 @@ class ProjectAudience:
     shared_notice: bool = False
     is_default: bool = False
     project_id: UUID | None = None
+    # Each principal's role, by principal key (sharing_contract): only the
+    # principals the audience names.
+    roles: tuple[tuple[str, str], ...] = ()
+
+    def role_of(self, principal: str) -> ShareRole:
+        """``principal``'s role; ``viewer`` for one it gives none."""
+        return role_or_viewer(dict(self.roles).get(principal))
 
     @property
     def mode(self) -> AccessMode:
@@ -94,20 +134,40 @@ def audience_for(project: Project, row: ProjectAccess | None) -> ProjectAudience
     org's General is org-wide and nobody's, row or not. A project with no
     row and no recorded creator predates attribution; it stays org-wide, as
     the migration leaves such a project, so nothing disappears."""
+    everyone_edits = ((ORG_PRINCIPAL, ShareRole.EDITOR.value),)
     if is_org_general(project):
-        return ProjectAudience(owner_user_id=None, org_allowed=True, project_id=project.id)
-    if row is None:
         return ProjectAudience(
-            owner_user_id=project.created_by, org_allowed=not project.created_by, project_id=project.id
+            owner_user_id=None, org_allowed=True, project_id=project.id, roles=everyone_edits
         )
+    if row is None:
+        org_wide = not project.created_by
+        return ProjectAudience(
+            owner_user_id=project.created_by,
+            org_allowed=org_wide,
+            project_id=project.id,
+            roles=everyone_edits if org_wide else (),
+        )
+    team_ids = tuple(row.allowed_team_ids or ())
+    user_ids = tuple(row.allowed_user_ids or ())
     return ProjectAudience(
         project_id=project.id,
         owner_user_id=row.owner_user_id or project.created_by,
         org_allowed=bool(row.org_allowed),
-        allowed_team_ids=tuple(row.allowed_team_ids or ()),
-        allowed_user_ids=tuple(row.allowed_user_ids or ()),
+        allowed_team_ids=team_ids,
+        allowed_user_ids=user_ids,
         shared_notice=bool(row.shared_notice),
         is_default=bool(row.is_default),
+        roles=tuple(
+            joined_roles(
+                org_allowed=bool(row.org_allowed),
+                team_ids=team_ids,
+                user_ids=user_ids,
+                org_role=row.org_role,
+                team_roles=row.team_roles,
+                user_roles=row.user_roles,
+                kind=SharedKind.PROJECT,
+            ).items()
+        ),
     )
 
 
@@ -156,7 +216,39 @@ class ProjectViewer:
             return False
         if not self.team_ids().isdisjoint(audience.allowed_team_ids):
             return True
+        return self._standing_in(audience)
+
+    def _standing_in(self, audience: ProjectAudience) -> bool:
+        """Background work in a project shared with teams, while the
+        person's teams can't be read (acting_for_standing_work)."""
         return audience.project_id in self.standing_project_ids and not self.teams_known()
+
+    def role(self, audience: ProjectAudience) -> ShareRole | None:
+        """The caller's role in a project with ``audience``: ``owner`` for
+        its owner, else the best role among everyone's, their own and each
+        of their teams'; None when it isn't shared with them. Background
+        work whose person's teams can't be read
+        (acting_for_standing_work) gets the narrowest role among the
+        project's teams, never a wider one than any team holds."""
+        if self.owns(audience):
+            return ShareRole.OWNER
+        held: list[ShareRole | None] = []
+        if audience.org_allowed:
+            held.append(audience.role_of(ORG_PRINCIPAL))
+        if self.named_in(audience):
+            held.append(audience.role_of(user_principal(self.user_id or "")))
+        if audience.allowed_team_ids:
+            mine = self.team_ids().intersection(audience.allowed_team_ids)
+            held += [audience.role_of(team_principal(team)) for team in mine]
+            if not mine and self._standing_in(audience):
+                team_roles = [audience.role_of(team_principal(team)) for team in audience.allowed_team_ids]
+                held.append(min(team_roles, key=ROLE_RANK.__getitem__))
+        return best_role(held)
+
+    def edits(self, audience: ProjectAudience) -> bool:
+        """Whether the caller may run tasks in the project and change its
+        files and instructions: its owner or an editor."""
+        return allows(self.role(audience), ShareRole.EDITOR)
 
 
 def _read_team_ids(viewer: ProjectViewer) -> tuple[frozenset[str], bool]:
@@ -322,6 +414,40 @@ def has_lost_access(session: ScopedSession, project_id: UUID | None) -> bool:
     return lost_access(current_viewer(session.scope), project_audience(session, project))
 
 
+class ProjectRoleRefused(PermissionError):
+    """A person who can see a project, but only as a ``viewer``, asked to
+    change it: run a task in it, or change its files or instructions. A
+    route answers 403 with its text."""
+
+
+VIEWER_RUN_REFUSAL = "You can view this project but not run tasks in it. Ask its owner to make you an editor."
+VIEWER_SCHEDULE_REFUSAL = (
+    "You can view this project but not schedule tasks in it. Ask its owner to make you an editor."
+)
+VIEWER_WRITE_REFUSAL = "You can view this project but not change its files. Ask its owner to make you an editor."
+
+
+def edits_project(session: ScopedSession, project: Project, *, audience: ProjectAudience | None = None) -> bool:
+    """Whether the session's person may run tasks in ``project`` and change
+    its files and instructions: its owner or an editor. Outside MindsHub
+    mode everyone in scope may, as before. ``audience`` is the project's,
+    when the caller already read it."""
+    if not visibility_applies(session.scope):
+        return True
+    return current_viewer(session.scope).edits(audience or project_audience(session, project))
+
+
+def require_project_editor(session: ScopedSession, project_id: UUID | None, *, refusal: str) -> None:
+    """ProjectRoleRefused (``refusal``) unless the session's person may
+    change ``project_id`` (edits_project). A project that isn't there is left
+    to the caller's own lookup."""
+    if project_id is None or not visibility_applies(getattr(session, "scope", None)):
+        return
+    project = session.get(Project, project_id)
+    if project is not None and not edits_project(session, project):
+        raise ProjectRoleRefused(refusal)
+
+
 def owns_project(session: ScopedSession, project: Project) -> bool:
     """Whether the session's person owns ``project``. Outside MindsHub mode
     everyone in scope does, as before."""
@@ -353,9 +479,11 @@ def stage_audience(
     org_allowed: bool,
     team_ids: Iterable[str],
     user_ids: Iterable[str],
+    roles: Mapping[str, str],
 ) -> ProjectAccess:
-    """Stage ``project``'s audience; the caller commits. Any save clears the
-    migration's notice: the owner has chosen."""
+    """Stage ``project``'s audience and each principal's role (by principal
+    key, sharing_contract.checked_roles); the caller commits. Any save
+    clears the migration's notice: the owner has chosen."""
     row = access_rows(session, [project.id]).get(project.id)
     if row is None:
         row = ProjectAccess(project_id=project.id, owner_user_id=owner_user_id)
@@ -363,6 +491,7 @@ def stage_audience(
     row.org_allowed = bool(org_allowed)
     row.allowed_team_ids = list(team_ids)
     row.allowed_user_ids = list(user_ids)
+    row.org_role, row.team_roles, row.user_roles = split_roles(roles, kind=SharedKind.PROJECT)
     row.shared_notice = False
     session.add(row)
     return row
@@ -427,17 +556,21 @@ def can_share(project: Project, audience: ProjectAudience, user_id: str | None) 
     )
 
 
-def access_view(audience: ProjectAudience, viewer_user_id: str | None) -> dict:
-    """The ``access`` block of a project payload. Who it is shared with, and
-    the migration's notice, are listed to the owner only."""
-    is_owner = bool(viewer_user_id and audience.owner_user_id == viewer_user_id)
+def access_view(audience: ProjectAudience, viewer: ProjectViewer) -> dict:
+    """The ``access`` block of a project payload. Who it is shared with, each
+    one's role, and the migration's notice, are listed to the owner only;
+    ``role`` is the caller's own (ProjectViewer.role)."""
+    is_owner = viewer.owns(audience)
+    role = viewer.role(audience)
     return {
         "mode": audience.mode,
         "owner_user_id": audience.owner_user_id,
         "is_owner": is_owner,
+        "role": role.value if role is not None else None,
         "org_allowed": audience.org_allowed,
         "allowed_team_ids": list(audience.allowed_team_ids) if is_owner else [],
         "allowed_user_ids": list(audience.allowed_user_ids) if is_owner else [],
+        "roles": dict(audience.roles) if is_owner else {},
         "shared_notice": audience.shared_notice if is_owner else False,
     }
 
@@ -450,8 +583,10 @@ def local_access_view(project: Project) -> dict:
         "mode": "private",
         "owner_user_id": project.created_by,
         "is_owner": True,
+        "role": ShareRole.OWNER.value,
         "org_allowed": False,
         "allowed_team_ids": [],
         "allowed_user_ids": [],
+        "roles": {},
         "shared_notice": False,
     }

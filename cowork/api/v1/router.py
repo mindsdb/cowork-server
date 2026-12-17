@@ -53,6 +53,7 @@ from cowork.api.v1.endpoints import (
     settings,
     skill_sharing,
     skills,
+    styles,
     voice,
 )
 from cowork.api.v1.endpoints.connectors import (
@@ -158,6 +159,8 @@ api_router.include_router(
     mindshub_account_deletion.router, prefix="/hub/deletion-request", tags=["mindshub-account-deletion"]
 )
 api_router.include_router(org_branding.router, prefix="/org-branding", tags=["org-branding"])
+# anton's page styles, for org branding's Advanced section (ENG-5738).
+api_router.include_router(styles.router, prefix="/styles", tags=["styles"])
 # Online images an artifact uses, for the app's preview (ENG-5493).
 api_router.include_router(asset_images.router, prefix="/assets/image", tags=["assets"])
 

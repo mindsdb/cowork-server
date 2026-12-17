@@ -103,6 +103,10 @@ class HarnessProvider(Protocol):
         # The org's ZDR state the handler read for this turn (with the caller's
         # bearer); None when it read none. Harnesses without ZDR rules ignore it.
         zdr: "ZdrState | None" = None,
+        # The org's brand for the agent's artifact builders (ENG-5738,
+        # cowork.services.org_branding.turn_brand); None without one.
+        # Harnesses without artifact builders ignore it.
+        brand: dict | None = None,
     ) -> AsyncIterator[str]:
         ...
 
