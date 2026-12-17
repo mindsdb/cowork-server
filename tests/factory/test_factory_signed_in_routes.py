@@ -44,7 +44,7 @@ from cowork.factory.contract import (
     FACTORY_TRAY_ANTON_RESPONSE_PATH, FACTORY_WORK_ITEMS_PATH, SIGNED_IN_ACCOUNT_REQUIRED, FactorySignedInRoute,
 )
 from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
-from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR, require_factory_owner
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR, require_factory_owner, require_signed_in_owner
 from cowork.factory.model_menu import model_menu
 from cowork.factory.start_routes import start_owner
 from cowork.server import create_app
@@ -112,23 +112,25 @@ def _resolve(node: ast.AST, names: Mapping[str, object]) -> object | None:
 
 @cache
 def _named(function: FunctionType) -> tuple[object, ...]:
-    """Every object the function's body names, from its own imports or its module's globals. A ``def``'s decorators
-    stay out: a route decorator's ``dependencies`` are in the route's dependency tree already."""
+    """Every object the function's body names, from its own imports, the names it closes over or its module's
+    globals. A ``def``'s decorators stay out: a route decorator's ``dependencies`` are in the route's dependency tree
+    already."""
     tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
     definition = tree.body[0]
     body = definition.body if isinstance(definition, ast.FunctionDef | ast.AsyncFunctionDef) else tree.body
-    names = ChainMap(_imported(function=function, body=body), function.__globals__)
+    closed_over = inspect.getclosurevars(function).nonlocals
+    names = ChainMap(_imported(function=function, body=body), closed_over, function.__globals__)
     nodes = (node for statement in body for node in ast.walk(statement))
     return tuple(found for node in nodes if (found := _resolve(node, names)) is not None)
 
 
-def _reaches_start_owner(call: object) -> bool:
-    """Whether ``call`` is ``start_owner`` or names it in its body, or names a function of this repository that
-    does, at any depth."""
+def _reaches_the_owner_check(call: object) -> bool:
+    """Whether ``call`` is ``start_owner`` or ``require_signed_in_owner``, the check every listed route runs, or
+    names one in its body, or names a function of this repository that does, at any depth."""
     stack, seen = [call], set()
     while stack:
         current = stack.pop()
-        if current is start_owner:
+        if current is start_owner or current is require_signed_in_owner:
             return True
         if isinstance(current, FunctionType) and current not in seen:
             seen.add(current)
@@ -145,7 +147,7 @@ def _reads_the_header(dependant: Dependant) -> bool:
 
 def _needs_the_header(route: APIRoute) -> bool:
     return any(
-        _reaches_start_owner(dependant.call) or _reads_the_header(dependant)
+        _reaches_the_owner_check(dependant.call) or _reads_the_header(dependant)
         for dependant in _dependants(route.dependant)
     )
 
@@ -171,8 +173,8 @@ def app_calls() -> dict[Call, bool]:
 def test_every_route_that_needs_the_header_is_listed(app_calls):
     unlisted = sorted(call for call, needs in app_calls.items() if needs and call not in LISTED)
     assert unlisted == [], (
-        "these routes take their owner from start_owner or read FACTORY_SIGNED_IN_HEADER, so desktop main must send "
-        f"the header, and FACTORY_SIGNED_IN_ROUTES doesn't list them. Add each one: {unlisted}"
+        "these routes run start_owner or require_signed_in_owner, or read FACTORY_SIGNED_IN_HEADER, so desktop main "
+        f"must send the header, and FACTORY_SIGNED_IN_ROUTES doesn't list them. Add each one: {unlisted}"
     )
 
 
@@ -181,7 +183,7 @@ def test_every_listed_route_exists_and_needs_the_header(app_calls):
     assert missing == [], f"FACTORY_SIGNED_IN_ROUTES lists these, and the app has no such route: {missing}"
     stale = sorted(call for call in LISTED if app_calls.get(call) is False)
     assert stale == [], (
-        f"FACTORY_SIGNED_IN_ROUTES lists these, and none calls start_owner or reads the header. Remove them: {stale}"
+        f"FACTORY_SIGNED_IN_ROUTES lists these, and none runs the owner check or reads the header. Remove them: {stale}"
     )
 
 
@@ -241,6 +243,20 @@ def _walk_app() -> FastAPI:
 
         return owner(request=request)
 
+    @app.post("/direct")
+    def direct(request: Request) -> str:
+        return require_signed_in_owner(request=request, signed_in=request.headers.get(FACTORY_SIGNED_IN_HEADER))
+
+    def owner_from(check):
+        def owner(request: Request) -> str:
+            return check(request=request)
+
+        return owner
+
+    @app.post("/closure")
+    def closure(owner: str = Depends(owner_from(start_owner))) -> str:
+        return owner
+
     @app.put("/header")
     def header(signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER)) -> str:
         return signed_in or ""
@@ -256,10 +272,12 @@ def _walk_app() -> FastAPI:
     return app
 
 
-def test_the_walk_finds_start_owner_through_aliases_helpers_and_imports_and_the_header_through_a_parameter():
+def test_the_walk_finds_the_owner_check_through_aliases_helpers_imports_and_closures_and_the_header_by_parameter():
     found = {call.path for call, needs in _calls(_walk_app()).items() if needs}
 
-    assert found == {"/alias", "/dependency-of-a-dependency", "/helper", "/partial", "/import", "/header"}
+    assert found == {
+        "/alias", "/dependency-of-a-dependency", "/helper", "/partial", "/import", "/direct", "/closure", "/header",
+    }
 
 
 # start_owner's two refusals, through the route whose missing header showed every launch as signed out.
