@@ -3,19 +3,24 @@
 ``project_context`` returns the project's Context and State pages and lists its README and source pages.
 ``session_findings`` returns the note (the resume card) and the latest findings page of each other agent.
 ``page_named_by_path`` finds the page that a path names, for ``library_read``.
+``nearest_pages`` names the listed pages nearest to a path that opened nothing.
 
 Each one reads the setting at the call and takes the project from the caller's own session record. While the setting is
-off, the tools answer with nothing in them and a path names no page.
+off, the tools answer with nothing in them, a path names no page and no page is near one.
 """
 
 import json
+import re
+import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import datetime
+from difflib import SequenceMatcher
 from typing import NamedTuple
+from urllib.parse import unquote
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, or_
+from sqlalchemy import ColumnElement, and_, func, or_
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -23,7 +28,9 @@ from cowork.common.reference_data import PEER_SESSION_MESSAGE, UNTRUSTED_REFEREN
 from cowork.factory.library import (
     LibraryError, get_agent_page, get_page, is_current_coordinator, outside_edit_in_own_folder, project_page_ids,
 )
-from cowork.factory.library_contracts import NameFolding, PageActor, PageDetail
+from cowork.factory.library_contracts import (
+    PAGE_ID_PATTERN, PROJECT_PAGE_ADDRESS_PREFIX, NameFolding, PageActor, PageDetail,
+)
 from cowork.factory.library_links import linked_path, names_markdown_file
 from cowork.factory.library_listing import listed
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, PageVersionRow
@@ -43,6 +50,12 @@ PROJECT_PAGES_LIMIT = 50
 #: The longest address read as a path. A path on macOS holds at most 1,024 bytes, and a link spells a byte in up to
 #: three characters, so a longer address names no file. It also bounds the work of folding one.
 PATH_ADDRESS_MAX_CHARS = 8_192
+#: The most pages a path that opens nothing names beside ``not_found``.
+NEAREST_PAGES_LIMIT = 5
+#: How alike two spellings must be to count as near, as ``difflib`` scores them from 0 to 1.
+NEAREST_SPELLING_CUTOFF = 0.8
+#: The shortest name a path or a title is near by holding it, so a letter or two is near no page.
+NEAREST_HELD_NAME_MIN_CHARS = 3
 #: What one answer may hold, as ``estimated_tokens`` counts the text the tool sends: two ``tray_read`` parts. It stays
 #: below Claude Code's 25,000-token limit on an MCP tool's output. A text that doesn't fit is cut.
 OVERVIEW_TOKENS = 2 * TRAY_READ_PART_TOKENS
@@ -91,6 +104,13 @@ class PageList(_Marked):
     pages: list[ListedPage]
     #: How many more the project has.
     more: int
+
+
+class NearestPages(_Marked):
+    """What ``library_read`` names beside ``not_found`` for a path that opened nothing: the listed pages nearest to
+    it, the nearest first. The titles and paths come from files, so the list is reference data."""
+
+    nearest: list[ListedPage]
 
 
 class ProjectContext(_Answer):
@@ -250,23 +270,33 @@ def _fitted[Answer: BaseModel](*, pages: Sequence[SharedPage | None], answer: Ca
     return answer(lower)
 
 
-def _page_list(*, session: Session, scope: SessionScope) -> PageList:
-    """The README and then the source pages, the top of the folder first. A source page added for another work item is
-    left out."""
-    depth = func.length(LibraryPageRow.path) - func.length(func.replace(LibraryPageRow.path, "/", ""))
+def _listed_for(*, scope: SessionScope) -> tuple[ColumnElement[bool], ...]:
+    """The pages ``project_context`` lists for the agent: the project's README and its source pages. A source page
+    added for another work item is left out."""
     for_this_agent = and_(LibraryPageRow.kind == "source", or_(
         col(LibraryPageRow.work_item_id).is_(None), LibraryPageRow.work_item_id == scope.work_item_id,
     ))
-    readable = (
+    return (
         LibraryPageRow.owner_user_id == scope.user_id, LibraryPageRow.project_id == scope.project_id, listed(),
         or_(LibraryPageRow.kind == "readme", for_this_agent),
     )
-    total = session.exec(select(func.count()).select_from(LibraryPageRow).where(*readable)).one()
+
+
+def _listed_pages(*, session: Session, scope: SessionScope, limit: int | None) -> list[ListedPage]:
+    """The first ``limit`` pages of ``_listed_for``, or all of them for None, in the list's order: the README and then
+    the source pages, the top of the folder first."""
+    depth = func.length(LibraryPageRow.path) - func.length(func.replace(LibraryPageRow.path, "/", ""))
     rows = session.exec(
-        select(LibraryPageRow.title, LibraryPageRow.path, LibraryPageRow.page_id).where(*readable)
-        .order_by(LibraryPageRow.kind != "readme", depth, LibraryPageRow.path_key).limit(PROJECT_PAGES_LIMIT)
+        select(LibraryPageRow.title, LibraryPageRow.path, LibraryPageRow.page_id).where(*_listed_for(scope=scope))
+        .order_by(LibraryPageRow.kind != "readme", depth, LibraryPageRow.path_key).limit(limit)
     ).all()
-    pages = [ListedPage(title=title, path=path, page_id=page_id) for title, path, page_id in rows]
+    return [ListedPage(title=title, path=path, page_id=page_id) for title, path, page_id in rows]
+
+
+def _page_list(*, session: Session, scope: SessionScope) -> PageList:
+    """The list ``project_context`` answers: the first pages of ``_listed_pages`` and a count of the rest."""
+    total = session.exec(select(func.count()).select_from(LibraryPageRow).where(*_listed_for(scope=scope))).one()
+    pages = _listed_pages(session=session, scope=scope, limit=PROJECT_PAGES_LIMIT)
     listing = PageList(**UNTRUSTED_REFERENCE, pages=pages, more=total - len(pages))
     while listing.pages and _tokens(answer=listing) > PAGE_LIST_TOKENS:
         listing.pages.pop()
@@ -402,3 +432,75 @@ def page_named_by_path(
     if page_id is None:
         raise LibraryError("not_found")
     return PathRead(page_id=page_id, anchor=anchor)
+
+
+def _folded(*, text: str) -> str:
+    """``text`` as two spellings of one name compare for nearness: composed, in one case, and without a Markdown
+    file's ending. It folds more than a volume does (``NameFolding``), since a near page is named and never opened."""
+    text = unicodedata.normalize("NFC", text).casefold()
+    return text[:-3] if names_markdown_file(path=text) else text
+
+
+def _asked_path(*, address: str) -> str:
+    """The path ``address`` asks for, folded: without ``library:``, with a link's escapes decoded, and without an
+    anchor. The last "#" starts an anchor unless a Markdown file's name follows it, since a name may hold a "#"."""
+    whole = address.removeprefix("library:")
+    path, mark, anchor = whole.rpartition("#")
+    if not mark or names_markdown_file(path=anchor):
+        path = whole
+    return _folded(text=unquote(path))
+
+
+def _closeness(*, asked: SequenceMatcher, text: str) -> float:
+    """How alike ``text`` and the asked spelling are, from 0 to 1. 0 as soon as a cheap upper bound falls below the
+    cutoff, so a long list costs a full comparison only for its near spellings."""
+    asked.set_seq1(text)
+    if asked.real_quick_ratio() < NEAREST_SPELLING_CUTOFF or asked.quick_ratio() < NEAREST_SPELLING_CUTOFF:
+        return 0.0
+    return asked.ratio()
+
+
+def _nearest(*, asked: str, pages: Sequence[ListedPage]) -> list[ListedPage]:
+    """The pages of ``pages`` nearest to the path ``asked``, the nearest first, ``NEAREST_PAGES_LIMIT`` at most: a
+    page whose file has the asked name, then a page whose path or title holds that name, then a page whose file's name
+    or title is spelled nearly as that name, the closest first. Pages equally near keep the list's order. A folder's
+    name alone makes no page near, since every page of a folder shares it."""
+    name = asked.rsplit("/", 1)[-1]
+    asked_name = SequenceMatcher(b=name, autojunk=False)
+    ranked = []
+    for place, page in enumerate(pages):
+        path, title = _folded(text=page.path), _folded(text=page.title)
+        page_name = path.rsplit("/", 1)[-1]
+        if page_name == name:
+            rank = (0, 0.0)
+        elif len(name) >= NEAREST_HELD_NAME_MIN_CHARS and (name in path or name in title):
+            rank = (1, 0.0)
+        else:
+            closeness = max(_closeness(asked=asked_name, text=page_name), _closeness(asked=asked_name, text=title))
+            if closeness < NEAREST_SPELLING_CUTOFF:
+                continue
+            rank = (2, -closeness)
+        ranked.append((rank, place, page))
+    ranked.sort(key=lambda entry: entry[:2])
+    return [page for _, _, page in ranked[:NEAREST_PAGES_LIMIT]]
+
+
+def nearest_pages(*, scope: SessionScope, address: str) -> NearestPages | None:
+    """The listed pages nearest to ``address``, for a ``library_read`` that opened nothing to name beside
+    ``not_found``. None, so the answer stays ``not_found`` alone, when Shared context is off, when ``address`` is a
+    page's id or a ``project:`` address, which name a page and no path, when it is longer than any path, and when no
+    listed page is near.
+
+    The answer reads only ``address`` and the pages ``project_context`` lists for the agent (``_listed_for``). So it
+    names nothing the agent couldn't list, and the path of a page the agent can't read answers as the same path does
+    where no page is."""
+    whole = address.removeprefix("library:")
+    if (len(address) > PATH_ADDRESS_MAX_CHARS or whole.startswith(PROJECT_PAGE_ADDRESS_PREFIX)
+            or re.fullmatch(PAGE_ID_PATTERN, whole.partition("#")[0])):
+        return None
+    with read_transaction(db_uri=scope.db_uri) as session:
+        if not shared_context_is_on(session=session, project_id=scope.project_id):
+            return None
+        pages = _listed_pages(session=session, scope=scope, limit=None)
+    nearest = _nearest(asked=_asked_path(address=address), pages=pages)
+    return NearestPages(**UNTRUSTED_REFERENCE, nearest=nearest) if nearest else None

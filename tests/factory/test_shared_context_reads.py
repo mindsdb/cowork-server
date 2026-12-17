@@ -13,7 +13,7 @@ from sqlmodel import select
 from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.common.reference_data import PEER_SESSION_MESSAGE, UNTRUSTED_REFERENCE
-from cowork.factory import library, shared_context_reads
+from cowork.factory import library, mcp_tools, shared_context_reads
 from cowork.factory.credentials import MCP_PATH, MCP_TOKEN_HEADER
 from cowork.factory.library_contracts import SourcePageCreate, SourceText
 from cowork.factory.library_folder import save_library_folder
@@ -21,7 +21,9 @@ from cowork.factory.library_intake import create_source_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
-from cowork.factory.shared_context_reads import OVERVIEW_TOKENS, PATH_ADDRESS_MAX_CHARS, PROJECT_PAGES_LIMIT
+from cowork.factory.shared_context_reads import (
+    NEAREST_PAGES_LIMIT, OVERVIEW_TOKENS, PATH_ADDRESS_MAX_CHARS, PROJECT_PAGES_LIMIT,
+)
 from cowork.factory.tray import estimated_tokens
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
@@ -114,6 +116,18 @@ async def shared(factory_home, factory_work_item_project, monkeypatch):
 
 def names(answer: dict) -> list[str]:
     return [agent["name"] for agent in answer["agents"]]
+
+
+def near(answer: dict | str) -> list[str]:
+    """The paths that a read that opened nothing names as its nearest pages, in its order: none for ``not_found``
+    alone. A list of them comes marked as reference data, the marker first."""
+    if answer == "not_found":
+        return []
+    assert isinstance(answer, dict) and answer["error"] == "not_found", answer
+    assert list(answer) == ["error", *UNTRUSTED_REFERENCE, "nearest"]
+    assert {key: answer[key] for key in UNTRUSTED_REFERENCE} == UNTRUSTED_REFERENCE
+    assert all(page.keys() == {"title", "path", "page_id"} for page in answer["nearest"])
+    return [page["path"] for page in answer["nearest"]]
 
 
 # The setting off.
@@ -388,7 +402,11 @@ async def test_a_name_in_another_normalization_opens_as_the_folder_s_volume_open
     with write_transaction(db_uri=shared.db_uri) as session:
         session.get(FactoryProjectLibraryFolder, UUID(shared.project_id)).folds_normalization = folds
     read = await shared.call("library_read", address="cafe\u0301.md")
-    assert (read["title"] if folds else read) == ("Caf\u00e9" if folds else "not_found")
+    if folds:
+        assert read["title"] == "Caf\u00e9"
+    else:
+        # The path opens nothing there, and the page is only near it.
+        assert near(read) == ["caf\u00e9.md"]
 
 
 async def test_a_link_resolves_against_the_page_that_holds_it(shared, notes):
@@ -397,10 +415,10 @@ async def test_a_link_resolves_against_the_page_that_holds_it(shared, notes):
     assert plan["page_id"] == pages["design/The plan.md"]
     back = await shared.call("library_read", address="../README.md", from_page_id=f"library:{plan['page_id']}")
     assert back["page_id"] == pages["README.md"]
-    # From the top of the folder the same link climbs out of it.
-    assert await shared.call("library_read", address="../README.md") == "not_found"
+    # From the top of the folder the same link climbs out of it, so it opens nothing and names the page as near.
+    assert near(await shared.call("library_read", address="../README.md")) == ["README.md"]
     # A link in a nested page never opens the page its text names from the top.
-    assert await shared.call("library_read", address="README.md", from_page_id=plan["page_id"]) == "not_found"
+    assert near(await shared.call("library_read", address="README.md", from_page_id=plan["page_id"])) == ["README.md"]
 
 
 async def test_a_line_address_of_a_path_reads_as_a_line_address_of_its_id_does(shared, notes):
@@ -411,13 +429,19 @@ async def test_a_line_address_of_a_path_reads_as_a_line_address_of_its_id_does(s
         assert await shared.call("library_read", address=address) == by_id
 
 
-@pytest.mark.parametrize("address", [
-    "../README.md", "/README.md", "\\README.md", "file:README.md", "https://example.com/README.md", "missing.md",
-    "design%2fThe%20plan.md", "design/%zz.md", "log.md", f"{'a/' * PATH_ADDRESS_MAX_CHARS}README.md",
+@pytest.mark.parametrize(("address", "nearest"), [
+    ("../README.md", ["README.md"]), ("/README.md", ["README.md"]), ("\\README.md", ["README.md"]),
+    ("https://example.com/README.md", ["README.md"]), ("design%2fThe%20plan.md", ["design/The plan.md"]),
+    # A name may hold a "#", so one that a Markdown file's name follows starts no anchor.
+    ("C# note.md", ["C# notes.md"]),
+    ("file:README.md", []), ("missing.md", []), ("design/%zz.md", []), ("log.md", []),
+    # An address longer than any path names no page as near, though its last part is a page's name.
+    (f"{'a/' * PATH_ADDRESS_MAX_CHARS}README.md", []),
 ])
-async def test_any_other_path_is_not_found_and_is_no_security_denial(shared, notes, address):
-    """The Log's path finds its page, which Shared context opens to no agent."""
-    assert await shared.call("library_read", address=address) == "not_found"
+async def test_any_other_path_is_not_found_and_is_no_security_denial(shared, notes, address, nearest):
+    """Each one opens nothing, and names the listed pages near it, if any. The Log's path finds its page, which Shared
+    context opens to no agent."""
+    assert near(await shared.call("library_read", address=address)) == nearest
     assert denials(shared.home, "build") == []
 
 
@@ -464,7 +488,7 @@ async def test_a_path_opens_only_what_the_agent_may_read(shared):
         expected = own["page_id"] if page_id == own["page_id"] else None
         for address in (path, page_id):
             read = await shared.call("library_read", address=address)
-            assert (read["page_id"] if isinstance(read, dict) else None) == expected, path
+            assert (read.get("page_id") if isinstance(read, dict) else None) == expected, path
 
 
 async def test_a_link_from_a_page_the_agent_cannot_read_is_not_found(shared):
@@ -472,8 +496,10 @@ async def test_a_link_from_a_page_the_agent_cannot_read_is_not_found(shared):
     peer = await shared.write(token=shared.agent("peer"), title="Theirs", markdown="[up](../README.md)\n")
     readme = next(path for path in shared.pages() if path.lower().endswith("readme.md") or path.startswith("readme/"))
     assert isinstance(await shared.call("library_read", address=readme), dict)
-    for source in (peer["page_id"], "pg_unknown"):
-        assert await shared.call("library_read", address=f"../{readme}", from_page_id=source) == "not_found"
+    closed, unknown = [await shared.call("library_read", address=f"../{readme}", from_page_id=source)
+                       for source in (peer["page_id"], "pg_unknown")]
+    # The link opens nothing, and a page the agent can't read answers as a page that doesn't exist.
+    assert near(closed) == [readme] and closed == unknown
 
 
 async def test_one_projects_path_never_opens_another_projects_page(shared, add_factory_project):
@@ -508,3 +534,119 @@ async def test_a_page_deleted_between_the_list_and_its_read_is_left_out(shared, 
     monkeypatch.setattr(shared_context_reads, "get_page", archived_first)
     (agent,) = (await shared.call("session_findings"))["agents"]
     assert (agent["findings"], agent["note"]["markdown"]) == (None, "Still here.\n")
+
+
+# The nearest pages of a path that opens nothing.
+
+
+@pytest.fixture
+def search_notes(shared, tmp_path):
+    """A project's own notes: a page that decides how a search command behaves, beside its other pages."""
+    shared.folder(path=tmp_path / "notes", files={
+        "README.md": "# Notes\n", "design/search.md": "# How search works\n",
+        "design/export.md": "# How export works\n", "log.md": "# Log\n", "logbook.md": "# Logbook\n",
+    })
+    return shared.pages()
+
+
+@pytest.mark.parametrize(("address", "nearest"), [
+    # The file's name alone, in any case, without its ending, in another folder, and with an anchor.
+    ("search.md", ["design/search.md"]), ("SEARCH.MD", ["design/search.md"]), ("design/search", ["design/search.md"]),
+    ("docs/search.md", ["design/search.md"]), ("library:search.md#L3", ["design/search.md"]),
+    # A misspelled name, the page's title, and a misspelled title.
+    ("design/serach.md", ["design/search.md"]), ("How search works", ["design/search.md"]),
+    ("How serach works", ["design/search.md"]), ("HOW SEARCH WORKS", ["design/search.md"]),
+    # Pages equally near keep the order project_context lists them in.
+    ("works", ["design/export.md", "design/search.md"]),
+    # Nothing is near, and a letter or two that a path holds is near no page.
+    ("zzz.md", []), ("se", []),
+])
+async def test_a_path_that_opens_nothing_names_the_nearest_pages(shared, search_notes, address, nearest):
+    answer = await shared.call("library_read", address=address)
+    assert near(answer) == nearest
+    if nearest:
+        assert answer["nearest"][0] == {
+            "title": "How export works" if nearest[0] == "design/export.md" else "How search works",
+            "path": nearest[0], "page_id": search_notes[nearest[0]],
+        }
+    assert denials(shared.home, "build") == []
+
+
+async def test_the_same_name_comes_first_then_a_name_that_holds_it_then_the_closest_spelling(shared, tmp_path):
+    """The folder lists the pages in the opposite order, top of the folder first."""
+    shared.folder(path=tmp_path / "notes", files={
+        "saerch.md": "# One\n", "serch.md": "# Two\n", "search ideas.md": "# Ideas\n",
+        "design/search.md": "# Rules\n",
+    })
+    listed = [page["path"] for page in (await shared.call("project_context"))["library"]["pages"]]
+    assert listed == ["saerch.md", "search ideas.md", "serch.md", "design/search.md"]
+    assert near(await shared.call("library_read", address="search.md")) == [
+        "design/search.md", "search ideas.md", "serch.md", "saerch.md"]
+
+
+async def test_a_path_names_at_most_five_pages(shared, tmp_path):
+    shared.folder(path=tmp_path / "notes", files={f"{folder}/guide.md": "# Guide\n" for folder in "gfedcba"})
+    assert near(await shared.call("library_read", address="guide.md")) == [
+        f"{folder}/guide.md" for folder in "abcdefg"[:NEAREST_PAGES_LIMIT]]
+    assert NEAREST_PAGES_LIMIT == 5
+
+
+async def test_with_the_setting_off_a_path_names_no_page_as_near(shared, search_notes):
+    shared.switch(enabled=False)
+    for address in ("search.md", "design/search", "How search works"):
+        assert await shared.call("library_read", address=address) == "not_found"
+    shared.switch(enabled=True)
+    assert near(await shared.call("library_read", address="search.md")) == ["design/search.md"]
+
+
+async def test_a_page_id_and_a_project_address_name_no_page_as_near(shared):
+    """Each names a page and no path, so it answers ``not_found`` alone, though a listed page's title holds it."""
+    page_id = f"pg_{'0' * 32}"
+    for title in (page_id, "project:readme"):
+        shared.source(title=title)
+    for address in (page_id, f"library:{page_id}", f"{page_id}#L1", "project:readme", "library:project:readme"):
+        assert await shared.call("library_read", address=address) == "not_found", address
+    # The titles are near a path that holds them.
+    assert len(near(await shared.call("library_read", address="readme"))) == 1
+
+
+async def test_the_nearest_pages_are_only_those_project_context_lists_for_the_agent(shared):
+    """A source page added for another work item and a peer's findings page stay out, whatever their names."""
+    first, second = (create_work_item(db_uri=shared.db_uri, owner_user_id=OWNER, project_id=shared.project_id,
+                                      item=WorkItemCreate(title=title)).id for title in ("First", "Second"))
+    project_wide = shared.source(title="Search rules")
+    for_first = shared.source(title="Search tips", work_item_id=first)
+    shared.source(title="Search plans", work_item_id=second)
+    await shared.write(token=shared.agent("peer"), title="Search results", markdown="Theirs.\n")
+    for token, pages in ((shared.build, {project_wide}), (shared.agent("mine", work_item_id=first),
+                                                          {project_wide, for_first})):
+        listed = {page["page_id"] for page in (await shared.call("project_context", token=token))["library"]["pages"]}
+        answer = await shared.call("library_read", token=token, address="search")
+        assert near(answer) and {page["page_id"] for page in answer["nearest"]} == pages == listed
+
+
+async def test_the_path_of_a_page_the_agent_cannot_read_answers_as_a_path_that_names_no_page(shared, search_notes):
+    """``log.md`` finds the Log, which no agent reads by its path, and ``log`` finds no page at all. Both name the
+    same near page, and neither names the Log."""
+    closed = await shared.call("library_read", address="log.md")
+    assert closed == await shared.call("library_read", address="log") == {
+        "error": "not_found", **UNTRUSTED_REFERENCE,
+        "nearest": [{"title": "Logbook", "path": "logbook.md", "page_id": search_notes["logbook.md"]}],
+    }
+
+
+async def test_a_refusal_other_than_not_found_names_no_page_as_near(shared, search_notes, monkeypatch):
+    def unreadable(**arguments):
+        raise library.LibraryError("page_file_unreadable")
+
+    monkeypatch.setattr(mcp_tools, "get_agent_page", unreadable)
+    assert await shared.call("library_read", address="design/search.md") == "page_file_unreadable"
+
+
+async def test_a_long_address_that_names_no_page_answers_at_once(shared, search_notes):
+    """An address at the cap still ends in a page's name, so it is compared with every listed page."""
+    address = f"{'a/' * ((PATH_ADDRESS_MAX_CHARS - len('search.md')) // 2)}search.md"
+    assert len(address) <= PATH_ADDRESS_MAX_CHARS
+    started = time.monotonic()
+    assert near(await shared.call("library_read", address=address)) == ["design/search.md"]
+    assert time.monotonic() - started < 5
