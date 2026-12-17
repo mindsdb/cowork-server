@@ -338,18 +338,24 @@ def remove_store_links(*, project_dir: Path) -> None:
     once its row is gone no fan-out (`_all_projects`) visits it again. A link
     left in its `skills/` would let anything that later works in the folder,
     such as an agent of the project that lists it as its Library folder,
-    write through it into the live store. Only a link that resolves into
-    `_canon_root()` goes; a real directory and a link the user pointed
-    elsewhere stay. A `skills` that is itself a link is not followed.
-    One link that can't be removed is logged and skipped.
+    write through it into the live store. A link goes when it resolves into
+    `_canon_root()`, or to where the store's entry of its name resolves, as
+    `remove_skill_links` compares: a store skill can itself be a link to the
+    user's own folder, and the fan-out still links it. A real directory and
+    a link the user pointed elsewhere stay. A `skills` that is itself a link
+    is not followed. One link that can't be removed is logged and skipped.
     """
     skills_dir = project_dir / "skills"
     if _is_dir_link(skills_dir) or not skills_dir.is_dir():
         return
-    store = _canon_root().resolve()
+    canon = _canon_root()
+    store = canon.resolve()
     for entry in sorted(skills_dir.iterdir()):
         try:
-            if _is_dir_link(entry) and entry.resolve().is_relative_to(store):
+            if not _is_dir_link(entry):
+                continue
+            target = entry.resolve()
+            if target.is_relative_to(store) or target == safe_join_lexical(canon, entry.name).resolve():
                 _unlink_dir_link(entry)
         except Exception:
             logger.warning(

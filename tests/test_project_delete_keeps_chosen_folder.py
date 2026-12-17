@@ -216,8 +216,13 @@ def test_a_dangling_store_link_goes_too(engine, tmp_path, monkeypatch):
 
 
 def test_a_skills_folder_that_is_a_link_is_not_followed(engine, tmp_path, monkeypatch):
-    """`skills` itself linked into the store: the store's own entries are not
-    links, but nothing under a linked `skills` is touched either way."""
+    """`skills` itself linked into the store: nothing under it is unlinked.
+
+    On POSIX the pinned parent would refuse the unlink anyway, but on Windows
+    `dir_rmdir` would go through a junctioned `skills` into the store, so the
+    test pins that the cleanup never reaches an unlink."""
+    import cowork.services.skill_links as skill_links
+
     store = _store_with_skill(tmp_path, monkeypatch)
     (store / "store-link").symlink_to(store / "safe-skill", target_is_directory=True)
     folder = tmp_path / "notes"
@@ -225,11 +230,47 @@ def test_a_skills_folder_that_is_a_link_is_not_followed(engine, tmp_path, monkey
     (folder / "skills").symlink_to(store, target_is_directory=True)
     creating = _svc(engine)
     project = creating.create_project("notes", path=folder)
+    unlinked: list[Path] = []
+    monkeypatch.setattr(skill_links, "_unlink_dir_link", unlinked.append)
 
     _svc(engine).delete_project(project.id)
 
+    assert unlinked == []
     assert (store / "store-link").is_symlink()
     assert (folder / "skills").is_symlink()
+
+
+def test_a_store_skill_that_is_itself_a_link_loses_its_project_link(engine, tmp_path, monkeypatch):
+    """A store skill linked to the user's own folder fans out too, and the
+    project's link to it resolves outside the store."""
+    store = _store_with_skill(tmp_path, monkeypatch)
+    dotfiles = tmp_path / "dotfiles" / "foo"
+    dotfiles.mkdir(parents=True)
+    (dotfiles / "SKILL.md").write_text("user's own skill")
+    (store / "foo").symlink_to(dotfiles, target_is_directory=True)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    creating = _svc(engine)
+    project = creating.create_project("notes", path=folder)
+    from types import SimpleNamespace
+
+    import cowork.services.skill_links as skill_links
+
+    with monkeypatch.context() as patch:
+        patch.setattr(skill_links, "_project_dirs", lambda: [])
+        patch.setattr(skill_links, "_external_project_dirs", lambda: {"notes": folder})
+        skill_links.reconcile_project(
+            folder,
+            [SimpleNamespace(name="foo", enabled=True, projects=[], metadata={})],
+            project_name="notes",
+        )
+    assert (folder / "skills" / "foo").is_symlink()
+
+    _svc(engine).delete_project(project.id)
+
+    assert not (folder / "skills" / "foo").is_symlink()
+    assert (dotfiles / "SKILL.md").read_text() == "user's own skill"
+    assert (store / "foo").is_symlink()
 
 
 def test_an_allocated_project_delete_never_reaches_the_link_cleanup(engine, monkeypatch):
