@@ -378,6 +378,7 @@ async def _post_pinned(target: "JevTarget", *, headers: dict, payload: dict, tim
     from cowork.services.connectors.egress import (
         EgressHostNotPublic,
         EgressHostUnresolved,
+        ascii_host,
         connection_attempts,
         vetted_public_addresses,
     )
@@ -386,11 +387,11 @@ async def _post_pinned(target: "JevTarget", *, headers: dict, payload: dict, tim
     if url.scheme != "https" or not url.host:
         raise _EndpointRefused("not https")
     try:
-        addresses = await asyncio.to_thread(vetted_public_addresses, url.host, _RESOLVER)
+        addresses = await asyncio.to_thread(vetted_public_addresses, ascii_host(url), _RESOLVER)
     except (EgressHostUnresolved, EgressHostNotPublic) as exc:
         raise _EndpointRefused("not public") from exc
     headers = {**headers, "Host": url.netloc.decode("ascii")}
-    extensions = {"sni_hostname": url.host}
+    extensions = {"sni_hostname": ascii_host(url)}
     attempts = connection_attempts(addresses, total_seconds=timeout_seconds, fallback_seconds=1.0)
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False, transport=_PINNED_TRANSPORT) as client:
         for index, (address, connect_seconds) in enumerate(attempts):

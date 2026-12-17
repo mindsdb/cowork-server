@@ -10,7 +10,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Collection
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, TypedDict
 from urllib.parse import urlparse
 
 import httpx
@@ -23,6 +23,12 @@ from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import CATALOG_ROLE_NAMES, IMAGE_ROLE, default_minds_api_host
 from cowork.handlers.turn_errors import GatewayDenial, gateway_denial
 from cowork.schemas.mindshub_usage import PLAN_TIERS, is_one_of
+from cowork.services.connectors.egress import (
+    EgressHostNotPublic,
+    EgressHostUnresolved,
+    EgressRefused,
+    PublicAddressTransport,
+)
 from cowork.services.mindshub_client import sweep_cache
 
 if TYPE_CHECKING:
@@ -1640,6 +1646,128 @@ def check_config_status(settings: UserSettings) -> dict[str, Any]:
 
 # ── Provider pinging ─────────────────────────────────────────────────
 
+#: A probe that reached no host.
+CANNOT_CONNECT = "Cannot connect"
+#: A probe the hosted server refused to send. One answer for a URL that is not
+#: https, a name that resolves to a private address and a name that does not
+#: resolve: separate answers would tell a caller which names exist inside the
+#: cluster.
+PROBE_ADDRESS_REFUSED = "Can't check this address: use a public https address"
+_ADDRESS_REFUSALS = (EgressRefused, EgressHostNotPublic, EgressHostUnresolved)
+
+
+class ProbeFailed(Exception):
+    """A vetted probe that got no response, carrying the fixed text it answers."""
+
+    def __init__(self, answer: str) -> None:
+        super().__init__(answer)
+        self.answer = answer
+
+
+def _url_origin(url: str) -> str:
+    """``scheme://host[:port]`` as httpx, which sends the probe, reads ``url``; "" when it names no host."""
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, TypeError):
+        return ""
+    # A trailing dot names the same host as no dot.
+    host = parsed.host.rstrip(".")
+    if not host:
+        return ""
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return f"{parsed.scheme}://{host}{port}"
+
+
+def _own_minds_origins() -> frozenset[str]:
+    """The origins of this deployment's own MindsHub, all from its operator's configuration.
+
+    The turn's endpoint (``_org_catalog_url``: ``COWORK_TURN_MINDS_BASE_URL``,
+    else the turn host, which a per-PR environment derives from its
+    namespace) and the environment's MindsHub host, where a minds-cloud probe
+    with no URL goes. Never a URL an organization stored: an organization
+    owner can store any URL.
+    """
+    from cowork.common.settings.app_settings import default_turn_minds_api_host
+
+    urls = (_org_catalog_url(), default_turn_minds_api_host(), default_minds_api_host())
+    return frozenset(origin for origin in map(_url_origin, urls) if origin)
+
+
+def _org_tenancy() -> bool:
+    """Whether this server is the hosted one, serving organizations."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return get_app_settings().tenancy_mode == "org"
+
+
+def _vets_probe_target(url: str) -> bool:
+    """Whether a probe to ``url`` goes only to a public address over https, with a fixed answer.
+
+    True on the hosted server (org tenancy) for every host but this
+    deployment's own MindsHub. Most probe URLs come from the member, and the
+    pod reaches addresses the member can't, the cluster's services and the
+    cloud's metadata address among them. One rule for every URL, a fixed
+    provider host's included, leaves no probe that skips it. On the desktop
+    and a self-hosted stack (local tenancy), the server runs on the person's
+    machine or inside the operator's own network, where a private model host
+    is a normal setup.
+    """
+    if not _org_tenancy():
+        return False
+    return _url_origin(url) not in _own_minds_origins()
+
+
+async def _probe_send(
+    *,
+    method: Literal["GET", "POST"],
+    url: str,
+    headers: dict[str, str],
+    timeout: httpx.Timeout,
+    vetted: bool,
+    json: dict[str, Any] | None = None,
+    follow_redirects: bool = True,
+) -> httpx.Response:
+    """Send one probe request and return its response, body read.
+
+    An unvetted probe is sent as it always was, except that on the hosted
+    server it follows no redirect. A vetted one
+    (``_vets_probe_target``) goes through ``PublicAddressTransport``, which
+    vets every redirect hop too. A vetted request that gets no response
+    raises ``ProbeFailed`` with a fixed answer instead of the error's own
+    text.
+    """
+    if not vetted:
+        if _org_tenancy():
+            # This deployment's own MindsHub never redirects a probe, and a hop
+            # it named would reach an address nothing vetted.
+            follow_redirects = False
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects) as client:
+            if method == "GET":
+                return await client.get(url, headers=headers)
+            return await client.post(url, headers=headers, json=json)
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=follow_redirects, transport=PublicAddressTransport()
+        ) as client:
+            if method == "GET":
+                return await client.get(url, headers=headers)
+            return await client.post(url, headers=headers, json=json)
+    except _ADDRESS_REFUSALS as exc:
+        # The host only: a URL can carry a key in its query. The refused hop
+        # may be a redirect from this host, which error_type tells apart.
+        logger.warning(
+            "Refused a provider probe",
+            extra={
+                "event": "provider_probe_refused",
+                "operation": "_probe_send",
+                "host": _url_host(url),
+                "error_type": type(exc).__name__,
+            },
+        )
+        raise ProbeFailed(PROBE_ADDRESS_REFUSED) from exc
+    except Exception as exc:
+        raise ProbeFailed(CANNOT_CONNECT) from exc
+
 
 def _provider_error_message(resp: httpx.Response) -> Optional[str]:
     """Best-effort human message from a provider error response, or None.
@@ -1707,6 +1835,17 @@ def _is_auth_error(status_code: int, msg: Optional[str]) -> bool:
     if status_code in (401, 403):
         return True
     return bool(msg and _AUTH_SHAPED_RE.search(msg))
+
+
+def _vetted_failure_detail(response: httpx.Response) -> str:
+    """A vetted probe's fail detail: the status, and whether the key was refused.
+
+    The upstream's message still decides whether the key was refused, as
+    ``_is_auth_error`` reads it, but its own text is never shown.
+    """
+    if _is_auth_error(response.status_code, _provider_error_message(response)):
+        return f"HTTP {response.status_code}: Invalid API key"
+    return f"HTTP {response.status_code}"
 
 
 class ProviderPing(NamedTuple):
@@ -1779,13 +1918,16 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
     timeout = httpx.Timeout(12.0)
 
     async def _check(url: str, headers: dict[str, str]) -> ProviderPing:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.get(url, headers=headers)
+        vetted = _vets_probe_target(url)
+        r = await _probe_send(method="GET", url=url, headers=headers, timeout=timeout, vetted=vetted)
         if r.status_code < 400:
             return ProviderPing(status="ok", detail=f"HTTP {r.status_code}")
         # Include the provider's own message in the fail detail so the Settings
         # dot tooltip distinguishes a bad key from a real outage — Gemini returns
-        # 400 "Please pass a valid API key", not 401 (ENG-1145).
+        # 400 "Please pass a valid API key", not 401 (ENG-1145). A vetted probe
+        # (_vets_probe_target) names a refused key without the message.
+        if vetted:
+            return ProviderPing(status="fail", detail=_vetted_failure_detail(r))
         msg = _provider_error_message(r)
         return ProviderPing(
             status="fail",
@@ -1808,8 +1950,8 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
         from cowork.db.units import run_on_unit_threads
 
         payload = {"model": model, "max_tokens": 20, "messages": [{"role": "user", "content": "ping"}]}
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.post(url, headers=headers, json=payload)
+        vetted = _vets_probe_target(url)
+        r = await _probe_send(method="POST", url=url, headers=headers, timeout=timeout, vetted=vetted, json=payload)
         if r.status_code < 400:
             return ProviderPing(status="ok", detail=f"HTTP {r.status_code}")
         # Under ZDR the free probe model is refused, but the key was accepted.
@@ -1819,7 +1961,11 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
         # Settings dot carries the actionable reason (wallet/allowance/model)
         # instead of a bare "HTTP 502"/"HTTP 429". _chat_probe exercises real
         # chat completions, so its failures carry exactly that (ENG-1145 review,
-        # ENG-576). Body read after close is safe — non-streaming POST.
+        # ENG-576). Body read after close is safe — non-streaming POST. A
+        # vetted probe's host is not this deployment's MindsHub, so it names no
+        # gateway reason and shows no message.
+        if vetted:
+            return ProviderPing(status="fail", detail=_vetted_failure_detail(r))
         msg = _provider_error_message(r)
         # The message is prose. The denial is the gateway's reason word, so the
         # Settings notice can tell a velocity limit or the free-Air fuse from
@@ -1879,6 +2025,8 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
                 },
                 MINDS_PROBE_MODEL,
             )
+    except ProbeFailed as e:
+        return ProviderPing(status="fail", detail=e.answer)
     except httpx.HTTPError as e:
         return ProviderPing(status="fail", detail=f"{type(e).__name__}: {e}")
     except Exception as e:
@@ -1916,19 +2064,28 @@ async def ping_providers(providers: list[dict[str, Any]]) -> ProviderPingResults
 
 
 async def validate_anthropic(api_key: str, model: str = "claude-sonnet-4-6") -> dict[str, Any]:
+    url = "https://api.anthropic.com/v1/messages"
     try:
-        timeout = httpx.Timeout(15.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            r = await client.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                json={"model": model, "max_tokens": 20, "messages": [{"role": "user", "content": "ping"}]},
-            )
-            if r.status_code in (200, 201):
-                return {"ok": True}
-            return {"ok": False, "error": _provider_error_message(r) or f"HTTP {r.status_code}"}
+        vetted = _vets_probe_target(url)
+        r = await _probe_send(
+            method="POST",
+            url=url,
+            headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json={"model": model, "max_tokens": 20, "messages": [{"role": "user", "content": "ping"}]},
+            timeout=httpx.Timeout(15.0),
+            vetted=vetted,
+            follow_redirects=False,
+        )
+        if r.status_code in (200, 201):
+            return {"ok": True}
+        if vetted:
+            refused_key = _is_auth_error(r.status_code, _provider_error_message(r))
+            return {"ok": False, "error": "Invalid API key" if refused_key else f"HTTP {r.status_code}"}
+        return {"ok": False, "error": _provider_error_message(r) or f"HTTP {r.status_code}"}
+    except ProbeFailed as exc:
+        return {"ok": False, "error": exc.answer}
     except Exception:
-        return {"ok": False, "error": "Cannot connect"}
+        return {"ok": False, "error": CANNOT_CONNECT}
 
 
 async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
@@ -1938,19 +2095,21 @@ async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
     # keys, which blocked onboarding with a working key. A 1-token chat
     # completion is the same surface a real task exercises.
     try:
-        chat_base = minds_chat_base_url(base_url.rstrip("/"))
-        timeout = httpx.Timeout(15.0)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.post(
-                f"{chat_base}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    **_minds_probe_headers(),
-                },
-                json={"model": MINDS_PROBE_MODEL, "max_tokens": 20,
-                      "messages": [{"role": "user", "content": "ping"}]},
-            )
+        chat_url = f"{minds_chat_base_url(base_url.rstrip('/'))}/chat/completions"
+        vetted = _vets_probe_target(chat_url)
+        r = await _probe_send(
+            method="POST",
+            url=chat_url,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                **_minds_probe_headers(),
+            },
+            json={"model": MINDS_PROBE_MODEL, "max_tokens": 20,
+                  "messages": [{"role": "user", "content": "ping"}]},
+            timeout=httpx.Timeout(15.0),
+            vetted=vetted,
+        )
         # Under ZDR the free probe model is refused, but the key was accepted.
         if _zdr_restricted(r):
             return {"ok": True}
@@ -1958,9 +2117,12 @@ async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
             return {"ok": False, "error": "Invalid API key"}
         if 200 <= r.status_code < 300:
             return {"ok": True}
-        return {"ok": False, "error": _provider_error_message(r) or f"HTTP {r.status_code}"}
+        shown = None if vetted else _provider_error_message(r)
+        return {"ok": False, "error": shown or f"HTTP {r.status_code}"}
+    except ProbeFailed as exc:
+        return {"ok": False, "error": exc.answer}
     except Exception:
-        return {"ok": False, "error": "Cannot connect"}
+        return {"ok": False, "error": CANNOT_CONNECT}
 
 
 async def validate_openai_compatible(api_key: str, base_url: str = "https://api.openai.com/v1",
@@ -2002,24 +2164,31 @@ async def validate_openai_compatible(api_key: str, base_url: str = "https://api.
         # the probe from the Traces list.
         if is_minds_host(normalized):
             headers.update(_minds_probe_headers())
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.post(chat_url, headers=headers, json=payload)
-            if r.status_code in (200, 201):
-                return {"ok": True}
-            msg = _provider_error_message(r)
-            # A ZDR refusal accepted the key: a pass for the probe model, else the model's own failure.
-            if is_minds_host(normalized) and _zdr_restricted(r):
-                return {"ok": True} if probe else {"ok": False, "error": msg or "Not available under zero data retention"}
-            # Gemini (and some others) return 400 — not 401/403 — for a bad key,
-            # so key on an auth-shaped message too, or a bad key reads as an
-            # opaque "HTTP 400" the user can't act on. Tight match: a permission
-            # or quota message also contains "api key" but is not a bad key
-            # (ENG-1145 review).
-            if _is_auth_error(r.status_code, msg):
-                return {"ok": False, "error": "Invalid API key"}
-            return {"ok": False, "error": msg or f"HTTP {r.status_code}"}
+        vetted = _vets_probe_target(chat_url)
+        r = await _probe_send(
+            method="POST", url=chat_url, headers=headers, json=payload, timeout=timeout, vetted=vetted
+        )
+        if r.status_code in (200, 201):
+            return {"ok": True}
+        msg = _provider_error_message(r)
+        # The message decides the failure's class either way, but a vetted
+        # probe (_vets_probe_target) never shows the upstream's own text.
+        shown = None if vetted else msg
+        # A ZDR refusal accepted the key: a pass for the probe model, else the model's own failure.
+        if is_minds_host(normalized) and _zdr_restricted(r):
+            return {"ok": True} if probe else {"ok": False, "error": shown or "Not available under zero data retention"}
+        # Gemini (and some others) return 400 — not 401/403 — for a bad key,
+        # so key on an auth-shaped message too, or a bad key reads as an
+        # opaque "HTTP 400" the user can't act on. Tight match: a permission
+        # or quota message also contains "api key" but is not a bad key
+        # (ENG-1145 review).
+        if _is_auth_error(r.status_code, msg):
+            return {"ok": False, "error": "Invalid API key"}
+        return {"ok": False, "error": shown or f"HTTP {r.status_code}"}
+    except ProbeFailed as exc:
+        return {"ok": False, "error": exc.answer}
     except Exception:
-        return {"ok": False, "error": "Cannot connect"}
+        return {"ok": False, "error": CANNOT_CONNECT}
 
 
 async def validate_provider(provider: str, api_key: str,
