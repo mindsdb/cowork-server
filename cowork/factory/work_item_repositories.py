@@ -8,7 +8,7 @@ from sqlmodel import Session
 from cowork.coding.git_transport import is_local_git_source, is_valid_branch_name
 from cowork.coding.project_models import LocalFolderResource, ProjectResource, RepositoryResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory.contract import RepositoryWithoutRemoteDetail
+from cowork.factory.contract import LibraryFolderClashKind, RepositoryWithoutRemoteDetail
 from cowork.factory.repository_memory import resource_tier
 from cowork.factory.work_item_contracts import RepositorySelection, WorkItemRepository
 from cowork.models.project import Project
@@ -82,6 +82,12 @@ def in_place_folder(*, resource: ProjectResource) -> str | None:
     if isinstance(resource, LocalFolderResource):
         return resource.path
     return resource.local_path if runs_as_folder(resource=resource) else None
+
+
+def in_place_kind(*, resource: ProjectResource) -> LibraryFolderClashKind:
+    """What kind of folder ``in_place_folder`` answers for a resource it answers one for: ``listed`` for a folder the
+    Project lists, ``repository`` for a checkout with no remote."""
+    return "listed" if isinstance(resource, LocalFolderResource) else "repository"
 
 
 def tier_key(*, resource: RepositoryResource | None, repo: str) -> str | None:
