@@ -270,7 +270,7 @@ artifacts = ["cowork/services/pdf_viewer/pdfjs/"]
 
 [tool.uv.sources]
 # TEST ENV ONLY (ENG-5738): never merge this branch.
-anton-agent = { git = "https://github.com/mindsdb/anton", rev = "b26338d2db2c630f08fdda7307ffb861b6c7d957" }
+anton-agent = { git = "https://github.com/mindsdb/anton", rev = "5ac29f1c1caf82a7ec54315aade67d508668b174" }
 
 [tool.uv]
 # uv reinstalls the editable project, and so reruns hatch_build.py, only when
