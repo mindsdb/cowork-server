@@ -589,6 +589,10 @@ def test_an_everyday_body_names_no_private_repository(body):
 LONG_REF = "acme/beta#" + "9" * 5000
 
 
+#: The end of every refusal of arguments the tool doesn't take.
+TAKES = " pr_create_draft takes repo, head, base, title, body and merge_after (optional)."
+
+
 @pytest.mark.parametrize(("arguments", "refusal"), [
     ({"repo": "acme/gamma"}, "unknown_repository"),
     # The card shows the repository as the PR opens on it.
@@ -604,17 +608,24 @@ LONG_REF = "acme/beta#" + "9" * 5000
     ({"body": "Retries the sync job.\n\n  depends-on: https://github.com/acme/other/pull/1"}, "invalid_argument: leave Depends-On lines out; Cowork writes them from merge_after"),
     ({"title": "Depends-On: acme/other#1"}, "invalid_argument: leave Depends-On lines out; Cowork writes them from merge_after"),
     ({"body": "Log in with password: hunter2"}, "invalid_argument: Cowork can't show the title and body in full. Leave credential-shaped name: value or name=value text out of them."),
-    ({"title": ""}, "invalid_argument"),
-    ({"title": " \n\t"}, "invalid_argument"),
+    ({"title": ""}, f"invalid_argument: title: String should have at least 1 character.{TAKES}"),
+    ({"title": " \n\t"}, f"invalid_argument: title: the title is blank.{TAKES}"),
     # GitHub takes a title of at most 256 characters.
-    ({"title": "x" * 257}, "invalid_argument"),
-    ({"merge_after": "acme/beta#7"}, "invalid_argument"),
-    ({"draft": False}, "invalid_argument"),
+    ({"title": "x" * 257}, f"invalid_argument: title: String should have at most 256 characters.{TAKES}"),
+    ({"merge_after": "acme/beta#7"}, f"invalid_argument: merge_after: Input should be a valid list.{TAKES}"),
+    ({"draft": False}, f"invalid_argument: no field draft.{TAKES}"),
+    # A field the agent misnamed names the one the tool takes, so the agent can retry without asking anyone.
+    pytest.param({"head": None, "branch": BRANCH}, f"invalid_argument: head is missing; no field branch (use head).{TAKES}",
+                 id="branch-for-head"),
+    # A name that isn't a short identifier is the caller's own text, which the refusal leaves out.
+    pytest.param({"<b>x</b>": 1}, f"invalid_argument: an unknown field.{TAKES}", id="odd-field-name"),
 ])
 async def test_a_call_the_tool_cant_carry_out_is_refused_before_any_ask(world, arguments, refusal):
     world.github.open(repo="alpha")
     scope = launch(world, "build-1")
-    assert await call(world, token(scope, "build-1"), **arguments) == Refused(refusal)
+    left_out = tuple(name for name, value in arguments.items() if value is None)
+    sent = {name: value for name, value in arguments.items() if value is not None}
+    assert await call(world, token(scope, "build-1"), leave_out=left_out, **sent) == Refused(refusal)
     assert asks(world) == [] and world.github.posted == [] and world.github.pushes == []
 
 
@@ -1206,14 +1217,15 @@ async def test_a_hook_whose_tool_input_leaves_out_merge_after_is_the_calls_one_a
     assert (closed.state, closed.decision) == ("answered", "allow_once")
 
 
-@pytest.mark.parametrize(("tool_input", "answerable_in", "line"), [
-    (CALL, ["inbox", "tab"], ("ask.draft_pr", {"agent": "build", "target": BRANCH, "repo": "acme/alpha"})),
-    # Input the card can't show leaves the ask in the Terminal with the tool's name as its summary, which names no
-    # action, so the line reads as a Reaches other people ask's with none.
-    ({**CALL, "title": ""}, ["tab"], ("ask.reaches_people", {"agent": "build"})),
+@pytest.mark.parametrize(("tool_input", "harness_version", "answerable_in", "line"), [
+    (CALL, None, ["inbox", "tab"], ("ask.draft_pr", {"agent": "build", "target": BRANCH, "repo": "acme/alpha"})),
+    # On a release the Inbox doesn't answer, input the card can't show leaves the ask in the Terminal with the tool's
+    # name as its summary, which names no action, so the line reads as a Reaches other people ask's with none.
+    ({**CALL, "title": ""}, "2.0.0", ["tab"], ("ask.reaches_people", {"agent": "build"})),
 ])
-async def test_a_claude_code_tabs_hook_ask_marks_its_work_item_new(world, tool_input, answerable_in, line):
-    scope = launch(world, "build-1", harness="claude_code")
+async def test_a_claude_code_tabs_hook_ask_marks_its_work_item_new(world, tool_input, harness_version, answerable_in,
+                                                                   line):
+    scope = launch(world, "build-1", harness="claude_code", harness_version=harness_version)
     permission_request(world, scope, "build-1", 3, tool_input=tool_input)
     row, = asks(world)
     assert (row.kind, row.source, row.answerable_in) == ("reaches_people", "hook", answerable_in)
@@ -1460,9 +1472,63 @@ async def test_only_the_calls_own_session_and_launch_lend_it_a_hook_asks_allow(w
     assert (await task).number == 100 and len(world.github.pushes) == 1
 
 
-async def test_a_hook_ask_for_input_the_tool_refuses_stays_in_the_tab(world):
+def misnamed(name: str, meant: str) -> dict:
+    """``CALL`` with ``meant`` given as ``name``, as an agent that misnamed the field sends it."""
+    return {**{field: value for field, value in CALL.items() if field != meant}, name: CALL[meant]}
+
+
+def without(field: str) -> dict:
+    return {name: value for name, value in CALL.items() if name != field}
+
+
+async def test_a_hook_denies_a_misnamed_field_at_once_and_the_retry_opens_the_card(world):
+    """The clean run's call: ``branch`` where the tool takes ``head``. No ask opens in the Terminal or the Inbox, the
+    agent reads which field to use, and its retry opens the normal draft PR card."""
     scope = launch(world, "build-1", harness="claude_code")
-    _, wait = permission_request(world, scope, "build-1", 3, tool_input={**CALL, "title": ""})
+    stored, wait = permission_request(world, scope, "build-1", 3, tool_input=misnamed("branch", "head"))
+    assert stored and (await wait.wait()).body() == {"hookSpecificOutput": {
+        "hookEventName": "PermissionRequest",
+        "decision": {"behavior": "deny", "message": f"invalid_argument: head is missing; no field branch (use head).{TAKES}"},
+    }}
+    await wait.disconnect()
+    assert asks(world) == [] and world.github.pushes == []
+    _, retry = permission_request(world, scope, "build-1", 5)
+    row, = asks(world)
+    assert (row.kind, row.source, row.answerable_in, row.draft_pr) == ("reaches_people", "hook", ["inbox", "tab"],
+                                                                        {**CALL, "agent": "build"})
+    await answer(world, row, ALLOW)
+    assert (await retry.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    assert (await call(world, token(scope, "build-1"))).number == 100 and len(world.github.pushes) == 1
+
+
+@pytest.mark.parametrize("field", ["repo", "head", "base", "title", "body"])
+async def test_a_hook_denies_a_call_missing_a_required_field_at_once(world, field):
+    scope = launch(world, "build-1", harness="claude_code")
+    _, wait = permission_request(world, scope, "build-1", 3, tool_input=without(field))
+    decision = (await wait.wait()).body()["hookSpecificOutput"]["decision"]
+    assert decision == {"behavior": "deny", "message": f"invalid_argument: {field} is missing.{TAKES}"}
+    await wait.disconnect()
+    assert asks(world) == []
+
+
+async def test_a_denied_call_leaves_an_older_hook_ask_open(world):
+    """Only the tool withdraws an older hook ask (``DraftPrCalls._admit``), and a call the hook denies never reaches
+    it, so the card the user may be reading stays as it was."""
+    scope = launch(world, "build-1", harness="claude_code")
+    permission_request(world, scope, "build-1", 3)
+    older, = asks(world)
+    _, wait = permission_request(world, scope, "build-1", 5, tool_input=misnamed("branch", "head"))
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+    await wait.disconnect()
+    kept, = asks(world)
+    assert (kept.ask_id, kept.state, kept.sent_at) == (older.ask_id, "open", older.sent_at)
+    with read_transaction(db_uri=world.db_uri) as db:
+        assert db.exec(select(FactoryEventRow).where(FactoryEventRow.kind == "ask.withdrawn")).all() == []
+
+
+async def test_a_release_the_inbox_doesnt_answer_keeps_a_misnamed_call_in_the_tab(world):
+    scope = launch(world, "build-1", harness="claude_code", harness_version="2.0.0")
+    _, wait = permission_request(world, scope, "build-1", 3, tool_input=misnamed("branch", "head"))
     row, = asks(world)
     assert (row.kind, row.answerable_in, row.draft_pr, wait) == ("reaches_people", ["tab"], None, None)
     assert row.summary == "mcp__cowork__pr_create_draft"

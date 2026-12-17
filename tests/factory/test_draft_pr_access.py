@@ -678,12 +678,13 @@ async def test_an_opened_pr_records_no_failure(world):
     assert row.draft_pr == {**CALL, "agent": "build"}
 
 
-async def codex_hook(world, scope) -> dict:
-    """A Codex tab's ``permission_request`` call for the recorded call, as Codex 0.173.0 relays it."""
+async def codex_hook(world, scope, tool_input: dict = CALL) -> dict:
+    """A Codex tab's ``permission_request`` call for ``tool_input``, the recorded call unless it names another, as Codex
+    0.173.0 relays it."""
     recorded = [json.loads(line) for line in (FIXTURES / "codex_0_173_permission_mcp_tools.jsonl")
                 .read_text().splitlines()]
     hook_call = next(message for message in recorded if message["method"] == "tools/call")
-    hook_call["params"]["arguments"].update(tool_name="mcp__cowork__pr_create_draft", tool_input=CALL)
+    hook_call["params"]["arguments"].update(tool_name="mcp__cowork__pr_create_draft", tool_input=tool_input)
     response = await world.client.post(MCP_HOOKS_PATH, json=hook_call, headers={
         MCP_TOKEN_HEADER: token(scope, "build-1"), "X-Cowork-MCP-Client": BRIDGE,
     })
@@ -698,6 +699,20 @@ async def test_a_codex_tabs_hook_denies_a_call_with_no_connection_before_codex_p
     assert json.loads(result["content"][0]["text"]) == {"hookSpecificOutput": {
         "hookEventName": "PermissionRequest",
         "decision": {"behavior": "deny", "message": f"connection_missing: {NO_CONNECTION} {own_git('codex_tab')}"},
+    }}
+    assert asks(world) == []
+
+
+async def test_a_codex_tabs_hook_denies_a_misnamed_field_before_codex_prompts(world):
+    scope = launch(world, "build-1", harness="codex_tab", harness_version="0.173.0")
+    misnamed = {**{name: value for name, value in CALL.items() if name != "head"}, "branch": CALL["head"]}
+    result = await codex_hook(world, scope, misnamed)
+    assert json.loads(result["content"][0]["text"]) == {"hookSpecificOutput": {
+        "hookEventName": "PermissionRequest",
+        "decision": {"behavior": "deny", "message": (
+            "invalid_argument: head is missing; no field branch (use head). pr_create_draft takes repo, head, base,"
+            " title, body and merge_after (optional)."
+        )},
     }}
     assert asks(world) == []
 

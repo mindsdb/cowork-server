@@ -942,7 +942,8 @@ def _observe_hook(
             draft_pr = hook_draft_pr(fields=payload.tool_input, agent=scope.flow_agent)
             if draft_pr is not None:
                 summary = ask_summary(draft=draft_pr)
-            # Input the card can't show leaves draft_pr None, and prepare_opening keeps that ask in the tab.
+            # Input the card can't show leaves draft_pr None. Where the Inbox answers, hook_refusal denies input
+            # whose fields don't fit the tool, naming them; elsewhere prepare_opening keeps that ask in the tab.
             actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))
             refused = hook_refusal(session_id=session_id, scope=scope, fields=payload.tool_input) if actionable else None
             if refused is not None:
