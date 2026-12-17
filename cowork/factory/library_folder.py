@@ -16,20 +16,21 @@ checkout (``cowork.factory.worktrees``).
 
 import asyncio
 import errno
+import hashlib
 import logging
 import os
 import re
 import stat
 import threading
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple
 from uuid import UUID, uuid4
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, select
 
@@ -65,6 +66,7 @@ from cowork.factory.library import (
     LibraryError,
     LibraryFolder,
     PageLocationError,
+    _is_text,
     _missing_folders,
     _own_folder,
     _page_folder,
@@ -74,11 +76,20 @@ from cowork.factory.library import (
     _stored_path,
     copy_pages_into_folder_in_transaction,
     folder_page_location,
+    hand_over_project_page_in_transaction,
     linked_pasted_images,
     list_folder_file_in_transaction,
+    made_by_a_listing,
     store_library_folder,
+    untouched_project_page,
 )
-from cowork.factory.library_contracts import NameFolding, PageKind, created_page_id, path_key
+from cowork.factory.library_contracts import (
+    PROJECT_NOTE_KINDS,
+    NameFolding,
+    ProjectNoteKind,
+    created_page_id,
+    path_key,
+)
 from cowork.factory.library_watcher import refresh_watch_targets
 from cowork.factory.models import (
     FactoryHostedTab,
@@ -111,14 +122,15 @@ LISTING_BATCH_PAGES = 500
 #: The most file bytes a listing holds in memory for one batch.
 _LISTING_BATCH_BYTES = 64 * 1024 * 1024
 
-#: A top-level file a listing lists as one of the project's own pages, by its
-#: name in lowercase, while the project has no page of that kind.
-_PROJECT_PAGE_FILES: dict[str, PageKind] = {
+#: A top-level file a Save may hand over as one of the project's own pages, by
+#: its name in lowercase, and the kind it would take. No listing takes a kind:
+#: only the person's hand-over at Save does (``ProjectLibraryFolderSave.hand_over``).
+_PROJECT_PAGE_FILES: dict[str, ProjectNoteKind] = {
     "readme.md": "readme", "context.md": "context", "state.md": "state", "log.md": "log",
 }
-#: The spelling of each of ``_PROJECT_PAGE_FILES`` that a listing lists before
-#: every other file, so where the volume tells case apart and the folder holds
-#: both ``context.md`` and ``Context.md``, this spelling takes the kind.
+#: The spelling of each of ``_PROJECT_PAGE_FILES`` that a Save's plan offers
+#: first, so where the volume tells case apart and the folder holds both
+#: ``context.md`` and ``Context.md``, this spelling is the one offered.
 _PROJECT_PAGE_SPELLINGS = frozenset({"README.md", "context.md", "state.md", "log.md"})
 
 #: A first-level heading's opening, as CommonMark reads it: up to three spaces,
@@ -146,6 +158,14 @@ _WINDOWS_VOLUME_FOLDER_KEYS = frozenset(path_key(path=name) for name in ("$RECYC
 # --- The answers and the refusals -------------------------------------------
 
 
+class ProjectPageFile(BaseModel):
+    """A file in a project's own Library folder that is one of the project's
+    own pages, as the person handed it over at the Save."""
+
+    path: str
+    kind: ProjectNoteKind
+
+
 class ProjectLibraryFolder(BaseModel):
     """A project's Library folder setting, as GET answers it. ``folder`` is
     None while the project keeps its pages in Cowork's data folder."""
@@ -163,6 +183,9 @@ class ProjectLibraryFolder(BaseModel):
     over_limit: LibraryFolderLimit | None
     file_limit: int = LIBRARY_FOLDER_FILE_LIMIT
     entry_limit: int = LIBRARY_FOLDER_WALK_ENTRY_LIMIT
+    #: Each top-level file in the folder that is one of the project's own pages, which the person handed over at
+    #: the Save, in ``PROJECT_NOTE_KINDS`` order (``_project_page_files``).
+    project_page_files: list[ProjectPageFile] = Field(default_factory=list)
 
 
 class ProjectLibraryFolderListing(ProjectLibraryFolder):
@@ -187,13 +210,85 @@ class LibraryFolderListed(NamedTuple):
     unread_folders: int = 0
 
 
+#: A file's sha256, as a Save's plan names it.
+_SHA256 = r"^[0-9a-f]{64}$"
+
+
+class ProjectPageHandOver(BaseModel):
+    """One top-level file the person hands over at Save as one of the
+    project's own pages, as the Save's plan offered it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The file's path as the plan named it: a top-level README.md, context.md, state.md or log.md, in any ASCII case.
+    path: str = Field(max_length=16)
+    #: The sha256 of the file's bytes as the plan read them; the Save takes the file only while it still holds them.
+    sha256: str = Field(pattern=_SHA256)
+
+    @field_validator("path")
+    @classmethod
+    def _a_project_page_name(cls, path: str) -> str:
+        if path.lower() not in _PROJECT_PAGE_FILES:
+            raise ValueError("a hand-over names a top-level README.md, context.md, state.md or log.md")
+        return path
+
+    @property
+    def kind(self) -> ProjectNoteKind:
+        return _PROJECT_PAGE_FILES[self.path.lower()]
+
+
 class ProjectLibraryFolderSave(BaseModel):
-    """A Save's body: the folder the user picked."""
+    """A Save's body: the folder the user picked, and the top-level files of
+    it they hand over as the project's own pages."""
 
     model_config = ConfigDict(extra="forbid")
 
     #: The picked folder's absolute path.
     folder: str = Field(max_length=4096)
+    #: The files the person makes the project's own pages, at most one of each kind. Every other file lists as an
+    #: ordinary page, and Factory makes its own page of each kind nobody handed over.
+    hand_over: list[ProjectPageHandOver] = Field(default_factory=list, max_length=len(PROJECT_NOTE_KINDS))
+
+    @model_validator(mode="after")
+    def _one_file_per_kind(self) -> "ProjectLibraryFolderSave":
+        kinds = [handed.kind for handed in self.hand_over]
+        if len(set(kinds)) != len(kinds):
+            raise ValueError("a Save hands over at most one file of each kind")
+        return self
+
+
+class ProjectLibraryFolderPlanRequest(BaseModel):
+    """A plan's body: the folder the user picked, as a Save would send it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The picked folder's absolute path.
+    folder: str = Field(max_length=4096)
+
+
+class ProjectPageFileOffer(BaseModel):
+    """A top-level file a Save may hand over as one of the project's own
+    pages, as the Save's plan found it."""
+
+    path: str
+    kind: ProjectNoteKind
+    #: Whether the file holds any character other than whitespace (``holds_text``).
+    holds_text: bool
+    #: The sha256 of the bytes the plan read, which a hand-over sends back.
+    sha256: str
+    #: Whether the Save may take the file: the project has no page of the kind, or only Factory's template of it
+    #: that nobody has written (``untouched_project_page``), which the hand-over replaces.
+    may_take: bool
+    #: The path of the project's page of the kind that stays when ``may_take`` is false, else None.
+    project_page_path: str | None = None
+
+
+class ProjectLibraryFolderPlan(BaseModel):
+    """What a Save of a picked folder would take as the project's own pages,
+    as the plan route answers it, before the Save writes anything."""
+
+    #: One offer per kind, in ``PROJECT_NOTE_KINDS`` order. Empty for the folder the project already has.
+    project_page_files: list[ProjectPageFileOffer]
 
 
 #: The refusals whose detail names, as ``project_name``, the project whose folder overlaps the picked one.
@@ -202,10 +297,12 @@ LibraryFolderProjectRefusal = Literal["library_folder_project_folder", "library_
 #: ``library_folder_too_large`` and ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` for ``library_folder_too_many_entries``.
 LibraryFolderLimitRefusal = Literal["library_folder_too_large", "library_folder_too_many_entries"]
 #: The refusals whose detail names, as ``path``, a relative path in the folder: the file in the way for
-#: ``library_folder_file_exists`` and ``library_folder_image_exists``, and the page whose file can't be kept for
-#: ``library_folder_page_file_unkept``.
+#: ``library_folder_file_exists`` and ``library_folder_image_exists``, the page whose file can't be kept for
+#: ``library_folder_page_file_unkept``, and the handed-over file that changed since the plan for
+#: ``library_folder_project_pages_changed``.
 LibraryFolderPathRefusal = Literal[
     "library_folder_file_exists", "library_folder_page_file_unkept", "library_folder_image_exists",
+    "library_folder_project_pages_changed",
 ]
 #: Every other refusal, whose detail is its code alone.
 LibraryFolderPlainRefusal = Literal[
@@ -762,16 +859,29 @@ def markdown_title(*, markdown: str, name: str) -> str:
     return _normalized_title(title=name[:-len(".md")]) or _normalized_title(title=name) or name
 
 
-def _listed_kind(*, path: str, taken: set[str]) -> PageKind:
-    """The kind a listed file's page takes: one of the project's own kinds
-    for a top-level README.md, context.md, state.md or log.md, in any ASCII
-    case, while the project has no page of that kind; else ``source``. No
-    other spelling counts, such as a long s for the s of ``state.md``. Where
-    the folder holds the name in more than one case, the spelling
-    ``_PROJECT_PAGE_SPELLINGS`` names lists first (``_new_files``), so it
-    takes the kind."""
-    kind = _PROJECT_PAGE_FILES.get(path.lower())
-    return kind if kind is not None and kind not in taken else "source"
+def holds_text(*, body: bytes) -> bool:
+    """Whether a file holds text a hand-over would give to Factory's writers:
+    any character other than whitespace once a leading byte order mark is
+    left out. Front matter counts, since a Context or State save replaces
+    it. Bytes that aren't UTF-8 count too, though no page keeps them."""
+    return bool(body.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="replace").strip())
+
+
+def _project_page_candidates(*, walk: "FolderWalk") -> list[FolderFile]:
+    """The top-level files a Save may hand over as the project's own pages:
+    a README.md, context.md, state.md or log.md in any ASCII case, no other
+    spelling, such as a long s for the s of ``state.md``, and at most one
+    file of each kind. Where the folder holds the name in more than one case,
+    the spelling ``_PROJECT_PAGE_SPELLINGS`` names is the one, else the first
+    in the walk's order. In ``PROJECT_NOTE_KINDS`` order."""
+    found: dict[ProjectNoteKind, FolderFile] = {}
+    for file in walk.files:
+        kind = _PROJECT_PAGE_FILES.get(file.path.lower())
+        if kind is None:
+            continue
+        if kind not in found or (file.path in _PROJECT_PAGE_SPELLINGS and found[kind].path not in _PROJECT_PAGE_SPELLINGS):
+            found[kind] = file
+    return [found[kind] for kind in PROJECT_NOTE_KINDS if kind in found]
 
 
 # --- The setting -------------------------------------------------------------
@@ -784,7 +894,21 @@ def _project(*, session: Session, project_id: UUID) -> Project:
     return project
 
 
-def _answer(*, project_id: UUID, row: FactoryProjectLibraryFolder | None) -> ProjectLibraryFolder:
+def _project_page_files(*, session: Session, project_id: UUID) -> list[ProjectPageFile]:
+    """Each of the project's own pages whose file is one the person handed
+    over from the folder (``made_by_a_listing``), rather than a page Cowork
+    made, in ``PROJECT_NOTE_KINDS`` order. A page an older build's listing
+    took from a top-level file counts the same."""
+    pages = session.exec(select(LibraryPageRow).where(
+        LibraryPageRow.project_id == str(project_id), col(LibraryPageRow.kind).in_(PROJECT_NOTE_KINDS),
+        LibraryPageRow.file_origin == "folder",
+    )).all()
+    taken = {page.kind: page.path for page in pages if made_by_a_listing(page=page)}
+    return [ProjectPageFile(path=taken[kind], kind=kind) for kind in PROJECT_NOTE_KINDS if kind in taken]
+
+
+def _answer(*, session: Session, project_id: UUID) -> ProjectLibraryFolder:
+    row = session.get(FactoryProjectLibraryFolder, project_id)
     if row is None:
         return ProjectLibraryFolder(
             project_id=str(project_id), folder=None, saved_at=None, listed_at=None, over_limit_at=None,
@@ -793,6 +917,7 @@ def _answer(*, project_id: UUID, row: FactoryProjectLibraryFolder | None) -> Pro
     return ProjectLibraryFolder(
         project_id=str(project_id), folder=row.folder, saved_at=row.saved_at, listed_at=row.listed_at,
         over_limit_at=row.over_limit_at, over_limit=row.over_limit,
+        project_page_files=_project_page_files(session=session, project_id=project_id),
     )
 
 
@@ -801,7 +926,7 @@ def read_library_folder(*, db_uri: str, project_id: UUID) -> ProjectLibraryFolde
     ``LibraryFolderProjectNotFound`` for an unknown project."""
     with read_transaction(db_uri=db_uri) as session:
         _project(session=session, project_id=project_id)
-        return _answer(project_id=project_id, row=session.get(FactoryProjectLibraryFolder, project_id))
+        return _answer(session=session, project_id=project_id)
 
 
 def _picked_folder(*, picked: str) -> Path:
@@ -878,7 +1003,7 @@ def _saved_setting(*, session: Session, project_id: UUID, picked: str) -> Projec
         return None
     if not _names_folder(picked=picked, folder=Path(row.folder)):
         raise LibraryFolderError(code="library_folder_already_set")
-    return _answer(project_id=project_id, row=row)
+    return _answer(session=session, project_id=project_id)
 
 
 def _in_place_folders(*, session: Session) -> list[ProjectFolder]:
@@ -1222,8 +1347,141 @@ _COPY_REFUSALS: dict[str, _CopyRefusal] = {refusal.code: refusal for refusal in 
 )}
 
 
+class _CheckedPick(NamedTuple):
+    """A picked folder that passed a Save's checks before its write."""
+
+    folder: Path
+    others: OtherStoresFolders
+    to_copy: _SaveCopy
+    walk: FolderWalk
+
+
+def _check_pick(*, db_uri: str, project_id: UUID, picked: str) -> ProjectLibraryFolder | _CheckedPick:
+    """A Save's checks before its write, which its plan runs too, so the plan
+    refuses what the Save would, in the same order: the setting
+    (``_saved_setting``), the picked folder (``_picked_folder``), the
+    overlaps (``_refuse_overlaps``), then the walk, with no lock held, and
+    the size limits (``_refuse_too_large``). Answers the project's setting
+    when ``picked`` names the folder it already has."""
+    with read_transaction(db_uri=db_uri) as session:
+        _project(session=session, project_id=project_id)
+        saved = _saved_setting(session=session, project_id=project_id, picked=picked)
+        if saved is not None:
+            return saved
+        folder = _picked_folder(picked=picked)
+        others = other_stores_folders(db_uri=db_uri)
+        _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder, others=others)
+        to_copy = _save_copy(session=session, project_id=project_id)
+    walk = walk_library_folder(folder=folder)
+    _refuse_too_large(folder=folder, walk=walk, copy=to_copy)
+    return _CheckedPick(folder=folder, others=others, to_copy=to_copy, walk=walk)
+
+
+class _ReadCandidate(NamedTuple):
+    """A top-level file a Save may hand over, as one read found it."""
+
+    file: FolderFile
+    kind: ProjectNoteKind
+    body: bytes
+    changed_at: datetime
+    sha256: str
+
+
+def _read_candidate(*, folder: Path, file: FolderFile) -> _ReadCandidate | None:
+    """``file``'s bytes, read following no link as a listing reads them
+    (``_read_batches``), or None for a file no page could keep: gone, a link,
+    over the size limit, not valid UTF-8, or one the sidecar can't read."""
+    try:
+        snapshot = _page_snapshot(location=folder_page_location(folder=folder, path=file.path))
+    except (OSError, PageLocationError):
+        return None
+    if snapshot is None or not isinstance(snapshot.body, bytes) or not _is_text(body=snapshot.body):
+        return None
+    return _ReadCandidate(
+        file=file, kind=_PROJECT_PAGE_FILES[file.path.lower()], body=snapshot.body,
+        changed_at=file.changed_at if snapshot.modified_ns is None else _file_time(ns=snapshot.modified_ns),
+        sha256=hashlib.sha256(snapshot.body).hexdigest(),
+    )
+
+
+def _held_page(*, session: Session, project_id: UUID, kind: ProjectNoteKind) -> LibraryPageRow | None:
+    """The project's page of ``kind``, its first by creation, which a
+    hand-over of that kind replaces only while it is untouched
+    (``untouched_project_page``)."""
+    return session.exec(select(LibraryPageRow).where(
+        LibraryPageRow.project_id == str(project_id), LibraryPageRow.kind == kind,
+    ).order_by(col(LibraryPageRow.created_at), LibraryPageRow.page_id)).first()
+
+
+def plan_library_folder(*, db_uri: str, project_id: UUID, picked: str) -> ProjectLibraryFolderPlan:
+    """What a Save of ``picked`` would offer to take as the project's own
+    pages, writing nothing: each top-level README.md, context.md, state.md
+    and log.md (``_project_page_candidates``) that a page could keep, with
+    whether it holds text (``holds_text``), the sha256 a hand-over sends back,
+    and whether the Save may take it. It may while the project has no page of
+    that kind, or only Factory's template that nobody has written
+    (``untouched_project_page``), so a hand-over ends the same whether the
+    coordinator started before the Save or not. Otherwise the offer names
+    the page that stays. Refuses as the Save's checks before its write do
+    (``_check_pick``). A folder the project already has offers nothing,
+    since its Save changes nothing."""
+    checked = _check_pick(db_uri=db_uri, project_id=project_id, picked=picked)
+    if isinstance(checked, ProjectLibraryFolder):
+        return ProjectLibraryFolderPlan(project_page_files=[])
+    reads = [
+        read for file in _project_page_candidates(walk=checked.walk)
+        if (read := _read_candidate(folder=checked.folder, file=file)) is not None
+    ]
+    offers = []
+    store = store_library_folder(db_uri=db_uri)
+    with read_transaction(db_uri=db_uri) as session:
+        for read in reads:
+            page = _held_page(session=session, project_id=project_id, kind=read.kind)
+            may_take = page is None or untouched_project_page(session=session, page=page, store=store)
+            offers.append(ProjectPageFileOffer(
+                path=read.file.path, kind=read.kind, holds_text=holds_text(body=read.body), sha256=read.sha256,
+                may_take=may_take, project_page_path=None if may_take or page is None else page.path,
+            ))
+    return ProjectLibraryFolderPlan(project_page_files=offers)
+
+
+class _Taking(NamedTuple):
+    """What a Save's hand-over takes, checked in its write."""
+
+    reads: list[_ReadCandidate]
+    #: The untouched templates the handed-over files replace.
+    templates: list[LibraryPageRow]
+
+
+def _check_hand_over(
+    *, session: Session, project_id: UUID, folder: Path, walk: FolderWalk, hand_over: Sequence[ProjectPageHandOver],
+    store: Path,
+) -> _Taking:
+    """Read each handed-over file again in the Save's write, under the writer
+    lock, and check that it is still what the plan offered: a candidate of
+    the Save's walk (``_project_page_candidates``), holding the bytes whose
+    sha256 the hand-over sends, while its kind has no page or only an
+    untouched template. Refuses ``library_folder_project_pages_changed``,
+    naming the first file that fails, so the window plans the Save again."""
+    candidates = {file.path: file for file in _project_page_candidates(walk=walk)}
+    reads: list[_ReadCandidate] = []
+    templates: list[LibraryPageRow] = []
+    for handed in hand_over:
+        file = candidates.get(handed.path)
+        read = None if file is None else _read_candidate(folder=folder, file=file)
+        page = _held_page(session=session, project_id=project_id, kind=handed.kind)
+        if (read is None or read.sha256 != handed.sha256
+                or (page is not None and not untouched_project_page(session=session, page=page, store=store))):
+            raise LibraryFolderError(code="library_folder_project_pages_changed", path=handed.path)
+        reads.append(read)
+        if page is not None:
+            templates.append(page)
+    return _Taking(reads=reads, templates=templates)
+
+
 def save_library_folder(
     *, db_uri: str, owner_user_id: str, project_id: UUID, picked: str,
+    hand_over: Sequence[ProjectPageHandOver] = (),
 ) -> ProjectLibraryFolderListing:
     """Save ``picked`` as the project's Library folder, copy the project's
     earlier pages into it, and list it.
@@ -1265,22 +1523,27 @@ def save_library_folder(
     (``FolderCopy.put_back``). A folder that went away before the copy
     refuses ``library_folder_not_found``, and one the copy may not write in
     ``library_folder_unwritable``. The size refusals count what the copy
-    adds (``_refuse_too_large``). The Save then lists the folder from its own
-    walk (``list_library_folder``), so it walks the folder once. Raises
+    adds (``_refuse_too_large``).
+
+    ``hand_over`` names the top-level files the person makes the project's
+    own pages, as the Save's plan offered them (``plan_library_folder``).
+    The write checks each one again (``_check_hand_over``), then deletes the
+    untouched template each replaces before the copy, so the copy never
+    writes it, and after the copy makes each file the project's page of its
+    kind, with the hand-over as its version 2
+    (``hand_over_project_page_in_transaction``). A file that changed since
+    the plan refuses ``library_folder_project_pages_changed``, before
+    anything else in the write. The Save then lists the folder from its own
+    walk (``list_library_folder``), so it walks the folder once, and every
+    other file lists as an ordinary page. Raises
     ``LibraryFolderProjectNotFound`` for an unknown project.
     """
-    with read_transaction(db_uri=db_uri) as session:
-        _project(session=session, project_id=project_id)
-        saved = _saved_setting(session=session, project_id=project_id, picked=picked)
-        if saved is None:
-            folder = _picked_folder(picked=picked)
-            others = other_stores_folders(db_uri=db_uri)
-            _refuse_overlaps(session=session, db_uri=db_uri, project_id=project_id, folder=folder, others=others)
-            to_copy = _save_copy(session=session, project_id=project_id)
-    if saved is not None:
-        return ProjectLibraryFolderListing(**saved.model_dump(), listed=0)
-    walk = walk_library_folder(folder=folder)
-    _refuse_too_large(folder=folder, walk=walk, copy=to_copy)
+    from cowork.factory.library_purge import drop_untouched_project_page_in_transaction, remove_dropped_store_file
+
+    checked = _check_pick(db_uri=db_uri, project_id=project_id, picked=picked)
+    if isinstance(checked, ProjectLibraryFolder):
+        return ProjectLibraryFolderListing(**checked.model_dump(), listed=0)
+    folder, others, walk = checked.folder, checked.others, checked.walk
     at = datetime.now(UTC)
     copy: FolderCopy | None = None
     try:
@@ -1296,6 +1559,14 @@ def save_library_folder(
             if _picked_folder(picked=str(folder)) != folder:
                 raise LibraryFolderError(code="library_folder_not_found")
             names = _write_check(folder=folder)
+            store = store_library_folder(db_uri=db_uri)
+            taking = _check_hand_over(
+                session=session, project_id=project_id, folder=folder, walk=walk, hand_over=hand_over, store=store,
+            )
+            dropped = [
+                drop_untouched_project_page_in_transaction(session=session, page=template, store=store)
+                for template in taking.templates
+            ]
             session.add(FactoryProjectLibraryFolder(
                 project_id=project_id, owner_user_id=owner_user_id, folder=str(folder), saved_at=at,
                 folds_case=names.case, folds_normalization=names.normalization,
@@ -1303,8 +1574,7 @@ def save_library_folder(
             session.flush()
             try:
                 copy = copy_pages_into_folder_in_transaction(
-                    session=session, project_id=str(project_id), folder=folder,
-                    store=store_library_folder(db_uri=db_uri), at=at,
+                    session=session, project_id=str(project_id), folder=folder, store=store, at=at,
                 )
             except LibraryError as error:
                 copy_refusal = _COPY_REFUSALS.get(error.code)
@@ -1317,6 +1587,17 @@ def save_library_folder(
                 if refusal is None:
                     raise
                 raise refusal from error
+            for read in taking.reads:
+                try:
+                    hand_over_project_page_in_transaction(
+                        session=session, owner_user_id=owner_user_id, project_id=str(project_id),
+                        path=read.file.path, kind=read.kind, title=_read_title(read=read), body=read.body,
+                        changed_at=read.changed_at, at=at,
+                    )
+                except LibraryError as error:
+                    raise LibraryFolderError(
+                        code="library_folder_project_pages_changed", path=read.file.path,
+                    ) from error
     except BaseException:
         if copy is not None:
             # The write that holds the copy failed after the copy wrote the
@@ -1324,9 +1605,14 @@ def save_library_folder(
             copy.put_back()
         raise
     copy.log_kept_edits()
+    for template in dropped:
+        remove_dropped_store_file(dropped=template)
     logger.info(
         "Saved a project's Library folder",
-        extra={"event": "factory_library_folder_saved", "project_id": str(project_id), "count": copy.count},
+        extra={
+            "event": "factory_library_folder_saved", "project_id": str(project_id), "count": copy.count,
+            "handed_over": len(hand_over), "templates_dropped": len(dropped),
+        },
     )
     try:
         # Every page of the project now has its file in the new folder.
@@ -1471,8 +1757,7 @@ def _new_files(*, folder: Path, walk: FolderWalk, known: _Known, names: NameFold
     (``NameFolding.key``), so a file whose key no page holds, but whose
     ``path_key`` a page's path or an unlisted file's shares, is no new file
     where the volume opens the two names as one file (``_one_file``). The
-    files keep the walk's order, except that each spelling
-    ``_PROJECT_PAGE_SPELLINGS`` names comes first."""
+    files keep the walk's order."""
     new = []
     for file in walk.files:
         if names.key(path=file.path) in known.project_keys:
@@ -1484,7 +1769,7 @@ def _new_files(*, folder: Path, walk: FolderWalk, known: _Known, names: NameFold
         if others and _one_file(folder=folder, path=file.path, others=others):
             continue
         new.append(file)
-    return sorted(new, key=lambda file: file.path not in _PROJECT_PAGE_SPELLINGS)
+    return new
 
 
 class _ReadFile(NamedTuple):
@@ -1551,17 +1836,11 @@ def _list_batch(
     count: _ListingCount,
 ) -> None:
     project_id = str(row.project_id)
-    taken = set(session.exec(select(LibraryPageRow.kind).where(
-        LibraryPageRow.project_id == project_id, col(LibraryPageRow.kind).in_(set(_PROJECT_PAGE_FILES.values())),
-    )))
     for read in batch:
-        kind = _listed_kind(path=read.file.path, taken=taken)
-        name = read.file.path.rsplit("/", 1)[-1]
         try:
             list_folder_file_in_transaction(
                 session=session, owner_user_id=row.owner_user_id, project_id=project_id, path=read.file.path,
-                kind=kind, title=markdown_title(markdown=read.body.decode("utf-8", errors="replace"), name=name),
-                body=read.body, changed_at=read.changed_at, at=at,
+                kind="source", title=_read_title(read=read), body=read.body, changed_at=read.changed_at, at=at,
             )
         except LibraryError as error:
             if error.code not in _SKIPPED_REFUSALS:
@@ -1571,8 +1850,13 @@ def _list_batch(
             else:
                 count.refused += 1
             continue
-        taken.add(kind)
         count.listed += 1
+
+
+def _read_title(*, read: "_ReadFile") -> str:
+    """A read file's page title (``markdown_title``)."""
+    name = read.file.path.rsplit("/", 1)[-1]
+    return markdown_title(markdown=read.body.decode("utf-8", errors="replace"), name=name)
 
 
 class _FolderRow(NamedTuple):
@@ -1617,8 +1901,9 @@ def list_library_folder(
     (``list_folder_file_in_transaction``) as the folder row's owner's page,
     its version 1 by an outside writer (``external``), since the listing
     can't know who wrote a file it finds.
-    A top-level README.md, context.md, state.md or log.md takes its kind
-    (``_listed_kind``), every other file is a ``source``, its title is
+    Every file is a ``source``, a top-level README.md, context.md, state.md
+    or log.md too: only the person's hand-over at Save makes one of those the
+    project's own page (``_take_handed_over``). Its title is
     ``markdown_title``'s, and its date is the file's modification time as
     its read found it (``_read_batches``). A file another listing added
     first, or one no page keeps, is skipped. Every listing that ends sets
