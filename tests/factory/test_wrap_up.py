@@ -7,7 +7,6 @@ import pytest
 from sqlmodel import Session, create_engine, select
 
 from cowork.factory import events, library, session_wrap_up, stop_commands
-from cowork.factory.claude_hook_adapter import _wrap_up_typed
 from cowork.factory.contract import STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_READY_PATH, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryTurnRecordRow, LibraryPageRow
@@ -393,7 +392,7 @@ def test_a_text_typed_but_not_sent_is_never_typed_again_and_the_next_turn_is_the
     assert row["stop_attempt"]["sent_at"] is not None
     assert _ready(desktop)["commands"] == []
     with Session(create_engine(uri)) as db:
-        assert _wrap_up_typed(db=db, session_id="build") is True
+        assert session_wrap_up.text_typed(db=db, session_id="build") is True
     _turn(uri, scope, 2, opened_by=opened_by, prompt=WRAP_UP_TEXT if opened_by == "wrap_up" else f"Also {WRAP_UP_TEXT}")
     assert _phase(uri, "build") == "wrap_up_running"
     _card(uri, scope)
@@ -560,7 +559,7 @@ def test_the_wrap_up_text_typed_by_the_user_alone_opens_a_user_turn(factory_home
     run_factory_migrations(db_uri=uri)
     agent(uri, "build")
     with Session(create_engine(uri)) as db:
-        assert _wrap_up_typed(db=db, session_id="build") is False
+        assert session_wrap_up.text_typed(db=db, session_id="build") is False
 
 
 def test_a_stopping_row_keeps_its_time_and_the_stop_time_is_the_stopped_event(desktop, factory_home):

@@ -22,12 +22,14 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
-from cowork.factory.models import AskRow
+from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.records_delete import delete_all_records
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_coordinator import _start
-from tests.factory.test_hosted_tab_relaunch import Agent, hook_scope, relaunch, spawned, state_of, worked, stop_now
+from tests.factory.test_hosted_tab_relaunch import (
+    Agent, exited, hook_scope, relaunch, spawned, started, state_of, stop_now, worked,
+)
 from tests.factory.test_launch_go import (  # noqa: F401
     BEARER, DESKTOP, HARNESS_VERSION, OWNER, START_HEADERS, _client, check, store,
 )
@@ -191,6 +193,66 @@ async def test_replace_on_idle_requests_fresh_note_once(store):
         ))
         assert await card(client, store) is None
         assert (await answer(client, store, opened, "replace")).status_code == 409
+
+
+async def _restore(client, store, agent) -> None:
+    """Quit Cowork and open it again: the coordinator comes back idle on its conversation, with no turn since."""
+    await exited(client=client, agent=agent, quitting=True)
+    restored = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+    assert restored.status_code == 200, restored.text
+    await spawned(client=client, agent=agent, seq=restored.json()["launch_seq"])
+    started(store=store, agent=agent)
+    assert state_of(store=store, session_id=agent.session_id) == "idle"
+
+
+async def test_replace_on_a_restored_coordinator_names_its_conversation_and_no_turn_and_its_note_finishes_it(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
+                                                             data=ev.CompactedData(trigger="auto")))
+        opened = await card(client, store)
+        await _restore(client, store, agent)
+        assert (await card(client, store))["ask_id"] == opened["ask_id"]
+        selected = await answer(client, store, opened, "replace")
+        assert selected.status_code == 200, selected.text
+        command, = selected.json()["commands"]
+        # No turn ran since the restore, so the text's command names the conversation alone. Desktop main types it
+        # into the idle tab on that (cowork's src/main/factory/agent-stop.ts).
+        assert (command["how"], command["turn_index"], command["harness_session_id"]) == ("wrap_up", None, agent.conversation)
+        for outcome in ("authorized", "dispatched"):
+            receipt = await client.post(STOP_OBSERVATION_PATH, headers=DESKTOP, json={
+                "session_id": agent.session_id, "attempt_id": command["attempt_id"], "outcome": outcome,
+                "at": datetime.now(UTC).isoformat(),
+            })
+            assert receipt.status_code == 204, receipt.text
+        scope = hook_scope(store=store, agent=agent)
+        append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+            **scope, data=ev.TurnStartedData(turn_index=2, opened_by="wrap_up", prompt=WRAP_UP_TEXT),
+        ))
+        write_note(store=store, agent=agent, text="New handoff", coordinator=True)
+        append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
+        ready = await card(client, store)
+        assert (ready["ask_id"], ready["stage"], ready["note"]["markdown"]) == (opened["ask_id"], "review", "New handoff")
+
+
+async def test_a_quit_during_a_replace_drops_its_stop_and_withdraws_its_card(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
+                                                             data=ev.CompactedData(trigger="auto")))
+        opened = await card(client, store)
+        selected = await answer(client, store, opened, "replace")
+        assert selected.status_code == 200 and selected.json()["commands"]
+        assert state_of(store=store, session_id=agent.session_id) == "stopping"
+        await _restore(client, store, agent)
+        with read_transaction(db_uri=store.db_uri) as db:
+            row = db.get(FactorySessionRow, agent.session_id).projection
+        assert (row["state"], row["stop_attempt"], row["turn_index"]) == ("idle", None, None)
+        assert await card(client, store) is None
+        assert _closed(store, opened["ask_id"])[0] == "withdrawn"
+        # The stop went with the quit, so the poll gives desktop main nothing to type.
+        ready = await client.post(STOP_READY_PATH, headers=DESKTOP)
+        assert (ready.json()["commands"], ready.json()["pending"]) == ([], False)
 
 
 class _CoordinatorHooks:

@@ -34,7 +34,7 @@ import pytest
 from pydantic import ValidationError
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
-from cowork.factory import codex_hook_adapter, codex_permission_asks, codex_rollout, events, hosted_tabs
+from cowork.factory import codex_hook_adapter, codex_permission_asks, codex_rollout, events, hosted_tabs, stop_commands
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, AskQuestion
 from cowork.factory.codex_hook_adapter import request_failure
@@ -42,7 +42,7 @@ from cowork.factory.codex_hook_adapter import store_hook as store_codex_hook
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, permission_match_key
 from cowork.factory.codex_permission_asks import codex_permissions, permission_ask_id
 from cowork.factory.codex_rollout import reset_time
-from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, HostedTabExit, HostedTabSpawned
+from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, WRAP_UP_TEXT, HostedTabExit, HostedTabSpawned
 from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH, MCP_HOOKS_PATH, MCP_TOKEN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
@@ -1463,3 +1463,78 @@ async def test_trust_setup_and_displaced_capability_do_not_observe_an_agent(side
             json={"hook_event_name": "PermissionRequest", "session_id": CODEX_CONVERSATION, "tool_input": {}, "tool_name": "Read"},
         )
         assert invalid.status_code == 422
+
+
+def _stop(home) -> None:
+    """Stop on the working tab: its text waits for the running turn's end."""
+    stop_commands.request_stops(db_uri=home.db_uri, owner="owner",
+                                request=stop_commands.StopRequest(session_id=SESSION, how="wrap_up"))
+
+
+def _claims(home) -> list[stop_commands.StopCommand]:
+    """Desktop main's stop-ready poll."""
+    return stop_commands.request_stops(db_uri=home.db_uri, owner="owner", ready_only=True).commands
+
+
+def _receipt(home, command, outcome) -> None:
+    stop_commands.observe_stop(db_uri=home.db_uri, owner="owner", observation=stop_commands.StopObservation(
+        session_id=SESSION, attempt_id=command.attempt_id, outcome=outcome, at=datetime.now(UTC),
+    ))
+
+
+async def test_the_text_desktop_main_types_opens_the_wrap_ups_turn_though_its_enter_got_no_receipt(sidecar, factory_home):
+    launch(factory_home)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="go")
+        _stop(factory_home)
+        assert _claims(factory_home) == []
+        await hook(server, "Stop", turn_id=TURN, stop_hook_active=False)
+        command, = _claims(factory_home)
+        # Desktop main took the grant and typed, and the receipt of its Enter was lost.
+        _receipt(factory_home, command, "authorized")
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt=WRAP_UP_TEXT)
+        row = projection(factory_home)
+        assert (row["state"], row["stop_attempt"]["phase"]) == ("stopping", "wrap_up_running")
+        await hook(server, "Stop", turn_id=NEXT, stop_hook_active=False)
+    opened = [data["opened_by"] for kind, _, data in recorded(factory_home) if kind == "turn.started"]
+    assert opened == ["user", "wrap_up"]
+    row = projection(factory_home)
+    assert (row["state"], row["line_code"]) == ("stopped", "stopped_no_note")
+
+
+async def test_the_same_text_from_the_user_opens_their_own_turn(sidecar, factory_home):
+    launch(factory_home)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        # No Stop runs: the user typed the words themselves.
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt=WRAP_UP_TEXT)
+        await hook(server, "Stop", turn_id=TURN, stop_hook_active=False)
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="go")
+        _stop(factory_home)
+        assert _claims(factory_home) == []
+        await hook(server, "Stop", turn_id=NEXT, stop_hook_active=False)
+        # The text is ready and no grant was claimed yet, so desktop main typed nothing: these words are the user's.
+        await hook(server, "UserPromptSubmit", turn_id=SUBAGENT, prompt=WRAP_UP_TEXT)
+        row = projection(factory_home)
+        assert (row["state"], row["stop_attempt"]["phase"]) == ("stopping", "awaiting_turn_end")
+    opened = [data["opened_by"] for kind, _, data in recorded(factory_home) if kind == "turn.started"]
+    assert opened == ["user", "user", "user"]
+
+
+async def test_the_users_own_words_under_the_grant_open_their_own_turn(sidecar, factory_home):
+    launch(factory_home)
+    async with sidecar() as server:
+        await _register(server=server, session=SESSION)
+        await hook(server, "SessionStart", source="startup")
+        await hook(server, "UserPromptSubmit", turn_id=TURN, prompt="go")
+        _stop(factory_home)
+        await hook(server, "Stop", turn_id=TURN, stop_hook_active=False)
+        command, = _claims(factory_home)
+        assert projection(factory_home)["stop_attempt"]["phase"] == "claimed"
+        # Desktop main holds the grant and has typed nothing yet when the user sends words of their own.
+        await hook(server, "UserPromptSubmit", turn_id=NEXT, prompt="one more thing")
+    opened = [data["opened_by"] for kind, _, data in recorded(factory_home) if kind == "turn.started"]
+    assert opened == ["user", "user"]
