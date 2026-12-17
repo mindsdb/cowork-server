@@ -16,7 +16,9 @@ The attempt's phases (``session_stops.StopPhase``):
   that typed nothing (``unconfirmed``, ``no_row`` or ``dialog``, or a claim that expired) puts the wrap-up back to
   ``ready``, and the next claim waits ``WRAP_UP_RETRY_AFTER``. When a turn started since the text went ready, it
   waits for that turn's end instead. A ``draft`` reason makes the row say the wrap-up waits for the user's own
-  unsent text.
+  unsent text. Once ``WRAP_UP_LIMIT`` passed since the text went ready and it still didn't go, the row reads
+  "Wrap-up not finished" with what kept it and keeps Stop now, and the claims go on. The limit never stops the
+  agent: Cowork can't tell that an agent it couldn't reach is idle.
 - ``typed_not_sent``: the typing stopped after it wrote, before Enter, so the text may sit in the agent's box. It
   never types again: the row asks the user to press Enter or use Stop now, and the next turn is the wrap-up's.
 - ``wrap_up_running``: the turn the text opened runs.
@@ -43,15 +45,23 @@ from cowork.factory.write_path import read_transaction
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from cowork.factory.session_state import LineArguments, LineCode, SessionProjection, WrapUpCause
+    from sqlmodel import Session
+
+    from cowork.factory.contract import WrapUpCause
+    from cowork.factory.session_state import LineArguments, LineCode, SessionProjection
     from cowork.factory.session_stops import StopAttempt, StopPhase
 
 
 #: How long a wrap-up that a receipt sent back to ``ready`` waits before desktop main may claim it again, so an
 #: agent's box that stays busy doesn't add a receipt at every stop-ready poll.
 WRAP_UP_RETRY_AFTER = timedelta(seconds=10)
-#: The phases in which desktop main holds or used the grant to type the text. A Claude Code prompt of exactly
-#: ``WRAP_UP_TEXT`` in one of them opens the wrap-up's turn (``claude_hook_adapter``).
+#: How long a wrap-up's text may stay ungiven after it went ready, or given with no turn opened, before the row
+#: stops saying the agent is writing its note. A receipt that typed nothing at or after it names what kept the text
+#: (``_overdue``), and a Stop now then stops an agent whose text opened no turn with no key (``_stale``). A restored
+#: Claude Code tab can show a dialog for tens of seconds, so a shorter limit would name a slow restore.
+WRAP_UP_LIMIT = timedelta(seconds=45)
+#: The phases in which desktop main holds or used the grant to type the text. A Claude Code or Codex tab prompt of
+#: exactly ``WRAP_UP_TEXT`` in one of them opens the wrap-up's turn (``claude_hook_adapter``, ``codex_hook_adapter``).
 TYPING_PHASES = frozenset({"claimed", "authorized", "dispatched", "typed_not_sent"})
 #: The grant's steps a receipt moves the attempt through, each from the phase before it.
 _GRANT_STEPS = frozenset({"claimed", "authorized", "dispatched"})
@@ -64,6 +74,12 @@ _DRAFT_PHASES = frozenset({"ready", "claimed", "authorized", "awaiting_turn_end"
 #: The events that settle an ask (``session_state._ask``).
 _ASK_SETTLEMENTS = frozenset({"ask.sent", "ask.answered", "ask.withdrawn", "ask.expired"})
 _GAPS = frozenset({"unconfirmed", "no_row", "dialog"})
+#: The phases between the text going ready and its typing, through which the attempt keeps ``ready_since`` and
+#: ``overdue``. ``ready`` keeps them only on a receipt's retry.
+_GRANT_HELD = frozenset({"claimed", "authorized"})
+#: The harnesses whose text is typed into an idle terminal, so a turn opens at once when it went in. An engine's
+#: text is ``dispatched`` when it is queued, behind a turn that may still run.
+_TYPED_INTO_TERMINAL = frozenset({"claude_code", "codex_tab"})
 #: The lines of a row that Stop's wrap-up stopped (feedback). A writer's go waits for its Resume then
 #: (``cowork.factory.engine_plan_go``).
 STOPPED_LINES: frozenset[LineCode] = frozenset({"stopped_wrote_note", "stopped_no_note"})
@@ -103,6 +119,9 @@ def _line(*, row: SessionProjection, attempt: StopAttempt) -> tuple[LineCode, Li
         return "stop_wrap_up_typed_not_sent", _args(), "stop_now"
     if attempt.phase in _DRAFT_PHASES and row.line_code == "stop_wrap_up_waits_draft":
         return "stop_wrap_up_waits_draft", _args(), "stop_now"
+    if attempt.overdue is not None and not attempt.turn_open:
+        # The text didn't go within the limit. A turn that opened since is what the text waits for now.
+        return "stop_wrap_up_unfinished", _args(cause=attempt.overdue), "stop_now"
     return "stopping_wrap_up", _args(), "stop_now"
 
 
@@ -125,8 +144,35 @@ def show(*, row: SessionProjection, attempt: StopAttempt, at: datetime) -> Sessi
 
 
 def _phase(*, attempt: StopAttempt, phase: StopPhase, at: datetime, **changes) -> StopAttempt:
-    """``attempt`` moved to ``phase`` at ``at``. Only a receipt that typed nothing sets ``retry``."""
-    return attempt.model_copy(update={"phase": phase, "phase_at": at, "retry": False, **changes})
+    """``attempt`` moved to ``phase`` at ``at``. Only a receipt that typed nothing sets ``retry``.
+
+    The text's wait counts from the move to ``ready`` and runs on through a retry and the grant's steps, so
+    ``ready_since`` and ``overdue`` stay through those. Every other move ends that wait."""
+    if phase in _GRANT_HELD or (phase == "ready" and changes.get("retry") is True):
+        wait = {"ready_since": attempt.ready_since or at, "overdue": attempt.overdue}
+    else:
+        wait = {"ready_since": at if phase == "ready" else None, "overdue": None}
+    return attempt.model_copy(update={"phase": phase, "phase_at": at, "retry": False, **wait, **changes})
+
+
+def _overdue(*, row: SessionProjection, attempt: StopAttempt, event: FactoryEventRow) -> StopAttempt:
+    """The ``ready`` attempt after the receipt ``event`` typed nothing, with what kept the text once
+    ``WRAP_UP_LIMIT`` passed since it went ready. A wait the row already names, the user's unsent text, an ask or
+    a usage limit, doesn't count toward the limit and starts it over."""
+    if event.data.get("reason") == "draft" or row.state in {"needs_you", "limit_reached"}:
+        return attempt.model_copy(update={"ready_since": event.at, "overdue": None})
+    if event.at < (attempt.ready_since or event.at) + WRAP_UP_LIMIT:
+        return attempt
+    outcome = event.data.get("outcome")
+    cause: WrapUpCause = outcome if outcome in {"dialog", "no_row"} else "not_typed"
+    return attempt.model_copy(update={"overdue": cause})
+
+
+def _stale(*, row: SessionProjection, attempt: StopAttempt, at: datetime) -> bool:
+    """Whether the text was granted or went in ``WRAP_UP_LIMIT`` before ``at``, so no turn is about to open on it.
+    A turn that did open keeps Stop now's key whatever this answers (``replace_for_stop_now``)."""
+    waits = attempt.phase == "authorized" or (attempt.phase == "dispatched" and row.harness in _TYPED_INTO_TERMINAL)
+    return waits and attempt.phase_at is not None and at >= attempt.phase_at + WRAP_UP_LIMIT
 
 
 def is_current(*, row: SessionProjection, attempt_id: str | None) -> bool:
@@ -145,6 +191,18 @@ def current_wrap_up(*, db_uri: str, session_id: str, attempt_id: str) -> Session
         stored = reader.get(FactorySessionRow, session_id)
         row = None if stored is None else SessionProjection.model_validate(stored.projection)
     return row if row is not None and is_current(row=row, attempt_id=attempt_id) else None
+
+
+def text_typed(*, db: Session, session_id: str) -> bool:
+    """Whether desktop main holds or used the grant to type Stop's text into this agent: only then is a prompt
+    with that exact text the wrap-up's turn, never text the user typed on their own."""
+    from cowork.factory.session_state import SessionProjection
+
+    stored = db.get(FactorySessionRow, session_id)
+    if stored is None:
+        return False
+    attempt = SessionProjection.model_validate(stored.projection).stop_attempt
+    return attempt is not None and attempt.how == "wrap_up" and attempt.phase in TYPING_PHASES
 
 
 def claimable(*, attempt: StopAttempt, at: datetime) -> bool:
@@ -171,10 +229,12 @@ def request(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtte
     return show(row=row, attempt=attempt, at=event.at)
 
 
-def replace_for_stop_now(*, row: SessionProjection) -> SessionProjection:
-    """Drop the wrap-up so a Stop now starts its own attempt. With no turn open, the row reads idle, so the claim
-    stops it at once; with a turn open, or about to open on the text desktop main types, Stop now's key interrupts
-    it. A claimed grant types nothing once Stop now replaces it, since its ``authorized`` receipt is then stale.
+def replace_for_stop_now(*, row: SessionProjection, at: datetime) -> SessionProjection:
+    """Drop the wrap-up so a Stop now at ``at`` starts its own attempt. With no turn open, the row reads idle, so
+    the claim stops it at once; with a turn open, or about to open on the text desktop main types, Stop now's key
+    interrupts it. A claimed grant types nothing once Stop now replaces it, since its ``authorized`` receipt is
+    then stale. Text that opened no turn within ``WRAP_UP_LIMIT`` opens none (``_stale``), so that row reads idle
+    too: a key would find no turn to interrupt, and the stop would never confirm.
 
     An Anton agent's ``authorized`` grant opens no turn once Stop now replaces it: the sidecar reads the attempt
     again before it starts the turn, and cancels a turn that starts after the replacement
@@ -184,7 +244,7 @@ def replace_for_stop_now(*, row: SessionProjection) -> SessionProjection:
     if row.state == "stopping":
         about_to_open = attempt is not None and attempt.phase in _TURN_ABOUT_TO_OPEN and not (
             row.harness == "anton" and attempt.phase == "authorized"
-        )
+        ) and not _stale(row=row, attempt=attempt, at=at)
         runs = attempt is not None and (attempt.turn_open or about_to_open)
         state = "working" if runs else "idle"
     return row.model_copy(update={
@@ -229,7 +289,8 @@ def feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtt
         if attempt.turn_open and index != attempt.turn_index:
             waiting = _phase(attempt=attempt, phase="awaiting_turn_end", at=event.at, turn_index=index)
         else:
-            waiting = _phase(attempt=attempt, phase="ready", at=event.at, turn_index=index, retry=True)
+            retried = _phase(attempt=attempt, phase="ready", at=event.at, turn_index=index, retry=True)
+            waiting = _overdue(row=row, attempt=retried, event=event)
         line = "stop_wrap_up_waits_draft" if event.data.get("reason") == "draft" else "stopping_wrap_up"
         return show(row=row.model_copy(update={"line_code": line}), attempt=waiting, at=event.at)
     return row

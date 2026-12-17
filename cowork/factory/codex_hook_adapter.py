@@ -23,6 +23,7 @@ from cowork.factory.ask_records import Ask, HookMatch
 from cowork.factory.claude_hook_mapping import HookEnvelope, HookObservation, tool_used_data
 from cowork.factory.claude_permission_asks import id_digest
 from cowork.factory.codex_rollout import reset_time
+from cowork.factory.contract import WRAP_UP_TEXT
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.handoffs import withdraw_hosted_plan_on_conversation_change
 from cowork.factory.measurement_boundaries import last_turn_index
@@ -32,6 +33,7 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import after_launch, last_launch_state_in_transaction, runs_the_trust_step
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.session_wrap_up import text_typed
 from cowork.factory.tray_joins import observe_tray_turns
 from cowork.factory.watched_files import open_named_file
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
@@ -326,8 +328,10 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
             if turn_index is None:
                 state.turn_index += 1
                 turn_index = state.turn_index
+            # The text desktop main types for a Stop opens the wrap-up's turn, as in a Claude Code tab.
+            wrap_up = payload.prompt == WRAP_UP_TEXT and text_typed(db=db, session_id=state.session_id)
             event = events.TurnStarted(**envelope, source_event_id=key, data=events.TurnStartedData(
-                turn_index=turn_index, opened_by="user", prompt=payload.prompt,
+                turn_index=turn_index, opened_by="wrap_up" if wrap_up else "user", prompt=payload.prompt,
             ))
         case inputs.Stop() | inputs.Interrupt():
             stop = isinstance(payload, inputs.Stop)

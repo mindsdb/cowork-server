@@ -22,14 +22,13 @@ from cowork.factory.contract import SESSION_ID_PATTERN, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.measurement_boundaries import last_turn_index, recorded_boundary
 from cowork.factory.models import (
-    AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission, FactorySessionRow,
+    AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission,
 )
 from cowork.factory.prompt_origins import consume_terminal_spans
 from cowork.factory.resume_effort import observe_stop_effort
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_rows import finish_managed_hook_gap
-from cowork.factory.session_state import SessionProjection
-from cowork.factory.session_wrap_up import TYPING_PHASES
+from cowork.factory.session_wrap_up import text_typed
 from cowork.factory.tray_joins import answered_sends, observe_tray_turns
 from cowork.factory.tray_turns import UNSTORED_SEQ, LaunchTurns, PendingEnd, Place
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
@@ -38,15 +37,6 @@ if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
 
 
-
-def _wrap_up_typed(*, db: Session, session_id: str) -> bool:
-    """Whether desktop main holds or used the grant to type Stop's text into this agent: only then is a prompt
-    with that exact text the wrap-up's turn, never text the user typed on their own."""
-    stored = db.get(FactorySessionRow, session_id)
-    if stored is None:
-        return False
-    attempt = SessionProjection.model_validate(stored.projection).stop_attempt
-    return attempt is not None and attempt.how == "wrap_up" and attempt.phase in TYPING_PHASES
 
 def _ended_by_agent_list(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:
     """Whether the agent list stored this turn's end during this launch."""
@@ -505,7 +495,7 @@ def _store_in_transaction(
             )).first()
             if start is not None and start == payload.prompt:
                 opened_by = "start_line"
-            elif payload.prompt == WRAP_UP_TEXT and _wrap_up_typed(db=db, session_id=session_id):
+            elif payload.prompt == WRAP_UP_TEXT and text_typed(db=db, session_id=session_id):
                 opened_by = "wrap_up"
             state.turn_index += 1
             turn_index = state.turn_index

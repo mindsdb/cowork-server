@@ -18,7 +18,7 @@ from pydantic import (
 )
 
 from cowork.factory.ask_records import opened_ahead
-from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState, StopHow
+from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState, StopHow, WrapUpCause
 from cowork.factory.events import (
     CHAT_DELETED_REASON,
     ENGINE_INTERRUPTION_REASONS,
@@ -68,10 +68,6 @@ LineCode = Literal[
     "stopped_wrote_note", "stopped_no_note", "stop_wrap_up_waits_draft", "stop_wrap_up_typed_not_sent",
     "stop_wrap_up_waits_outside",
 ]
-#: Why a wrap-up stalled before the agent wrote its note: its Stop hook listed background tasks or recurring
-#: session crons, or it set a wait with ``waiting_set``. Mirrored as WRAP_UP_CAUSES in cowork's
-#: src/renderer/cowork/factory/inbox/inboxModel.ts.
-WrapUpCause = Literal["background_tasks", "recurring_crons", "waiting_set"]
 
 _GROUPS: dict[SessionState, StateGroup] = {
     "starting": "working", "working": "working", "stopping": "working", "limit_reached": "working",

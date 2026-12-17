@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from cowork.app_secret import SERVER_REFUSAL_PREFIX
 from cowork.factory import ask_records, contract, hook_inputs, schemas, send_record_contracts, tray, tray_contracts
-from cowork.factory.events import SessionLaunchingData, SessionTrustPendingData, TraySendChangedData
+from cowork.factory.events import SessionLaunchingData, SessionTrustPendingData, StopReceiptReason, TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 from cowork.factory.schemas import WorkItemEventsPage
 
@@ -1683,3 +1683,16 @@ def test_the_coordinator_prepares_new_work_values():
         "and coordinator_suggest lines.\n"
     )
     assert "start-own-picks" in factory_api_markers()
+
+
+def test_the_wrap_up_causes_and_receipt_reasons_the_desktop_mirrors():
+    """WRAP_UP_CAUSES in cowork's src/renderer/cowork/factory/inbox/inboxModel.ts and STOP_OBSERVATION_REASONS in its
+    src/shared/factory-contract.ts hold the same values, which its paired contract test compares with these."""
+    from cowork.factory.session_state import LineArguments
+    from cowork.factory.session_stops import StopAttempt
+
+    causes = ("background_tasks", "recurring_crons", "waiting_set", "dialog", "no_row", "not_typed")
+    assert get_args(contract.WrapUpCause) == causes
+    assert LineArguments.model_fields["cause"].annotation == contract.WrapUpCause | None
+    assert StopAttempt.model_fields["overdue"].annotation == contract.WrapUpCause | None
+    assert get_args(StopReceiptReason) == ("draft",)
