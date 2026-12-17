@@ -3012,7 +3012,8 @@ def test_failed_queue_promotion_restores_the_instruction(tmp_path: Path) -> None
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    # The wait returns as soon as the engine starts; a loaded CI runner can take more than a second.
+    assert engine.started.wait(timeout=10)
     wait_for_steerable_turn(service, created.id)
 
     queued = service.queue_turn(created.id, "Try this immediately")
