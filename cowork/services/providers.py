@@ -1825,6 +1825,17 @@ def _is_auth_error(status_code: int, msg: Optional[str]) -> bool:
     return bool(msg and _AUTH_SHAPED_RE.search(msg))
 
 
+def _vetted_failure_detail(response: httpx.Response) -> str:
+    """A vetted probe's fail detail: the status, and whether the key was refused.
+
+    The upstream's message still decides whether the key was refused, as
+    ``_is_auth_error`` reads it, but its own text is never shown.
+    """
+    if _is_auth_error(response.status_code, _provider_error_message(response)):
+        return f"HTTP {response.status_code}: Invalid API key"
+    return f"HTTP {response.status_code}"
+
+
 class ProviderPing(NamedTuple):
     """One provider's health-probe result."""
 
@@ -1902,8 +1913,10 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
         # Include the provider's own message in the fail detail so the Settings
         # dot tooltip distinguishes a bad key from a real outage — Gemini returns
         # 400 "Please pass a valid API key", not 401 (ENG-1145). A vetted probe
-        # (_vets_probe_target) answers the status alone.
-        msg = None if vetted else _provider_error_message(r)
+        # (_vets_probe_target) names a refused key without the message.
+        if vetted:
+            return ProviderPing(status="fail", detail=_vetted_failure_detail(r))
+        msg = _provider_error_message(r)
         return ProviderPing(
             status="fail",
             detail=f"HTTP {r.status_code}: {msg}" if msg else f"HTTP {r.status_code}",
@@ -1937,10 +1950,10 @@ async def ping_provider(p: dict[str, Any]) -> ProviderPing:
         # instead of a bare "HTTP 502"/"HTTP 429". _chat_probe exercises real
         # chat completions, so its failures carry exactly that (ENG-1145 review,
         # ENG-576). Body read after close is safe — non-streaming POST. A
-        # vetted probe's host is not this deployment's MindsHub, so it answers
-        # the status alone and names no gateway reason.
+        # vetted probe's host is not this deployment's MindsHub, so it names no
+        # gateway reason and shows no message.
         if vetted:
-            return ProviderPing(status="fail", detail=f"HTTP {r.status_code}")
+            return ProviderPing(status="fail", detail=_vetted_failure_detail(r))
         msg = _provider_error_message(r)
         # The message is prose. The denial is the gateway's reason word, so the
         # Settings notice can tell a velocity limit or the free-Air fuse from
@@ -2054,7 +2067,8 @@ async def validate_anthropic(api_key: str, model: str = "claude-sonnet-4-6") -> 
         if r.status_code in (200, 201):
             return {"ok": True}
         if vetted:
-            return {"ok": False, "error": "Invalid API key" if r.status_code in (401, 403) else f"HTTP {r.status_code}"}
+            refused_key = _is_auth_error(r.status_code, _provider_error_message(r))
+            return {"ok": False, "error": "Invalid API key" if refused_key else f"HTTP {r.status_code}"}
         return {"ok": False, "error": _provider_error_message(r) or f"HTTP {r.status_code}"}
     except ProbeFailed as exc:
         return {"ok": False, "error": exc.answer}

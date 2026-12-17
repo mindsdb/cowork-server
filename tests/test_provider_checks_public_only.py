@@ -43,6 +43,7 @@ _DNS = {
     "redirector.example.test.": [_PUBLIC],
     "api.openai.com.": ["162.159.140.245"],
     "api.anthropic.com.": ["160.79.104.10"],
+    "generativelanguage.googleapis.com.": ["142.250.80.10"],
     "169.254.169.254.nip.io.": ["169.254.169.254"],
     "llm.cowork.svc.cluster.local.": ["172.20.14.9"],
     "staff.dev.mindshub.ai.": ["10.8.4.21"],
@@ -287,21 +288,24 @@ async def test_a_vetted_failure_names_no_message(org_mode, network, provider, st
 
 
 @pytest.mark.parametrize(
-    ("card", "status"),
+    ("card", "status", "message", "expected"),
     [
-        ({"type": "openai-compatible", "apiKey": "sk-own", "baseUrl": "https://api.example.test/v1"}, 400),
-        ({"type": "minds-cloud", "apiKey": "mdb-own", "mindsUrl": "https://api.example.test"}, 429),
-        ({"type": "openai", "apiKey": "sk-own"}, 401),
-        ({"type": "anthropic", "apiKey": "sk-ant-own"}, 401),
+        ({"type": "openai-compatible", "apiKey": "sk-own", "baseUrl": "https://api.example.test/v1"}, 400, _PLANTED, "HTTP 400"),
+        ({"type": "minds-cloud", "apiKey": "mdb-own", "mindsUrl": "https://api.example.test"}, 429, _PLANTED, "HTTP 429"),
+        ({"type": "minds-cloud", "apiKey": "mdb-own", "mindsUrl": "https://api.example.test"}, 401, _PLANTED, "HTTP 401: Invalid API key"),
+        ({"type": "openai", "apiKey": "sk-own"}, 401, _PLANTED, "HTTP 401: Invalid API key"),
+        ({"type": "anthropic", "apiKey": "sk-ant-own"}, 500, _PLANTED, "HTTP 500"),
+        # Gemini answers a bad key with 400: the message still tells it apart, unshown.
+        ({"type": "gemini", "apiKey": "AIza-own"}, 400, "API key not valid. Please pass a valid API key. " + _PLANTED, "HTTP 400: Invalid API key"),
     ],
 )
-async def test_a_ping_answers_the_status_alone_and_names_no_gateway_reason(org_mode, network, card, status):
-    network.serve(_error_body(status, headers={"X-MindsHub-Reason": "wallet_empty"}))
+async def test_a_ping_answers_a_fixed_detail_and_names_no_gateway_reason(org_mode, network, card, status, message, expected):
+    network.serve(_error_body(status, message, headers={"X-MindsHub-Reason": "wallet_empty"}))
 
     ping = await ping_provider(card)
 
     assert ping.status == "fail"
-    assert ping.detail == f"HTTP {status}"
+    assert ping.detail == expected
     assert ping.denial is None
     assert network.direct == []
 

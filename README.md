@@ -1087,7 +1087,7 @@ A vetted check answers a fixed failure, never the upstream's own text:
 |---|---|---|
 | The URL is not https, its host resolves to an address that is not public, or the name does not resolve | `Can't check this address: use a public https address` | the same |
 | No connection opened | `Cannot connect` | `Cannot connect` |
-| 401 or 403, or a message shaped like a bad key | `Invalid API key` | `HTTP <status>` |
+| 401 or 403, or a message shaped like a bad key | `Invalid API key` | `HTTP <status>: Invalid API key` |
 | Any other error status | `HTTP <status>` | `HTTP <status>` |
 
 The three causes of a refusal share one answer, so a caller can't learn which names exist inside the cluster. A refusal logs one WARNING line, `provider_probe_refused`, with the checked URL's `host` and the `error_type`. A vetted `test-providers` check names no gateway reason in `providerStatusReasons`.
