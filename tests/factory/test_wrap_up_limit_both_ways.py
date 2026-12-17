@@ -32,6 +32,12 @@ from tests.factory.both_ways_wrap_up_limit import (  # noqa: F401 - the fixtures
 BASE_COMMIT = "8f2262eae2a0aadc45d1cbcb2b142aa432546ed2"
 FIXTURE = Path(__file__).parent / "fixtures" / f"wrap_up_limit_both_ways_{BASE_COMMIT[:9]}.json"
 BASE = CellOutcomes.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
+#: The head column, captured at the pushed commit after the last change to the rule. A later change to the rule
+#: captures a new one beside it.
+HEAD_COMMIT = "2a0e3ff21f7a30c5eb16abc9c6e0b4bfb31600e3"
+HEAD = CellOutcomes.model_validate_json(
+    (Path(__file__).parent / "fixtures" / f"wrap_up_limit_both_ways_{HEAD_COMMIT[:9]}.json").read_text(encoding="utf-8"),
+)
 
 NAMED = "the text didn't go within the limit, so the row names what kept it and keeps Stop now"
 STOPS = "no turn opened on the typed text within the limit, so Stop now stops the agent with no key"
@@ -82,6 +88,7 @@ def test_the_head_against_the_base(world):
     head = run_cells(world)
     base = {outcome.cell: outcome for outcome in BASE.outcomes}
     assert [outcome.cell for outcome in head] == list(base)
+    assert head == HEAD.outcomes, "the rule changed since the recorded head column: capture it again at the new commit"
     assert set(EXPLAINED) | set(MUST_STAY) == set(base)
     changed = {outcome.cell for outcome in head if outcome != base[outcome.cell]}
     assert changed == set(EXPLAINED)
