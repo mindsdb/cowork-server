@@ -23,6 +23,12 @@ class SkillFolderRefusal(StrEnum):
     SOURCE_NOT_FOLDER = "skill_source_not_folder"
     #: The source's folder is gone, isn't a Git working tree, or its history lacks the source's applied revision.
     FOLDER_UNAVAILABLE = "skill_folder_unavailable"
+    #: A read of the skill folder or one of its files failed for another reason than nothing being there, such as
+    #: no permission or an I/O error. The person checks that they can open the folder, then reopens the editor.
+    FOLDER_UNREADABLE = "skill_folder_unreadable"
+    #: Git couldn't make one of the folder status's reads: the branch, the uncommitted changes, or the source's
+    #: branch. A later try can succeed.
+    FOLDER_GIT_UNREADABLE = "skill_folder_git_unreadable"
     #: The path isn't one of the files the read lists: it leaves the skill folder, has a dot segment, or passes
     #: through a link.
     FILE_NOT_LISTED = "skill_file_not_listed"
@@ -42,6 +48,8 @@ SKILL_FOLDER_REFUSAL_STATUS: dict[SkillFolderRefusal, int] = {
     SkillFolderRefusal.ITEM_NOT_FOUND: 404,
     SkillFolderRefusal.SOURCE_NOT_FOLDER: 409,
     SkillFolderRefusal.FOLDER_UNAVAILABLE: 409,
+    SkillFolderRefusal.FOLDER_UNREADABLE: 409,
+    SkillFolderRefusal.FOLDER_GIT_UNREADABLE: 503,
     SkillFolderRefusal.FILE_NOT_LISTED: 404,
     SkillFolderRefusal.FILE_CHANGED: 409,
     SkillFolderRefusal.FILE_INVALID: 422,
@@ -60,6 +68,10 @@ SKILL_FOLDER_REFUSAL_MESSAGE: dict[SkillFolderRefusal, str] = {
         "The skill source's folder is gone, isn't a Git working tree, or no longer holds the revision the "
         "Skills Library applied."
     ),
+    SkillFolderRefusal.FOLDER_UNREADABLE: (
+        "Cowork can't read the skill's folder. Check that you can open it, then reopen the editor."
+    ),
+    SkillFolderRefusal.FOLDER_GIT_UNREADABLE: "Cowork couldn't read the Git state of the skill source's folder.",
     SkillFolderRefusal.FILE_NOT_LISTED: "That file isn't one of this skill's editable files.",
     SkillFolderRefusal.FILE_CHANGED: "The file changed on disk since it was read. Reload it and edit again.",
     SkillFolderRefusal.FILE_INVALID: "The content must be UTF-8 text with no NUL, within the Skills Library's size limit.",

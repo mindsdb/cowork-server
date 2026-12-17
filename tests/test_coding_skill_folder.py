@@ -34,6 +34,7 @@ from cowork.coding.skill_folder_contract import (
 from cowork.coding.skill_layers import SkillLayers, TeamLayerSource, layer_candidates
 from cowork.coding.skill_library import MAX_DOCUMENT_BYTES, ReadableFile
 from cowork.coding.skill_models import TeamSkillFolderWrite, TeamSkillSource
+from cowork.coding.workspace import WorkspaceError
 from cowork.common.settings.app_settings import get_app_settings
 from tests._launch_handoff import PROOF
 from tests.support.coding.service_fakes import CREDS, FakeEngine, service_with, wait_for_status
@@ -254,12 +255,13 @@ class FailingGit(GitSpy):
 
 
 def test_a_branch_read_git_could_not_make_is_no_answer(api, team: Team, monkeypatch) -> None:
-    """Git's 1 means "no such branch" or "detached"; any other failure refuses, so the page never shows a folder
-    with no update, or a detached one, on a read that didn't happen."""
+    """Git's 1 means "no such branch" or "detached"; any other failure refuses with its code and Git's message, so
+    the page never shows a folder with no update, or a detached one, on a read that didn't happen."""
     add_skill(team.repo, "Review version two.")
     team.service.skill_library.git = FailingGit("rev-parse")
     answer = api.get(STATUS.format(source_id=team.source_id))
-    assert (answer.status_code, answer.json()["detail"]) == (409, "fatal: bad object")
+    refused(answer, SkillFolderRefusal.FOLDER_GIT_UNREADABLE)
+    assert answer.json()["detail"] == "fatal: bad object"
 
     def unreadable(*, folder: Path):
         raise skill_folder.CheckoutUnreadable("the checkout's git files can't be read")
@@ -267,7 +269,43 @@ def test_a_branch_read_git_could_not_make_is_no_answer(api, team: Team, monkeypa
     monkeypatch.setattr(skill_folder, "checkout_head", unreadable)
     team.service.skill_library.git = FailingGit("symbolic-ref")
     answer = api.get(STATUS.format(source_id=team.source_id))
-    assert (answer.status_code, answer.json()["detail"]) == (409, "fatal: bad object")
+    refused(answer, SkillFolderRefusal.FOLDER_GIT_UNREADABLE)
+    assert answer.json()["detail"] == "fatal: bad object"
+
+
+def test_an_uncommitted_read_git_could_not_make_is_no_answer(api, team: Team) -> None:
+    """A failed ``git status`` never reads as a folder with nothing uncommitted."""
+    team.skill_file().write_text("An edit.\n", encoding="utf-8")
+    team.service.skill_library.git = FailingGit("status")
+    answer = api.get(STATUS.format(source_id=team.source_id))
+    refused(answer, SkillFolderRefusal.FOLDER_GIT_UNREADABLE)
+    assert answer.json()["detail"] == "fatal: bad object"
+
+
+class UnstartableGit(GitSpy):
+    """Git that the runner can't start or finish for the commands ``failing`` names, as when it times out."""
+
+    def __init__(self, *failing: str) -> None:
+        super().__init__()
+        self.failing = frozenset(failing)
+
+    def run(self, cwd: Path, *args: str, **kwargs):
+        if args[0] in self.failing:
+            raise WorkspaceError("Git timed out reading https://cowork:hunter2@example.invalid/team.git")
+        return super().run(cwd, *args, **kwargs)
+
+
+@pytest.mark.parametrize("command", ["status", "rev-parse"])
+def test_a_status_read_git_could_not_start_or_finish_answers_its_code_redacted(
+    api, team: Team, command: str,
+) -> None:
+    """The runner's own failure refuses as a Git read the status couldn't make, and the detail keeps out a
+    credential Git's message names, as the router's answer for any other Git failure does."""
+    team.service.skill_library.git = UnstartableGit(command)
+    answer = api.get(STATUS.format(source_id=team.source_id))
+    refused(answer, SkillFolderRefusal.FOLDER_GIT_UNREADABLE)
+    assert "Git timed out" in answer.json()["detail"]
+    assert "hunter2" not in answer.json()["detail"]
 
 
 def test_a_source_with_no_team_skill_has_nothing_uncommitted(tmp_path: Path) -> None:
@@ -475,6 +513,22 @@ def test_a_folder_source_whose_clone_is_gone(api, team: Team) -> None:
     assert team.skill_file().read_bytes() == before
 
 
+def test_a_source_removed_while_the_routes_read_it(api, team: Team, monkeypatch) -> None:
+    """The source is in the catalog when the route looks it up and gone when it reads the source's clone: the route
+    answers no such source, as it would have a moment later."""
+    body = write_body(team)
+    before = team.skill_file().read_bytes()
+
+    def removed(source_id: str):
+        raise KeyError(source_id)
+
+    monkeypatch.setattr(team.service.skill_library, "cache_for", removed)
+    refused(api.get(STATUS.format(source_id=team.source_id)), SkillFolderRefusal.SOURCE_NOT_FOUND)
+    refused(api.get(FOLDER, params={"itemId": team.item_id}), SkillFolderRefusal.SOURCE_NOT_FOUND)
+    refused(api.put(FOLDER, json=body, headers=WINDOW), SkillFolderRefusal.SOURCE_NOT_FOUND)
+    assert team.skill_file().read_bytes() == before
+
+
 def test_a_folder_that_is_no_longer_a_git_working_tree(api, team: Team) -> None:
     shutil.rmtree(team.repo / ".git")
     refused(api.get(STATUS.format(source_id=team.source_id)), SkillFolderRefusal.FOLDER_UNAVAILABLE)
@@ -640,14 +694,16 @@ def test_each_refusal_has_its_status() -> None:
         SkillFolderRefusal.ITEM_NOT_FOUND: 404,
         SkillFolderRefusal.SOURCE_NOT_FOLDER: 409,
         SkillFolderRefusal.FOLDER_UNAVAILABLE: 409,
+        SkillFolderRefusal.FOLDER_UNREADABLE: 409,
+        SkillFolderRefusal.FOLDER_GIT_UNREADABLE: 503,
         SkillFolderRefusal.FILE_NOT_LISTED: 404,
         SkillFolderRefusal.FILE_CHANGED: 409,
         SkillFolderRefusal.FILE_INVALID: 422,
         SkillFolderRefusal.FILE_UNWRITABLE: 409,
     }
     assert [refusal.value for refusal in SkillFolderRefusal] == [
-        "skill_source_not_found", "skill_source_unavailable", "skill_item_not_found", "skill_source_not_folder", "skill_folder_unavailable",
-        "skill_file_not_listed", "skill_file_changed", "skill_file_invalid", "skill_file_unwritable",
+        "skill_source_not_found", "skill_source_unavailable", "skill_item_not_found", "skill_source_not_folder",
+        "skill_folder_unavailable", "skill_folder_unreadable", "skill_folder_git_unreadable", "skill_file_not_listed", "skill_file_changed", "skill_file_invalid", "skill_file_unwritable",
     ]
 
 
@@ -781,3 +837,100 @@ def test_a_listed_files_folder_that_turns_into_a_link_or_goes_before_the_write(
 
     refused(answer, SkillFolderRefusal.FILE_CHANGED)
     assert (outside / "lint.md").read_text(encoding="utf-8") == "Lint first.\n"
+
+
+# ── a folder or a file Cowork can't read ──────────────────────────────────────
+
+#: POSIX permissions that bind this account: Windows has none, and root reads past them.
+needs_permissions = pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions that bind this account",
+)
+
+
+@needs_permissions
+def test_a_folder_on_the_skills_path_closed_to_this_account(api, team: Team) -> None:
+    """The open of the skill folder fails with no permission: the read and the write answer an unreadable folder,
+    never a 500, and the file stays as it is."""
+    body = write_body(team)
+    skills = team.repo / "skills"
+    skills.chmod(0)
+    try:
+        refused(api.get(FOLDER, params={"itemId": team.item_id}), SkillFolderRefusal.FOLDER_UNREADABLE)
+        refused(api.put(FOLDER, json=body, headers=WINDOW), SkillFolderRefusal.FOLDER_UNREADABLE)
+    finally:
+        skills.chmod(0o755)
+    assert api.get(FOLDER, params={"itemId": team.item_id}).status_code == 200
+
+
+@needs_permissions
+@pytest.mark.parametrize("closed", ["references", "references/lint.md"])
+def test_a_listed_folder_or_file_closed_after_the_listing(api, team: Team, monkeypatch, closed: str) -> None:
+    """A subfolder or a file closed to this account between the listing and its open: the read, and the write
+    of a file in a closed subfolder, answer an unreadable folder, never a 500 or a file the read doesn't list."""
+    target = team.skill_file(closed)
+    mode = stat.S_IMODE(target.stat().st_mode)
+    base = sha(team.skill_file("references/lint.md").read_bytes())
+    listed = skill_folder.readable_files_in
+
+    def closing_listing(directory):
+        files = listed(directory)
+        target.chmod(0)
+        return files
+
+    monkeypatch.setattr(skill_folder, "readable_files_in", closing_listing)
+    try:
+        answer = api.get(FOLDER, params={"itemId": team.item_id, "path": "references/lint.md"})
+        refused(answer, SkillFolderRefusal.FOLDER_UNREADABLE)
+        target.chmod(mode)
+        if closed == "references":
+            body = write_body(team, path="references/lint.md", base=base)
+            refused(api.put(FOLDER, json=body, headers=WINDOW), SkillFolderRefusal.FOLDER_UNREADABLE)
+    finally:
+        target.chmod(mode)
+    assert team.skill_file("references/lint.md").read_text(encoding="utf-8") == "Lint first.\n"
+
+
+@needs_permissions
+def test_the_skill_folder_closed_before_the_listings_second_open(api, team: Team, monkeypatch) -> None:
+    """The second open, which checks that the path still names the opened folder, fails with no permission: that
+    is an unreadable folder, not a swapped one."""
+    skills = team.repo / "skills"
+    listed = skill_folder.readable_files_in
+
+    def closing_listing(directory):
+        files = listed(directory)
+        skills.chmod(0)
+        return files
+
+    monkeypatch.setattr(skill_folder, "readable_files_in", closing_listing)
+    try:
+        refused(api.get(FOLDER, params={"itemId": team.item_id}), SkillFolderRefusal.FOLDER_UNREADABLE)
+    finally:
+        skills.chmod(0o755)
+
+
+@pytest.mark.parametrize(("code", "refusal"), [
+    (errno.EIO, SkillFolderRefusal.FOLDER_UNREADABLE),
+    (errno.EACCES, SkillFolderRefusal.FOLDER_UNREADABLE),
+    (errno.ENOENT, SkillFolderRefusal.FILE_CHANGED),
+])
+def test_a_listing_that_fails_mid_walk(api, team: Team, monkeypatch, code: int, refusal: SkillFolderRefusal) -> None:
+    """A walk that fails with an I/O error or no permission is an unreadable folder. One that finds nothing where
+    it looked is a folder that changed under it."""
+    before = team.skill_file().read_bytes()
+
+    def failing(_directory):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(skill_folder, "readable_files_in", failing)
+    refused(api.get(FOLDER, params={"itemId": team.item_id}), refusal)
+    refused(api.put(FOLDER, json=write_body(team), headers=WINDOW), refusal)
+    assert team.skill_file().read_bytes() == before
+
+
+def test_a_file_read_that_fails_after_its_open(api, team: Team, monkeypatch) -> None:
+    def failing(*_args, **_kwargs):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(skill_folder, "read_bounded", failing)
+    refused(api.get(FOLDER, params={"itemId": team.item_id}), SkillFolderRefusal.FOLDER_UNREADABLE)

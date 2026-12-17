@@ -10,7 +10,9 @@ leaves the folder's index as it was, and they drop the variables that would poin
 (``REPOSITORY_VARIABLES``). A read and a write list the skill folder through the one folder they opened without following
 links, and a write replaces one file that listing names, below that same opened folder, only while the file still
 holds the bytes the edit started from. A write the folder refuses (no permission, a read-only volume, no room) answers
-``skill_file_unwritable``.
+``skill_file_unwritable``. A walk or a file read that fails for another reason than nothing being there (no
+permission, an I/O error) answers ``skill_folder_unreadable``, and a Git read of the folder's status that fails answers
+``skill_folder_git_unreadable``.
 """
 
 from __future__ import annotations
@@ -167,9 +169,12 @@ class TeamSkillFolders:
 
     def _clone(self, source: TeamSkillSource) -> Path:
         """The source's clone in Cowork's store, where its team skills are found. A clone that is gone refuses as an
-        unavailable source, which the person fixes by reconnecting the source in Project settings."""
+        unavailable source, which the person fixes by reconnecting the source in Project settings. A source someone
+        removed since ``_folder_source`` read it refuses as no such source."""
         try:
             _, cache = self.library.cache_for(source.id)
+        except KeyError as error:
+            raise SkillFolderRefused(SkillFolderRefusal.SOURCE_NOT_FOUND) from error
         except WorkspaceError as error:
             raise SkillFolderRefused(SkillFolderRefusal.SOURCE_UNAVAILABLE) from error
         return cache
@@ -193,10 +198,10 @@ class TeamSkillFolders:
             head = checkout_head(folder=tree)
             ref = head.ref if head is not None else None
         except CheckoutUnreadable:
-            named = self._git(tree, "symbolic-ref", "--quiet", "HEAD")
+            named = self._git_read(tree, "symbolic-ref", "--quiet", "HEAD")
             # Git answers 1 for a detached HEAD; any other failure is a read it couldn't make.
             if named.returncode not in (0, 1):
-                raise WorkspaceError(_git_failure(result=named, fallback="Git could not read the folder's branch"))
+                raise _git_unreadable(result=named, fallback="Git could not read the folder's branch")
             ref = named.stdout.strip() if named.returncode == 0 else None
         return ref.removeprefix("refs/heads/") if ref else None
 
@@ -205,12 +210,12 @@ class TeamSkillFolders:
         path removed and the path added."""
         if not folders:
             return []
-        listed = self._git(
+        listed = self._git_read(
             tree, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--",
             *(f":(literal){folder}" for folder in folders),
         )
         if listed.returncode != 0:
-            raise WorkspaceError(_git_failure(result=listed, fallback="Git could not read the folder's status"))
+            raise _git_unreadable(result=listed, fallback="Git could not read the folder's status")
         # Each entry is two status letters, a space, and the path.
         return sorted({entry[3:] for entry in listed.stdout.split("\0") if entry})
 
@@ -218,27 +223,31 @@ class TeamSkillFolders:
         """Whether the source's branch in ``tree`` names another commit than the source's applied revision. A
         branch the folder doesn't hold names no commit to apply. A read Git couldn't make raises, so it never reads
         as no update."""
-        named = self._git(tree, "rev-parse", "--verify", "--quiet", f"refs/heads/{source.branch}^{{commit}}")
+        named = self._git_read(tree, "rev-parse", "--verify", "--quiet", f"refs/heads/{source.branch}^{{commit}}")
         # Git answers 1 for a branch the folder doesn't hold; any other failure is a read it couldn't make.
         if named.returncode not in (0, 1):
-            raise WorkspaceError(
-                _git_failure(result=named, fallback="Git could not read the source's branch in the folder"),
-            )
+            raise _git_unreadable(result=named, fallback="Git could not read the source's branch in the folder")
         return named.returncode == 0 and named.stdout.strip() != source.applied_revision
 
     @contextmanager
     def _pinned_listing(self, folder: _SkillFolder) -> Iterator[tuple[PinnedDir, list[ReadableFile]]]:
         """The skill folder, opened without following a link, and its editable files, listed through that opened
         folder (``readable_files_in``). Once the walk ends, the folder's path must still name the folder it opened,
-        the same device and inode, so a folder swapped during the walk refuses as a changed file."""
+        the same device and inode, so a folder swapped during the walk refuses as a changed file. A walk that fails
+        for another reason than nothing being there refuses as an unreadable folder (``_read_failure``)."""
         with self._directory(folder) as directory:
-            listed = readable_files_in(directory)
-            opened = dir_stat(directory, ".")
             try:
+                listed = readable_files_in(directory)
+                opened = dir_stat(directory, ".")
                 with self._directory(folder) as again:
                     named = dir_stat(again, ".")
             except SkillFolderRefused as error:
+                # Only the second open refuses: nothing, or a link, at the folder's path now is a swapped folder.
+                if error.refusal is not SkillFolderRefusal.FILE_NOT_LISTED:
+                    raise
                 raise SkillFolderRefused(SkillFolderRefusal.FILE_CHANGED) from error
+            except OSError as error:
+                raise _read_failure(error, nothing_there=SkillFolderRefusal.FILE_CHANGED) from error
             if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
                 raise SkillFolderRefused(SkillFolderRefusal.FILE_CHANGED)
             yield directory, listed
@@ -247,20 +256,27 @@ class TeamSkillFolders:
     def _directory(self, folder: _SkillFolder) -> Iterator[PinnedDir]:
         """The skill folder, opened without following a link at any level below the source's folder. A link or
         nothing at one of those levels refuses as a file the read doesn't list, and so does a folder on the way whose
-        name ``named_folder`` refuses, such as one with a backslash on macOS or Linux."""
+        name ``named_folder`` refuses, such as one with a backslash on macOS or Linux. Any other failed open refuses
+        as an unreadable folder."""
         with ExitStack() as stack:
             try:
                 directory = stack.enter_context(named_folder(base=folder.tree, parts=folder.parts))
             except ValueError as error:
                 raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED) from error
             except OSError as error:
-                if error.errno not in _NOTHING_THERE:
-                    raise
-                raise SkillFolderRefused(SkillFolderRefusal.FILE_NOT_LISTED) from error
+                raise _read_failure(error, nothing_there=SkillFolderRefusal.FILE_NOT_LISTED) from error
             yield directory
 
     def _git(self, tree: Path, *args: str) -> GitResult:
         return self.git.run(tree, *args, check=False, environment=dict(_READ_ENVIRONMENT), unset=REPOSITORY_VARIABLES)
+
+    def _git_read(self, tree: Path, *args: str) -> GitResult:
+        """One of the folder status's Git reads. A read Git couldn't start or finish, as when the folder went or Git
+        timed out, refuses as ``skill_folder_git_unreadable``, as a read Git answered with a failure does."""
+        try:
+            return self._git(tree, *args)
+        except WorkspaceError as error:
+            raise SkillFolderRefused(SkillFolderRefusal.FOLDER_GIT_UNREADABLE, str(error)) from error
 
     @staticmethod
     def _text(data: bytes) -> str:
@@ -297,16 +313,15 @@ def _document(
 @contextmanager
 def _opened_below(directory: PinnedDir, parts: list[str] | tuple[str, ...]) -> Iterator[PinnedDir]:
     """The folder ``parts`` below the opened ``directory``, each level opened without following a link. A level
-    that went, or turned into a link or a file, since the listing refuses as a changed file."""
+    that went, or turned into a link or a file, since the listing refuses as a changed file, and any other failed
+    open as an unreadable folder."""
     with ExitStack() as stack:
         current = directory
         for name in parts:
             try:
                 current = open_pinned_child(current, name)
             except OSError as error:
-                if error.errno not in _NOTHING_THERE:
-                    raise
-                raise SkillFolderRefused(SkillFolderRefusal.FILE_CHANGED) from error
+                raise _read_failure(error, nothing_there=SkillFolderRefusal.FILE_CHANGED) from error
             stack.callback(current.close)
         yield current
 
@@ -314,29 +329,43 @@ def _opened_below(directory: PinnedDir, parts: list[str] | tuple[str, ...]) -> I
 def _read_listed_file(directory: PinnedDir, parts: tuple[str, ...]) -> bytes | None:
     """The bytes of the regular file at ``parts`` below the opened ``directory``, through no link, up to
     ``MAX_DOCUMENT_BYTES``; None when nothing, a link, anything but a regular file or a file past the cap is
-    there. Any other failed read raises."""
+    there. Any other failed open or read refuses as an unreadable folder."""
     *below, name = parts
     try:
         with _opened_below(directory, below) as parent:
             fd = dir_open(parent, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-    except SkillFolderRefused:
+    except SkillFolderRefused as error:
+        if error.refusal is not SkillFolderRefusal.FILE_CHANGED:
+            raise
         return None
     except OSError as error:
         if error.errno in _NOTHING_THERE:
             return None
-        raise
+        raise SkillFolderRefused(SkillFolderRefusal.FOLDER_UNREADABLE) from error
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DOCUMENT_BYTES:
             return None
         return b"".join(read_bounded(fd, info.st_size))
+    except OSError as error:
+        raise SkillFolderRefused(SkillFolderRefusal.FOLDER_UNREADABLE) from error
     finally:
         os.close(fd)
 
 
-def _git_failure(*, result: GitResult, fallback: str) -> str:
-    """What a failed Git read printed, or ``fallback`` when it printed nothing."""
-    return (result.stderr or fallback).strip()[:4_000]
+def _git_unreadable(*, result: GitResult, fallback: str) -> SkillFolderRefused:
+    """The refusal of a folder status's Git read that failed, with what Git printed, or ``fallback`` when it printed
+    nothing."""
+    return SkillFolderRefused(SkillFolderRefusal.FOLDER_GIT_UNREADABLE, (result.stderr or fallback).strip()[:4_000])
+
+
+def _read_failure(error: OSError, *, nothing_there: SkillFolderRefusal) -> SkillFolderRefused:
+    """The refusal of a folder walk or a file read that failed with ``error``: ``nothing_there`` when nothing, a file
+    or a refused link is at the path (``_NOTHING_THERE``), and ``skill_folder_unreadable`` for any other failure,
+    such as no permission or an I/O error."""
+    return SkillFolderRefused(
+        nothing_there if error.errno in _NOTHING_THERE else SkillFolderRefusal.FOLDER_UNREADABLE,
+    )
 
 
 def _file_mode(directory: PinnedDir, name: str) -> int | None:

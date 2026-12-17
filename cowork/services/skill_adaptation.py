@@ -204,6 +204,13 @@ def team_name_unusable(name: str) -> str:
     )
 
 
+def team_file_unusable(path: str) -> str:
+    return (
+        f"The team's skill holds the file '{path}', whose name Cowork can't copy. Rename the file in the team's "
+        "source to copy the skill."
+    )
+
+
 def team_skill_gone(slug: str) -> str:
     return f"The team's skill source no longer holds '{slug}'."
 
@@ -255,7 +262,8 @@ class TeamSkillNotFound(SkillNotFoundError):
 
 
 class TeamSkillInvalid(ValueError):
-    """The team's SKILL.md isn't text Cowork can read, or has no frontmatter (AdaptRefusal.TEAM_SKILL_INVALID)."""
+    """The team's SKILL.md isn't text Cowork can read, or has no frontmatter, or a full copy meets a file in the
+    team's folder whose name the store's no-follow write refuses (AdaptRefusal.TEAM_SKILL_INVALID)."""
 
 
 class TeamSkillTooLarge(ValueError):
@@ -638,8 +646,10 @@ def _team_files(*, cache: Path, item_path: PurePosixPath, document_size: int) ->
     every file the Factory bundle's own copy of a team's skill takes (skill_layers.skill_folder_files), binary ones
     included, each with its executable bit, opened through no link below the clone. The store's own sidecar
     (BUILTIN_RUNTIME_SIDECAR) stays out, as the bundle leaves it out of the person's skills. Raises
-    TeamSkillTooLarge past a skill's limits, TeamSkillNotFound when the folder is gone or a link, and
-    TeamSkillUnavailable for any other failed read."""
+    TeamSkillTooLarge past a skill's limits, TeamSkillNotFound when the folder is gone or a link,
+    TeamSkillUnavailable for any other failed read, and TeamSkillInvalid, naming the file, for a file whose path the
+    store's no-follow write refuses (valid_parts), such as one with a backslash on macOS or Linux, so a copy never
+    leaves out a file silently."""
     try:
         with named_folder(base=cache, parts=item_path.parent.parts) as folder:
             files = skill_folder_files(folder, document=False, size=document_size)
@@ -649,6 +659,9 @@ def _team_files(*, cache: Path, item_path: PurePosixPath, document_size: int) ->
         if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
             raise TeamSkillNotFound(TEAM_SKILL_NOT_FOUND) from exc
         raise TeamSkillUnavailable(TEAM_SKILL_UNREADABLE) from exc
+    for file in files:
+        if not valid_parts(parts=PurePosixPath(file.relative).parts):
+            raise TeamSkillInvalid(team_file_unusable(file.relative))
     return [file for file in files if file.relative != BUILTIN_RUNTIME_SIDECAR]
 
 
@@ -658,7 +671,7 @@ def _read_team_skill(*, library: SkillLibraryService, item_id: str, with_files: 
     the folder's other files too (_team_files). Raises TeamSkillNotFound for an item that isn't a team skill in the
     library, AdaptationConflict with TEAM_SKILL_UNAVAILABLE when its clone is gone, TeamSkillUnavailable while the
     clone isn't at the applied revision or the catalog can't be read, and TeamSkillInvalid for a SKILL.md that
-    isn't text the library shows or has no frontmatter."""
+    isn't text the library shows or has no frontmatter, or, with ``with_files``, a file a full copy can't take."""
     source_id = item_id.partition(":")[0]
     item_path = _team_item_path(item_id)
     # The Code store is read only for a ``personal:`` item, which the check above refuses.
@@ -736,7 +749,9 @@ def _write_team_files(*, folders: SkillStoreFolders, slug: str, files: list[Fold
     for file in files:
         parts = PurePosixPath(file.relative).parts
         if not parts or not all(is_child_name(part) for part in parts):
-            continue  # the folder read names no such path; nothing outside the folder is written
+            # _team_files refuses such a path before anything is written, so this never skips a file silently, and
+            # nothing outside the folder is written. The caller takes the copy back.
+            raise ValueError(f"A full copy can't write the file {file.relative!r}")
         *parents, name = parts
         with opened_subdir_nofollow(folders.root, _folder_name(slug), *parents, create=True) as folder:
             dir_atomic_write(

@@ -259,9 +259,10 @@ def list_github_repositories(
 
 def _http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, SkillFolderRefused):
+        # A Git read's refusal carries what Git printed, which is redacted as a WorkspaceError's message is.
         return HTTPException(
             status_code=exc.status,
-            detail=str(exc),
+            detail=redact_text(str(exc))[:4_000],
             headers={"X-MindsHub-Error-Code": exc.refusal.value},
         )
     if isinstance(exc, UnconfirmedCancellation):

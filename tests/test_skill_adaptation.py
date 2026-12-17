@@ -27,7 +27,7 @@ from cowork.coding.contracts import ResolvedSkill
 from cowork.coding.git_transport import is_local_git_source
 from cowork.coding.project_models import CodeProject
 from cowork.coding.project_store import CodeProjectStore
-from cowork.coding.skill_layers import REPLACED_TEAM
+from cowork.coding.skill_layers import REPLACED_TEAM, FolderFile
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import ProjectSkillSource
 from cowork.coding.skill_runtime import SkillRuntimeResolver
@@ -1957,6 +1957,47 @@ def test_a_folder_read_that_fails_during_a_full_copy_writes_nothing(api, package
 
     assert (refused.status_code, refused.headers[CODE]) == answer
     assert not (service.root / LINT).exists()
+
+
+#: A file name macOS and Linux allow and the store's no-follow write (valid_parts) refuses.
+UNTAKEABLE_FILE = "notes\\odd.md"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no file name with a backslash")
+@pytest.mark.parametrize("name", ["runner", SLUG])
+def test_a_full_copy_that_meets_a_file_it_cant_take_refuses_the_whole_copy(api, package, team, name):
+    """The copy never leaves the file out silently: it refuses, naming the file, and the store keeps what it held,
+    the built-in for a Factory name and nothing for any other name."""
+    folder = team.repo / "skills" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    if not (folder / "SKILL.md").exists():
+        (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: The team's {name}.\n---\nRun it.\n", encoding="utf-8")
+    (folder / UNTAKEABLE_FILE).write_text("Odd.\n", encoding="utf-8")
+    git(team.repo, "add", ".")
+    git(team.repo, "commit", "-m", f"{name}: an odd file")
+    team.library.refresh(team.source_id)
+    team.library.apply_update(team.source_id)
+    service = seeded()
+    before = tree(service.root)
+
+    answer = adapt_team(api, name, item=team.item(name), form="copy", body="Mine.")
+
+    assert (answer.status_code, answer.headers[CODE]) == (422, "team_skill_invalid"), answer.text
+    assert UNTAKEABLE_FILE in answer.json()["detail"]
+    assert tree(service.root) == before
+
+
+def test_a_copys_write_refuses_a_path_rather_than_skip_it(package):
+    """The write's own check, behind the read's (_team_files), raises for a path it can't write below the folder, so
+    adapt_team_skill takes the copy back rather than keep a copy short of a file."""
+    service = seeded()
+
+    with pytest.raises(ValueError, match="odd.md"):
+        skill_adaptation._write_team_files(
+            folders=_folders(service), slug=SLUG, files=[FolderFile(relative=UNTAKEABLE_FILE, content=b"Odd.\n")],
+        )
+
+    assert not [path for path in (service.root / SLUG).rglob("*") if "odd" in path.name]
 
 
 # ── Code mode's Skills Library ───────────────────────────────────────────────

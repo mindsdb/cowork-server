@@ -33,7 +33,7 @@ When the folder has another branch checked out than the source's branch, an edit
 | `uncommitted_count` | How many such paths there are, before the cap. |
 | `unapplied_commit` | Whether the source's branch in the folder names another commit than the source's applied revision. A branch the folder no longer holds names none. |
 
-The team skill folders are the folders of the source's skills at its applied revision. The server reads the branch from the folder's Git files, and asks Git only when those files name no branch, as in a repository that keeps its refs in the reftable format. Git runs with `GIT_OPTIONAL_LOCKS=0`, so `git status` never rewrites the folder's index. Git never fetches, writes or runs a hook there, and the variables that point Git at another repository, such as `GIT_DIR`, are dropped. When Git can't make one of these reads, the status answers 409 with Git's message rather than a clean folder.
+The team skill folders are the folders of the source's skills at its applied revision. The server reads the branch from the folder's Git files, and asks Git only when those files name no branch, as in a repository that keeps its refs in the reftable format. Git runs with `GIT_OPTIONAL_LOCKS=0`, so `git status` never rewrites the folder's index. Git never fetches, writes or runs a hook there, and the variables that point Git at another repository, such as `GIT_DIR`, are dropped. When Git can't make one of these reads, the status answers 503 `skill_folder_git_unreadable` with Git's message rather than a clean folder.
 
 ### Read and write a team skill's files
 
@@ -70,11 +70,13 @@ Each refusal answers its code in the `X-MindsHub-Error-Code` header and a senten
 
 | Code | Status | When |
 |---|---|---|
-| `skill_source_not_found` | 404 | No source has that id. |
+| `skill_source_not_found` | 404 | No source has that id, as when someone removed the source while the server read it. |
 | `skill_source_unavailable` | 409 | The source's clone in Cowork's store is gone, so Cowork can't find the source's team skills. Reconnecting the source in Project settings fixes it. |
 | `skill_item_not_found` | 404 | No library item has that id, or the item isn't a team skill. |
 | `skill_source_not_folder` | 409 | The source is a Git URL source. |
 | `skill_folder_unavailable` | 409 | The folder is gone, holds no `.git` of its own, or its history lacks the source's applied revision, as when someone replaced it with another repository. |
+| `skill_folder_unreadable` | 409 | A read of the skill folder, a folder below it or one of its files failed for another reason than nothing being there, such as no permission or an I/O error. The person checks that they can open the folder, then reopens the editor. |
+| `skill_folder_git_unreadable` | 503 | Git couldn't make one of the folder status's reads: the checked-out branch, the uncommitted changes, or the source's branch. `detail` holds Git's message, and a later try can succeed. |
 | `skill_file_not_listed` | 404 | The path isn't one of the read's files: it leaves the skill folder, is absolute, has a dot segment such as `.git`, or passes through a link. A skill whose path holds a folder name the no-follow walk refuses (`actionable` is `false`) answers it too. |
 | `skill_file_changed` | 409 | The file on disk no longer holds the bytes `base_sha256` names, the file went or was replaced by a link since the listing, or the skill folder was swapped during the listing. The file stays as it is. |
 | `skill_file_invalid` | 422 | The content isn't UTF-8, holds a NUL, or passes 512,000 bytes. |
@@ -98,7 +100,7 @@ A full copy takes every file the Factory bundle's own copy of a team's skill tak
 - a subfolder that holds a Factory `SKILL.md`;
 - `stats.json`, which Cowork's Skills store keeps beside each skill for its own counts.
 
-The server opens the team skill's folder without following a link and reads each file through it. Before Adapt writes the copy's files, it removes every entry of the store's folder except its `SKILL.md` and `stats.json`, so a copy over a Factory built-in keeps none of the built-in's other files and the folder holds exactly the copy. A team skill past 8 MB, counting its `SKILL.md`, or with more than 256 files beside its `SKILL.md`, refuses with `team_skill_too_large`, and nothing is written.
+The server opens the team skill's folder without following a link and reads each file through it. Before Adapt writes the copy's files, it removes every entry of the store's folder except its `SKILL.md` and `stats.json`, so a copy over a Factory built-in keeps none of the built-in's other files and the folder holds exactly the copy. A team skill past 8 MB, counting its `SKILL.md`, or with more than 256 files beside its `SKILL.md`, refuses with `team_skill_too_large`, and nothing is written. A copy never leaves out a file it can't take: a file whose name the store's no-follow write refuses, such as one with a backslash on macOS or Linux, refuses the whole copy with `team_skill_invalid`, which names the file, and nothing is written.
 
 ### Refusals
 
@@ -111,7 +113,7 @@ Each refusal of a team skill's copy answers its code in the `X-MindsHub-Error-Co
 | `team_name_unusable` | 422 | The team skill's name is one no skill in Skills may take, such as one with `_` or capitals. |
 | `team_skill_not_found` | 404 | No team skill in the Skills Library has that item id, the skill sits at the repository's top level, or its path holds a folder name the no-follow walk refuses (`actionable` is `false` for both). Keep mine and Review the update answer 409 when the source no longer holds the skill. |
 | `team_skill_unavailable` | 409, 503 | 409 when the source's clone is gone. 503 while the clone is at another revision than the applied one, or when the source catalog or the skill's folder can't be read. A later try can succeed. |
-| `team_skill_invalid` | 422 | The team's `SKILL.md` isn't text Cowork can read, or has no frontmatter. |
+| `team_skill_invalid` | 422 | The team's `SKILL.md` isn't text Cowork can read, or has no frontmatter. A full copy also answers it when the team skill's folder holds a file whose name the store's no-follow write refuses, such as one with a backslash on macOS or Linux, and `detail` names that file. |
 | `team_skill_too_large` | 422 | The team skill's folder is past 8 MB or 256 files beside its `SKILL.md`. |
 | `skill_name_taken` | 409 | Skills already holds a skill under the name: the person's own, their version of the Factory built-in, or one someone shares with them. |
 
