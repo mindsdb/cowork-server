@@ -47,6 +47,11 @@ def deployment(request, monkeypatch):
     get_app_settings.cache_clear()
     session = get_open_session()
     service = SettingService(session)
+    # A stored minds_url opts in too; another module's test can leave one in the shared store.
+    try:
+        service.delete_setting("minds_url")
+    except ValueError:
+        pass
     service.upsert_setting("minds_api_key", "mdb_test_key")
     service.upsert_setting("planning_provider", "minds_cloud")
     try:
