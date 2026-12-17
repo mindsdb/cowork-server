@@ -6,6 +6,7 @@ import asyncio
 import errno
 import logging
 import os
+import sys
 import threading
 from collections import defaultdict, deque
 from collections.abc import Generator, Iterable, Iterator
@@ -17,7 +18,8 @@ from typing import NamedTuple
 from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
 from sqlmodel import select
-from watchfiles import Change, watch
+from watchfiles import Change
+from watchfiles import watch as watch_in_process
 
 from cowork.common.paths import PinnedDir, dir_scandir
 from cowork.factory.contract import LIBRARY_WATCH_ENTRY_LIMIT
@@ -35,6 +37,7 @@ from cowork.factory.library import (
     warn_unplaced,
 )
 from cowork.factory.library_contracts import path_key
+from cowork.factory.library_watch_runner import ChildWatch, watch_in_child
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.watch_inventory import FileStamp, child_stamp, directory_count, directory_stamp
@@ -43,7 +46,15 @@ from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
 _ChangeSet = set[tuple[Change, str]]
-_Subscription = Generator[_ChangeSet, None, None]
+_Subscription = Generator[_ChangeSet, None, None] | ChildWatch
+#: macOS starts its event stream again for each path a watch names, and each
+#: start can take seconds, so there the watch names each Library folder and
+#: each memory tier once, with everything below it (``_watch_paths``), and a
+#: helper process opens it (``library_watch_runner``). Linux and Windows add a
+#: watched folder without starting anything again, so each page folder keeps
+#: its own watch, opened in this process.
+_MACOS = sys.platform == "darwin"
+watch = watch_in_child if _MACOS else watch_in_process
 # Bound metadata work between turns of the native stream, even at the page limit.
 _AUDIT_FILES_PER_SECOND = 32
 _AUDIT_ROOTS_PER_SECOND = 8
@@ -170,6 +181,14 @@ class LibraryWatcher:
         self.stopped_pages: frozenset[str] = frozenset()
         self.entries: dict[Path, set[str]] = {}
         self.roots: frozenset[Path] = frozenset()
+        #: The paths the open subscription names (``_watch_paths``).
+        self.watched: tuple[Path, ...] = ()
+        #: The store's Library folder at the last discovery.
+        self.store: Path | None = None
+        #: The helper watches this run opened that may still run, which
+        #: ``stop`` ends.
+        self.helpers: set[ChildWatch] = set()
+        self._helpers_lock = threading.Lock()
         #: The watched folders by ``_path_key`` of each path the system may
         #: report them under: their stored spelling and their real path. Two
         #: stored spellings of one folder are two watched folders. Folders
@@ -256,6 +275,7 @@ class LibraryWatcher:
         if targets.unplaced and targets.unplaced != self.unplaced:
             warn_unplaced(event="factory_library_watch_unplaced", count=targets.unplaced)
         self.unplaced = targets.unplaced
+        self.store = targets.roots.store
         pages = {path: target.page_id for path, target in targets.pages.items()}
         slots = memory_watch_targets(db_uri=self.db_uri)
         with read_transaction(db_uri=self.db_uri) as db:
@@ -537,6 +557,46 @@ class LibraryWatcher:
         self._stop_large_folders()
         self._process(changes=changed)
 
+    def _watch_paths(self, *, roots: frozenset[Path]) -> tuple[Path, ...]:
+        """The paths the native watch names for ``roots``. On macOS, the
+        Library folder each page folder is in, the store's or a project's
+        own, and each memory tier, less any of them inside another: the
+        watch there covers what is below each path, and ``_process`` drops
+        by its path every event outside ``roots``. Elsewhere, ``roots``."""
+        if not _MACOS:
+            return tuple(sorted(roots))
+        tops: set[Path] = set()
+        for folder in roots:
+            watched = self.folders.get(folder)
+            if watched is None:
+                tops.add(folder)
+            else:
+                tops.add(watched.folder.picked_folder() or self.store or folder)
+        return tuple(sorted(top for top in tops if tops.isdisjoint(top.parents)))
+
+    def _open(self, *, paths: tuple[Path, ...]) -> _Subscription:
+        new = watch(*paths, recursive=_MACOS, watch_filter=None, force_polling=False,
+                    debounce=180, step=40, rust_timeout=200, yield_on_timeout=True,
+                    raise_interrupt=False, ignore_permission_denied=True)
+        if isinstance(new, ChildWatch):
+            with self._helpers_lock:
+                self.helpers = {helper for helper in self.helpers if not helper.ended} | {new}
+            if self.done.is_set():
+                # ``stop`` may have run before this helper was registered.
+                new.close()
+        return new
+
+    def stop(self) -> None:
+        """End the run. A helper's watch ends here, so a worker that waits
+        for the helper's next line returns at once. A watch in this process
+        yields within its timeout on its own."""
+        self.done.set()
+        self.refresh.set()
+        with self._helpers_lock:
+            helpers = set(self.helpers)
+        for helper in helpers:
+            helper.close()
+
     def _configure(self) -> None:
         from cowork.factory.library_folder import _one_folder
 
@@ -548,15 +608,16 @@ class LibraryWatcher:
                 # tier still fails the pinned read and keeps its existing decision.
                 self._reconcile(path=path, stamp=None)
         roots = frozenset(page_folders | tiers)
+        watched = self._watch_paths(roots=roots)
         replaced, self.replaced_roots = self.replaced_roots, set()
         initial: _ChangeSet = set()
-        if roots != self.roots or replaced & roots or (roots and self.subscription is None):
+        # A page folder that joins or leaves under a path the subscription
+        # already names needs no new subscription.
+        if watched != self.watched or replaced & roots or (roots and self.subscription is None):
             new = None
             try:
                 if roots:
-                    new = watch(*sorted(roots), recursive=False, watch_filter=None, force_polling=False,
-                                debounce=180, step=40, rust_timeout=200, yield_on_timeout=True,
-                                raise_interrupt=False, ignore_permission_denied=True)
+                    new = self._open(paths=watched)
                     try:
                         initial = next(new)  # Establish the replacement before releasing the previous watches.
                     except FileNotFoundError:
@@ -578,6 +639,7 @@ class LibraryWatcher:
                     self._process(changes=next(self.subscription), overlap=True)
                     self.subscription.close()
                 self.subscription = new
+                self.watched = watched
             except BaseException:
                 if new is not None:
                     new.close()
@@ -664,7 +726,9 @@ class LibraryWatcher:
                             if found:
                                 self.refresh.set()
                     except (OSError, OperationalError, RuntimeError, StopIteration) as error:
-                        logger.warning("Could not watch Factory folders", extra={"error_class": type(error).__name__})
+                        # ``stop`` ends a helper's watch, which the wait for its next line reports as a failure.
+                        if not self.done.is_set():
+                            logger.warning("Could not watch Factory folders", extra={"error_class": type(error).__name__})
                         if self.subscription is not None:
                             self.subscription.close()
                             self.subscription = None
@@ -685,8 +749,7 @@ async def watch_library(*, db_uri: str) -> None:
     try:
         await asyncio.shield(worker)
     finally:
-        watcher.done.set()
-        watcher.refresh.set()
+        watcher.stop()
         try:
             await worker
         finally:

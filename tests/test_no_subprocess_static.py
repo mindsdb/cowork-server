@@ -326,6 +326,20 @@ ALLOWLIST = (
         "an agent's file",
     ),
     (
+        "factory/library_watch_runner.py",
+        "<module>",
+        "subprocess",
+        "import backing the Library watcher's helper process below",
+    ),
+    (
+        "factory/library_watch_runner.py",
+        "ChildWatch.__init__",
+        "subprocess.Popen",
+        "the Library watcher's helper on a desktop's Factory sidecar, refused before spawn by _org_mode(): a fixed "
+        "command that runs cowork's own cowork.factory.library_watch_child module, never a name or path from "
+        "input or an agent's file; the watched paths reach it as data on its standard input",
+    ),
+    (
         "common/chat_session.py",
         "build_chat_session",
         "ChatSession",

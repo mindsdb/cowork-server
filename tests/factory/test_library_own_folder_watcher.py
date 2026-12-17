@@ -1,8 +1,12 @@
 """Watch each folder that holds a page in a project's own Library folder."""
 
+import asyncio
 import json
 import logging
 import os
+import sys
+import threading
+import time
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,12 +16,13 @@ import pytest
 
 from cowork.common.structured_logging import make_formatter
 from cowork.factory import library, library_actions, library_watcher
+from cowork.factory import library_watch_runner
 from cowork.factory.library_action_contracts import LibraryActionPage, LibraryActionRequest
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
 from cowork.factory.write_path import write_transaction
 from tests.factory.test_library_own_folder_files import _edit, _listed, _own_folder, _versions
-from tests.factory.test_library_project_folder import LISTED, OWNER, _row, _store_page
-from tests.factory.test_library_watcher import _configured, _running, _until
+from tests.factory.test_library_project_folder import LISTED, OWNER, _put, _row, _store_page
+from tests.factory.test_library_watcher import _configured, _page, _running, _until
 
 Change = library_watcher.Change
 
@@ -506,3 +511,270 @@ def test_a_missing_own_folder_is_checked_once_and_its_page_folders_wait_for_it(
     folder.rmdir()
     away.rename(folder)
     assert watcher._missing_page_folder_found()
+
+
+def _recorded(*, monkeypatch):
+    """Stand in for the native watch, and record the paths each subscription names and whether it takes
+    what is below them."""
+    opened = []
+
+    def subscription(*paths, recursive, **_):
+        opened.append((paths, recursive))
+        while True:
+            yield set()
+
+    monkeypatch.setattr(library_watcher, "watch", subscription)
+    return opened
+
+
+@pytest.mark.parametrize("macos", [True, False])
+def test_macos_names_each_library_folder_once_and_other_systems_each_page_folder(
+    watched_home, factory_work_item_project, tmp_path, monkeypatch, macos,
+):
+    """macOS starts its event stream again for each path a watch names, so
+    there the watch names the project's own Library folder, the store's and
+    the memory tier once each, with what is below them. Linux and Windows
+    keep one watch for each folder that holds a page, without recursion."""
+    home = watched_home
+    folder = _own_folder(db_uri=home.db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    for path in ("top.md", LISTED, "notes/2026/12/deep.md"):
+        _listed(db_uri=home.db_uri, project_id=factory_work_item_project, folder=folder, path=path, body=b"listed")
+    _, stored = _page(home=home)
+    tier = home.home / "memory"
+    monkeypatch.setattr(library_watcher, "_MACOS", macos)
+    opened = _recorded(monkeypatch=monkeypatch)
+
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    watcher._configure()
+
+    own = {folder, (folder / LISTED).parent, folder / "notes" / "2026" / "12"}
+    assert own | {stored.parent, tier} <= watcher.roots
+    if macos:
+        assert opened == [(tuple(sorted({folder, home.home / "library", tier})), True)]
+    else:
+        assert opened == [(tuple(sorted(watcher.roots)), False)]
+    assert watcher.watched == opened[0][0]
+
+
+@pytest.mark.parametrize("macos", [True, False])
+def test_on_macos_a_watched_path_inside_another_is_left_out(watched_home, tmp_path, monkeypatch, macos):
+    """A memory tier inside a project's own Library folder, and a project's
+    own Library folder inside another's, are already covered there."""
+    outer = library._own_folder(folder=tmp_path / "notes")
+    inner = library._own_folder(folder=tmp_path / "notes" / "team")
+    tier = tmp_path / "notes" / "work" / ".anton" / "memory"
+    watcher = library_watcher.LibraryWatcher(db_uri=watched_home.db_uri)
+    watcher.folders = {
+        tmp_path / "notes" / "a": library.WatchedFolder(project_id="p1", folder=outer.below("a"), relative="a"),
+        tmp_path / "notes" / "team" / "b": library.WatchedFolder(project_id="p2", folder=inner.below("b"), relative="b"),
+    }
+    roots = frozenset({*watcher.folders, tier})
+    monkeypatch.setattr(library_watcher, "_MACOS", macos)
+
+    assert watcher._watch_paths(roots=roots) == ((tmp_path / "notes",) if macos else tuple(sorted(roots)))
+
+
+@pytest.mark.parametrize(("macos", "subscriptions"), [(True, 1), (False, 2)])
+def test_a_new_page_folder_in_a_watched_library_folder_opens_a_new_subscription_only_off_macos(
+    watched_home, factory_work_item_project, tmp_path, monkeypatch, macos, subscriptions,
+):
+    """On macOS the open subscription already covers a folder that gets its
+    first page, so nothing opens again. The folder is listed, its page is
+    checked, and an event for the page is acted on, as on the other systems."""
+    home = watched_home
+    folder = _own_folder(db_uri=home.db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    _listed(db_uri=home.db_uri, project_id=factory_work_item_project, folder=folder, path="top.md", body=b"top")
+    monkeypatch.setattr(library_watcher, "_MACOS", macos)
+    opened = _recorded(monkeypatch=monkeypatch)
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    watcher._configure()
+    assert len(opened) == 1
+
+    page_id, file = _listed(
+        db_uri=home.db_uri, project_id=factory_work_item_project, folder=folder, path="notes/2026/new.md", body=b"new",
+    )
+    watcher._configure()
+
+    assert len(opened) == subscriptions
+    assert file.parent in watcher.roots and watcher.entries[file.parent] == {"new.md"}
+    assert file in watcher.file_stamps
+    _edit(file=file, body=b"new, and edited outside")
+    watcher._process(changes={(Change.modified, str(file))})
+    assert _versions(home=home, page_id=page_id) == [(1, "external"), (2, "external")]
+
+
+def test_on_macos_a_page_folder_gone_after_the_discovery_is_checked_until_it_returns(watched_home, monkeypatch):
+    """A git switch can take a page folder away after the discovery finds
+    it. Its Library folder is already watched, so no subscription opens and
+    every other watch stays. The folder reads as unavailable until the
+    audit finds it back, and its page is checked then."""
+    home = watched_home
+    _, path = _page(home=home)
+    monkeypatch.setattr(library_watcher, "_MACOS", True)
+    opened = _recorded(monkeypatch=monkeypatch)
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    watcher._configure()
+    gone, gone_path = _page(home=home, kind="plan")
+    away = home.home / "plan-away"
+    discover = watcher._discover
+    checked = []
+    check = library_watcher.check_page_file
+
+    def observed_check(*, db_uri, page_id, notify):
+        checked.append(page_id)
+        return check(db_uri=db_uri, page_id=page_id, notify=notify)
+
+    def discover_then_switch():
+        found = discover()
+        gone_path.parent.rename(away)
+        return found
+
+    monkeypatch.setattr(library_watcher, "check_page_file", observed_check)
+    monkeypatch.setattr(watcher, "_discover", discover_then_switch)
+    watcher._configure()
+
+    assert len(opened) == 1
+    assert {path.parent, home.home / "memory", gone_path.parent} <= watcher.roots
+    assert path.parent in watcher.entries and watcher.unavailable_roots == {gone_path.parent}
+    assert gone not in checked
+    monkeypatch.setattr(watcher, "_discover", discover)
+    away.rename(gone_path.parent)
+    watcher._audit(now=1)
+    assert watcher.replaced_roots == {gone_path.parent} and watcher.refresh.is_set()
+    watcher._configure()
+    assert gone_path.parent not in watcher.unavailable_roots and gone_path.parent in watcher.entries
+    assert gone in checked
+
+
+def test_events_below_a_library_folder_but_outside_its_page_folders_cost_no_read(
+    watched_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """A watch that takes everything below a Library folder also reports a
+    checkout copied anywhere in it. Each such event is dropped by its path:
+    no page is checked, no file or folder is looked at, no count moves and
+    the watch isn't configured again. An unregistered file directly in a
+    page folder still counts as one of its entries."""
+    home = watched_home
+    folder = _own_folder(db_uri=home.db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    _, file = _listed(
+        db_uri=home.db_uri, project_id=factory_work_item_project, folder=folder, path="notes/page.md", body=b"page",
+    )
+    watcher = _configured(home=home, monkeypatch=monkeypatch)
+    watcher.refresh.clear()
+    entries = {root: set(names) for root, names in watcher.entries.items()}
+    looked = []
+    monkeypatch.setattr(library_watcher, "check_page_file", lambda **_: pytest.fail("checked a page"))
+    monkeypatch.setattr(library_watcher, "child_stamp", lambda **kwargs: looked.append(kwargs["name"]))
+    copied = [
+        folder / "checkout" / "README.md",
+        folder / "checkout" / "src" / "page.md",
+        folder / "notes" / "node_modules" / "package" / "index.js",
+        folder / "notes" / "copied" / "page.md",
+        folder / ".git" / "index.lock",
+    ]
+
+    watcher._process(changes={(change, str(path)) for path in copied for change in (Change.added, Change.modified)})
+
+    assert looked == [] and watcher.entries == entries and not watcher.refresh.is_set()
+    watcher._process(changes={(Change.added, str(folder / "notes" / "copied"))})
+    assert watcher.entries[file.parent] == {"page.md", "copied"} and looked == []
+
+
+def _never_answers(*, monkeypatch):
+    """Open each watch in a helper process that never writes a line, as one
+    that is still waiting for the system to start its watch."""
+    command = library_watch_runner.ChildCommand(
+        argv=[sys.executable, "-I", "-c", "import time; time.sleep(120)"], environment={},
+    )
+    monkeypatch.setattr(library_watch_runner, "child_command", lambda: command)
+    monkeypatch.setattr(library_watcher, "watch", library_watch_runner.watch_in_child)
+
+
+def test_stop_ends_a_worker_that_waits_for_its_helper(watched_home, monkeypatch, caplog):
+    """The sidecar's shutdown never waits for a helper that is still opening
+    its watch, and the watch it ends is logged as no failure."""
+    home = watched_home
+    caplog.set_level(logging.WARNING, logger=library_watcher.__name__)
+    _page(home=home)
+    _never_answers(monkeypatch=monkeypatch)
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    worker = threading.Thread(target=watcher.run)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 20
+        while not watcher.helpers and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(watcher.helpers) == 1 and worker.is_alive()
+    finally:
+        watcher.stop()
+        worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    assert all(helper.ended for helper in watcher.helpers)
+    assert [record.getMessage() for record in caplog.records] == []
+
+
+def test_a_helper_opened_after_the_stop_ends_at_once(watched_home, monkeypatch):
+    """The stop can come between the worker's last look at it and the
+    helper's start. That helper is ended where it starts, so the worker
+    doesn't wait for it."""
+    home = watched_home
+    _page(home=home)
+    _never_answers(monkeypatch=monkeypatch)
+    watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
+    watcher.stop()
+
+    with pytest.raises(RuntimeError):
+        watcher._configure()
+
+    assert len(watcher.helpers) == 1 and all(helper.ended for helper in watcher.helpers)
+    assert watcher.subscription is None
+
+
+#: A notes folder's shape: 1,500 folders that hold a page, three levels down.
+PAGE_FOLDERS = 1_500
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS starts its event stream again for each watched path")
+@pytest.mark.asyncio
+async def test_a_large_library_folders_watch_opens_without_holding_the_event_loop(
+    watched_home, factory_work_item_project, tmp_path,
+):
+    """With one watch for each of 1,500 page folders, opened in the sidecar's
+    own interpreter, the event loop waited for minutes and answered no
+    request. The watch now opens in seconds, and the loop never waits a
+    second for it."""
+    home = watched_home
+    folder = _own_folder(db_uri=home.db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    paths = [f"a{index % 20:02d}/b{index % 350:03d}/c{index:05d}/page.md" for index in range(PAGE_FOLDERS)]
+    for path in paths:
+        _put(folder=folder, path=path, body=b"# page\n")
+    with write_transaction(db_uri=home.db_uri) as session:
+        for path in paths:
+            library.list_folder_file_in_transaction(
+                session=session, owner_user_id=OWNER, project_id=factory_work_item_project, path=path, kind="source",
+                title="Listed", body=b"# page\n", changed_at=datetime(2026, 12, 4, 9, 30, tzinfo=UTC),
+                at=datetime.now(UTC),
+            )
+    longest = 0.0
+
+    async def beat():
+        nonlocal longest
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            longest = max(longest, now - last)
+            last = now
+
+    heartbeat = asyncio.create_task(beat())
+    started = time.monotonic()
+    try:
+        async with _running(home=home) as watcher:
+            await _until(lambda: len(watcher.entries) >= PAGE_FOLDERS, timeout=60)
+            opened = time.monotonic() - started
+    finally:
+        heartbeat.cancel()
+
+    assert longest < 1.0, f"the event loop waited {longest:.1f} s"
+    assert opened < 60, f"the watch took {opened:.1f} s to open"
