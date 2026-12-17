@@ -65,12 +65,15 @@ async def external_card(scope, call):
     pytest.fail(f"tool returned before the approval opened: {await call}")
 
 
-@pytest.mark.parametrize("decision", ["allow_once", "deny"])
-async def test_create_follows_local_signoff_and_precedes_build(caller, api, factory_work_item_project, linear_project, decision):
+@pytest.mark.parametrize(("decision", "edit"), [("allow_once", False), ("allow_once", True), ("deny", False)])
+async def test_create_follows_local_signoff_and_precedes_build(
+    caller, api, factory_work_item_project, linear_project, decision, edit,
+):
     item, scope, _, token, client = running(caller, factory_work_item_project, harness="claude_code")
     client.headers["X-Cowork-MCP-Client"] = BRIDGE
-    draft = "Repair the sync worker. Preserve the cursor across retry."
-    call = {"parent": None, "part_label": None, "title": "Repair the worker", "description": draft}
+    draft = ('Request: "Add search to `notes.py`." Open `src/notes.py` and run `python3 notes.py search room`.\n\n'
+             '[Source](https://example.org/repository)')
+    call = {"parent": None, "part_label": None, "title": "Add search", "description": draft}
     async with api as web:
         assert await mcp.library_call(client, token, "linear_issue_create", **call) == "not_allowed"
         await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
@@ -90,7 +93,11 @@ async def test_create_follows_local_signoff_and_precedes_build(caller, api, fact
         assert external.linear_write["description"] == draft and linear_project.posts == []
         body = {"decision": decision}
         if decision == "allow_once":
-            body.update(title="Retry the sync worker", description="The edited outgoing issue.")
+            title = "Search by word" if edit else external.linear_write["title"]
+            description = external.linear_write["description"]
+            if edit:
+                description += "\n\nAlso cover `test_notes.py`."
+            body.update(title=title, description=description)
         posted = await web.post(f"/api/v1/factory/asks/{external.ask_id}/answer", headers=start_box.START, json=body)
         assert posted.status_code == 200, posted.text
         result = await asyncio.wait_for(tool, timeout=10)
@@ -101,8 +108,8 @@ async def test_create_follows_local_signoff_and_precedes_build(caller, api, fact
         assert record["sources"] == [] and [row.kind for row in asks(scope)] == ["sign_off", "reaches_people"]
     else:
         write, = linear_project.posts
-        assert write[1]["input"]["title"] == "Retry the sync worker"
-        assert write[1]["input"]["description"] == "The edited outgoing issue."
+        assert write[1]["input"]["title"] == body["title"]
+        assert write[1]["input"]["description"] == body["description"]
         assert record["sources"] == [{"provider": "linear", "ref": result["id"], "url": result["url"]}]
         _, _, successor = asks(scope)
         assert successor.proposal["flow_agent"] == "build" and successor.summary == draft
