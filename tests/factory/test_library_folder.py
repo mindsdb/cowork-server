@@ -3493,6 +3493,20 @@ def test_a_listed_page_with_something_of_cowork_on_it_stays_when_its_file_is_ign
             if getattr(record, "event", None) == "factory_library_folder_ignored_page_kept"] == []
 
 
+def test_the_plan_offers_no_project_note_the_ignore_files_name(
+    folder_api, factory_work_item_project, notes,
+):
+    """A top-level state.md that the folder's ignore files name is neither
+    walked nor offered for hand-over; the README beside it still is."""
+    _put(folder=notes, path="README.md", body=b"# Notes\n")
+    _put(folder=notes, path="state.md", body=b"# State\n")
+    _put(folder=notes, path=".gitignore", body=b"/state.md\n")
+
+    offers = _plan(folder_api, project_id=factory_work_item_project, folder=notes).json()["project_page_files"]
+
+    assert [offer["path"] for offer in offers] == ["README.md"]
+
+
 def test_a_project_note_stays_when_its_file_is_ignored(folder_api, factory_home, factory_work_item_project, notes):
     """A top-level README.md the Save hands over is the project's README,
     which stays whatever the ignore files name; a ``source`` page beside it
@@ -3590,6 +3604,40 @@ def test_a_listing_whose_walk_a_stop_ended_removes_no_page(
 
     left = {page.page_id for page in _pages(db_uri=db_uri, project_id=project).values()}
     assert left == (ids if stopped else set())
+
+
+@pytest.mark.parametrize("limit", ["markdown_files", "entries"])
+def test_a_listing_whose_walk_is_over_a_limit_still_removes_the_ignored_page(
+    folder_api, factory_home, factory_work_item_project, notes, limit,
+):
+    """A walk over a limit still recorded every ignored path it passed, so
+    its listing removes the ignored listed-only pages as a full walk would."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _two_ignored_listed_pages(client=folder_api, db_uri=db_uri, project_id=project, notes=notes)
+    counts = {"markdown_files": library_folder.LIBRARY_FOLDER_FILE_LIMIT + 1} if limit == "markdown_files" else {
+        "entries": library_folder.LIBRARY_FOLDER_WALK_ENTRY_LIMIT + 1}
+    walk = library_folder.FolderWalk(ignored_folders=["analysis"], **counts)
+    assert walk.over_limit == ("markdown_files" if limit == "markdown_files" else "entries")
+
+    _list(db_uri=db_uri, project_id=project, walk=walk)
+
+    assert _pages(db_uri=db_uri, project_id=project) == {}
+
+
+def test_the_start_listing_removes_an_ignored_listed_page_and_its_file_stays(
+    folder_api, factory_home, factory_work_item_project, notes,
+):
+    """The sidecar's start listing removes an ignored listed-only page as
+    Look for new files does, and leaves its file byte for byte."""
+    db_uri, project = factory_home.db_uri, factory_work_item_project
+    _two_ignored_listed_pages(client=folder_api, db_uri=db_uri, project_id=project, notes=notes)
+    files = [notes / "analysis/r1/a.md", notes / "analysis/r1/b.md"]
+    before = {file: _identity(file=file) for file in files}
+
+    library_folder.list_library_folders_at_start(db_uri=db_uri)
+
+    assert _pages(db_uri=db_uri, project_id=project) == {}
+    assert {file: _identity(file=file) for file in files} == before
 
 
 def test_a_stop_ends_the_removals_before_their_next_batch(

@@ -1414,7 +1414,7 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
          _save_row(lambda scene: _earlier_pages(scene, count=2))), ()),
     (Row("one-earlier-page-at-the-file-limit-scaled", "allow", _save_row(lambda scene: _earlier_pages(scene, count=1))),
      ()),
-    # 200,001 entries beside exactly 200,000, scaled.
+    # One entry past the entry limit beside exactly the limit, scaled.
     (Row("one-entry-past-the-limit-scaled", "library_folder_too_many_entries",
          _save_row(_one_entry_past_the_limit)), ()),
     (Row("exactly-the-entry-limit-scaled", "allow", _save_row(_exactly_the_entry_limit)), ()),
