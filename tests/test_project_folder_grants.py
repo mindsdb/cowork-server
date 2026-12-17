@@ -20,7 +20,6 @@ from cowork.harnesses.anton_harness.harness import (
 from cowork.services import conversation_folders
 from tests.test_harness_connector_usage_notes import _drive_vault, _session_config
 
-darwin = pytest.mark.skipif(sys.platform != "darwin", reason="the project grant is the Mac sandbox's")
 
 _ORDINARY = "/Users/x/docs"
 _PROJECT = "/Users/x/.cowork/projects/B"
@@ -140,7 +139,7 @@ async def _built(monkeypatch, tmp_path, turn: _TurnFolders):
         return config.seatbelt_sandbox, config.system_prompt_context.suffix
 
 
-@darwin
+@pytest.mark.skipif(sys.platform != "darwin", reason="the project grant is the Mac sandbox's")
 async def test_the_sandbox_holds_exactly_the_chats_project_folders(monkeypatch, tmp_path, desktop_sandbox):
     project_b, plain = tmp_path / "scratch" / "B", tmp_path / "scratch" / "plain"
     for folder in (project_b, plain):
@@ -152,7 +151,7 @@ async def test_the_sandbox_holds_exactly_the_chats_project_folders(monkeypatch, 
     assert _desktop_sandbox_rule("darwin", project_folders=True) in suffix
 
 
-@darwin
+@pytest.mark.skipif(sys.platform != "darwin", reason="the project grant is the Mac sandbox's")
 async def test_a_grant_the_sandbox_refuses_is_dropped_and_the_turn_runs(monkeypatch, tmp_path, desktop_sandbox, caplog):
     from cowork.common.paths import cowork_home
 
@@ -172,7 +171,7 @@ async def test_a_grant_the_sandbox_refuses_is_dropped_and_the_turn_runs(monkeypa
     assert f"  - {holds_home}\n" not in suffix
 
 
-@darwin
+@pytest.mark.skipif(sys.platform != "darwin", reason="the project grant is the Mac sandbox's")
 def test_a_grant_that_resolves_elsewhere_when_the_sandbox_is_built_is_not_given(tmp_path, desktop_sandbox, caplog):
     from cowork.desktop_sandbox import build_seatbelt_sandbox
 
