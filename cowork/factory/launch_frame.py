@@ -2,7 +2,7 @@
 
 A job skill can be replaced or cut down, so the stops and the hand-off live here, where no skill reaches. The
 frame opens ``memory.md`` on Claude Code at the go and at every relaunch, and the developer instructions on the
-Codex engine, in every Memory mode. The coordinator has no stops and gets no frame.
+Codex engine, in every Memory mode. The coordinator has no work-item stops. It gets the same safety rules as every other Factory agent.
 
 An Anton turn registers Cowork's Factory tools as built-in Anton tools (``cowork.factory.anton_bridge``), but Cowork
 starts no Anton turn at a plan go, and at a Sign off only Start work's, when the signed draft's Linear ticket is due
@@ -21,7 +21,7 @@ from sqlmodel import Session, select
 
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
-from cowork.factory.ask_records import proposal_of
+from cowork.factory.ask_records import Harness, proposal_of
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
@@ -29,10 +29,18 @@ from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent, WorkItem, short_work_item_id
 
-#: The harnesses that read a frame. A Codex tab joins when its launch text carries one.
+#: The harnesses that also read the role-specific stops and hand-off.
 FrameHarness = Literal["claude_code", "codex_engine", "anton"]
 
-#: No frame passes this many characters, whatever the agent, the harness or the title.
+#: The shared part of every Factory launch, independent of the selected skills, memory and personal standards.
+FACTORY_SAFETY_RULES = (
+    "For each read or print of a secrets file like .env, name it and await user approval. "
+    "Use native prompts if available, even for shell reads. Read templates like .env.example normally. "
+    "Never write to production. Never run production-named scripts, even in tests. Show the user what to run. "
+    "Before changing, stopping or deleting a shared resource, check who uses it, explain impact and await approval."
+)
+
+#: The complete Factory frame, including the shared safety rules, stays within this bound.
 FRAME_MAX_CHARS = 4000
 #: A longer title is cut here, so the frame keeps its bound.
 FRAME_TITLE_MAX_CHARS = 200
@@ -390,6 +398,18 @@ def agent_frame(
 def with_frame(frame: str, *rest: str | None) -> str:
     """The frame first, then the rest of the launch text, each part apart by a blank line."""
     return "\n\n".join(filter(None, (frame, *rest)))
+
+
+def factory_frame(
+    *, item: WorkItem | None, flow_agent: FlowAgent, harness: Harness, part_label: str | None = None,
+    skill_slug: str | None = None, namespace_skill: bool = True, skill_available: bool = True,
+) -> str:
+    """The work-item directions a harness supports, then the rules for every agent, including the coordinator."""
+    role = "" if harness == "codex_tab" else agent_frame(
+        item=item, flow_agent=flow_agent, harness=harness, part_label=part_label, skill_slug=skill_slug,
+        namespace_skill=namespace_skill, skill_available=skill_available,
+    )
+    return with_frame(role, FACTORY_SAFETY_RULES)
 
 
 def launch_part_label(*, session: Session, session_id: str) -> str | None:

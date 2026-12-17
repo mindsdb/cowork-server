@@ -21,6 +21,7 @@ from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, 
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, LAUNCH_FAILED_PATH, SESSION_END_PATH
 from cowork.factory.handoff_answers import NextAgentRefused, NextAgentRequest, open_next_agent
 from cowork.factory.input_contracts import TrayInput
+from cowork.factory.launch_frame import FACTORY_SAFETY_RULES
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.models import (
     AskRow, FactoryBranchLease, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
@@ -153,6 +154,7 @@ async def test_anton_binds_one_launch_before_sending_in_an_ordered_worktree(
                 assert (launch.harness_session_id, launch.source) == (turn.conversation, "launcher")
             with anton_turn_workspace(db_uri=db_uri, conversation_id=session_id, project_id=body["project_id"]) as ws:
                 assert ws.folders == tuple(paths)
+                assert FACTORY_SAFETY_RULES in turn.input
                 assert str(paths[1]) in turn.input
                 assert not ws.ports
             seen.append(turn)
@@ -812,6 +814,7 @@ async def test_confined_writers_require_git_storage_in_the_project(
             assert launched.status_code == 200, launched.text
             assert len(sent) == roles.index(role) + 1
             assert f"You are the {role.capitalize()} agent " in sent[-1]
+            assert FACTORY_SAFETY_RULES in sent[-1]
             assert "Sign-off (sign_off)" in sent[-1] and "To hand off:" in sent[-1]
             assert "Recall anton-git-pr before working with the repository or a pull request." in sent[-1]
             assert sent[-1].endswith(launched.json()["start_line"])
@@ -828,6 +831,31 @@ async def test_confined_writers_require_git_storage_in_the_project(
                 assert (await _answer(client, _only_card(factory_home), "sign_off")).status_code == 200
                 await _gate(client, item)
                 holder = agent
+
+
+async def test_answer_receives_the_factory_rules_in_its_first_anton_turn(api, body, starts, factory_home, monkeypatch):
+    (factory_home.home / "projects" / "alpha").mkdir(parents=True, exist_ok=True)
+    sent = []
+
+    async def send(*, turn, ui_locale):
+        sent.append(turn.input)
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    async with api as client:
+        item, _ = await _start_item(client, body, "general")
+        await _gate(client, item)
+        card = _only_card(factory_home)
+        assert card.proposal.flow_agent == "answer"
+        approved = await _answer(client, card, "start", pick=starts)
+        assert approved.status_code == 200, approved.text
+        session_id = str(uuid4())
+        prepared = await prepare(client, card, session_id)
+        assert prepared.status_code == 200, prepared.text
+        go = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go({"proposal_ask_id": card.ask_id}, session_id))
+        assert go.status_code == 200, go.text
+    prompt, = sent
+    assert prompt.startswith("You are the Answer agent ")
+    assert FACTORY_SAFETY_RULES in prompt
 
 
 async def test_start_work_keeps_its_detached_revision_after_build_creates_the_branch(
