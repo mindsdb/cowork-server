@@ -11,10 +11,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Table, create_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
+from sqlmodel.main import default_registry
 
 from cowork.db import migrations
 from cowork.db.data_store_refusal import (
@@ -40,6 +41,15 @@ def _uri(path: Path) -> str:
     return f"sqlite:///{path}"
 
 
+def _app_tables() -> dict[str, Table]:
+    """The tables cowork's own models define: other test modules add theirs to the shared metadata."""
+    return {
+        mapper.local_table.name: mapper.local_table
+        for mapper in default_registry.mappers
+        if mapper.class_.__module__.startswith("cowork.")
+    }
+
+
 def _model_built_store(folder: Path) -> Path:
     """A store whose tables come straight from the models, as a test run's
     ``create_all`` makes them: every table, no ``alembic_version``. The
@@ -48,7 +58,7 @@ def _model_built_store(folder: Path) -> Path:
     path = folder / "cowork.db"
     engine = create_engine(_uri(path))
     try:
-        SQLModel.metadata.create_all(engine)
+        SQLModel.metadata.create_all(engine, tables=list(_app_tables().values()))
     finally:
         engine.dispose()
     _seed_project(path)
@@ -342,8 +352,8 @@ def test_the_later_tables_are_read_with_every_model_module_loaded():
 
     run = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120, check=True)
 
-    assert set(json.loads(run.stdout.splitlines()[-1])) == set(SQLModel.metadata.tables)
-    assert INITIAL_SCHEMA_TABLES < set(SQLModel.metadata.tables)
+    assert set(json.loads(run.stdout.splitlines()[-1])) == set(_app_tables())
+    assert INITIAL_SCHEMA_TABLES < set(_app_tables())
 
 
 #: The revision that the one creating the channel tables follows.
