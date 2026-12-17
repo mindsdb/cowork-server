@@ -404,7 +404,11 @@ def test_the_folder_routes_run_no_git_command_that_writes(team: Team) -> None:
         item_id=team.item_id, path="SKILL.md", content="Edited.\n", base_sha256=document.sha256,
     ))
 
-    assert {call[0] for call in spy.calls} <= {"cat-file", "config", "rev-parse", "status", "symbolic-ref"}
+    # ls-files and check-attr run only where Git LFS is configured, as on CI: they ask whether the checkout
+    # tracks LFS files, and neither runs a filter (GitWorkspace._tracks_lfs_files).
+    assert {call[0] for call in spy.calls} <= {
+        "cat-file", "check-attr", "config", "ls-files", "rev-parse", "status", "symbolic-ref",
+    }
 
 
 def test_the_write_asks_for_the_window_proof(api, team: Team) -> None:
@@ -656,7 +660,13 @@ def test_a_listed_file_that_goes_or_turns_into_a_link_before_its_write(api, team
     assert not [entry for entry in team.skill_file().parent.iterdir() if entry.name.startswith(".cowork-")]
 
 
-@pytest.mark.parametrize("content", ["Text with a NUL\x00 in it.\n", "a" * (MAX_DOCUMENT_BYTES + 1), "Half \ud800 a pair."])
+# Short ids: pytest puts the test id in PYTEST_CURRENT_TEST, and Linux refuses to start git with an environment
+# string as long as the oversized content.
+@pytest.mark.parametrize(
+    "content",
+    ["Text with a NUL\x00 in it.\n", "a" * (MAX_DOCUMENT_BYTES + 1), "Half \ud800 a pair."],
+    ids=["nul", "too-large", "lone-surrogate"],
+)
 def test_content_that_is_not_a_skill_files_text(api, team: Team, content: str) -> None:
     """A NUL, one byte past the cap, and a lone surrogate, which has no UTF-8 bytes."""
     before = team.skill_file().read_bytes()
