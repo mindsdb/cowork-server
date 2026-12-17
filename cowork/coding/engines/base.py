@@ -15,6 +15,10 @@ from cowork.coding.contracts import (
     TaskMode,
 )
 
+# Names the task's model on every inference request, for the proxy to review
+# approvals with.
+TASK_MODEL_HEADER = "x-cowork-task-model"
+
 # The SDK routes all server requests through this callback, including user input.
 ApprovalHandler = Callable[[str, dict[str, Any] | None], dict[str, Any]]
 TerminalOutputHandler = Callable[[str, str, bool], None]

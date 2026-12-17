@@ -503,6 +503,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/coding/skills/sources/{source_id}/apply", ("POST",)): CHANGE_CODE_INSTRUCTIONS,
     ("/api/v1/coding/skills/sources/{source_id}", ("DELETE",)): CHANGE_CODE_INSTRUCTIONS,
     ("/api/v1/coding/skills/sources/{source_id}/projects", ("PUT",)): CHANGE_CODE_INSTRUCTIONS,
+    ("/api/v1/coding/skills/library/folder", ("PUT",)): (
+        "rewrite a team skill's files in the folder a skill source was cloned from, which the person then commits "
+        "and applies as the instructions every Project's agents load"
+    ),
     ("/api/v1/coding/projects/{project_id}/skills/{source_id}", ("PUT",)): CHANGE_CODE_INSTRUCTIONS,
     ("/api/v1/coding/projects/{project_id}/playbook", ("POST",)): CHANGE_CODE_INSTRUCTIONS,
     ("/api/v1/coding/projects/{project_id}/playbook", ("DELETE",)): CHANGE_CODE_INSTRUCTIONS,

@@ -31,12 +31,15 @@ from cowork.coding.skill_layers import (
     REPLACED_FOLDER,
     REPLACED_TEAM,
     REPLACED_TEAM_FOLDER,
+    SKILL_MAX_BYTES,
     BundledSkill,
     LayerCandidate,
     SkillBundle,
     SkillFrontmatterError,
     SkillLayer,
     SkillLayers,
+    bundle_leaves_out_folder,
+    bundle_skips_name,
     bundled_skill_markdown,
     confirm_team_revisions,
     hash_file_header,
@@ -60,13 +63,14 @@ from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTER
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.models.skill import is_factory_skill
+from cowork.services.skill_adaptation import adapted_team_copy, team_copy_store
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, BUILTIN_SKILL_SLUGS, CodeSkillService
 
 logger = logging.getLogger(__name__)
 
 #: The 8 MB limit per skill: one skill's copy in a snapshot holds at most this many bytes. A Factory winner and the
 #: team's skill it replaced count toward their own limits.
-_MAX_SKILL_BYTES = 8 * 1024 * 1024
+_MAX_SKILL_BYTES = SKILL_MAX_BYTES
 #: The most bytes one bundled Factory skill's folder holds: the winner and the team's skill it replaced, each within
 #: the 8 MB limit per skill, with room for the bundle's own ``SKILL.md`` and ``replaced/built-in.md``, which neither
 #: copy counts.
@@ -441,16 +445,16 @@ def _copy_folder(
         kept = []
         for entry in subdirs:
             folder = directory / entry
-            if factory and entry.startswith("."):
+            if factory and bundle_skips_name(entry):
                 continue
-            if folder.is_junction() or is_factory_guidance(folder, SKILL_FILE):
+            if bundle_leaves_out_folder(folder):
                 left_out.append(folder.relative_to(source).as_posix())
                 continue
             kept.append(entry)
         subdirs[:] = kept
         for entry in files:
             child = directory / entry
-            if (factory and entry.startswith(".")) or (not document and directory == source and entry == SKILL_FILE):
+            if (factory and bundle_skips_name(entry)) or (not document and directory == source and entry == SKILL_FILE):
                 continue
             if child.is_symlink() or not child.is_file() or not child.resolve().is_relative_to(root):
                 left_out.append(child.relative_to(source).as_posix())
@@ -582,6 +586,10 @@ class SkillRuntimeResolver:
                     dir_atomic_write(staged, BUNDLE_FILE, content=content)
 
             if project:
+                # The person's copy of a team skill (skill_adaptation.adapt_team_skill) is the one the task receives,
+                # in the team skill's place, as the copy wins over the team's skill in Factory's layers. Code mode's
+                # Skills Library lists it the same way (SkillLibraryService.catalog), through adapted_team_copy.
+                team_copies = team_copy_store() if project.skill_sources and not factory else None
                 for binding in project.skill_sources:
                     try:
                         source, cache = self.library.cache_for(binding.source_id)
@@ -612,6 +620,25 @@ class SkillRuntimeResolver:
                             # A team's skill can have the same name as a Factory skill.
                             # Only its declared built-in origin makes it a Factory copy.
                             if factory or is_factory_guidance(cache, spec.path):
+                                continue
+                            adapted = adapted_team_copy(
+                                store=team_copies, source_id=source.id, name=spec.name, project_name=project.name,
+                            )
+                            if adapted is not None:
+                                snapshot = self._copy_skill(
+                                    source=adapted.folder, target_root=staging, preferred_name=spec.name,
+                                    identity=adapted.item_id, used_names=used_names,
+                                )
+                                # Anton's usage counters, which the store writes beside the skill, are no file of
+                                # the skill's, as the Factory bundle leaves them out of a skill of yours.
+                                (snapshot / BUILTIN_RUNTIME_SIDECAR).unlink(missing_ok=True)
+                                items.append(ResolvedSkill(
+                                    id=adapted.item_id, kind="skill", name=adapted.skill.display_name,
+                                    description=adapted.skill.description, origin="personal", source_name="Yours",
+                                    source_path=adapted.skill.name,
+                                    version=adapted.skill.updated_at.isoformat() if adapted.skill.updated_at else None,
+                                    content_hash=self._content_hash(path=snapshot),
+                                ))
                                 continue
                             snapshot = self._copy_skill(
                                 source=source_file.parent, target_root=staging, preferred_name=spec.name,
