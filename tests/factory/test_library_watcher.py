@@ -196,8 +196,11 @@ def test_a_page_folder_gone_before_the_subscription_keeps_every_watch_and_rechec
     path (``ignore_permission_denied``), so every other watch stays, the
     memory tier's included. Only the pages that pass found are checked: one
     beside a watched page at once, and the one in the folder that went away
-    once the audit finds that folder back."""
+    once the audit finds that folder back. Each page folder has its own
+    watch here, as on Linux and Windows. On macOS a new page folder opens no
+    subscription, which test_library_own_folder_watcher.py covers."""
     home = watched_home
+    monkeypatch.setattr(library_watcher, "_MACOS", False)
     page, path = _page(home=home)
     watcher = library_watcher.LibraryWatcher(db_uri=home.db_uri)
     watcher._configure()
