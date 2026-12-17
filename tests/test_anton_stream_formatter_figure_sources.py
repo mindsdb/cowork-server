@@ -526,6 +526,43 @@ class TestStepsFromTheTurnsToolRows:
         assert figures["250"]["origin"] == "step"
         assert figures[str(len(stdout))]["origin"] == "none"
 
+    @pytest.mark.parametrize("notes", [
+        (
+            "\n...\nAttention! The output has been truncated because it reached the 10,000-character limit. The first "
+            "6,000 characters are shown above this message, and the last 4,000 characters are below it. 4,867 characters "
+            "between them have been omitted. The full output is saved and available in the variable `last_output`: search "
+            "it or print a slice, e.g. print(last_output[5984:10867])\n...\n",
+            "\n\nAttention! The output was truncated because it reached the 10,000-character limit. Only the first 6,000 "
+            "characters and the last 4,000 characters are shown. 4,867 characters between them have been omitted. The full "
+            "output is saved and available in the variable `last_output`: search it or print a slice, e.g. "
+            "print(last_output[5984:10867])\n",
+        ),
+        (
+            "\n\n... (truncated, 14867 chars total) Printed output is cut to 10,000 characters: read text files with "
+            "read_text_file (end_line=-1 returns a whole file), or print only the part you need.\n"
+            "The last 4,000 characters of the output follow.\n",
+            "",
+        ),
+    ], ids=["two-notes", "older-note-before-the-kept-end"])
+    @pytest.mark.parametrize("replayed", [True, False], ids=["replayed", "live"])
+    async def test_numbers_in_truncation_notes_are_not_what_a_cell_printed(self, notes: tuple[str, str], replayed: bool):
+        middle, end = notes
+        code = "print(dump)"
+        cell = Cell(code=code, stdout=f"P100,S1,250\nP2{middle}00,S1,310\n{end}", stderr="", error=None)
+        call = {"action": "exec", "name": "main", "code": code}
+        answer = StreamTextDelta(text="S1 holds 250 and 310 units of 4,000; 4,867 or 14867 are elsewhere, P200 too.")
+        steps = (
+            [answer, TurnHistory(_tool_rows("toolu_rows", "scratchpad", call, format_cell_result(cell)))]
+            if replayed else
+            [*_tool_call("toolu_rows", "scratchpad", call),
+             StreamToolResult(id="toolu_rows", name="scratchpad", action="exec", content=json.dumps(asdict(cell))), answer]
+        )
+
+        figures = _by_text(_figures(await _run_turn(TurnContext(question="What is at S1?"), *steps)))
+
+        assert figures["250"]["origin"] == figures["310"]["origin"] == "step"
+        assert all(figures[text]["origin"] == "none" for text in ("4,000", "4,867", "14867"))
+
     async def test_a_web_call_anton_refused_is_not_a_step(self):
         """anton answers a call whose arguments it could not read with an
         is_error result of its own, which quotes the parse error."""

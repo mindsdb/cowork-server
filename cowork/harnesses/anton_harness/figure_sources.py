@@ -123,7 +123,7 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, ValidationError
 
 from cowork.common.history_scrub import scrub_credentials
 from cowork.common.logger import get_logger
@@ -190,6 +190,23 @@ _MEMORY_FOLDERS = frozenset(
 )
 
 
+# The notes anton puts into printed output it cut (anton.core.backends.wire):
+# one where the text was left out and one after the kept end. Their numbers
+# are not what the cell printed. History rows can hold the single note older
+# anton wrote, with the sentence that introduced the kept end.
+_TRUNCATION_NOTES = re.compile(
+    r"\n\.\.\.\nAttention! The output has been truncated because it reached the [^\n]*\n(?:\.\.\.\n)?"
+    r"|\n\nAttention! The output was truncated because it reached the [^\n]*(?:\n|\Z)"
+    r"|\n\n\.\.\. \(truncated, \d+ chars total\)[^\n]*(?:\nThe last [\d,]+ characters of the output follow\.)?(?:\n+|\Z)"
+)
+
+
+def _without_truncation_notes(stdout: str) -> str:
+    """``stdout`` with a line break for each note, so the text on its two
+    sides is not read as one number."""
+    return _TRUNCATION_NOTES.sub("\n", stdout)
+
+
 class CellResult(BaseModel):
     """A scratchpad cell's result as anton sends it, json.dumps(asdict(Cell)),
     or as the formatter rebuilds it from a replayed history row. What the cell
@@ -198,7 +215,7 @@ class CellResult(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    stdout: str
+    stdout: Annotated[str, AfterValidator(_without_truncation_notes)]
     code: str = ""
     description: str = ""
 
