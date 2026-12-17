@@ -74,11 +74,15 @@ from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
     FactoryProjectLibraryFolder,
+    FactorySessionRecordRow,
     FactorySessionRow,
     FactoryWorkItemMember,
     FactoryWorkItemRow,
     LibraryPageRow,
     LibrarySourceRequestRow,
+    LibraryThreadRow,
+    LibraryTrayNoteRow,
+    LibraryTraySendRow,
     LibraryUnlistedFile,
     PageBlobRow,
     PageFileOrigin,
@@ -379,6 +383,56 @@ def create_project_pages_in_transaction(
         )
         created.append(page.page_id)
     return created
+
+
+#: The Versions panel's summary of the version that records the person's hand-over, at a Library folder Save, of a
+#: top-level file as one of the project's own pages (``hand_over_project_page_in_transaction``). It records the
+#: hand-over, not the person's word on the file's text, which the Save's dialog never showed.
+HANDED_OVER_SUMMARY = "Made the project's page at Save"
+
+
+def untouched_project_page(*, session: Session, page: LibraryPageRow, store: Path) -> bool:
+    """Whether ``page``, one of the project's README, Context, State or Log
+    pages, is still the template ``create_project_pages_in_transaction``
+    made, which nobody has written, read into a thread or named since: its
+    one version, by the user, with no writer and nothing waiting to be
+    published but that version, the path Cowork gave it, and no ask, session update, thread,
+    tray note, tray send or source request that names it. Its file in
+    ``store``, the store's Library folder, holds that version or is gone, so
+    an edit the person made there in their own editor, which Cowork hasn't
+    kept as a version yet, counts as written. A Library action's
+    receipt names only pages it archived, and none of these four kinds can be
+    archived (``DELETABLE_KINDS``). Such a page holds nothing a hand-over at
+    a Library folder Save would lose, so the Save may delete it and take the
+    person's file in its place (``drop_untouched_project_page_in_transaction``).
+    The coordinator's go publishes its templates after its answer
+    (``publish_new_pages_after``), and a publish that waits leaves version 1
+    pending until the page's next read or the sidecar's next start. A pending
+    version 1 is still the template, so the Save may take its place whether
+    or not that publish ran; the publish then finds no page to publish."""
+    if (page.kind not in PROJECT_NOTE_KINDS or page.head_version != 1 or page.writer_session_id is not None
+            or page.pending_version not in (None, 1) or page.file_origin != "cowork"
+            or created_page_id(path=page.path) != page.page_id):
+        return False
+    first = session.get(PageVersionRow, (page.page_id, 1))
+    if first is None or first.actor.get("kind") != "user":
+        return False
+    page_id = page.page_id
+    named_by = (
+        select(AskRow.ask_id).where(or_(AskRow.page_id == page_id, AskRow.update_page_id == page_id)),
+        select(FactorySessionRecordRow.session_id).where(FactorySessionRecordRow.update_page_id == page_id),
+        select(LibraryThreadRow.page_id).where(LibraryThreadRow.page_id == page_id),
+        select(LibraryTrayNoteRow.page_id).where(LibraryTrayNoteRow.page_id == page_id),
+        select(LibraryTraySendRow.page_id).where(LibraryTraySendRow.page_id == page_id),
+        select(LibrarySourceRequestRow.page_id).where(LibrarySourceRequestRow.page_id == page_id),
+    )
+    if any(session.exec(query.limit(1)).first() is not None for query in named_by):
+        return False
+    try:
+        location = _store_page_location(store=store, page=page)
+    except PageLocationError:
+        return False
+    return store_file_holds_only(location=location, digests=frozenset({first.sha256}))
 
 
 def _project_page(*, session: Session, owner_user_id: str, project_id: str, kind: str) -> LibraryPageRow | None:
@@ -925,6 +979,17 @@ def _page_snapshot(*, location: PageLocation) -> NamedFileSnapshot:
         base=location.folder.base, parts=(*location.folder.names, location.name), limit=LIBRARY_MAX_BODY_BYTES,
         host_root=location.folder.host_root,
     )
+
+
+def store_file_holds_only(*, location: PageLocation, digests: frozenset[str]) -> bool:
+    """Whether the file at ``location`` is gone, or holds text whose sha256
+    is one of ``digests``. False for a link, a file over the size limit and
+    one the sidecar can't read, since it can't tell what they hold."""
+    try:
+        body = _page_snapshot(location=location).body
+    except OSError:
+        return False
+    return body == "missing" or (isinstance(body, bytes) and hashlib.sha256(body).hexdigest() in digests)
 
 
 def _read_page_file(*, location: PageLocation) -> _FileRead:
@@ -3213,6 +3278,36 @@ def list_folder_file_in_transaction(
     )
     page.read_at = at
     # The file already holds this body, so nothing waits to be published.
+    page.pending_version = None
+    session.add(page)
+    return page
+
+
+def hand_over_project_page_in_transaction(
+    *, session: Session, owner_user_id: str, project_id: str, path: str, kind: str, title: str, body: bytes,
+    changed_at: datetime, at: datetime,
+) -> LibraryPageRow:
+    """Make the person's top-level file at ``path`` the project's page of
+    ``kind`` at their Library folder Save, in the Save's write: list it as a
+    listing lists any file (``list_folder_file_in_transaction``), then record
+    the hand-over as version 2, by the user, holding the same bytes. A
+    coordinator save based on a version 1 it read before, such as the
+    template this file replaces, then refuses ``base_version_stale`` rather
+    than write over the file. The version carries no ``save_id``: the Save's
+    dialog named the file but never showed its text, so the text stays an
+    outside writer's, which agents read as reference data until the person
+    saves, restores or confirms it in the window
+    (``_outside_edit_in_own_folder_in_transaction``). The file already holds
+    the bytes, so nothing waits to be published. Refuses as
+    ``list_folder_file_in_transaction`` does."""
+    page = list_folder_file_in_transaction(
+        session=session, owner_user_id=owner_user_id, project_id=project_id, path=path, kind=kind, title=title,
+        body=body, changed_at=changed_at, at=at,
+    )
+    _save_version(
+        session=session, page=page, body=body, actor=PageActor(kind="user", id=owner_user_id), base_version=1, at=at,
+        summary=HANDED_OVER_SUMMARY,
+    )
     page.pending_version = None
     session.add(page)
     return page

@@ -22,6 +22,12 @@ from cowork.factory.library_contracts import (
     PAGE_KINDS, PageActor, created_page_id, initial_path, path_key,
 )
 from cowork.factory.library_files import PageImage, read_page_image
+from cowork.factory.library_folder import (
+    ProjectLibraryFolderListing,
+    ProjectPageHandOver,
+    plan_library_folder,
+    save_library_folder,
+)
 from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow, LibraryUnlistedFile, PageVersionRow
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.conftest import _set_folder, _tree
@@ -48,6 +54,18 @@ def own_folder(factory_home, factory_work_item_project, tmp_path) -> OwnFolder:
     folder.mkdir()
     _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=folder)
     return OwnFolder(project_id=factory_work_item_project, folder=folder)
+
+
+def save_handing_over(*, db_uri: str, project_id: str, folder: Path) -> ProjectLibraryFolderListing:
+    """Save the project's own Library folder as the person does who answers yes for each file its plan may take."""
+    plan = plan_library_folder(db_uri=db_uri, project_id=UUID(project_id), picked=str(folder))
+    return save_library_folder(
+        db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder),
+        hand_over=[
+            ProjectPageHandOver(path=offer.path, sha256=offer.sha256)
+            for offer in plan.project_page_files if offer.may_take
+        ],
+    )
 
 
 def _store_page(*, db_uri: str, project_id: str, kind: str = "findings", body: bytes | None = None) -> str:
