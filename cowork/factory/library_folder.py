@@ -59,6 +59,7 @@ from cowork.factory.contract import (
     LIBRARY_FOLDER_FILE_LIMIT,
     LIBRARY_FOLDER_WALK_ENTRY_LIMIT,
     LIBRARY_MAX_TITLE_CHARS,
+    LibraryFolderClashKind,
     LibraryFolderLimit,
     LibraryFolderRefusal,
 )
@@ -113,7 +114,7 @@ from cowork.factory.other_stores import OtherStoresFolders, ProjectFolder, other
 from cowork.factory.project_extra_folders import claude_config_folders, other_user_config_folders
 from cowork.factory.source_page_body import SourceTitleInvalid, normalize_source_title
 from cowork.factory.watched_files import _check_parts, is_link
-from cowork.factory.work_item_repositories import in_place_folder
+from cowork.factory.work_item_repositories import in_place_folder, in_place_kind
 from cowork.factory.worktree_folder_settings import all_worktree_roots
 from cowork.factory.worktree_roots import FACTORY_FOLDER
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
@@ -319,7 +320,9 @@ class ProjectLibraryFolderPlan(BaseModel):
     project_page_files: list[ProjectPageFileOffer]
 
 
-#: The refusals whose detail names, as ``project_name``, the project whose folder overlaps the picked one.
+#: The refusals whose detail names, as ``project_name``, the project whose folder overlaps the picked one; as
+#: ``folder``, that folder as stored; as ``folder_kind``, what kind of folder it is (``LibraryFolderClashKind``); and
+#: as ``this_project``, whether it is the saving project's own, in the served store.
 LibraryFolderProjectRefusal = Literal["library_folder_project_folder", "library_folder_in_use"]
 #: The refusals whose detail carries, as ``limit``, the limit the folder is over: ``LIBRARY_FOLDER_FILE_LIMIT`` for
 #: ``library_folder_too_large`` and ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` for ``library_folder_too_many_entries``.
@@ -348,6 +351,9 @@ class _Refused(BaseModel):
 class LibraryFolderProjectRefused(_Refused):
     error: LibraryFolderProjectRefusal
     project_name: str
+    folder: str
+    folder_kind: LibraryFolderClashKind
+    this_project: bool
 
 
 class LibraryFolderLimitRefused(_Refused):
@@ -364,7 +370,7 @@ class LibraryFolderPlainRefused(_Refused):
     error: LibraryFolderPlainRefusal
 
 
-#: A refused Save or listing, as a 409's ``detail``: its code, and the one extra that code carries, which desktop
+#: A refused Save or listing, as a 409's ``detail``: its code, and the extras that code carries, which desktop
 #: requires. Mirrored in cowork's src/shared/factory-contract.ts as a union keyed on ``error``.
 LibraryFolderRefused = Annotated[
     LibraryFolderProjectRefused | LibraryFolderLimitRefused | LibraryFolderPathRefused | LibraryFolderPlainRefused,
@@ -381,12 +387,16 @@ class LibraryFolderError(Exception):
     desktop can't read (``LibraryFolderRefused``)."""
 
     def __init__(
-        self, *, code: LibraryFolderRefusal, project_name: str | None = None, limit: int | None = None,
+        self, *, code: LibraryFolderRefusal, project_name: str | None = None, folder: str | None = None,
+        folder_kind: LibraryFolderClashKind | None = None, this_project: bool | None = None, limit: int | None = None,
         path: str | None = None,
     ) -> None:
         super().__init__(code)
         self.code = code
-        extras = {"project_name": project_name, "limit": limit, "path": path}
+        extras = {
+            "project_name": project_name, "folder": folder, "folder_kind": folder_kind, "this_project": this_project,
+            "limit": limit, "path": path,
+        }
         self.detail: LibraryFolderRefused = LIBRARY_FOLDER_REFUSED.validate_python(
             {"error": code, **{name: value for name, value in extras.items() if value is not None}},
         )
@@ -1214,11 +1224,16 @@ def _in_place_folders(*, session: Session, project_id: UUID) -> list[ProjectFold
     codes = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_projects_for(projects)
     folders = []
     for project, code in zip(projects, codes, strict=True):
-        listed = [folder for resource in code.resources if (folder := in_place_folder(resource=resource)) is not None]
-        own = () if project.id == project_id else (project.path,)
+        listed: list[tuple[str, LibraryFolderClashKind]] = [
+            (folder, in_place_kind(resource=resource)) for resource in code.resources
+            if (folder := in_place_folder(resource=resource)) is not None
+        ]
+        own: tuple[tuple[str, LibraryFolderClashKind], ...] = (
+            () if project.id == project_id else ((project.path, "location"),)
+        )
         folders += [
-            ProjectFolder(folder=Path(folder), project_name=display_label(project))
-            for folder in (*own, *listed)
+            ProjectFolder(folder=Path(folder), project_name=display_label(project), kind=kind, project_id=project.id)
+            for folder, kind in (*own, *listed)
         ]
     return folders
 
@@ -1238,7 +1253,10 @@ def _other_projects_extra_folders(*, session: Session, project_id: UUID) -> list
         select(FactoryProjectExtraFolders).where(col(FactoryProjectExtraFolders.project_id) != project_id)
     )
     return [
-        ProjectFolder(folder=Path(folder), project_name=_project_name(session=session, project_id=row.project_id))
+        ProjectFolder(
+            folder=Path(folder), project_name=_project_name(session=session, project_id=row.project_id), kind="extra",
+            project_id=row.project_id,
+        )
         for row in rows for folder in row.folders
     ]
 
@@ -1247,7 +1265,10 @@ def _library_folders(*, session: Session) -> list[ProjectFolder]:
     """Each project's own Library folder in this store, as saved, by project name."""
     rows = session.exec(select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder))
     return [
-        ProjectFolder(folder=Path(row.folder), project_name=_project_name(session=session, project_id=row.project_id))
+        ProjectFolder(
+            folder=Path(row.folder), project_name=_project_name(session=session, project_id=row.project_id),
+            kind="library", project_id=row.project_id,
+        )
         for row in rows
     ]
 
@@ -1300,6 +1321,12 @@ def _refuse_overlaps(
     window shows it (``other_stores.OTHER_STORE_PROJECT`` where that store
     holds no name).
 
+    Both refusals name the folder that clashed, as stored, and its kind
+    (``LibraryFolderClashKind``), and say whether it is this project's own,
+    which only a folder of this store's project can be: another store's
+    project ids mean nothing here, and another project's Library folder is
+    never this project's.
+
     Claude Code writes any Markdown file under its memory folder with no
     permission ask, and a listing adds each new file as a source page every
     agent in the project reads, so the two may never share a folder. A
@@ -1343,10 +1370,16 @@ def _refuse_overlaps(
     ]
     for each in agents_work:
         if real_folders_overlap(left=real, right=real_folder(folder=each.folder)):
-            raise LibraryFolderError(code="library_folder_project_folder", project_name=each.project_name)
+            raise LibraryFolderError(
+                code="library_folder_project_folder", project_name=each.project_name, folder=str(each.folder),
+                folder_kind=each.kind, this_project=each.project_id == project_id,
+            )
     for each in (*_library_folders(session=session), *others.library_folders):
         if real_folders_overlap(left=real, right=real_folder(folder=each.folder)):
-            raise LibraryFolderError(code="library_folder_in_use", project_name=each.project_name)
+            raise LibraryFolderError(
+                code="library_folder_in_use", project_name=each.project_name, folder=str(each.folder),
+                folder_kind=each.kind, this_project=False,
+            )
     profiles = session.exec(
         select(FactoryHostedTab.claude_config_dir).where(col(FactoryHostedTab.claude_config_dir).is_not(None))
     )

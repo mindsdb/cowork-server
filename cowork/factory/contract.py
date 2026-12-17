@@ -265,6 +265,22 @@ LibraryFolderLimit = Literal[
     "entries",
 ]
 
+#: What kind of folder a Library folder Save's overlap refusal clashed with, which its detail names as
+#: ``folder_kind`` beside the folder itself (``library_folder.LibraryFolderProjectRefused``).
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderClashKind = Literal[
+    # A project's own folder (``Project.path``).
+    "location",
+    # A folder a project lists.
+    "listed",
+    # A checkout with no remote that a project names, which its agents work in in place.
+    "repository",
+    # Another project's extra folder.
+    "extra",
+    # Another project's Library folder (``library_folder_in_use``).
+    "library",
+]
+
 #: Why a project's Library folder was not saved, or not listed. A refusal
 #: leaves the project's Library as it was. A route answers each with 409 and
 #: ``{"error": <code>, ...}`` as its detail (cowork/factory/library_folder_routes.py).
@@ -277,14 +293,18 @@ LibraryFolderRefusal = Literal[
     # The picked folder is Cowork's data folder, a folder inside it, or a folder that holds it.
     "library_folder_data_folder",
     # The picked folder is a folder a project's agents work in unasked, a folder inside one, or a folder that
-    # holds one: a project's own folder, which its chats and agents may write, each folder it lists, and each
-    # checkout with no remote, of this project or any other; and each extra folder another project lists, which
-    # its agents read and write. Every store of this build counts. A checkout with a remote is saved, and so is
-    # this project's own extra folder. The refusal names the project as ``project_name``.
+    # holds one: another project's own folder, which its chats and agents may write; each folder a project lists,
+    # and each checkout with no remote, of this project or any other; and each extra folder another project lists,
+    # which its agents read and write. Every store of this build counts. A checkout with a remote is saved, and so
+    # are this project's own folder and its own extra folders. The refusal names the project as ``project_name``,
+    # the folder as stored as ``folder``, its kind as ``folder_kind`` (``LibraryFolderClashKind``: ``location``,
+    # ``listed``, ``repository`` or ``extra``), and whether it is this project's own as ``this_project``, which a
+    # ``location`` never is.
     "library_folder_project_folder",
     # Another project's Library folder, in this store or another store of this build, is the picked folder, sits
     # inside it or holds it. The refusal names that project as ``project_name``, as its store's window shows it,
-    # or ``cowork.factory.other_stores.OTHER_STORE_PROJECT`` where that store holds no name.
+    # or ``cowork.factory.other_stores.OTHER_STORE_PROJECT`` where that store holds no name, and names the folder
+    # as saved as ``folder``, with ``folder_kind`` ``library`` and ``this_project`` false.
     "library_folder_in_use",
     # The picked folder holds more than ``LIBRARY_FOLDER_FILE_LIMIT`` Markdown files, counting the earlier
     # pages a Save copies into it. The refusal carries that limit as ``limit``.
