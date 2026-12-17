@@ -1006,7 +1006,7 @@ def _saved_setting(*, session: Session, project_id: UUID, picked: str) -> Projec
     return _answer(session=session, project_id=project_id)
 
 
-def _in_place_folders(*, session: Session) -> list[ProjectFolder]:
+def _in_place_folders(*, session: Session, project_id: UUID) -> list[ProjectFolder]:
     """Each folder a project in this store has its agents work in in place,
     by project name: its own folder (``Project.path``), which Anton's chats
     get whole, and each folder it lists and each checkout with no remote
@@ -1015,15 +1015,27 @@ def _in_place_folders(*, session: Session) -> list[ProjectFolder]:
     worktrees of it, so a notes repository a project names may still be a
     Library folder. The Library's own code runs no git there, while Factory's
     worktree commands for that repository, such as ``git worktree add``,
-    still run in its checkout."""
+    still run in its checkout.
+
+    ``project_id``'s own folder is left out, so a project may keep its
+    Library in its own Location: its agents' edits there list as outside
+    versions, as they do in the project's own extra folders. A folder it
+    lists still counts, since Factory's agents work there in place and the
+    folder's own check refuses a Library folder from its side
+    (``ProjectRepositoryService._refuse_a_library_folder``). Deleting a
+    project removes only a folder Cowork made for it in the projects root
+    (``ProjectService.delete_project``), and that root is one of Cowork's
+    data folders (``private_stores``), which the data-folder refusal takes
+    first, so no Library folder sits where a delete removes it."""
     projects = list(session.exec(select(Project).order_by(Project.name)))
     codes = ProjectRepositoryService(ScopedSession(session, LOCAL_SCOPE)).code_projects_for(projects)
     folders = []
     for project, code in zip(projects, codes, strict=True):
         listed = [folder for resource in code.resources if (folder := in_place_folder(resource=resource)) is not None]
+        own = () if project.id == project_id else (project.path,)
         folders += [
             ProjectFolder(folder=Path(folder), project_name=display_label(project))
-            for folder in (project.path, *listed)
+            for folder in (*own, *listed)
         ]
     return folders
 
@@ -1088,6 +1100,8 @@ def _refuse_overlaps(
     A project's agents work unasked in the folders it has them work in in
     place (``_in_place_folders``), this project's included, and in another
     project's extra folders, in this store and the other stores of this build.
+    This project's own folder doesn't count, so a project may keep its
+    Library in its own Location, as ``_in_place_folders`` says.
     The files they work on would list as this project's pages, as a
     worktree's would, and a page edit would rewrite a file in their work.
     This project's own extra folders are the person's own grant to its
@@ -1140,7 +1154,8 @@ def _refuse_overlaps(
     if any(real_folders_overlap(left=real, right=root) for root in worktrees):
         raise LibraryFolderError(code="library_folder_worktrees_folder")
     agents_work = [
-        *_in_place_folders(session=session), *_other_projects_extra_folders(session=session, project_id=project_id),
+        *_in_place_folders(session=session, project_id=project_id),
+        *_other_projects_extra_folders(session=session, project_id=project_id),
         *others.project_folders, *others.extra_folders,
     ]
     for each in agents_work:

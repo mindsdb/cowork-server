@@ -582,6 +582,46 @@ def _shared_prompts(scene: Scene, *, project_id: str) -> Path:
     return shared
 
 
+def _a_folder_on_the_desk_that_holds_this_projects_own_folder(scene: Scene) -> Pick:
+    """~/Desk, which holds only this project's own folder, chosen when the project was made."""
+    app = scene.user / "Desk" / "app"
+    _put(folder=app, path="README.md", body=b"# App\n")
+    _move_project(db_uri=scene.store.db_uri, project_id=scene.project_id, path=app)
+    return Pick(folder=app.parent, listed=("app/README.md",))
+
+
+def _this_projects_own_folder_cowork_made(scene: Scene) -> Pick:
+    """This project's own folder when Cowork made it in the projects root, which deleting the project removes. The
+    projects root is one of Cowork's data folders wherever ``COWORK_PROJECTS_DIR`` moves it (``private_stores``)."""
+    made = Path(get_app_settings().project.root_dir) / "alpha"
+    _put(folder=made, path="notes.md", body=b"# Notes\n")
+    _move_project(db_uri=scene.store.db_uri, project_id=scene.project_id, path=made)
+    return Pick(folder=made)
+
+
+def _this_projects_own_folder_another_project_lists_as_an_extra_folder(scene: Scene) -> Pick:
+    """~/Documents/Shared prompts, which ``work`` lists as an extra folder, chosen afterwards as this project's own
+    folder: ``work``'s agents still write there unasked."""
+    with Session(db_session.get_engine(scene.store.db_uri)) as session:
+        work = ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project_by_name("work")
+    shared = _shared_prompts(scene, project_id=str(work.id))
+    _move_project(db_uri=scene.store.db_uri, project_id=scene.project_id, path=shared)
+    return Pick(folder=shared, project_name="work")
+
+
+def _a_folder_this_project_lists(scene: Scene) -> Pick:
+    """~/Documents/Alpha drafts, a folder this project lists, where Factory's agents work in place."""
+    drafts = scene.user / "Documents" / "Alpha drafts"
+    _put(folder=drafts, path="draft.md", body=b"# Draft\n")
+    with Session(db_session.get_engine(scene.store.db_uri)) as session:
+        scoped = ScopedSession(session, LOCAL_SCOPE)
+        project = ProjectService(scoped).get_project(UUID(scene.project_id))
+        ProjectRepositoryService(scoped).add_resource(project, LocalFolderResource(
+            id="alpha-drafts", name="Alpha drafts", path=str(drafts), computer_id="this-mac",
+        ))
+    return Pick(folder=drafts, project_name="alpha")
+
+
 def _a_folder_another_project_lists_as_an_extra_folder(scene: Scene) -> Pick:
     with Session(db_session.get_engine(scene.store.db_uri)) as session:
         work = ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project_by_name("work")
@@ -1371,15 +1411,25 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("a-folder-inside-another-projects-folder", "library_folder_project_folder",
          _save_row(lambda scene: Pick(folder=scene.projects / "work" / "docs", project_name="work"))), ()),
     (Row("the-projects-folder-that-holds-them", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=scene.projects, project_name="alpha"))), ()),
+         _save_row(lambda scene: Pick(folder=scene.projects, project_name="work"))), ()),
     (Row("another-projects-folder-in-another-case", "library_folder_project_folder",
          _save_row(_another_projects_folder_in_another_case)), ()),
     (Row("a-sibling-of-another-projects-folder", "allow", _save_row(_a_sibling_of_another_projects_folder)), ()),
-    # A repository's docs/ with a remote beside the project's own folder.
-    (Row("this-projects-own-folder", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=scene.projects / "app", project_name="alpha"))), ()),
-    (Row("docs-in-this-projects-own-repository", "library_folder_project_folder",
-         _save_row(lambda scene: Pick(folder=scene.projects / "app" / "docs", project_name="alpha"))), ()),
+    # The project's own folder, which the person chose, a folder inside it and one that holds it, beside the same
+    # folder when Cowork made it, when another project's agents write there, and a folder the project lists, where
+    # Factory's agents work in place.
+    (Row("this-projects-own-folder", "allow",
+         _save_row(lambda scene: Pick(folder=scene.projects / "app", listed=("README.md", "docs/architecture.md")))),
+     ()),
+    (Row("docs-in-this-projects-own-repository", "allow",
+         _save_row(lambda scene: Pick(folder=scene.projects / "app" / "docs", listed=("architecture.md",)))), ()),
+    (Row("a-folder-on-the-desk-that-holds-this-projects-own-folder", "allow",
+         _save_row(_a_folder_on_the_desk_that_holds_this_projects_own_folder)), ()),
+    (Row("this-projects-own-folder-cowork-made", "library_folder_data_folder",
+         _save_row(_this_projects_own_folder_cowork_made)), ()),
+    (Row("this-projects-own-folder-another-project-lists-as-an-extra-folder", "library_folder_project_folder",
+         _save_row(_this_projects_own_folder_another_project_lists_as_an_extra_folder)), ()),
+    (Row("a-folder-this-project-lists", "library_folder_project_folder", _save_row(_a_folder_this_project_lists)), ()),
     (Row("docs-of-a-repository-with-a-remote", "allow", _save_row(_docs_of_a_repository_with_a_remote)), ()),
     # Folders another project lists, where its agents work in place, beside a folder next to them and the notes
     # repository it names with its remote.

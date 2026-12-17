@@ -519,7 +519,6 @@ REFUSALS = [
     ("project-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
     ("inside-project-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
     ("holds-project-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
-    ("this-projects-folder", {"error": "library_folder_project_folder", "project_name": "alpha"}),
     ("listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
     ("inside-listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
     ("holds-listed-folder", {"error": "library_folder_project_folder", "project_name": "work"}),
@@ -602,15 +601,6 @@ def _picked(
             session.add(project)
             session.commit()
         return str(tmp_path / "all")
-    if case == "this-projects-folder":
-        mine = tmp_path / "alpha work"
-        mine.mkdir()
-        with Session(db_session.get_engine(factory_home.db_uri)) as session:
-            project = session.get(Project, UUID(project_id))
-            project.path = str(mine)
-            session.add(project)
-            session.commit()
-        return str(mine)
     if case == "listed-folder":
         return str(other.drafts)
     if case == "inside-listed-folder":
