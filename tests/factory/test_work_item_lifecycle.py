@@ -251,7 +251,9 @@ def test_dirty_fingerprint_and_deferred_cleanup_require_fresh_consent(work_item_
     url = f"{ROOT}/{item.id}/done"
     check = client.post(url, headers=PROVED).json()
     assert check["uncommitted_files"] == [{"work_item_id": item.id, "repo": "org/code", "branch": "fix", "path": "scratch.txt"}]
-    assert check["unpushed_branches"] == [{"work_item_id": item.id, "repo": "org/code", "branch": "fix"}]
+    assert check["unpushed_branches"] == [
+        {"work_item_id": item.id, "repo": "org/code", "branch": "fix", "commits": 0, "compare_error": None},
+    ]
     target.fingerprint = "new contents at same path"
     again = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": check["confirmation_token"]}).json()
     assert again["needs_confirm"] and not seen

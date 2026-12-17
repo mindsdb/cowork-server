@@ -264,7 +264,9 @@ def test_new_unpushed_tip_after_holder_release_needs_consent_and_remote_survives
         db.get(FactoryBranchWorktree, row_id).holder_session_id = None
     changed = cleanup.apply_item(**args, confirmed=before)
     assert changed.status == "changed" and changed.remaining == before
-    assert cleanup.inspect_item(**args).branches == [{"repo": "example/api", "branch": "factory-test"}]
+    assert cleanup.inspect_item(**args).branches == [
+        {"repo": "example/api", "branch": "factory-test", "commits": 1, "compare_error": None},
+    ]
 
     git(folder, "push", "-q", "origin", "HEAD:refs/heads/factory-test")
     published = git(repo.remote, "rev-parse", "refs/heads/factory-test")
@@ -323,8 +325,12 @@ def test_foreign_checkout_and_unavailable_remote_do_not_qualify_as_clean(make_it
     assert git(foreign, "branch", "--show-current") == "factory-test"
     git(foreign, "switch", "--detach")
     git(repo.checkout, "remote", "set-url", "origin", str(tmp_path / "absent"))
-    assert cleanup.inspect_item(**args).unavailable
-    assert cleanup.apply_item(**args, confirmed=saved).status == "unavailable"
+    # An unreachable remote can't prove the branch published, so it counts as unpushed and needs fresh consent.
+    offline = cleanup.inspect_item(**args)
+    assert not offline.unavailable and offline.branches == [
+        {"repo": "example/api", "branch": "factory-test", "commits": 0, "compare_error": "remote_unreachable"},
+    ]
+    assert cleanup.apply_item(**args, confirmed=saved).status == "changed"
     assert git(repo.checkout, "branch", "--list", "factory-test")
 
 
@@ -475,7 +481,8 @@ def test_remote_rewind_requires_consent_even_if_branch_and_first_warning_look_id
     authorized = cleanup.inspect_item(**args)
     git(repo.checkout, "push", "--force", "origin", base + ":refs/heads/factory-test")
     current = cleanup.inspect_item(**args)
-    assert current.branches == authorized.branches != []
+    assert [(b["repo"], b["branch"]) for b in current.branches] == [(b["repo"], b["branch"]) for b in authorized.branches] != []
+    assert [b["commits"] for b in (*authorized.branches, *current.branches)] == [1, 2]
     assert current.targets[0].tip == authorized.targets[0].tip
     assert cleanup.apply_item(**args, confirmed=authorized).status == "changed"
     assert git(repo.checkout, "rev-parse", "factory-test") == tip
@@ -759,3 +766,261 @@ def test_another_checkout_cannot_claim_the_ref_during_retirement(make_item, tmp_
     monkeypatch.setattr(cleanup, "_hold_head", competing_checkout)
     assert cleanup.apply_item(**args, confirmed=grant).status == "complete"
     assert checked and git(user_tree, "rev-parse", "HEAD") == git(source, "rev-parse", "main")
+
+
+def commit_locally(source: Path, branch: str = "factory-test") -> str:
+    """A commit on ``branch`` in the user's clone alone, with the same files, so no worktree shows a change."""
+    base = git(source, "rev-parse", branch)
+    tip = git(source, "commit-tree", f"{branch}^{{tree}}", "-p", base, "-m", f"local only on {branch}")
+    git(source, "update-ref", f"refs/heads/{branch}", tip, base)
+    return tip
+
+
+def push_from_another_clone(repo, branch: str = "elsewhere") -> str:
+    """A new remote branch whose commit the user's clone has never fetched."""
+    git(repo.seed, "switch", "-q", "-c", branch, "staging")
+    git(repo.seed, "commit", "-q", "--allow-empty", "-m", "pushed from another clone")
+    git(repo.seed, "push", "-q", "origin", branch)
+    return git(repo.seed, "rev-parse", "HEAD")
+
+
+def ref_state(source: Path) -> tuple[str, str, bytes | None, bytes | None]:
+    """Every ref with its target, HEAD, FETCH_HEAD and the packed-refs file of the user's clone."""
+    admin = source / ".git"
+    def read(name: str) -> bytes | None:
+        return (admin / name).read_bytes() if (admin / name).exists() else None
+    refs = git(source, "for-each-ref", "--format=%(refname) %(objectname) %(symref)")
+    return refs, (admin / "HEAD").read_text(), read("FETCH_HEAD"), read("packed-refs")
+
+
+def has_object(source: Path, oid: str) -> bool:
+    import subprocess
+
+    found = subprocess.run(["git", "cat-file", "-e", f"{oid}^{{commit}}"], cwd=source, capture_output=True, check=False)
+    return found.returncode == 0
+
+
+def ownership(args, resource_id: str = "api"):
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        row = db.exec(select(FactoryWorkItemRepositoryRow).where(
+            FactoryWorkItemRepositoryRow.work_item_id == args["work_item_id"],
+            FactoryWorkItemRepositoryRow.resource_id == resource_id,
+        )).one()
+        return row.branch_retired_at, row.retired_tip, row.branch_ownership_intervals
+
+
+def close(args, **choice):
+    """The window's Close: the check, then its confirmation with ``choice``."""
+    from cowork.factory.lifecycle_contracts import Confirmation
+    from cowork.factory.work_item_lifecycle import transition
+    from tests.factory.test_work_item_lifecycle import running
+
+    running(args["db_uri"], args["work_item_id"])
+    request = {"db_uri": args["db_uri"], "owner": args["owner"], "ids": [args["work_item_id"]], "action": "done"}
+    review = transition(**request, choice=Confirmation())
+    if review.confirmation_token is None:
+        return review, None
+    return review, transition(**request, choice=Confirmation(
+        confirm=True, confirmation_token=review.confirmation_token, **choice))
+
+
+def test_close_fetches_a_commit_another_clone_pushed_and_offers_the_unpushed_branch(make_item):
+    from cowork.factory.lifecycle_contracts import LocalBranch
+
+    args, repos = make_item("api")
+    repo = repos["api"]
+    tip = commit_locally(repo.checkout)
+    unseen = push_from_another_clone(repo)
+    assert not has_object(repo.checkout, unseen)
+    review, closed = close(args)
+    assert review.needs_confirm and review.confirmation_token and review.unavailable == []
+    assert review.unpushed_branches == [LocalBranch(work_item_id=args["work_item_id"], repo="example/api",
+                                                    branch="factory-test", commits=1, compare_error=None)]
+    assert closed is not None and closed.closed
+    assert git(repo.checkout, "rev-parse", "refs/heads/factory-test") == tip
+
+
+def test_a_branch_another_clone_built_on_counts_as_published_after_the_fetch(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    tip = commit_locally(repo.checkout)
+    git(repo.checkout, "push", "-q", "origin", f"{tip}:refs/heads/shared")
+    git(repo.seed, "fetch", "-q", "origin", "shared")
+    git(repo.seed, "switch", "-q", "-c", "shared", "FETCH_HEAD")
+    git(repo.seed, "commit", "-q", "--allow-empty", "-m", "built on the user's commit")
+    git(repo.seed, "push", "-q", "origin", "shared")
+    grant = cleanup.inspect_item(**args)
+    assert grant.branches == [] and grant.unavailable == []
+    assert [(t.unpushed, t.commits, t.compare_error) for t in grant.targets] == [(False, 0, None)]
+
+
+def test_the_compare_fetches_objects_alone_and_moves_no_ref(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    commit_locally(repo.checkout)
+    # A packed ref and a FETCH_HEAD from the user's own fetch must stay as they are.
+    git(repo.checkout, "fetch", "-q", "origin")
+    git(repo.checkout, "pack-refs", "--all")
+    unseen = push_from_another_clone(repo)
+    before = ref_state(repo.checkout)
+    assert before[2] is not None and before[3] is not None
+    inventory = cleanup.inspect_item(**args)
+    assert [(t.commits, t.compare_error, t.problem) for t in inventory.targets] == [(1, None, None)]
+    assert ref_state(repo.checkout) == before
+    assert has_object(repo.checkout, unseen)
+    assert "elsewhere" not in git(repo.checkout, "for-each-ref", "--format=%(refname)")
+
+
+def test_the_compare_fetches_only_when_a_local_commit_meets_an_unknown_tip(make_item, monkeypatch):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    fetched = []
+    fetch = cleanup._fetch_objects
+    monkeypatch.setattr(cleanup, "_fetch_objects", lambda **kw: fetched.append(kw["oids"]) or fetch(**kw))
+    # The branch has no commit beyond what the clone knows the remote holds, so the unknown tip can't matter.
+    middle = repo.advance_remote_staging()
+    git(repo.seed, "commit", "-q", "--allow-empty", "-m", "three")
+    git(repo.seed, "push", "-q", "origin", "staging")
+    git(repo.checkout, "fetch", "-q", "origin")
+    git(repo.checkout, "update-ref", "refs/heads/factory-test", middle)
+    unseen = push_from_another_clone(repo)
+    assert not cleanup.inspect_item(**args).branches and fetched == []
+    # Nothing the remote lists is unknown, so the local commit is unpushed without a fetch.
+    git(repo.checkout, "fetch", "-q", "origin")
+    commit_locally(repo.checkout)
+    assert [b["commits"] for b in cleanup.inspect_item(**args).branches] == [1] and fetched == []
+    git(repo.seed, "commit", "-q", "--allow-empty", "-m", "another")
+    git(repo.seed, "push", "-q", "origin", "elsewhere")
+    assert [b["commits"] for b in cleanup.inspect_item(**args).branches] == [1]
+    assert fetched == [[git(repo.seed, "rev-parse", "HEAD")]] and unseen != fetched[0][0]
+
+
+def test_an_unreachable_remote_offers_the_branch_counted_against_its_tracking_refs(make_item, tmp_path):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    commit_locally(repo.checkout)
+    commit_locally(repo.checkout)
+    # A tracking ref of another remote whose name starts the same doesn't count.
+    git(repo.checkout, "update-ref", "refs/remotes/origin-mirror/factory-test", "factory-test")
+    git(repo.checkout, "remote", "set-url", "origin", str(tmp_path / "absent"))
+    review, closed = close(args)
+    assert review.confirmation_token and review.unavailable == []
+    assert [(b.commits, b.compare_error) for b in review.unpushed_branches] == [(2, "remote_unreachable")]
+    assert closed is not None and closed.closed
+
+
+def test_a_failed_fetch_offers_the_branch_with_its_reason(make_item):
+    if os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 directory")
+    args, repos = make_item("api")
+    repo = repos["api"]
+    commit_locally(repo.checkout)
+    unseen = push_from_another_clone(repo)
+    # The remote still lists its branches, but can't read the new branch's commit to send it.
+    loose = repo.remote / "objects" / unseen[:2] / unseen[2:]
+    loose.chmod(0)
+    try:
+        inventory = cleanup.inspect_item(**args)
+    finally:
+        loose.chmod(0o444)
+    assert inventory.unavailable == []
+    assert inventory.branches == [{"repo": "example/api", "branch": "factory-test", "commits": 1, "compare_error": "fetch_failed"}]
+
+
+def test_a_fetch_that_leaves_a_tip_unknown_offers_the_branch_as_failed(make_item, monkeypatch):
+    args, repos = make_item("api")
+    commit_locally(repos["api"].checkout)
+    push_from_another_clone(repos["api"])
+    monkeypatch.setattr(cleanup, "_fetch_objects", lambda **_: None)
+    assert [(b["commits"], b["compare_error"]) for b in cleanup.inspect_item(**args).branches] == [(1, "fetch_failed")]
+
+
+@pytest.mark.parametrize("first", ["offline", "online"])
+def test_a_compare_that_failed_on_one_side_of_the_consent_reads_as_changed(make_item, tmp_path, first):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    tip = commit_locally(repo.checkout)
+    # The remote's URL stays the same, so only the compare's outcome differs between the two reads.
+    away = tmp_path / "remote moved away"
+    def switch() -> None:
+        if repo.remote.exists():
+            repo.remote.rename(away)
+        else:
+            away.rename(repo.remote)
+    if first == "offline":
+        switch()
+    grant = cleanup.inspect_item(**args)
+    switch()
+    assert [(b["commits"], b["compare_error"] is None) for b in grant.branches] == [(1, first == "online")]
+    assert cleanup.apply_item(**args, confirmed=grant).status == "changed"
+    assert git(repo.checkout, "rev-parse", "factory-test") == tip
+
+
+def test_close_that_keeps_the_branch_retires_only_its_folder(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    row_id, folder = make_folder(args, repo)
+    tip = commit_locally(repo.checkout)
+    review, closed = close(args)
+    assert [b.commits for b in review.unpushed_branches] == [1]
+    assert closed is not None and closed.closed and closed.results[0].pending_close is None
+    assert not folder.exists()
+    assert next((legacy_root() / "retained-worktrees" / args["work_item_id"]).glob("*/*/files/README.md")).is_file()
+    assert git(repo.checkout, "rev-parse", "refs/heads/factory-test") == tip
+    retired_at, retired_tip, intervals = ownership(args)
+    assert retired_at is None and retired_tip is None and intervals["factory-test"][-1][1] is None
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        assert db.get(FactoryWorktree, row_id).removed_at is not None
+        assert db.get(FactoryBranchWorktree, row_id).branch_retired_at is None
+
+
+def test_close_that_discards_the_branch_deletes_and_retires_it(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    _, folder = make_folder(args, repo)
+    tip = commit_locally(repo.checkout)
+    _, closed = close(args, keep_branches=False)
+    assert closed is not None and closed.closed and not folder.exists()
+    assert not git(repo.checkout, "branch", "--list", "factory-test")
+    retired_at, retired_tip, intervals = ownership(args)
+    assert retired_at is not None and retired_tip == tip and intervals["factory-test"][-1][1] is not None
+
+
+def test_keep_deletes_a_pushed_branch_and_keeps_an_unpushed_one_in_the_same_close(make_item):
+    args, repos = make_item("api")
+    repo = repos["api"]
+    git(repo.checkout, "branch", "factory-test-a", "factory-test")
+    _, main_folder = make_folder(args, repo)
+    part_id, part_folder = make_folder(args, repo, branch="factory-test-a")
+    git(repo.checkout, "push", "-q", "origin", f"{commit_locally(repo.checkout)}:refs/heads/factory-test")
+    part_tip = commit_locally(repo.checkout, "factory-test-a")
+    review, closed = close(args)
+    assert [b.branch for b in review.unpushed_branches] == ["factory-test-a"]
+    assert closed is not None and closed.closed and not main_folder.exists() and not part_folder.exists()
+    assert not git(repo.checkout, "branch", "--list", "factory-test")
+    assert git(repo.checkout, "rev-parse", "refs/heads/factory-test-a") == part_tip
+    assert ownership(args)[0] is not None
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        assert db.get(FactoryBranchWorktree, part_id).branch_retired_at is None
+
+
+def test_a_deferred_cleanup_keeps_the_choice_made_at_close(make_item):
+    from cowork.factory.models import FactoryWorkItemRow
+    from cowork.factory.work_item_lifecycle import retry_cleanup
+
+    args, repos = make_item("api")
+    repo = repos["api"]
+    row_id, folder = make_folder(args, repo, holder="build")
+    tip = commit_locally(repo.checkout)
+    _, closed = close(args)
+    assert closed is not None and closed.closed and folder.exists()
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        consent = db.get(FactoryWorkItemRow, args["work_item_id"]).cleanup_consent
+    assert [t["keep_ref"] for t in consent["targets"]] == [True]
+    with write_transaction(db_uri=args["db_uri"]) as db:
+        db.get(FactoryBranchWorktree, row_id).holder_session_id = None
+    retry_cleanup(**args)
+    with read_transaction(db_uri=args["db_uri"]) as db:
+        assert db.get(FactoryWorkItemRow, args["work_item_id"]).cleanup_consent is None
+    assert not folder.exists() and git(repo.checkout, "rev-parse", "refs/heads/factory-test") == tip
+    assert ownership(args)[0] is None

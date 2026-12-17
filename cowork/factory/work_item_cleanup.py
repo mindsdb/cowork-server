@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Literal, NamedTuple
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -31,8 +31,9 @@ from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.branch_ownership import branch_generation, record_lifetime
 from cowork.factory.contract import session_key
 from cowork.factory.git_worktree_list import checked_out_branches
+from cowork.factory.lifecycle_contracts import CompareError
 from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryHostedTab, FactoryWorkItemRepositoryRow, FactoryWorktree
-from cowork.factory.work_item_branch import GIT_TIMEOUT_SECONDS, REPOSITORY_VARIABLES, checkout_identity
+from cowork.factory.work_item_branch import FETCH_TIMEOUT_SECONDS, GIT_TIMEOUT_SECONDS, REPOSITORY_VARIABLES, checkout_identity
 from cowork.factory.work_item_contracts import WorkItemRepository
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.worktree_roots import WorktreeFolderError, legacy_root, managed_directory
@@ -46,10 +47,16 @@ class CleanupTarget(BaseModel):
     worktree_id: str | None = None
     paths: list[str] = Field(default_factory=list)
     unpushed: bool = False
+    #: The branch's commits the remote lacks, or with ``compare_error`` the ones the remote-tracking refs lack.
+    commits: int = 0
+    compare_error: CompareError | None = None
     tip: str | None = None
     remote_tip: str | None = None
     remote_identity: str | None = None
     preserve_ref: bool = False
+    #: The user chose to keep this unpushed branch: cleanup retires its folder and leaves the ref and its ownership.
+    #: The stored grant carries it (``with_kept_branches``); an inspection never sets it.
+    keep_ref: bool = False
     # The two parts let a retry recognize a removed folder whose local ref still needs retirement.
     ref_fingerprint: str = ""
     folder_fingerprint: str | None = None
@@ -70,12 +77,17 @@ class CleanupInventory(BaseModel):
         return [{"repo": t.repo, "branch": t.branch, "path": path} for t in self.targets for path in t.paths]
 
     @property
-    def branches(self) -> list[dict[str, str]]:
-        return [{"repo": t.repo, "branch": t.branch} for t in self.targets if t.unpushed]
+    def branches(self) -> list[dict[str, str | int | None]]:
+        return [{"repo": t.repo, "branch": t.branch, "commits": t.commits, "compare_error": t.compare_error}
+                for t in self.targets if t.unpushed]
 
     @property
     def unavailable(self) -> list[str]:
         return [f"{t.repo} ({t.branch}): {t.problem}" for t in self.targets if t.problem]
+
+    def with_kept_branches(self, *, keep: bool) -> CleanupInventory:
+        """The grant a confirmed close stores: each unpushed branch marked with the user's choice to keep it."""
+        return CleanupInventory(targets=[t.model_copy(update={"keep_ref": keep and t.unpushed}) for t in self.targets])
 
 
 class CleanupResult(BaseModel):
@@ -154,7 +166,7 @@ def _digest(*parts: object) -> str:
     return hashlib.sha256(json.dumps(parts, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _git(cwd: Path, *args: str, allowed: tuple[int, ...] = (0,), input_text: str = ""):
+def _git(cwd: Path, *args: str, allowed: tuple[int, ...] = (0,), input_text: str = "", timeout: int = GIT_TIMEOUT_SECONDS):
     # GitRunner fixes the process boundary and permitted transports. Status must examine the
     # files in this checkout, even when the developer started Cowork inside another repository.
     result = GitRunner().run(
@@ -162,7 +174,7 @@ def _git(cwd: Path, *args: str, allowed: tuple[int, ...] = (0,), input_text: str
         "-c", f"core.hooksPath={os.devnull}", *args, input_text=input_text, check=False,
         environment={"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
         # A shell's pathspec mode must not make the tracked-skill query return an empty index.
-        timeout=GIT_TIMEOUT_SECONDS, unset=REPOSITORY_VARIABLES | {
+        timeout=timeout, unset=REPOSITORY_VARIABLES | {
             "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
         },
     )
@@ -182,24 +194,69 @@ def _ref_tip(source: Path, ref: str) -> str | None:
     return None
 
 
-def _local_commits(source: Path, tip: str, published: list[str]) -> tuple[bool, str]:
+class _AtRisk(NamedTuple):
+    count: int
+    digest: str
+
+
+def _local_commits(*, source: Path, tip: str, published: list[str]) -> _AtRisk:
     # Bind the consent to the exact at-risk set. A remote force-push can change it even if
     # the local tip stays still. Commit IDs are independent of timestamps and walk order.
     if not published:
-        return True, _digest("all", tip)
+        return _AtRisk(int(_git(source, "rev-list", "--count", tip).stdout), _digest("all", tip))
     revisions = "\n".join([tip, *("^" + oid for oid in published)]) + "\n"
     commits = _git(source, "rev-list", "--stdin", input_text=revisions).stdout.splitlines()
-    return bool(commits), _digest(sorted(commits))
+    return _AtRisk(len(commits), _digest(sorted(commits)))
 
 
-def _unpublished(source: Path, branch: str, base: str, tip: str) -> tuple[bool, str, str | None, str | None]:
+class _Published(NamedTuple):
+    unpushed: bool
+    commits: int
+    #: The at-risk commit set's digest, which the branch's fingerprint binds.
+    digest: str
+    remote_tip: str | None
+    remote_identity: str | None
+    compare_error: CompareError | None = None
+
+
+def _missing_commits(*, source: Path, tips: list[str]) -> list[str]:
+    """The tips this clone doesn't hold as commits."""
+    if not tips:
+        return []
+    objects = _git(source, "cat-file", "--batch-check=%(objectname) %(objecttype)", input_text="\n".join(tips) + "\n")
+    return [oid for oid, kind in (entry.split(" ", 1) for entry in objects.stdout.splitlines()) if kind != "commit"]
+
+
+def _fetch_objects(*, source: Path, remote: str, oids: list[str]) -> None:
+    """Fetch the objects of ``oids`` from ``remote`` alone. No ref, HEAD or FETCH_HEAD moves, and no maintenance runs.
+    A failed fetch raises nothing: the caller checks which objects arrived."""
+    with suppress(WorkspaceError):
+        _git(source, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
+             "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules", "--no-prune",
+             "--quiet", "--", remote, *oids, timeout=FETCH_TIMEOUT_SECONDS)
+
+
+def _unverified(*, source: Path, remote: str, tip: str, remote_tip: str | None, remote_identity: str,
+                error: CompareError) -> _Published:
+    """An unpushed branch whose remote could not be compared, counted against the clone's remote-tracking refs."""
+    # Match the remote's own refs exactly. --remotes=<name> is a glob that a name with glob characters widens.
+    prefix = f"refs/remotes/{remote}/"
+    tracking = [oid for name, oid in (line.split("\t") for line in _git(
+        source, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/remotes/").stdout.splitlines())
+                if name.startswith(prefix)]
+    at_risk = _local_commits(source=source, tip=tip, published=sorted(set(tracking)))
+    return _Published(True, at_risk.count, _digest("unverified", at_risk.digest), remote_tip, remote_identity, error)
+
+
+def _unpublished(*, source: Path, branch: str, base: str, tip: str) -> _Published:
     # Factory creates branches with --no-track. A stale remote-tracking ref cannot prove that
     # removing the only local copy is safe. Consult the remote itself without updating local refs.
     names = _git(source, "remote").stdout.splitlines()
     if not names:
         # With no remote, commits already reachable from the user's base survive the cleanup.
         base_tip = _ref_tip(source, f"refs/heads/{base}")
-        return (*_local_commits(source, tip, [base_tip] if base_tip else []), None, None)
+        at_risk = _local_commits(source=source, tip=tip, published=[base_tip] if base_tip else [])
+        return _Published(at_risk.count > 0, at_risk.count, at_risk.digest, None, None)
     preferred = _git(source, "config", "--get", f"branch.{branch}.remote", allowed=(0, 1)).stdout.strip()
     if preferred not in names:
         preferred = _git(source, "config", "--get", f"branch.{base}.remote", allowed=(0, 1)).stdout.strip()
@@ -208,29 +265,28 @@ def _unpublished(source: Path, branch: str, base: str, tip: str) -> tuple[bool, 
         remote = "origin" if "origin" in names else next(iter(names)) if len(names) == 1 else ""
     if not remote or remote.startswith("-"):
         raise WorkspaceError("The repository's remote could not be identified.")
+    remote_identity = hashlib.sha256(_git(source, "remote", "get-url", "--", remote).stdout.encode()).hexdigest()
     # The user may publish HEAD under a different name without configuring an upstream.
-    advertised = _git(source, "ls-remote", "--heads", "--", remote).stdout.splitlines()
+    try:
+        advertised = _git(source, "ls-remote", "--heads", "--", remote).stdout.splitlines()
+    except WorkspaceError:
+        return _unverified(source=source, remote=remote, tip=tip, remote_tip=None, remote_identity=remote_identity,
+                           error="remote_unreachable")
     heads = {name: oid for oid, name in (line.split("\t") for line in advertised) if name.startswith("refs/heads/")}
     remote_tip = heads.get(f"refs/heads/{branch}")
-    remote_identity = hashlib.sha256(_git(source, "remote", "get-url", "--", remote).stdout.encode()).hexdigest()
     if tip in heads.values():
-        return False, _digest([]), remote_tip, remote_identity
+        return _Published(False, 0, _digest([]), remote_tip, remote_identity)
     tips = sorted(set(heads.values()))
-    known = []
-    unknown = False
-    if tips:
-        objects = _git(source, "cat-file", "--batch-check=%(objectname) %(objecttype)",
-                       input_text="\n".join(tips) + "\n")
-        for entry in objects.stdout.splitlines():
-            oid, kind = entry.split(" ", 1)
-            if kind == "commit":
-                known.append(oid)
-            else:
-                unknown = True
-    unpushed, inventory = _local_commits(source, tip, known)
-    if unpushed and unknown:
-        raise WorkspaceError("Fetch this repository to compare its current remote commits.")
-    return unpushed, inventory, remote_tip, remote_identity
+    missing = _missing_commits(source=source, tips=tips)
+    at_risk = _local_commits(source=source, tip=tip, published=[oid for oid in tips if oid not in missing])
+    if at_risk.count and missing:
+        # Another clone pushed commits this one never fetched. They may hold the branch's commits.
+        _fetch_objects(source=source, remote=remote, oids=missing)
+        if _missing_commits(source=source, tips=missing):
+            return _unverified(source=source, remote=remote, tip=tip, remote_tip=remote_tip, remote_identity=remote_identity,
+                               error="fetch_failed")
+        at_risk = _local_commits(source=source, tip=tip, published=tips)
+    return _Published(at_risk.count > 0, at_risk.count, at_risk.digest, remote_tip, remote_identity)
 
 
 def _path_parts(path: str) -> tuple[str, ...]:
@@ -573,8 +629,10 @@ def _snapshot(location: _Location) -> CleanupTarget | None:
             raise WorkspaceError("The Project checkout has moved since Factory created this worktree.")
         if location.branch == location.repository.base_branch:
             raise WorkspaceError("The recorded branch matches the Project's base branch.")
-        target.unpushed, published, target.remote_tip, target.remote_identity = _unpublished(
-            source, location.branch, location.repository.base_branch, target.tip)
+        published = _unpublished(source=source, branch=location.branch, base=location.repository.base_branch,
+                                 tip=target.tip)
+        target.unpushed, target.commits, target.compare_error = published.unpushed, published.commits, published.compare_error
+        target.remote_tip, target.remote_identity = published.remote_tip, published.remote_identity
         if row is not None and row.removed_at is None:
             target.paths, target.folder_fingerprint = _inspect_folder(
                 row, source=source, common=common, branch=location.branch, checked_out=checked_out,
@@ -584,8 +642,8 @@ def _snapshot(location: _Location) -> CleanupTarget | None:
         elif row is not None and os.path.lexists(row.path):
             raise WorkspaceError("A folder appeared at the path of a removed worktree.")
         info = common.stat()
-        target.ref_fingerprint = _digest(str(source), str(common), info.st_dev, info.st_ino, ref, target.tip, published, target.remote_tip, target.remote_identity,
-                                         generation)
+        target.ref_fingerprint = _digest(str(source), str(common), info.st_dev, info.st_ino, ref, target.tip, published.digest,
+                                         target.remote_tip, target.remote_identity, generation)
         target.fingerprint = _digest(target.ref_fingerprint, target.worktree_id, target.folder_fingerprint)
     except (WorkspaceError, WorktreeFolderError, OSError, ValueError) as error:
         target.problem = str(error) or "Git could not check the worktree."
@@ -974,6 +1032,10 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
                 if location.row is not None and location.row.removed_at is None:
                     _retire_folder(db_uri=db_uri, owner=owner, work_item_id=work_item_id, location=location, grant=old,
                                    codex_tabs=codex_tabs)
+                if old.keep_ref:
+                    # The branch stays the work item's own, unretired, so a Reopen's Start checks it out again.
+                    del remaining[location.key]
+                    continue
                 assert location.source is not None and current.tip is not None
                 deleted = _delete_owned_ref(location, current)
             except _InventoryChanged:

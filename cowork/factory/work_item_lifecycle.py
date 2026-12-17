@@ -185,7 +185,7 @@ def _manual_outcome(db: Session, item: WorkItem, action: Action, when: datetime,
 
 
 def _commit(db: Session, *, check: Check, action: Action, group: str | None, when: datetime, selection: str,
-            confirmed: str | None, operation_id: str | None) -> WorkItem:
+            confirmed: str | None, operation_id: str | None, keep_branches: bool) -> WorkItem:
     def change(session: Session, row: FactoryWorkItemRow) -> None:
         members = _members(session, check.item) if check.item.item_type == "work_item" else []
         if not check.cleanup_only:
@@ -232,7 +232,9 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                 }
         row.pending_close = None
         row.merge_check_due = False
-        row.cleanup_consent = check.inventory.model_dump(mode="json") if check.inventory and (check.inventory.targets or members) else None
+        # The user's keep choice joins the grant after the token was computed, so the token stays the one shown.
+        row.cleanup_consent = (check.inventory.with_kept_branches(keep=keep_branches).model_dump(mode="json")
+                               if check.inventory and (check.inventory.targets or members) else None)
 
     result = _change_in_transaction(session=db, owner_user_id=check.item.owner_user_id, work_item_id=check.item.id, apply=change)
     if action != "reopen" and not check.cleanup_only:
@@ -500,7 +502,8 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             when = datetime.now(UTC)
             result.results = [_commit(db, check=check, action=action, group=group, when=when,
                                       selection=selection, confirmed=choice.confirmation_token,
-                                      operation_id=choice.operation_id) for check in checks]
+                                      operation_id=choice.operation_id, keep_branches=choice.keep_branches)
+                              for check in checks]
             # A deferred cleanup's commit changes no work item's state, so it tells the coordinator nothing. A
             # replay returns its receipt (``_replay``, ``_receipt``) earlier in this function, before any commit,
             # so it never tells the coordinator twice.
