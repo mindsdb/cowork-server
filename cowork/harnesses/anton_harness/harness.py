@@ -1365,6 +1365,7 @@ class AntonHarness:
         trace_metadata: dict[str, str] | None = None,
         channel_context: ChannelContext | None = None,
         tool_messages: bool = False,
+        browser_step_lines: bool = False,
         # Keeps the turn alive while a model call is quiet (see HarnessProvider).
         model_wait: ModelWaitTicker | None = None,
         interactive: bool = True,
@@ -1543,6 +1544,7 @@ class AntonHarness:
                 disabled_connections=disabled_connections or [],
                 channel_context=channel_context,
                 tool_messages=tool_messages,
+                browser_step_lines=browser_step_lines,
                 interactive=interactive,
                 ui_locale=ui_locale,
                 docs=docs,
@@ -1898,6 +1900,7 @@ class AntonHarness:
         disabled_connections: list[dict] | None = None,
         channel_context: ChannelContext | None = None,
         tool_messages: bool = False,
+        browser_step_lines: bool = False,
         interactive: bool = True,
         ui_locale: str | None = None,
         docs: bool = False,
@@ -1922,6 +1925,7 @@ class AntonHarness:
                 disabled_connections=disabled_connections,
                 channel_context=channel_context,
                 tool_messages=tool_messages,
+                browser_step_lines=browser_step_lines,
                 interactive=interactive,
                 ui_locale=ui_locale,
                 live_app_notices=notices,
@@ -1954,6 +1958,7 @@ class AntonHarness:
         disabled_connections: list[dict] | None,
         channel_context: ChannelContext | None,
         tool_messages: bool,
+        browser_step_lines: bool,
         interactive: bool,
         live_app_notices: list[UUID],
         ui_locale: str | None = None,
@@ -2640,6 +2645,9 @@ class AntonHarness:
                 # brief when the agent acts first); without it the tool hands
                 # the content to the agent. Dropped by an anton without the field.
                 **supported_kwargs(ChatSessionConfig, tool_messages=tool_messages),
+                # Whether the client draws the browser tool's step lines and
+                # wait status. Dropped by an anton without the field.
+                **supported_kwargs(ChatSessionConfig, browser_step_lines=browser_step_lines),
                 # Chart blocks, inline artifacts and widgets (ENG-4684), which
                 # this chat draws: on unless the agent setting turned them off
                 # (ENG-4904). Dropped by an anton without the field, which

@@ -246,6 +246,13 @@ class ResponsesRequest(BaseModel):
         default=False,
         description="Cancel this streaming turn if its originating HTTP client disconnects. Reconnected tails do not own the turn.",
     )
+    # The client draws the browser tool's step lines and wait status inside
+    # its browser row. Only the client can say: an older one would draw the
+    # lines as a second, generic tool row.
+    browser_step_lines: StrictBool = Field(
+        default=False,
+        description="Whether the client draws the browser tool's step lines and wait status.",
+    )
 
     # A scripted caller's opt-out, such as a scored evaluation run: "off" runs
     # this question as MEMORY_ENABLED=false runs every turn, so it reads no

@@ -1032,6 +1032,8 @@ class ResponsesHandler:
     ui_locale: str | None = None
     schedule_id: str | None = None
     schedule_timezone: str | None = None
+    # Set from the request by handle(); a turn with no request draws no lines.
+    browser_step_lines: bool = False
 
     def __init__(
         self,
@@ -1118,6 +1120,7 @@ class ResponsesHandler:
         await require_product_permission(self.scope, "product.execute")
         from cowork.services.content_safety import check_request
         await check_request(request, scope=self.scope)
+        self.browser_step_lines = request.browser_step_lines
 
         # Identity + the running build into the run's trace metadata;
         # server-derived keys win. The build stamp (ENG-1279) is what lets a
@@ -3986,6 +3989,7 @@ class ResponsesHandler:
                 # not it can answer questions. Channel turns build their
                 # own request in turnqueue/remote_turn.py and leave it off.
                 tool_messages=True,
+                browser_step_lines=self.browser_step_lines,
                 # A member's turn in the cowork UI, where the card is saved.
                 connector_drafts=True,
                 # Rides the queued job, so the pod's anton gets it (ENG-4149).
@@ -4546,6 +4550,7 @@ class ResponsesHandler:
                 # The cowork UI (scheduled turns show there too) renders a
                 # tool's message to the user, as on the remote path.
                 tool_messages=True,
+                browser_step_lines=self.browser_step_lines,
                 model_wait=model_wait,
                 interactive=self.interactive,
                 ui_locale=self.ui_locale,

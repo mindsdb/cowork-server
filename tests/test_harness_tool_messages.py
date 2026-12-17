@@ -29,7 +29,7 @@ def test_stream_response_forwards_the_flag_and_defaults_it_off(monkeypatch):
     received = []
 
     async def _fake_build(self, conversation, **kwargs):
-        received.append(kwargs["tool_messages"])
+        received.append((kwargs["tool_messages"], kwargs["browser_step_lines"]))
         return harness.BuiltChatSession(session=_FakeSession(), turn_scratch_dir=None, seed_info=None, learns=True)
 
     monkeypatch.setattr(harness.AntonHarness, "_build_chat_session", _fake_build)
@@ -47,7 +47,8 @@ def test_stream_response_forwards_the_flag_and_defaults_it_off(monkeypatch):
 
     asyncio.run(_drain())
     asyncio.run(_drain(tool_messages=True))
-    assert received == [False, True]
+    asyncio.run(_drain(browser_step_lines=True))
+    assert received == [(False, False), (True, False), (False, True)]
 
 
 def test_only_the_ui_turn_opts_in():
@@ -84,3 +85,16 @@ def test_the_session_builder_tells_anton_where_the_person_is():
     assert "if user.proactive_mode is not False:" in source
     assert "connectors_total=len(vault_connections), plan=await desktop_plan()" in source
     assert "**supported_kwargs(ChatSessionConfig, user_progress=progress or None)" in source
+
+
+def test_browser_step_lines_come_from_the_request_and_reach_both_paths():
+    from cowork.schemas.responses import ResponsesRequest
+    from cowork.turnqueue import producer
+
+    assert ResponsesRequest.model_fields["browser_step_lines"].default is False
+    assert "self.browser_step_lines = request.browser_step_lines" in inspect.getsource(ResponsesHandler.handle)
+    for path in (ResponsesHandler._run_turn, ResponsesHandler._run_remote_turn):
+        assert "browser_step_lines=self.browser_step_lines" in inspect.getsource(path)
+    assert '"browser_step_lines": browser_step_lines' in inspect.getsource(producer.stream_remote_replies)
+    source = inspect.getsource(harness.AntonHarness._build_turn_session)
+    assert "**supported_kwargs(ChatSessionConfig, browser_step_lines=browser_step_lines)" in source

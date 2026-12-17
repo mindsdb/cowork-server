@@ -256,3 +256,36 @@ class TestModelWaitKeepAlive:
         # Sequence numbers stay strictly increasing across the exempt frames.
         seqs = [e["sequence_number"] for e in events]
         assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+
+
+class TestBrowserToolStatus:
+    async def test_a_status_goes_out_live_with_its_call_id_and_is_never_saved_or_throttled(self, monkeypatch):
+        clock = {"t": 100.0}
+        monkeypatch.setattr(sf.time, "time", lambda: clock["t"])
+        sunk: list[tuple[str, dict]] = []
+
+        chunks = [
+            c async for c in format_responses_stream(
+                _timed(
+                    clock,
+                    (100.0, StreamTaskProgress(phase="reasoning_start", message="Thinking...")),
+                    (100.01, StreamTaskProgress(phase="tool_status", message="loading", id="tc_1")),
+                    (100.02, StreamTaskProgress(phase="tool_status", message="choosing", id="tc_1")),
+                    (100.03, StreamTaskProgress(phase="tool_status", message="", id="tc_1")),
+                    (100.04, StreamTaskProgress(phase="tool_status", message="loading")),
+                ),
+                model="claude-sonnet-4-6",
+                event_sink=lambda event_type, data: sunk.append((event_type, data)),
+            )
+        ]
+        events = _parse_sse(chunks)
+
+        statuses = [e for e in events if e.get("phase") == "tool_status"]
+        assert [(e["message"], e["tool_use_id"]) for e in statuses] == [
+            ("loading", "tc_1"), ("choosing", "tc_1"), ("", "tc_1"),
+        ]
+        assert all(e["thought_role"] == "thought.progress" for e in statuses)
+        assert all(e["type"] == "response.in_progress" for e in statuses)
+        assert not [d for _, d in sunk if d.get("phase") == "tool_status"]
+        seqs = [e["sequence_number"] for e in events]
+        assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)

@@ -80,6 +80,9 @@ class HarnessProvider(Protocol):
         # as an agent message (the cowork UI). A channel bot or the
         # non-streaming API gets only the answer text.
         tool_messages: bool = False,
+        # True only for a client that draws the browser tool's step lines and
+        # wait status in its browser row (ResponsesRequest.browser_step_lines).
+        browser_step_lines: bool = False,
         # Liveness hook for silent model calls (cowork/streaming/liveness.py).
         # A harness with an anton session attaches it so the producer can keep
         # the turn alive while a model call is quiet; other harnesses accept

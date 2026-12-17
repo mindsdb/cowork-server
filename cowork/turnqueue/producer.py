@@ -1531,6 +1531,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 interactive: bool = False,
                                 scheduled: bool = False,
                                 tool_messages: bool = False,
+                                browser_step_lines: bool = False,
                                 connector_drafts: bool = False,
                                 preview_checks: bool = False,
                                 host_tools: list[dict] | None = None,
@@ -1552,6 +1553,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     channel turns never).
     `tool_messages` tells the pod the client renders a tool's message to the
     user (the cowork UI does; channel turns never).
+    `browser_step_lines` tells the pod the client draws the browser tool's
+    step lines and wait status (only a client that says so in its request).
     `connector_drafts` asks for the pod's connector template tool. It reaches
     the job only with the deployment setting on, in org mode, for a turn with
     a user; the caller passes it only where a member sees and saves the card.
@@ -1822,6 +1825,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # The cowork UI renders a tool's message to the user as an
               # agent message; without this the pod hands it to the agent.
               "tool_messages": tool_messages,
+              # An older pod ignores the key.
+              "browser_step_lines": browser_step_lines,
               # The pod teaches inline charts and widgets only with a JSON true;
               # an older pod ignores the key.
               "inline_visuals": inline_visuals,

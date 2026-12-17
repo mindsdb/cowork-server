@@ -56,6 +56,7 @@ from cowork.schemas.responses import (
 from cowork.schemas.artifact_card import ArtifactCard
 from cowork.streaming.addons import TurnAddon
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, model_wait_sse
+from cowork.streaming.sse import sse_frame
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +319,23 @@ PHASE_LABELS = {
 }
 
 PROGRESS_THROTTLE = 0.25  # seconds
+
+# A browser call's wait status (anton's browser tool, only for a client that
+# sent `browser_step_lines`). `message` is a code the cowork UI words.
+TOOL_STATUS_PHASE = "tool_status"
+
+
+def tool_status_sse(*, message: str, tool_use_id: str, sequence_number: int) -> str:
+    """One ``tool_status`` frame as an SSE string, kept out of ``event_sink``."""
+    return sse_frame("response.in_progress", {
+        "type": "response.in_progress",
+        "sequence_number": sequence_number,
+        "thought_role": Role.thought_progress.value,
+        "phase": TOOL_STATUS_PHASE,
+        "message": message,
+        "tool_use_id": tool_use_id,
+        "at_ms": int(time.time() * 1000),
+    })
 
 # How anton's result opens for a cell it never ran, such as a write the user
 # didn't approve (anton.core.utils.scratchpad._refusal). Plain text, not a
@@ -1220,6 +1238,14 @@ async def format_responses_stream(
                     sequence_number=seq,
                 )
                 continue
+            # A browser call's wait status: a code the UI words, replaced by
+            # the next one. Live only, like model_wait: a reload shows the
+            # steps, and a stale wait would read as a hang.
+            if phase_str == TOOL_STATUS_PHASE:
+                if event.id:
+                    seq += 1
+                    yield tool_status_sse(message=event.message or "", tool_use_id=event.id, sequence_number=seq)
+                continue
             # Latched ahead of the throttling below: this notice is
             # rate-limited like any other, but the reset it implies is not.
             if phase_str == "continuation":
@@ -1270,9 +1296,11 @@ async def format_responses_stream(
                 # line would also leave the renderer's lazily-created tool
                 # step missing, so a later tool_done would close nothing.
                 #
-                # Invariant: a tool emits a handful of these per run (today
-                # only anton's generate_artifact, one line per pipeline
-                # step). A tool that streams many lines must not use
+                # Invariant: a tool emits a handful of these per run (anton's
+                # generate_artifact, one line per pipeline step, and the
+                # browser tool, one per step it took, at most its step limit,
+                # for a client that sent `browser_step_lines`). A tool that
+                # streams many lines must not use
                 # tool_progress — the live tail has its own tool_peek phase,
                 # relayed only to hosts that set live_tool_peek (this server
                 # does not). If that ever changes, revisit this exemption,
