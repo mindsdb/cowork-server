@@ -2407,6 +2407,7 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="PUT", path=FACTORY_PROJECT_EXTRA_FOLDERS_PATH),
     FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_LIBRARY_FOLDER_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH),
     FactorySignedInRoute(method="POST", path=REPOSITORY_IMPORT_ADD_PATH),
     FactorySignedInRoute(method="POST", path=REPOSITORY_IMPORT_PREVIEW_PATH),
     FactorySignedInRoute(method="PATCH", path=FACTORY_PROJECT_SHARED_CONTEXT_PATH),
