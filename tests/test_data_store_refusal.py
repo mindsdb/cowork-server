@@ -11,10 +11,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import Table, create_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
+from sqlmodel.main import default_registry
 
 from cowork.db import migrations
 from cowork.db.data_store_refusal import (
@@ -24,7 +25,6 @@ from cowork.db.data_store_refusal import (
     refusal_line,
 )
 from cowork.db.migrations import (
-    _model_tables,
     INITIAL_REVISION,
     INITIAL_SCHEMA_TABLES,
     DatabaseSchemaAheadError,
@@ -41,21 +41,13 @@ def _uri(path: Path) -> str:
     return f"sqlite:///{path}"
 
 
-def _cowork_model_tables() -> frozenset[str]:
-    """This build's model tables: every table a cowork model module defines
-    (_model_tables), less the test-only ones other test modules add to
-    SQLModel.metadata, such as test_scoped_session's notes. A shard that ran
-    one of those first would add them to a store built from the metadata."""
-    _model_tables()
-    return frozenset(
-        mapper.local_table.name for mapper in SQLModel._sa_registry.mappers
+def _app_tables() -> dict[str, Table]:
+    """The tables cowork's own models define: other test modules add theirs to the shared metadata."""
+    return {
+        mapper.local_table.name: mapper.local_table
+        for mapper in default_registry.mappers
         if mapper.class_.__module__.startswith("cowork.")
-    )
-
-
-def _create_model_tables(engine) -> None:
-    """Create this build's model tables only (_cowork_model_tables)."""
-    SQLModel.metadata.create_all(engine, tables=[SQLModel.metadata.tables[name] for name in sorted(_cowork_model_tables())])
+    }
 
 
 def _model_built_store(folder: Path) -> Path:
@@ -66,7 +58,7 @@ def _model_built_store(folder: Path) -> Path:
     path = folder / "cowork.db"
     engine = create_engine(_uri(path))
     try:
-        _create_model_tables(engine)
+        SQLModel.metadata.create_all(engine, tables=list(_app_tables().values()))
     finally:
         engine.dispose()
     _seed_project(path)
@@ -338,7 +330,7 @@ def test_an_in_memory_store_follows_the_same_rule(capfd, upgrade_unstamped_store
     connection, and that path refuses and upgrades alike."""
     engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     try:
-        _create_model_tables(engine)
+        SQLModel.metadata.create_all(engine)
         if not upgrade_unstamped_store:
             with pytest.raises(UnstampedDataStoreError):
                 run_schema_migrations(engine, "sqlite://")
@@ -360,8 +352,8 @@ def test_the_later_tables_are_read_with_every_model_module_loaded():
 
     run = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120, check=True)
 
-    assert set(json.loads(run.stdout.splitlines()[-1])) == set(_cowork_model_tables())
-    assert INITIAL_SCHEMA_TABLES < set(_cowork_model_tables())
+    assert set(json.loads(run.stdout.splitlines()[-1])) == set(_app_tables())
+    assert INITIAL_SCHEMA_TABLES < set(_app_tables())
 
 
 #: The revision that the one creating the channel tables follows.

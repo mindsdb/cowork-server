@@ -803,7 +803,12 @@ def notify_proposer_in_transaction(
 def start_coordinator(
     *, db_uri: str, owner: str, request: FactoryCoordinatorStartRequest,
 ) -> FactoryCoordinatorStartReceipt:
-    """Open the project's coordinator proposal and record the start card's click on it, in one write.
+    """Open the project's coordinator proposal and record the user's go on it, in one write.
+
+    The user's go is a click on Start or on the panel's start card, or the
+    desktop's start when the user enters Factory or picks a project, which it
+    sends with no click only on a MindsHub pick. Each one records the go with
+    ``go_by`` "click".
 
     A failed launch withdraws the proposal (``launches.fail_launch``), so each
     start opens a fresh one. A retry answers from the stored row before it

@@ -1,9 +1,12 @@
 """The Cowork project's coordinator: its launch name, its start line, and the panel's read.
 
-Each user runs at most one coordinator per Cowork project. It starts from the
-panel's start card, answers the user in its panel, reads the project's agents
-and work items, and proposes agents for the user to start. It starts nothing
-itself and works on no work item.
+Each user runs at most one coordinator per Cowork project. It starts on the
+user's go: a click on Start or on the panel's start card, or entering Factory
+or picking a project in the desktop, each recorded with go_by "click". With
+no click, the desktop starts a new one only on a MindsHub pick. It
+answers the user in its panel, reads the project's agents and work items, and
+proposes agents for the user to start. It starts nothing itself and works on
+no work item.
 """
 
 import re
@@ -15,10 +18,10 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import proposal_of
 from cowork.factory.contract import HostedHarness, LaunchMode
-from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, read_card
+from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, left_stopped, read_card
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.send_record_contracts import COORDINATOR_PREPARE_LINE, COORDINATOR_SUGGEST_LINE
 from cowork.factory.session_launches import agent_names, coordinator_launch_in_transaction, hosted_launch_mode
 from cowork.factory.session_rows import read_session_row_in_transaction
@@ -65,6 +68,9 @@ class FactoryCoordinatorSession(BaseModel):
     harness: HostedHarness
     #: The saved Claude payer a resumed tab will use; Codex has no Claude payer.
     launch_mode: LaunchMode | None = None
+    #: True while the coordinator is ``stopped`` and the user closed this stop's Restart card with Leave it
+    #: stopped, so the desktop leaves it stopped on entering Factory or picking the project. False in any other state.
+    left_stopped: bool = False
 
 
 class FactoryCoordinatorReply(BaseModel):
@@ -247,6 +253,8 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         tab = session.get(FactoryHostedTab, launch.session_id)
         launch_mode = hosted_launch_mode(launch=launch, tab=tab)
         card = read_card(session=session, owner=owner, project_id=project.project_id, session_id=launch.session_id)
+        record = session.get(FactorySessionRow, launch.session_id)
+        stayed_stopped = record is not None and left_stopped(session, record)
     # The go check refuses a session ID that launched before, and its launch
     # event writes the agent's row in the same write, so the row is there.
     # Should a store lack it, the panel answers from the launch alone.
@@ -258,6 +266,7 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         launch_seq=launch.seq,
         harness=launch.harness,
         launch_mode=launch_mode,
+        left_stopped=stayed_stopped,
     )
     return FactoryCoordinator(
         project_id=project.project_id, name=project.name, coordinator=running, lifecycle=card, replies=replies, started=started,

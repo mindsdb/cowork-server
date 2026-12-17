@@ -26,8 +26,8 @@ from cowork.factory.ask_answers import (
     PermissionAnswer, PlanAnswer, QuestionAnswer, ReachesPeopleAnswer, WindowAnswer, invalid_answer, prepare_opening,
 )
 from cowork.factory.ask_broker import (
-    AskBroker, AskHold, HoldLost, awaits_draft_pr_call, finish_in_transaction, get_ask_broker, prompt_gone_in_transaction,
-    record_opening_in_transaction,
+    AGENT_INTERRUPTED, DENIED_BY_ANOTHER_HOOK, AskBroker, AskHold, HoldLost, awaits_draft_pr_call, finish_in_transaction,
+    get_ask_broker, prompt_gone_in_transaction, record_opening_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
@@ -555,6 +555,49 @@ def _to_ms(at: datetime) -> datetime:
     return at.replace(microsecond=at.microsecond // 1000 * 1000)
 
 
+def _settled_calls(row: AskRow, mark: HookMatch, calls: TranscriptCalls, *, twins: bool) -> list[str]:
+    """The settled calls in ``calls`` that ``row``'s dialog can be, by Claude Code's tool_use id. One id means the
+    ask's own call settled, none that it hasn't yet, and more that nothing tells which one it is."""
+    if mark.reported_tool_id is not None and not twins:
+        return [tool_id for tool_id in calls.results if id_digest(tool_id) == mark.reported_tool_id]
+    # A denied tool never runs, so no report names its call, and a twin ask's report can name the other
+    # ask's call. Find the call by its input in the ask's prompt, among the calls this ask's dialog can
+    # belong to: made before the ask opened, and settled after. The same command's earlier run settled
+    # before the dialog opened, and a later run was made after it. The ask's own call always qualifies,
+    # so a second one leaves the ask unknown.
+    opened = _to_ms(row.opened_at)
+    # A subagent's file holds only its own calls.
+    return [tool_id for tool_id, result in calls.results.items()
+            if (calls.subagent or id_digest(result.prompt_id) == mark.prompt)
+            and (use := calls.uses.get(tool_id)) is not None
+            and tool_key(use.name, use.input) == mark.input and use.at <= row.opened_at and result.at >= opened]
+
+
+def _denied_by_another_hook(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bool) -> bool:
+    """Whether Claude Code rejected this unanswered ask's call on another PermissionRequest hook's deny.
+
+    A plugin can add such a hook: GitKraken CLI 3.1.82's blocking hook denies the older of two requests in one
+    session as soon as the newer one arrives. Claude Code applies that deny at once, reports it to no hook and
+    leaves this ask's own hook holding, so only the transcript tells that the card has nothing left to answer
+    (``fixtures/claude_2_1_351/two_reads_other_hook_denies_older.jsonl``). The window's answer always comes with
+    ``sent_at``, and Cowork's own decisions at once open no ask, so a hook's deny on an unanswered ask is another
+    hook's."""
+    if mark.origin != "PermissionRequest" or mark.input is None or (mark.agent and mark.agent_id is None):
+        return False
+    try:
+        calls = transcript.calls(mark.conversation, agent=mark.agent_id if mark.agent else None)
+    except TranscriptUnreadable:
+        return False
+    if calls is None:
+        return False
+    ids = _settled_calls(row, mark, calls, twins=twins)
+    if len(ids) != 1:
+        return False
+    permission, decided = calls.results[ids[0]].permission, calls.hook_decisions.get(ids[0])
+    return (decided is not None and decided.decision == "deny" and permission is not None
+            and permission.source == "hook" and permission.decision == "reject")
+
+
 def _verdict(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bool) -> Verdict:
     """Which answer Claude Code applied to this sent ask, as its transcript records it.
 
@@ -570,20 +613,7 @@ def _verdict(row: AskRow, mark: HookMatch, transcript: _Transcript, *, twins: bo
         return "pending"
     if calls is None:
         return "unknown"
-    if mark.reported_tool_id is not None and not twins:
-        ids = [tool_id for tool_id in calls.results if id_digest(tool_id) == mark.reported_tool_id]
-    else:
-        # A denied tool never runs, so no report names its call, and a twin ask's report can name the other
-        # ask's call. Find the call by its input in the ask's prompt, among the calls this ask's dialog can
-        # belong to: made before the ask opened, and settled after. The same command's earlier run settled
-        # before the dialog opened, and a later run was made after it. The ask's own call always qualifies,
-        # so a second one leaves the ask unknown.
-        opened = _to_ms(row.opened_at)
-        # A subagent's file holds only its own calls.
-        ids = [tool_id for tool_id, result in calls.results.items()
-               if (calls.subagent or id_digest(result.prompt_id) == mark.prompt)
-               and (use := calls.uses.get(tool_id)) is not None
-               and tool_key(use.name, use.input) == mark.input and use.at <= row.opened_at and result.at >= opened]
+    ids = _settled_calls(row, mark, calls, twins=twins)
     if not ids:
         return "pending"
     if len(ids) > 1:
@@ -643,6 +673,11 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
     began = hook.relay_started_at() or hook.received_at
     calls = Counter((mark.prompt, mark.input) for mark in marks.values())
     ends_turn = isinstance(payload, (Stop, StopFailure, Interrupt, SubagentStop))
+    # The window's own Deny stopped the turn, as Esc does, so Claude Code rejected every other call whose dialog the
+    # turn showed. No one answered those (``fixtures/claude_2_1_351/two_reads_deny_newer_first.jsonl``).
+    denied_here = ends_turn and any(
+        sent[row.ask_id] and _ends_with_turn(row, payload) and _stopped_by_sent_deny(row, marks[row.ask_id], payload)
+        for row in rows)
     hook_prompt = id_digest(payload.prompt_id)
     closed = []
     for row in rows:
@@ -652,7 +687,7 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
         # The main thread moved to another prompt, so Claude Code has written every result of this one. A teammate's
         # dialog outlives the lead's turns, so only its own hooks settle it.
         later_prompt = not same_prompt and payload.agent_id is None and _writers_own(row)
-        verdict: Verdict | Literal["ended"]
+        verdict: Verdict | Literal["ended", "interrupted", "other_hook"]
         if isinstance(payload, SessionEnd):
             if not sent[row.ask_id]:
                 verdict = "ended"
@@ -692,13 +727,21 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
                 verdict = _verdict(row, mark, transcript, twins=twins)
                 if verdict == "pending" and not (turn_ended or later_prompt):
                     continue
+        elif not sent[row.ask_id] and _owners(row, payload) and _denied_by_another_hook(row, mark, transcript,
+                                                                                         twins=twins):
+            # Only the ask's own agent's hooks look, such as the reminder of its next dialog. They come only around
+            # that agent's own calls and dialogs, so a busy subagent or teammate reads no transcript for this ask.
+            verdict = "other_hook"
         elif ends_turn and _ends_with_turn(row, payload):
             # The turn ended, so the dialogs of its own agent are gone. An
             # Interrupt whose reason is permission_denied is the user's Esc on
             # the dialog.
             if isinstance(payload, Interrupt):
                 _interrupted(row)
-            verdict = _verdict(row, mark, transcript, twins=twins) if sent[row.ask_id] else "terminal"
+            if sent[row.ask_id]:
+                verdict = _verdict(row, mark, transcript, twins=twins)
+            else:
+                verdict = "interrupted" if denied_here else "terminal"
         elif sent[row.ask_id] and later_prompt:
             verdict = _verdict(row, mark, transcript, twins=twins)
         elif (isinstance(payload, UserPromptSubmit) and payload.agent_id is None and _writers_own(row)
@@ -746,6 +789,10 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
         elif verdict == "ended":
             finish_in_transaction(session=db, row=row, state="withdrawn", source="hook",
                                   reason="Conversation ended" if payload.reason in ("clear", "resume") else "Agent ended")
+        elif verdict == "interrupted":
+            finish_in_transaction(session=db, row=row, state="withdrawn", source="hook", reason=AGENT_INTERRUPTED)
+        elif verdict == "other_hook":
+            finish_in_transaction(session=db, row=row, state="withdrawn", source="hook", reason=DENIED_BY_ANOTHER_HOOK)
         else:
             finish_in_transaction(session=db, row=row, state="withdrawn", source="hook", reason="Answer source unconfirmed")
         closed.append(row.ask_id)

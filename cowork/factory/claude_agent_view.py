@@ -28,8 +28,12 @@ launch when that comes later.
   moves on, or waits for something else, closes the ask as answered in the
   Terminal.
 - A permission prompt that still shows 5 seconds after the window's allow of
-  the newest wait, with no hook since but Claude Code's reminder of that
-  prompt, sends that ask back to the Terminal, once. Claude Code 2.1.348 waits
+  the oldest open wait, the one on screen, with no hook since but Claude
+  Code's reminder of that prompt, sends that ask back to the Terminal, once.
+  Claude Code keeps a newer dialog waiting behind the one on screen, so an
+  allow of a newer wait never goes back. Nor does the oldest wait's allow
+  while a newer wait has no answer sent, since that wait's prompt shows once
+  Claude Code applied the allow. Claude Code 2.1.348 waits
   for every PermissionRequest hook before it applies an answer, so another hook
   of the user's can hold the prompt after the allow. Claude Code 2.1.350
   applies the first answer at once. The ask keeps the answer and
@@ -250,6 +254,11 @@ def _open_waits(*, db: Session, session_id: str) -> list[AskRow]:
     return [row for row in rows if not opened_ahead(kind=row.kind, source=row.source)]
 
 
+def _reported(wait: AskRow) -> bool:
+    """Whether the wait's tool already ran and reported, so its dialog is gone (``claude_permission_asks._settle``)."""
+    return wait.hook_match is not None and HookMatch.model_validate(wait.hook_match).reported_tool_id is not None
+
+
 @dataclass
 class _Step:
     """One matched session in one poll."""
@@ -370,16 +379,28 @@ class _Step:
     def _still_asks(self, *, waits: list[AskRow]) -> None:
         """An Inbox allow that left the permission prompt showing sends its ask back to the Terminal, once.
 
-        Only the newest wait can be the prompt that shows, and a hook since the
-        allow, such as another tool's request, means the agent moved on. Claude
-        Code's reminder of the prompt on screen is a hook too, which can come
-        after a quick allow, so a reminder the ask recorded (``reminded_at``)
-        doesn't count as one. The ask keeps its answer and its hold: Claude Code
-        applies the allow once its other hooks let go, which a held hook makes
-        late, and its record then settles the ask as the Inbox's answer."""
-        if not waits:
+        Claude Code shows the oldest dialog still open and keeps one that
+        arrives while another is on screen waiting behind it, so only the
+        oldest open wait can be the prompt that shows. An allow of a newer
+        wait, which the Inbox answers while the older one shows, leaves the
+        prompt showing and stays with the Inbox. Once Claude Code applies the
+        oldest wait's allow, its tool runs and the next dialog shows, so while a
+        newer wait has no answer sent, the prompt that shows may be that one's,
+        and the allow stays with the Inbox too. A hook since the allow, such as
+        another tool's request, means the agent moved on. Claude Code's reminder
+        of the prompt on screen is a hook too, which can come after a quick
+        allow, so a reminder the ask recorded (``reminded_at``) doesn't count as
+        one. The ask keeps its answer and its hold: Claude Code applies the
+        allow once its other hooks let go, which a held hook makes late, and its
+        record then settles the ask as the Inbox's answer. A wait whose tool
+        already reported (``reported_tool_id``) has no dialog left, and stays
+        open only until Claude Code's record settles it, so it never counts as
+        the prompt that shows. An allowed tool that runs and hasn't reported yet
+        can't be told from a dialog that still shows, so its wait still counts."""
+        on_screen = [wait for wait in waits if not _reported(wait)]
+        if not on_screen or any(wait.sent_at is None for wait in on_screen[1:]):
             return
-        row = waits[-1]
+        row = on_screen[0]
         mark = HookMatch.model_validate(row.hook_match) if row.hook_match is not None else None
         if (mark is not None and mark.terminal_reason is None and mark.launch == self.launch.seq and row.source == "hook"
                 and row.kind == "permission" and row.sent_at is not None and row.decision in ALLOWS

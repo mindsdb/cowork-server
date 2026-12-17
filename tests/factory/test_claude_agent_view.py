@@ -1399,6 +1399,84 @@ def test_an_allow_whose_agent_moved_on_keeps_its_inbox(home, monkeypatch):
     assert broker.holding(ask_id=first.ask_id)
 
 
+def _two_dialogs(home) -> tuple[int, list[AskRow]]:
+    """Two parallel calls' PermissionRequests, 0.4 s apart, as Claude Code 2.1.351 fires them
+    (``fixtures/claude_2_1_351/two_reads_newer_first.jsonl``). Claude Code shows the older one's dialog."""
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup")
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1")
+    bash(3, home, seq, permissions, command="cat alpha/SKILL.md")
+    bash(3.4, home, seq, permissions, command="cat beta/SKILL.md")
+    return seq, asks(home)
+
+
+def _returned(home) -> list[str]:
+    return [data["ask_id"] for kind, _, data in stored(home) if kind == "ask.returned"]
+
+
+def test_an_allow_of_the_newer_dialog_while_the_older_one_shows_stays_with_the_inbox(home):
+    seq, (older, newer) = _two_dialogs(home)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    sent = broker.answer(ask_id=newer.ask_id, body={"decision": "allow_once"}).sent_at
+    # The older call's dialog still shows, and the newer call ran on the hook's allow before any poll.
+    for seconds in (6, 11):
+        poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=seconds))
+    assert [(row.answerable_in, ask_from_row(row=row).terminal_reason) for row in asks(home)] == [
+        (["inbox", "tab"], None), (["inbox", "tab"], None),
+    ]
+    assert _returned(home) == [] and broker.holding(ask_id=older.ask_id) and broker.holding(ask_id=newer.ask_id)
+
+
+def test_the_oldest_allow_whose_prompt_still_shows_goes_back_once_no_newer_dialog_waits_unanswered(home):
+    seq, (older, newer) = _two_dialogs(home)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    broker.answer(ask_id=newer.ask_id, body={"decision": "allow_once"})
+    sent = broker.answer(ask_id=older.ask_id, body={"decision": "allow_once"}).sent_at
+    # Another hook of the user's holds the older call's prompt on screen after both allows.
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=4.9))
+    assert _returned(home) == []
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=6))
+    assert _returned(home) == [older.ask_id]
+    returned, allowed = asks(home)
+    assert (returned.answerable_in, ask_from_row(row=returned).terminal_reason) == (["tab"], "still_asks")
+    assert (allowed.answerable_in, ask_from_row(row=allowed).terminal_reason) == (["inbox", "tab"], None)
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=11))
+    assert _returned(home) == [older.ask_id]
+
+
+def test_a_newer_allow_whose_prompt_still_shows_goes_back_once_the_older_tool_reported(home, tmp_path):
+    """The older dialog's tool ran on its allow and reported, so its dialog is gone, though its ask stays open until
+    Claude Code writes the result. The prompt that shows is the newer one's."""
+    transcript = tmp_path / "projects" / "-test-project" / f"{CONVERSATION}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("")
+    seq = launch(home)
+    permissions = ClaudePermissions(home.db_uri)
+    hook(home, seq, 1, "SessionStart", source="startup", transcript_path=str(transcript))
+    hook(home, seq, 2, "UserPromptSubmit", prompt="Ship", prompt_id="p1", transcript_path=str(transcript))
+    bash(3, home, seq, permissions, command="cat alpha/SKILL.md", transcript_path=str(transcript))
+    bash(3.4, home, seq, permissions, command="cat beta/SKILL.md", transcript_path=str(transcript))
+    older, newer = asks(home)
+    broker = get_ask_broker(db_uri=home.db_uri)
+    sent_older = broker.answer(ask_id=older.ask_id, body={"decision": "allow_once"}).sent_at
+    # The report comes before the newer allow, so the agent hasn't moved on since that allow.
+    report = (sent_older - START).total_seconds() + 0.001
+    hook(home, seq, report, "PostToolUse", permissions=permissions,
+         prompt_id="p1", tool_name="Bash", tool_use_id="t-alpha", tool_input={"command": "cat alpha/SKILL.md"},
+         tool_response={"stdout": ""}, transcript_path=str(transcript))
+    reported, waiting = asks(home)
+    assert (reported.state, HookMatch.model_validate(reported.hook_match).reported_tool_id is not None) == ("open", True)
+    sent = broker.answer(ask_id=newer.ask_id, body={"decision": "allow_once"}).sent_at
+    assert sent > at(report)
+    # Another hook of the user's holds the newer call's prompt on screen after its allow.
+    poll(home, seq, 0, "waiting", "permission prompt", polled_at=sent + timedelta(seconds=6))
+    assert _returned(home) == [newer.ask_id]
+    reported, returned = asks(home)
+    assert (returned.answerable_in, ask_from_row(row=returned).terminal_reason) == (["tab"], "still_asks")
+    assert (reported.answerable_in, ask_from_row(row=reported).terminal_reason) == (["inbox", "tab"], None)
+
+
 def test_a_hook_since_the_allow_keeps_its_inbox(home, monkeypatch):
     seq = launch(home)
     permissions = ClaudePermissions(home.db_uri)

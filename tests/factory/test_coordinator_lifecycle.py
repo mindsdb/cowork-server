@@ -472,6 +472,60 @@ async def test_leave_it_stopped_closes_the_restart_card_until_the_next_stop(stor
         assert again["ask_id"] != offered["ask_id"]
 
 
+async def _coordinator_read(client, store) -> tuple[str, bool]:
+    """The coordinator's state and ``left_stopped``, as the panel's read answers them."""
+    answer = await client.get(FACTORY_COORDINATOR_PATH, params={"project_id": store.project_id}, headers=BEARER)
+    assert answer.status_code == 200, answer.text
+    running = answer.json()["coordinator"]
+    return running["state"], running["left_stopped"]
+
+
+async def test_the_read_says_a_coordinator_was_left_stopped_until_its_next_stop(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC), wait_for_prompt=False)
+        assert await _coordinator_read(client, store) == ("starting", False)
+        append_event(db_uri=store.db_uri, event=ev.SessionStarted(
+            **hook_scope(store=store, agent=agent), at=datetime.now(UTC), data=ev.SessionStartedData(cwd="/work/wt"),
+        ))
+        worked(store=store, agent=agent, turns=1)
+        assert await _coordinator_read(client, store) == ("idle", False)
+        write_note(store=store, agent=agent, text="Resume here", coordinator=True)
+        await stop_now(client=client, agent=agent)
+        # A stop whose Restart card is still open was not left stopped.
+        offered = await card(client, store)
+        assert offered["kind"] == "coordinator_restart"
+        assert await _coordinator_read(client, store) == ("stopped", False)
+        typed_at = datetime.now(UTC)
+        assert (await answer(client, store, offered, "cancel")).status_code == 200
+        assert await _coordinator_read(client, store) == ("stopped", True)
+        # The person typed in its terminal just before the click, and the turn's hook arrives after it, so the
+        # coordinator runs again with a state_since before the Leave it stopped.
+        scope = hook_scope(store=store, agent=agent)
+        append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+            **scope, at=typed_at, data=ev.TurnStartedData(turn_index=2, opened_by="user"),
+        ))
+        assert await _coordinator_read(client, store) == ("working", False)
+        append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
+        assert await _coordinator_read(client, store) == ("idle", False)
+        # A later stop starts after the earlier Leave it stopped, so it reads as not left stopped, its Restart card
+        # open or closed.
+        await stop_now(client=client, agent=agent)
+        again = await card(client, store)
+        assert await _coordinator_read(client, store) == ("stopped", False)
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.get(AskRow, again["ask_id"]).state = "withdrawn"
+        assert await _coordinator_read(client, store) == ("stopped", False)
+
+
+async def test_the_read_of_a_coordinator_with_no_row_is_not_left_stopped(store):
+    """The panel answers from the launch alone when the store lacks the coordinator's row."""
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC), wait_for_prompt=False)
+        with write_transaction(db_uri=store.db_uri) as db:
+            db.delete(db.get(FactorySessionRow, agent.session_id))
+        assert await _coordinator_read(client, store) == ("starting", False)
+
+
 def _due_now(store):
     with read_transaction(db_uri=store.db_uri) as db:
         return list(_due(db, datetime.now(UTC)))

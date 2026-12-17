@@ -199,6 +199,8 @@ def test_proposals_rule_cards_and_a_reply_about_waiting_never_request_attention(
     assert {a["ask_id"] for a in state["open_asks"]} == {"next", proposal["ask_id"]}
     card, = [a for a in state["open_asks"] if a["kind"] == "rule_proposal"]
     assert card["rules"][0]["quote_turn_id"] == turn.row.event_id and not card["queue_blocked"]
+    # The snapshot always sends the holder's id, null when nothing holds the ask.
+    assert "queue_blocked_by" in card and card["queue_blocked_by"] is None
     assert state["sessions"][0]["state"] == "idle"
     append_event(db_uri=uri, event=ev.TurnStarted(**scope, source="hook", data=ev.TurnStartedData(turn_index=1, opened_by="user")))
     assert _snapshot(client=client)["sessions"][0]["state"] == "working"
