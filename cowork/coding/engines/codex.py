@@ -209,7 +209,9 @@ class CodexEngineSession:
         if code_sandbox_on():
             raise RuntimeError(NO_CODE_MODE_DETAIL)
 
-        from openai_codex.client import CodexClient, CodexConfig
+        from openai_codex.client import CodexConfig
+
+        from cowork.coding.engines.codex_client import PatchFilesCodexClient
 
         if not credentials.minds_api_key:
             raise RuntimeError(runtime_credential.missing_minds_key_message())
@@ -237,7 +239,7 @@ class CodexEngineSession:
             client_name="mindshub_cowork",
             client_title="MindsHub Cowork",
         )
-        self._client = CodexClient(config=client_config, approval_handler=approval_handler)
+        self._client = PatchFilesCodexClient(config=client_config, approval_handler=approval_handler)
         self._workspace = workspace
         self._terminal_workspace = codex_config.terminal_workspace(
             cowork_root,
@@ -299,7 +301,10 @@ class CodexEngineSession:
             if existing_session_id:
                 response = self._client.thread_resume(existing_session_id, thread_params)
             else:
-                response = self._client.thread_start(thread_params)
+                # A thread that can ask sends the model's raw items, so the client names a patch's files on the
+                # request to approve it (PatchFilesCodexClient). Codex takes this on a new thread only.
+                raw_events = thread_params.get("approvalPolicy") != "never"
+                response = self._client.thread_start({**thread_params, "experimentalRawEvents": raw_events})
         except Exception:
             try:
                 self._client.close()
