@@ -22,7 +22,7 @@ from cowork.factory.ask_answers import hook_question_texts
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import draft_pr_of, linear_kind_of
 from cowork.factory.branch_worktrees import branch_operation_lock
-from cowork.factory.contract import SESSION_ID_PATTERN
+from cowork.factory.contract import SESSION_ID_PATTERN, SessionCloseEnd
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.handoffs import wrote_closing_note
 from cowork.factory.inbox_new import read_waiting_line
@@ -39,7 +39,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
-from cowork.factory.work_item_close_ends import close_ends
+from cowork.factory.work_item_close_ends import close_ends, processless_ends
 from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import (
@@ -538,9 +538,12 @@ def close_answered(*, db_uri: str, owner: str, work_item_id: str, session_id: st
     """Close a General work item as Done after the person's End of its Answer, once Answer wrote its answer as its
     closing note: no agent follows Answer, and its hand-off tells the person that End closes the question. An Answer
     that Run again replaced holds the Run again's ask as its newest hand-off, so its End closes nothing. The close
-    ends the agents that sit Idle with it, such as the Plan that signed off. Anything else Close finds, such as an open
-    ask, an agent in a turn or uncommitted files, leaves the work item open for the person's own Close. The end a
-    close owes Answer, once the work item is Done, closes nothing more."""
+    ends the agents that sit Idle with it, such as the Plan that signed off: desktop main ends a hosted one once the
+    Undo toast would be over, and an engine or Anton agent, which runs no process, ends here with reason
+    ``work_item_closed``. Anything else Close finds, such as an open ask, an agent in a turn or uncommitted files,
+    leaves the work item open for the person's own Close. The end a close owes Answer, once the work item is Done,
+    closes nothing more."""
+    from cowork.factory.session_end import end_session
     with read_transaction(db_uri=db_uri) as db:
         try:
             item = get_work_item_in_transaction(session=db, owner_user_id=owner, work_item_id=work_item_id)
@@ -550,6 +553,11 @@ def close_answered(*, db_uri: str, owner: str, work_item_id: str, session_id: st
                 or not wrote_closing_note(session=db, session_id=session_id)):
             return
     transition(db_uri=db_uri, owner=owner, ids=[work_item_id], action="done", choice=Confirmation(), end_idle_agents=True)
+    with read_transaction(db_uri=db_uri) as db:
+        ending = processless_ends(session=db, item=db.get(FactoryWorkItemRow, work_item_id), at=datetime.now(UTC))
+    for agent in ending:
+        end_session(db_uri=db_uri, session_id=agent.session_id,
+                    close=SessionCloseEnd(work_item_id=agent.work_item_id, launch_seq=agent.launch_seq))
 
 
 def check_merged_item(*, db_uri: str, owner: str, work_item_id: str) -> None:

@@ -4,19 +4,23 @@ The note is recorded as the agent's final hand-off and closed in the same write
 (``handoffs.finish_final_handoff``), so its work item leaves Needs you and the
 note stays in History. The step moves to the agent's last step, so a Review
 that skipped its Ask for reviews report no longer reads Sign-off."""
+from dataclasses import replace
+
 import pytest
 from sqlmodel import col, select
 
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.contract import FINAL_HANDOFF_WITHDRAWAL
 from cowork.factory.event_stream import append_event, events_after
-from cowork.factory.events import END_AGENT_REASON, WaitingUser
+from cowork.factory.events import CLOSE_END_REASON, END_AGENT_REASON, TurnEnded, TurnStarted, WaitingUser
 from cowork.factory.handoffs import close_waiting_final_handoffs, end_leaves_answer
 from cowork.factory.inbox_new import read_unread
-from cowork.factory.models import AskRow
+from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.session_end import close_check, end_session
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS
-from cowork.factory.work_items import get_work_item
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.work_item_close_ends import owed_end
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, short_work_item_id
+from cowork.factory.work_items import get_work_item, join_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
@@ -217,3 +221,42 @@ def test_the_persons_end_of_an_anton_answer_closes_its_question(caller, factory_
     closed = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
     assert closed.state == state
     assert open_asks(scope) == []
+
+
+def agent_state(scope, session_id):
+    with read_transaction(db_uri=scope.db_uri) as db:
+        return SessionProjection.model_validate(db.get(FactorySessionRow, session_id).projection).state
+
+
+@pytest.mark.parametrize("plan_turn", [True, False], ids=["plan_idle", "plan_working"])
+def test_the_close_of_an_anton_answer_ends_the_anton_plan_that_sits_idle(caller, factory_work_item_project, plan_turn):
+    """An Anton agent runs no process, so the Plan the close counts done ends with it, with no Undo toast to wait out.
+    A Plan still in a turn keeps the work item open."""
+    item, scope, name, _, _ = running(caller, factory_work_item_project, role="answer", kind="general", harness="anton")
+    plan = f"start_work-{short_work_item_id(item.id)}"
+    mcp.agent_token(scope, plan, flow_agent="start_work")
+    join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id, session_id=plan)
+    plan_scope = replace(scope, flow_agent="start_work")
+    append_event(db_uri=scope.db_uri, event=TurnStarted(
+        user_id=scope.user_id, project_id=scope.project_id, work_item_id=item.id, session_id=plan, harness="anton",
+        source="anton_stream", data={"turn_index": 1, "opened_by": "user"},
+    ))
+    if plan_turn:
+        append_event(db_uri=scope.db_uri, event=TurnEnded(
+            user_id=scope.user_id, project_id=scope.project_id, work_item_id=item.id, session_id=plan, harness="anton",
+            source="anton_stream", data={"turn_index": 1, "reason": "stop"},
+        ))
+    assert agent_state(plan_scope, plan) == ("idle" if plan_turn else "working")
+
+    end_session(db_uri=scope.db_uri, session_id=name)
+
+    closed = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
+    assert closed.state == ("done" if plan_turn else "in_progress")
+    assert agent_state(plan_scope, plan) == ("done" if plan_turn else "working")
+    ended = [event.data["reason"] for event in events_after(db_uri=scope.db_uri, after=0)
+             if event.kind == "session.ended" and event.session_id == plan]
+    assert ended == ([CLOSE_END_REASON] if plan_turn else [])
+    # The ended Plan is owed no second end.
+    with read_transaction(db_uri=scope.db_uri) as db:
+        launch_seq = db.get(FactorySessionRow, plan).projection["launch_seq"]
+        assert owed_end(session=db, owner=scope.user_id, work_item_id=item.id, session_id=plan, launch_seq=launch_seq) is None

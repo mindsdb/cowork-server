@@ -96,7 +96,7 @@ async def _answering(desk: Desk, *, codex: bool = False) -> Item:
 
 
 @pytest.mark.parametrize("codex", [False, True], ids=["claude_code", "codex_tab"])
-async def test_end_on_answer_closes_the_question_and_ends_the_signed_off_plan(desk, codex):
+async def test_end_on_answer_closes_the_question_and_ends_the_signed_off_plan(desk, codex, caplog):
     item = await _answering(desk, codex=codex)
     plan, answer = item.sessions
     await _step_done(desk=desk, item=item, summary=ANSWER, next=None)
@@ -107,6 +107,8 @@ async def test_end_on_answer_closes_the_question_and_ends_the_signed_off_plan(de
 
     closed = _item(desk, item)
     assert (closed.state, closed.closed_reason) == ("done", "done")
+    # Plan's process runs, so the close leaves its end to desktop main and the sidecar tries none.
+    assert "factory_answer_end_left_work_item_open" not in [record.getMessage() for record in caplog.records]
     assert closed.lifecycle_receipt["finished"] == {plan: _agent(desk, plan).projection["launch_seq"]}
     assert closed.lifecycle_receipt["launches"] == {}
     assert _open_asks(desk, item) == []

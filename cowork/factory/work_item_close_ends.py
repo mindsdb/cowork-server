@@ -16,8 +16,9 @@ Nothing ends while the close's Undo toast shows (``CLOSE_UNDO_GRACE``). After it
 - once the user stops it, when the user kept it running.
 
 A relaunch since the close, such as a Library note's reopen of the writer, is a new launch the close never ends, and
-Undo reopens the item, which drops the receipt. Engine and Anton agents run no process of their own, so a close ends
-none of them.
+Undo reopens the item, which drops the receipt. Engine and Anton agents run no process of their own. The close of an
+answered Answer ends the ones it counted done with their step at once, through End's path (``processless_ends``), since
+that close shows no Undo toast and keeps no process alive. Any other close ends none of them.
 """
 
 from datetime import datetime, timedelta
@@ -79,24 +80,26 @@ def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch
     agent ended, relaunched or left the item, or Undo reopened the item."""
     receipt = item.lifecycle_receipt or {}
     closed_at = receipt.get("closed_at")
-    if item.state not in _CLOSED_STATES or closed_at is None or receipt.get("ends", {}).get(session_id) != launch_seq:
-        return None
     record = session.get(FactorySessionRow, session_id)
-    tab = session.get(FactoryHostedTab, session_id)
-    if record is None or tab is None or tab.closed_at is not None:
-        # The agent ended, or its process exited alone and the agent keeps its Resume.
+    if item.state not in _CLOSED_STATES or closed_at is None or record is None:
         return None
     row = SessionProjection.model_validate(record.projection)
     if row.launch_seq != launch_seq:
         return None
     closed = datetime.fromisoformat(closed_at)
-    after_toast = closed + CLOSE_UNDO_GRACE
     agent = ClosingAgent(session_id=session_id, work_item_id=item.id, launch_seq=launch_seq)
+    finished = receipt.get("finished", {}).get(session_id) == launch_seq and row.state == "idle"
+    if row.harness not in HOSTED_HARNESSES:
+        return OwedEnd(agent=agent, due_at=closed) if finished else None
+    tab = session.get(FactoryHostedTab, session_id)
+    if receipt.get("ends", {}).get(session_id) != launch_seq or tab is None or tab.closed_at is not None:
+        # The agent ended, or its process exited alone and the agent keeps its Resume.
+        return None
+    after_toast = closed + CLOSE_UNDO_GRACE
     running_at_close = session_id in receipt.get("launches", {})
     requested = receipt.get("requested_stops", {}).get(session_id)
     asked_to_stop = requested is not None and requested["launch_seq"] == launch_seq
     capability = receipt.get("stop_capabilities", {}).get(session_id)
-    finished = receipt.get("finished", {}).get(session_id) == launch_seq and row.state == "idle"
     if row.state == "stopped" or finished or (row.state in _ENDED_TURN_STATES and (not running_at_close or asked_to_stop)):
         return OwedEnd(agent=agent, due_at=after_toast)
     if asked_to_stop or (running_at_close and capability is None and row.stop_attempt is not None):
@@ -116,6 +119,17 @@ def owed_end(*, session: Session, owner: str, work_item_id: str | None, session_
     if item is None or item.owner_user_id != owner:
         return None
     return _owed(session=session, item=item, session_id=session_id, launch_seq=launch_seq)
+
+
+def processless_ends(*, session: Session, item: FactoryWorkItemRow, at: datetime) -> list[ClosingAgent]:
+    """The agents the close of ``item`` counted done with their step whose end is due at ``at``. An engine or Anton
+    agent's end is due at the close, and a hosted agent's only once desktop main ends it after the Undo toast."""
+    ending = []
+    for session_id, launch_seq in sorted((item.lifecycle_receipt or {}).get("finished", {}).items()):
+        owed = _owed(session=session, item=item, session_id=session_id, launch_seq=launch_seq)
+        if owed is not None and owed.due_at is not None and owed.due_at <= at:
+            ending.append(owed.agent)
+    return ending
 
 
 def ending_agents(*, session: Session, owner: str, at: datetime) -> tuple[list[ClosingAgent], bool]:
