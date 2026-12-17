@@ -447,9 +447,11 @@ class AskAnsweredData(AskClosedData):
     #: An Anton approval card only: whether the answer approved its change
     #: (``cowork.factory.anton_asks.close_anton_ask``). None for every other ask.
     approved: bool | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: A sign-off answered Sign off whose hand-off the answer marked ``Handoff.continue_line``
-    #: (``cowork.factory.handoff_answers._decide``): the agent's own work, such as a writer's draft PR, goes on after
-    #: it. A work item's page reads a draft PR due from it, as ``handoffs.hand_off_due_after_sign_off`` does.
+    #: A sign-off answered Sign off, or a Codex tab writer's plan answered Approve plan or Keep planning, whose
+    #: hand-off the answer marked ``Handoff.continue_line`` (``cowork.factory.handoff_answers._decide``): the agent's
+    #: own work, such as a writer's draft PR or its build, goes on after it once its line reaches the agent's tab. A
+    #: work item's page reads a draft PR due from it, as ``handoffs.hand_off_due_after_sign_off`` does, and Continue
+    #: a line that never went (``cowork.factory.plan_line``).
     continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
     linear_ticket_due: bool = Field(default=False, exclude_if=lambda value: not value)
 

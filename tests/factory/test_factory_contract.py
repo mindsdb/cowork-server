@@ -472,10 +472,15 @@ def test_the_send_record_literals_and_bodies():
     """The send record's literals and bodies desktop main writes and reads under these names."""
     records = send_record_contracts
     assert get_args(records.SendBox) == (
-        "chat_view", "dock", "mail_delivery", "sign_off_delivery", "coordinator_prepare", "coordinator_suggest",
-        "kept_ask",
+        "chat_view", "dock", "mail_delivery", "sign_off_delivery", "plan_delivery", "coordinator_prepare",
+        "coordinator_suggest", "kept_ask",
     )
     assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
+    assert records.PLAN_APPROVED_LINE == "Your plan is approved. Read plan_review with work_item_get and go on."
+    assert records.KEEP_PLANNING_LINE == (
+        "Keep planning. Read the note in plan_review with work_item_get, then report your revised plan.")
+    assert records.PLAN_LINES == {
+        "approve_review_edits": records.PLAN_APPROVED_LINE, "send_back": records.KEEP_PLANNING_LINE}
     assert records.COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Plan"
     assert records.COORDINATOR_SUGGEST_LINE == "Suggest a kind of work, a model and a depth for to-do {short_id}"
     assert get_args(records.SendRecordState) == (
@@ -490,8 +495,8 @@ def test_the_send_record_literals_and_bodies():
         "turn_error", "writer_ended",
     )
     assert get_args(records.SendRecordReason) == (
-        "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
-        "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+        "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused", "writer_working",
+        "removed_by_user", "restarted", "switched_accounts", "not_delivered", "not_due",
         "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
         "turn_error", "writer_ended",
     )
@@ -596,8 +601,9 @@ def test_the_session_continue_route_and_bodies():
     )
     assert EngineRecordsDeleted.code == "records_deleted"
     assert get_args(contract.ContinueDelivery) == ("window", "sent")
-    assert list(contract.SessionContinue.model_fields) == ["due", "ask_id"]
-    assert list(contract.SessionContinueSent.model_fields) == ["delivery", "ask_id"]
+    assert get_args(contract.ContinueLine) == ("sign_off", "plan_approved", "keep_planning")
+    assert list(contract.SessionContinue.model_fields) == ["due", "ask_id", "line"]
+    assert list(contract.SessionContinueSent.model_fields) == ["delivery", "ask_id", "line"]
     routes = {
         method: route for route in router.routes if isinstance(route, APIRoute)
         and FACTORY_PREFIX + route.path == contract.SESSION_CONTINUE_PATH for method in route.methods

@@ -1,8 +1,8 @@
 """Continue on an agent's page carries a person's Sign off to the agent again, once, when its line never reached it.
 
-The line is due while the agent's newest sign-off is a Sign off that asked for it (``continue_line``) and no
-``turn.started`` of the session came after that answer: a turn after the answer means the line, or something else,
-already moved the agent on. A hosted tab's Continue re-arms the line's claim, so desktop main's next
+The line is due while the agent's newest sign-off is a Sign off that asked for it (``continue_line``) and no turn
+that moved the agent on came after that answer: a turn the line, or the person in the tab, started means the agent
+went on, while one that Cowork's send of the person's chat message started doesn't. A hosted tab's Continue re-arms the line's claim, so desktop main's next
 ``sign_off_delivery`` send record types it, unless the line is still on its way: a record of the agent's newest launch
 waits in desktop main's queue, or Cowork's Enter typed one within the submit check. A Codex engine agent's Continue
 claims the line and gives it to Code, so neither the answer route's retries nor the sweep send it a second time. Each
@@ -220,10 +220,10 @@ async def test_a_signed_off_agent_whose_line_never_reached_it_is_due(api, factor
                                                                      monkeypatch):
     async with api as client:
         agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
-        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id}
+        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
         # The read writes nothing, so it needs no window proof.
         bare = await client.get(agent.path, headers={"Authorization": START["Authorization"]})
-        assert bare.json() == {"due": True, "ask_id": agent.sign_off.ask_id}
+        assert bare.json() == {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
 
 
 @pytest.mark.parametrize("case", [
@@ -240,7 +240,7 @@ async def test_continue_is_due_whatever_came_before_the_answer(api, factory_home
                              decision=None)
         agent.turn_starts()
         assert (await _answer(client=client, sign_off=agent.sign_off, decision="sign_off")).status == 200
-        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id}
+        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
 
 
 @pytest.mark.parametrize("case", [
@@ -268,8 +268,37 @@ async def test_a_turn_after_the_answer_ends_continue(api, factory_home, factory_
             agent.hands_off(next_agent="review")
         elif case.endswith("final"):
             agent.hands_off(next_agent=None)
-        assert await _due(client, agent) == {"due": False, "ask_id": None}
+        assert await _due(client, agent) == {"due": False, "ask_id": None, "line": None}
         _refused(await client.post(agent.path, headers=START), 409, CONTINUE_NOT_DUE)
+
+
+@pytest.mark.parametrize(
+    ("box", "due_after_its_turn"), [("chat_view", True), ("mail_delivery", True), ("kept_ask", False)],
+)
+async def test_a_turn_a_chat_message_started_after_the_answer_keeps_continue(
+    api, factory_home, factory_work_item_project, monkeypatch, box, due_after_its_turn,
+):
+    """Cowork typed the person's chat message, or another agent's mail, after the Sign off, and its prompt's typed mark
+    keeps that turn as the send's reading turn: the turn carries no answer, so the line stays due. A kept card's line
+    carries the person's answer to its ask, so its turn moves the agent on, as a turn typed in the tab does."""
+    async with api as client:
+        agent = await _plant(client, factory_home, factory_work_item_project, monkeypatch)
+        now = datetime.now(UTC)
+        with write_transaction(db_uri=agent.db_uri) as db:
+            launch = active_launch_in_transaction(session=db, session_id=agent.session_id)
+            assert launch is not None
+            db.add(FactorySendRecordRow(
+                record_id=f"rec_{uuid4().hex}", owner_user_id=OWNER, project_id=agent.project_id,
+                session_id=agent.session_id, agent_name=agent.flow_agent, harness=agent.harness, box=box,
+                state="answered", text_sha256="0" * 64, text_length=12, launch_seq=launch.seq, typed_at=now,
+                written_at=now, reading_turn_index=1, created_at=now, updated_at=now,
+            ))
+        agent.turn_starts(index=1)
+        due = {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
+        not_due = {"due": False, "ask_id": None, "line": None}
+        assert await _due(client, agent) == (due if due_after_its_turn else not_due)
+        agent.turn_starts(index=2)
+        assert await _due(client, agent) == {"due": False, "ask_id": None, "line": None}
 
 
 @pytest.mark.parametrize("case", ["send_back", "no_line_asked", "answer_without_the_mark", "newer_sign_off_open",
@@ -298,7 +327,7 @@ async def test_continue_is_not_due_without_a_sign_off_that_asked_for_the_line(
                     row = db.get(AskRow, agent.sign_off.ask_id)
                     handoff = Handoff.model_validate(row.handoff)
                     row.handoff = handoff.model_copy(update={"continue_line": case == "anton"}).model_dump(mode="json")
-        assert await _due(client, agent) == {"due": False, "ask_id": None}
+        assert await _due(client, agent) == {"due": False, "ask_id": None, "line": None}
         before = agent.go_used_at()
         _refused(await client.post(agent.path, headers=START), 409, CONTINUE_NOT_DUE)
         assert agent.go_used_at() == before
@@ -348,7 +377,7 @@ async def test_a_hosted_continue_re_arms_the_line_for_one_more_typed_send(
         assert (await _due(client, agent))["due"] is True
         sent = await client.post(agent.path, headers=START)
         assert sent.status_code == 200, sent.text
-        assert sent.json() == {"delivery": "window", "ask_id": agent.sign_off.ask_id}
+        assert sent.json() == {"delivery": "window", "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
         assert agent.go_used_at() is None
         # The window's queued line claims it again, and only once.
         assert await _type_line(client, agent) == 200
@@ -372,7 +401,7 @@ async def test_a_hosted_continue_keeps_the_claim_while_the_line_is_on_its_way(
         _refused(await client.post(agent.path, headers=START), 409, CONTINUE_ON_ITS_WAY)
         assert agent.go_used_at() == claimed
         assert await _type_line(client, agent) == 409
-        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id}
+        assert await _due(client, agent) == {"due": True, "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
         if way == "queued":
             await _line_never_reaches(client, agent, first, "not_delivered")
         else:
@@ -410,7 +439,7 @@ async def test_a_line_an_earlier_launch_left_queued_holds_nothing_after_a_restor
         agent.relaunches()
         sent = await client.post(agent.path, headers=START)
         assert sent.status_code == 200, sent.text
-        assert sent.json() == {"delivery": "window", "ask_id": agent.sign_off.ask_id}
+        assert sent.json() == {"delivery": "window", "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
         assert await _type_line(client, agent) == 200
 
 
@@ -429,7 +458,7 @@ async def test_a_line_typed_for_an_earlier_sign_off_holds_nothing(
         assert (await _answer(client=client, sign_off=newer.sign_off, decision="sign_off")).status == 200
         sent = await client.post(newer.path, headers=START)
         assert sent.status_code == 200, sent.text
-        assert sent.json() == {"delivery": "window", "ask_id": newer.sign_off.ask_id}
+        assert sent.json() == {"delivery": "window", "ask_id": newer.sign_off.ask_id, "line": "sign_off"}
 
 
 async def test_a_hosted_continue_after_the_lines_turn_started_keeps_the_claim(
@@ -459,7 +488,7 @@ async def test_a_codex_engine_continue_claims_the_line_and_gives_it_once(
         clicked = datetime.now(UTC)
         sent = await client.post(agent.path, headers=START)
         assert sent.status_code == 200, sent.text
-        assert sent.json() == {"delivery": "sent", "ask_id": agent.sign_off.ask_id}
+        assert sent.json() == {"delivery": "sent", "ask_id": agent.sign_off.ask_id, "line": "sign_off"}
     assert code.took == [(agent.session_id, "started")]
     # The claim is Continue's own, taken before Code took the line.
     claimed = agent.go_used_at()

@@ -119,9 +119,10 @@ async def test_a_codex_tab_writer_is_told_to_read_its_plans_go_with_work_item_ge
     item, scope, _, token, client = _agent(caller, factory_work_item_project, role="build", harness="codex_tab")
     tools = {tool["name"]: tool for tool in (await mcp.rpc(client, token, "tools/list"))["result"]["tools"]}
     description = tools["step_done"]["description"]
-    assert ("In a Codex tab in the person's terminal, the person approves the plan in Cowork's Inbox and then tells "
-            "you to go on, so read plan_review with work_item_get before you build: the decision approve_review_edits "
-            "is the approval.") in description
+    assert ("In a Codex tab in the person's terminal, the person answers the plan in Cowork's Inbox, and Cowork types "
+            "a line into your tab that tells you to go on or to keep planning, so read plan_review with work_item_get "
+            "before you build: the decision approve_review_edits is the approval, and send_back carries the person's "
+            "note, which your revised plan follows before you report it again with the same agent_step.") in description
     assert "In Code, the approval starts your build turn, and Code refuses a move to build until then." in description
 
     async def plan_review() -> dict:

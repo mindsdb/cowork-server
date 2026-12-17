@@ -85,14 +85,17 @@ EngineWithdrawal = Literal[
 
 #: Why a record holds or closed: the sidecar's answer of the writer's state
 #: on a queued record (``needs_you``, ``no_input_state``, ``stopped``), the
-#: other holds as ``TrayHoldReason`` names them, and on a removed record,
-#: why desktop main took it out of its queue: the user's Remove, a restart,
-#: a sign-out or account switch, or ``not_delivered``, when Cowork's typing
-#: stopped after its first key. ``send_record_contracts`` names it with the
-#: records' other literals, and a kept card's ``send_hold`` reads it too.
+#: other holds as ``TrayHoldReason`` names them, ``writer_working`` for a
+#: plan's line, which waits for the writer's turn to end
+#: (``cowork.factory.plan_line``), and on a removed record, why desktop main
+#: took it out of its queue: the user's Remove, a restart, a sign-out or
+#: account switch, or ``not_delivered``, when Cowork's typing stopped after
+#: its first key. The sidecar removes a plan's line that is no longer due as
+#: ``not_due``. ``send_record_contracts`` names it with the records' other
+#: literals, and a kept card's ``send_hold`` reads it too.
 SendRecordReason = Literal[
-    "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused",
-    "removed_by_user", "restarted", "switched_accounts", "not_delivered",
+    "needs_you", "no_input_state", "stopped", "unsent_text", "input_not_clear", "writer_paused", "writer_working",
+    "removed_by_user", "restarted", "switched_accounts", "not_delivered", "not_due",
     "typed_not_sent", "queued_too_long", "writer_stopped", "writer_interrupted", "writer_failed", "writer_limited",
     "turn_error", "writer_ended",
 ]
@@ -825,13 +828,15 @@ SESSION_PICKS_LOCKED = "picks_locked"
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 SESSION_PICKS_EFFORT_REQUIRED = "effort_required"
 
-#: Continue on an agent's page, which carries a person's Sign off to the agent
-#: again when its line never reached it (``cowork.factory.sign_off_line``). A
-#: ``GET`` answers ``SessionContinue``: whether the line is due, and the
-#: sign-off it names. A ``POST``, behind the window proof, checks again and
-#: answers ``SessionContinueSent``. For a hosted tab it re-arms the line's
-#: claim, and the window then queues the line as a ``sign_off_delivery`` send
-#: record (``delivery`` is ``window``). For a Codex engine agent the sidecar
+#: Continue on an agent's page and its work item's page, which carries a
+#: person's Sign off, or their answer to a Codex tab writer's plan, to the agent
+#: again when its line never reached it (``cowork.factory.sign_off_line``,
+#: ``cowork.factory.plan_line``). A ``GET`` answers ``SessionContinue``:
+#: whether the line is due, the answered ask it names, and which line it is.
+#: A ``POST``, behind the window proof, checks again and answers
+#: ``SessionContinueSent``. For a hosted tab it re-arms the line's claim, and
+#: the window then queues the line as a ``sign_off_delivery`` or
+#: ``plan_delivery`` send record (``delivery`` is ``window``). For a Codex engine agent the sidecar
 #: gives the line itself (``delivery`` is ``sent``). Both answer 401
 #: ``signed_in_account_required`` without a signed-in account and 404
 #: ``session_not_found`` for a session that isn't one of the signed-in
@@ -844,13 +849,14 @@ SESSION_PICKS_EFFORT_REQUIRED = "effort_required"
 SESSION_CONTINUE_PATH = "/api/v1/factory/sessions/{session_id}/continue"
 
 #: The 409 of ``SESSION_CONTINUE_PATH``'s ``POST`` when the line is no longer
-#: due: a turn started after the answer, a newer sign-off replaced it, or a
+#: due: a turn started after the answer, a newer sign-off or plan replaced it, a
+#: Codex tab moved to another conversation, or a
 #: Codex engine agent runs a turn, ended, or a Stop is stopping or stopped it.
 #: The window hides Continue. Mirrored in cowork's src/shared/factory-contract.ts.
 CONTINUE_NOT_DUE = "continue_not_due"
 
 #: The 409 of ``SESSION_CONTINUE_PATH``'s ``POST`` when a hosted tab's line is
-#: still on its way: a ``sign_off_delivery`` send record of the agent's newest
+#: still on its way: a ``sign_off_delivery`` or ``plan_delivery`` send record of the agent's newest
 #: launch waits in desktop main's queue, or Cowork's Enter typed one less than
 #: ``TRAY_SUBMIT_CHECK_SECONDS`` ago and the hook hasn't reported its turn. The
 #: line's claim stays, and the window offers Continue again, since a line that
@@ -871,21 +877,27 @@ CONTINUE_UNAVAILABLE = "continue_unavailable"
 #: src/shared/factory-contract.ts.
 ContinueDelivery = Literal["window", "sent"]
 
+#: Which line Continue carries: a Sign off's (``SIGN_OFF_LINE``), or the approval or Keep planning of a Codex tab
+#: writer's plan (``send_record_contracts.PLAN_LINES``). Mirrored in cowork's src/shared/factory-contract.ts.
+ContinueLine = Literal["sign_off", "plan_approved", "keep_planning"]
+
 
 class SessionContinue(BaseModel):
-    """The ``GET`` answer of ``SESSION_CONTINUE_PATH``: whether Continue's line is due, and the answered sign-off it
-    carries, None when it isn't due. Mirrored in cowork's src/shared/factory-contract.ts."""
+    """The ``GET`` answer of ``SESSION_CONTINUE_PATH``: whether Continue's line is due, and the answered ask it
+    carries and its line, None when it isn't due. Mirrored in cowork's src/shared/factory-contract.ts."""
 
     due: bool
     ask_id: str | None
+    line: ContinueLine | None = None
 
 
 class SessionContinueSent(BaseModel):
-    """The ``POST`` answer of ``SESSION_CONTINUE_PATH``: who sends the line, and the answered sign-off it carries.
-    Mirrored in cowork's src/shared/factory-contract.ts."""
+    """The ``POST`` answer of ``SESSION_CONTINUE_PATH``: who sends the line, and the answered ask it carries and its
+    line. Mirrored in cowork's src/shared/factory-contract.ts."""
 
     delivery: ContinueDelivery
     ask_id: str
+    line: ContinueLine
 
 
 #: More time on an Anton question's card: Anton waits five more minutes, and
