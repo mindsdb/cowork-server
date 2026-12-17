@@ -892,13 +892,10 @@ def _fill_missing(target: dict, extra: dict, *, skip: Optional[set[str]] = None)
 _REFRESH_SCOPES = ("all", "minds")
 
 
-# AuthenticatedInOrgMode, not OpenByDesign: the MindsHub overlay does need
-# the caller's own bearer, scope.org_id and scope.user_id
-# (fetch_org_model_catalog below),
-# but the openai-compatible overlay further down does not — it resolves the
-# stored key and fetches the stored baseUrl on any caller's behalf, and
-# `?refresh=true` (unless `refresh_scope=minds`) bypasses its cache. So this is not a static
-# catalog read for an anonymous caller, and it should not read as one.
+# AuthenticatedInOrgMode, not OpenByDesign: in org mode the MindsHub overlay
+# needs the caller's own bearer, scope.org_id and scope.user_id
+# (fetch_org_model_catalog below). So this is not a static catalog read for an
+# anonymous caller, and it should not read as one.
 @router.get("/recommended-models", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def recommended_models(
     request: Request,
@@ -1167,6 +1164,9 @@ async def recommended_models(
     # it from providers_json. fetch_minds_models is just an OpenAI-compatible
     # /models fetch and returns None on failure, leaving the bucket empty so
     # the picker falls back to a free-text model input.
+    # Org mode skips the overlay. An organization can neither save nor run this
+    # provider (see _reject_own_model_in_org), and the hosted server must not
+    # fetch a URL an organization stored.
     try:
         provider_cards = json.loads(s.providers_json or "[]")
     except (ValueError, TypeError):
@@ -1180,7 +1180,7 @@ async def recommended_models(
         ),
         None,
     )
-    if oc_card:
+    if oc_card and not scope.org_mode:
         # Read the openai-compatible key via provider_api_key_str so a user who
         # set a dedicated openai_compatible_api_key is used (falls back to the
         # shared openai_api_key), matching how the provider is actually built.
@@ -1188,7 +1188,6 @@ async def recommended_models(
         oc_listing = await fetch_minds_models(
             oc_card["baseUrl"].strip(), oc_key,
             force_refresh=refresh and refresh_scope != "minds",
-            tenant_key=scope.org_id if scope.org_mode else None,
         )
         live = oc_listing.ids
         live_efforts = oc_listing.efforts

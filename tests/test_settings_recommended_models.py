@@ -644,6 +644,82 @@ def test_org_mode_uses_operator_catalog_with_caller_bearer(monkeypatch):
     assert result["modelEnabled"]["sonnet"] is False          # wallet-lock surfaced
 
 
+# A link-local metadata address behind a wildcard DNS name: a stored card can
+# name a host only the server's own network reaches.
+_STORED_CUSTOM_BASE_URL = "http://169.254.169.254.nip.io/v1"
+
+
+def _fetches_for_a_stored_custom_endpoint(monkeypatch, scope, request):
+    """Load Settings for ``scope`` with an openai-compatible card in its own row.
+
+    The card goes in through SettingService because the endpoint refuses it in
+    org mode, so it stands for a card stored before that refusal. Returns every
+    base URL the route handed to fetch_minds_models, and the response.
+    """
+    from cowork.api.v1.endpoints import settings as settings_endpoint
+    from cowork.db.session import get_open_session
+    from cowork.services.settings import SettingService
+
+    fetched: list[str] = []
+
+    async def fake_fetch(base_url, api_key, force_refresh=False, tenant_key=None, **_kw):
+        fetched.append(base_url)
+        return _listing(["card-model"])
+
+    async def fake_org_catalog(*, org_id, user_id, bearer_token, refresh=False):
+        return _listing(["mindshub_air"], enabled={"mindshub_air": True})
+
+    monkeypatch.setattr(settings_endpoint, "fetch_minds_models", fake_fetch)
+    monkeypatch.setattr(settings_endpoint, "fetch_org_model_catalog", fake_org_catalog)
+
+    session = get_open_session()
+    service = SettingService(session, scope)
+    try:
+        # No minds key, so in local mode only the openai-compatible branch fetches.
+        _delete_settings(session, "minds_api_key")
+        service.upsert_setting(
+            "providers_json",
+            json.dumps([{"type": "openai-compatible", "baseUrl": _STORED_CUSTOM_BASE_URL, "apiKey": "***"}]),
+        )
+
+        result = asyncio.run(settings_endpoint.recommended_models(request, scope))
+    finally:
+        service.delete_setting("providers_json")
+        session.close()
+    return fetched, result
+
+
+def test_org_mode_never_fetches_a_stored_custom_endpoint(monkeypatch):
+    """The hosted server does not fetch a URL an organization stored.
+
+    Org mode refuses to save an openai-compatible card and never runs one, so
+    fetching an old card's baseUrl only sends a request from inside the cluster
+    to wherever it points, on every Settings load. The org's own row holds the
+    card here, which is where such a card lives.
+    """
+    from cowork.common.settings.app_settings import RECOMMENDED_MODELS
+    from cowork.db.scoped import TenantScope
+
+    # An org of its own, so no other test's org rows decide what this one reads.
+    org = TenantScope(org_mode=True, org_id="org-stored-endpoint", user_id="u-1")
+    fetched, result = _fetches_for_a_stored_custom_endpoint(
+        monkeypatch, org, FakeRequest({"Authorization": "Bearer jwt-abc"})
+    )
+
+    # In org mode MindsHub goes through fetch_org_model_catalog, so any call
+    # here is the custom overlay.
+    assert fetched == [], fetched
+    assert result["recommendedModels"]["openai-compatible"] == RECOMMENDED_MODELS["openai-compatible"]
+
+
+def test_local_mode_still_fetches_a_stored_custom_endpoint(monkeypatch):
+    """The desktop and self-hosted keep the overlay: the skip keys on org mode."""
+    fetched, result = _fetches_for_a_stored_custom_endpoint(monkeypatch, LOCAL_SCOPE, FakeRequest())
+
+    assert fetched == [_STORED_CUSTOM_BASE_URL]
+    assert result["recommendedModels"]["openai-compatible"] == ["card-model"]
+
+
 def test_providers_cache_is_scoped_by_tenant(monkeypatch):
     """Exercise the real _minds_models_cache: same URL, different tenant_key must
     not share an entry (the enabled map is wallet-specific)."""
