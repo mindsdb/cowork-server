@@ -229,12 +229,16 @@ class LibraryFolderOwners:
         self._others: list[ProjectFolder] | None = None
         self._overlaps: dict[tuple[str, str], bool] = {}
 
-    def read_other_stores(self) -> list[ProjectFolder]:
+    def read_other_stores(self, *, found: list[ProjectFolder] | None = None) -> list[ProjectFolder]:
         """The other stores' Library folders, read once per instance. A
         caller that checks a folder under this store's writer lock calls this
-        before it takes the lock."""
+        before it takes the lock. A caller that has read the other stores
+        already (``other_stores.other_stores_folders``) passes their Library
+        folders as ``found``, so no store is read twice."""
         from cowork.factory.other_stores import other_stores_library_folders
 
+        if self._others is None and found is not None:
+            self._others = found
         if self._others is None:
             url = self.session.get_bind().url.render_as_string(hide_password=False)
             self._others = other_stores_library_folders(db_uri=url)
@@ -1223,10 +1227,10 @@ class ProjectService:
         if path is not None and not tenant_scope_required():
             from cowork.factory.other_stores import other_stores_folders
 
-            self.library_folders.read_other_stores()
             location_others = other_stores_folders(
                 db_uri=self.session.get_bind().url.render_as_string(hide_password=False),
             )
+            self.library_folders.read_other_stores(found=location_others.library_folders)
         repository_service.compare_library_folders(repositories or [])
         with self._name_namespace_lock():
             project = self.stage_project_create(
