@@ -1297,6 +1297,8 @@ class UserSettings(Settings):
     _image_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
     # Same, for `minds_role_defaults` (see `_minds_role_default_map`).
     _role_default_cache: dict[str, str] | None = PrivateAttr(default=None)
+    # The role models apply_model_defaults filled in, which the operator never chose.
+    _prefilled_role_models: frozenset[str] = PrivateAttr(default=frozenset())
 
     @field_validator("harness", "channels_harness")
     @classmethod
@@ -1482,6 +1484,7 @@ class UserSettings(Settings):
                 enabled_map,
                 blocked,
             )
+        prefilled = {name for name in ("coding_model", "router_model") if getattr(self, name) is None}
         if self.coding_model is None:
             self.coding_model = _enabled_aware_default(
                 self.coding_provider.value,
@@ -1498,6 +1501,7 @@ class UserSettings(Settings):
             )
         if self.image_model is None:
             self.image_model = self._image_model_default()
+        self._prefilled_role_models = frozenset(prefilled)
         return self
 
     def _image_model_default(self) -> str:
@@ -1588,13 +1592,13 @@ class UserSettings(Settings):
             return self.resolved_planning_provider
         return self._resolve_provider(role_provider)
 
-    def _role_model_provider(self, field: str) -> Provider:
-        """The provider a role's own model was picked for. A role whose provider the operator
-        never set picked its model for the planning provider it follows."""
-        role_provider = getattr(self, field)
-        if self._follows_planning(role_provider) and field not in self.model_fields_set:
-            return self.planning_provider
-        return role_provider
+    def _followed_role_model(self, role: str, provider_default: str | None) -> str | None:
+        """The model of a role that follows planning: the operator's own pick when they set none of
+        its provider, else the provider's default, else the planning model (an endpoint with no default)."""
+        own = getattr(self, f"{role}_model")
+        if own and f"{role}_provider" not in self.model_fields_set and f"{role}_model" not in self._prefilled_role_models:
+            return own
+        return provider_default or self.resolved_planning_model
 
     @property
     def resolved_coding_provider(self) -> Provider:
@@ -1632,9 +1636,9 @@ class UserSettings(Settings):
         # wallet_aware: the coding role (completion verifier, scratchpad) is
         # invisible in default mode — a wallet-locked pin here 402s every turn
         # with no way for the user to see or fix it (ENG-1632).
-        return _resolved_model(
+        model = _resolved_model(
             self.resolved_coding_provider,
-            self._role_model_provider("coding_provider"),
+            self.coding_provider,
             self.coding_model,
             self._defaults_for_role("coding", CODING_MODEL_DEFAULTS),
             self._minds_enabled_map(),
@@ -1642,6 +1646,9 @@ class UserSettings(Settings):
             blocked=self._minds_zdr_blocked_ids(),
             routers=self._minds_router_ids(),
         )
+        if self._follows_planning(self.coding_provider):
+            return self._followed_role_model("coding", model)
+        return model
 
     @property
     def resolved_router_provider(self) -> Provider:
@@ -1652,9 +1659,9 @@ class UserSettings(Settings):
         # wallet_aware: same rationale as resolved_coding_model — the router
         # role (history summarization; the route gate resolves its own model,
         # see resolved_gate_model) is invisible in default mode (ENG-1632).
-        return _resolved_model(
+        model = _resolved_model(
             self.resolved_router_provider,
-            self._role_model_provider("router_provider"),
+            self.router_provider,
             self.router_model,
             self._defaults_for_role("router", ROUTER_MODEL_DEFAULTS),
             self._minds_enabled_map(),
@@ -1662,6 +1669,9 @@ class UserSettings(Settings):
             blocked=self._minds_zdr_blocked_ids(),
             routers=self._minds_router_ids(),
         )
+        if self._follows_planning(self.router_provider):
+            return self._followed_role_model("router", model)
+        return model
 
     @property
     def resolved_image_model(self) -> str:

@@ -235,6 +235,15 @@ def test_self_hosted_router_with_no_provider_set_runs_on_the_planning_endpoint_w
     assert (settings.resolved_router_model, settings.resolved_gate_model) == ("fast", "fast")
 
 
+def test_self_hosted_roles_with_no_model_set_run_the_planning_model_on_an_endpoint_with_no_default(
+    self_hosted, no_role_env
+):
+    # The server fills in the Anthropic defaults for these roles; that is no model of the operator's.
+    settings = _own_endpoint_only(openai_compatible_api_key="k")
+    assert (settings.resolved_coding_model, settings.resolved_router_model) == ("big", "big")
+    assert settings.resolved_gate_model == "big"
+
+
 def test_self_hosted_unkeyed_router_never_falls_back_to_openai_on_a_shared_key(self_hosted, no_role_env):
     # Without OPENAI_BASE_URL in the environment, OpenAI here would mean api.openai.com.
     settings = _own_endpoint_only(openai_api_key="sk-shared")
@@ -245,7 +254,7 @@ def test_self_hosted_unkeyed_router_never_falls_back_to_openai_on_a_shared_key(s
 def test_self_hosted_router_set_to_an_unkeyed_provider_drops_that_providers_model(self_hosted, no_role_env):
     settings = _own_endpoint_only(openai_compatible_api_key="k", router_provider=Provider.ANTHROPIC, router_model="claude-x")
     assert settings.resolved_router_provider is Provider.OPENAI_COMPATIBLE
-    assert settings.resolved_router_model is None
+    assert settings.resolved_router_model == "big"
 
 
 def _agent_on_anthropic() -> UserSettings:
