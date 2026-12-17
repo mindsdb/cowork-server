@@ -4,6 +4,7 @@ files as pages, at a Save, at "Look for new files" and at a sidecar start."""
 
 import asyncio
 import errno
+import hashlib
 import logging
 import os
 import signal
@@ -41,6 +42,7 @@ from cowork.factory.contract import (
     FACTORY_LIBRARY_PAGES_PATH,
     FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH,
     FACTORY_PROJECT_LIBRARY_FOLDER_PATH,
+    FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH,
     FACTORY_SIGNED_IN_HEADER,
     LIBRARY_FOLDER_FILE_LIMIT,
     LIBRARY_FOLDER_WALK_ENTRY_LIMIT,
@@ -63,7 +65,7 @@ from cowork.services.projects import ProjectService
 from tests._launch_handoff import PROOF, TOKEN
 from tests.factory.conftest import FactoryHome, _git, _set_folder, _tree
 from tests.factory.test_library_project_folder import (
-    OWNER, _delete_archived, _identity, _put, _row, _save as _save_page, _store_page, _versions,
+    OWNER, _delete_archived, _identity, _put, _row, _save as _save_page, _store_page, _versions, save_handing_over,
 )
 from tests.test_router_probe_lifespan import boot  # noqa: F401  (a fixture)
 
@@ -118,6 +120,17 @@ def _save(client: TestClient, *, project_id: str, folder: Path | str):
     return client.patch(_path(project_id=project_id), json={"folder": str(folder)})
 
 
+def _plan(client: TestClient, *, project_id: str, folder: Path | str):
+    path = FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH.format(project_id=project_id)
+    return client.post(path, json={"folder": str(folder)})
+
+
+def _save_handing_over(client: TestClient, *, project_id: str, folder: Path | str, offers: list[dict]):
+    """Save the folder, handing over each offer of its plan's."""
+    hand_over = [{"path": offer["path"], "sha256": offer["sha256"]} for offer in offers]
+    return client.patch(_path(project_id=project_id), json={"folder": str(folder), "hand_over": hand_over})
+
+
 def _look(client: TestClient, *, project_id: str):
     return client.post(_path(project_id=project_id, listing=True))
 
@@ -167,7 +180,7 @@ def test_a_project_starts_with_cowork_s_data_folder(folder_api, factory_work_ite
     assert response.json() == {
         "project_id": factory_work_item_project, "folder": None, "saved_at": None, "listed_at": None,
         "over_limit_at": None, "over_limit": None, "file_limit": LIBRARY_FOLDER_FILE_LIMIT,
-        "entry_limit": LIBRARY_FOLDER_WALK_ENTRY_LIMIT,
+        "entry_limit": LIBRARY_FOLDER_WALK_ENTRY_LIMIT, "project_page_files": [],
     }
 
 
@@ -200,7 +213,7 @@ def test_a_write_without_the_windows_proof_changes_nothing(folder_api, factory_h
     assert _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project) == {}
 
 
-def test_a_save_lists_a_nested_tree_with_its_kinds_titles_and_dates(folder_api, factory_home, factory_work_item_project, notes):
+def test_a_save_lists_a_nested_tree_as_sources_with_its_titles_and_dates(folder_api, factory_home, factory_work_item_project, notes):
     files = {
         "README.md": b"# Team notes\n\nHow we keep notes.\n",
         "Context.md": b"# Context\n",
@@ -223,10 +236,10 @@ def test_a_save_lists_a_nested_tree_with_its_kinds_titles_and_dates(folder_api, 
     assert answer["saved_at"] is not None and answer["listed_at"] is not None
     pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
     assert {path: (page.kind, page.title) for path, page in pages.items()} == {
-        "README.md": ("readme", "Team notes"),
-        "Context.md": ("context", "Context"),
-        "STATE.MD": ("state", "State"),
-        "log.md": ("log", "log"),
+        "README.md": ("source", "Team notes"),
+        "Context.md": ("source", "Context"),
+        "STATE.MD": ("source", "State"),
+        "log.md": ("source", "log"),
         "areas/eng/2026/Q4 review/Login flake.md": ("source", "Login flake"),
         f"people/{NFD_NAME}": ("source", "Résumé"),
         "docs/README.md": ("source", "Docs readme"),
@@ -2816,19 +2829,24 @@ def test_a_file_edited_between_the_walk_and_its_read_is_dated_by_the_bytes_read(
     assert detail.body_markdown == "# Plan\n\nEdited after the walk.\n"
 
 
-def test_only_a_project_page_files_name_in_ascii_case_takes_its_kind(
-    folder_api, factory_home, factory_work_item_project, notes,
+def test_a_plan_offers_a_project_page_files_name_in_any_ascii_case_and_no_other_spelling(
+    folder_api, factory_work_item_project, notes,
 ):
     """``ſtate.md`` folds to ``state.md`` by Python's full case folding, and
     APFS opens the two as one file, but HFS+ keeps them apart, and the name
-    isn't ``state.md`` in any ASCII case, so it lists as a source."""
+    isn't ``state.md`` in any ASCII case, so the plan doesn't offer it. Nor
+    does it offer a README.md below the top of the folder."""
     _put(folder=notes, path="ſtate.md", body=b"# Not the State\n")
     _put(folder=notes, path="LOG.md", body=b"# Log\n")
+    _put(folder=notes, path="docs/README.md", body=b"# Docs\n")
 
-    assert _save(folder_api, project_id=factory_work_item_project, folder=notes).json()["listed"] == 2
+    response = _plan(folder_api, project_id=factory_work_item_project, folder=notes)
 
-    pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
-    assert {path: page.kind for path, page in pages.items()} == {"ſtate.md": "source", "LOG.md": "log"}
+    assert response.status_code == 200, response.text
+    assert response.json() == {"project_page_files": [{
+        "path": "LOG.md", "kind": "log", "holds_text": True, "sha256": hashlib.sha256(b"# Log\n").hexdigest(),
+        "may_take": True, "project_page_path": None,
+    }]}
 
 
 def test_two_names_are_one_file_only_where_the_volume_gives_them_one_file_id(notes, monkeypatch):
@@ -2902,29 +2920,19 @@ def test_a_held_folder_below_its_base_is_refused_only_as_a_reparse_point_that_st
         assert folder.refuses(attributes=reparse_point, reparse_tag=case["reparse_tag"]) is case["refused"]
 
 
-def test_a_project_page_files_exact_spelling_lists_before_its_other_spellings():
+def test_a_plan_offers_the_exact_spelling_before_its_other_spellings():
     """On a volume that tells case apart, ``context.md`` and ``Context.md``
-    are two files. The ticket names ``context.md``, so it lists first and
-    takes the kind; the rest keep the walk's order."""
+    are two files, and a project has one Context. The ticket names
+    ``context.md``, so it is the one the plan offers."""
     at = datetime(2026, 12, 4, tzinfo=UTC)
     walk = library_folder.FolderWalk(files=[
         library_folder.FolderFile(path=path, changed_at=at)
-        for path in ("Context.md", "README.md", "Readme.md", "a.md", "context.md", "docs/context.md", "readme.md")
+        for path in ("Context.md", "LOG.md", "README.md", "Readme.md", "a.md", "context.md", "docs/context.md", "log.MD")
     ])
-    known = library_folder._Known(project_keys=set(), created_keys=set(), project_paths={})
 
-    new = library_folder._new_files(folder=Path("/nowhere"), walk=walk, known=known, names=NameFolding(case=False))
+    offered = library_folder._project_page_candidates(walk=walk)
 
-    assert [file.path for file in new] == [
-        "README.md", "context.md", "Context.md", "Readme.md", "a.md", "docs/context.md", "readme.md",
-    ]
-    taken: set[str] = set()
-    kinds = []
-    for file in new:
-        kind = library_folder._listed_kind(path=file.path, taken=taken)
-        taken.add(kind)
-        kinds.append(kind)
-    assert kinds == ["readme", "context", "source", "source", "source", "source", "source"]
+    assert [file.path for file in offered] == ["README.md", "context.md", "LOG.md"]
 
 
 def test_a_cowork_named_file_this_store_has_a_page_for_is_listed_once(
@@ -3436,19 +3444,23 @@ def test_the_start_keeps_an_edit_displaced_by_a_swap_beside_the_log(
     db_uri, project = factory_home.db_uri, factory_work_item_project
     original = b"# Log\n\nOriginal entry.\n"
     log = _put(folder=notes, path="log.md", body=original)
-    assert _save(folder_api, project_id=project, folder=notes).json()["listed"] == 1
+    save_handing_over(db_uri=db_uri, project_id=project, folder=notes)
     page_id = _pages(db_uri=db_uri, project_id=project)[log.name].page_id
     head = b"# Log\n\nCoordinator entry.\n"
     edit = b"# Log\n\nSaved while the coordinator published.\n"
+    # The hand-over keeps the original as the person's version too, so an outside edit Cowork kept stands in for a
+    # text only an outside writer wrote.
+    outside = b"# Log\n\nA teammate's entry.\n"
     with write_transaction(db_uri=db_uri) as session:
         page = session.get(LibraryPageRow, page_id)
         assert page is not None and page.kind == "log"
-        library._save_version(
-            session=session, page=page, body=head, actor=PageActor(kind="session", id="coordinator"),
-            base_version=page.head_version, at=datetime.now(UTC),
-        )
+        for body, actor in ((outside, PageActor(kind="external", id=None)), (head, PageActor(kind="session", id="coordinator"))):
+            library._save_version(
+                session=session, page=page, body=body, actor=actor, base_version=page.head_version,
+                at=datetime.now(UTC),
+            )
     log.write_bytes(head)
-    for body in (edit, original, head):
+    for body in (edit, outside, head):
         log.with_name(_staged(of=log.name)).write_bytes(body)
 
     start.after_public_migrations(db_uri=db_uri)
@@ -3458,7 +3470,7 @@ def test_the_start_keeps_an_edit_displaced_by_a_swap_beside_the_log(
     beside = [entry for entry in notes.iterdir() if entry != log]
     assert len(beside) == 2
     assert all(paths.is_kept_name(entry.name, of=log.name) for entry in beside)
-    assert {entry.read_bytes() for entry in beside} == {edit, original}
+    assert {entry.read_bytes() for entry in beside} == {edit, outside}
 
 
 def test_the_start_checks_the_next_copy_after_a_staged_file_disappears(

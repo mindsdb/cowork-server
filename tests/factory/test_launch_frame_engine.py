@@ -8,7 +8,7 @@ from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
-from cowork.factory.launch_frame import agent_frame, launch_part_label
+from cowork.factory.launch_frame import FACTORY_SAFETY_RULES, factory_frame, launch_part_label
 from cowork.factory.launch_memory import engine_memory_instructions
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.models import AskRow
@@ -33,7 +33,7 @@ def launched_build(store: Store) -> str:
 
 def build_frame(store: Store, *, part_label: str | None = None) -> str:
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
-    return agent_frame(item=item, flow_agent="build", harness="codex_engine", part_label=part_label)
+    return factory_frame(item=item, flow_agent="build", harness="codex_engine", part_label=part_label)
 
 
 def go_launched(store: Store, *, session_id: str, part_label: str | None, ask_id: str = "ask-build-go") -> None:
@@ -75,6 +75,7 @@ def test_a_session_with_no_launch_gets_no_frame(store):
         db_uri=store.db_uri, session_id=str(uuid4()), project_id=store.project_id, instructions="Own words.",
     )
     assert instructions.startswith("Own words.")
+    assert FACTORY_SAFETY_RULES not in instructions
 
 
 def test_a_codex_build_part_opens_with_its_child_frame(store, shared_context_off):

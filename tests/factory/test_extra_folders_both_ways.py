@@ -24,7 +24,6 @@ which launches change.
 """
 
 from pathlib import Path
-from uuid import UUID
 
 import pytest
 
@@ -34,7 +33,6 @@ from cowork.factory.draft_prs import DRAFT_PR_AGENTS
 from cowork.factory.launch_frame import FINDINGS_FIRST_AGENTS
 from cowork.factory.launch_memory import extra_folders_instruction
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
-from cowork.factory.shared_context import SharedContextWrite, save_shared_context
 from cowork.factory.work_item_contracts import short_work_item_id
 from tests.factory import test_engine_launch
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
@@ -42,6 +40,7 @@ from tests.factory.both_ways_extra_folders import (
     EXTRA_FOLDERS, EngineLaunch, EngineLaunches, ExtraFolderRuns, run_extra_folder_agents, use_test_home,
 )
 from tests.factory.both_ways_frame import (
+    with_default_factory_instructions,
     with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_send_back, with_head_sign_off_and_ticket,
 )
 from tests.factory.test_standards_both_ways import with_review_findings
@@ -79,12 +78,13 @@ def _with_repository_facts(launch: EngineLaunch) -> EngineLaunch:
 
 
 def _with_head_note_append(launch: EngineLaunch) -> EngineLaunch:
-    """``launch`` with the head's mentions of the note's append, in its config's instructions and in its thread's."""
-    thread = launch.thread_params["developerInstructions"]
+    """Add the note append instruction and the shared safety rules to both copies of the launch instructions."""
+    def updated(text: str) -> str:
+        return with_default_factory_instructions(with_head_note_append(text, agent=launch.agent))
+
     return launch.model_copy(update={
-        "developer_instructions": with_head_note_append(launch.developer_instructions, agent=launch.agent),
-        "thread_params": {**launch.thread_params,
-                          "developerInstructions": with_head_note_append(thread, agent=launch.agent)},
+        "developer_instructions": updated(launch.developer_instructions),
+        "thread_params": {**launch.thread_params, "developerInstructions": updated(launch.thread_params["developerInstructions"])},
     })
 
 
@@ -135,9 +135,6 @@ async def _run(
     folders: bool,
 ) -> EngineLaunches:
     listed = use_test_home(tmp_path=tmp_path, monkeypatch=monkeypatch)
-    # The base ran before Shared context was on by default (ENG-5696): its launches carry no shared-context line.
-    save_shared_context(db_uri=factory_home.db_uri, project_id=UUID(body["project_id"]),
-                        write=SharedContextWrite(enabled=False))
     async with api as client:
         if folders:
             path = FACTORY_PROJECT_EXTRA_FOLDERS_PATH.format(project_id=body["project_id"])

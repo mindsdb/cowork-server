@@ -342,6 +342,11 @@ LibraryFolderRefusal = Literal[
     # A pasted image the Save copies, or a folder on the way to it, in Cowork's own data folder, where the paste
     # stored it, is one the sidecar may not read. The picked folder is fine, and another folder fails the same way.
     "library_folder_images_unreadable",
+    # A top-level README.md, context.md, state.md or log.md the Save's body hands over as one of the project's own
+    # pages changed after the Save's plan read it: its bytes, its kind's page, which the coordinator wrote or made
+    # since, or the file itself, gone or now a link. The refusal names that file's path as ``path``, and the window
+    # plans the Save again.
+    "library_folder_project_pages_changed",
 ]
 
 #: Why a picked worktrees folder was not saved, for the default in Settings ›
@@ -370,11 +375,14 @@ WorktreesFolderRefusal = Literal[
 
 #: A project's own Library folder: GET reads the setting and PATCH saves it.
 #: POST on the listing path lists the folder's new Markdown files ("Look for
-#: new files"). The PATCH and the POST need the window's proof and
-#: ``FACTORY_SIGNED_IN_HEADER``.
+#: new files"). POST on the plan path checks a picked folder as the PATCH
+#: would and names its top-level files a Save may hand over as the project's
+#: own pages, writing nothing. The PATCH and both POSTs need the window's proof
+#: and ``FACTORY_SIGNED_IN_HEADER``.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 FACTORY_PROJECT_LIBRARY_FOLDER_PATH = "/api/v1/factory/projects/{project_id}/library-folder"
 FACTORY_PROJECT_LIBRARY_FOLDER_LISTING_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH + "/listing"
+FACTORY_PROJECT_LIBRARY_FOLDER_PLAN_PATH = FACTORY_PROJECT_LIBRARY_FOLDER_PATH + "/plan"
 
 #: A project's Shared context setting: GET reads it and PATCH saves it. The
 #: PATCH needs the window's proof and ``FACTORY_SIGNED_IN_HEADER``.

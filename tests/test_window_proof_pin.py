@@ -269,7 +269,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/library-folder", ("PATCH",)): (
         "point a Cowork project's Library at a folder on this computer, so Cowork writes every page's file there"
         " and lists its Markdown files as source pages, recorded as outside versions rather than the person's,"
-        " which every agent in the project reads"
+        " which every agent in the project reads, and make the top-level files the person hands over the"
+        " project's own pages, which the coordinator then writes"
+    ),
+    ("/api/v1/factory/projects/{project_id}/library-folder/plan", ("POST",)): (
+        "read the top-level README.md, context.md, state.md and log.md of any folder on this computer the window"
+        " names, with a hash of each, which a Save then hands over as the project's own pages"
     ),
     ("/api/v1/factory/projects/{project_id}/library-folder/listing", ("POST",)): (
         "list a Library folder's new Markdown files as source pages, recorded as outside versions rather than the"
