@@ -181,6 +181,11 @@ class SessionLaunchingData(EventData):
     #: hook definitions and no start line. Left out of the stored data when
     #: False, so every other launch stores the keys it always did.
     trust_step: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Hosted Claude Code only: desktop main found Claude Code's first-run setup
+    #: unfinished in the config folder this launch uses, so a process kept off
+    #: the agent list shows that setup (``SessionTrustPendingData.prompt``).
+    #: Left out of the stored data when False, as ``trust_step`` is.
+    first_run_setup: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:
@@ -202,7 +207,10 @@ class SessionStartedData(EventData):
 class SessionTrustPendingData(EventData):
     #: Reported by the adapter after the no-hook timeout. Only settings
     #: delivered by the server can present a managed-settings approval prompt.
-    prompt: Literal["workspace_trust", "server_managed_settings"] = "workspace_trust"
+    #: ``first_run_setup``: the launch said Claude Code's first-run setup was
+    #: unfinished (``SessionLaunchingData.first_run_setup``), which shows before
+    #: the folder-trust prompt.
+    prompt: Literal["workspace_trust", "server_managed_settings", "first_run_setup"] = "workspace_trust"
 
 
 class ConversationStartedData(EventData):

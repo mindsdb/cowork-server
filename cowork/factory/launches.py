@@ -1065,6 +1065,8 @@ def go_write_in_transaction(
                            by_auto=row.go_by == "auto", **_recommended(proposal=proposal)),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
         harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, replaces=replaces, trust_step=request.trust_step,
+        # Only Claude Code has the first-run setup the field names.
+        first_run_setup=request.first_run_setup and pick.harness == "claude_code",
     )
     launched = append_in_transaction(session=session, event=SessionLaunching(
         user_id=row.user_id, project_id=row.project_id, session_id=request.session_id,

@@ -55,8 +55,8 @@ ToolsCause = Literal["sideload_flags"]
 WatchCode = Literal["asks_in_terminal", "chat_unavailable", "cost_unavailable"]
 ActionCode = Literal["open_terminal", "resume", "stop_now", "force_stop"]
 LineCode = Literal[
-    "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
-    "stopping_now", "stop_no_row", "stop_dialog", "stop_force_offered", "stop_unconfirmed",
+    "starting", "waiting_on_trust", "waiting_on_setup", "waiting_on_approval", "working", "needs_you",
+    "waiting_outside", "stopping_now", "stop_no_row", "stop_dialog", "stop_force_offered", "stop_unconfirmed",
     "stop_pending_ask", "stop_pending_limit", "stopped_then_sent", "stop_codex_unconfirmed",
     "background_tasks", "recurring_crons", "wait_ended", "limit_reached", "idle", "stopped", "interrupted",
     "failed", "failed_exit", "trust_not_accepted", "managed_settings_rejected", "done", "task_deleted", "archived",
@@ -76,10 +76,11 @@ WrapUpCause = Literal["background_tasks", "recurring_crons", "waiting_set"]
 _GROUPS: dict[SessionState, StateGroup] = {
     "starting": "working", "working": "working", "stopping": "working", "limit_reached": "working",
     "needs_you": "needs_you", "waiting_on_trust": "needs_you", "waiting_on_approval": "needs_you",
+    "waiting_on_setup": "needs_you",
     "idle": "idle", "waiting_outside": "idle",
     "stopped": "stopped", "failed": "stopped", "interrupted": "stopped", "done": "ended",
 }
-_STARTING = {"starting", "waiting_on_trust", "waiting_on_approval"}
+_STARTING = {"starting", "waiting_on_trust", "waiting_on_approval", "waiting_on_setup"}
 INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"})
 #: The states in which the agent is inside a turn: running it, stopping it, or
 #: waiting mid-turn on an ask or a usage limit.
@@ -627,7 +628,8 @@ def _failed(row: SessionProjection, event: FactoryEventRow, *, in_hook: bool | N
     """``in_hook`` says whether a hook reported the failure, by default when ``event`` is a hook's."""
     exit_code = event.data.get("exit_code")
     line: LineCode = "failed_exit" if type(exit_code) is int else "failed"
-    if row.state == "waiting_on_trust" and row.harness != "codex_tab":
+    if row.state == "waiting_on_setup" or (row.state == "waiting_on_trust" and row.harness != "codex_tab"):
+        # Claude Code's first-run setup ends in its folder-trust prompt.
         line = "trust_not_accepted"
     elif row.state == "waiting_on_approval":
         line = "managed_settings_rejected"
@@ -964,8 +966,14 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if kind == "session.trust_pending" and fallback and row.state in _STARTING and not row.seen_hook:
         # The observer emits this signal after seeing the process with no hook
         # for the trust timeout. Startup silence by itself proves no wait.
-        approval = data.get("prompt") == "server_managed_settings" and row.pick.launch_mode == "own_login"
-        state = "waiting_on_approval" if approval else "waiting_on_trust"
+        prompt = data.get("prompt")
+        if prompt == "server_managed_settings" and row.pick.launch_mode == "own_login":
+            state = "waiting_on_approval"
+        elif prompt == "first_run_setup":
+            # The launch said Claude Code's first-run setup was unfinished, which shows before the trust prompt.
+            state = "waiting_on_setup"
+        else:
+            state = "waiting_on_trust"
         row = row.model_copy(update={"watch_level": "agent_list"})
         return _transition(row, state, state, event.at, action="open_terminal")
     if kind.startswith("ask.") and source in {harness_source, "agent_view", "window", "mcp", "sidecar"}:

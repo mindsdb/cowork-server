@@ -1611,6 +1611,10 @@ class GoCheckRequest(BaseModel):
     #: with Cowork's hook definitions and no start line. The user's Start
     #: again then relaunches it with ``start_again``.
     trust_step: bool = Field(default=False, strict=True)
+    #: Desktop main found Claude Code's first-run setup unfinished in the
+    #: MindsHub config folder this launch uses, so the process opens on its
+    #: setup screens before the folder-trust prompt (``waiting_on_setup``).
+    first_run_setup: bool = Field(default=False, strict=True)
 
 
 #: A skill folder's name in the session's ``plugin/skills``. Mirrored in
@@ -1937,8 +1941,8 @@ class HostedTabVisibility(BaseModel):
 #: Where an agent is in its run, as ``session_state.reduce_session`` names it
 #: on the agent's row. Mirrored in cowork's src/shared/factory-contract.ts.
 SessionState = Literal[
-    "starting", "waiting_on_trust", "waiting_on_approval", "working", "needs_you", "waiting_outside",
-    "limit_reached", "idle", "stopping", "stopped", "interrupted", "failed", "done",
+    "starting", "waiting_on_trust", "waiting_on_setup", "waiting_on_approval", "working", "needs_you",
+    "waiting_outside", "limit_reached", "idle", "stopping", "stopped", "interrupted", "failed", "done",
 ]
 
 #: The hosted Claude Code agents desktop main brings back when it starts:
@@ -2104,6 +2108,8 @@ class RelaunchRequest(BaseModel):
     telemetry: TelemetryChoice
     #: Known effort exported in the Claude process environment, supplied by desktop main.
     shell_effort_override: ClaudeStartEffort | None = None
+    #: As ``GoCheckRequest.first_run_setup``, for the new ``session.launching``.
+    first_run_setup: bool = Field(default=False, strict=True)
 
 
 class RelaunchAnswerFields(BaseModel):

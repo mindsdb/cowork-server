@@ -53,7 +53,9 @@ def _waiting(db: Session, *, send_id: str, owner: str, attempt_id: str, state: s
     state = session.projection if session is not None else {}
     if state.get("state") in {"stopped", "done"}:
         raise AntonTrayChanged
-    if state.get("blocking_asks") or state.get("state") in {"needs_you", "waiting_on_approval", "waiting_on_trust"}:
+    if state.get("blocking_asks") or state.get("state") in {
+        "needs_you", "waiting_on_approval", "waiting_on_trust", "waiting_on_setup",
+    }:
         raise AntonTrayBusy
     return session_id, project_id
 
