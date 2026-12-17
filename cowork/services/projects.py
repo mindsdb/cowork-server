@@ -252,7 +252,9 @@ class LibraryFolderOwners:
         for row in rows:
             owner = self.session.get(Project, row.project_id)
             name = display_label(owner) if owner else str(row.project_id)
-            here.append(ProjectFolder(folder=Path(row.folder), project_name=name))
+            here.append(ProjectFolder(
+                folder=Path(row.folder), project_name=name, kind="library", project_id=row.project_id,
+            ))
         return [*here, *others]
 
     def _overlap(self, *, path: Path, saved: Path) -> bool:

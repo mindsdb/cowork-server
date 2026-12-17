@@ -23,9 +23,10 @@ from cowork.coding.project_store import CodeProjectStore
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import library_folder, other_stores, write_path
-from cowork.factory.contract import ExtraFoldersWrite
+from cowork.factory.contract import ExtraFoldersWrite, LibraryFolderClashKind
 from cowork.factory.other_stores import OTHER_STORE_PROJECT
 from cowork.factory.project_extra_folders import ExtraFolderRefused, save_extra_folders
+from cowork.models.project import Project
 from cowork.schemas.project_repositories import ProjectResourcePatch
 from cowork.services import project_repositories, projects
 from cowork.services.project_repositories import ProjectResourceConflictError, ProjectRepositoryService
@@ -43,8 +44,13 @@ from tests.factory.test_library_memory_folder import other_store, user  # noqa: 
 from tests.factory.test_library_project_folder import _put
 
 
-def _refusal(code: str, project_name: str) -> dict:
-    return {"detail": {"error": code, "project_name": project_name}}
+def _refusal(
+    code: str, project_name: str, *, folder: Path | str, kind: LibraryFolderClashKind, this_project: bool = False,
+) -> dict:
+    return {"detail": {
+        "error": code, "project_name": project_name, "folder": str(folder), "folder_kind": kind,
+        "this_project": this_project,
+    }}
 
 
 def _notes(user: Path) -> Path:
@@ -83,7 +89,36 @@ def test_a_save_refuses_a_folder_where_another_stores_agents_work_in_place_and_n
 
     refused = _save(folder_api, project_id=factory_work_item_project, folder=folder)
 
-    assert (refused.status_code, refused.json()) == (409, _refusal("library_folder_project_folder", "app"))
+    kind = {"its-own-folder": "location", "a-folder-it-lists": "listed", "a-checkout-with-no-remote": "repository"}
+    assert (refused.status_code, refused.json()) == (
+        409, _refusal("library_folder_project_folder", "app", folder=app, kind=kind[works_in]),
+    )
+
+
+@pytest.mark.parametrize("works_in", ["its-own-folder", "a-folder-it-lists", "a-checkout-with-no-remote"])
+def test_another_stores_project_with_this_projects_id_is_never_this_project(
+    folder_api, factory_home, factory_work_item_project, other_store, user, works_in,
+):
+    """A project id means nothing outside its store, so another store's project that shares this project's id is
+    still another project's folder."""
+    app = _put(folder=user / "app", path="plan.md", body=b"# App plan\n").parent
+    there = other_store(factory_home.home / "orgs" / "work")
+    with Session(db_session.get_engine(there)) as session:
+        twin = Project(id=UUID(factory_work_item_project), name="app", path=str(
+            app if works_in == "its-own-folder" else user / "elsewhere" / "app"
+        ))
+        session.add(twin)
+        session.commit()
+    if works_in != "its-own-folder":
+        resource = _plain(id="app", path=app) if works_in == "a-folder-it-lists" else _checkout(id="app", path=app)
+        _list_in(db_uri=there, project_id=factory_work_item_project, resources=[resource])
+    kind = {"its-own-folder": "location", "a-folder-it-lists": "listed", "a-checkout-with-no-remote": "repository"}
+
+    refused = _save(folder_api, project_id=factory_work_item_project, folder=app)
+
+    assert (refused.status_code, refused.json()) == (
+        409, _refusal("library_folder_project_folder", "app", folder=app, kind=kind[works_in]),
+    )
 
 
 def test_a_save_takes_a_folder_beside_another_stores_project_and_one_that_holds_its_checkout_with_a_remote(
@@ -144,7 +179,9 @@ def test_a_save_refuses_another_stores_library_folder_and_names_its_project(
 
     refused = _save(folder_api, project_id=factory_work_item_project, folder=folder)
 
-    assert (refused.status_code, refused.json()) == (409, _refusal("library_folder_in_use", "team"))
+    assert (refused.status_code, refused.json()) == (
+        409, _refusal("library_folder_in_use", "team", folder=team_notes, kind="library"),
+    )
     beside = user / "Dropbox" / "My notes"
     beside.mkdir()
     assert _save(folder_api, project_id=factory_work_item_project, folder=beside).status_code == 200
@@ -168,7 +205,9 @@ def test_a_store_that_holds_no_project_name_names_its_project_with_a_fixed_label
 
     refused = _save(folder_api, project_id=factory_work_item_project, folder=team_notes)
 
-    assert (refused.status_code, refused.json()) == (409, _refusal("library_folder_in_use", OTHER_STORE_PROJECT))
+    assert (refused.status_code, refused.json()) == (
+        409, _refusal("library_folder_in_use", OTHER_STORE_PROJECT, folder=team_notes, kind="library"),
+    )
 
 
 # --- Extra folders -----------------------------------------------------------
@@ -186,7 +225,7 @@ def test_a_save_refuses_another_projects_extra_folder_and_names_that_project(
     db_uri = factory_home.db_uri if store == "this-store" else other_store(factory_home.home / "orgs" / "work")
     beta = _add_project(db_uri=db_uri, name="beta", path=user / "beta")
     (user / "beta").mkdir()
-    _save_extra_folders(db_uri=db_uri, project_id=beta, folders=[shared])
+    (stored,) = _save_extra_folders(db_uri=db_uri, project_id=beta, folders=[shared])
     folder = {"the-folder-that-holds-it": notes, "the-extra-folder": shared, "a-folder-inside-it": shared}[picked]
     if picked == "a-folder-inside-it":
         folder = shared / "drafts"
@@ -194,7 +233,9 @@ def test_a_save_refuses_another_projects_extra_folder_and_names_that_project(
 
     refused = _save(folder_api, project_id=factory_work_item_project, folder=folder)
 
-    assert (refused.status_code, refused.json()) == (409, _refusal("library_folder_project_folder", "beta"))
+    assert (refused.status_code, refused.json()) == (
+        409, _refusal("library_folder_project_folder", "beta", folder=stored, kind="extra"),
+    )
 
 
 @pytest.mark.parametrize("picked", ["the-folder-that-holds-it", "the-extra-folder", "a-folder-inside-it"])
@@ -453,3 +494,18 @@ def test_a_code_project_save_refuses_in_the_order_it_did_before_its_folders_are_
     relative = LocalFolderResource(id="drafts", name="drafts", path="drafts", computer_id="this-mac")
     with pytest.raises(StateConflict, match="already exists"):
         store.create(code.model_copy(update={"resources": [relative]}))
+
+
+def test_another_stores_library_folders_read_as_library_folders_of_no_project_here(
+    factory_home, factory_work_item_project, other_store, user,
+):
+    """Another store's Library folder is another project's whatever its id, since an id means nothing outside its
+    store."""
+    team_notes = user / "team notes"
+    team_notes.mkdir()
+    there = other_store(factory_home.home / "orgs" / "work")
+    _set_folder(db_uri=there, project_id=_add_project(db_uri=there, name="team", path=user / "team"), folder=team_notes)
+
+    assert other_stores.other_stores_library_folders(db_uri=factory_home.db_uri) == [
+        other_stores.ProjectFolder(folder=team_notes, project_name="team", kind="library", project_id=None),
+    ]
