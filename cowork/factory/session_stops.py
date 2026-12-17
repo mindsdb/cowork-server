@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from cowork.factory import session_wrap_up
-from cowork.factory.contract import COWORK_MCP_SERVER, StopHow
+from cowork.factory.contract import COWORK_MCP_SERVER, StopHow, WrapUpCause
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.linear_contracts import APPROVED_LINEAR_DECISIONS
 from cowork.factory.models import FactoryEventRow
@@ -58,6 +58,12 @@ class StopAttempt(BaseModel):
     #: A Stop's wrap-up that a receipt sent back to ``ready`` after typing nothing: the next claim waits
     #: ``session_wrap_up.WRAP_UP_RETRY_AFTER`` from ``phase_at``.
     retry: bool = False
+    #: A Stop's wrap-up: when its text became ready to type, kept through the receipts that typed nothing and the
+    #: claims between them, so ``session_wrap_up.WRAP_UP_LIMIT`` counts one wait.
+    ready_since: AwareDatetime | None = None
+    #: A Stop's wrap-up whose text didn't go within ``session_wrap_up.WRAP_UP_LIMIT``: what kept it, which the row's
+    #: line names until the text goes or the wait starts over.
+    overdue: WrapUpCause | None = None
 
 
 _PENDING = {"pending_ask", "pending_tool", "pending_limit"}
@@ -125,7 +131,7 @@ def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjec
         return row
     if row.stop_attempt is not None and row.stop_attempt.how == "wrap_up" and how == "now" and row.stop_attempt.id != attempt_id:
         # Stop now during a Stop's wrap-up replaces it.
-        row = session_wrap_up.replace_for_stop_now(row=row)
+        row = session_wrap_up.replace_for_stop_now(row=row, at=event.at)
     if row.stop_attempt is not None:
         if (event.data.get("interrupt_pending") is True and row.stop_attempt.id == attempt_id
                 and row.stop_attempt.phase in {"pending_ask", "pending_tool"}):
