@@ -39,6 +39,7 @@ from cowork.factory.library import (
     library_roots,
     owned_page,
     pasted_image_link,
+    real_images_path,
 )
 from cowork.factory.library_contracts import initial_path
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, local_project_in_transaction
@@ -423,7 +424,8 @@ def store_project_image(*, db_uri: str, project_id: str, data: bytes) -> Project
     desktop opens for the signed-in account alone; it writes nothing then.
 
     The answer's link is the one a work item's note page gives the image, and
-    ``absolute_path`` is the image's file on this machine.
+    ``absolute_path`` is the image's file on this machine, by its real path
+    (``library.real_images_path``), as the agents' read grant names its folder.
     """
     media_type = _pasted_image_type(data=data)
     with read_transaction(db_uri=db_uri) as session:
@@ -436,5 +438,6 @@ def store_project_image(*, db_uri: str, project_id: str, data: bytes) -> Project
     return ProjectImage(
         path=f"{PASTED_IMAGES_DIRNAME}/{stored.name}",
         link=pasted_image_link(page_path=_NOTE_PAGE_PATH, name=stored.name),
-        size=len(data), media_type=media_type, absolute_path=str(stored.file),
+        size=len(data), media_type=media_type,
+        absolute_path=str(real_images_path(images=project_folder.below(PASTED_IMAGES_DIRNAME)) / stored.name),
     )

@@ -567,6 +567,29 @@ def test_a_project_image_under_a_home_relative_library_folder_answers_the_expand
     assert not (factory_home.home / "library").exists()
 
 
+@pytest.mark.usefixtures("handoff_held")
+def test_a_project_image_under_a_linked_folder_answers_the_real_path_the_launch_grants(
+    factory_home, library_api, project, monkeypatch, tmp_path,
+):
+    # A Claude Code tab's Read rule names the folder the launch grants (``agent_images_folder``), by its real path,
+    # so the path an agent gets must take the same form, or the rule never matches it.
+    real = tmp_path / "real home"
+    real.mkdir()
+    linked = tmp_path / "linked home"
+    linked.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", str(linked / "library"))
+    get_app_settings.cache_clear()
+
+    response = _paste_into_project(library_api=library_api, project_id=project, data=PNG)
+
+    assert response.status_code == 201, response.text
+    stored = response.json()
+    granted = library.agent_images_folder(db_uri=factory_home.db_uri, project_id=project)
+    assert granted == Path(os.path.realpath(real)) / "library" / project / "images"
+    assert stored["absolute_path"] == str(granted / stored["path"].removeprefix("images/"))
+    assert Path(stored["absolute_path"]).read_bytes() == PNG
+
+
 #: Each refusal a project image answers, with its status and details, as the page route answers it.
 PROJECT_IMAGE_REFUSALS = {
     "too_large": (413, {"error": "too_large", "max_bytes": 10 * 1024 * 1024}),

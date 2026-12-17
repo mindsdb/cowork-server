@@ -68,6 +68,20 @@ def test_a_link_that_leaves_images_or_is_not_a_pastes_names_nothing(tmp_path, li
     assert linked_image_files(roots=roots, project_id=project, page_path=NOTE, markdown=f"![x]({link})") == ()
 
 
+def test_a_store_folder_under_a_linked_folder_names_each_image_by_its_real_path(tmp_path):
+    # The real path is the form the launch's read grant names (``agent_images_folder``), so a Claude Code tab's
+    # Read rule matches the path the start line and ``work_item_get`` give the agent.
+    project = str(uuid4())
+    real = tmp_path / "real"
+    png = _image(real / "library" / project / "images", PNG)
+    (tmp_path / "linked").symlink_to(real, target_is_directory=True)
+    roots = LibraryRoots(store=tmp_path / "linked" / "library", folders={})
+
+    found = linked_image_files(roots=roots, project_id=project, page_path=NOTE, markdown=f"![](../images/{PNG})")
+
+    assert found == (Path(os.path.realpath(png)),)
+
+
 def test_a_link_in_images_or_in_place_of_it_is_no_image(tmp_path):
     project = str(uuid4())
     roots = LibraryRoots(store=tmp_path / "library", folders={})

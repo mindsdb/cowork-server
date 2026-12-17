@@ -3638,8 +3638,18 @@ def linked_pasted_images(*, session: Session, pages: Sequence[LibraryPageRow]) -
     ))
 
 
+def real_images_path(*, images: LibraryFolder) -> Path:
+    """The real path of ``images``, a project's ``images/`` folder, as every
+    agent's launch grants it (``agent_images_folder``). Only the Library
+    folder's base can go through a link, since each folder below it opens
+    following none, so the real path names the same folder that a paste and
+    a read reach. An agent then gets each image's path in the form its read
+    grant names, as a Claude Code tab's Read rule must match it."""
+    return Path(os.path.realpath(images.path()))
+
+
 def linked_image_files(*, roots: LibraryRoots, project_id: str, page_path: str, markdown: str) -> tuple[Path, ...]:
-    """The absolute path of each pasted image that ``markdown``, a page at
+    """The real path (``real_images_path``) of each pasted image that ``markdown``, a page at
     ``page_path`` in project ``project_id``, links (``_linked_images``) and
     that ``images/`` of the project's Library folder
     (``LibraryRoots.project_folder``) holds as a regular file, in the order
@@ -3671,7 +3681,8 @@ def linked_image_files(*, roots: LibraryRoots, project_id: str, page_path: str, 
             )
             return ()
         raise
-    return tuple(images.path() / name for name in sorted(found, key=lambda name: body.find(name.encode())))
+    folder = real_images_path(images=images)
+    return tuple(folder / name for name in sorted(found, key=lambda name: body.find(name.encode())))
 
 
 def note_image_files(*, session: Session, page_id: str | None) -> tuple[Path, ...]:
@@ -3710,7 +3721,7 @@ def agent_images_folder(*, db_uri: str, project_id: str) -> Path | None:
             extra={"event": "factory_library_images_not_granted", "error_class": type(error).__name__},
         )
         return None
-    return Path(os.path.realpath(images.path()))
+    return real_images_path(images=images)
 
 
 def _copy_pasted_images(
