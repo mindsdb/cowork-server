@@ -4,9 +4,10 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, StringConstraints, computed_field, field_validator, model_validator
 
 from cowork.coding.redaction import redact_text, sanitize
+from cowork.coding.command_approvals import CommandWarning, command_warning
 from cowork.coding.questions import PendingQuestion
 from cowork.coding.repository_setup_models import TaskRepositorySetup
 
@@ -272,6 +273,34 @@ class CodingEvent(BaseModel):
         return bounded if isinstance(bounded, dict) else {}
 
 
+class GrantedPath(BaseModel):
+    """A path an access request asks for, and the access it asks: a glob pattern when Codex sent one."""
+
+    path: str
+    access: Literal["read", "write", "deny"]
+
+
+class ChangedFile(BaseModel):
+    """A file a patch writes, and how. A move deletes its source and creates its destination."""
+
+    path: str
+    kind: Literal["add", "update", "delete"]
+
+
+class ApprovalGrant(BaseModel):
+    """What a click on the card grants, from the request's structured fields (``approval_grant``)."""
+
+    #: The files a file change writes, from the patch the model sent before Codex asked (``PATCH_FILES``).
+    files: list[ChangedFile] = Field(default_factory=list)
+    paths: list[GrantedPath] = Field(default_factory=list)
+    network: bool = False
+    #: The folder a file change asks to write under for the rest of the task (Codex's ``grantRoot``).
+    write_root: str | None = None
+    #: What the request grants that the card can't name field by field, as Codex sent it, so the card shows all of
+    #: what a click grants.
+    other: str | None = None
+
+
 class PendingApproval(BaseModel):
     id: str
     method: str
@@ -281,8 +310,19 @@ class PendingApproval(BaseModel):
     cwd: str | None = None
     risk: str
     scope: str
+    grant: ApprovalGrant | None = None
     allow_session: bool = False
+    #: What Always allow keeps allowing for the rest of the task: commands that start with these words, run in
+    #: ``cwd``, as ``command_rule`` remembers them. Set whenever ``allow_session`` is: a card shows what it keeps.
+    session_rule: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
+
+    @computed_field
+    @property
+    def session_warning(self) -> CommandWarning | None:
+        """Why Always allow keeps more than its words say, as the Factory's card warns of the same rule: its program
+        runs any code it is handed, or scripts the agent can edit. A card asks a second click for it."""
+        return command_warning(self.session_rule) if self.session_rule else None
 
 
 class InputReference(BaseModel):

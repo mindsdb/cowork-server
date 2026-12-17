@@ -15,7 +15,9 @@ from typing import Any
 import httpx
 
 from cowork.coding.context import classify_engine_failure, goal_status_text
-from cowork.coding.approvals import ApprovalBroker, read_only_refusal
+from cowork.coding.approvals import (
+    MCP_ELICITATION_METHOD, ApprovalBroker, engine_reply, is_mcp_tool_approval, read_only_refusal,
+)
 from cowork.coding.contracts import PERMISSION_LABELS, ApprovalDecision, CodingEvent, EventType, PermissionMode
 from cowork.coding.control_models import RuntimeCommand
 from cowork.coding.engines.base import (
@@ -619,12 +621,14 @@ class CodeOnlyRuntime:
         # misrepresent an unsupported question as a remote security approval.
         if method == "item/tool/requestUserInput":
             return {"answers": {}}
+        if method == MCP_ELICITATION_METHOD and not is_mcp_tool_approval(params):
+            return engine_reply(method, "decline")
         if lease.execution.permission_mode == PermissionMode.read_only:
             # Codex runs an accepted request outside the read-only sandbox,
             # so a Read only task declines without offering a card.
             refusal = read_only_refusal(ApprovalBroker.describe(method, params))
             self.client.event(lease, "event", {"event": refusal.model_dump(mode="json")})
-            return {"decision": "decline"}
+            return engine_reply(method, "decline", params)
         approval_id = f"approval-{lease.run.id}-{uuid.uuid4()}"
         resolved = threading.Event()
         decision: dict[str, str] = {}
@@ -644,13 +648,13 @@ class CodeOnlyRuntime:
                     approved = decision.get("decision") in {
                         ApprovalDecision.approve_once, ApprovalDecision.approve_session,
                     }
-                    return {"decision": "accept" if approved else "decline"}
+                    return engine_reply(method, "accept" if approved else "decline", params)
                 self.client.event(lease, "checkpoint", {"waitingForApproval": approval_id})
             # The engine will continue after receiving the decline. Persist
             # that transition before returning so the control plane and UI do
             # not remain indefinitely stuck in awaiting_approval.
             self.client.event(lease, "status", {"status": "running"})
-            return {"decision": "decline"}
+            return engine_reply(method, "decline", params)
         finally:
             with self._approval_lock:
                 self._approval_waiters.pop(approval_id, None)

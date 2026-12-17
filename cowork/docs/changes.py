@@ -13,6 +13,7 @@ import re
 from typing import Any, NamedTuple
 
 from .model import TEXT_TYPES, Block, Doc, Tab
+from .render import chart_rows
 
 # Room in a history row: a quote of a passage, a cell's value, a row's or tab's name.
 QUOTE_CHARS = 28
@@ -53,6 +54,8 @@ def doc_changes(old: Doc, new: Doc) -> list[Change]:
     out: list[Change] = []
     if old.get("title") != new.get("title"):
         out.append(Change(None, f"renamed the doc {_quote(old.get('title'))} → {_quote(new.get('title'))}"))
+    if old.get("theme") != new.get("theme"):
+        out.append(Change(None, "changed the appearance"))
     old_tabs = {t["id"]: t for t in old["tabs"]}
     new_ids = {t["id"] for t in new["tabs"]}
     # A one-tab doc shows no tabs: its tab is the doc, named by the doc's title.
@@ -89,7 +92,7 @@ def _tab_changes(old: Tab, new: Tab) -> list[Change]:
         if was is None:
             if _worth_naming(b):
                 out.append(Change(where, f"added {_name(b)}"))
-        elif _content(was) != _content(b):
+        elif _content(was) != _content(b) and not _draws_the_same(old, was, new, b):
             out.extend(_block_changes(where, was, b))
     out.extend(Change(where, f"removed {_name(b)}") for b in old["blocks"]
                if b["id"] not in after_ids and _worth_naming(b))
@@ -97,6 +100,18 @@ def _tab_changes(old: Tab, new: Tab) -> list[Change]:
     if moved is not None:
         out.append(Change(where, f"moved {_name(_by_id(new['blocks'], moved))}"))
     return out
+
+
+def _draws_the_same(old: Tab, was: Block, new: Tab, b: Block) -> bool:
+    """A chart that went from its table's data to its own copy of it, or back.
+
+    That follows from a change to the table, which is what the person did.
+    """
+    if b["type"] != "chart" or was["type"] != "chart" or bool(was.get("source")) == bool(b.get("source")):
+        return False
+    data = ("source", "x", "series")
+    return (all(was.get(k) == b.get(k) for k in (was.keys() | b.keys()) - {*data, *_BOOKKEEPING})
+            and chart_rows(old, was) == chart_rows(new, b))
 
 
 def _block_changes(where: str, old: Block, new: Block) -> list[Change]:

@@ -1661,6 +1661,7 @@ def _prepare_artifact_card(
         primary=meta.primary or None,
         # Only when metadata.json asks for it, so other cards keep their keys.
         **({"display": meta.display} if shows_inline(meta.display) else {}),
+        **({"presentation": True} if meta.presentation and not artifact_type.startswith("fullstack-") else {}),
         project_id=project_id,
         # What the card shows. The serve URL below carries `project_name`
         # instead, because serve_artifact_file resolves that segment by name

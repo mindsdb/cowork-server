@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Callable
 from functools import partial
 
+from cowork.coding.approvals import MCP_ELICITATION_METHOD, PERMISSIONS_METHOD, ApprovalBroker
 from cowork.coding.commands import CommandIntent
 from cowork.coding.connector_capabilities import ConnectorCapability
 from cowork.coding.context import (
@@ -565,19 +566,31 @@ class RemoteExecutionCoordinator:
         if event.kind == "approval":
             parameters = event.payload.get("params")
             data = parameters if isinstance(parameters, dict) else {}
-            pending = PendingApproval(
-                id=str(event.payload.get("approvalId") or ""),
-                method=str(event.payload.get("method") or "runtime"),
-                kind=str(data.get("kind") or "command"),
-                title=redact_text(str(data.get("title") or "Approve agent action"))[:512],
-                detail=redact_text(str(
-                    data.get("reason") or data.get("command") or "The agent needs your approval."
-                ))[:8_192],
-                cwd=redact_text(str(data.get("cwd")))[:32_768] if data.get("cwd") else None,
-                risk=str(data.get("risk") or "review"),
-                scope=str(data.get("scope") or "once"),
-                allow_session=bool(data.get("allowSession")),
-            )
+            method = str(event.payload.get("method") or "runtime")
+            approval_id = str(event.payload.get("approvalId") or "")
+            if method in {MCP_ELICITATION_METHOD, PERMISSIONS_METHOD} or "fileChange" in method:
+                # An approved tool call runs the tool, an approved permission ask widens
+                # the sandbox, and a file change names its item and the folder it asks
+                # to write under, so the card says which, as a local card does.
+                pending = ApprovalBroker.describe(method, data).model_copy(update={"id": approval_id})
+            else:
+                # Always allow is offered only with the words it keeps, shown whole.
+                rule = data.get("sessionRule")
+                session_rule = rule if isinstance(rule, str) and rule.strip() and redact_text(rule) == rule else None
+                pending = PendingApproval(
+                    id=approval_id,
+                    method=method,
+                    kind=str(data.get("kind") or "command"),
+                    title=redact_text(str(data.get("title") or "Approve agent action"))[:512],
+                    detail=redact_text(str(
+                        data.get("reason") or data.get("command") or "The agent needs your approval."
+                    ))[:8_192],
+                    cwd=redact_text(str(data.get("cwd")))[:32_768] if data.get("cwd") else None,
+                    risk=str(data.get("risk") or "review"),
+                    scope=str(data.get("scope") or "once"),
+                    allow_session=bool(data.get("allowSession")) and session_rule is not None,
+                    session_rule=session_rule if data.get("allowSession") else None,
+                )
             return pending, CodingEvent(
                 type=EventType.approval,
                 title=pending.title,
@@ -590,6 +603,7 @@ class RemoteExecutionCoordinator:
                     "risk": pending.risk,
                     "scope": pending.scope,
                     "allowSession": pending.allow_session,
+                    "sessionRule": pending.session_rule,
                 },
             )
         if event.kind == "event":
