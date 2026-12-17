@@ -179,9 +179,13 @@ def health() -> dict:
         # STDIN_WATCH_CAPABILITY: the launch hand-off's pipe leaves
         # descriptor 0 and is watched (cowork.app_secret), so a desktop can
         # keep it open without the server's children inheriting it.
+        # computer_control: PUT/DELETE /runtime-credential/computer,
+        # GET /computer/status, `computer: true` on /responses and voice
+        # mode "computer" (ENG-5748).
         "capabilities": [
             "coding", "pending-credential-clear", "health-proof",
             app_secret.STDIN_WATCH_CAPABILITY, app_secret.CONNECTOR_SECRETS_CAPABILITY,
+            "computer_control",
         ],
         "anton_available": True,
         "mode": "anton",

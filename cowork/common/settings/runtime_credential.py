@@ -27,6 +27,11 @@ org tenancy, and on a local deployment that trusts identity headers
 (cowork.db.scoped.tenant_scope_required), so one person's browser can never
 answer another person's turn.
 
+The desktop app's computer bridge (LocalComputerBridge, ENG-5748) is handed
+over and held the same way: its loopback address, bearer key and protocol
+version reach anton only as the in-process turn's computer config
+(cowork.services.computer.desktop_computer_config).
+
 Held in a module global with no lock. Uvicorn runs sync endpoints on a thread
 pool, so the write and the reads land on different threads, but rebinding a
 single name is atomic under the GIL and there is no read-modify-write here to
@@ -183,3 +188,47 @@ def get_browser_host() -> LocalBrowserHost | None:
     if _shared_process():
         return None
     return _browser_host
+
+
+class LocalComputerBridge(BaseModel):
+    """The desktop app's computer bridge for this launch (ENG-5748): where it
+    listens, the bearer key that opens it, its protocol version, and what macOS
+    last said about its permissions. Built only from the checked hand-over body
+    (cowork.api.v1.endpoints.runtime_credential.ComputerBridgeBody). Held like
+    the browser: in memory, refused where more than one person may share this
+    process, and the key never leaves as anything but a SecretStr."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    #: ``http://127.0.0.1:<port>``, exactly.
+    url: str
+    key: SecretStr
+    version: int
+    platform: str = ""
+    permissions: dict[str, bool] = {}
+
+
+_computer_bridge: LocalComputerBridge | None = None
+
+
+def set_computer_bridge(bridge: LocalComputerBridge) -> None:
+    """Hold ``bridge`` as the desktop app's computer bridge for the life of this
+    process. Ignored where more than one person may share this process."""
+    global _computer_bridge
+    if _shared_process():
+        return
+    _computer_bridge = bridge
+
+
+def clear_computer_bridge() -> None:
+    """Drop the held bridge. The app sends DELETE when it stops its bridge."""
+    global _computer_bridge
+    _computer_bridge = None
+
+
+def get_computer_bridge() -> LocalComputerBridge | None:
+    """The held bridge, or ``None`` when the app has registered none or more
+    than one person may share this process."""
+    if _shared_process():
+        return None
+    return _computer_bridge

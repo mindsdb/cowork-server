@@ -293,6 +293,13 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/runtime-credential/browser", ("PUT",)): (
         "point the agent's browser at a loopback address and key the caller chose, or clear it"
     ),
+    ("/api/v1/runtime-credential/computer", ("PUT",)): (
+        "point the agent's computer tool, which sees and drives the Mac, at a loopback address and key "
+        "the caller chose"
+    ),
+    ("/api/v1/runtime-credential/computer", ("DELETE",)): (
+        "drop the Mac's computer bridge the desktop app registered, so the widget's turns lose the computer tool"
+    ),
     # Connections and their credentials.
     ("/api/v1/connectors/oauth/{engine}/credentials", ("GET",)): (
         "read a built-in connector's bundled OAuth client values, which ship in every installer and "

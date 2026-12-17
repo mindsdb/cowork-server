@@ -309,6 +309,40 @@ async def test_dictation_only_listens_and_reads_no_memory(inference, monkeypatch
     assert "Never speak" in instructions
 
 
+async def test_computer_mode_only_listens_for_a_command_and_reads_no_memory(inference, monkeypatch):
+    """ENG-5748: the floating widget's push-to-talk transcribes like dictation,
+    told that the speech is a command for the computer."""
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    def no_memory(scope):
+        raise AssertionError("computer mode reads no memory")
+
+    monkeypatch.setattr(endpoint, "_person_memory", no_memory)
+    started = await _call("POST", "/session", json={"sdp": "offer-sdp", "mode": "computer"})
+
+    assert started.status_code == 200, started.text
+    instructions = json.loads(inference.seen[0].content)["session"]["instructions"]
+    assert instructions == voice.COMPUTER_PROMPT
+    assert instructions.startswith(voice.DICTATION_PROMPT)
+    assert "command for their computer" in instructions
+    assert "computer" in voice.MODES
+
+
+@pytest.mark.parametrize(("on", "message"), [
+    (True, "Talking to your Mac isn't available while zero data retention is on."),
+    ("unknown", "Talking to your Mac is unavailable right now. Try again shortly."),
+    (RuntimeError("auth down"), "Talking to your Mac is unavailable right now. Try again shortly."),
+])
+async def test_under_zdr_computer_mode_is_refused(inference, zdr, on, message):
+    from cowork.services.mindshub_zdr import ZdrState
+
+    zdr.on = ZdrState.UNKNOWN if on == "unknown" else on
+    response = await _call("POST", "/session", json={"sdp": "v=0", "mode": "computer"})
+    assert response.status_code == 403
+    assert response.json()["detail"] == {"code": "zdr_restricted", "message": message}
+    assert inference.seen == []
+
+
 async def test_an_unknown_session_mode_is_refused(inference):
     refused = await _call("POST", "/session", json={"sdp": "offer-sdp", "mode": "karaoke"})
 

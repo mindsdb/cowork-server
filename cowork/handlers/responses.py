@@ -1225,11 +1225,17 @@ class ResponsesHandler:
         # two empty tiers in its scratch folder and no background passes.
         # A task with its browser switched off gets a copy with it off, so the
         # turn neither offers anton the browser nor scopes the router for it.
+        # A turn that didn't ask for the computer gets a copy with it off.
         off: dict = {}
         if request.memory == "off":
             off["memory_enabled"] = False
         if request.browser == "off":
             off["browser_enabled"] = False
+        # The computer is the other way round: only a turn that asks for it
+        # (`computer: true`, the floating widget's) may get it, so every other
+        # turn runs with the switch off.
+        if not request.computer and getattr(start.settings, "computer_control_enabled", False):
+            off["computer_control_enabled"] = False
         turn_settings = start.settings.model_copy(update=off) if off else start.settings
         # Read once, here, and threaded through: a direct call to the
         # remote producer (tests included) has no ambient settings to read.

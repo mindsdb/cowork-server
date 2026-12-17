@@ -892,6 +892,16 @@ class UserSettings(Settings):
         title="Show The Browser Only When Needed",
         description="Show the agent's browser only when it needs the person.",
     )
+    # Talk to your Mac (ENG-5748). Untagged like browser_enabled: whether the
+    # agent may drive this Mac is the person's own choice. Off by default; once
+    # on, it only does something on the desktop, for a turn the floating widget
+    # sends with `computer: true`, while the app's computer bridge is
+    # registered (PUT /runtime-credential/computer; cowork.services.computer).
+    computer_control_enabled: bool = Field(
+        default=False,
+        title="Computer Control Enabled",
+        description="Let the agent see and control this Mac from the floating voice widget (beta).",
+    )
     # `hub_workspace_id`, not `workspace_id`: in this repo `workspace` already
     # means a filesystem location (the per-conversation private directory, the
     # project tree, the paths on AntonSettings), and that meaning is load-bearing

@@ -273,6 +273,20 @@ class ResponsesRequest(BaseModel):
         ),
     )
 
+    # Talk to your Mac (ENG-5748): the floating widget's turns say true. Only
+    # such a turn may get the agent's `computer` tool, and only while the
+    # person's computer_control_enabled is on, the desktop app registered its
+    # bridge and the account is not under zero data retention
+    # (cowork.services.computer). False, the default, runs the turn as
+    # computer_control_enabled=false does, whatever the setting says.
+    computer: StrictBool = Field(
+        default=False,
+        description=(
+            "true lets this turn control the user's computer through the desktop app's bridge, "
+            "where the user turned computer control on. false, the default, never does."
+        ),
+    )
+
     @model_validator(mode="after")
     def disconnect_requires_streaming(self) -> "ResponsesRequest":
         if self.cancel_on_disconnect and self.stream is not True:

@@ -107,7 +107,15 @@ DICTATION_PROMPT = (
     "answer, never ask anything and never delegate: stay silent the whole session, whatever they say, even when "
     "it sounds like a question or a request to you."
 )
-MODES = frozenset({"call", "dictation"})
+#: Talk to your Mac (ENG-5748): the floating widget's push-to-talk. It only
+#: transcribes, as dictation does; the transcript goes to the agent as a
+#: command for the computer, so the hint keeps app names and keys intact.
+COMPUTER_PROMPT = (
+    DICTATION_PROMPT
+    + " The user is speaking a command for their computer, such as opening an app, clicking something or typing "
+    "text, so transcribe app names, menu items, keyboard shortcuts and quoted text exactly as said."
+)
+MODES = frozenset({"call", "dictation", "computer"})
 
 
 class VoiceOption(CamelResponse):
@@ -218,6 +226,8 @@ def voice_context(*, tz_name: str | None, memory: dict[str, str] | None, now: da
 def session_body(sdp: str, voice: str | None = None, context: str = "", mode: str = "call") -> dict[str, Any]:
     if mode == "dictation":
         instructions = DICTATION_PROMPT
+    elif mode == "computer":
+        instructions = COMPUTER_PROMPT
     else:
         instructions = f"{VOICE_PROMPT}\n\n{context}" if context else VOICE_PROMPT
     return {

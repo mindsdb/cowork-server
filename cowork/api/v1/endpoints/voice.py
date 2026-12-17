@@ -1,7 +1,7 @@
 """/voice: voice calls with the agent (ENG-4138, prototype).
 
 GET  /voice/status   whether this deployment's MindsHub Inference serves live voice
-POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic
+POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic, "computer" for the widget's push-to-talk
 POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator),
                      with the round's route, model and time in X-Operator-Route / -Model / -Ms
 
@@ -53,6 +53,10 @@ _ZDR_MESSAGES = {
         "Dictation isn't available while zero data retention is on.",
         "Dictation is unavailable right now. Try again shortly.",
     ),
+    "computer": (
+        "Talking to your Mac isn't available while zero data retention is on.",
+        "Talking to your Mac is unavailable right now. Try again shortly.",
+    ),
 }
 
 
@@ -69,7 +73,7 @@ async def _zdr_state(request: Request, scope: TenantScope) -> ZdrState:
         return ZdrState.UNKNOWN
 
 
-def _refuse_under_zdr(state: ZdrState, mode: Literal["call", "dictation"] = "call") -> HTTPException:
+def _refuse_under_zdr(state: ZdrState, mode: Literal["call", "dictation", "computer"] = "call") -> HTTPException:
     on_message, unknown_message = _ZDR_MESSAGES[mode]
     message = on_message if state is ZdrState.ON else unknown_message
     return HTTPException(status_code=403, detail={"code": "zdr_restricted", "message": message})
@@ -81,7 +85,9 @@ class VoiceSessionRequest(BaseModel):
     # The person's IANA time zone, from their browser, so the call knows their date and time.
     timezone: str | None = Field(default=None, max_length=64)
     # "dictation": the composer's mic, which only listens (ENG-4630).
-    mode: Literal["call", "dictation"] = "call"
+    # "computer": the floating widget's push-to-talk (ENG-5748), which only
+    # listens too, with a hint that the speech is a command for the computer.
+    mode: Literal["call", "dictation", "computer"] = "call"
 
 
 def _person_memory(scope: TenantScope) -> dict[str, str]:
@@ -146,7 +152,7 @@ async def voice_session(
     if body.mode == "call":
         # Memory lives on the shared file store: read it in run_efs's slots and the
         # person's share of them. A busy store starts the call without memory.
-        # Dictation only transcribes, so it reads none.
+        # Dictation and computer mode only transcribe, so they read none.
         try:
             memory = await run_efs(partial(_person_memory, scope), scope=scope)
         except FilesystemBusy:
