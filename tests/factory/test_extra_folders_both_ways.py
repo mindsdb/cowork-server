@@ -24,7 +24,6 @@ which launches change.
 """
 
 from pathlib import Path
-from uuid import UUID
 
 import pytest
 
@@ -34,7 +33,6 @@ from cowork.factory.draft_prs import DRAFT_PR_AGENTS
 from cowork.factory.launch_frame import FINDINGS_FIRST_AGENTS
 from cowork.factory.launch_memory import extra_folders_instruction
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
-from cowork.factory.shared_context import SharedContextWrite, save_shared_context
 from cowork.factory.work_item_contracts import short_work_item_id
 from tests.factory import test_engine_launch
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
@@ -137,9 +135,6 @@ async def _run(
     folders: bool,
 ) -> EngineLaunches:
     listed = use_test_home(tmp_path=tmp_path, monkeypatch=monkeypatch)
-    # The base ran before Shared context was on by default (ENG-5696): its launches carry no shared-context line.
-    save_shared_context(db_uri=factory_home.db_uri, project_id=UUID(body["project_id"]),
-                        write=SharedContextWrite(enabled=False))
     async with api as client:
         if folders:
             path = FACTORY_PROJECT_EXTRA_FOLDERS_PATH.format(project_id=body["project_id"])

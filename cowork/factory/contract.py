@@ -1095,6 +1095,12 @@ STOP_SESSION_ID_MAX_CHARS = 255
 #: running turn end, then has the agent write its resume card before it stops. Mirrored as STOP_HOWS in cowork's
 #: src/shared/factory-contract.ts.
 StopHow = Literal["now", "wrap_up"]
+#: Why a wrap-up hasn't finished, as ``line_args.cause`` names it with ``stop_wrap_up_unfinished``. Before the agent
+#: wrote its note: its Stop hook listed background tasks or recurring session crons, or it set a wait with
+#: ``waiting_set``. Before the text went in, once ``session_wrap_up.WRAP_UP_LIMIT`` passed: a dialog held the
+#: agent's terminal, Cowork found no terminal or agent-list row for it, or the text wasn't given for another reason,
+#: on any harness. Mirrored as WRAP_UP_CAUSES in cowork's src/renderer/cowork/factory/inbox/inboxModel.ts.
+WrapUpCause = Literal["background_tasks", "recurring_crons", "waiting_set", "dialog", "no_row", "not_typed"]
 #: The fixed text Stop types into an agent once its running turn ends, queues for a Code mode engine agent, and sends
 #: as an Anton agent's next turn.
 #: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.

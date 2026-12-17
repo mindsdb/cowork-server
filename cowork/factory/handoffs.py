@@ -33,7 +33,7 @@ from cowork.factory.measurement_contracts import FindingCounts
 from cowork.factory.measurement_rollups import sync_session_findings
 from cowork.factory.mindshub_reads import mark_read_due
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
+    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
     LibraryPageRow, PageVersionRow,
 )
 from cowork.factory.notifier import notifier_for
@@ -42,10 +42,11 @@ from cowork.factory.project_connections import connector_read_scope_in_session
 from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, FlowAgent, WorkItem, WorkKind, short_work_item_id,
+    CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent, WorkItem, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_items import (
     WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, report_agent_step, set_agent_kind_pick,
@@ -403,6 +404,41 @@ def outstanding_handoff(*, session: Session, item: WorkItem, subject_session_id:
     While one exists, no path opens another hand-off ask on the subject."""
     asks = _subject_asks(item=item, subject_session_id=subject_session_id)
     return session.exec(asks.where((AskRow.state == "open") | _start_unused()).limit(1)).first()
+
+
+def close_after_sign_off(*, session: Session, item: WorkItem, subject: str, signed: AskRow) -> CloseHandoff | None:
+    """The forward offer that can close the signed work, either on its open ask or on the page after Not now."""
+    if item.work_kind is None or item.flow_step is None or item.flow_step not in flow_agents(item.work_kind):
+        return None
+    successor = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
+    if successor is None:
+        return None
+    held = outstanding_handoff(session=session, item=item, subject_session_id=subject)
+    # A declined forward offer leaves Start on the page. A consumed, withdrawn or replaced one cannot grant Close.
+    offer = held or session.exec(_subject_asks(item=item, subject_session_id=subject).where(
+        AskRow.kind == "next_agent", AskRow.opened_seq > signed.opened_seq,
+    ).limit(1)).first()
+    if offer is not None:
+        handoff = Handoff.model_validate(offer.handoff)
+        proposal = proposal_of(row=offer)
+        if (offer.opened_seq <= signed.opened_seq or handoff.kind != "next" or handoff.flow_agent != item.flow_step
+                or handoff.redo_of or proposal is None or proposal.flow_agent != successor):
+            return None
+        if held is not None:
+            if held.state != "open" or held.sent_at is not None:
+                return None
+        elif offer.state != "answered" or offer.decision != "not_now":
+            return None
+    elif hand_off_due_after_sign_off(session=session, item=item, subject_session_id=subject):
+        # The writer is still opening its draft PR.
+        return None
+    if held is None:
+        # When no ask owns Start the page offers it only while the signed agent is out of its turn.
+        record = session.get(FactorySessionRow, subject)
+        if record is None or SessionProjection.model_validate(record.projection).group in ("working", "needs_you"):
+            return None
+    return CloseHandoff(session_id=subject, sign_off_seq=signed.opened_seq, next_agent=successor,
+                        handoff_seq=held.opened_seq if held is not None else None)
 
 
 def starts_on_their_way(*, session: Session, owner_user_id: str) -> set[str]:
