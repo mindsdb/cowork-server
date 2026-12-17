@@ -2,7 +2,9 @@
 
 import asyncio
 import sqlite3
-from contextlib import asynccontextmanager, suppress
+import threading
+from contextlib import asynccontextmanager, contextmanager, suppress
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -575,3 +577,87 @@ def test_a_publish_into_a_projects_own_folder_wakes_the_watch_only_for_a_page_it
     assert not watcher.refresh.is_set()
     library_watcher.refresh_watch_targets(db_uri=home.db_uri, path=own / "findings" / "new.md")
     assert watcher.refresh.is_set()
+
+
+@contextmanager
+def _looping(watcher, configure):
+    """Run the watcher's loop on a thread with ``configure`` as its configure pass, and no folder to watch."""
+    watcher._configure = configure
+    watcher._audit = lambda *, now: None
+    watcher._missing_page_folder_found = lambda: False
+    with patch.object(library_watcher, "watch_in_child"):
+        thread = threading.Thread(target=watcher.run)
+        thread.start()
+        try:
+            yield
+        finally:
+            watcher.stop()
+            thread.join(10)
+
+
+def _waited(watcher, refresh, *, timeout=5.0, stop=None):
+    return library_watcher.wait_for_watch_targets(
+        refresh=refresh, timeout=timeout, stop=stop if stop is not None else threading.Event(),
+    )
+
+
+def test_a_refresh_is_reached_by_the_next_pass_that_opens_its_watches(factory_home):
+    """A refresh's wait ends once a configure pass that began after it ends with its watches open."""
+    watcher = library_watcher.LibraryWatcher(db_uri=factory_home.db_uri)
+    with patch.dict(library_watcher._active, {factory_home.db_uri: watcher}):
+        with _looping(watcher, lambda: True):
+            first = library_watcher.refresh_watch_targets(db_uri=factory_home.db_uri)
+            assert first is not None and _waited(watcher, first)
+            second = library_watcher.refresh_watch_targets(db_uri=factory_home.db_uri)
+            assert second is not None and second.ticket == first.ticket + 1
+            assert _waited(watcher, second)
+            assert watcher.configured >= second.ticket
+
+
+def test_a_pass_that_gives_up_on_a_gone_folder_does_not_reach_the_refresh(factory_home):
+    """A configure pass that keeps the previous watches because a page folder went away (``_configure`` answers
+    False, and asks for another pass) leaves the refresh waiting; the next pass, which opens its watches, reaches
+    it."""
+    watcher = library_watcher.LibraryWatcher(db_uri=factory_home.db_uri)
+    script: list[str] = []
+    next_pass_held, let_it_go = threading.Event(), threading.Event()
+
+    def configure():
+        step = script.pop(0) if script else "open"
+        if step == "give up":
+            watcher.refresh.set()
+            return False
+        if step == "hold":
+            next_pass_held.set()
+            assert let_it_go.wait(5)
+        return True
+
+    with patch.dict(library_watcher._active, {factory_home.db_uri: watcher}), _looping(watcher, configure):
+        assert _waited(watcher, library_watcher.WatchRefresh(watcher=watcher, ticket=0))
+        script.extend(["give up", "hold"])
+        refresh = library_watcher.refresh_watch_targets(db_uri=factory_home.db_uri)
+        assert refresh is not None
+        assert next_pass_held.wait(5)
+        assert watcher.configured < refresh.ticket
+        assert not _waited(watcher, refresh, timeout=0.3)
+        let_it_go.set()
+        assert _waited(watcher, refresh)
+
+
+def test_a_refresh_wait_ends_false_on_its_timeout_its_stop_or_the_watcher_s_end(factory_home):
+    """The wait is bounded: it answers False when its time runs out, when its stop is set, and when the watcher's
+    run ends, so a Save's run never waits on a watcher that is gone."""
+    watcher = library_watcher.LibraryWatcher(db_uri=factory_home.db_uri)
+    refresh = library_watcher.WatchRefresh(watcher=watcher, ticket=watcher.request_refresh())
+    assert not _waited(watcher, refresh, timeout=0.2)
+    stop = threading.Event()
+    stop.set()
+    assert not _waited(watcher, refresh, stop=stop)
+    watcher.done.set()
+    assert not _waited(watcher, refresh)
+
+
+def test_no_watcher_answers_no_refresh(factory_home):
+    """With no watcher running for the store, a refresh answers None, so a Save has nothing to wait for."""
+    with patch.dict(library_watcher._active, {}, clear=True):
+        assert library_watcher.refresh_watch_targets(db_uri=factory_home.db_uri) is None

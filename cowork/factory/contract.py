@@ -281,6 +281,32 @@ LibraryFolderClashKind = Literal[
     "library",
 ]
 
+#: What started a run over a project's own Library folder, which ``ProjectLibraryFolder.run`` answers as ``kind``
+#: (``library_folder.LibraryFolderRun``). Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderRunKind = Literal[
+    # The Save of a picked folder, which walks it, saves it and lists it.
+    "save",
+    # "Look for new files".
+    "look",
+    # The sidecar's listing of each saved folder at its start.
+    "start",
+]
+
+#: Where a run over a project's own Library folder stands, which ``ProjectLibraryFolder.run`` answers as
+#: ``phase``. Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderRunPhase = Literal[
+    # The walk counts the folder's Markdown files (``found``).
+    "finding",
+    # The listing writes a page for each new file (``done`` of ``total``).
+    "listing",
+    # A Save waits for the file watcher to watch the folder's pages.
+    "watches",
+    # The run ended, with what it listed and left out.
+    "listed",
+    # The run stopped on an error, after ``listed`` pages, in the phase ``failed_in`` names.
+    "failed",
+]
+
 #: Why a project's Library folder was not saved, or not listed. A refusal
 #: leaves the project's Library as it was. A route answers each with 409 and
 #: ``{"error": <code>, ...}`` as its detail (cowork/factory/library_folder_routes.py).

@@ -19,7 +19,6 @@ from cowork.factory import todos
 from cowork.factory.event_stream import events_after, sse_frame, stream_position
 from cowork.factory.library import LibraryError, get_page, list_pages, page_file_path, save_page_version
 from cowork.factory.library_contracts import NameFolding
-from cowork.factory.library_folder import save_library_folder
 from cowork.factory.models import (
     AgentsViewRow,
     FactoryHostedTab,
@@ -41,6 +40,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from tests._launch_handoff import PROOF
 from tests.factory.test_session_end import Store, launch, open_ask
 from tests.factory.test_work_item_patch import work_item_api  # noqa: F401 - the fixture
+from tests.factory.library_folder_saves import save_and_list
 
 
 pytestmark = pytest.mark.usefixtures("handoff_held")
@@ -599,7 +599,7 @@ def _own_library_folder(db_uri: str, project_id: str, tmp_path) -> Path:
     """Save a notes folder of the person's own as the project's Library folder, as the window's Save does."""
     folder = tmp_path / "Team notes"
     folder.mkdir()
-    save_library_folder(db_uri=db_uri, owner_user_id="owner", project_id=UUID(project_id), picked=str(folder))
+    save_and_list(db_uri=db_uri, owner_user_id="owner", project_id=UUID(project_id), picked=str(folder))
     return folder
 
 
@@ -640,7 +640,7 @@ def test_a_todo_whose_note_file_the_save_found_in_the_persons_folder_goes_and_le
     committed = folder / path
     committed.parent.mkdir(parents=True)
     committed.write_bytes(in_store.read_bytes())
-    save_library_folder(db_uri=db_uri, owner_user_id="owner", project_id=UUID(item.project_id), picked=str(folder))
+    save_and_list(db_uri=db_uri, owner_user_id="owner", project_id=UUID(item.project_id), picked=str(folder))
     before = (committed.stat().st_ino, committed.read_bytes())
     if away:
         folder.rename(tmp_path / "Team notes (away)")
