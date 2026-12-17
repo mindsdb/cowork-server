@@ -1034,14 +1034,16 @@ def _project_name(*, session: Session, project_id: UUID) -> str:
     return display_label(project) if project is not None else str(project_id)
 
 
-def _other_projects_extra_folders(*, session: Session, project_id: UUID) -> list[ProjectFolder]:
+def _other_projects_extra_folders(*, session: Session, project_id: UUID | None) -> list[ProjectFolder]:
     """Each extra folder another project in this store lists, by that
     project's name: its agents read and write there unasked. This project's
     own extra folders are left out, since the person grants its agents a
-    folder its own Library folder may be, hold or sit inside."""
-    rows = session.exec(
-        select(FactoryProjectExtraFolders).where(col(FactoryProjectExtraFolders.project_id) != project_id)
-    )
+    folder its own Library folder may be, hold or sit inside. With no
+    ``project_id``, as for a project not yet created, every project's count."""
+    statement = select(FactoryProjectExtraFolders)
+    if project_id is not None:
+        statement = statement.where(col(FactoryProjectExtraFolders.project_id) != project_id)
+    rows = session.exec(statement)
     return [
         ProjectFolder(folder=Path(folder), project_name=_project_name(session=session, project_id=row.project_id))
         for row in rows for folder in row.folders

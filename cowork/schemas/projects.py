@@ -1,4 +1,5 @@
 from datetime import datetime
+from enum import StrEnum
 from pathlib import PurePath
 from typing import Literal
 from uuid import UUID
@@ -39,6 +40,24 @@ class ProjectCreateRequest(CamelRequest):
         if not PurePath(raw).is_absolute():
             raise ValueError("path must be absolute")
         return raw
+
+
+class ProjectLocationRefusal(StrEnum):
+    """Why create refused the folder ``ProjectCreateRequest.path`` names as the new project's Location. The 400
+    names the code in ``X-MindsHub-Error-Code`` and the folder in ``X-MindsHub-Error-Folder``. Mirrored in cowork's
+    New project dialog, which words each code in the person's language."""
+
+    #: The folder is, holds or sits inside a folder with the person's agent settings or keys, such as ``~/.ssh`` or
+    #: ``~/.claude`` (``project_extra_folders.claude_config_folders`` and ``other_user_config_folders``). The home
+    #: folder holds them.
+    agent_config = "location_agent_config"
+    #: The folder is, holds or sits inside a folder where Cowork keeps its own data and keys, such as ``~/.anton``
+    #: (``private_stores.app_data_roots``).
+    cowork_data = "location_cowork_data"
+    #: The folder is, holds or sits inside a folder where another project's agents work in place: its folder, a
+    #: folder it lists, a checkout it lists with no remote, or a folder Factory keeps worktrees in, in this store or
+    #: another store of this build.
+    project_folder = "location_project_folder"
 
 
 class ProjectUpdateRequest(CamelRequest):

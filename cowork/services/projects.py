@@ -40,7 +40,7 @@ from cowork.turnqueue.redis_client import SYNC_CALL_BUDGET_S, redis_deadline
 
 if TYPE_CHECKING:
     from cowork.coding.project_models import ProjectResource
-    from cowork.factory.other_stores import ProjectFolder
+    from cowork.factory.other_stores import OtherStoresFolders, ProjectFolder
     from cowork.services.skills import ProjectReferenceRewrite
 
 logger = logging.getLogger(__name__)
@@ -1120,8 +1120,15 @@ class ProjectService:
         for row in self.session.exec(unlisted).all():
             self.session.delete(row)
 
-    def _adopt_project_dir(self, base: str, path: Path) -> tuple[str, Path]:
+    def _adopt_project_dir(
+        self, base: str, path: Path, *, location_others: OtherStoresFolders | None = None,
+    ) -> tuple[str, Path]:
         """Take a folder the user already has, creating nothing.
+
+        With ``location_others``, the other stores' folders New project's
+        create read before the name lock, the folder must also pass
+        ``project_location.refuse_location``. Code mode's create and the
+        legacy import pass none and keep their own rules.
 
         The tenancy refusal comes before any filesystem access on purpose: an
         org deployment does not run on the caller's machine, so statting a
@@ -1147,6 +1154,10 @@ class ProjectService:
             raise ValueError("Choose a folder outside the Cowork projects directory")
         if self._path_in_use(resolved):
             raise ValueError("Another project already uses this folder")
+        if location_others is not None:
+            from cowork.services.project_location import refuse_location
+
+            refuse_location(session=unsafe_unscoped_session(self.session), folder=resolved, others=location_others)
         if (owner := self.library_folders.owner(path=resolved)) is not None:
             raise ValueError(library_folder_overlap(folder=resolved, project_name=owner))
         # Refused rather than bumped to `<name>-2`. The allocated path can
@@ -1169,7 +1180,7 @@ class ProjectService:
 
     def stage_project_create(
         self, name: str, *, project_id: UUID | None = None, path: Path | None = None,
-        allow_name_collision: bool = False,
+        allow_name_collision: bool = False, location_others: OtherStoresFolders | None = None,
     ) -> Project:
         """Allocate a Project in the caller's transaction and name namespace lock."""
         sanitized = self._sanitize_name(name)
@@ -1178,7 +1189,7 @@ class ProjectService:
         if path is not None:
             if allow_name_collision:
                 sanitized = self._unique_name(sanitized)
-            final_name, project_dir = self._adopt_project_dir(sanitized, path)
+            final_name, project_dir = self._adopt_project_dir(sanitized, path, location_others=location_others)
         else:
             final_name, project_dir = self._allocate_project_dir(sanitized)
         try:
@@ -1208,11 +1219,19 @@ class ProjectService:
         # The Library folder checks read the other stores and the disk, so they run before the name lock and before
         # the INSERT takes this store's writer lock. The checks under those locks then compare only a Library folder
         # saved since. A deployment that refuses a chosen folder (`_adopt_project_dir`) reads nothing for one.
+        location_others = None
         if path is not None and not tenant_scope_required():
+            from cowork.factory.other_stores import other_stores_folders
+
             self.library_folders.read_other_stores()
+            location_others = other_stores_folders(
+                db_uri=self.session.get_bind().url.render_as_string(hide_password=False),
+            )
         repository_service.compare_library_folders(repositories or [])
         with self._name_namespace_lock():
-            project = self.stage_project_create(name, project_id=project_id, path=path)
+            project = self.stage_project_create(
+                name, project_id=project_id, path=path, location_others=location_others,
+            )
             project_dir = Path(project.path)
             final_name = project.name
             try:
