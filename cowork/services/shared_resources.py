@@ -400,12 +400,22 @@ class SharedResourceAccess:
         """Whether the caller may change ``project``'s instructions. In
         MindsHub mode its owner or an editor (ENG-5283,
         cowork.services.project_access.edits_project), for the request's own
-        person only. Elsewhere its creator or an org admin, as can_change.
-        ``audience`` is the project's, when the caller already read it."""
-        from cowork.services.project_access import edits_project, visibility_applies
+        person only, except on the org's General, where an org admin alone
+        may (project_access.instructions_take_an_admin). Elsewhere its
+        creator or an org admin, as can_change. ``audience`` is the
+        project's, when the caller already read it."""
+        from cowork.services.project_access import (
+            edits_project,
+            instructions_take_an_admin,
+            visibility_applies,
+        )
 
         if visibility_applies(self.session.scope):
-            return self._principal_matches_scope() and edits_project(self.session, project, audience=audience)
+            if not self._principal_matches_scope():
+                return False
+            if instructions_take_an_admin(project):
+                return self.is_admin
+            return edits_project(self.session, project, audience=audience)
         return self.can_change(project.created_by)
 
     def require_change_project(self, project, *, detail: str, creator_id: str | None = None) -> None:

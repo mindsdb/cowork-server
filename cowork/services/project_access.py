@@ -86,6 +86,20 @@ def is_org_general(project: Project) -> bool:
     return project.name == GENERAL_PROJECT
 
 
+ORG_GENERAL_INSTRUCTIONS_REFUSAL = (
+    "Only an organization admin can edit the organization's General project instructions"
+)
+
+
+def instructions_take_an_admin(project: Project) -> bool:
+    """Whether ``project``'s instructions are an org admin's alone to change
+    (ENG-5283): the org's General. Every member edits it, so its tasks and
+    files are everyone's, but its instructions shape every member's tasks
+    there, and nobody owns it to choose who may change them. Its recorded
+    creator (whoever first reached the org) gets no say."""
+    return is_org_general(project)
+
+
 @dataclass(frozen=True)
 class ProjectAudience:
     """Who one project is shared with, as its row records it (or its

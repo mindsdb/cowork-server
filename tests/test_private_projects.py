@@ -1441,3 +1441,51 @@ def test_a_persons_own_general_gives_nobody_else_a_role(client, org):
         audience = audience_for(project, row)
     assert row.is_default and audience.roles == ()
     assert ProjectViewer(user_id=BOB, org_id=org).role(audience) is None
+
+
+def _org_general(org: str) -> Project:
+    with Session(_engine(), expire_on_commit=False) as raw:
+        return ProjectService(ScopedSession(raw, TenantScope(org_mode=True, org_id=org, user_id=ALICE))) \
+            .ensure_general_for_scope()
+
+
+def test_the_org_generals_instructions_are_an_admins_alone(client, org, granted_product_permissions):
+    """ENG-5283: every member edits the org's General (tasks and files), but
+    its instructions shape every member's tasks there, so only an org admin
+    changes them, its recorded creator included. The route and the listing's
+    canEditInstructions agree."""
+    from cowork.services.project_access import ORG_GENERAL_INSTRUCTIONS_REFUSAL
+
+    general = _org_general(org)
+    instructions = f"/api/v1/projects/{general.name}/files/.anton/anton.md"
+
+    for user in (ALICE, BOB):  # Alice recorded it, Bob is any member
+        refused = client.put(instructions, json={"content": "mine"}, headers=_h(org, user))
+        assert (refused.status_code, refused.json()) == (403, {"detail": ORG_GENERAL_INSTRUCTIONS_REFUSAL})
+        listed = {p["id"]: p for p in _listed(client, org, user)}[str(general.id)]
+        assert listed["capabilities"]["canEditInstructions"] is False
+        assert (listed["capabilities"]["canRun"], listed["capabilities"]["canWriteFiles"]) == (True, True)
+        assert client.delete(instructions, headers=_h(org, user)).status_code == 403
+    saved = client.put(instructions, json={"content": "org rules"}, headers=_h(org, ADMIN, admin=True))
+    assert saved.status_code == 200, saved.text
+    admins = {p["id"]: p for p in _listed(client, org, ADMIN, admin=True)}[str(general.id)]
+    assert admins["capabilities"]["canEditInstructions"] is True
+
+    # Members still run tasks and change files there.
+    written = client.put(f"/api/v1/projects/{general.name}/files/notes.md", json={"content": "hi"},
+                         headers=_h(org, BOB))
+    assert written.status_code == 200, written.text
+    made = client.post("/api/v1/conversations/", json={"topic": "b", "projectId": str(general.id)},
+                       headers=_h(org, BOB))
+    assert made.status_code == 201, made.text
+
+
+def test_an_org_wide_projects_editors_still_change_its_instructions(client, org, granted_product_permissions):
+    created = _create(client, org, ALICE)
+    _share_row(org, created["id"], ALICE, everyone=True)
+    instructions = f"/api/v1/projects/{created['name']}/files/.anton/anton.md"
+
+    saved = client.put(instructions, json={"content": "Bob's rules"}, headers=_h(org, BOB))
+    assert saved.status_code == 200, saved.text
+    bobs = {p["id"]: p for p in _listed(client, org, BOB)}[created["id"]]
+    assert bobs["capabilities"]["canEditInstructions"] is True

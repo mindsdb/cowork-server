@@ -690,9 +690,16 @@ def _require_instructions_change(
         if project.name != selected_name:
             raise HTTPException(status_code=404, detail="Project not found")
         if not access.can_edit_project_instructions(project):
+            from cowork.services.project_access import (
+                ORG_GENERAL_INSTRUCTIONS_REFUSAL,
+                instructions_take_an_admin,
+                visibility_applies,
+            )
+
+            admin_only = visibility_applies(scoped.scope) and instructions_take_an_admin(project)
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=INSTRUCTIONS_EDITOR_REFUSAL,
+                detail=ORG_GENERAL_INSTRUCTIONS_REFUSAL if admin_only else INSTRUCTIONS_EDITOR_REFUSAL,
             )
         coordination.enter_context(
             access.coordination_lock(
