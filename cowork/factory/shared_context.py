@@ -1,4 +1,6 @@
-"""A Project's Shared context setting, off until the person turns it on in Project settings.
+"""A Project's Shared context setting, on until the person turns it off in Project settings.
+
+A Project with no saved setting reads as on, and a Project saved as off stays off.
 
 While it is on, every agent of the Project reads the Project's README, Context and State pages, opens a page by the
 path a link names, and calls ``project_context`` and ``session_findings`` (``cowork.factory.shared_context_reads``).
@@ -11,7 +13,7 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import ColumnElement, false
+from sqlalchemy import ColumnElement, false, not_
 from sqlmodel import Session, col, select
 
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
@@ -56,20 +58,24 @@ def _project_key(*, project_id: str) -> UUID | None:
 
 def shared_context_enabled(*, project_id: str) -> ColumnElement[bool]:
     """Whether Shared context is on for the Project, as a filter, so a query that depends on the setting reads it in
-    its own statement."""
+    its own statement. On unless the Project saved it off, and off for an id that isn't a UUID, which names no
+    Project."""
     key = _project_key(project_id=project_id)
     if key is None:
         return false()
-    return select(FactoryProjectSharedContext.project_id).where(
-        FactoryProjectSharedContext.project_id == key, col(FactoryProjectSharedContext.enabled).is_(True),
-    ).exists()
+    return not_(select(FactoryProjectSharedContext.project_id).where(
+        FactoryProjectSharedContext.project_id == key, col(FactoryProjectSharedContext.enabled).is_(False),
+    ).exists())
 
 
 def shared_context_is_on(*, session: Session, project_id: str) -> bool:
-    """Whether Shared context is on for the Project. Off for a Project with no row and for an id that names none."""
+    """Whether Shared context is on for the Project. On for a Project with no row, which never saved the setting,
+    and off for an id that isn't a UUID, which names no Project."""
     key = _project_key(project_id=project_id)
-    row = session.get(FactoryProjectSharedContext, key) if key is not None else None
-    return row is not None and row.enabled
+    if key is None:
+        return False
+    row = session.get(FactoryProjectSharedContext, key)
+    return row is None or row.enabled
 
 
 def shared_context_instruction(*, session: Session, project_id: str) -> str:

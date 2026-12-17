@@ -267,7 +267,8 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
 
 
 async def test_a_relaunch_names_the_work_items_repositories_and_their_fact_counts(store,
-                                                                                add_work_item_project_resources):
+                                                                                add_work_item_project_resources,
+                                                                                shared_context_off):
     plant_repository_facts(store, add_resources=add_work_item_project_resources)
     async with _client() as client:
         agent = await launched(client=client, store=store)

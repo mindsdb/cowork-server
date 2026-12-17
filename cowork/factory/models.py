@@ -124,7 +124,7 @@ class FactoryProjectExtraFolders(FactoryModel, table=True):
 
 class FactoryProjectSharedContext(FactoryModel, table=True):
     """Whether the Project's agents may read its pages and each other's notes and findings. A Project with no row
-    hasn't turned it on (``cowork.factory.shared_context``)."""
+    never saved the setting and reads as on (``cowork.factory.shared_context``)."""
 
     __tablename__ = "factory_project_shared_contexts"
 

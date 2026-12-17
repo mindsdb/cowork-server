@@ -509,7 +509,7 @@ async def test_claude_rewrites_only_the_factory_head_and_keeps_the_approved_suff
         assert "Your job skill is" not in answer["memory_without_plugin"]
 
 
-async def test_memory_md_holds_the_frame_alone_without_memory_files(store):
+async def test_memory_md_holds_the_frame_alone_without_memory_files(store, shared_context_off):
     recorded_go(store)
     async with _client() as client:
         response = await check(client, session_id=_session())
@@ -519,7 +519,8 @@ async def test_memory_md_holds_the_frame_alone_without_memory_files(store):
 
 
 async def test_memory_md_names_the_work_items_repositories_and_their_fact_counts(store,
-                                                                                add_work_item_project_resources):
+                                                                                add_work_item_project_resources,
+                                                                                shared_context_off):
     plant_repository_facts(store, add_resources=add_work_item_project_resources)
     recorded_go(store)
     async with _client() as client:
@@ -528,7 +529,7 @@ async def test_memory_md_names_the_work_items_repositories_and_their_fact_counts
     assert response.json()["memory_md"] == f"{start_work_frame(store)}\n\n{REPOSITORY_FACTS_LINE}"
 
 
-async def test_memory_md_holds_the_frame_alone_with_memory_off(store, stored_memory_enabled):
+async def test_memory_md_holds_the_frame_alone_with_memory_off(store, stored_memory_enabled, shared_context_off):
     plant_memory(store)
     stored_memory_enabled("false")
     recorded_go(store)
