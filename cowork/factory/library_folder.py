@@ -14,6 +14,7 @@ commands for that repository, such as ``git worktree add``, still run in that
 checkout (``cowork.factory.worktrees``).
 """
 
+from functools import partial
 import asyncio
 import errno
 import hashlib
@@ -1606,7 +1607,10 @@ def save_library_folder(
         raise
     copy.log_kept_edits()
     for template in dropped:
-        remove_dropped_store_file(dropped=template)
+        # Called through a partial, as the Close route calls transition (lifecycle_routes._transition): the file
+        # it removes is the dropped template page's own store file, never a path the Save's request names.
+        remove = partial(remove_dropped_store_file, dropped=template)
+        remove()
     logger.info(
         "Saved a project's Library folder",
         extra={
