@@ -14,6 +14,7 @@ import os
 import shutil
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 import yaml
@@ -22,6 +23,15 @@ from fastapi.testclient import TestClient
 
 import cowork.services.skills as skills_mod
 from cowork import app_secret
+from cowork.coding.contracts import ResolvedSkill
+from cowork.coding.git_transport import is_local_git_source
+from cowork.coding.project_models import CodeProject
+from cowork.coding.project_store import CodeProjectStore
+from cowork.coding.skill_layers import REPLACED_TEAM
+from cowork.coding.skill_library import SkillLibraryService
+from cowork.coding.skill_models import ProjectSkillSource
+from cowork.coding.skill_runtime import SkillRuntimeResolver
+from cowork.common.paths import desktop_coding_root
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.structured_logging import EVENT_FIELDS
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
@@ -30,10 +40,15 @@ from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_
 from cowork.schemas.skills import SkillUpdateRequest
 from cowork.services.skills import SkillStoreFolders
 from cowork.services.skill_adaptation import (
+    ADAPT_FORM_UNAVAILABLE,
     ADAPT_UNAVAILABLE,
     ADAPTED_FORM,
     ADAPTED_FROM,
     NOT_ADAPTED,
+    TEAM_SKILL_NOT_FOUND,
+    TEAM_SOURCE_MOVING,
+    TEAM_THIN_HEADER,
+    TEAM_THIN_HEADER_MISSING,
     THIN_CHANGES_MISSING,
     THIN_HEADER,
     THIN_HEADER_MISSING,
@@ -43,12 +58,15 @@ from cowork.services.skill_adaptation import (
     ThinHeaderMissing,
     adapt,
     adaptation_of,
+    already_named,
     already_replaces,
     builtin_edit_refusal,
     is_builtin_as_shipped,
     builtin_update,
     keep_mine,
     reset,
+    team_name_mismatch,
+    team_name_unusable,
     thin_body_refusal,
 )
 from cowork.services.skills import (
@@ -60,6 +78,7 @@ from cowork.services.skills import (
     builtin_fingerprint,
 )
 from tests._launch_handoff import PROOF, TOKEN
+from tests.test_coding_skill_library import git, repository
 
 SLUG = "kickoff-ticket"
 SKILLS = "/api/v1/skills"
@@ -1373,3 +1392,290 @@ def test_where_skills_are_left_shared_a_person_cant_adapt_the_operators_copy(
         assert skill_md(service).read_bytes() == adapted
     finally:
         raw.close()
+
+
+# ── adapting a team's skill ──────────────────────────────────────────────────
+
+LINT = "lint-check"
+#: A Factory name the team's skill uses without claiming it (no ``cowork.builtin``).
+UNCLAIMED = "debug"
+
+
+class Team(NamedTuple):
+    """A team's Git skill source in the desktop Code store's Skills Library, which the
+    adapt route reads (launches.desktop_skill_library)."""
+
+    library: SkillLibraryService
+    source_id: str
+    repo: Path
+
+    def item(self, name: str) -> str:
+        return f"{self.source_id}:skills/{name}/SKILL.md"
+
+    def source(self) -> str:
+        return f"team:{self.source_id}@{self.library.store.get(self.source_id).applied_revision}"
+
+    def apply(self, name: str, *, body: str) -> None:
+        """Commit a change to the team's ``name``, then fetch and Apply it, as the Skills Library's Update does."""
+        commit_team_skill(self.repo, name, body=body)
+        self.library.refresh(self.source_id)
+        self.library.apply_update(self.source_id)
+
+
+def commit_team_skill(
+    repo: Path, name: str, *, body: str, claims: bool = False, files: dict[str, str] | None = None,
+) -> None:
+    folder = repo / "skills" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    metadata = f'metadata:\n  cowork.builtin: "{name}"\n  version: "7"\n' if claims else ""
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: The team's {name}.\n{metadata}---\n{body}\n", encoding="utf-8", newline="\n",
+    )
+    for relative, text in (files or {}).items():
+        (folder / relative).parent.mkdir(parents=True, exist_ok=True)
+        (folder / relative).write_text(text, encoding="utf-8", newline="\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", f"{name}: {body}")
+
+
+def connect_team(tmp_path: Path, *, kind: str) -> Team:
+    """A team source holding a Factory skill it claims (kickoff-ticket), an ordinary skill
+    with a reference file (lint-check) and a Factory name it doesn't claim (debug),
+    connected as a local folder or as a Git URL."""
+    repo = repository(tmp_path, "team-skills")
+    commit_team_skill(repo, SLUG, body="The team's kickoff.", claims=True, files={"references/ticket.md": "Ticket.\n"})
+    commit_team_skill(repo, LINT, body="Lint the team's way.", files={"references/rules.md": "Rule one.\n"})
+    commit_team_skill(repo, UNCLAIMED, body="Debug the team's way.")
+    root = desktop_coding_root()
+    library = SkillLibraryService(root, CodeProjectStore(root))
+    location = str(repo) if kind == "folder" else repo.as_uri()
+    assert is_local_git_source(location) is (kind == "folder")
+    source = library.add(location, git(repo, "branch", "--show-current"), "Team standards")
+    return Team(library=library, source_id=source.id, repo=repo)
+
+
+@pytest.fixture
+def team(api, tmp_path) -> Team:
+    return connect_team(tmp_path, kind="git")
+
+
+def adapt_team(api: TestClient, slug: str, *, item: str, form: str, body: str):
+    return api.post(
+        f"{SKILLS}/{slug}/adapt", json={"form": form, "declarative": body, "teamItemId": item}, headers=WINDOW,
+    )
+
+
+def team_body(form: AdaptedForm) -> str:
+    if form == AdaptedForm.THIN:
+        return f"\n{TEAM_THIN_HEADER}\n\n- Keep the ticket to one page.\n"
+    return "\n# My way\n\nMy own steps, in my words.\n"
+
+
+def test_the_team_thin_header_names_the_replaced_team_skill_the_bundle_fills():
+    assert TEAM_THIN_HEADER == f"Follow `{REPLACED_TEAM}`, with these changes:"
+    assert REPLACED_TEAM == "replaced/team.md"
+
+
+@pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
+def test_a_team_skill_with_a_factory_name_adapts_in_both_forms(api, package, team, form):
+    service = seeded()
+    body = team_body(form)
+
+    answer = adapt_team(api, SLUG, item=team.item(SLUG), form=form.value, body=body)
+
+    assert answer.status_code == 200, answer.text
+    source = team.source()
+    assert answer.json()["adaptation"] == {"form": form.value, "state": "up_to_date", "adaptedFrom": source, "current": source}
+    assert (answer.json()["declarative"], answer.json()["isBuiltin"]) == (body, False)
+    frontmatter, written = frontmatter_and_body(skill_md(service))
+    assert frontmatter["description"] == f"The team's {SLUG}."
+    assert frontmatter["metadata"][FACTORY_BUILTIN_ORIGIN] == SLUG and frontmatter["metadata"]["version"] == "7"
+    assert frontmatter["metadata"][ADAPTED_FROM] == source and frontmatter["metadata"][ADAPTED_FORM] == form.value
+    assert written == body
+    # A full copy takes the team folder's other files; a thin version follows replaced/team.md and its files.
+    assert (service.root / SLUG / "references" / "ticket.md").is_file() is (form == AdaptedForm.COPY)
+    # Deleting it puts the built-in back, as for a version of the built-in.
+    assert api.delete(f"{SKILLS}/{SLUG}", headers=WINDOW).status_code == 204
+    assert service.get_skill(SLUG).metadata.get(ADAPTED_FROM) is None
+    assert sorted(path.name for path in (service.root / SLUG).iterdir()) == ["SKILL.md"]
+
+
+def test_a_thin_team_version_keeps_the_team_header(api, package, team):
+    seeded()
+    built_in_header = body_for(SLUG, AdaptedForm.THIN)
+    refused = adapt_team(api, SLUG, item=team.item(SLUG), form="thin", body=built_in_header)
+    assert (refused.status_code, refused.json()["detail"]) == (422, TEAM_THIN_HEADER_MISSING)
+    assert adapt_team(api, SLUG, item=team.item(SLUG), form="thin", body=team_body(AdaptedForm.THIN)).status_code == 200
+    edit = api.put(f"{SKILLS}/{SLUG}", json={"declarative": "Mine alone."}, headers=WINDOW)
+    assert (edit.status_code, edit.json()["detail"]) == (422, TEAM_THIN_HEADER_MISSING)
+
+
+def test_a_team_skill_with_any_other_name_adapts_as_a_full_copy(api, package, team):
+    service = seeded()
+    body = team_body(AdaptedForm.COPY)
+
+    answer = adapt_team(api, LINT, item=team.item(LINT), form="copy", body=body)
+
+    assert answer.status_code == 200, answer.text
+    source = team.source()
+    assert answer.json()["adaptation"] == {"form": "copy", "state": "up_to_date", "adaptedFrom": source, "current": source}
+    frontmatter, written = frontmatter_and_body(skill_md(service, LINT))
+    assert (frontmatter["name"], frontmatter["description"], written) == (LINT, f"The team's {LINT}.", body)
+    assert frontmatter["metadata"][ADAPTED_FROM] == source and frontmatter["metadata"][ADAPTED_FORM] == "copy"
+    assert (service.root / LINT / "references" / "rules.md").read_text(encoding="utf-8") == "Rule one.\n"
+    assert _listed(api)[LINT]["adaptation"]["state"] == "up_to_date"
+    again = adapt_team(api, LINT, item=team.item(LINT), form="copy", body=body)
+    assert (again.status_code, again.json()["detail"]) == (409, already_named(LINT))
+    # No built-in holds the name, so deleting it removes it.
+    assert api.delete(f"{SKILLS}/{LINT}", headers=WINDOW).status_code == 204
+    assert not (service.root / LINT).exists()
+
+
+@pytest.mark.parametrize("slug", [LINT, UNCLAIMED])
+def test_a_thin_request_for_a_name_no_factory_skill_claims_answers_adapt_form_unavailable(api, package, team, slug):
+    service = seeded()
+    before = tree(service.root)
+
+    answer = adapt_team(api, slug, item=team.item(slug), form="thin", body=team_body(AdaptedForm.THIN))
+
+    assert (answer.status_code, answer.json()["detail"]) == (422, ADAPT_FORM_UNAVAILABLE)
+    assert answer.headers["X-MindsHub-Error-Code"] == ADAPT_FORM_UNAVAILABLE
+    assert tree(service.root) == before
+
+
+def test_a_team_item_that_isnt_the_slugs_skill_is_refused(api, package, team):
+    service = seeded()
+    before = tree(service.root)
+    mismatch = adapt_team(api, "my-lint", item=team.item(LINT), form="copy", body="Mine.")
+    assert (mismatch.status_code, mismatch.json()["detail"]) == (422, team_name_mismatch(slug="my-lint", name=LINT))
+    for slug, item in (
+        (LINT, f"personal:{LINT}"),
+        (LINT, f"no-such-source:skills/{LINT}/SKILL.md"),
+        ("absent", f"{team.source_id}:skills/absent/SKILL.md"),
+    ):
+        missing = adapt_team(api, slug, item=item, form="copy", body="Mine.")
+        assert (missing.status_code, missing.json()["detail"]) == (404, TEAM_SKILL_NOT_FOUND), item
+    assert tree(service.root) == before
+
+
+@pytest.mark.parametrize("name", ["code_review", "Review", "two--dashes"])
+def test_a_team_skill_whose_name_no_skill_may_take_is_refused(api, package, team, name):
+    """A team's folder may carry a name the store's own folders refuse. Adapt answers 422 with a reason, not a 500,
+    and writes nothing."""
+    commit_team_skill(team.repo, name, body="The team's way.")
+    team.library.refresh(team.source_id)
+    team.library.apply_update(team.source_id)
+    service = seeded()
+    before = tree(service.root)
+
+    answer = adapt_team(api, name, item=team.item(name), form="copy", body="Mine.")
+
+    assert (answer.status_code, answer.json()["detail"]) == (422, team_name_unusable(name))
+    assert tree(service.root) == before
+
+
+@pytest.mark.parametrize("kind", ["folder", "git"])
+def test_adapt_reads_the_clone_at_the_applied_revision_not_the_folder(api, package, tmp_path, kind):
+    """An edit the team hasn't committed, in the folder the source names, is in no copy."""
+    team = connect_team(tmp_path, kind=kind)
+    service = seeded()
+    folder = team.repo / "skills" / LINT
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {LINT}\ndescription: Not committed.\n---\nNot committed.\n", encoding="utf-8",
+    )
+    (folder / "references" / "rules.md").write_text("Not committed.\n", encoding="utf-8")
+    (folder / "draft.md").write_text("Not committed.\n", encoding="utf-8")
+
+    answer = adapt_team(api, LINT, item=team.item(LINT), form="copy", body="Mine.")
+
+    assert answer.status_code == 200, answer.text
+    frontmatter, _ = frontmatter_and_body(skill_md(service, LINT))
+    assert frontmatter["description"] == f"The team's {LINT}."
+    assert frontmatter["metadata"][ADAPTED_FROM] == f"team:{team.source_id}@{git(team.repo, 'rev-parse', 'HEAD')}"
+    assert (service.root / LINT / "references" / "rules.md").read_text(encoding="utf-8") == "Rule one.\n"
+    assert not (service.root / LINT / "draft.md").exists()
+
+
+def test_adapt_refuses_while_the_clone_isnt_at_the_applied_revision(api, package, team):
+    """Apply moves the clone before it records the revision; a read in between is refused."""
+    service = seeded()
+    commit_team_skill(team.repo, LINT, body="Lint the team's new way.")
+    team.library.refresh(team.source_id)
+    _, cache = team.library.cache_for(team.source_id)
+    git(cache, "switch", "--detach", team.library.store.get(team.source_id).available_revision)
+
+    answer = adapt_team(api, LINT, item=team.item(LINT), form="copy", body="Mine.")
+
+    assert (answer.status_code, answer.json()["detail"]) == (503, TEAM_SOURCE_MOVING)
+    assert not (service.root / LINT).exists()
+
+
+@pytest.mark.parametrize("form", list(AdaptedForm), ids=lambda form: form.value)
+def test_an_applied_update_flags_a_full_copy_and_keep_mine_clears_it(api, package, team, form):
+    seeded()
+    slug = SLUG if form == AdaptedForm.THIN else LINT
+    body = team_body(form)
+    assert adapt_team(api, slug, item=team.item(slug), form=form.value, body=body).status_code == 200
+    recorded = team.source()
+
+    team.apply(slug, body="The team's new way.")
+
+    current = team.source()
+    assert current != recorded
+    expected = "source_changed" if form == AdaptedForm.THIN else "update_available"
+    assert api.get(f"{SKILLS}/{slug}").json()["adaptation"] == {
+        "form": form.value, "state": expected, "adaptedFrom": recorded, "current": current,
+    }
+    update = api.get(f"{SKILLS}/{slug}/update")
+    assert update.status_code == 200, update.text
+    assert update.json()["current"] == (team.repo / "skills" / slug / "SKILL.md").read_text(encoding="utf-8")
+    assert "+The team's new way.\n" in update.json()["diff"]
+    assert update.json()["diff"].startswith("--- a/SKILL.md\n+++ b/SKILL.md\n")
+
+    kept = api.post(f"{SKILLS}/{slug}/keep-mine", headers=WINDOW)
+
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["adaptation"] == {"form": form.value, "state": "up_to_date", "adaptedFrom": current, "current": current}
+    assert kept.json()["declarative"] == body
+    assert api.get(f"{SKILLS}/{slug}/update").json()["diff"] == ""
+
+
+# ── a Code task's copy of a team skill ───────────────────────────────────────
+
+
+def code_task_skill(team: Team, *, session_id: str) -> tuple[ResolvedSkill, Path]:
+    """What a Code task in a Project that switches the team's lint-check on receives."""
+    project = CodeProject(
+        id="product", name="Product",
+        skill_sources=[ProjectSkillSource(source_id=team.source_id, enabled_paths=[f"skills/{LINT}/SKILL.md"])],
+    )
+    resolution = SkillRuntimeResolver(team.library).resolve(session_id, project)
+    [item] = [item for item in resolution.items if item.kind == "skill"]
+    return item, Path(resolution.roots[0]) / LINT
+
+
+def test_a_code_task_loads_the_persons_copy_in_place_of_the_team_skill_it_adapted(api, package, team):
+    service = seeded()
+    item, folder = code_task_skill(team, session_id="before")
+    assert (item.origin, item.source_id) == ("team", team.source_id)
+    assert "Lint the team's way." in (folder / "SKILL.md").read_text(encoding="utf-8")
+
+    assert adapt_team(api, LINT, item=team.item(LINT), form="copy", body="My own lint.").status_code == 200
+
+    item, folder = code_task_skill(team, session_id="adapted")
+    assert (item.id, item.origin, item.source_name, item.source_path) == (f"personal:{LINT}", "personal", "Yours", LINT)
+    assert "My own lint." in (folder / "SKILL.md").read_text(encoding="utf-8")
+    assert "Lint the team's way." not in (folder / "SKILL.md").read_text(encoding="utf-8")
+    assert (folder / "references" / "rules.md").read_text(encoding="utf-8") == "Rule one.\n"
+
+    # Turned off, the copy leaves the name to the team's skill.
+    assert api.put(f"{SKILLS}/{LINT}", json={"enabled": False}, headers=WINDOW).status_code == 200
+    item, folder = code_task_skill(team, session_id="off")
+    assert item.origin == "team" and "Lint the team's way." in (folder / "SKILL.md").read_text(encoding="utf-8")
+
+    # A copy of another source's skill of the name doesn't replace this one.
+    assert api.put(f"{SKILLS}/{LINT}", json={"enabled": True}, headers=WINDOW).status_code == 200
+    document = skill_md(service, LINT)
+    document.write_text(document.read_text(encoding="utf-8").replace(team.source_id, "another-source"), encoding="utf-8")
+    item, _ = code_task_skill(team, session_id="other-source")
+    assert item.origin == "team"
