@@ -692,6 +692,8 @@ class RouteDecision:
     # Whether Jev expects the direct answer to need a web search; sets how
     # long the answer may take to start (`direct_answer.start_answer`).
     needs_search: bool = True
+    # The model the provider says wrote a direct answer, for a router's label (ENG-5543).
+    served_model: str | None = None
 
 
 def _condense_content(content) -> str | None:

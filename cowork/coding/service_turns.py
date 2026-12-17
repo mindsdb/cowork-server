@@ -4,7 +4,7 @@ import dataclasses
 import logging
 import threading
 import uuid
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 from cowork.coding.commands import CommandIntent
@@ -67,6 +67,7 @@ class CodingTurnOperations:
         default_model: str,
         code_skills: CodeSkillService | None = None,
         model_levels: ModelLevels | None = None,
+        routers: Collection[str] = (),
     ) -> CodingSession:
         """Record a task and return it; a local task prepares in the background."""
 
@@ -82,6 +83,7 @@ class CodingTurnOperations:
             code_skills,
             model_levels=model_levels,
             folder_busy=folder_busy,
+            routers=routers,
         )
         if isinstance(begun, CodingSession):
             intent = self._validated_command_intent(begun, request.prompt, request.attachments)

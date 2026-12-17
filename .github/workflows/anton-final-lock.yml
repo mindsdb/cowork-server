@@ -2,8 +2,9 @@ name: Lock anton's final release on staging
 
 # Desktop installs exactly the anton-agent cowork/release-requirements.txt
 # names. Staging may lock an anton release candidate to test new agent code; a
-# production release may not, and `release_contract.py --require-final` keeps
-# the staging -> main release PR red until staging locks a final.
+# production release ships anton's newest final. The release PR's
+# `final-release-lock` check stays red until staging locks it, unless an
+# allowance names the locked candidate and anton has published no final since.
 #
 # anton's release workflow sends `anton-final-published` once a final is on
 # PyPI, so this runs within minutes of it. A run every six hours catches a
@@ -11,11 +12,18 @@ name: Lock anton's final release on staging
 # the notice.
 #
 # When staging locks a candidate and a newer final exists, it relocks staging
-# to that final, raises a candidate anton-agent floor in pyproject.toml to it,
-# and opens (or updates) one PR into staging. CI runs on it because
-# the release-train App opens it, not GITHUB_TOKEN. A person still reviews and
+# to that final. While staging is frozen it also relocks when PyPI's newest
+# final was uploaded after the locked version, which covers an older final. A
+# candidate cut after the final stays; it ships only under an allowance. It
+# sets a candidate anton-agent floor in pyproject.toml to the final and opens
+# (or updates) one PR into staging. CI runs on it because the release-train
+# App opens it, not GITHUB_TOKEN. A person still reviews and
 # merges it: a newer version number does not prove the final carries the
 # candidate's code, so the PR's CI is that check.
+#
+# Each run then reruns `final-release-lock` on the open release PR when its
+# result is out of date, so a newer final turns it red without a push to
+# staging.
 #
 # A scheduled or repository_dispatch run uses main's copy of this file and
 # starts on main, so the job checks out staging explicitly. It arms only once
@@ -44,6 +52,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: write # rerun final-release-lock on the release PR
     env:
       BRANCH: bot/anton-final-lock
       REPO: ${{ github.repository }}
@@ -59,9 +68,22 @@ jobs:
           version: "0.11.30"
           python-version: "3.12"
 
-      - name: Find a final anton to replace a locked candidate
+      - name: Read the release freeze
+        id: freeze
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Unreadable: stop before the relock, which would close a valid frozen
+          # proposal. The rerun below still runs; the next run retries.
+          value=$(gh api "repos/${REPO}/properties/values" \
+            --jq '.[] | select(.property_name == "staging_frozen") | .value')
+          echo "frozen=${value:-false}" >> "$GITHUB_OUTPUT"
+
+      - name: Find the final anton staging should lock
         id: final
         env:
+          FROZEN: ${{ steps.freeze.outputs.frozen }}
           # Set only on a run anton's release started. It decides how long to
           # wait for PyPI to list the final, not which version gets locked.
           ANNOUNCED_VERSION: ${{ github.event.client_payload.version }}
@@ -104,6 +126,7 @@ jobs:
           VERSION: ${{ steps.final.outputs.version }}
           LOCKED_FINAL: ${{ steps.final.outputs.final }}
           ANNOUNCED_VERSION: ${{ github.event.client_payload.version }}
+          FROZEN: ${{ steps.freeze.outputs.frozen }}
         run: |
           # The helper reads GH_TOKEN from the environment. No token in a URL
           # or persisted checkout credential; the App action revokes it on exit.
@@ -111,3 +134,9 @@ jobs:
           # Up to three attempts. A staging race refreshes the disposable
           # checkout and repeats selection/export before reconciling again.
           uv run --no-project --with packaging==26.3 python scripts/anton_final_lock_pr.py --retry-staging
+
+      - name: Rerun the release PR's final-release-lock
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --no-project --with packaging==26.3 python scripts/anton_final_lock_pr.py --rerun-release-check

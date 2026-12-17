@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import platform
 import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from cowork.coding.context import classify_engine_failure, goal_status_text
-from cowork.coding.approvals import ApprovalBroker, read_only_refusal
+from cowork.coding.approvals import (
+    MCP_ELICITATION_METHOD, ApprovalBroker, engine_reply, is_mcp_tool_approval, read_only_refusal,
+)
 from cowork.coding.contracts import PERMISSION_LABELS, ApprovalDecision, CodingEvent, EventType, PermissionMode
 from cowork.coding.control_models import RuntimeCommand
 from cowork.coding.engines.base import (
@@ -44,6 +48,7 @@ _TURN_COMMANDS = frozenset({"steer", "agent_command", "approve", "cancel"})
 _COMMAND_ROUTER_JOIN_SECONDS = 30.0
 _NO_ACTIVE_TURN = "There is no active turn"
 _UNSUPPORTED_COMMAND = "The selected computer does not support that command"
+logger = logging.getLogger(__name__)
 
 
 class CodeOnlyRuntime:
@@ -69,6 +74,10 @@ class CodeOnlyRuntime:
         self._pending_lock = threading.Lock()
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._approval_timeout_seconds = max(0, approval_timeout_seconds)
+        # A /compact runs in the background, so the next started turn keeps the agent open.
+        self._compacting = False
+        self._turn_started = False
+        self._web_search_postponed_noted = False
 
     def run_once(self, wait_seconds: float = 0) -> bool:
         self.client.heartbeat()
@@ -176,47 +185,54 @@ class CodeOnlyRuntime:
                 capabilities=lease.connector_capabilities,
             ),
         )
-        session = engine.open_session(
-            cowork_root=str(self.root / "coding"),
-            workspace=prepared.primary.workspace_path,
-            config=EngineSessionConfig(
-                model=lease.execution.model,
-                permission_mode=lease.execution.permission_mode,
-                reasoning_effort=lease.execution.reasoning_effort,
-                service_tier=lease.execution.service_tier,
-                personality=lease.execution.personality,
-                network_access=lease.execution.network_access,
-                web_search=lease.execution.web_search,
-                additional_dirs=tuple(item.workspace_path for item in prepared.workspaces[1:]),
-                worker_storage_root=str(self.root),
-                managed_workspaces=tuple(item.workspace_path for item in prepared.workspaces),
-                backing_repositories=tuple(item.repository_root for item in prepared.workspaces if item.repository_root),
-                developer_instructions="\n\n".join(
-                    item for item in (lease.execution.developer_instructions, setup_note) if item
-                ),
-                session_id=lease.task.id,
+        def open_engine(web_search: bool, existing_session_id: str | None) -> EngineSession:
+            return engine.open_session(
                 cowork_root=str(self.root / "coding"),
-                environment=tuple({
-                    **lease.execution.environment,
-                    **{name: str(value) for name, value in prepared.ports.items()},
-                }.items()),
-                workspace_label=lease.project.name,
-                inference_base_url=self.client.inference_endpoint(lease),
-                inference_api_key=lease.agent_token,
-                mcp_servers=(EngineMcpServer(
-                    name="mindshub_code",
-                    command=sys.executable,
-                    args=("-m", "cowork.coding.remote_integration_mcp", str(connector_config_path)),
-                ),),
-            ),
-            credentials=EngineCredentials(
-                minds_url=self.client.inference_endpoint(lease),
-                minds_api_key=lease.agent_token,
-            ),
-            existing_session_id=None,
-            approval_handler=lambda method, params: self._approval(lease, method, params),
-        )
+                workspace=prepared.primary.workspace_path,
+                config=EngineSessionConfig(
+                    model=lease.execution.model,
+                    permission_mode=lease.execution.permission_mode,
+                    reasoning_effort=lease.execution.reasoning_effort,
+                    service_tier=lease.execution.service_tier,
+                    personality=lease.execution.personality,
+                    network_access=lease.execution.network_access,
+                    web_search=web_search,
+                    additional_dirs=tuple(item.workspace_path for item in prepared.workspaces[1:]),
+                    worker_storage_root=str(self.root),
+                    managed_workspaces=tuple(item.workspace_path for item in prepared.workspaces),
+                    backing_repositories=tuple(item.repository_root for item in prepared.workspaces if item.repository_root),
+                    developer_instructions="\n\n".join(
+                        item for item in (lease.execution.developer_instructions, setup_note) if item
+                    ),
+                    session_id=lease.task.id,
+                    cowork_root=str(self.root / "coding"),
+                    environment=tuple({
+                        **lease.execution.environment,
+                        **{name: str(value) for name, value in prepared.ports.items()},
+                    }.items()),
+                    workspace_label=lease.project.name,
+                    inference_base_url=self.client.inference_endpoint(lease),
+                    inference_api_key=lease.agent_token,
+                    mcp_servers=(EngineMcpServer(
+                        name="mindshub_code",
+                        command=sys.executable,
+                        args=("-m", "cowork.coding.remote_integration_mcp", str(connector_config_path)),
+                    ),),
+                ),
+                credentials=EngineCredentials(
+                    minds_url=self.client.inference_endpoint(lease),
+                    minds_api_key=lease.agent_token,
+                ),
+                existing_session_id=existing_session_id,
+                approval_handler=lambda method, params: self._approval(lease, method, params),
+            )
+
+        web_search = lease.execution.web_search
+        session = open_engine(web_search, None)
         operations = RuntimeWorkspaceOperations(lease, self.workspaces, prepared, session)
+        self._compacting = False
+        self._turn_started = False
+        self._web_search_postponed_noted = False
         try:
             while True:
                 start = self._wait_for_start(lease, operations)
@@ -229,10 +245,63 @@ class CodeOnlyRuntime:
                     # worker reject its own acknowledgement and exit.
                     self.client.event(lease, "status", {"status": "completed", "detail": "Workspace released"})
                     return
-                self._run_turn(lease, session, operations, start)
+                reopened: EngineSession | None = None
+                # The turn right after a compaction keeps the agent, so a restart can't cut the compaction short.
+                if start.drop_web_search and web_search and not self._compacting:
+                    current = session
+
+                    def reopen() -> EngineSession:
+                        self.client.event(lease, "status", {"status": "running"})
+                        return self._reopen_without_web_search(current, open_engine, self._turn_started)
+
+                    try:
+                        reopened = operations.reopen_engine(reopen)
+                    except (RuntimeClientError, httpx.TransportError):
+                        # A lease or transport failure is not a failed reopen.
+                        raise
+                    except Exception as exc:
+                        detail = f"Could not reopen the agent without web search after ZDR came on: {exc}"[:4_000]
+                        self.client.acknowledge(lease, start, error=detail)
+                        raise RuntimeError(detail) from exc
+                    if reopened is None:
+                        self._note_web_search_postponed(lease)
+                    else:
+                        session, web_search = reopened, False
+                self._run_turn(lease, session, operations, start, announce=reopened is None)
         finally:
             session.close()
             connector_config_path.unlink(missing_ok=True)
+
+    def _note_web_search_postponed(self, lease: RuntimeLease) -> None:
+        """A running terminal keeps the agent, and its web search, until it stops; said once per run."""
+        if self._web_search_postponed_noted:
+            return
+        self._web_search_postponed_noted = True
+        logger.info("Kept web search for run %s: ZDR is on but a terminal is running", lease.run.id)
+        self._emit_session_event(
+            lease,
+            "Web search stays on for now",
+            "Zero data retention is on, so web search turns off once the task's terminal stops. "
+            "Until then, MindsHub drops any searches.",
+            {"zdr": "web_search_postponed"},
+        )
+
+    @staticmethod
+    def _reopen_without_web_search(
+        session: EngineSession,
+        open_engine: Callable[[bool, str | None], EngineSession],
+        has_history: bool,
+    ) -> EngineSession:
+        """ZDR came on mid-run: reopen the agent without web search on the same thread."""
+        thread_id = session.session_id
+        session.close()
+        try:
+            return open_engine(False, thread_id)
+        except Exception:
+            if has_history or not thread_id:
+                raise
+            # No turn has run, so there is no history to lose: start a fresh thread.
+            return open_engine(False, None)
 
     def _run_setup(self, lease: RuntimeLease, prepared: PreparedProjectWorkspace) -> str:
         assert lease.project is not None
@@ -297,10 +366,17 @@ class CodeOnlyRuntime:
         session: EngineSession,
         operations: RuntimeWorkspaceOperations,
         start: RuntimeCommand,
+        *,
+        announce: bool = True,
     ) -> None:
-        self.client.event(lease, "status", {"status": "running"})
+        if announce:
+            self.client.event(lease, "status", {"status": "running"})
         turn_id = self._start_turn(lease, session, start)
         self.client.acknowledge(lease, start)
+        if turn_id is not None:
+            # A started turn gives the thread history and lets a compaction finish first.
+            self._turn_started = True
+            self._compacting = False
         if turn_id is None:
             self.client.event(lease, "turn_completed", {"status": "completed"})
             return
@@ -372,6 +448,7 @@ class CodeOnlyRuntime:
     ) -> bool:
         if command == "compact":
             session.compact()
+            self._compacting = True
             self._emit_session_event(
                 lease,
                 "Compaction started",
@@ -517,12 +594,18 @@ class CodeOnlyRuntime:
         with self._pending_lock:
             taken = {command.id for command in pending}
             self._pending_commands = [command for command in self._pending_commands if command.id not in taken]
-        return [*pending, *claimed]
+        merged = {command.id: command for command in pending}
+        for command in claimed:
+            merged[command.id] = _newer_copy(merged.get(command.id), command)
+        return list(merged.values())
 
     def _defer_command(self, command: RuntimeCommand) -> None:
         with self._pending_lock:
-            if all(pending.id != command.id for pending in self._pending_commands):
-                self._pending_commands.append(command)
+            for index, pending in enumerate(self._pending_commands):
+                if pending.id == command.id:
+                    self._pending_commands[index] = _newer_copy(pending, command)
+                    return
+            self._pending_commands.append(command)
 
     def _complete_operation(
         self,
@@ -538,12 +621,14 @@ class CodeOnlyRuntime:
         # misrepresent an unsupported question as a remote security approval.
         if method == "item/tool/requestUserInput":
             return {"answers": {}}
+        if method == MCP_ELICITATION_METHOD and not is_mcp_tool_approval(params):
+            return engine_reply(method, "decline")
         if lease.execution.permission_mode == PermissionMode.read_only:
             # Codex runs an accepted request outside the read-only sandbox,
             # so a Read only task declines without offering a card.
             refusal = read_only_refusal(ApprovalBroker.describe(method, params))
             self.client.event(lease, "event", {"event": refusal.model_dump(mode="json")})
-            return {"decision": "decline"}
+            return engine_reply(method, "decline", params)
         approval_id = f"approval-{lease.run.id}-{uuid.uuid4()}"
         resolved = threading.Event()
         decision: dict[str, str] = {}
@@ -563,16 +648,23 @@ class CodeOnlyRuntime:
                     approved = decision.get("decision") in {
                         ApprovalDecision.approve_once, ApprovalDecision.approve_session,
                     }
-                    return {"decision": "accept" if approved else "decline"}
+                    return engine_reply(method, "accept" if approved else "decline", params)
                 self.client.event(lease, "checkpoint", {"waitingForApproval": approval_id})
             # The engine will continue after receiving the decline. Persist
             # that transition before returning so the control plane and UI do
             # not remain indefinitely stuck in awaiting_approval.
             self.client.event(lease, "status", {"status": "running"})
-            return {"decision": "decline"}
+            return engine_reply(method, "decline", params)
         finally:
             with self._approval_lock:
                 self._approval_waiters.pop(approval_id, None)
+
+
+def _newer_copy(older: RuntimeCommand | None, newer: RuntimeCommand) -> RuntimeCommand:
+    """A redelivered command, keeping a ZDR web search drop either claim carried."""
+    if older is None or newer.drop_web_search or not older.drop_web_search:
+        return newer
+    return newer.model_copy(update={"drop_web_search": True})
 
 
 def main() -> None:
