@@ -179,6 +179,45 @@ async def test_a_turn_that_stops_at_a_limit_is_not_a_success(schedule_id, turns,
     assert (schedule.consecutive_failures, schedule.auto_paused_at) == (1, None)
 
 
+async def test_partial_refusal_counts_as_done_without_pausing(schedule_id, turns):
+    turns.ending.stopped_by = "partial_refusal"
+    # Repeat the three scheduled runs from ENG-5475, starting with a
+    # failure streak that the first delivered result should clear.
+    for index in range(3):
+        with get_open_session() as session:
+            schedule = session.get(Schedule, schedule_id)
+            schedule.next_run_at = SLOT + timedelta(seconds=5 * index)
+            if index == 0:
+                schedule.consecutive_failures = 2
+            session.add(schedule)
+            session.commit()
+        (slot,) = _poll(schedule_id)
+        await _run(slot)
+        schedule = _schedule(schedule_id)
+        assert (schedule.consecutive_failures, schedule.auto_paused_at, schedule.last_error) == (0, None, None)
+        assert ensure_utc(schedule.next_run_at) > slot.slot_at
+        assert _poll(schedule_id) == []
+
+    runs = _runs(schedule_id)
+    assert len(runs) == 3
+    assert [str(run.conversation_id) for run in runs] == turns.started
+    assert all((run.status, run.outcome, run.error) == (RunStatus.success, AttemptOutcome.partial_refusal, None)
+               for run in runs)
+
+
+async def test_declined_task_is_neither_success_nor_waiting(schedule_id, turns):
+    # The default fixture acted, but an action alone does not establish delivery.
+    turns.ending.stopped_by = "task_refused"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+    assert (run.status, run.outcome) == (RunStatus.failed, AttemptOutcome.task_refused)
+    assert "declined" in run.error
+    assert str(run.conversation_id) == turns.started[0]
+    assert _schedule(schedule_id).consecutive_failures == 1
+    assert _poll(schedule_id) == []
+
+
 async def test_run_waiting_for_an_answer_keeps_its_conversation(schedule_id, turns):
     from cowork.models.notice import Notice
     from sqlmodel import select

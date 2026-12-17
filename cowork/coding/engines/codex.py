@@ -55,9 +55,6 @@ ADAPTER_VERSION = "1"
 
 _EXPECTED_ACTIVE_TURN = re.compile(r"expected active turn id `([^`]+)`")
 _TERMINAL_NOT_READY = "no active command/exec for process id"
-_REVIEWER_UNAVAILABLE = (
-    "Approve for me couldn't reach its reviewer, so commands that leave the sandbox will ask you in this task."
-)
 _TERMINAL_WRITE_READY_TIMEOUT_SECONDS = 5.0
 _TERMINAL_WRITE_RETRY_SECONDS = 0.02
 _CANCEL_WATCHDOG_TIMEOUT_SECONDS = 5.0
@@ -187,9 +184,6 @@ class CodexEngine:
 
 
 class CodexEngineSession:
-    # Set when Approve for me had to fall back to asking the person.
-    _reviewer_notice_pending = False
-
     def __init__(
         self,
         *,
@@ -281,20 +275,10 @@ class CodexEngineSession:
                 client_config.config_overrides += (
                     f"model_catalog_json={codex_config.toml_string(str(catalog_path))}",
                 )
-            elif self._approvals_reviewer == "auto_review":
-                # The catalog is what points the reviewer at a model MindsHub
-                # serves. Without it every review would fail and deny, so ask
-                # the person instead, and say so on the next turn.
-                logger.warning(
-                    "No Codex model catalog for %s; approvals go to the person, not the reviewer", config.model,
-                    extra={"event": "codex_reviewer_unavailable", "model": config.model},
-                )
-                self._approvals_reviewer = "user"
-                self._reviewer_notice_pending = True
             compact_limit = codex_config.auto_compact_token_limit(has_catalog=bool(catalog_path))
             if compact_limit:
                 client_config.config_overrides += (f"model_auto_compact_token_limit={compact_limit}",)
-            thread_params = {**launch.thread_params, "approvalsReviewer": self._approvals_reviewer}
+            thread_params = launch.thread_params
             self._client.start()
             self._client.initialize()
             self._register_skill_roots()
@@ -424,31 +408,16 @@ class CodexEngineSession:
         self._client.register_turn_notifications(response.turn.id)
         return response.turn.id
 
-    def _reviewer_notice(self, turn_id: str) -> Iterator[CodingEvent]:
-        if not self._reviewer_notice_pending:
-            return
-        self._reviewer_notice_pending = False
-        yield CodingEvent(
-            type=EventType.session,
-            title="Approvals will come to you",
-            text=_REVIEWER_UNAVAILABLE,
-            phase="completed",
-            turn_id=turn_id,
-            data={"reason": "reviewer_unavailable", "reviewer": "user", "requestedReviewer": "auto_review"},
-        )
-
     def events(self, turn_id: str) -> Iterator[CodingEvent]:
         goal_state = self._goal_states.get(turn_id)
         if goal_state is not None:
             try:
-                yield from self._reviewer_notice(turn_id)
                 yield from self._goal_events(turn_id, goal_state)
             finally:
                 self._finish_cancel_watchdog(turn_id)
                 self._reap_turn_commands()
             return
         try:
-            yield from self._reviewer_notice(turn_id)
             while True:
                 notification = self._client.next_turn_notification(turn_id)
                 event = codex_events.map_codex_notification(notification.method, notification.payload)
