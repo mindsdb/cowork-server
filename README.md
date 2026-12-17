@@ -36,7 +36,7 @@ Each Factory work item saves a cost line once its outcome is set, and `uv run py
 
 The Plan agent leaves one draft in the Inbox until the person signs off or sends it back. Signing off adds the draft to the work item’s description and opens the next agent’s prompt. When the description still holds the previous signed draft exactly once as an unchanged block, the new draft takes that draft’s place in one version, which History can undo. Sending it back leaves the description as it was and offers a new Plan attempt, which reads the sent-back draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
 
-A work item's Build, Debug or Review agent opens its draft PR with `pr_create_draft`. Each call shows an ask with the repository, head, base, title and full body, and only Allow once in the desktop window pushes the branch and opens the draft PR, or returns the PR already open on the branch, whose title and body stay as they were. A Claude Code tab's call that adds Depends-On lines shows a second ask, since the tab's first card came without them. A deny returns `ask_denied`, and an ask left unanswered returns `no_answer`. [Draft PRs](FACTORY.md#draft-prs)
+A work item's Build, Debug or Review agent opens its draft PR with `pr_create_draft`. Each call shows an ask with the repository, head, base, title and full body, and only Allow once in the desktop window pushes the branch and opens the draft PR, or returns the PR already open on the branch, whose title and body stay as they were. A Claude Code tab's call that adds Depends-On lines shows a second ask, since the tab's first card came without them. A deny returns `ask_denied`, and an ask left unanswered returns `no_answer`. A call with a wrong or missing field opens no ask: the agent reads which field is wrong and the fields the tool takes, and retries. [Draft PRs](FACTORY.md#draft-prs)
 
 Each Factory work item loads its kind's skill and the role selected by that skill's `cowork.agents` entry. Factory follows `cowork.requires` from both and pins each skill once. A missing name or a cycle refuses the launch. The operator's managed skills, the user's Skills library and the Project's enabled Git sources can override the [built-in catalog](cowork/skills_builtin/README.md), in that order. A skill replaces a built-in only from a folder of its name whose `cowork.builtin` names it. A server that serves no single user reads only the managed layer, where it has a managed folder, and the built-ins, and org tenancy refuses a managed folder at start. A skill that holds the name but can't go in, as one over the 8 MB limit per skill, refuses the go with 409 `skill_unavailable`, whose headers name the skill, its layer and a team skill's source. A catalog of team sources that can't be read refuses it with 409 `team_sources_unreadable`. On Claude Code, the Codex engine and Anton, a work item's agent launches with a [frame](FACTORY.md#launch-frames) that names its stops and its hand-off, outside any skill. The [Factory launch guide](FACTORY.md#launching-claude-code-from-a-go) describes the hosted plugin and engine launches. Factory runs in single-user mode. Personal skills come from the local library. Support for skills shared with a signed-in person is deferred.
 
@@ -1673,6 +1673,26 @@ release name one exact pre-release of a project, as `anton-agent =
 "2.26.11.20.1rc3"`. The check prints each allowance it applies and still refuses
 any other pre-release, a newer candidate of the same project included. The anton
 relock removes anton-agent's entry when it locks a final.
+
+On the weekly release PR from `staging` into `main`, `final-release-lock` also
+runs `scripts/anton_final_lock.py --check-release`. It fails unless the lock
+names the newest final anton-agent PyPI can install. An allowed candidate passes
+only while anton has published no final since it, so a candidate ships on
+purpose in a week with no anton final, never by accident. The job summary names
+the locked version, PyPI's newest final with its upload time, and whether the
+allowance applied. PRs into `main` from any other branch, such as hotfixes, keep
+the pre-release rule only.
+
+`.github/workflows/anton-final-lock.yml` relocks staging when anton publishes a
+final, and on a six-hour schedule. Outside the freeze it replaces a locked candidate
+with a final that sorts above it. While staging is frozen (the `staging_frozen`
+repository property), it relocks to PyPI's newest final whenever the locked
+version was uploaded before it, which covers an older final. A candidate anton
+cut after its final stays, and ships only under an allowance. Each run then
+reruns `final-release-lock` on the open release PR when its result is out of
+date, so the check goes red within minutes of anton's notice of a newer final,
+or at the next six-hourly run. `release-lock-ready.yml` reruns it when the
+release PR is marked ready for review.
 
 A repository administrator must also require the `final-release-lock` GitHub
 Actions status check on `main`. This is a branch-rule setting, not something

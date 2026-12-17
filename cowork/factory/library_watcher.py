@@ -118,21 +118,48 @@ _active: dict[str, LibraryWatcher] = {}
 _registry_lock = threading.Lock()
 
 
-def refresh_watch_targets(*, db_uri: str, path: Path | None = None) -> None:
+class WatchRefresh(NamedTuple):
+    """A refresh the store watcher took, which ``wait_for_watch_targets`` waits for."""
+
+    watcher: LibraryWatcher
+    #: The watcher's ``requested`` count once it took the refresh.
+    ticket: int
+
+
+def refresh_watch_targets(*, db_uri: str, path: Path | None = None) -> WatchRefresh | None:
     """Wake the store watcher after a folder, page, or memory tier becomes
     available. A page's file wakes it while the watcher has yet to register
     the page, even in a folder whose watch stopped, so that its discovery
     registers the page, which then names the stop (``watcher_status``). A
     registered page's file wakes it while the watcher has yet to watch the
-    page's folder, unless that folder's watch stopped."""
+    page's folder, unless that folder's watch stopped. Answers the refresh
+    it took, or None when no watcher runs or the page needs none."""
     with _registry_lock:
         watcher = _active.get(db_uri)
         if watcher is None:
-            return
+            return None
         if path is None or path not in watcher.pages or (
             path.parent not in watcher.roots and path.parent not in watcher.stops
         ):
-            watcher.refresh.set()
+            return WatchRefresh(watcher=watcher, ticket=watcher.request_refresh())
+    return None
+
+
+def wait_for_watch_targets(*, refresh: WatchRefresh, timeout: float, stop: threading.Event) -> bool:
+    """Wait until the watcher has configured its watches for ``refresh``: a
+    pass of ``_configure`` that began after the refresh and ended with its
+    watches open. Answers False when ``timeout`` seconds pass, ``stop`` is
+    set, or the watcher's run ends first."""
+    watcher = refresh.watcher
+    deadline = monotonic() + timeout
+    with watcher.configured_changed:
+        while watcher.configured < refresh.ticket:
+            left = deadline - monotonic()
+            if left <= 0 or stop.is_set() or watcher.done.is_set():
+                return False
+            # A short wait, so a set stop or an ended run ends the wait soon.
+            watcher.configured_changed.wait(min(left, 0.25))
+    return True
 
 
 def watcher_status(
@@ -214,6 +241,19 @@ class LibraryWatcher:
         self.next_inventory_check: dict[Path, float] = {}
         self.audit_roots: deque[Path] = deque()
         self.audit_files: deque[Path] = deque()
+        #: How many refreshes callers have asked for (``request_refresh``),
+        #: and how many of them a finished ``_configure`` covers.
+        self.requested = 0
+        self.configured = 0
+        self.configured_changed = threading.Condition()
+
+    def request_refresh(self) -> int:
+        """Ask for a ``_configure`` pass, and answer the count that pass reaches."""
+        with self.configured_changed:
+            self.requested += 1
+            ticket = self.requested
+        self.refresh.set()
+        return ticket
 
     def _page_folder(self, *, folder: Path):
         """Open a page folder through its Library folder, following no link below its base."""
@@ -597,7 +637,10 @@ class LibraryWatcher:
         for helper in helpers:
             helper.close()
 
-    def _configure(self) -> None:
+    def _configure(self) -> bool:
+        """Discover the watch targets and watch them. Answers False when a
+        page folder went away before its watch opened, which leaves the
+        previous watches and asks for another pass."""
         from cowork.factory.library_folder import _one_folder
 
         prior_pages, prior_slots = self.pages, self.slots
@@ -634,7 +677,7 @@ class LibraryWatcher:
                         self.pages, self.slots = prior_pages, prior_slots
                         self.replaced_roots |= replaced
                         self.refresh.set()
-                        return
+                        return False
                 if self.subscription is not None:
                     self._process(changes=next(self.subscription), overlap=True)
                     self.subscription.close()
@@ -692,6 +735,7 @@ class LibraryWatcher:
                     initial.add((Change.modified, os.fspath(path)))
         self._process(changes=initial, overlap=True)
         self._stop_large_folders()
+        return True
 
     def run(self) -> None:
         from cowork.factory.memory_watch import memory_tier_exists, track_memory_projects
@@ -705,7 +749,14 @@ class LibraryWatcher:
                     try:
                         if self.refresh.is_set():
                             self.refresh.clear()
-                            self._configure()
+                            # Read after the clear: a refresh asked for later sets the event
+                            # again, and one asked for earlier is one this pass discovers.
+                            with self.configured_changed:
+                                reaching = self.requested
+                            if self._configure():
+                                with self.configured_changed:
+                                    self.configured = max(self.configured, reaching)
+                                    self.configured_changed.notify_all()
                         if self.subscription is None:
                             self.refresh.wait(0.25)
                         else:

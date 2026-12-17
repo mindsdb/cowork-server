@@ -32,7 +32,7 @@ from cowork.factory.coordinator_suggestions import (
 )
 from cowork.factory.draft_prs import (
     DRAFT_PR_AGENTS, DRAFT_PR_TITLE_MAX_CHARS, DRAFT_PR_TOOL, PUSH_ALLOWANCE_SECONDS, DraftPrInput, DraftPrRefusal,
-    draft_pr_calls,
+    draft_pr_calls, input_refusal,
 )
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
@@ -1091,6 +1091,9 @@ class Tool[Args: BaseModel]:
     #: True adds the hint an input model's own check wrote to its
     #: ``invalid_argument``. Every other tool answers the bare code.
     explains_invalid_arguments: bool = False
+    #: The tool's own ``invalid_argument`` text, when it names more than
+    #: ``explains_invalid_arguments`` gives, such as each wrong or missing field.
+    invalid_arguments: Callable[[ValidationError], str] | None = None
 
     def allows(self, scope: SessionScope) -> bool:
         return self.offered_to(flow_agent=scope.flow_agent, harness=scope.harness, work_item_id=scope.work_item_id)
@@ -1118,6 +1121,8 @@ class Tool[Args: BaseModel]:
         try:
             return resolved, self.input_model.model_validate(arguments)
         except ValidationError as error:
+            if self.invalid_arguments is not None:
+                raise ToolRefusal(self.invalid_arguments(error)) from None
             if self.explains_invalid_arguments:
                 raise ToolRefusal(invalid_argument_text(error=error)) from None
             raise ToolRefusal("invalid_argument") from None
@@ -1626,8 +1631,9 @@ PR_CREATE_DRAFT = Tool(
     name=DRAFT_PR_TOOL,
     description=(
         "Push the work item's branch to one of its repositories and open its draft PR, or return the draft or open"
-        " PR already on the branch. That PR keeps its own title and body: the result then holds existing true and a"
-        " note that says so, which you tell the user. Build calls it once per repository after Sign off; Debug after"
+        " PR already on the branch. Its fields are repo, head (the work item's branch), base, title, body and, when"
+        " another of the work item's PRs must merge first, merge_after. That PR keeps its own title and body: the"
+        " result then holds existing true and a note that says so, which you tell the user. Build calls it once per repository after Sign off; Debug after"
         " its Fix step and Sign off; Review at Push fixes, after its fix plan is approved, to push its fixes to the open"
         " PR or open one where none exists. The user sees the repository, head, base, title and full body, with any"
         " Depends-On lines Cowork adds, in Cowork and answers Allow once or Deny; nothing reaches GitHub before the"
@@ -1641,7 +1647,7 @@ PR_CREATE_DRAFT = Tool(
         f" under {MAX_SANITIZED_STRING_CHARS:,}."
     ),
     input_model=DraftPrInput, allowed_agents=DRAFT_PR_AGENTS, annotations={}, handler=_pr_create_draft,
-    needs_factory_context=True,
+    needs_factory_context=True, invalid_arguments=lambda error: input_refusal(error=error),
     # The call holds its MCP request while its ask waits, and an Anton agent's call carries none. Left off Anton, a
     # writer there gets no draft PR due, so its Sign off offers the next agent (handoffs.sign_off_successor), since
     # Cowork sends an Anton writer no Sign off line.

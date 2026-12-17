@@ -304,6 +304,32 @@ LibraryFolderClashKind = Literal[
     "library",
 ]
 
+#: What started a run over a project's own Library folder, which ``ProjectLibraryFolder.run`` answers as ``kind``
+#: (``library_folder.LibraryFolderRun``). Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderRunKind = Literal[
+    # The Save of a picked folder, which walks it, saves it and lists it.
+    "save",
+    # "Look for new files".
+    "look",
+    # The sidecar's listing of each saved folder at its start.
+    "start",
+]
+
+#: Where a run over a project's own Library folder stands, which ``ProjectLibraryFolder.run`` answers as
+#: ``phase``. Mirrored in cowork's src/shared/factory-contract.ts.
+LibraryFolderRunPhase = Literal[
+    # The walk counts the folder's Markdown files (``found``).
+    "finding",
+    # The listing writes a page for each new file (``done`` of ``total``).
+    "listing",
+    # A Save waits for the file watcher to watch the folder's pages.
+    "watches",
+    # The run ended, with what it listed and left out.
+    "listed",
+    # The run stopped on an error, after ``listed`` pages, in the phase ``failed_in`` names.
+    "failed",
+]
+
 #: Why a project's Library folder was not saved, or not listed. A refusal
 #: leaves the project's Library as it was. A route answers each with 409 and
 #: ``{"error": <code>, ...}`` as its detail (cowork/factory/library_folder_routes.py).
@@ -316,12 +342,13 @@ LibraryFolderRefusal = Literal[
     # The picked folder is Cowork's data folder, a folder inside it, or a folder that holds it.
     "library_folder_data_folder",
     # The picked folder is a folder a project's agents work in unasked, a folder inside one, or a folder that
-    # holds one: a project's own folder, which its chats and agents may write, each folder it lists, and each
-    # checkout with no remote, of this project or any other; and each extra folder another project lists, which
-    # its agents read and write. Every store of this build counts. A checkout with a remote is saved, and so is
-    # this project's own extra folder. The refusal names the project as ``project_name``, the folder as stored as
-    # ``folder``, its kind as ``folder_kind`` (``LibraryFolderClashKind``: ``location``, ``listed``, ``repository``
-    # or ``extra``), and whether it is this project's own as ``this_project``.
+    # holds one: another project's own folder, which its chats and agents may write; each folder a project lists,
+    # and each checkout with no remote, of this project or any other; and each extra folder another project lists,
+    # which its agents read and write. Every store of this build counts. A checkout with a remote is saved, and so
+    # are this project's own folder and its own extra folders. The refusal names the project as ``project_name``,
+    # the folder as stored as ``folder``, its kind as ``folder_kind`` (``LibraryFolderClashKind``: ``location``,
+    # ``listed``, ``repository`` or ``extra``), and whether it is this project's own as ``this_project``, which a
+    # ``location`` never is.
     "library_folder_project_folder",
     # Another project's Library folder, in this store or another store of this build, is the picked folder, sits
     # inside it or holds it. The refusal names that project as ``project_name``, as its store's window shows it,

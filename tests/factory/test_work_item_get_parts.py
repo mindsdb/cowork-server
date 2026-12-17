@@ -16,7 +16,6 @@ import pytest
 
 from cowork.common.reference_data import UNTRUSTED_REFERENCE
 from cowork.factory import mcp_tools
-from cowork.factory.library_folder import save_library_folder
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.tray import TRAY_READ_PART_TOKENS, estimated_tokens
 from cowork.factory.write_path import read_transaction
@@ -26,6 +25,7 @@ from tests.factory import test_start_draft_sign_off as sign_off
 from tests.factory.test_handoffs import asks, running
 from tests.factory.test_work_item_note_append import TOOL, member, note_item, note_text
 from tests.factory.work_item_reads import answer_texts, joined, mcp_call, read_whole
+from tests.factory.library_folder_saves import save_and_list
 
 caller = mcp.caller
 api = start_box.api
@@ -197,7 +197,7 @@ async def test_a_signed_draft_beside_a_description_read_as_reference_data_comes_
     folder = tmp_path / "Team notes"
     folder.mkdir()
     owner = caller[0].user_id
-    save_library_folder(db_uri=factory_home.db_uri, owner_user_id=owner, project_id=UUID(factory_work_item_project),
+    save_and_list(db_uri=factory_home.db_uri, owner_user_id=owner, project_id=UUID(factory_work_item_project),
                         picked=str(folder))
     item, scope, _, token, client = running(caller, factory_work_item_project)
     draft = sign_off.draft_of(9_000)
@@ -233,7 +233,7 @@ async def test_a_draft_that_changes_between_two_parts_refuses_the_rest_of_the_re
     with a hint to read again from the start, and that read holds the new draft whole, never parts of both."""
     folder = tmp_path / "Team notes"
     folder.mkdir()
-    save_library_folder(db_uri=factory_home.db_uri, owner_user_id=caller[0].user_id,
+    save_and_list(db_uri=factory_home.db_uri, owner_user_id=caller[0].user_id,
                         project_id=UUID(factory_work_item_project), picked=str(folder))
     item, scope, _, token, client = running(caller, factory_work_item_project)
     reader = member(scope, "next-build", flow_agent="build")

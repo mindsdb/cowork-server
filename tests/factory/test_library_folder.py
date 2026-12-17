@@ -83,6 +83,7 @@ from cowork.services.project_repositories import ProjectResourceConflictError, P
 from cowork.services.projects import ProjectService
 from tests._launch_handoff import PROOF, TOKEN
 from tests.factory.conftest import FactoryHome, _git, _set_folder, _tree
+from tests.factory.library_folder_saves import listed_response, run_id
 from tests.factory.test_library_project_folder import (
     OWNER, _delete_archived, _identity, _put, _row, _save as _save_page, _store_page, _versions, save_handing_over,
 )
@@ -136,7 +137,11 @@ def _path(*, project_id: str, listing: bool = False) -> str:
 
 
 def _save(client: TestClient, *, project_id: str, folder: Path | str):
-    return client.patch(_path(project_id=project_id), json={"folder": str(folder)})
+    """Save the folder, and answer what its run listed once it ended (``listed_response``)."""
+    db_uri = get_app_settings().database.uri
+    before = run_id(db_uri=db_uri, project_id=project_id)
+    response = client.patch(_path(project_id=project_id), json={"folder": str(folder)})
+    return listed_response(response=response, db_uri=db_uri, project_id=project_id, before=before)
 
 
 def _plan(client: TestClient, *, project_id: str, folder: Path | str):
@@ -147,7 +152,10 @@ def _plan(client: TestClient, *, project_id: str, folder: Path | str):
 def _save_handing_over(client: TestClient, *, project_id: str, folder: Path | str, offers: list[dict]):
     """Save the folder, handing over each offer of its plan's."""
     hand_over = [{"path": offer["path"], "sha256": offer["sha256"]} for offer in offers]
-    return client.patch(_path(project_id=project_id), json={"folder": str(folder), "hand_over": hand_over})
+    db_uri = get_app_settings().database.uri
+    before = run_id(db_uri=db_uri, project_id=project_id)
+    response = client.patch(_path(project_id=project_id), json={"folder": str(folder), "hand_over": hand_over})
+    return listed_response(response=response, db_uri=db_uri, project_id=project_id, before=before)
 
 
 def _look(client: TestClient, *, project_id: str):
@@ -198,7 +206,7 @@ def test_a_project_starts_with_cowork_s_data_folder(folder_api, factory_work_ite
     assert response.status_code == 200
     assert response.json() == {
         "project_id": factory_work_item_project, "folder": None, "saved_at": None, "listed_at": None,
-        "over_limit_at": None, "over_limit": None, "file_limit": LIBRARY_FOLDER_FILE_LIMIT,
+        "over_limit_at": None, "over_limit": None, "file_limit": LIBRARY_FOLDER_FILE_LIMIT, "run": None,
         "entry_limit": LIBRARY_FOLDER_WALK_ENTRY_LIMIT, "project_page_files": [],
     }
 
@@ -735,7 +743,6 @@ REFUSALS = [
     ("project-folder", _clash(project_name="work", kind="location")),
     ("inside-project-folder", _clash(project_name="work", kind="location")),
     ("holds-project-folder", _clash(project_name="work", kind="location")),
-    ("this-projects-folder", _clash(project_name="alpha", kind="location", this_project=True)),
     ("listed-folder", _clash(project_name="work", kind="listed")),
     ("inside-listed-folder", _clash(project_name="work", kind="listed")),
     ("holds-listed-folder", _clash(project_name="work", kind="listed")),
@@ -835,15 +842,6 @@ def _picked(
             session.add(project)
             session.commit()
         return str(tmp_path / "all")
-    if case == "this-projects-folder":
-        mine = tmp_path / "alpha work"
-        mine.mkdir()
-        with Session(db_session.get_engine(factory_home.db_uri)) as session:
-            project = session.get(Project, UUID(project_id))
-            project.path = str(mine)
-            session.add(project)
-            session.commit()
-        return str(mine)
     if case in ("this-projects-listed-folder", "this-projects-checkout-with-no-remote"):
         mine = tmp_path / ("alpha drafts" if case == "this-projects-listed-folder" else "alpha scratch")
         mine.mkdir()
@@ -1354,8 +1352,8 @@ def test_a_save_that_finds_the_same_folder_saved_meanwhile_answers_that_setting(
     _put(folder=notes, path="mine.md", body=b"# Mine\n")
     walk = library_folder.walk_library_folder
 
-    def first_save_lands(*, folder: Path):
-        found = walk(folder=folder)
+    def first_save_lands(*, folder: Path, found=None):
+        found = walk(folder=folder, found=found)
         _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=Path(_real(notes)))
         return found
 
@@ -1535,8 +1533,8 @@ def test_a_save_checks_the_overlaps_again_under_the_writer_lock(
     beta = _add_project(db_uri=factory_home.db_uri, name="beta", path=factory_home.home / "projects" / "beta")
     walk = library_folder.walk_library_folder
 
-    def saved_meanwhile(*, folder):
-        found = walk(folder=folder)
+    def saved_meanwhile(*, folder, found=None):
+        found = walk(folder=folder, found=found)
         _set_folder(db_uri=factory_home.db_uri, project_id=beta, folder=Path(_real(notes)))
         return found
 
@@ -1568,8 +1566,8 @@ def test_a_parent_swapped_for_a_link_after_the_walk_is_refused_and_the_link_s_fo
     before = _tree(folder=other)
     walk = library_folder.walk_library_folder
 
-    def swapped_after_the_walk(*, folder):
-        found = walk(folder=folder)
+    def swapped_after_the_walk(*, folder, found=None):
+        found = walk(folder=folder, found=found)
         parent.rename(tmp_path / "moved parent")
         parent.symlink_to(other)
         return found
@@ -1659,8 +1657,9 @@ def test_a_save_whose_listing_fails_still_answers_the_saved_folder(
     folder_api, factory_home, factory_work_item_project, notes, monkeypatch, caplog, failure, reason, error_class,
 ):
     """The Save's write committed before its listing, so a listing that fails,
-    with a refusal or with an error no refusal names, answers the saved folder
-    with nothing listed, and "Look for new files" lists it again. The Save's
+    with a refusal or with an error no refusal names, leaves the folder saved
+    and ends the Save's run failed with its refusal and nothing listed, and
+    "Look for new files" lists it again. The Save's
     listing takes the Save's own walk, so the failure comes after it, where
     the listing reads what the store holds."""
     _put(folder=notes, path="a.md", body=b"# A\n")
@@ -1684,6 +1683,10 @@ def test_a_save_whose_listing_fails_still_answers_the_saved_folder(
     assert _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project) == {}
     [record] = [r for r in caplog.records if getattr(r, "event", None) == "factory_library_folder_list_after_save"]
     assert (record.reason, record.error_class) == (reason, error_class)
+    run = folder_api.get(_path(project_id=factory_work_item_project)).json()["run"]
+    assert (run["kind"], run["phase"], run["failed_in"], run["reason"], run["listed"]) == (
+        "save", "failed", "listing", reason, 0,
+    )
     look = _look(folder_api, project_id=factory_work_item_project)
     assert (look.status_code, look.json()["listed"]) == (200, 1)
     assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == ["a.md"]
@@ -1704,8 +1707,9 @@ def test_a_save_whose_work_after_its_commit_fails_still_answers_the_saved_folder
 ):
     """The Save's write commits before its listing, and the listing writes its pages in writes of their own. A
     batch's commit that SQLite refuses, on a full disk or while another process holds the writer past the busy
-    timeout, or a refresh of the watch or a wake of the windows that fails, answers the saved folder with nothing
-    listed, rather than a 500 that the window reads as a failed Save, and "Look for new files" lists it again."""
+    timeout, or a refresh of the watch or a wake of the windows that fails, leaves the folder saved, ends the Save's
+    run failed with no refusal and nothing listed, rather than a 500 that the window reads as a failed Save, and
+    "Look for new files" lists it again."""
     _put(folder=notes, path="a.md", body=b"# A\n")
     batch = library_folder._list_batch
 
@@ -1739,6 +1743,10 @@ def test_a_save_whose_work_after_its_commit_fails_still_answers_the_saved_folder
     [record] = [r for r in caplog.records if getattr(r, "event", None) == "factory_library_folder_list_after_save"]
     assert (record.reason, record.error_class) == (
         None, "OperationalError" if failing.startswith("a-batch-") else "RuntimeError",
+    )
+    run = folder_api.get(_path(project_id=factory_work_item_project)).json()["run"]
+    assert (run["kind"], run["phase"], run["failed_in"], run["reason"], run["listed"]) == (
+        "save", "failed", "listing", None, 0,
     )
     look = _look(folder_api, project_id=factory_work_item_project)
     assert (look.status_code, look.json()["listed"]) == (200, 1)
