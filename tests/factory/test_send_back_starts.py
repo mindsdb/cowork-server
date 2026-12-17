@@ -54,6 +54,24 @@ async def test_a_plans_send_back_opens_its_redo_on_the_attempts_own_picks_marked
     assert row.start_opening["prefill"]["model"] == "claude-sonnet-5-5"
 
 
+async def test_a_codex_tab_plans_send_back_opens_its_redo_on_the_codex_tab(api, body, factory_home):
+    # The kind's and the user's picks name Claude Code, so a redo on the kind's picks would leave the Codex tab.
+    codex = {"harness": "codex_tab", "launch_mode": None, "model": "gpt-5", "effort": "high", "ultracode": False}
+    async with api as client:
+        item_id, plan = await _start_item(client, {**body, "pick": ATTEMPT}, "feature")
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            # The launch record a Codex tab's Plan leaves.
+            row = db.get(FactorySessionRecordRow, plan)
+            row.launch = {**row.launch, "launched": {**row.launch["launched"], **codex}}
+        item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id)
+        draft = _submit_draft(db_uri=factory_home.db_uri, item=item, sid=plan, draft="Write the guide")
+        assert (await _answer(client, draft, "send_back", note=NOTE)).status_code == 200
+    redo = _only_card(factory_home)
+    assert redo.handoff.sent_back == "starts"
+    assert (redo.proposal.harness, redo.proposal.model, redo.proposal.effort) == ("codex_tab", "gpt-5", "high")
+    assert _row(factory_home, redo.ask_id).start_opening["prefill"]["harness"] == "codex_tab"
+
+
 async def test_the_send_backs_start_records_the_persons_go_on_the_opened_pick(api, body, factory_home):
     async with api as client:
         _, redo = await _sent_back_plan(client, body, factory_home)
