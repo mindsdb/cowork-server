@@ -1727,3 +1727,25 @@ def test_the_wrap_up_causes_and_receipt_reasons_the_desktop_mirrors():
     assert LineArguments.model_fields["cause"].annotation == contract.WrapUpCause | None
     assert StopAttempt.model_fields["overdue"].annotation == contract.WrapUpCause | None
     assert get_args(StopReceiptReason) == ("draft",)
+
+
+def test_review_write_cards_carry_the_shape_the_desktop_reads():
+    """Each of Review's GitHub write cards, as cowork's src/shared/factory-contract.ts reads it
+    (readReviewWrite). ReviewWriteCard.test.tsx reads these same three literals, so a field
+    renamed or added on either side fails one of the two tests."""
+    from pydantic import TypeAdapter
+
+    from cowork.factory.review_write_contracts import ReviewWriteAction, ReviewWriteCard
+
+    pr = {"repo": "acme/api", "number": 7, "url": "https://github.com/acme/api/pull/7", "login": "review-bot"}
+    thread = {"thread_id": "T_1", "path": "sync/retry.py", "line": 12,
+              "thread_url": "https://github.com/acme/api/pull/7#discussion_r1"}
+    desktop_literals = [
+        {**pr, **thread, "action": "reply", "body": "Fixed: the retry backs off.\n\nIt stops after three tries."},
+        {**pr, **thread, "action": "resolve"},
+        {**pr, "action": "reviewers", "reviewers": ["dana", "lee"], "team_reviewers": ["sync-owners"]},
+    ]
+    adapter = TypeAdapter(ReviewWriteCard)
+    for literal in desktop_literals:
+        assert adapter.dump_python(adapter.validate_python(literal), mode="json") == literal
+    assert ReviewWriteAction.__args__ == ("reviewers", "reply", "resolve")
