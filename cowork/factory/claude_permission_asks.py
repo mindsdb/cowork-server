@@ -32,8 +32,8 @@ from cowork.factory.ask_broker import (
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
 from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
 from cowork.factory.claude_hook_decisions import (
-    QUESTION_TOOL, GoMode, HookAnswer, ask_questions, plan_decision, plan_text, question_decision, question_display,
-    question_fits,
+    QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text, question_decision,
+    question_display, question_fits, restart_stop,
 )
 from cowork.factory.claude_permission_choices import OfferedChoice, hook_decision, offered_choices
 from cowork.factory.claude_permission_grants import permission_grant
@@ -206,12 +206,13 @@ class HookWait(AskHold):
 
 
 class SettledHook:
-    """A PermissionRequest that Cowork answers at once, with no ask for the user."""
+    """A hook that Cowork answers at once, with no ask for the user: a PermissionRequest's decision, or the stop a
+    held plan approval's PostToolUse gets (``_restart_stop``)."""
 
-    def __init__(self, *, answer: HookAnswer) -> None:
+    def __init__(self, *, answer: HookAnswer | StopAnswer) -> None:
         self.answer = answer
 
-    async def wait(self) -> HookAnswer:
+    async def wait(self) -> HookAnswer | StopAnswer:
         return self.answer
 
     async def disconnect(self) -> None:
@@ -459,15 +460,39 @@ Verdict = Literal["applied", "terminal", "pending", "unknown"]
 
 def _sent_behavior(row: AskRow) -> Literal["allow", "deny"] | None:
     """What the hold sent Claude Code for the window's answer, or None before an answer was sent. A question's
-    answer is always an allow, whether it picked options or typed text. Keep planning is a deny, and so is an
-    approval that holds the agent for its start again (``plan_picks.plan_go_held``)."""
+    answer is always an allow, whether it picked options or typed text. Keep planning is a deny. An approval is an
+    allow, also one whose rows restart the agent (``plan_picks.plan_go_held``)."""
     if row.sent_at is None:
         return None
     if row.kind == "question":
         return "allow"
     if row.decision is None:
         return None
-    return "deny" if row.decision in ("deny", "send_back") or plan_go_held(row=row) else "allow"
+    return "deny" if row.decision in ("deny", "send_back") else "allow"
+
+
+def _restarts(row: AskRow, mark: HookMatch) -> bool:
+    """Whether ``row`` is the writer's own plan whose approval changed its Effort or Ultracode row, so the call's
+    PostToolUse stops the agent for the window's start again (``plan_picks.hold_plan_go_in_transaction``)."""
+    return plan_go_held(row=row) and mark.held_restart is not None and not mark.agent
+
+
+def _restart_stop(
+    *, rows: list[AskRow], closed: list[str], payload: PostToolUse, flow_agent: FlowAgent,
+) -> SettledHook | None:
+    """The stop that answers ``payload``, the PostToolUse of a held plan approval's own ExitPlanMode call, or None
+    for every other report, which gets today's empty answer. Only the ask this report just closed as answered
+    (``_settle``) takes it, so a replayed report, which its receipt drops, or another call's report stops nothing."""
+    if payload.tool_name != "ExitPlanMode":
+        return None
+    report = id_digest(payload.tool_use_id)
+    for row in rows:
+        mark = HookMatch.model_validate(row.hook_match)
+        if (row.ask_id in closed and row.state == "answered" and mark.reported_tool_id == report
+                and _restarts(row, mark)):
+            assert mark.held_restart is not None
+            return SettledHook(answer=restart_stop(flow_agent=flow_agent, restart=mark.held_restart))
+    return None
 
 
 class _Transcript:
@@ -646,6 +671,11 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
             else:
                 # Claude Code writes the tool's result after this hook returns. A later hook reads it.
                 verdict = _verdict(row, mark, transcript, twins=twins)
+                if verdict == "pending" and isinstance(payload, PostToolUse) and _restarts(row, mark):
+                    # A held approval's own call ran, so Claude Code approved the plan after the window sent its
+                    # approval. This report's answer stops the agent (``_restart_stop``), so no later hook comes
+                    # before the window ends the process, and the report settles the ask as the window's.
+                    verdict = "applied"
                 if verdict == "pending":
                     if mark.terminal_reason == "still_asks":
                         # The tool ran, so the prompt the allow left showing is gone.
@@ -801,6 +831,8 @@ def _observe_hook(
             return
     rows = list(db.exec(owned.where(AskRow.state == "open").order_by(AskRow.opened_seq)).all())
     changes.closed = _settle(db, rows, hook, changes)
+    if isinstance(payload, PostToolUse):
+        changes.settled = _restart_stop(rows=rows, closed=changes.closed, payload=payload, flow_agent=scope.flow_agent)
     if isinstance(payload, Interrupt):
         _interrupt_list_closed(db, owned, payload)
     # A generic notification that opened its card before a detailed report took

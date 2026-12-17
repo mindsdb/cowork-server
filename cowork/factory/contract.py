@@ -2186,7 +2186,7 @@ class HeldPlanGo(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     #: The ``--permission-mode`` the process starts in, in place of the plan mode it was held in: the mode
-    #: Approve plan would have set, and ``default`` for Auto's approval.
+    #: Approve plan would have set. Only a click's approval holds an agent, since Auto approves a plan as shown.
     permission_mode: GoMode
     #: The first prompt the window types once the process is ready.
     line: str
@@ -2229,10 +2229,6 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     #: plan's conversation carries it until a prompt starts a turn in a launch after the plan's: a Resume
     #: after a start again that failed carries it too. Left out otherwise.
     held_plan_go: HeldPlanGo | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: Set when the plan's held approval is Auto's and this start runs on the person's own sign-in, where Auto
-    #: types nothing: the go line, which the agent's page shows with Copy while the launch runs. The process
-    #: starts in plan mode, as with no held approval. Left out otherwise, and never set with ``held_plan_go``.
-    untyped_plan_go: str | None = Field(default=None, exclude_if=lambda value: value is None)
     start_line: None = None
     trust_step: Literal[False] = False
     #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.

@@ -6,7 +6,7 @@ from hashlib import sha256
 from typing import Literal, NamedTuple, get_args
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -16,16 +16,16 @@ from cowork.factory.ask_broker import (
     finish_in_transaction, pending_start_draft, record_opening_in_transaction, reopen_launch_ask,
 )
 from cowork.factory.ask_records import (
-    CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, SuggestedPicks, ask_from_row, proposal_of,
+    CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, SentBack, SuggestedPicks, ask_from_row, proposal_of,
 )
 from cowork.factory.contract import (
     DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
     ModelId, StartHarness,
 )
-from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, SessionEnded
+from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
-from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill
+from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill, startable_pick
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library_update import update_page_of
 from cowork.factory.mail import notify_coordinator_in_transaction
@@ -582,6 +582,21 @@ def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
                                  fallback_harness=fallback_harness, record_handoff_scope=True)
 
 
+def _sent_back_opening(*, session: Session, item: WorkItem, redo_of: str) -> StartPrefill | None:
+    """The picks a Send back's new attempt opens on: the harness, launch mode, model, effort and Ultracode the
+    sent-back attempt ``redo_of`` launched on, in the work item's mode now. None when its launch left no record, or
+    when a Start can't launch those picks now, such as a model its harness no longer takes."""
+    record = session.get(FactorySessionRecordRow, redo_of)
+    if record is None:
+        return None
+    try:
+        launched = LaunchPick.model_validate(record.launch).launched.model_copy(update={"mode": item.mode})
+        opening = StartPrefill(prefill=launched, prefill_source="sent_back_attempt")
+    except ValidationError:
+        return None
+    return opening if startable_pick(session=session, pick=launched) else None
+
+
 def _handoff_note(proposal: Proposal) -> str | None:
     """The person's note on a hand-off's start line, which follows the sidecar's opening words for the proposal's
     harness on its own line (``_proposal``). A line whose opening words the person edited is all their own words."""
@@ -624,12 +639,15 @@ def _open(
     *, session: Session, item: WorkItem, subject_session_id: str, kind: Literal["next", "ended", "final", "sign_off"],
     next_agent: FlowAgent | None, summary: str, source: EventSource = "sidecar", redo_of: str | None = None,
     note: str | None = None, report_digest: str | None = None, update_page_id: str | None = None,
-    suggested: SuggestedPicks | None = None, signed_off: bool = False,
+    suggested: SuggestedPicks | None = None, signed_off: bool = False, sent_back: bool = False,
 ) -> Ask:
     """Open the subject's hand-off ask. ``update_page_id`` is the Library page the next agent may update, which
     only a run again of an agent started to update it carries. ``suggested`` is the picks the subject suggested
     for the next agent: a next-agent ask opens on them, and a sign-off keeps them for the ask its Sign off opens.
-    ``signed_off`` marks them as the picks of the sign-off the person just signed (``_suggestion``)."""
+    ``signed_off`` marks them as the picks of the sign-off the person just signed (``_suggestion``). ``sent_back``
+    marks the new attempt of ``redo_of`` that the person's Send back asks for: it opens on that attempt's own picks
+    and starts at once, or on the kind's picks and waits on the person's Start when those can't start now
+    (``Handoff.sent_back``)."""
     assert update_page_id is None or next_agent is not None
     subject = last_launch_state_in_transaction(session=session, session_id=subject_session_id)
     if subject is None or item.flow_step is None:
@@ -642,8 +660,13 @@ def _open(
     # A hand-off often leaves its agent idle and never ended, so mark its MindsHub total due.
     mark_read_due(session=session, session_id=subject_session_id)
     opening = proposal = None
+    sent_back_mark: SentBack | None = None
+    if sent_back:
+        assert next_agent is not None and redo_of is not None and suggested is None
+        opening = _sent_back_opening(session=session, item=item, redo_of=redo_of)
+        sent_back_mark = "waits" if opening is None else "starts"
     if next_agent:
-        opening = _handoff_opening(session=session, item=item)
+        opening = opening or _handoff_opening(session=session, item=item)
         proposal = _proposal(
             item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=update_page_id,
             suggestion=_suggestion(session=session, launch=launch, flow_agent=item.flow_step, opening=opening,
@@ -661,7 +684,7 @@ def _open(
                                 session=session, item=item, subject_session_id=subject_session_id,
                                 draft=summary if kind == "sign_off" else "",
                             ),
-                            suggested=kept),
+                            suggested=kept, sent_back=sent_back_mark),
         ),
     )
     assert opened is not None
@@ -678,15 +701,16 @@ def _open(
 def open_next_in_transaction(
     *, session: Session, item: WorkItem, subject_session_id: str, next_agent: FlowAgent | None,
     summary: str, redo_of: str | None = None, note: str | None = None, update_page_id: str | None = None,
-    source: EventSource = "sidecar", suggested: SuggestedPicks | None = None,
+    source: EventSource = "sidecar", suggested: SuggestedPicks | None = None, sent_back: bool = False,
 ) -> Ask:
     """Open the subject's next-agent ask. ``source`` is ``window`` when the user's own call opens it, so the go
     on it records ``started_by`` ``user`` (``launches._started_by``). ``suggested`` is the picks the subject
-    suggested for ``next_agent`` with the sign-off the person just signed."""
+    suggested for ``next_agent`` with the sign-off the person just signed. ``sent_back`` opens the new attempt a
+    Send back asks for (``_open``)."""
     return _open(
         session=session, item=item, subject_session_id=subject_session_id, kind="next" if next_agent else "final",
         next_agent=next_agent, summary=summary, source=source, redo_of=redo_of, note=note,
-        update_page_id=update_page_id, suggested=suggested, signed_off=True,
+        update_page_id=update_page_id, suggested=suggested, signed_off=True, sent_back=sent_back,
     )
 
 

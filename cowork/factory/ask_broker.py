@@ -518,7 +518,8 @@ def open_proposal_from(
 def reopen_launch_ask(
     *, session: Session, row: AskRow, reason: str | None, proposal: Proposal | None = None,
 ) -> str | None:
-    """Publish the actionable card again. A retry requires a new Start click. A hand-off's go that a
+    """Publish the actionable card again. A retry requires a new Start click, a Send back's new attempt's included
+    (``Handoff.sent_back``). A hand-off's go that a
     coordinator proposal's card recorded reopens that card too, with the user's harness, payer, model, effort
     and Ultracode, unless the coordinator has proposed the agent again since. Each card keeps its own
     start line.
@@ -563,6 +564,10 @@ def reopen_launch_ask(
     row.go_proposal_ask_id = None
     row.memory_level = None
     row.launch_failure_reason = reason
+    if row.handoff is not None and row.handoff.get("sent_back") == "starts":
+        # A Send back's go held for the opening it made, so the reopened card waits on the person's Start. A new
+        # value, since SQLAlchemy does not see a change made inside a JSON column's value.
+        row.handoff = {**row.handoff, "sent_back": "waits"}
     ask = ask_from_row(row=row)
     reopened = append_in_transaction(session=session, event=AskOpened(
         **_scope(row=row), source="sidecar", at=row.opened_at,

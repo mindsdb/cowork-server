@@ -319,7 +319,7 @@ def test_other_sign_offs_end_the_turn_and_read_the_decision(flow_agent, kind, ha
 
     assert "then end your turn" in line
     if flow_agent in ("build", "debug"):
-        assert "On Send back, Cowork offers another attempt" in line
+        assert "On Send back, Cowork starts another attempt" in line
     else:
         assert line.endswith(
             "then end your turn. On Sign off, Cowork sends you a line that starts your next turn. Whatever starts "
@@ -544,7 +544,7 @@ def test_an_anton_plan_go_asks_the_person_and_only_review_asks_for_its_sign_off(
         assert "write your hand-off summary in the chat" in hand_off
     else:
         assert ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end your '
-                "turn. On Send back, Cowork offers another attempt with the person's note.") in sign_off
+                "turn. On Send back, Cowork starts another attempt with the person's note.") in sign_off
         assert "ask_user" not in sign_off
         assert "On Sign off, Cowork offers Start Review." in hand_off
         assert "in the chat" not in hand_off and "End this agent" not in hand_off

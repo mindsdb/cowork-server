@@ -46,7 +46,7 @@ class HookLife(BaseModel):
 
 class RecordedHook(BaseModel):
     """One line of ``<run>.jsonl``: a hook's input, its time from the session's start, and what the probe's hook
-    printed for a PermissionRequest."""
+    printed for a PermissionRequest or a PostToolUse."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -55,6 +55,11 @@ class RecordedHook(BaseModel):
     body: dict[str, JsonValue]
     #: The PermissionRequest's printed decision, or None when the hook held it and printed nothing.
     decision: dict[str, JsonValue] | None = None
+    #: The JSON a PostToolUse's hook printed to stop Claude Code, which the transcript's ``hook_stopped_continuation``
+    #: attachment echoes.
+    stop: dict[str, JsonValue] | None = None
+    #: Set on a line whose body the probe's hook did not log whole: what the body was rebuilt from.
+    rebuilt_from: str | None = None
     #: When a hook that held its answer printed it.
     t_decided: float | None = None
     hook_seen: list[HookLife] = []

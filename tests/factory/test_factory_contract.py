@@ -177,16 +177,28 @@ def test_every_snapshot_agent_row_says_whether_its_launch_owes_the_start_line():
     assert FactoryState.model_fields["sessions"].annotation == list[SnapshotSessionRow]
 
 
-def test_every_snapshot_agent_row_says_whether_a_held_plan_approval_waits_for_its_start_again():
-    """cowork's window reads ``plan_go_held`` to start a Claude Code writer again once the agent has a held
-    approval of its plan, and the relaunch then answers ``held_plan_go`` with the line and the approval's note
-    to type. A renamed or dropped field would read as false on every row and leave the agent waiting in plan
-    mode."""
-    from cowork.factory.schemas import SnapshotSessionRow
+def test_every_snapshot_agent_row_names_the_restart_a_held_plan_approval_waits_for():
+    """cowork's window reads ``plan_restart`` to start a Claude Code writer again, with that effort and Ultracode,
+    once the agent has a held approval of its plan, and the relaunch then answers ``held_plan_go`` with the line and
+    the approval's note to type. A renamed or dropped field would read as None on every row and leave the agent
+    stopped after its plan's PostToolUse."""
+    from cowork.factory.ask_records import PlanRestart
+    from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotSessionRow, factory_api_markers
 
-    field = SnapshotSessionRow.model_fields["plan_go_held"]
-    assert (field.annotation, field.default) == (bool, False)
+    assert "plan_go_held" not in SnapshotSessionRow.model_fields
+    field = SnapshotSessionRow.model_fields["plan_restart"]
+    assert (field.annotation, field.default) == (PlanRestart | None, None)
     assert field.alias is None and field.serialization_alias is None
+    assert list(PlanRestart.model_fields) == ["effort", "ultracode"]
+    assert PlanRestart.model_fields["effort"].annotation == contract.ClaudeStartEffort
+    assert PlanRestart.model_fields["ultracode"].annotation is bool
+    assert "plan-approval-as-shown" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "plan-approval-as-shown.md").read_text(encoding="utf-8") == (
+        "A writer's plan card opens on the effort and Ultracode its agent runs at, with the plan's suggestion as a "
+        "hint, and Auto approves a plan as shown. An approval with a changed row gets the hook's allow, the call's "
+        "PostToolUse answers continue false with a stopReason that names the restart, and a session row says "
+        "plan_restart, the effort and Ultracode of that restart, in place of plan_go_held.\n"
+    )
     assert list(contract.HeldPlanGo.model_fields) == ["permission_mode", "line", "note"]
     assert get_args(contract.HeldPlanGo.model_fields["permission_mode"].annotation) == ("default", "acceptEdits")
     note = contract.HeldPlanGo.model_fields["note"]
@@ -696,7 +708,7 @@ def test_the_answer_history_route_and_body():
     assert AnswerHistory.model_fields["next_before"].annotation == str | None
     assert AnswerHistoryQuery.model_fields["before"].annotation == str | None
     assert list(AnsweredAsk.model_fields)[-1] == "go_pick"
-    assert list(Handoff.model_fields)[-1] == "note"
+    assert list(Handoff.model_fields)[-1] == "sent_back"
 
 
 def test_the_library_folder_routes_and_bodies():
@@ -1182,15 +1194,14 @@ def test_the_relaunch_bodies():
         "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
-    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go, and the go
-    # line it leaves untyped on the person's own sign-in.
-    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go", "untyped_plan_go"]
+    # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go. Auto
+    # approves a plan as shown and holds no agent, so no answer carries a go Auto left untyped.
+    claude_only = ["launch_mode", "project_id", "claude_config_dir", "held_plan_go"]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
         assert sorted(model.model_fields) == sorted(fields + extra)
         assert model.model_fields["conversation_empty"].annotation is bool
     assert contract.ClaudeRelaunchAnswer.model_fields["held_plan_go"].annotation == contract.HeldPlanGo | None
-    assert contract.ClaudeRelaunchAnswer.model_fields["untyped_plan_go"].annotation == str | None
     assert get_args(contract.ClaudeRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.ClaudeStartEffort
     assert get_args(contract.CodexRelaunchAnswer.model_fields["effort"].annotation)[0] == contract.CodexEffort
     # The answer's conversation becomes ``--resume``'s operand and its effort ``--effort``'s,
@@ -1339,6 +1350,7 @@ def test_the_coordinator_values():
     assert PrepareRequest.model_fields["work_item_id"].is_required()
     assert list(HandoffStart.model_fields) == [
         "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal", "by_auto",
+        "by_send_back",
     ]
     assert list(CoordinatorProposalLink.model_fields) == ["ask_id", "opened_seq"]
 
@@ -1359,7 +1371,7 @@ def test_the_start_pick_and_engine_permission():
     """A Start pick, and a next-agent ask's engine permission setting and agent folder, as cowork's
     src/shared/factory-contract.ts and its Inbox ask types mirror them. A pick sends ask_first and
     engine_permission_mode only when set."""
-    from cowork.factory.ask_records import OpenAsk
+    from cowork.factory.ask_records import AutoAnswer, OpenAsk
     from cowork.factory.first_start import FactoryStartPick
     from cowork.factory.permission_contracts import AgentFolder, EnginePermission
 
@@ -1376,6 +1388,10 @@ def test_the_start_pick_and_engine_permission():
         "permission", "agent_folder", "claude_mindshub_skips_asks", "anton_write_approval", "plan_picks", "auto",
         "auto_start_hold", "auto_start_hold_personal_row",
     ]
+    # Auto approves a plan as shown and never restarts the agent, so its answer carries no rows.
+    assert list(AutoAnswer.model_fields) == ["decision", "option"]
+    with pytest.raises(ValidationError):
+        AutoAnswer.model_validate({"decision": "plan_accepted", "restart": {"effort": "high", "ultracode": True}})
     legacy = FactoryStartPick(model=None, effort=None, ultracode=False)
     own = FactoryStartPick(**legacy.model_dump(), launch_mode="own_login")
     assert legacy.model_dump() == own.model_dump()

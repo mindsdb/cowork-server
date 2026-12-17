@@ -628,11 +628,11 @@ async def test_refusal_and_two_consecutive_redos_then_a_fresh_review(
         assert (from_review.proposal.flow_agent, from_review.handoff.redo_of) == (role, third)
 
     records = [read_session_record(db_uri=factory_home.db_uri, session_id=sid) for sid in (writer, second, third, review)]
-    # The ended card's Rerun opens the window's own ask, so its go records the user. So does the gate's ask that
-    # starts Review: the writer's Sign off opens no successor while its draft PR is due
-    # (handoffs.sign_off_successor). A Send back opens the sidecar's.
+    # The ended card's Rerun opens the window's own ask, so its go records the user. So do a Send back, the
+    # person's own call too, and the gate's ask that starts Review: the writer's Sign off opens no successor while
+    # its draft PR is due (handoffs.sign_off_successor).
     assert [(record.started_by, record.attempt, record.redo_of) for record in records] == [
-        ("flow_step", 1, None), ("user", 2, writer), ("flow_step", 3, second), ("user", 1, None),
+        ("flow_step", 1, None), ("user", 2, writer), ("user", 3, second), ("user", 1, None),
     ]
 
 

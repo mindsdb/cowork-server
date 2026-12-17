@@ -48,7 +48,7 @@ INBOX_NEW_KINDS = frozenset({
 NewLineCode = Literal[
     "ask.permission.command", "ask.permission.file_write", "ask.permission.network", "ask.permission.tool",
     "ask.question", "ask.plan_review", "ask.next_agent", "ask.next_agent_final", "ask.next_agent_ended",
-    "ask.sign_off", "ask.reaches_people", "ask.draft_pr",
+    "ask.next_agent_sent_back", "ask.sign_off", "ask.reaches_people", "ask.draft_pr",
     "ask.linear_ticket", "ask.linear_sub_issues", "ask.linear_update",
     "trust_pending", "setup_pending", "waiting", "report.findings", "report.plan", "report.answer",
     "pr.opened", "pr.merged", "pr.closed", "ci.failing", "ci.passing_again", "part.done", "part.failed",
@@ -172,6 +172,11 @@ def _ask_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
     kind = data.get("kind")
     if kind not in NEW_ASK_KINDS:
         return None
+    if kind == "next_agent" and (data.get("handoff") or {}).get("sent_back") is not None:
+        # The person's Send back opened this ask for the agent's new attempt, which starts on it, so the line names
+        # the agent that revises its work, never a hand-off from one agent to the next.
+        return NewLine(code="ask.next_agent_sent_back",
+                       params=NewLineParams(agent=(data.get("proposal") or {}).get("flow_agent")))
     if kind in ("next_agent", "sign_off") and row.source == "window":
         # The user opened this gate from the window, so the click is the user's own and nothing is new.
         return None
