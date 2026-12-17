@@ -35,7 +35,7 @@ from cowork.factory.contract import GoCheckAnswer, GoCheckRequest, GoRefusal
 from cowork.factory.engine_branch_use import branch_workspace_use, engine_branch_busy
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.go_records import GO_DECISION, GoPick
-from cowork.factory.launch_frame import agent_frame, with_frame
+from cowork.factory.launch_frame import factory_frame, with_frame
 from cowork.factory.launches import (
     ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
@@ -534,7 +534,7 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
                 raise GoRefused(status_code=409, detail="team_sources_unreadable") from error
             graph_read.pop_all()
             names = {skill.name for skill in manifest.skills}
-            frame = agent_frame(item=item, flow_agent=pick.flow_agent, harness="anton", skill_slug=graph.agent_skill,
+            frame = factory_frame(item=item, flow_agent=pick.flow_agent, harness="anton", skill_slug=graph.agent_skill,
                                 skill_available=graph.agent_skill in names,
                                 part_label=checked_proposal.part_label if checked_proposal else None)
             shared = shared_context_instruction(session=db, project_id=item.project_id)

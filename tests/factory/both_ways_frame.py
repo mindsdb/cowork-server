@@ -6,7 +6,8 @@ here, never written into the fixture. Each substitution first asserts that the b
 
 import json
 
-from cowork.factory.launch_frame import SIGN_OFF_STOP_TEXT, note_append_text
+from cowork.factory.launch_frame import FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text
+from cowork.factory.shared_context import SHARED_CONTEXT_INSTRUCTION
 
 #: Review's and PR review's sign-off stop as the base's frame wrote it, before Sign off sent its agent a line.
 BASE_SIGN_OFF_STOP_TEXT = (
@@ -158,3 +159,11 @@ def with_head_send_back(fixture: str) -> str:
         assert base in fixture, f"the base no longer holds the words this substitution replaces: {before}"
         fixture = fixture.replace(base, _json_text(after))
     return fixture
+
+
+def with_default_factory_instructions(text: str) -> str:
+    """Add the safety rules and default Shared context instruction after the captured role frame."""
+    paragraphs = text.split("\n\n") if text else []
+    position = 1 if text.startswith("You are ") else 0
+    paragraphs[position:position] = [FACTORY_SAFETY_RULES, SHARED_CONTEXT_INSTRUCTION]
+    return "\n\n".join(paragraphs)

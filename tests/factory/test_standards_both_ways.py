@@ -49,6 +49,7 @@ from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_frame import (
+    with_default_factory_instructions,
     with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_send_back, with_head_sign_off_and_ticket,
 )
 from tests.factory.both_ways_standards import (
@@ -178,8 +179,11 @@ def _with_answer_end(launch: StandardsLaunch) -> StandardsLaunch:
 
 def _base(case: StandardsCase) -> list[StandardsLaunch]:
     # The historical draft PR substitution recognizes Review by its original summary.
-    return [_with_answer_end(_with_head_frame(_with_draft_pr_hand_off(_with_head_instruction(_with_head_note_append(launch)))))
-            for launch in BASE.launches if launch.case == case]
+    launches = [_with_answer_end(_with_head_frame(_with_draft_pr_hand_off(_with_head_instruction(_with_head_note_append(launch)))))
+                for launch in BASE.launches if launch.case == case]
+    # The runtime's engine instructions carry the rules. Its go still returns empty memory_md.
+    field = "engine_instructions" if case.harness == "codex_engine" else "memory_md"
+    return [launch.model_copy(update={field: with_default_factory_instructions(getattr(launch, field))}) for launch in launches]
 
 
 async def _run(

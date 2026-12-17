@@ -100,7 +100,7 @@ from cowork.factory.go_records import GO_DECISION, GoPick, auto_may_start, auto_
 from cowork.factory.hook_listener import install_mcp_shim
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import StartPrefill
-from cowork.factory.launch_frame import agent_frame, with_frame
+from cowork.factory.launch_frame import factory_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.library import (
     AfterResponse, create_project_pages_in_transaction, publish_new_pages_after, publish_pending_page,
@@ -375,12 +375,10 @@ def hosted_prompt_memory(
         shared_context_instruction(session=session, project_id=project_id),
         with_standards(memory_md=memory, standards=launch_standards(session=session), flow_agent=flow_agent),
     )
-    if harness != "claude_code" or item is None or flow_agent == "coordinator":
-        return memory, None
-    frame = partial(agent_frame, item=item, flow_agent=flow_agent, harness="claude_code", part_label=part_label,
+    frame = partial(factory_frame, item=item, flow_agent=flow_agent, harness=harness, part_label=part_label,
                     skill_slug=role, namespace_skill=not locked)
     without = with_frame(frame(skill_available=False), memory)
-    if not role_available:
+    if harness != "claude_code" or item is None or flow_agent == "coordinator" or not role_available:
         return without, None
     return with_frame(frame(skill_available=True), memory), without
 
