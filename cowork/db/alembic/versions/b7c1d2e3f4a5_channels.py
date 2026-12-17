@@ -10,6 +10,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from cowork.db.model_built_store import to_add
+
 
 # revision identifiers, used by Alembic.
 revision: str = "b7c1d2e3f4a5"
@@ -24,9 +26,9 @@ def _has_table(table: str) -> bool:
 
 def upgrade() -> None:
     """Upgrade schema."""
-    # Guarded: a database first built from the models already has each
-    # table, with the indexes the models give it.
-    if not _has_table("channel_installations"):
+    # A database first built from the models already has each table, with
+    # the indexes the models give it (to_add).
+    if to_add(present=_has_table("channel_installations")):
         op.create_table(
             "channel_installations",
             sa.Column("id", sa.Uuid(), nullable=False),
@@ -40,7 +42,7 @@ def upgrade() -> None:
             sa.UniqueConstraint("channel_type", name="uq_channel_installations_type"),
         )
 
-    if not _has_table("channel_bindings"):
+    if to_add(present=_has_table("channel_bindings")):
         op.create_table(
             "channel_bindings",
             sa.Column("id", sa.Uuid(), nullable=False),
@@ -65,7 +67,7 @@ def upgrade() -> None:
         )
         op.create_index(op.f("ix_channel_bindings_external_thread_key"), "channel_bindings", ["external_thread_key"], unique=False)
 
-    if not _has_table("channel_sessions"):
+    if to_add(present=_has_table("channel_sessions")):
         op.create_table(
             "channel_sessions",
             sa.Column("id", sa.Uuid(), nullable=False),
@@ -80,7 +82,7 @@ def upgrade() -> None:
             sa.UniqueConstraint("binding_id", "external_session_key", name="uq_channel_sessions_key"),
         )
 
-    if not _has_table("channel_events"):
+    if to_add(present=_has_table("channel_events")):
         op.create_table(
             "channel_events",
             sa.Column("id", sa.Uuid(), nullable=False),

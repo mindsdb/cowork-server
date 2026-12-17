@@ -13,6 +13,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from cowork.db.model_built_store import to_add
+
 
 # revision identifiers, used by Alembic.
 revision: str = "e8b3c5d7a9f1"
@@ -27,8 +29,8 @@ def _columns(table: str) -> set[str]:
 
 def upgrade() -> None:
     """Upgrade schema."""
-    # Guarded: a database first built from the models already has it.
-    if "instructions" not in _columns("channel_bindings"):
+    # A database first built from the models already has it (to_add).
+    if to_add(present="instructions" in _columns("channel_bindings")):
         op.add_column("channel_bindings", sa.Column("instructions", sa.Text(), nullable=True))
 
 

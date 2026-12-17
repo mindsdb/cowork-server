@@ -22,6 +22,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from cowork.db.model_built_store import to_add, to_drop
+
 
 # revision identifiers, used by Alembic.
 revision: str = "d4a7c2e9f1b3"
@@ -46,7 +48,7 @@ def _unique_constraints(table: str) -> set[str | None]:
 
 
 def _create_partial_unique_index(*, name: str, table: str, columns: list[str], where: str) -> None:
-    if name in _indexes(table):
+    if not to_add(present=name in _indexes(table)):
         return
     op.create_index(
         name, table, columns, unique=True, sqlite_where=sa.text(where), postgresql_where=sa.text(where)
@@ -56,15 +58,15 @@ def _create_partial_unique_index(*, name: str, table: str, columns: list[str], w
 def upgrade() -> None:
     """Upgrade schema.
 
-    Each step is guarded: a database first built from the models already has
-    the split indexes and the column, and never had the flat constraint or
-    the flat dedupe index.
+    A database first built from the models already has the split indexes and
+    the column, and never had the flat constraint or the flat dedupe index:
+    its upgrade skips those steps (to_add, to_drop).
     """
     bind = op.get_bind()
 
     # Drop the flat unique constraint (SQLite needs a batch rebuild for a
     # named constraint; Postgres drops it directly), add the partial-index split.
-    if "uq_channel_installations_type" in _unique_constraints("channel_installations"):
+    if to_drop(present="uq_channel_installations_type" in _unique_constraints("channel_installations")):
         if bind.dialect.name == "sqlite":
             with op.batch_alter_table("channel_installations", schema=None) as batch:
                 batch.drop_constraint("uq_channel_installations_type", type_="unique")
@@ -85,12 +87,12 @@ def upgrade() -> None:
     )
 
     # channel_events: add the installation anchor + split dedupe the same way.
-    if "org_id" not in _columns("channel_events"):
+    if to_add(present="org_id" in _columns("channel_events")):
         op.add_column("channel_events", sa.Column("org_id", sa.String(length=36), nullable=True))
-    if op.f("ix_channel_events_org_id") not in _indexes("channel_events"):
+    if to_add(present=op.f("ix_channel_events_org_id") in _indexes("channel_events")):
         op.create_index(op.f("ix_channel_events_org_id"), "channel_events", ["org_id"], unique=False)
 
-    if "uq_channel_events_inbound_dedupe" in _indexes("channel_events"):
+    if to_drop(present="uq_channel_events_inbound_dedupe" in _indexes("channel_events")):
         op.drop_index("uq_channel_events_inbound_dedupe", table_name="channel_events")
     _create_partial_unique_index(
         name="uq_channel_events_inbound_dedupe_global",

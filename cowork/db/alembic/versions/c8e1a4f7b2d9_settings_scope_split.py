@@ -17,6 +17,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from cowork.db.model_built_store import to_add, to_drop
+
 
 # revision identifiers, used by Alembic.
 revision: str = "c8e1a4f7b2d9"
@@ -52,7 +54,7 @@ def _has_shape_check(bind) -> bool:
 
 
 def _create_partial_unique_index(*, bind, name: str, columns: list[str], where: str) -> None:
-    if name in _indexes(bind):
+    if not to_add(present=name in _indexes(bind)):
         return
     op.create_index(
         name, "settings", columns, unique=True, sqlite_where=sa.text(where), postgresql_where=sa.text(where)
@@ -62,19 +64,19 @@ def _create_partial_unique_index(*, bind, name: str, columns: list[str], where: 
 def upgrade() -> None:
     """Upgrade schema.
 
-    Each step is guarded: a database first built from the models already has
-    the CHECK, the plain lookup index and the three partial uniques, and
-    never had the table-level UNIQUE(key).
+    A database first built from the models already has the CHECK, the plain
+    lookup index and the three partial uniques, and never had the table-level
+    UNIQUE(key): its upgrade skips those steps (to_add, to_drop).
     """
     bind = op.get_bind()
     # Old unique index goes first (both dialects).
-    if "ix_settings_key" in _indexes(bind):
+    if to_drop(present="ix_settings_key" in _indexes(bind)):
         op.drop_index("ix_settings_key", table_name="settings")
 
     # Drop the table-level UNIQUE(key) constraint and add the CHECK, each
     # only where the table needs it.
     has_key_uc, uq_name = _key_unique_constraint(bind)
-    add_shape_check = not _has_shape_check(bind)
+    add_shape_check = to_add(present=_has_shape_check(bind))
     if bind.dialect.name == "sqlite":
         if has_key_uc or add_shape_check:
             # init's UNIQUE(key) is unnamed (reflects as name=None); a naming

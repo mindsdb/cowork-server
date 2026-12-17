@@ -1,9 +1,7 @@
 """Schema migration helpers."""
 
 import contextlib
-import importlib
 import logging
-import pkgutil
 import sqlite3
 from pathlib import Path
 from typing import NamedTuple
@@ -25,6 +23,7 @@ from cowork.db.migration_backup import (
     failure_reason,
     remove_leftover_backup,
 )
+from cowork.db.model_built_store import MODEL_BUILT_STORE_ATTRIBUTE
 from cowork.db.session import sqlite_database_file
 from cowork.services.shared_resources import advisory_lock_key
 
@@ -108,15 +107,15 @@ def _stamp_existing_schema(config: Config, connection: sa.Connection) -> None:
         command.stamp(config, INITIAL_REVISION)
 
 
-def _refuse_unstamped_schema(connection: sa.Connection, *, upgrade_unstamped_store: bool) -> None:
+def _refuse_unstamped_schema(connection: sa.Connection, *, upgrade_unstamped_store: bool) -> bool:
     """_refuse_unstamped_store for the tables *connection* lists."""
-    _refuse_unstamped_store(
+    return _refuse_unstamped_store(
         tables=frozenset(sa.inspect(connection).get_table_names()),
         upgrade_unstamped_store=upgrade_unstamped_store,
     )
 
 
-def _refuse_unstamped_store(*, tables: frozenset[str], upgrade_unstamped_store: bool) -> None:
+def _refuse_unstamped_store(*, tables: frozenset[str], upgrade_unstamped_store: bool) -> bool:
     """Raise UnstampedDataStoreError when *tables* hold no ``alembic_version``
     and a table that a revision after the first one makes.
 
@@ -128,18 +127,29 @@ def _refuse_unstamped_store(*, tables: frozenset[str], upgrade_unstamped_store: 
     a pre-Alembic store that holds one is still stamped and upgraded
     (_stamp_existing_schema), and a database that holds only such tables gets
     its schema from the first revision on. *upgrade_unstamped_store* lets
-    the refused store through: it is then stamped at the first revision when
-    it holds the first schema, and upgraded, and each revision adds only what
-    the store lacks.
+    the refused store through, and the answer is then True: the caller marks
+    the run (MODEL_BUILT_STORE_ATTRIBUTE), the store is stamped at the first
+    revision when it holds the first schema, and each revision adds only
+    what the store lacks. The answer is False for every other store.
     """
-    if upgrade_unstamped_store or "alembic_version" in tables:
-        return
+    if "alembic_version" in tables:
+        return False
     other_tables = tables - INITIAL_SCHEMA_TABLES
     if not other_tables:
-        return
+        return False
     later_tables = other_tables & _model_tables()
     if not later_tables:
-        return
+        return False
+    if upgrade_unstamped_store:
+        logger.warning(
+            "Upgrading a database that has tables past the first schema and no migration version",
+            extra={
+                "event": "data_store_unstamped_upgrade",
+                "table_count": len(tables),
+                "later_table_count": len(later_tables),
+            },
+        )
+        return True
     logger.error(
         "The database has tables past the first schema and no migration version",
         extra={
@@ -154,11 +164,48 @@ def _refuse_unstamped_store(*, tables: frozenset[str], upgrade_unstamped_store: 
 
 
 def _model_tables() -> frozenset[str]:
-    """Every table this build's models define, with each model module loaded."""
-    import cowork.models as models
+    """Every table this build's models define.
 
-    for module in pkgutil.iter_modules(models.__path__):
-        importlib.import_module(f"{models.__name__}.{module.name}")
+    A table is in the metadata only once its module is imported, and no one
+    import loads them all, so each model module is named here. The data
+    store refusal tests fail when a module with a table is missing.
+    """
+    import cowork.models.artifact_datasource_approval  # noqa: F401
+    import cowork.models.artifact_identity  # noqa: F401
+    import cowork.models.artifact_location  # noqa: F401
+    import cowork.models.artifact_owner_choice  # noqa: F401
+    import cowork.models.artifact_sort_time  # noqa: F401
+    import cowork.models.channel  # noqa: F401
+    import cowork.models.code_control  # noqa: F401
+    import cowork.models.comparison  # noqa: F401
+    import cowork.models.content_report  # noqa: F401
+    import cowork.models.conversation  # noqa: F401
+    import cowork.models.conversation_folder  # noqa: F401
+    import cowork.models.custom_connector  # noqa: F401
+    import cowork.models.doc_theme  # noqa: F401
+    import cowork.models.file  # noqa: F401
+    import cowork.models.held_artifact_root  # noqa: F401
+    import cowork.models.live_app  # noqa: F401
+    import cowork.models.live_app_preview  # noqa: F401
+    import cowork.models.message  # noqa: F401
+    import cowork.models.message_event  # noqa: F401
+    import cowork.models.notice  # noqa: F401
+    import cowork.models.pin  # noqa: F401
+    import cowork.models.project  # noqa: F401
+    import cowork.models.project_access  # noqa: F401
+    import cowork.models.project_repository  # noqa: F401
+    import cowork.models.published_page  # noqa: F401
+    import cowork.models.push_device  # noqa: F401
+    import cowork.models.queued_agent_repair  # noqa: F401
+    import cowork.models.schedule  # noqa: F401
+    import cowork.models.setting  # noqa: F401
+    import cowork.models.shared_resource  # noqa: F401
+    import cowork.models.skill  # noqa: F401
+    import cowork.models.skill_access  # noqa: F401
+    import cowork.models.skill_user_setting  # noqa: F401
+    import cowork.models.task_object  # noqa: F401
+    import cowork.models.teams_contact  # noqa: F401
+
     return frozenset(SQLModel.metadata.tables)
 
 
@@ -331,7 +378,9 @@ def _upgrade_on(*, config: Config, connection: sa.Connection, upgrade_unstamped_
     """Refuse an unstamped store, then stamp, guard, upgrade and rekey on
     *connection*, in the transaction its caller holds."""
     config.attributes["connection"] = connection
-    _refuse_unstamped_schema(connection, upgrade_unstamped_store=upgrade_unstamped_store)
+    config.attributes[MODEL_BUILT_STORE_ATTRIBUTE] = _refuse_unstamped_schema(
+        connection, upgrade_unstamped_store=upgrade_unstamped_store
+    )
     _stamp_existing_schema(config, connection)
     _assert_db_not_ahead(config, connection)
     command.upgrade(config, "head")
@@ -376,7 +425,9 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path, upgrade_unstamp
         state = _read_sqlite_file_state(connection=connection)
         script = ScriptDirectory.from_config(config)
         _refuse_unknown_heads(script=script, current_heads=state.heads)
-        _refuse_unstamped_store(tables=state.tables, upgrade_unstamped_store=upgrade_unstamped_store)
+        config.attributes[MODEL_BUILT_STORE_ATTRIBUTE] = _refuse_unstamped_store(
+            tables=state.tables, upgrade_unstamped_store=upgrade_unstamped_store
+        )
         target_heads = frozenset(script.get_heads())
         # An unstamped database has no heads, so a pre-Alembic one is pending too.
         pending = state.heads != target_heads

@@ -16,6 +16,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from cowork.db.model_built_store import to_add
+
 
 # revision identifiers, used by Alembic.
 revision: str = "e5b8d3f0a2c7"
@@ -34,12 +36,12 @@ def _indexes(table: str) -> set[str]:
 
 def upgrade() -> None:
     """Upgrade schema."""
-    # Guarded: a database first built from the models already has both.
-    if "external_account_id" not in _columns("channel_installations"):
+    # A database first built from the models already has both (to_add).
+    if to_add(present="external_account_id" in _columns("channel_installations")):
         op.add_column(
             "channel_installations", sa.Column("external_account_id", sa.String(length=255), nullable=True)
         )
-    if "uq_channel_installations_external_account" not in _indexes("channel_installations"):
+    if to_add(present="uq_channel_installations_external_account" in _indexes("channel_installations")):
         op.create_index(
             "uq_channel_installations_external_account",
             "channel_installations",

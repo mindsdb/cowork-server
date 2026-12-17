@@ -346,6 +346,26 @@ def test_the_later_tables_are_read_with_every_model_module_loaded():
     assert INITIAL_SCHEMA_TABLES < set(SQLModel.metadata.tables)
 
 
+#: The revision that the one creating the channel tables follows.
+BEFORE_CHANNELS = "b8a2f4c6d9e1"
+
+def test_a_revision_tolerates_what_is_there_only_in_the_upgrade_a_launch_asked_for(tmp_path):
+    """A stamped store whose schema is not what its revision left still fails
+    on the revision's own statement, with the upgrade setting on or off."""
+    path = tmp_path / "cowork.db"
+    engine = create_engine(_uri(path))
+    _upgrade_to(engine, _uri(path), BEFORE_CHANNELS)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE channel_installations (id VARCHAR PRIMARY KEY)")
+    engine.dispose()
+
+    for upgrade_unstamped_store in (False, True):
+        with pytest.raises(OperationalError, match="channel_installations"):
+            _migrate(path, upgrade_unstamped_store=upgrade_unstamped_store)
+
+    assert _stamp(path) == [BEFORE_CHANNELS]
+
+
 def test_a_refusal_before_any_write_is_one_error_family():
     for error in (DatabaseSchemaAheadError, UnstampedDataStoreError):
         assert issubclass(error, DataStoreRefusedError)
