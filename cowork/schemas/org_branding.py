@@ -13,6 +13,12 @@ src/renderer/lib/customTheme.ts (CustomTheme: the accent and backgrounds are
 #rrggbb hex, ``font`` is 'standard' | 'mono', ``radius`` is clamped to 0..16
 px) and src/renderer/lib/skins.ts (STOCK_SKINS: normal, 8bit, custom). Keep
 these in step with the app and with auth.
+
+The Advanced fields (ENG-5738) name styles of anton's catalog
+(``anton.core.artifacts.styles.catalog``): ``house_style``, the style the
+org's pages start from, and ``allowed_styles``, the only styles its pages
+may use (empty: all). auth checks their shape only; a slug is checked
+against the catalog here when the installed anton has it, else by shape.
 """
 
 from __future__ import annotations
@@ -32,8 +38,39 @@ GREETING_MAX_CHARS = 200
 SIDEBAR_TITLE_MAX_CHARS = 40
 GUIDELINES_MAX_CHARS = 8000
 SIDEBAR_CUSTOM_NEEDS_TITLE = "A custom sidebar title needs sidebar_title: 1 to 40 characters."
+HOUSE_STYLE_NOT_ALLOWED = "The house style must be one of the allowed styles."
+
+STYLE_SLUG_MAX_CHARS = 64
+ALLOWED_STYLES_MAX = 85
+UNKNOWN_STYLE = "is not a style in the catalog"
 
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+STYLE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def style_catalog() -> Any | None:
+    """anton's style catalog module, or None on an anton that predates it.
+    Imported here, not at module load, so this server runs on either."""
+    try:
+        from anton.core.artifacts.styles import catalog
+    except ImportError:
+        return None
+    return catalog
+
+
+def _style_slug(value: object) -> str:
+    """``value`` as a style slug: its shape, and the catalog's own check
+    when the installed anton has one. ValueError otherwise."""
+    if (
+        not isinstance(value, str)
+        or len(value) > STYLE_SLUG_MAX_CHARS
+        or not STYLE_SLUG_RE.fullmatch(value)
+    ):
+        raise ValueError("must be a style slug: lowercase letters, digits and dashes")
+    catalog = style_catalog()
+    if catalog is not None and not catalog.is_slug(value):
+        raise ValueError(f"{value!r} {UNKNOWN_STYLE}")
+    return value
 
 
 class OrgAppearanceView(CamelResponse):
@@ -57,6 +94,10 @@ class OrgAppearanceView(CamelResponse):
     sidebar_title_mode: str = "company"
     members_can_choose: bool = True
     guidelines: str | None = None
+    # Advanced (ENG-5738): a catalog style slug, and the only styles pages
+    # may use ([]: all).
+    house_style: str | None = None
+    allowed_styles: list[str] = Field(default_factory=list)
 
 
 class OrgBrandingView(CamelResponse):
@@ -96,6 +137,8 @@ APPEARANCE_FIELDS: tuple[str, ...] = (
     "sidebar_title",
     "members_can_choose",
     "guidelines",
+    "house_style",
+    "allowed_styles",
 )
 
 
@@ -126,6 +169,10 @@ class OrgAppearanceUpdate(CamelRequest):
     sidebar_title: str | None = Field(default=None, max_length=SIDEBAR_TITLE_MAX_CHARS)
     members_can_choose: bool | None = Field(default=None, strict=True)
     guidelines: str | None = Field(default=None, max_length=GUIDELINES_MAX_CHARS)
+    # Advanced: null (or blank) clears the house style; [] (or null) allows
+    # every style.
+    house_style: str | None = None
+    allowed_styles: list[str] | None = None
 
     @field_validator("accent", "background", "background_light", "background_dark", mode="before")
     @classmethod
@@ -143,10 +190,32 @@ class OrgAppearanceUpdate(CamelRequest):
     def _text(cls, value: object) -> object:
         return _blank_to_none(value)
 
+    @field_validator("house_style", mode="before")
+    @classmethod
+    def _house_style(cls, value: object) -> object:
+        value = _blank_to_none(value)
+        return None if value is None else _style_slug(value)
+
+    @field_validator("allowed_styles", mode="before")
+    @classmethod
+    def _allowed_styles(cls, value: object) -> object:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("must be a list of style slugs")
+        if len(value) > ALLOWED_STYLES_MAX:
+            raise ValueError(f"at most {ALLOWED_STYLES_MAX} styles")
+        slugs = [_style_slug(item) for item in value]
+        if len(set(slugs)) != len(slugs):
+            raise ValueError("lists a style twice")
+        return slugs
+
     @model_validator(mode="after")
     def _custom_needs_a_title(self) -> OrgAppearanceUpdate:
         if self.sidebar_title_mode == "custom" and not self.sidebar_title:
             raise ValueError(SIDEBAR_CUSTOM_NEEDS_TITLE)
+        if self.house_style and self.allowed_styles and self.house_style not in self.allowed_styles:
+            raise ValueError(HOUSE_STYLE_NOT_ALLOWED)
         return self
 
     def auth_changes(self) -> dict[str, Any]:

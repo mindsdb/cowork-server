@@ -31,9 +31,12 @@ skill links the images at their fixed public URLs, auth's URLs without
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import logging
 import os
 import re
+import time
 import uuid
 import tempfile
 from dataclasses import dataclass, replace
@@ -47,6 +50,7 @@ from anton.core.tools.skill_format import SKILL_FILE
 from cowork.common.settings.app_settings import default_minds_auth_host
 from cowork.db.scoped import ScopedSession, TenantScope
 from cowork.models.skill import META_CREATED_AT, META_DISPLAY_NAME, Skill
+from cowork.schemas.org_branding import ALLOWED_STYLES_MAX, STYLE_SLUG_MAX_CHARS, STYLE_SLUG_RE
 from cowork.services.mindshub_client import (
     MINDSHUB_TTL_OK_S,
     CallerCacheKey,
@@ -118,6 +122,10 @@ class BrandLook:
     sidebar_title: str | None = None
     members_can_choose: bool = True
     guidelines: str | None = None
+    # Advanced (ENG-5738): a style slug of anton's catalog, and the only
+    # styles the org's pages may use (empty: all).
+    house_style: str | None = None
+    allowed_styles: tuple[str, ...] = ()
 
 
 STOCK_LOOK = BrandLook()
@@ -229,6 +237,24 @@ def _text(value: Any) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
 
+def _style_slug(value: Any) -> str | None:
+    """``value`` when it has a style slug's shape (cowork.schemas.org_branding),
+    else None. auth checks the shape too; this only keeps a malformed answer
+    out of the view and the turn."""
+    if isinstance(value, str) and len(value) <= STYLE_SLUG_MAX_CHARS and STYLE_SLUG_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _style_slugs(value: Any) -> tuple[str, ...]:
+    """auth's ``allowed_styles``: the well-shaped slugs, each once, in order,
+    at most ALLOWED_STYLES_MAX."""
+    if not isinstance(value, list):
+        return ()
+    slugs = [slug for slug in map(_style_slug, value) if slug is not None]
+    return tuple(dict.fromkeys(slugs))[:ALLOWED_STYLES_MAX]
+
+
 def _look(payload: Any) -> BrandLook:
     if not isinstance(payload, dict):
         return STOCK_LOOK
@@ -248,6 +274,8 @@ def _look(payload: Any) -> BrandLook:
         sidebar_title=_text(payload.get("sidebar_title")),
         members_can_choose=members if isinstance(members, bool) else True,
         guidelines=_text(payload.get("guidelines")),
+        house_style=_style_slug(payload.get("house_style")),
+        allowed_styles=_style_slugs(payload.get("allowed_styles")),
     )
 
 
@@ -373,7 +401,7 @@ _AUTH_FIELD_NAMES = frozenset(
     {
         "accent", "background_light", "background_dark", "font", "radius", "skin", "default_theme",
         "greeting", "sidebar_title_mode", "sidebar_title", "members_can_choose", "guidelines",
-        "non_field_errors",
+        "house_style", "allowed_styles", "non_field_errors",
     }
 )
 
@@ -475,7 +503,6 @@ def _cut(text: str, limit: int) -> str:
 def render_brand_skill(images: AuthBranding) -> tuple[str, str, str | None]:
     """The skill's description, SKILL.md body and, when the admin's
     guidelines don't fit in the body, the full guidelines for GUIDELINES_FILE."""
-    org = images.org_name or "the organization"
     # "Acme's", or "the organization's" with no name; capitalized as a heading.
     owner = f"{images.org_name}'s" if images.org_name else "the organization's"
     owner_title = owner[0].upper() + owner[1:]
@@ -521,8 +548,11 @@ def render_brand_skill(images: AuthBranding) -> tuple[str, str, str | None]:
             lines.append(f"- Square icon: {icon}")
         lines += [
             "",
-            "These are stable public image URLs: link them as they are, e.g. "
-            f'`<img src="{logo or logo_dark or icon}" alt="{org} logo" style="height:32px">`. '
+            "HTML pages, apps, dashboards and decks built as artifacts get the logo from the org's "
+            "brand already embedded, and place it themselves: never put these URLs in a page "
+            "(`<img src>`, CSS or a favicon link), whose preview blocks outside images. To put the "
+            "logo in a file you make yourself (a document, a slide file, an image), download it "
+            "from these stable public URLs and embed the image.",
             "Never redraw, recolor, stretch, crop or re-type the logo, and never invent one. "
             "Keep clear space around it at least half its height.",
         ]
@@ -586,7 +616,6 @@ def render_brand_skill(images: AuthBranding) -> tuple[str, str, str | None]:
         "- Decks and documents: logo on the cover or title slide and small in the header or "
         "footer; accent for headings' rules, callouts and highlights.",
         "- HTML pages and apps: logo in the header, "
-        + (f'`<link rel="icon" href="{icon}">` as the favicon, ' if icon else "")
         + "brand values as CSS variables"
         + (f" (`--brand-accent: {accent};`)" if accent else "")
         + ".",
@@ -872,3 +901,124 @@ def sync_brand_skill(
                 raise
             changed = True
     return BrandSkillSync(present=True, changed=changed)
+
+
+# ── the turn's brand ─────────────────────────────────────────────────────────
+#
+# The org's look as anton takes it on a turn (ENG-5738): the cloud turn
+# request's ``brand`` and the desktop's ``ChatSessionConfig.brand``, the same
+# shape. anton hands it to the artifact builders, which never see the Brand
+# guidelines skill. The logo travels as a ``data:`` URI: the preview loads no
+# outside image.
+
+# The data: URI's own length cap, and the image types anton takes.
+BRAND_LOGO_MAX_CHARS = 200 * 1024
+BRAND_LOGO_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/svg+xml"})
+BRAND_GUIDELINES_MAX_CHARS = 2000
+# How long a turn waits for the logo, and how long an answer is kept: auth's
+# logo URL carries ``?v=<hash>``, so a kept logo is never a stale one.
+BRAND_LOGO_FETCH_S = 3.0
+BRAND_LOGO_TTL_S = 3600.0
+BRAND_LOGO_FAILED_TTL_S = 60.0
+_BRAND_LOGO_CACHE_ENTRIES = 256
+
+_logo_cache: dict[str, tuple[float, str | None]] = {}
+
+
+async def _fetch_logo(url: str) -> str | None:
+    from cowork.services.image_proxy import ImageProxyError, fetch_image
+
+    try:
+        image = await asyncio.wait_for(fetch_image(url), BRAND_LOGO_FETCH_S)
+    except (ImageProxyError, TimeoutError) as exc:
+        logger.info(
+            "Left the org's logo out of the turn's brand: %s", exc,
+            extra={"event": "org_brand_logo_skipped"},
+        )
+        return None
+    if image.media_type not in BRAND_LOGO_TYPES:
+        logger.info(
+            "Left the org's logo out of the turn's brand: %s isn't a type pages take", image.media_type,
+            extra={"event": "org_brand_logo_skipped"},
+        )
+        return None
+    uri = f"data:{image.media_type};base64,{base64.b64encode(image.body).decode('ascii')}"
+    if len(uri) > BRAND_LOGO_MAX_CHARS:
+        logger.info(
+            "Left the org's logo out of the turn's brand: it is over %d characters as data:", BRAND_LOGO_MAX_CHARS,
+            extra={"event": "org_brand_logo_skipped"},
+        )
+        return None
+    return uri
+
+
+async def brand_logo_data_uri(url: str | None) -> str | None:
+    """The image at auth's logo ``url`` as a ``data:`` URI, or None: no URL,
+    a fetch that fails or runs past BRAND_LOGO_FETCH_S, a type pages don't
+    take (BRAND_LOGO_TYPES), or a URI over BRAND_LOGO_MAX_CHARS. Fetched
+    through the image proxy's pinned GET (cowork.services.image_proxy) and
+    kept per URL, a failure briefly, so a turn rarely waits for it. Never
+    raises."""
+    if not url:
+        return None
+    now = time.monotonic()
+    kept = _logo_cache.get(url)
+    if kept is not None:
+        stamp, uri = kept
+        if now - stamp <= (BRAND_LOGO_TTL_S if uri is not None else BRAND_LOGO_FAILED_TTL_S):
+            return uri
+    try:
+        uri = await _fetch_logo(url)
+    except Exception:
+        logger.warning("Could not fetch the org's logo for the turn", exc_info=True)
+        uri = None
+    _logo_cache.pop(url, None)
+    _logo_cache[url] = (time.monotonic(), uri)
+    while len(_logo_cache) > _BRAND_LOGO_CACHE_ENTRIES:
+        _logo_cache.pop(next(iter(_logo_cache)))
+    return uri
+
+
+def _clip(text: str, limit: int) -> str:
+    """``text`` within ``limit`` chars: cut at a line boundary when there is
+    one (_cut), else at ``limit``."""
+    return _cut(text, limit)[:limit]
+
+
+async def turn_brand(branding: AuthBranding) -> dict[str, Any] | None:
+    """The org's brand for a turn (the module's turn section), or None when
+    the org has none: no org, auth not known, or nothing a page can use. Only
+    the keys the org set are present; the logo is left out when it can't be
+    fetched, never failing the turn."""
+    if not branding.known:
+        return None
+    look = branding.look
+    if not (has_brand_content(branding) or look.house_style or look.allowed_styles):
+        return None
+    logo = await brand_logo_data_uri(branding.logo_url or branding.logo_dark_url)
+    brand: dict[str, Any] = {
+        "name": branding.org_name,
+        "accent": look.accent,
+        "background_light": look.background_light,
+        "background_dark": look.background_dark,
+        "font": look.font,
+        "radius": look.radius,
+        "logo_data_uri": logo,
+        "guidelines": _clip(look.guidelines, BRAND_GUIDELINES_MAX_CHARS) if look.guidelines else None,
+        "house_style": look.house_style,
+        "allowed_styles": list(look.allowed_styles) or None,
+    }
+    return {key: value for key, value in brand.items() if value is not None}
+
+
+async def fetch_turn_brand(*, bearer_token: str, org_id: str, user_id: str) -> dict[str, Any] | None:
+    """The caller's org brand for a turn: auth's branding read with their
+    credential (fetch_auth_branding, cached per caller; a stale answer
+    serves during an outage) made into turn_brand's dict. None without a
+    credential, an org or branding. Never raises: a turn never fails for it."""
+    try:
+        branding = await fetch_auth_branding(bearer_token=bearer_token, org_id=org_id, user_id=user_id)
+        return await turn_brand(branding)
+    except Exception:
+        logger.warning("Could not read the org's brand for the turn", exc_info=True)
+        return None

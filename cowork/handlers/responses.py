@@ -192,6 +192,7 @@ from cowork.services import model_list_refresh
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.memory_compaction import start_compaction
+from cowork.services.org_branding import fetch_turn_brand
 from cowork.services.projects import ProjectNotFoundError, ProjectService, is_comparison_sandbox
 from cowork.services.queued_repairs import QueuedRepairs
 from cowork.services.settings import SettingService
@@ -1476,6 +1477,7 @@ class ResponsesHandler:
                     schedule_id=self.schedule_id,
                     docs=_client_shows_docs(request),
                     zdr=self.turn_zdr,
+                    brand=await self._turn_brand(),
                 )
                 return await self._collect(stream, start.conversation_id, request.model, original_content)
 
@@ -1982,6 +1984,29 @@ class ResponsesHandler:
         if settings.resolved_router_provider is not Provider.MINDS_CLOUD:
             return True
         return not await self.zdr_on(turn_llm, settings)
+
+    async def _turn_brand(self) -> dict | None:
+        """The org's brand for this turn's artifact builders (ENG-5738,
+        cowork.services.org_branding.fetch_turn_brand), read as the caller:
+        in hosted org mode with the Authorization the gateway validated, on
+        the desktop with the MindsHub credential the app handed over. None
+        without one (a scheduled run in org mode, a signed-out desktop), on a
+        self-hosted server, which asks MindsHub nothing, and whenever it
+        can't be read: the turn runs without a brand, never fails for it."""
+        scope = getattr(self, "scope", None)
+        if scope is None or get_app_settings().deployment_kind == "self-hosted":
+            return None
+        if scope.org_mode:
+            bearer = (getattr(self, "mindshub_bearer", "") or "") if scope.org_id else ""
+        else:
+            from cowork.common.settings import runtime_credential
+
+            bearer = runtime_credential.get_minds_credential() or ""
+        if not bearer:
+            return None
+        return await fetch_turn_brand(
+            bearer_token=bearer, org_id=scope.org_id or "", user_id=scope.user_id or "",
+        )
 
     async def _zdr_state_quietly(self, turn_llm: dict | None) -> ZdrState | None:
         """``zdr_state`` for a path that must not fail the turn: None when it can't be asked
@@ -3990,6 +4015,8 @@ class ResponsesHandler:
                 connector_drafts=True,
                 # Rides the queued job, so the pod's anton gets it (ENG-4149).
                 ui_locale=self.ui_locale,
+                # The org's brand for the pod's artifact builders (ENG-5738).
+                brand=await self._turn_brand(),
             ):
                 if kind == "progress" and data.get("phase") == WORKER_ALIVE_PHASE:
                     # The controller relays on a timer, busy or not. Shown
@@ -4553,6 +4580,8 @@ class ResponsesHandler:
                 docs=docs,
                 # Read at the turn's start with the caller's bearer, as the remote producer gets it.
                 zdr=lifecycle.zdr if lifecycle is not None else None,
+                # The org's brand for anton's artifact builders (ENG-5738).
+                brand=await self._turn_brand(),
             )
             event_count = 0
             completed_frame: str | None = None
