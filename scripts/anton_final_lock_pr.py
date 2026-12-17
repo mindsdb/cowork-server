@@ -5,9 +5,19 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import anton_final_lock as selection  # noqa: E402
+
+
+# The release PR's check, in the PR pipeline. A required status check on main names the job.
+CHECK_WORKFLOW = "dev-build-deploy.yml"
+CHECK_JOB = "final-release-lock"
+CHECK_STEP = "Require anton's newest final on the release PR"
+# How long to wait for the release PR's run to finish before it can be rerun.
+RUN_WAIT_ATTEMPTS = 40
+RUN_WAIT_SECONDS = 60.0
 
 
 class StagingMoved(RuntimeError):
@@ -59,13 +69,14 @@ def main() -> None:
                          "--head", branch, "--state", "open", "--json", "number"))
     number = str(prs[0]["number"]) if prs else ""
     if not version:
-        # Nothing to propose: staging locks a final already, or it moved to a
-        # newer candidate than any final. Either way an open proposal is stale.
+        # Nothing to propose: staging locks the final it should, or a candidate
+        # newer than any final. Either way an open proposal is stale.
         if number:
-            reason = ("staging already locks a final" if os.environ.get("LOCKED_FINAL") == "true"
-                      else f"staging now locks `{locked}`, newer than any final anton")
+            reason = (f"staging locks final `{locked}`, which nothing replaces now"
+                      if os.environ.get("LOCKED_FINAL") == "true"
+                      else f"staging now locks `{locked}`, which no final replaces")
             run("gh", "pr", "close", number, "--repo", repo, "--comment",
-                f"Closing: {reason}. The bot reopens a proposal when a newer final is published.")
+                f"Closing: {reason}. The bot proposes again when a final should replace it.")
         return
 
     title = f"fix(deps): lock anton-agent's final {version} instead of {locked} (ENG-4355)"
@@ -103,16 +114,19 @@ def main() -> None:
         run("git", "push", f"--force-with-lease=refs/heads/{branch}:{previous}",
             "origin", f"HEAD:refs/heads/{branch}")
     body = (
-        f"Staging locks `{locked}`. This proposes final `{version}` for ENG-4355, raises "
+        f"Staging locks `{locked}`. This proposes final `{version}` for ENG-4355, sets "
         "a release-candidate `anton-agent` floor in `pyproject.toml` to it, and removes "
         "anton-agent's production pre-release allowance.\n\n"
         "Before merging, check that the final contains the anton changes staging needs, "
-        "and let CI finish. Merge it before the staging → main release PR, which stays red "
-        "until staging locks a final. anton's final usually lands during the release freeze, "
-        "when only the Infrastructure team can merge into staging.\n\n"
+        "and let CI finish. The staging → main release PR's `final-release-lock` check stays "
+        "red until staging locks anton's newest final, so merge this first. anton's final "
+        "usually lands during the release freeze, when only the Infrastructure team can merge "
+        "into staging.\n\n"
         "The bot refreshes this branch when staging or the proposed lock changes, and closes "
         "it once there is nothing to propose. If this final is wrong for staging, close this PR "
-        "without merging: the bot won't propose this final again for the same candidate."
+        f"without merging: the bot won't propose this final again over `{locked}`. The release "
+        "PR then stays red until staging locks anton's newest final by hand, or an allowance "
+        "ships a candidate that no final has followed."
     )
     # A body file avoids shell interpolation and preserves literal Markdown.
     body_path = Path(os.environ["RUNNER_TEMP"]) / "anton-final-lock-pr.md"
@@ -130,10 +144,7 @@ def refresh_staging() -> None:
     run("git", "reset", "--hard", "FETCH_HEAD")
     locked = selection.locked_version(selection.CONTRACT.read_text())
     final = selection.is_final(locked)
-    version = None
-    if not final:
-        announced = selection.announced_final(os.environ.get("ANNOUNCED_VERSION", ""))
-        version = selection.replacement(locked, selection.releases_listing(announced))
+    version = selection.select(locked, frozen=selection.is_frozen())
     # Replace every old decision, including clearing a previously selected final.
     os.environ.update(LOCKED=locked, VERSION=version or "", LOCKED_FINAL=str(final).lower())
     if version:
@@ -153,12 +164,102 @@ def retry_staging(*, attempts: int = 3) -> None:
             refresh_staging()
 
 
+def release_file(repo: str, sha: str, path: str) -> str:
+    return run("gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{repo}/contents/{path}?ref={sha}")
+
+
+def release_should_pass(repo: str, sha: str) -> bool:
+    """What `final-release-lock` would conclude now on the release PR's head."""
+    locked = selection.locked_version(release_file(repo, sha, "cowork/release-requirements.txt"))
+    allowed = selection.allowed_prereleases(release_file(repo, sha, "pyproject.toml")).get(selection.PACKAGE)
+    return selection.release_verdict(locked, selection.fetch_releases(), allowed)[0]
+
+
+def latest_check(repo: str, sha: str) -> tuple[dict, dict] | None:
+    """The newest dev-build-deploy run on `sha` whose `final-release-lock` ran, and that job."""
+    runs = json.loads(run("gh", "api", f"repos/{repo}/actions/workflows/{CHECK_WORKFLOW}/runs"
+                          f"?head_sha={sha}&event=pull_request&per_page=20", "--jq", "[.workflow_runs[] | {id, status}]"))
+    for workflow_run in runs:
+        # A rerun job gets the highest id, past the default page of 30.
+        jobs = json.loads(run("gh", "api", f"repos/{repo}/actions/runs/{workflow_run['id']}/jobs?filter=latest&per_page=100",
+                              "--jq", f'[.jobs[] | select(.name == "{CHECK_JOB}") | {{id, status, conclusion, steps}}]'))
+        job = next((job for job in jobs if job["conclusion"] not in ("skipped", "cancelled")), None)
+        if job is not None:
+            return workflow_run, job
+    return None
+
+
+def newest_final_passed(job: dict) -> bool:
+    """Whether the job's newest-final step passed. The pre-release step can fail on its own,
+    and a rerun can't change that, so only this step's result is compared."""
+    step = next((step for step in job.get("steps") or [] if step["name"] == CHECK_STEP), None)
+    return (step or job)["conclusion"] == "success"
+
+
+def release_pr(repo: str) -> tuple[int, str] | None:
+    prs = json.loads(run("gh", "pr", "list", "--repo", repo, "--base", "main", "--head", "staging",
+                         "--state", "open", "--json", "number,headRefOid,isCrossRepository"))
+    own = [item for item in prs if not item.get("isCrossRepository")]
+    return (own[0]["number"], own[0]["headRefOid"]) if own else None
+
+
+def rerun_release_check(repo: str, *, sleep=time.sleep, attempts: int = RUN_WAIT_ATTEMPTS,
+                        interval: float = RUN_WAIT_SECONDS) -> None:
+    """Rerun `final-release-lock` on the open release PR when its result is out of date.
+
+    The check reads PyPI, so a rerun turns it red once anton publishes a newer
+    final, with no push to staging. It reruns only when its last result differs
+    from what it would conclude now: GitHub caps a run at 50 reruns. GitHub
+    can't rerun a job while its run is in progress, so this waits for the run.
+    A needed rerun that GitHub refuses fails, rather than leave a stale green.
+    """
+    found = release_pr(repo)
+    if found is None:
+        print("No open release PR; nothing to rerun", file=sys.stderr)
+        return
+    number, sha = found
+    for attempt in range(attempts):
+        if attempt and release_pr(repo) != (number, sha):
+            # A new head runs its own check, which reads PyPI. Rerunning the old
+            # one would share its concurrency group and could cancel it.
+            print(f"#{number}'s head moved; its new run checks PyPI", file=sys.stderr)
+            return
+        check = latest_check(repo, sha)
+        if check is None:
+            print(f"#{number} has no {CHECK_JOB} run yet; its first run reads PyPI", file=sys.stderr)
+            return
+        workflow_run, job = check
+        if workflow_run["status"] == "completed":
+            break
+        if attempt + 1 == attempts:
+            # Its own check read PyPI when it ran; the six-hourly run retries.
+            print(f"::warning::#{number}'s run {workflow_run['id']} is still in progress; "
+                  "the next run retries", file=sys.stderr)
+            return
+        print(f"#{number}'s run {workflow_run['id']} is in progress; waiting {interval:.0f}s", file=sys.stderr)
+        sleep(interval)
+    passed = newest_final_passed(job)
+    if release_should_pass(repo, sha) == passed:
+        print(f"#{number}'s {CHECK_JOB} is current ({'passed' if passed else 'failed'})", file=sys.stderr)
+        return
+    if release_pr(repo) != (number, sha):
+        print(f"#{number}'s head moved; its new run checks PyPI", file=sys.stderr)
+        return
+    run("gh", "api", "--method", "POST", f"repos/{repo}/actions/jobs/{job['id']}/rerun")
+    print(f"Reran {CHECK_JOB} on #{number}: it {'passed' if passed else 'failed'} and is out of date",
+          file=sys.stderr)
+
+
 if __name__ == "__main__":
     # This opt-in resets generated files. The workflow uses a disposable checkout;
     # direct/manual calls retain the non-destructive, single-attempt behavior.
     if sys.argv[1:] == ["--retry-staging"]:
         retry_staging()
+    elif sys.argv[1:] == ["--rerun-release-check"]:
+        rerun_release_check(os.environ["REPO"])
     elif sys.argv[1:2] == ["--relock"] and len(sys.argv) == 3:
         relock(sys.argv[2])
-    else:
+    elif not sys.argv[1:]:
         main()
+    else:
+        raise SystemExit(f"Unknown arguments: {sys.argv[1:]}")

@@ -80,6 +80,7 @@ from cowork.services.artifact_export import (
     ExportSource,
     export_primary_file,
     export_slot,
+    metadata_is_deck,
     org_export_refused,
     primary_export_source,
 )
@@ -611,6 +612,7 @@ async def _sync_live_artifact(
         PageNotPublishable,
         PublishOwnedByOtherUser,
         PublishTooLarge,
+        PublishUrlMissing,
         ShareOrgRequired,
         WebsiteRefused,
         desktop_publish_credential,
@@ -690,6 +692,10 @@ async def _sync_live_artifact(
     except PublishTooLarge:
         # Repeats on every save until the artifact shrinks, so no traceback.
         logger.warning("Could not synchronize live artifact %s: it is too large to publish", folder)
+        return False
+    except PublishUrlMissing:
+        # A self-hosted server with no publisher: repeats on every save until one is set, so no traceback.
+        logger.warning("Could not synchronize live artifact %s: no publish URL is set", folder)
         return False
     except PageNotPublishable:
         # Repeats on every save until the file changes, so no traceback.
@@ -774,6 +780,10 @@ async def _current_capabilities(
     # The export route needs `artifact.manage` too, so it offers nothing here.
     if not can_edit and "exportFormats" in capabilities:
         current["exportFormats"] = []
+    # A deck's PowerPoint and Google Slides run a turn in its task; printing
+    # to PDF needs nothing beyond the preview.
+    if not can_address and "deckExports" in capabilities:
+        current["deckExports"] = [f for f in capabilities["deckExports"] if f == "pdf"]
     return current
 
 
@@ -815,7 +825,7 @@ def _workspace_state(
     export_source = (
         primary_export_source(folder=folder, metadata=metadata)
         if with_export
-        else ExportSource(source_name="", is_backend=False)
+        else ExportSource(source_name="", is_backend=False, is_deck=metadata_is_deck(metadata))
     )
     return _WorkspaceState(result, repair, export_source)
 

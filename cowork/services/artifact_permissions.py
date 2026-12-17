@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import HTTPException, status
 
 from cowork.principal import Principal, can_manage_org
-from cowork.services.artifact_export import ExportSource, offered_export_formats
+from cowork.services.artifact_export import ExportSource, deck_export_formats, offered_export_formats
 from cowork.services.artifact_metadata import is_widget
 from cowork.services.product_permissions import has_product_permission
 
@@ -100,6 +100,7 @@ def with_export_formats(scope, capabilities: dict, export_source: ExportSource) 
             can_edit=capabilities["canEdit"],
             org_mode=bool(scope and scope.org_mode),
         ),
+        "deckExports": deck_export_formats(source=export_source, can_edit=capabilities["canEdit"]),
     }
 
 

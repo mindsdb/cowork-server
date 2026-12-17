@@ -296,64 +296,18 @@ def test_schema_migrations_rejects_database_from_newer_build(tmp_path, monkeypat
 
 
 def test_schema_migrations_upgrade_pre_alembic_database(tmp_path, monkeypatch):
+    """A pre-Alembic database holds the first revision's tables and no stamp.
+    One with later tables too is refused (tests/test_data_store_refusal.py)."""
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
     get_app_settings.cache_clear()
 
     db_path = tmp_path / "legacy.db"
     uri = _sqlite_uri(db_path)
     engine = create_engine(uri)
-    SQLModel.metadata.create_all(engine)
-
+    _upgrade_to(engine, uri, INITIAL_REVISION)
     with engine.begin() as connection:
-        connection.execute(text("ALTER TABLE messages DROP COLUMN harness"))
-        # A real pre-Alembic database predates the channel tables too; drop them
-        # so the upgrade path recreates them via the channels migration.
-        for table in (
-            "task_objects",
-            "channel_events",
-            "channel_sessions",
-            "channel_bindings",
-            "channel_installations",
-        ):
-            connection.execute(text(f"DROP TABLE IF EXISTS {table}"))
-        # It also predates the tenancy columns (a3f9c2e8b1d4); drop them (and
-        # their indexes — SQLite can't drop an indexed column) so that
-        # migration recreates them. uq_pins_item_user (d2e8f1a4c7b9) rides on
-        # pins.user_id and must go for the same reason.
-        for index in (
-            "ix_projects_org_id",
-            "ix_conversations_org_id",
-            # Rides on conversations.created_by (dce94d4bafc0).
-            "ix_conversations_org_id_created_by",
-            "ix_files_org_id",
-            "ix_schedules_org_id",
-            "ix_pins_user_id_org_id",
-            "uq_pins_item_user",
-            # The settings scope-split partial indexes (c8e1a4f7b2d9) filter on
-            # settings.scope, so they must go before that column is dropped too.
-            "uq_settings_key_global",
-            "uq_settings_key_org",
-            "uq_settings_key_user",
-        ):
-            connection.execute(text(f"DROP INDEX IF EXISTS {index}"))
-        # The settings row-shape CHECK (c8e1a4f7b2d9) references scope/org_id/
-        # user_id, so SQLite won't let those columns drop while it exists.
-        # Rebuild the table without it (batch) before the DROP COLUMN loop.
-        from alembic.migration import MigrationContext
-        from alembic.operations import Operations
-        _ops = Operations(MigrationContext.configure(connection))
-        with _ops.batch_alter_table("settings") as _batch:
-            _batch.drop_constraint("ck_settings_scope_shape", type_="check")
-        for table, column in (
-            ("projects", "org_id"), ("projects", "created_by"),
-            ("conversations", "org_id"), ("conversations", "created_by"),
-            ("messages", "created_by"),
-            ("files", "org_id"), ("files", "created_by"),
-            ("schedules", "org_id"), ("schedules", "created_by"),
-            ("pins", "user_id"), ("pins", "org_id"),
-            ("settings", "scope"), ("settings", "user_id"), ("settings", "org_id"),
-        ):
-            connection.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+        connection.execute(text("DROP TABLE alembic_version"))
+    assert "harness" not in _message_columns(db_path)
 
     run_schema_migrations(engine, uri)
 
@@ -1828,3 +1782,45 @@ def test_artifact_datasource_approvals_upgrade_and_downgrade(tmp_path, monkeypat
     assert not _has_table(db_path, "artifact_datasource_approvals")
     _upgrade_to(engine, uri, "head")
     assert _has_table(db_path, "artifact_datasource_approvals")
+
+
+def test_doc_theme_upgrade_and_downgrade(tmp_path, monkeypatch):
+    """A person's saved doc themes: one name per person whatever its case
+    (name_key), within an org and, for rows with no org (the desktop, and
+    settings left shared), through the partial index."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "doc-theme.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    assert _has_table(db_path, "doc_theme")
+    columns = {column["name"]: column for column in inspect(engine).get_columns("doc_theme")}
+    # SQLite holds sa.Uuid as CHAR(32), the 32 hex digits.
+    assert (str(columns["org_id"]["type"]), str(columns["user_id"]["type"])) == ("CHAR(32)", "CHAR(32)")
+    assert (columns["org_id"]["nullable"], columns["user_id"]["nullable"]) == (True, False)
+    theme = text(
+        "INSERT INTO doc_theme (id, org_id, user_id, name, name_key, font, text, background, page_width, tabs) "
+        "VALUES (:id, :org, :user, :name, :key, 'inter', '#e6e6e6', '#1e1f22', 760, 'left')"
+    )
+    with engine.begin() as connection:
+        connection.execute(theme, {"id": "a" * 32, "org": _ORG, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "b" * 32, "org": None, "user": _LOCAL_PERSON, "name": "Ocean", "key": "ocean"})
+        # Another org's row, the same person's no-org row and another person's row are distinct.
+        connection.execute(theme, {"id": "c" * 32, "org": _OTHER_ORG, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "d" * 32, "org": None, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "e" * 32, "org": _ORG, "user": _LOCAL_PERSON, "name": "Ocean", "key": "ocean"})
+        for duplicate in (
+            {"id": "1" * 32, "org": _ORG, "user": _ALICE, "name": "OCEAN", "key": "ocean"},
+            {"id": "2" * 32, "org": None, "user": _LOCAL_PERSON, "name": "ocean", "key": "ocean"},
+        ):
+            with pytest.raises(IntegrityError):
+                with connection.begin_nested():
+                    connection.execute(theme, duplicate)
+
+    down = ScriptDirectory.from_config(_alembic_config(uri)).get_revision("b4e7d1a9c3f2").down_revision
+    _downgrade_to(engine, uri, down)
+    assert not _has_table(db_path, "doc_theme")
+    _upgrade_to(engine, uri, "head")
+    assert _has_table(db_path, "doc_theme")

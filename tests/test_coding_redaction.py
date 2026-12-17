@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from cowork.coding.redaction import redact_text
 
 
@@ -30,3 +32,19 @@ def test_credentials_named_like_token_counts_are_still_redacted() -> None:
 
     assert sanitize(payload) == {"accessTokens": "[redacted]", "refresh_tokens": "[redacted]",
                                  "token": "[redacted]", "apiKeyTokens": "[redacted]"}
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    ("https://user:p4ss@host/path", "https://user:[redacted]@host/path"),
+    ("postgres://app:p4ss@db:5432/x", "postgres://app:[redacted]@db:5432/x"),
+    ("redis://:p4ss@localhost:6379/0", "redis://:[redacted]@localhost:6379/0"),
+    ("https://__token__:p4ss@pypi.example.test/simple", "https://__token__:[redacted]@pypi.example.test/simple"),
+    ("(postgresql://app:p4ss@db/app)", "(postgresql://app:[redacted]@db/app)"),
+    # The host follows the last @ before it, as a URL parser reads the URL.
+    ("postgres://app:p@ss@db/x", "postgres://app:[redacted]@db/x"),
+    # A backslash counts as a slash, and JSON text may escape a slash.
+    ("https:\\\\u:p4ss@host/x", "https:\\\\u:[redacted]@host/x"),
+    ('{"url": "https:\\/\\/u:p4ss@host\\/x"}', '{"url": "https:\\/\\/u:[redacted]@host\\/x"}'),
+])
+def test_a_urls_password_is_redacted_and_its_scheme_user_and_host_are_kept(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted

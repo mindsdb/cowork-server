@@ -106,6 +106,41 @@ def test_inference_body_preserves_non_json_and_unrelated_payloads() -> None:
     assert _inference_body(b'{"model":"fable"}') == b'{"model":"fable"}'
 
 
+@pytest.mark.parametrize(
+    ("model", "task_model", "sent"),
+    [
+        ("codex-auto-review", "fable", "fable"),
+        ("codex-auto-review", None, "codex-auto-review"),
+        ("opus", "fable", "opus"),
+    ],
+)
+def test_inference_body_reviews_approvals_on_the_tasks_model(model, task_model, sent) -> None:
+    body = json.dumps({"model": model, "input": "hi"}).encode()
+
+    assert json.loads(_inference_body(body, task_model)) == {"model": sent, "input": "hi"}
+
+
+@pytest.mark.asyncio
+async def test_proxy_takes_the_reviewers_model_from_a_header_it_does_not_forward(monkeypatch) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        inference_proxy_module.httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    request = _request([(b"x-cowork-task-model", b"fable")], b'{"model":"codex-auto-review"}')
+
+    await proxy_inference(request, "responses", EngineCredentials(minds_url="https://api.example", minds_api_key="mdb_key"))
+
+    assert json.loads(seen[0].content) == {"model": "fable"}
+    assert "x-cowork-task-model" not in seen[0].headers
+
+
 @pytest.mark.asyncio
 async def test_inference_body_reader_accepts_a_bounded_payload() -> None:
     body = b'{"model":"fable"}'
