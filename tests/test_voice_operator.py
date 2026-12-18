@@ -1586,3 +1586,59 @@ async def test_without_computer_control_no_other_window_or_display_is_read(infer
     assert "<computer_screen>" not in prompt
     for text in ("Slack", "general", "Display", "Safari", "Q3 report", "Finance"):
         assert text not in prompt.split("<screen>", 1)[0] + prompt.split("</screen>", 1)[-1].split("<current_work>")[0]
+
+
+@pytest.mark.parametrize("app_sends_the_line", [True, False])
+async def test_after_a_decided_call_the_next_round_gives_only_the_result(
+    inference, decisions_model, mac, no_server_work, app_sends_the_line,
+):
+    """The decided line ("Let me open Clock.") was spoken: the round that gets
+    the call's result has it as said, and is told to give only the result."""
+    decisions_model.answers = {
+        **_decision_answers("operate_computer", 0.95, goal="Set an alarm for 7am"), **_app_answer("Clock"),
+    }
+    decided = (await _ask("set an alarm at 7am", capabilities=["open_app"], installed_apps=INSTALLED)).json()
+    assert decided["content"] == "Let me open Clock."
+    [call] = decided["tool_calls"]
+
+    inference.seen.clear()
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Your alarm is set for 7am."}}]})
+    answered = await _operate({
+        "messages": [
+            {"role": "user", "content": "set an alarm at 7am"},
+            {"role": "assistant", "content": decided["content"] if app_sends_the_line else "", "tool_calls": [
+                {"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])}},
+            ]},
+            {"role": "tool", "tool_call_id": call["id"], "content": "Alarm set for 7:00 AM in Clock."},
+        ],
+        "snapshot": HOME, "capabilities": ["open_app"], "installed_apps": INSTALLED,
+    })
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["content"] == "Your alarm is set for 7am."
+    sent = json.loads(inference.seen[-1].content)["messages"]
+    prompt = sent[0]["content"]
+    assert operator.AFTER_DECIDED in prompt
+    assert "What you already said in this call" in prompt and "- Let me open Clock." in prompt
+    [assistant] = [m for m in sent if m["role"] == "assistant"]
+    assert assistant["content"] == "Let me open Clock."
+
+
+async def test_a_round_after_calls_without_a_line_isnt_told_it_said_one(inference, mac, no_server_work):
+    await _operate({
+        "messages": [
+            {"role": "user", "content": "open notes"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "unknown_1", "type": "function", "function": {"name": "open_app", "arguments": "{\"name\": \"Notes\"}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "unknown_1", "content": "opened"},
+        ],
+        "snapshot": HOME, "capabilities": ["open_app"],
+    })
+    assert operator.AFTER_DECIDED not in _system(inference.seen[-1])
+
+
+def test_the_call_finishes_its_sentence_before_new_instructions_and_never_repeats():
+    assert (
+        "If new instructions arrive while you are speaking, finish your sentence, then follow them; never repeat "
+        "what you just said."
+    ) in voice.VOICE_PROMPT

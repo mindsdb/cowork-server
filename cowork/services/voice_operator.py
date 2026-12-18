@@ -605,6 +605,58 @@ NO_REPEAT = (
 )
 
 
+#: Said with a decided turn's calls, for the round that gives their result.
+AFTER_DECIDED = "You just said that line with these calls: don't restate what was just said; give only the result."
+#: What each decided turn said with its calls, by call id, for DECIDED_SAID_S:
+#: the next round gets it back even when the app returns the calls without it.
+DECIDED_SAID_S = 600.0
+_decided_said: dict[str, tuple[float, str]] = {}
+
+
+def remember_decided(answer: dict[str, Any]) -> None:
+    """Keep what a decided turn said (*answer*'s content) under its calls' ids."""
+    content = (answer.get("content") or "").strip()
+    if not content:
+        return
+    now = time.monotonic()
+    if len(_decided_said) > 1024:
+        for key, (at, _) in list(_decided_said.items()):
+            if now - at >= DECIDED_SAID_S or len(_decided_said) > 512:
+                del _decided_said[key]
+    for call in answer.get("tool_calls") or []:
+        if call.get("id"):
+            _decided_said[str(call["id"])] = (now, content)
+
+
+def _decided_line(message: OperatorMessage) -> str:
+    now = time.monotonic()
+    for call in message.tool_calls or []:
+        hit = _decided_said.get(str(call.id or ""))
+        if hit is not None and now - hit[0] < DECIDED_SAID_S:
+            return hit[1]
+    return ""
+
+
+def with_decided_lines(messages: list[OperatorMessage]) -> tuple[list[OperatorMessage], bool]:
+    """*messages* with each decided turn's line back on its calls (when the app
+    sent them without it), and whether this round answers the results of
+    calls that came with a line already said, so that it gives only the result."""
+    out: list[OperatorMessage] = []
+    for m in messages:
+        if m.role == "assistant" and m.tool_calls and not (m.content or "").strip():
+            line = _decided_line(m)
+            if line:
+                m = m.model_copy(update={"content": line})
+        out.append(m)
+    answering = False
+    for m in reversed(out):
+        if m.role == "tool":
+            continue
+        answering = m.role == "assistant" and bool(m.tool_calls) and bool((m.content or "").strip()) and out[-1].role == "tool"
+        break
+    return out, answering
+
+
 def recent_turns(messages: list[OperatorMessage]) -> tuple[list[str], list[str]]:
     """The operator's last RECENT_SAID spoken lines and the person's last
     RECENT_HEARD, oldest first, verbatim."""
@@ -1099,6 +1151,7 @@ async def run_round(
                     app = await app_task
                     answer = _with_app(answer, app, installed, opening=True)
                 if answer["tool_calls"]:
+                    remember_decided(answer)
                     return finish("ok", answer, DECISION_ROUTE)
             if look_task is not None:
                 looked = await look_task
@@ -1107,6 +1160,7 @@ async def run_round(
                 look_task.cancel()
 
     try:
+        messages, after_decided = with_decided_lines(messages)
         remembered = memory.block() if memory is not None else ""
         right_now = ""
         if screen is not None:
@@ -1124,6 +1178,8 @@ async def run_round(
                 app = await app_task
             apps = voice_apps.installed_block(installed)
             right_now += "\n\n" + "\n".join(x for x in (apps, APPS_RULE, voice_apps.hint(app)) if x)
+        if after_decided:
+            right_now += "\n\n" + AFTER_DECIDED
         body = request_body(
             messages, snapshot, tz_name, widgets, capabilities=capabilities, task_state=task_state, memory=remembered,
             right_now=right_now.strip(),

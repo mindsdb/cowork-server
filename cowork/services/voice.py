@@ -98,6 +98,8 @@ VOICE_PROMPT = (
     "them.\n\n"
     "Answer small talk and questions about this call yourself. Keep every reply short and spoken: no lists, "
     "links or code. When you don't know something, say so."
+    "\n\nIf new instructions arrive while you are speaking, finish your sentence, then follow them; never repeat "
+    "what you just said."
 )
 
 #: Dictation (ENG-4630): the composer's mic fills the message box from the
