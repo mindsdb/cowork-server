@@ -146,10 +146,10 @@ def test_a_lesson_is_kept_once_and_the_oldest_go_past_the_cap(tmp_path, monkeypa
     assert voice_memory.keep_lesson(tmp_path, "In Zoom, New Meeting is under the Home tab.")
     assert not voice_memory.keep_lesson(tmp_path, "in zoom new meeting is under the home tab")
     monkeypatch.setattr(voice_memory, "MAX_VOICE_LESSONS", 2)
-    assert voice_memory.keep_lesson(tmp_path, "Jorge's team list is in Notes, under Team.")
+    assert voice_memory.keep_lesson(tmp_path, "Priya's team list is in Notes, under Team.")
     assert voice_memory.keep_lesson(tmp_path, "Slack's huddle button is at the top right of a channel.")
     kept = [e.text for e in Hippocampus(tmp_path).get_lessons() if e.topic == "voice"]
-    assert kept == ["Jorge's team list is in Notes, under Team.", "Slack's huddle button is at the top right of a channel."]
+    assert kept == ["Priya's team list is in Notes, under Team.", "Slack's huddle button is at the top right of a channel."]
 
 
 def _decisions(monkeypatch, answers, delay=0.0, seen=None):
