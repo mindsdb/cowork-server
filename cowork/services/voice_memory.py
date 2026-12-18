@@ -114,8 +114,34 @@ class Action:
         return str(self.arguments.get("app") or self.arguments.get("name") or "") if self.tool in (
             "open_app", "call_contact", "operate_computer") else ""
 
+    @property
+    def finished(self) -> dict | None:
+        """The client's report of a computer task that ended (``ct_done_<task>``:
+        ``{"finished": true, "objective", "app", "status", "outcome", "steps"}``), or None."""
+        if self.tool != "operate_computer":
+            return None
+        try:
+            report = json.loads(self.result)
+        except ValueError:
+            return None
+        return report if isinstance(report, dict) and report.get("finished") is True else None
+
+    @property
+    def outcome_known(self) -> bool:
+        """Whether the result says how it went: operate_computer's own result
+        only says it started; its outcome is the client's ``finished`` report."""
+        return self.tool != "operate_computer" or self.finished is not None
+
     def text(self) -> str:
         """The action in words: what was asked and what came of it."""
+        if (report := self.finished) is not None:
+            app = report.get("app") or self.arguments.get("app") or ""
+            what = report.get("objective") or self.arguments.get("goal") or ""
+            how = " ".join(str(x) for x in (report.get("status"), report.get("outcome")) if x)
+            steps = report.get("steps")
+            if isinstance(steps, (int, float)) and not isinstance(steps, bool):
+                how = f"{how} ({int(steps)} steps)"
+            return _clip(f"operate_computer{f' in {app}' if app else ''}: {what} -> {how}".strip())
         if self.tool == "operate_computer":
             what = str(self.arguments.get("goal") or "")
             app = f" in {self.arguments['app']}" if self.arguments.get("app") else ""
@@ -264,7 +290,7 @@ def record(root: Path, session: str, actions: list[Action]) -> list[Action]:
         return []
     memory = _episodes(root, session)
     kept = {str((e.meta or {}).get("call_id")) for e in memory.get_items()}
-    new = [a for a in actions if a.call_id not in kept]
+    new = [a for a in actions if a.call_id not in kept and a.outcome_known]
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for n, action in enumerate(new):
         memory.log(Episode(
@@ -424,8 +450,7 @@ async def consider_lesson(
     try:
         payload = {
             "model": access.model,
-            "state": {"task": action.arguments.get("goal") or "", "app": action.arguments.get("app") or "",
-                      "result": _clip(action.result)},
+            "state": {"task": action.text()},
             "questions": {"lesson": {
                 "type": "choice",
                 "instructions": "Is there a lesson worth keeping from how this computer task went, for doing tasks in this app next time?",
@@ -457,6 +482,23 @@ def _keep(task: asyncio.Task) -> None:
     task.add_done_callback(_background.discard)
 
 
+def learn_from(scope: Any, access: tool_router.Access, action: Action, write: LessonWriter) -> None:
+    """Consider *action* for a lesson in the background, when the person's
+    settings let voice memory learn. Never raises, never waits."""
+
+    async def run() -> None:
+        try:
+            gate = await asyncio.to_thread(gate_for, scope)
+            if not gate.learn:
+                return
+            root = await asyncio.to_thread(memory_root, scope)
+            await consider_lesson(access, root, action, write)
+        except Exception:
+            logger.info("voice memory: no lesson", extra={"event": "voice_lesson_failed"}, exc_info=True)
+
+    _keep(asyncio.create_task(run()))
+
+
 class VoiceMemory:
     """One round's memory: started beside the round's decision, read by its LLM call."""
 
@@ -486,7 +528,7 @@ class VoiceMemory:
                 new = await asyncio.to_thread(record, root, self.session, actions_in(messages))
                 if gate.learn and self.access is not None and self.access.target is not None and self.write is not None:
                     for action in new:
-                        if action.tool == "operate_computer":
+                        if action.finished is not None:
                             _keep(asyncio.create_task(consider_lesson(self.access, root, action, self.write)))
             if not gate.recall or not request or self.access is None or self.access.target is None:
                 return None

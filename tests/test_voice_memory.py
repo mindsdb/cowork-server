@@ -25,6 +25,21 @@ def _history(*pairs):
     return out
 
 
+def _finished(objective, app, status, outcome, steps=4):
+    return json.dumps({"finished": True, "objective": objective, "app": app, "status": status, "outcome": outcome, "steps": steps})
+
+
+def test_a_computer_task_is_kept_only_once_it_finished(tmp_path):
+    started = ("c1", "operate_computer", {"goal": "start a meeting", "app": "Zoom"}, "Started on the computer in Zoom: start a meeting…")
+    done = ("ct_done_t1", "operate_computer", {"goal": "start a meeting", "app": "Zoom"},
+            _finished("start a meeting", "Zoom", "blocked", "The meeting needs a passcode."))
+    assert voice_memory.record(tmp_path, "s1", voice_memory.actions_in(_history(started))) == []
+    [kept] = voice_memory.record(tmp_path, "s1", voice_memory.actions_in(_history(started, done)))
+    assert kept.call_id == "ct_done_t1" and kept.finished["status"] == "blocked"
+    assert kept.text() == "operate_computer in Zoom: start a meeting -> blocked The meeting needs a passcode. (4 steps)"
+    assert voice_memory.record(tmp_path, "s1", voice_memory.actions_in(_history(started, done))) == []
+
+
 def test_each_answered_call_is_an_action_and_a_pending_one_is_not():
     history = _history(
         ("c1", "open_app", {"name": "Zoom"}, "Opened Zoom."),
@@ -63,7 +78,8 @@ def test_candidates_rank_by_shared_words_skip_what_the_history_shows_and_include
     from anton.core.memory.hippocampus import Hippocampus
 
     voice_memory.record(tmp_path, "old", voice_memory.actions_in(_history(
-        ("o1", "operate_computer", {"goal": "start a meeting with Alejandro", "app": "Zoom"}, "Started."),
+        ("ct_done_1", "operate_computer", {"goal": "start a meeting with Alejandro", "app": "Zoom"},
+         _finished("start a meeting with Alejandro", "Zoom", "done", "Started.")),
         ("o2", "open_app", {"name": "Calendar"}, "Opened Calendar."),
     )))
     voice_memory.record(tmp_path, "now", voice_memory.actions_in(_history(("n1", "open_app", {"name": "Zoom"}, "Opened Zoom."))))
@@ -74,7 +90,7 @@ def test_candidates_rank_by_shared_words_skip_what_the_history_shows_and_include
 
     texts = [m.text for m in found]
     assert all("Opened Zoom." not in t for t in texts)  # this call's history still shows it
-    assert texts[0].startswith("operate_computer in Zoom: start a meeting with Alejandro")
+    assert texts[0] == "operate_computer in Zoom: start a meeting with Alejandro -> done Started. (4 steps)"
     assert {m.kind for m in found} == {"past_actions", "lessons"}
     assert [m.id for m in found] == [f"m{i}" for i in range(len(found))]
 
@@ -178,7 +194,8 @@ def _memory(monkeypatch, tmp_path, access, gate=voice_memory.Gate(recall=True, r
 
 async def test_the_block_never_waits_and_a_late_recall_serves_the_next_turn(tmp_path, monkeypatch):
     voice_memory.record(tmp_path, "old", voice_memory.actions_in(_history(
-        ("o1", "operate_computer", {"goal": "start a meeting", "app": "Zoom"}, "Started."),
+        ("ct_done_1", "operate_computer", {"goal": "start a meeting", "app": "Zoom"},
+         _finished("start a meeting", "Zoom", "done", "Started.")),
     )))
     answers = {"memory": {"type": "choice", "choice": "past_actions", "probabilities": {"past_actions": 0.9}},
                "m0": {"type": "noul", "noul": 0.9}}
@@ -190,7 +207,7 @@ async def test_the_block_never_waits_and_a_late_recall_serves_the_next_turn(tmp_
 
     second = voice_memory.VoiceMemory(object(), "s1", access)
     second.start([], "Start a Zoom meeting", [])
-    assert "operate_computer in Zoom: start a meeting -> Started." in second.block()  # the last turn's
+    assert "operate_computer in Zoom: start a meeting -> done Started. (4 steps)" in second.block()  # the last turn's
     await second.task
 
 
