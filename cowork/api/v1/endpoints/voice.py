@@ -35,7 +35,7 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import tool_router, voice, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools
+from cowork.services import tool_router, voice, voice_apps, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -135,6 +135,10 @@ class VoiceOperateRequest(BaseModel):
     # for a client that doesn't send it as the tool result's image part: a
     # JPEG data URL, long side at most 1024. Never kept.
     frame: str | None = Field(default=None, max_length=voice_screen.MAX_FRAME_CHARS)
+    # The names of the apps installed on the Mac (ENG-5748): the desktop app
+    # opens any of them, running or not, and the server picks the one a
+    # request is for ("set an alarm" -> Clock).
+    installed_apps: list[str] = Field(default_factory=list, max_length=voice_apps.MAX_INSTALLED * 2)
 
     @field_validator("task_state")
     @classmethod
@@ -253,6 +257,7 @@ async def voice_operate(
                 access if access.target is not None else None, write=voice_operator.lesson_writer(bearer),
             ),
             screen=_screen_round(scope, body),
+            installed_apps=voice_apps.clean_installed(body.installed_apps),
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(

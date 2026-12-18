@@ -1370,3 +1370,82 @@ async def test_without_computer_control_the_window_isnt_read(inference, no_serve
     prompt = _system(inference.seen[0])
     assert "<computer_screen>" not in prompt and "Safari" not in prompt
     assert "Task: Churn report" in prompt
+
+
+# ── the app a request is for (ENG-5748) ────────────────────────────────────
+
+INSTALLED = ["Clock", "Notes", "Calendar", "Zoom", "Reminders", "Safari", "Slack", "Mail", "Finder"]
+
+
+def _app_answer(choice, p=0.95):
+    return {"app": {"type": "choice", "choice": choice, "probabilities": {choice: p}}}
+
+
+def _tool_call(tool, **arguments):
+    return httpx.Response(200, json={"choices": [{"message": {"content": "Let me open Clock.", "tool_calls": [
+        {"id": "t1", "type": "function", "function": {"name": tool, "arguments": json.dumps(arguments)}},
+    ]}}]})
+
+
+async def test_a_decided_call_for_a_purpose_goes_to_the_app_the_decisions_model_picks(inference, decisions_model, mac, no_server_work):
+    decisions_model.answers = {
+        **_decision_answers("operate_computer", 0.95, goal="Set an alarm for 7am"), **_app_answer("Clock"),
+    }
+    answered = await _ask("set an alarm at 7am", capabilities=["open_app"], installed_apps=INSTALLED)
+
+    assert answered.status_code == 200, answered.text
+    assert answered.headers["X-Operator-Route"] == "decision"
+    body = answered.json()
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer" and call["arguments"]["app"] == "Clock"
+    assert body["content"] == "Let me open Clock."
+    [asked] = [q for q in decisions_model.seen if "app" in q["questions"]]
+    assert list(asked["questions"]["app"]["criteria"])[:1] == ["Clock"]
+    assert {"no_app_needed", "none_fits"} <= set(asked["questions"]["app"]["criteria"])
+
+
+async def test_the_llm_gets_the_installed_apps_and_the_pick_and_its_call_names_the_app(inference, decisions_model, no_server_work):
+    decisions_model.answers = {**_decision_answers("none", 0.9), **_app_answer("Clock")}
+    inference.answer = _tool_call("open_app", name="Alarm")
+
+    answered = await _ask("set an alarm at 7am", capabilities=["open_app"], installed_apps=INSTALLED)
+
+    assert answered.headers["X-Operator-Route"] == "llm"
+    [call] = answered.json()["tool_calls"]
+    assert call["arguments"] == {"name": "Clock"}
+    prompt = _system(inference.seen[0])
+    assert "<installed_apps>\nClock, Notes" in prompt
+    assert operator.APPS_RULE in prompt
+    assert "This request is for the installed app Clock" in prompt
+
+
+async def test_memory_names_the_app_before_the_decisions_model_is_asked(monkeypatch, inference, decisions_model, no_server_work):
+    from cowork.services import voice_memory
+
+    async def memories(self, request):
+        return [voice_memory.Memory(id="m0", kind="past_actions", text="operate_computer in Clock: set an alarm for 6am -> done")]
+
+    monkeypatch.setattr(voice_memory.VoiceMemory, "memories", memories)
+    decisions_model.answers = {**_decision_answers("none", 0.9), **_app_answer("Reminders")}
+    await _ask("set an alarm for tomorrow", capabilities=["open_app"], installed_apps=INSTALLED)
+
+    assert "This request is for the installed app Clock" in _system(inference.seen[0])
+    assert not [q for q in decisions_model.seen if "app" in q["questions"]]
+
+
+async def test_when_no_installed_app_fits_the_llm_says_so_and_nothing_opens(inference, decisions_model, no_server_work):
+    decisions_model.answers = {**_decision_answers("open_app", 0.95, name="Alarms"), **_app_answer("none_fits")}
+    answered = await _ask("set an alarm at 7am", capabilities=["open_app"], installed_apps=["Notes", "Safari"])
+
+    assert answered.headers["X-Operator-Route"] == "llm"
+    assert "No installed app on this Mac fits this request" in _system(inference.seen[0])
+
+
+async def test_a_request_naming_an_app_asks_nothing_about_apps(inference, decisions_model, no_server_work):
+    await _ask("open Slack", capabilities=["open_app"], installed_apps=INSTALLED)
+    assert not [q for q in decisions_model.seen if "app" in q["questions"]]
+
+
+def test_no_one_says_an_app_isnt_open():
+    assert "Never say an app isn't open" in voice.VOICE_PROMPT
+    assert "never say an app isn't open" in operator.APPS_RULE

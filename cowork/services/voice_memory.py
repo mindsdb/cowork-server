@@ -593,6 +593,20 @@ class VoiceMemory:
             logger.warning("voice memory: recall failed", extra={"event": "voice_memory_failed"}, exc_info=True)
             return None
 
+    async def memories(self, request: str) -> list[Memory]:
+        """The likeliest earlier actions and lessons for *request*, when the
+        settings read memory; [] otherwise. Never raises."""
+        try:
+            gate = await _settings(gate_for, self.scope)
+            if not gate.recall:
+                return []
+            root = await _store(partial(memory_root, self.scope), self.scope)
+            words = voice_tools.hint_words(request)
+            return await _store(partial(candidates, root, self.session, words, set()), self.scope)
+        except Exception:
+            logger.info("voice memory: couldn't read", extra={"event": "voice_memory_failed"}, exc_info=True)
+            return []
+
     def remember(self, action: Action) -> None:
         """Keep one action the round itself answered (a look's words, never
         its picture), in the background, when the settings keep actions."""
