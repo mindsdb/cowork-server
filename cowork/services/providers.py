@@ -2138,7 +2138,8 @@ async def validate_minds(api_key: str, base_url: str = "") -> dict[str, Any]:
             return {"ok": True}
         # A real key whose owner may only view its workspace: say so rather than "invalid".
         if _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
-            return {"ok": False, "error": _provider_error_message(r) or _WORKSPACE_READ_ONLY_FALLBACK}
+            shown = None if vetted else _provider_error_message(r)
+            return {"ok": False, "error": shown or _WORKSPACE_READ_ONLY_FALLBACK}
         if r.status_code in (401, 403):
             return {"ok": False, "error": "Invalid API key"}
         if 200 <= r.status_code < 300:
@@ -2203,14 +2204,14 @@ async def validate_openai_compatible(api_key: str, base_url: str = "https://api.
         # A ZDR refusal accepted the key: a pass for the probe model, else the model's own failure.
         if is_minds_host(normalized) and _zdr_restricted(r):
             return {"ok": True} if probe else {"ok": False, "error": shown or "Not available under zero data retention"}
+        # A real key whose owner may only view its workspace: not an invalid key.
+        if is_minds_host(normalized) and _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
+            return {"ok": False, "error": shown or _WORKSPACE_READ_ONLY_FALLBACK}
         # Gemini (and some others) return 400 — not 401/403 — for a bad key,
         # so key on an auth-shaped message too, or a bad key reads as an
         # opaque "HTTP 400" the user can't act on. Tight match: a permission
         # or quota message also contains "api key" but is not a bad key
         # (ENG-1145 review).
-        # A real key whose owner may only view its workspace: not an invalid key.
-        if is_minds_host(normalized) and _deny_detail(r) == WORKSPACE_READ_ONLY_DETAIL:
-            return {"ok": False, "error": shown or _WORKSPACE_READ_ONLY_FALLBACK}
         if _is_auth_error(r.status_code, msg):
             return {"ok": False, "error": "Invalid API key"}
         return {"ok": False, "error": shown or f"HTTP {r.status_code}"}
