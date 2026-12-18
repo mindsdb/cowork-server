@@ -676,6 +676,8 @@ def test_a_case_only_rename_of_a_listed_files_folder_lists_its_new_spelling_as_a
     _write(case_sensitive / "Reports" / "q4.md", b"# Q4\n")
     assert _save(folder_api, project_id=project, folder=case_sensitive).status_code == 200
     old = _pages(db_uri=db, project_id=project)["Reports/q4.md"]
+    # The person opens the page once, so it keeps the file as version 1: an unread page has no text to fall back on.
+    assert library.get_page(db_uri=db, owner_user_id=OWNER, page_id=old.page_id).version == 1
     os.rename(case_sensitive / "Reports", case_sensitive / "reports")
     theirs = b"# Q4\n\nThe person's new line.\n"
     _write(case_sensitive / "reports" / "q4.md", theirs)
