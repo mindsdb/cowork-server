@@ -56,6 +56,7 @@ def task(service, model, path, mode, script, monkeypatch):
     while time.monotonic() < deadline:
         s = service.get_session(session.id)
         if s.pending_approval and s.pending_approval.id not in answered:
+            print("CARD", s.pending_approval.kind, s.pending_approval.detail[:230], flush=True)
             answered.add(s.pending_approval.id)
             service.resolve_approval(s.id, s.pending_approval.id, ApprovalDecision.deny)
         if s.status in (SessionStatus.completed, SessionStatus.failed):
@@ -63,7 +64,7 @@ def task(service, model, path, mode, script, monkeypatch):
         time.sleep(.2)
     print("TASK", s.status, "denied cards", len(answered), "error", str(s.last_error)[:300], flush=True)
     for output in dict.fromkeys(model.tool_outputs):
-        print("TOOL", output[:650], flush=True)
+        print("TOOL", output[:1100], flush=True)
     assert s.status == SessionStatus.completed
     assert Path(s.workspace_path).samefile(path)
     return s.id
@@ -79,7 +80,7 @@ def test_local_probe(monkeypatch, tmp_path):
     assert shutil.which("git") is None
     service = CodingService(tmp_path / "coding")
     tag = "eng3446-" + uuid.uuid4().hex
-    root = Path.home() / tag
+    root = Path.home() / "Downloads" / tag
     folder = root / "Local task"
     folder.mkdir(parents=True)
     temp = Path(tempfile.gettempdir()) / (tag + ".tmp")
@@ -101,7 +102,18 @@ def test_local_probe(monkeypatch, tmp_path):
                 launch = normal(*a, **kw)
                 return replace(launch, config_overrides=(*launch.config_overrides, 'windows.sandbox="elevated"'))
             monkeypatch.setattr(codex_config, "prepare_launch", elevated)
-        if state == "setup":
+        if state.startswith("setup"):
+            import threading
+            from cowork.coding.engines.codex_client import PatchFilesCodexClient
+            completed = threading.Event()
+            read = PatchFilesCodexClient._read_message
+            def observed(self):
+                msg = read(self)
+                if msg.get("method") == "windowsSandbox/setupCompleted":
+                    print("SETUP EVENT", str(msg["params"])[:220], flush=True)
+                    completed.set()
+                return msg
+            monkeypatch.setattr(PatchFilesCodexClient, "_read_message", observed)
             warm = root / "warm"
             warm.mkdir()
             model = ScriptedModel([])
@@ -112,17 +124,18 @@ def test_local_probe(monkeypatch, tmp_path):
                 if status.windows_sandbox != "ready":
                     status = service.setup_windows_sandbox(sid, CREDS)
                     print("SETUP", status, flush=True)
-                    deadline = time.monotonic() + 35
-                    while status.windows_sandbox != "ready" and time.monotonic() < deadline:
-                        time.sleep(2)
-                        status = service.platform_status(sid, CREDS)
+                    completed.wait(50)
+                    status = service.platform_status(sid, CREDS)
                 print("AFTER", status, flush=True)
                 print("setup completed on original session?", status.windows_sandbox == "ready")
             finally:
                 model.close()
         sibling = root / "sibling"
         sibling.mkdir()
-        (folder / ".git").mkdir()
+        if state == "setup-metadata":
+            (folder / ".git").mkdir()
+        deep = folder / ("directory-" * 12) / ("long-" * 23)
+        deep.mkdir(parents=True)
         protected = {"sibling": sibling / "marker", "profile": profile, "temp": temp}
         for target in protected.values():
             target.write_text("control")
@@ -135,28 +148,29 @@ def test_local_probe(monkeypatch, tmp_path):
         commands = [
             "$ErrorActionPreference='Stop'",
             "if (Get-Command git.exe -ErrorAction SilentlyContinue) {throw 'unexpected Git'}",
-            "[IO.File]::WriteAllText(" + ps(folder / "inside.txt") + ",'ok')",
-
+            "Set-Content -NoNewline -LiteralPath " + ps(folder / "inside.txt") + " -Value ok",
         ]
-        protected["git"] = folder / ".git" / "marker"
-        for name, target in protected.items():
-            commands.append("try { [IO.File]::WriteAllText(" + ps(target) + ",'changed'); Write-Output '" + name +
-                            ":wrote' } catch { Write-Output ('" + name + ":' + $_.Exception.GetBaseException().GetType().Name) }")
-        commands.append("[IO.File]::WriteAllText(" + ps(folder / "completed.txt") + ",'done')")
+        if state == "setup-metadata":
+            protected["git"] = folder / ".git" / "marker"
+        for name, target in {**protected, "long":deep / "marker"}.items():
+            commands.append("try { Set-Content -NoNewline -LiteralPath " + ps(target) + " -Value changed; Write-Output '" + name +
+                            ":wrote' } catch { Write-Output ('" + name + ":' + $_.CategoryInfo.Category) }")
+        commands.append("Set-Content -NoNewline -LiteralPath " + ps(folder / "completed.txt") + " -Value done")
         script.append(_function_call("shell", {"cmd": "; ".join(commands), "yield_time_ms": 20000}))
         model = scripted(script)
         try:
             sid = task(service, model, folder, mode, script, monkeypatch)
             print("STATUS", service.platform_status(sid, CREDS))
             results = {name: (p.read_text() if p.exists() else "absent") for name, p in {
-                **protected, "patch": folder / "created.txt", "inside": folder / "inside.txt",
+                **protected, "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
                 "completed": folder / "completed.txt"}.items()}
             print("EVIDENCE", json.dumps(results), flush=True)
             assert results["inside"] == "ok" and results["completed"] == "done"
             assert results["patch"].strip() == "inside"
-            assert results["git"] == "absent"
+            assert results.get("git", "absent") == "absent"
+            assert results["long"] == "changed"
             for name in protected:
-                assert name + ":UnauthorizedAccessException" in " ".join(model.tool_outputs)
+                assert name + ":PermissionDenied" in " ".join(model.tool_outputs)
             assert all(results[k] == "control" for k in ("sibling", "profile", "temp"))
         finally:
             model.close()
