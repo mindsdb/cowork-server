@@ -402,6 +402,9 @@ class _TurnEvidence:
     # the change in a line, or "" where the card gave none.
     refused_writes: tuple[str, ...] = ()
     blocked_connector: str | None = None
+    # The database connections the producer granted the turn, as {id, name};
+    # None when the turn never learned what it may use (RunHandle.datasource_grants).
+    datasource_grants: list[dict] | None = None
 
 
 @dataclass(frozen=True)
@@ -710,6 +713,7 @@ def _record_turn_outcome(
     shutdown_interrupted: bool = False,
     trial: bool = False,
     run_id: UUID, unavailable_model: str | None = None,
+    datasource_grants: list[dict] | None = None,
 ) -> _RunOutcome:
     schedule_service = ScheduleService(session)
     run_service = ScheduleRunService(session)
@@ -768,6 +772,7 @@ def _record_turn_outcome(
     run_service.finish_run(
         run_id, conversation_id=conversation_id, error=outcome.error,
         outcome=end.outcome, unavailable_model=unavailable_model, commit=False,
+        datasource_grants=datasource_grants,
         teams_delivery=(
             None if trial or end.outcome == AttemptOutcome.cancelled
             else _teams_delivery_owed(bool(schedule.deliver_to_teams))
@@ -783,7 +788,7 @@ def _record_turn_outcome(
         return _record_turn_outcome(
             session, schedule_id=schedule_id, end=end, is_manual=is_manual,
             conversation_id=None, trial=trial, shutdown_interrupted=shutdown_interrupted, run_id=run_id,
-            unavailable_model=unavailable_model,
+            unavailable_model=unavailable_model, datasource_grants=datasource_grants,
         )
     return outcome
 
@@ -823,10 +828,11 @@ def _record_schedule_error(
 def _finish_run(
     session: ScopedSession, *, run_id: UUID, conversation_id: UUID | None, error: str | None,
     release_slot: bool = False, outcome: AttemptOutcome | None = None, unavailable_model: str | None = None,
+    datasource_grants: list[dict] | None = None,
 ) -> None:
     ScheduleRunService(session).finish_run(
         run_id, conversation_id=conversation_id, error=error, release_slot=release_slot,
-        outcome=outcome, unavailable_model=unavailable_model,
+        outcome=outcome, unavailable_model=unavailable_model, datasource_grants=datasource_grants,
     )
 
 
@@ -961,6 +967,8 @@ async def _execute_schedule(
     # The task's pinned model, when it could not be served and the run used
     # the account default instead.
     unavailable_model: str | None = None
+    # What the run's turn was granted; None until a turn learned it.
+    datasource_grants: list[dict] | None = None
     created_conversation = conversation_id is None
     turn_started = False
     timed_out = False
@@ -1083,6 +1091,7 @@ async def _execute_schedule(
         # success.
         evidence = await _run_evidence(str(conversation_id), scheduled)
         shutdown_interrupted = evidence.shutdown_interrupted
+        datasource_grants = evidence.datasource_grants
         end = _classify(evidence)
 
         pinned = request.model
@@ -1133,6 +1142,7 @@ async def _execute_schedule(
             if fallback_ran:
                 evidence = await _run_evidence(str(conversation_id), scheduled)
                 shutdown_interrupted = evidence.shutdown_interrupted
+                datasource_grants = evidence.datasource_grants
                 end = _classify(evidence)
 
         outcome = end.outcome
@@ -1141,7 +1151,7 @@ async def _execute_schedule(
                 _record_turn_outcome, schedule_id=schedule_id, run_id=run_id, end=end,
                 shutdown_interrupted=evidence.shutdown_interrupted,
                 is_manual=is_manual, conversation_id=conversation_id, trial=trial,
-                unavailable_model=unavailable_model,
+                unavailable_model=unavailable_model, datasource_grants=datasource_grants,
             ),
             schedule_id=schedule_id,
         )
@@ -1271,6 +1281,7 @@ async def _execute_schedule(
                         error=error,
                         release_slot=slot_at is not None and not slot_consumed,
                         outcome=outcome, unavailable_model=unavailable_model,
+                        datasource_grants=datasource_grants,
                     ),
                     schedule_id=schedule_id,
                 )
@@ -1695,6 +1706,9 @@ async def _run_evidence(conversation_id: str, scheduled: _ScheduledTurn) -> _Tur
     """The turn's evidence, with the left-out connection a finished run
     reported it needed."""
     evidence = await _turn_evidence(conversation_id)
+    grants = getattr(registry.get(conversation_id), "datasource_grants", None)
+    if grants is not None:
+        evidence = replace(evidence, datasource_grants=list(grants))
     if evidence.reason != "completed" or not scheduled.disabled_connections:
         return evidence
     blocked = await _turn_blocked_connector(conversation_id, scheduled.disabled_connections)
