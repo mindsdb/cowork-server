@@ -46,14 +46,18 @@ def check_controls(mode: PermissionMode, network: bool, extra) -> None:
         raise ValueError("Windows Local requires a single folder, sandboxed permissions and network off.")
 
 
-def ready(client) -> bool:
+def _readiness(client) -> str:
     from openai_codex.generated.v2_all import WindowsSandboxReadinessResponse
     result = client.request("windowsSandbox/readiness", {}, response_model=WindowsSandboxReadinessResponse)
-    return result.status.value == "ready"
+    return result.status.value
+
+
+def ready(client) -> bool:
+    return _readiness(client) == "ready"
 
 
 @contextmanager
-def _client(root: Path):
+def _client(root: Path, *, timeout: int = _SETUP_SECONDS):
     from openai_codex.client import CodexConfig
     from cowork.coding.engines.codex_client import PatchFilesCodexClient
     from cowork.coding.engines.codex_config import prepare_home
@@ -67,7 +71,7 @@ def _client(root: Path):
         cwd=str(cwd), env={"CODEX_HOME": str(home), "CODEX_API_KEY": "", "CODEX_ACCESS_TOKEN": ""},
         config_overrides=profile(False) + ("analytics.enabled=false", "feedback.enabled=false"),
     )) as client:
-        timer = threading.Timer(_SETUP_SECONDS, client.close)
+        timer = threading.Timer(timeout, client.close)
         timer.daemon = True
         timer.start()
         try:
@@ -144,13 +148,30 @@ class WindowsLocal:
         tmp.write_text(json.dumps(items), encoding="utf8")
         os.replace(tmp, self._path)
 
-    def configured(self, folder: Path) -> bool:
+    def has_consent(self, folder: Path) -> bool:
         return folder_key(folder, self.root) in self.enabled
 
-    def enable(self, folder: Path) -> None:
+    def status(self) -> str:
+        """Query the isolated home without setup, elevation or opening a task."""
+        if not on_windows():
+            return "notConfigured"
+        try:
+            with _client(self.root, timeout=15) as (client, _):
+                return _readiness(client)
+        except Exception:
+            log.warning("Could not verify Windows Local sandbox readiness", exc_info=True)
+            return "unknown"
+
+    def configured(self, folder: Path) -> bool:
+        # Consent survives a restart. Sandbox provisioning can change independently.
+        return self.has_consent(folder) and self.status() == "ready"
+
+    def enable(self, folder: Path, *, expected_identity: tuple[int, int] | None = None) -> None:
         if sys.platform != "win32":
             raise ValueError("Windows Local requires the Windows desktop app.")
         key = folder_key(folder, self.root)
+        if expected_identity is not None and key[1:] != expected_identity:
+            raise ValueError("The Windows Local folder has changed.")
         if not _SETUP.acquire(blocking=False):
             raise RuntimeError("Windows sandbox setup is already running.")
         try:

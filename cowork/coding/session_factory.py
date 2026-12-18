@@ -759,7 +759,7 @@ class CodingSessionFactory:
         identity = None
         if windows_local.on_windows() and workspace_mode == WorkspaceMode.in_place:
             folder = Path(primary.workspace_path)
-            if not self.windows_local.configured(folder):
+            if not self.windows_local.has_consent(folder):
                 raise ValueError("The Windows Local folder changed. Set up the folder again.")
             identity = windows_local.folder_key(folder, self.workspaces.root)[1:]
         return CodingSession(

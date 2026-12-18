@@ -28,6 +28,7 @@ from cowork.coding.contracts import (
     EventType,
     PendingApproval,
     PermissionMode,
+    RuntimePlatformStatus,
     SessionPage,
     SessionStatus,
     SessionUpdateRequest,
@@ -711,11 +712,22 @@ class CodingService(
     def platform_status(self, session_id: str, credentials: EngineCredentials):
         session = self._prepared_session(session_id)
         self._require_task_capability(session, TaskCapability.platform_settings)
+        if session.windows_local_identity:
+            status = self.session_factory.windows_local.status()
+            return RuntimePlatformStatus(platform=sys.platform, windows_sandbox=status)
         return self.runtimes.open(session, credentials).platform_status()
 
     def setup_windows_sandbox(self, session_id: str, credentials: EngineCredentials):
         session = self._prepared_session(session_id)
         self._require_task_capability(session, TaskCapability.platform_settings)
+        if session.windows_local_identity:
+            # A runtime that requires readiness cannot be the way to repair it.
+            if _org_mode() or self._is_remote(session):
+                raise ValueError("Windows Local requires the Windows desktop app.")
+            self.session_factory.windows_local.enable(
+                Path(session.workspace_path), expected_identity=session.windows_local_identity,
+            )
+            return RuntimePlatformStatus(platform=sys.platform, windows_sandbox="ready")
         return self.runtimes.open(session, credentials).setup_windows_sandbox()
 
     def update_session_config(self, session_id: str, updates: SessionUpdateRequest) -> CodingSession:

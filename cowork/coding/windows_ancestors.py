@@ -145,9 +145,10 @@ def _grant(path: Path):
                 _revoke(path, record)
         sid = win.LookupAccountName(None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline")[0]
         original = _state(path)
-        rules = [mask for _, mask, ace_sid in original[2] if str(ace_sid) == str(sid)]
-        if rules and all(mask & FILE_READ_ATTRIBUTES for mask in rules):
-            # A refused restore left our rule behind; the access is already there.
+        rules = [(header, mask) for header, mask, ace_sid in original[2] if str(ace_sid) == str(sid)]
+        if rules == [((win.ACCESS_ALLOWED_ACE_TYPE, 0), FILE_READ_ATTRIBUTES)]:
+            # A refused restore can leave this exact non-inheriting rule behind.
+            # Never borrow broader, inherited, inherit-only or duplicate rules.
             yield
             return
         if rules:

@@ -502,6 +502,7 @@ def test_windows_local_consent_is_bound_to_one_folder_and_retries_safely(tmp_pat
             raise RuntimeError("Cancelled")
 
     monkeypatch.setattr(windows_local, "_setup", setup)
+    monkeypatch.setattr(windows_local.WindowsLocal, "status", lambda self: "ready")
     before = service.workspace_mode_options(project_id, None, path)
     assert before.windows_local_setup and not before.supported and not calls
     with pytest.raises(RuntimeError, match="did not complete"):
@@ -552,10 +553,16 @@ def test_windows_local_consent_survives_restart_and_not_a_replaced_folder(tmp_pa
     root, folder = tmp_path / "root", tmp_path / "project"
     folder.mkdir()
     windows_local.WindowsLocal(root).enable(folder)
-    assert windows_local.WindowsLocal(root).configured(folder)
+    restarted = windows_local.WindowsLocal(root)
+    assert restarted.has_consent(folder)
+    monkeypatch.setattr(restarted, "status", lambda: "ready")
+    assert restarted.configured(folder)
+    identity = windows_local.folder_key(folder, root)[1:]
     folder.rename(tmp_path / "old")
     folder.mkdir()
-    assert not windows_local.WindowsLocal(root).configured(folder)
+    assert not restarted.configured(folder)
+    with pytest.raises(ValueError, match="folder has changed"):
+        restarted.enable(folder, expected_identity=identity)
 
 
 def test_a_refused_restore_moves_its_journal_aside_and_does_not_block_later_grants(tmp_path, monkeypatch):
@@ -570,7 +577,7 @@ def test_a_refused_restore_moves_its_journal_aside_and_does_not_block_later_gran
     monkeypatch.setitem(sys.modules, "ntsecuritycon", SimpleNamespace(FILE_READ_ATTRIBUTES=0x80))
     monkeypatch.setenv("COMPUTERNAME", "PC")
     record = tmp_path / "lease.json"
-    record.write_text(json.dumps({"path": str(tmp_path), "identity": [0, 0], "before": "x"}))
+    record.write_text(json.dumps({"path": str(tmp_path), "identity": acl._identity(tmp_path), "before": "x"}))
 
     @contextmanager
     def exclusive(path):
@@ -586,3 +593,92 @@ def test_a_refused_restore_moves_its_journal_aside_and_does_not_block_later_gran
     assert not record.exists() and record.with_suffix(".refused").exists()
     with acl._grant(tmp_path):
         pass
+
+
+@pytest.mark.parametrize("rules", [
+    [(0, 0x1F01FF)], [(3, 0x1F01FF)], [(0x10, 0x80)], [(0x0B, 0x80)],
+    [(0, 0x80), (0, 0x80)], [(0, 0x80), (0, 0x1F01FF)],
+])
+def test_windows_local_rejects_custom_sandbox_rules(tmp_path, monkeypatch, rules):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from cowork.coding import windows_ancestors as acl
+
+    sid = "offline"
+    win = SimpleNamespace(ACCESS_ALLOWED_ACE_TYPE=0, LookupAccountName=lambda *_: (sid,))
+    monkeypatch.setitem(sys.modules, "win32security", win)
+    monkeypatch.setitem(sys.modules, "ntsecuritycon", SimpleNamespace(FILE_READ_ATTRIBUTES=0x80))
+    monkeypatch.setenv("COMPUTERNAME", "PC")
+    monkeypatch.setattr(acl, "_exclusive", lambda path: nullcontext(tmp_path / "lease.json"))
+    entries = [((0, flags), mask, sid) for flags, mask in rules]
+    monkeypatch.setattr(acl, "_state", lambda path: ("owner", 0, entries))
+    monkeypatch.setattr(acl, "_replace", lambda *_: pytest.fail("must not change existing rules"))
+    with pytest.raises(RuntimeError, match="custom Windows sandbox rule"):
+        with acl._grant(tmp_path):
+            pytest.fail("must not borrow custom rules")
+
+
+@pytest.mark.parametrize("status", ["notConfigured", "updateRequired", "error"])
+def test_windows_local_reoffers_setup_when_provisioning_is_lost(tmp_path, monkeypatch, status):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from cowork.coding import service as service_module, windows_local, workspace, workspace_mode
+
+    for module in (service_module, windows_local, workspace_mode):
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(workspace, "_git_executable", lambda: str(tmp_path / "missing-git"))
+    folder = tmp_path / "project"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    root = service.workspaces.root
+    setup = []
+    monkeypatch.setattr(windows_local, "_setup", lambda root: setup.append(root))
+    windows_local.WindowsLocal(root).enable(folder)
+    service.session_factory.windows_local = windows_local.WindowsLocal(root)
+
+    def probe(root, *, timeout):
+        if status == "error":
+            raise OSError("sandbox unavailable")
+        return nullcontext((status, None))
+
+    monkeypatch.setattr(windows_local, "_client", probe)
+    monkeypatch.setattr(windows_local, "_readiness", lambda client: client)
+    options = service.workspace_mode_options(None, None, str(folder))
+    assert options.windows_local_setup and not options.windows_local_ready
+    assert not options.supported and setup == [root]
+    status = "ready"
+    repaired = service.setup_windows_local(str(folder), None)
+    assert setup == [root, root]
+    assert repaired.windows_local_ready and repaired.supported == [WorkspaceMode.in_place]
+    assert not repaired.windows_local_setup
+
+
+
+def test_windows_local_repairs_existing_session_without_opening_runtime(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cowork.coding import windows_local
+
+    monkeypatch.setattr(windows_local, "sys", SimpleNamespace(platform="win32"))
+    service = service_with(tmp_path, FakeEngine())
+    folder = tmp_path / "project"
+    folder.mkdir()
+    local = service.session_factory.windows_local
+    session = SimpleNamespace(
+        workspace_path=str(folder), windows_local_identity=windows_local.folder_key(folder, local.root)[1:],
+        task_capabilities=SimpleNamespace(platform_settings=True),
+    )
+    monkeypatch.setattr(service, "_prepared_session", lambda sid: session)
+    monkeypatch.setattr(service, "_is_remote", lambda session: False)
+    monkeypatch.setattr(service.runtimes, "open", lambda *_: pytest.fail("cannot open a broken runtime"))
+    monkeypatch.setattr(local, "status", lambda: "notConfigured")
+    calls = []
+    monkeypatch.setattr(windows_local, "_setup", lambda root: calls.append(root))
+    assert service.platform_status("task", CREDS).windows_sandbox == "notConfigured"
+    assert not calls
+    assert service.setup_windows_sandbox("task", CREDS).windows_sandbox == "ready"
+    assert calls == [local.root] and local.has_consent(folder)
+    folder.rename(tmp_path / "old")
+    folder.mkdir()
+    with pytest.raises(ValueError, match="folder has changed"):
+        service.setup_windows_sandbox("task", CREDS)
+    assert calls == [local.root]
