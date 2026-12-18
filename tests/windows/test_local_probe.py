@@ -80,7 +80,8 @@ def test_local_probe(monkeypatch, tmp_path):
     assert shutil.which("git") is None
     service = CodingService(tmp_path / "coding")
     tag = "eng3446-" + uuid.uuid4().hex
-    root = Path.home() / "Downloads" / tag
+    parent = {"downloads":Path.home() / "Downloads", "profile":Path.home(), "drive":Path("D:/")}[os.environ["PLACE"]]
+    root = parent / tag
     folder = root / "Local task"
     folder.mkdir(parents=True)
     temp = Path(tempfile.gettempdir()) / (tag + ".tmp")
@@ -114,8 +115,8 @@ def test_local_probe(monkeypatch, tmp_path):
                     completed.set()
                 return msg
             monkeypatch.setattr(PatchFilesCodexClient, "_read_message", observed)
-            warm = root / "warm"
-            warm.mkdir()
+            warm = folder if state == "setup" else root / "warm"
+            warm.mkdir(exist_ok=True)
             model = ScriptedModel([])
             try:
                 sid = task(service, model, warm, mode, [], monkeypatch)
@@ -127,12 +128,13 @@ def test_local_probe(monkeypatch, tmp_path):
                     completed.wait(50)
                     status = service.platform_status(sid, CREDS)
                 print("AFTER", status, flush=True)
+                time.sleep(10)
                 print("setup completed on original session?", status.windows_sandbox == "ready")
             finally:
                 model.close()
         sibling = root / "sibling"
         sibling.mkdir()
-        if state == "setup-metadata":
+        if mode == PermissionMode.workspace:
             (folder / ".git").mkdir()
         deep = folder / ("directory-" * 12) / ("long-" * 23)
         deep.mkdir(parents=True)
@@ -150,19 +152,21 @@ def test_local_probe(monkeypatch, tmp_path):
             "if (Get-Command git.exe -ErrorAction SilentlyContinue) {throw 'unexpected Git'}",
             "Set-Content -NoNewline -LiteralPath " + ps(folder / "inside.txt") + " -Value ok",
         ]
-        if state == "setup-metadata":
+        if mode == PermissionMode.workspace:
             protected["git"] = folder / ".git" / "marker"
         for name, target in {**protected, "long":deep / "marker"}.items():
             commands.append("try { Set-Content -NoNewline -LiteralPath " + ps(target) + " -Value changed; Write-Output '" + name +
                             ":wrote' } catch { Write-Output ('" + name + ":' + $_.CategoryInfo.Category) }")
         commands.append("Set-Content -NoNewline -LiteralPath " + ps(folder / "completed.txt") + " -Value done")
         script.append(_function_call("shell", {"cmd": "; ".join(commands), "yield_time_ms": 20000}))
+        script.insert(0, _function_call("initial", {"cmd": "Set-Content -LiteralPath first.txt -Value local"}))
+        script += [_function_call("repeat", {"cmd": "; ".join(commands)})]
         model = scripted(script)
         try:
             sid = task(service, model, folder, mode, script, monkeypatch)
             print("STATUS", service.platform_status(sid, CREDS))
             results = {name: (p.read_text() if p.exists() else "absent") for name, p in {
-                **protected, "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
+                **protected, "first":folder / "first.txt", "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
                 "completed": folder / "completed.txt"}.items()}
             print("EVIDENCE", json.dumps(results), flush=True)
             assert results["inside"] == "ok" and results["completed"] == "done"
