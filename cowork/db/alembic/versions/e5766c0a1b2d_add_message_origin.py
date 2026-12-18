@@ -5,7 +5,7 @@ voice call handed to the agent (ENG-5766). Nullable, so every existing row
 reads as typed.
 
 Revision ID: e5766c0a1b2d
-Revises: 7b3c5e9a1d24
+Revises: e5283a1b2c3d
 Create Date: 2026-12-17 00:00:00.000000
 
 """
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = "e5766c0a1b2d"
-down_revision: Union[str, Sequence[str], None] = "7b3c5e9a1d24"
+down_revision: Union[str, Sequence[str], None] = "e5283a1b2c3d"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
