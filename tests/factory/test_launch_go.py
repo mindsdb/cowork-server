@@ -293,6 +293,7 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "auto_memory_directory": None,
             "extra_folders": [],
             "library_folders": [],
+            "claude_trust": {"trusted_resources": [], "declined_resources": [], "trusted_folders": [], "declined_folders": []},
             "plugin_skills": answer["plugin_skills"],
             "sideload_locked": False,
         }
