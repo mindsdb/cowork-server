@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         state: [setup]
-        place: [downloads]
-        variant: [baseline, exclude, private]
+        place: [downloads, drive]
+        variant: [exclude]
         mode: [supervised, workspace]
     steps:
       - uses: actions/checkout@v5

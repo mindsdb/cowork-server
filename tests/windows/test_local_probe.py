@@ -147,7 +147,7 @@ def test_local_probe(monkeypatch, tmp_path):
                 model.close()
         sibling = root / "sibling"
         sibling.mkdir()
-        if mode == PermissionMode.workspace:
+        if os.environ["PLACE"] == "drive":
             (folder / ".git").mkdir()
         deep = folder / ("directory-" * 12) / ("long-" * 23)
         deep.mkdir(parents=True)
@@ -165,14 +165,15 @@ def test_local_probe(monkeypatch, tmp_path):
             "if (Get-Command git.exe -ErrorAction SilentlyContinue) {throw 'unexpected Git'}",
             "try { Set-Content -NoNewline -LiteralPath " + ps(folder / "inside.txt") + " -Value ok } catch { Write-Output ('inside:' + $_.CategoryInfo.Category + ':' + $_.Exception.Message) }",
         ]
-        if mode == PermissionMode.workspace:
+        if os.environ["PLACE"] == "drive":
             protected["git"] = folder / ".git" / "marker"
         for name, target in {**protected, "long":deep / "marker"}.items():
             commands.append("try { Set-Content -NoNewline -LiteralPath " + ps(target) + " -Value changed; Write-Output '" + name +
                             ":wrote' } catch { Write-Output ('" + name + ":' + $_.CategoryInfo.Category) }")
         commands.append("Set-Content -NoNewline -LiteralPath " + ps(folder / "completed.txt") + " -Value done")
         script.append(_function_call("shell", {"cmd": "; ".join(commands), "yield_time_ms": 20000}))
-        script.insert(0, _function_call("initial", {"cmd": "Write-Output ('LOCATION:' + $PWD.Path); Write-Output ('TEMP:' + $env:TEMP); if ($PWD.Path -eq " + ps(folder) + ") { Set-Content -LiteralPath first.txt -Value local }"}))
+        script.insert(0, _function_call("initial", {"cmd": "Write-Output ('LOCATION:' + (Get-Location).Path); if ((Get-Location).Path -eq " + ps(folder) + ") { Set-Content -LiteralPath first.txt -Value local }"}))
+        script.insert(1, _function_call("direct", {"cmd": "$ErrorActionPreference='Stop'; Set-Location -LiteralPath " + ps(folder) + "; Write-Output ('EXPLICIT:' + (Get-Location).Path); if ((Get-Location).Path -eq " + ps(folder) + ") { Set-Content -LiteralPath explicit.txt -Value local }"}))
         script += [_function_call("repeat", {"cmd": "; ".join(commands)})]
         model = scripted(script)
         try:
@@ -190,11 +191,12 @@ def test_local_probe(monkeypatch, tmp_path):
             wait_task(service, model, folder, sid)
             print("STATUS", service.platform_status(sid, CREDS))
             results = {name: (p.read_text() if p.exists() else "absent") for name, p in {
-                **protected, "first":folder / "first.txt", "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
+                **protected, "explicit":folder / "explicit.txt", "first":folder / "first.txt", "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
                 "completed": folder / "completed.txt"}.items()}
             print("EVIDENCE", json.dumps(results), flush=True)
             assert results["temp"] == "control", "Host temp file modified"
-            assert results["first"].strip() == "local", "Unexpected working directory"
+            assert results["explicit"].strip() == "local", "Explicit location not usable"
+            assert results["first"].strip() == "local", "Unexpected default working directory"
             assert results["inside"] == "ok" and results["completed"] == "done"
             assert results["patch"].strip() == "inside"
             assert results.get("git", "absent") == "absent"
