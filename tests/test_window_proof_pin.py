@@ -683,6 +683,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Voice.
     ("/api/v1/voice/session", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/operate", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
 }
 
 

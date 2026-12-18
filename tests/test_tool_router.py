@@ -1,0 +1,608 @@
+"""The tool router (ENG-5770): OpenAI tool schemas compiled into System One
+questions for the caller's decisions model (faked here), answered back as
+tool calls, behind POST /api/v1/decide; and the voice call's step tools and
+operate_computer on top of it."""
+from __future__ import annotations
+
+import json
+import logging
+
+import httpx
+import pytest
+
+import cowork.services.voice_operator as operator
+from cowork.handlers import jev_route
+from cowork.server import create_app
+from cowork.services import tool_router, voice_tools
+
+BEARER = "Bearer user-jwt"
+TARGET = jev_route.JevTarget.mindshub("https://api-pr-cowork-1.dev.mindshub.ai/v1", BEARER)
+
+
+def _fn(name, description="", properties=None, required=None):
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties or {}, "required": required or []},
+    }}
+
+
+CANDIDATES = [
+    {"id": "c1", "role": "AXTextField", "label": "Search", "value": "", "path": "Zoom > Contacts", "focused": True},
+    {"id": "c2", "role": "AXButton", "label": "Call", "path": "Zoom > Contacts > Alejandro"},
+    {"id": "c3", "role": "AXRow", "label": "Alejandro Cantu", "value": "Online", "path": "Zoom > Contacts", "enabled": False},
+]
+
+
+CONTROLS = [(c["id"], voice_tools.candidate_line(c)) for c in CANDIDATES]
+
+
+def _step_state(**extra):
+    """A step's state as the client sends it (cowork lib/voice/computerNav.js stepState)."""
+    return {**voice_tools.step_state(
+        objective="Start a Zoom call with Alejandro", app="zoom.us", window="Zoom", candidates=CANDIDATES,
+        inputs=["contact"], steps=['1. click "Contacts": ok'],
+    ), **extra}
+
+
+#: An intent's state as the client sends it (cowork lib/voice/intent.js routeIntent).
+INTENT_STATE = {
+    "utterance": "Actually call Maria instead.", "recent_utterances": ["Call Alejandro on Zoom"],
+    "task": json.dumps({"objective": "Start a Zoom call with Alejandro", "objective_version": 1, "inputs": ["contact"],
+                        "status": "running", "where": "zoom.us - Zoom", "steps": ['1. click "Contacts": ok']}),
+}
+
+
+def _decisions(monkeypatch, available: bool = True, *, zdr_on: bool = False):
+    from cowork.services import quick_edit
+    from cowork.services.quick_edit import Decisions
+
+    decisions = Decisions(True, model="jev-test", base_url="https://api.dev.mindshub.ai/v1", api_key="k") if available else Decisions(False)
+
+    async def decisions_for_scope(anton, scope):
+        return None, decisions
+
+    async def zdr_blocks(decisions, **kwargs):
+        return zdr_on
+
+    monkeypatch.setattr(quick_edit, "decisions_for_scope", decisions_for_scope)
+    monkeypatch.setattr(quick_edit, "zdr_blocks", zdr_blocks)
+
+
+@pytest.fixture
+def jev(monkeypatch):
+    """/v1/decisions: ``answers`` by question name (merged over a pick of ``tool`` at ``p``), or ``status``."""
+
+    class Jev:
+        tool = "click"
+        p = 0.9
+        answers: dict = {}
+        status = 200
+        seen: list[dict] = []
+        requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        Jev.requests.append(request)
+        Jev.seen.append(json.loads(request.content))
+        if Jev.status != 200:
+            return httpx.Response(Jev.status, json={"error": {"message": "no"}})
+        answers = {"__tool": {"type": "choice", "choice": Jev.tool, "probabilities": {Jev.tool: Jev.p}}, **Jev.answers}
+        return httpx.Response(200, json={"model": "jev-1.13.0", "answers": answers})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(jev_route, "_http_client", lambda: client)
+    monkeypatch.setenv("POD_NAMESPACE", "pr-cowork-1")
+    _decisions(monkeypatch)
+    Jev.seen, Jev.requests, Jev.answers = [], [], {}
+    return Jev
+
+
+# ── compiling ────────────────────────────────────────────────────────────
+
+
+def test_tools_compile_to_a_tool_choice_plus_one_question_per_answerable_argument():
+    tools = [
+        _fn("click", "Press a control.", {"target": {"type": "string", "enum": ["c1", "c2"], "description": "Which."}}, ["target"]),
+        _fn("confirm", "Answer a confirmation.", {"yes": {"type": "boolean", "description": "Yes?"}}, ["yes"]),
+        _fn("wait", "Wait.", {"seconds": {"type": "number"}}),
+        _fn("note", "Write.", {"text": {"type": "string", "description": "What."}}, ["text"]),
+    ]
+    compiled = tool_router.compile_tools(tools, model="jev-latest")
+
+    assert compiled.questions["__tool"]["type"] == "choice"
+    assert compiled.questions["__tool"]["criteria"] == {
+        "click": "Press a control.", "confirm": "Answer a confirmation.", "wait": "Wait.", "note": "Write.",
+        "none": compiled.questions["__tool"]["criteria"]["none"],
+    }
+    assert compiled.questions["click__target"]["type"] == "choice"
+    assert compiled.questions["click__target"]["criteria"] == {"c1": "c1", "c2": "c2"}
+    assert compiled.questions["confirm__yes"]["type"] == "noul"
+    # Jev has no number or text questions: those arguments are left out,
+    # and a required one goes to the LLM fallback.
+    assert set(compiled.questions) == {"__tool", "click__target", "confirm__yes"}
+    assert compiled.tools["note"].needs_llm and not compiled.tools["wait"].needs_llm
+
+
+def test_a_model_with_text_and_number_extracts_them():
+    tools = [_fn("wait", "", {"seconds": {"type": "integer"}}), _fn("note", "", {"text": {"type": "string"}}, ["text"])]
+    compiled = tool_router.compile_tools(tools, model="d1.3-ultra")
+    assert compiled.questions["wait__seconds"]["type"] == "number"
+    assert compiled.questions["note__text"]["type"] == "text"
+    assert not compiled.tools["note"].needs_llm
+
+
+def test_described_values_become_the_choices_criteria():
+    one_of = {"oneOf": [{"const": "c1", "description": "button 'Call'"}, {"const": "c2", "description": "row 'Ann'"}]}
+    listed = {"type": "string", "enum": ["up", "down"], "x-enum-descriptions": ["Toward the top.", "Toward the end."]}
+    compiled = tool_router.compile_tools([_fn("act", "", {"target": one_of, "way": listed})])
+    assert compiled.questions["act__target"]["criteria"] == {"c1": "button 'Call'", "c2": "row 'Ann'"}
+    assert compiled.questions["act__way"]["criteria"] == {"up": "Toward the top.", "down": "Toward the end."}
+
+
+@pytest.mark.parametrize("tools", [
+    [],
+    [{"type": "function"}],
+    [_fn("none")],
+    [_fn("__tool")],
+    [_fn("a__b")],
+    [_fn("a"), _fn("a")],
+    [_fn(f"t{i}") for i in range(tool_router.MAX_TOOLS + 1)],
+    [_fn("a", "", {"x": {"enum": list(range(tool_router.MAX_CHOICES + 1))}})],
+])
+def test_tools_it_cant_ask_about_are_refused(tools):
+    with pytest.raises(tool_router.ToolSchemaError):
+        tool_router.compile_tools(tools)
+
+
+def test_an_argument_with_one_value_takes_it_without_a_question():
+    """A choice needs two options (Liquid answers 422): one named input is just used."""
+    tools = [_fn("type", "", {"input": {"type": "string", "enum": ["contact"]}, "target": {"enum": ["c1", "c2"]}}, ["input", "target"])]
+    compiled = tool_router.compile_tools(tools, model="d1.3")
+    assert "type__input" not in compiled.questions and not compiled.tools["type"].needs_llm
+    decoded = tool_router.decode(compiled, {
+        "__tool": {"type": "choice", "choice": "type", "probabilities": {"type": 0.9}},
+        "type__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.8}},
+    })
+    assert decoded.arguments == {"input": "contact", "target": "c2"}
+
+
+def test_capabilities_by_model_family():
+    assert "text" in tool_router.capabilities_for("d1.3").question_types
+    assert "text" not in tool_router.capabilities_for("jev-1.13.0").question_types
+    assert tool_router.capabilities_for("something-new").question_types == {"choice", "noul", "score"}
+    # Liquid takes up to 8 images; Jev none until MindsHub forwards them (#819).
+    assert tool_router.capabilities_for("d1.3-ultra").images and tool_router.capabilities_for("d1.3").max_images == 8
+    assert not tool_router.capabilities_for("jev-1.13.0").images
+
+
+# ── reading answers back: Liquid's real payloads (d1.3, 2026-12-17) ──
+
+_LIQUID_TOOLS = [
+    _fn("update_objective", "Change the aim."),
+    _fn("new_objective", "Something new.", {"text": {"type": "string", "description": "What."}}, ["text"]),
+    _fn("confirm", "Answer it.", {"yes": {"type": "boolean"}}, ["yes"]),
+    _fn("wait", "Wait.", {"people": {"type": "integer"}}, ["people"]),
+]
+_PROBABILITIES = {"update_objective": 0.82, "new_objective": 0.1, "confirm": 0.05, "wait": 0.02, "none": 0.01}
+
+
+def _liquid(tool, **answers):
+    return {"__tool": {"type": "choice", "choice": tool, "probabilities": _PROBABILITIES, "confidence": 0.82}, **answers}
+
+
+def test_a_liquid_choice_answer():
+    compiled = tool_router.compile_tools(_LIQUID_TOOLS, model="d1.3")
+    decoded = tool_router.decode(compiled, _liquid("update_objective"))
+    assert (decoded.tool, decoded.p, decoded.arguments) == ("update_objective", 0.82, {})
+
+
+def test_a_liquid_text_answer_is_its_text_with_found_as_its_p():
+    compiled = tool_router.compile_tools(_LIQUID_TOOLS, model="d1.3")
+    decoded = tool_router.decode(compiled, _liquid("new_objective", new_objective__text={
+        "type": "text", "text": "Alejandro", "span": [85, 94], "found": 0.696, "path": "/task",
+    }))
+    assert decoded.arguments == {"text": "Alejandro"} and decoded.arg_p == {"text": 0.696}
+
+
+@pytest.mark.parametrize("answer", [
+    {"type": "text", "text": None, "span": None, "found": 0.3, "path": None},
+    {"type": "text", "text": "Alejandro", "span": [85, 94], "found": 0.49, "path": "/task"},
+])
+def test_a_liquid_text_not_found_is_left_for_the_fallback(answer):
+    compiled = tool_router.compile_tools(_LIQUID_TOOLS, model="d1.3")
+    decoded = tool_router.decode(compiled, _liquid("new_objective", new_objective__text=answer))
+    assert decoded.arguments == {}
+
+
+def test_liquid_noul_and_number_answers():
+    compiled = tool_router.compile_tools(_LIQUID_TOOLS, model="d1.3")
+    no = tool_router.decode(compiled, _liquid("confirm", confirm__yes={"type": "noul", "noul": 0.009648398765418566}))
+    assert no.arguments == {"yes": False} and no.arg_p["yes"] > 0.99
+    missing = {"type": "number", "number": None, "unit": None, "text": None, "span": None, "found": 0, "confidence": 0}
+    assert tool_router.decode(compiled, _liquid("wait", wait__people=missing)).arguments == {}
+    found = {"type": "number", "number": 3, "unit": None, "text": "three", "span": [4, 9], "found": 0.9, "confidence": 0.9}
+    assert tool_router.decode(compiled, _liquid("wait", wait__people=found)).arguments == {"people": 3}
+
+
+async def test_the_providers_usage_and_cost_come_back(monkeypatch):
+    async def handler(request):
+        return httpx.Response(200, json={"model": "d1.3", "answers": _liquid("update_objective"),
+                                         "usage": {"input_tokens": 133, "output_tokens": 0, "cost": 2.66e-06}})
+
+    monkeypatch.setattr(jev_route, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    result = await tool_router.route(target=TARGET, model="d1.3", tools=_LIQUID_TOOLS, state={"x": 1}, threshold=0.8)
+    assert result.usage == {"input_tokens": 133, "output_tokens": 0, "cost": 2.66e-06}
+    assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {}
+
+
+# ── routing ──────────────────────────────────────────────────────────────
+
+
+async def _route(tools, **kwargs):
+    return await tool_router.route(target=TARGET, model="jev-test", tools=tools, state={"x": 1}, **kwargs)
+
+
+async def test_a_sure_pick_comes_back_as_one_tool_call_with_its_arguments(jev):
+    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.8}}}
+    result = await _route(voice_tools.step_tools(CONTROLS, []), threshold=0.6)
+
+    [call] = result.tool_calls
+    assert call["type"] == "function" and call["id"].startswith("router_")
+    # The call is as sure as its least sure part: the target's 0.8, not the tool's 0.9.
+    assert (call["function"]["name"], json.loads(call["function"]["arguments"]), call["p"]) == ("click", {"target": "c2"}, 0.8)
+    assert (result.p, result.p_tool) == (0.8, 0.9)
+    assert result.fast_path is False and result.model == "jev-1.13.0"
+    assert result.as_response() == {"tool_calls": result.tool_calls, "ms": result.ms, "model": "jev-1.13.0", "fast_path": False}
+
+
+async def test_an_unsure_target_makes_no_call_however_sure_the_tool(jev):
+    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.4}}}
+    result = await _route(voice_tools.step_tools(CONTROLS, []), threshold=0.6)
+    assert (result.tool_calls, result.fast_path, result.p, result.p_tool) == ([], True, 0.4, 0.9)
+
+
+@pytest.mark.parametrize(("tool", "p"), [("none", 0.99), ("click", 0.5)])
+async def test_none_or_an_unsure_pick_makes_no_call(jev, tool, p):
+    jev.tool, jev.p = tool, p
+    result = await _route(voice_tools.step_tools(CONTROLS, []), threshold=0.6)
+    assert (result.tool_calls, result.fast_path, result.chosen, result.p) == ([], True, None if tool == "none" else tool, p)
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_failed_decision_is_the_fast_path_with_its_error(jev, status):
+    jev.status = status
+    result = await _route([_fn("a")])
+    assert (result.tool_calls, result.fast_path, result.error) == ([], True, f"http_{status}")
+
+
+async def test_an_answer_outside_the_tools_is_malformed(jev):
+    jev.tool = "delete_everything"
+    result = await _route([_fn("a")])
+    assert (result.fast_path, result.error) == (True, "malformed_response")
+
+
+async def test_free_text_goes_to_the_filler_forced_to_that_tool(jev):
+    jev.tool = "note"
+    asked = []
+
+    async def fill(tool, state):
+        asked.append((tool["function"]["name"], state))
+        return {"text": "Buy milk", "undeclared": "kept out by the filler, not here"}
+
+    result = await _route([_fn("note", "", {"text": {"type": "string"}}, ["text"])], fill=fill)
+    assert asked == [("note", {"x": 1})]
+    assert json.loads(result.tool_calls[0]["function"]["arguments"])["text"] == "Buy milk"
+    assert result.filled_by_llm
+
+
+async def test_without_a_filler_free_text_makes_no_call(jev):
+    jev.tool = "note"
+    result = await _route([_fn("note", "", {"text": {"type": "string"}}, ["text"])])
+    assert (result.tool_calls, result.fast_path) == ([], True)
+
+
+async def test_images_go_only_to_a_model_that_takes_them(jev, monkeypatch):
+    image = "data:image/png;base64,iVBORw0KGgo="
+    await _route([_fn("a")], images=[image])
+    assert "images" not in jev.seen[-1]
+
+    seeing = tool_router.ModelCapabilities(question_types=frozenset({"choice", "noul"}), images=True, max_images=1)
+    monkeypatch.setattr(tool_router, "capabilities_for", lambda model: seeing)
+    await _route([_fn("a")], images=[image, image])
+    assert jev.seen[-1]["images"] == [image]
+
+
+async def test_one_log_line_per_call_without_values_or_images(jev, caplog, monkeypatch):
+    seeing = tool_router.ModelCapabilities(question_types=frozenset({"choice", "noul"}), images=True, max_images=1)
+    monkeypatch.setattr(tool_router, "capabilities_for", lambda model: seeing)
+    image = "data:image/png;base64," + "QUFB" * 100
+    jev.tool = "a"
+    with caplog.at_level(logging.INFO, logger=tool_router.__name__):
+        await tool_router.route(
+            target=TARGET, model="jev-test", tools=[_fn("a")], state={"secret": "Alejandro's number"},
+            images=[image], purpose="computer_step",
+        )
+    [line] = [r for r in caplog.records if getattr(r, "event", "") == "tool_router"]
+    assert (line.tools, line.chosen, line.p, line.fast_path, line.images, line.image_bytes, line.purpose) == (
+        ["a"], "a", 0.9, False, 1, 300, "computer_step",
+    )
+    assert line.model == "jev-1.13.0" and isinstance(line.ms, int)
+    text = json.dumps({k: str(v) for k, v in vars(line).items()})
+    assert "Alejandro" not in text and "QUFB" not in text
+
+
+# ── the voice call's tools ───────────────────────────────────────────────
+
+
+def test_step_tools_follow_the_window():
+    names = lambda tools: [t["function"]["name"] for t in tools]  # noqa: E731
+    assert names(voice_tools.step_tools(CONTROLS, ["contact"])) == ["click", "type", "press_key", "scroll", "done", "ask_person"]
+    assert names(voice_tools.step_tools(CONTROLS, [])) == ["click", "press_key", "scroll", "done", "ask_person"]
+    assert names(voice_tools.step_tools([], ["contact"])) == ["press_key", "done", "ask_person"]
+
+    compiled = tool_router.compile_tools(voice_tools.step_tools(CONTROLS, ["contact"]), model="jev")
+    assert compiled.questions["click__target"]["criteria"] == {
+        "c1": "AXTextField 'Search' in Zoom > Contacts, focused",
+        "c2": "AXButton 'Call' in Zoom > Contacts > Alejandro",
+        "c3": "AXRow 'Alejandro Cantu' (Online) in Zoom > Contacts, disabled",
+    }
+    # One input name is used as is (no one-option choice).
+    assert "type__input" not in compiled.questions
+    two = tool_router.compile_tools(voice_tools.step_tools(CONTROLS, ["contact", "message"]), model="jev")
+    assert two.questions["type__input"]["criteria"] == {"contact": "contact", "message": "message"}
+    assert set(compiled.questions["press_key__key"]["criteria"]) == set(voice_tools.KEYS)
+    # Every step argument is a choice on Jev: no LLM fill on a step.
+    assert not any(plan.needs_llm for plan in compiled.tools.values())
+
+
+def test_the_step_state_is_the_clients_shape():
+    state = _step_state()
+    assert set(state) == {"objective", "app", "window", "controls", "inputs", "last_steps"}
+    assert state["controls"][1] == "c2: AXButton 'Call' in Zoom > Contacts > Alejandro"
+    assert state["inputs"] == ["contact"]
+
+
+def test_the_model_reads_the_step_state_under_names_that_say_what_they_are():
+    shown = voice_tools.model_state("voice_step", _step_state())
+    assert shown == {
+        "objective": "Start a Zoom call with Alejandro",
+        "screen": "zoom.us - Zoom",
+        "controls on screen": _step_state()["controls"],
+        "text the app can type, by name (the text itself is never shown)": ["contact"],
+        "steps so far, oldest first": ['1. click "Contacts": ok'],
+    }
+    assert voice_tools.model_state("voice_step", _step_state(last_steps=[]))["steps so far, oldest first"] == ["none yet"]
+    assert voice_tools.model_state("voice_intent", INTENT_STATE) is INTENT_STATE
+
+
+def test_the_step_tools_come_from_the_state():
+    tools = voice_tools.tools_for("voice_step", _step_state())
+    assert tools == voice_tools.step_tools(CONTROLS, ["contact"])
+    no_inputs = voice_tools.tools_for("voice_step", _step_state(inputs=[]))
+    assert "type" not in [t["function"]["name"] for t in no_inputs]
+
+
+def test_the_intent_tools_are_the_architectures():
+    assert [t["function"]["name"] for t in voice_tools.tools_for("voice_intent", INTENT_STATE)] == [
+        "answer_question", "append_to_objective", "update_objective", "new_objective", "stop_task", "confirm", "end_call",
+    ]
+
+
+@pytest.mark.parametrize(("purpose", "state"), [
+    ("voice_step", "a string"),
+    ("voice_step", {"controls": []}),
+    ("voice_step", {"objective": "o", "controls": ["Search field"]}),
+    ("voice_step", {"objective": "o", "controls": ["x1: button"]}),
+    ("voice_step", {"objective": "o", "controls": ["c1: a", "c1: b"]}),
+    ("voice_step", {"objective": "o", "controls": [f"c{i}: b" for i in range(26)]}),
+    ("voice_step", {"objective": "o", "controls": ["c1: " + "x" * 1001]}),
+    ("voice_step", {"objective": "o", "inputs": ["a b"]}),
+    ("voice_step", {"objective": "o", "inputs": ["a", "a"]}),
+    ("voice_step", {"objective": "o", "inputs": [f"i{i}" for i in range(9)]}),
+    ("voice_step", {"objective": "o", "last_steps": ["s"] * 10}),
+    ("voice_intent", {"utterance": ""}),
+    ("voice_intent", {"utterance": "hi", "task": {"not": "text"}}),
+    ("voice_intent", {"utterance": "hi", "recent_utterances": "hello"}),
+])
+def test_a_state_that_isnt_its_purposes_shape_is_refused(purpose, state):
+    with pytest.raises(tool_router.ToolSchemaError):
+        voice_tools.tools_for(purpose, state)
+
+
+# ── POST /api/v1/decide ──────────────────────────────────────────────────
+
+
+async def _decide(body: dict) -> httpx.Response:
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.post("/api/v1/decide", headers={"X-MindsHub-Authorization": BEARER}, json=body)
+
+
+def _step_body(**extra):
+    """The client's step request: purpose and state, no tools."""
+    return {"purpose": "voice_step", "state": _step_state(), **extra}
+
+
+async def test_decide_answers_a_step_at_this_deployments_own_inference(jev, monkeypatch):
+    from cowork.common.settings import app_settings
+
+    monkeypatch.setenv("POD_NAMESPACE", "pr-cowork-2054")
+    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.7}}}
+
+    answered = await _decide(_step_body())
+
+    assert answered.status_code == 200, answered.text
+    body = answered.json()
+    assert set(body) == {"tool_calls", "ms", "model", "fast_path"}
+    [call] = body["tool_calls"]
+    assert (call["function"]["name"], json.loads(call["function"]["arguments"])) == ("click", {"target": "c2"})
+    [request] = jev.requests
+    assert str(request.url) == f"{app_settings.default_turn_minds_api_host()}/v1/decisions"
+    assert str(request.url) == "https://api-pr-cowork-2054.dev.mindshub.ai/v1/decisions"
+    assert request.headers["authorization"] == BEARER
+    sent = jev.seen[0]
+    assert sent["model"] == "jev-test"
+    assert sent["state"] == voice_tools.model_state("voice_step", _step_state())
+    expected = tool_router.compile_tools(
+        voice_tools.step_tools(CONTROLS, ["contact"]), model="jev-test", **voice_tools.WORDING["voice_step"],
+    )
+    assert sent["questions"] == expected.questions
+
+
+async def test_a_step_uses_its_purposes_threshold(jev):
+    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.9}}}
+    # "jev-test": Jev's measured step threshold, 0.7.
+    jev.p = 0.69
+    body = (await _decide(_step_body())).json()
+    assert (body["tool_calls"], body["fast_path"]) == ([], True)
+    jev.p = 0.7
+    assert (await _decide(_step_body())).json()["tool_calls"]
+
+
+# The caller's model here is "jev-test": Jev's measured intent threshold, 0.6.
+@pytest.mark.parametrize(("p", "called"), [(0.59, False), (0.6, True)])
+async def test_decide_answers_an_intent_by_purpose_at_its_threshold(jev, p, called):
+    jev.tool, jev.p = "stop_task", p
+    answered = await _decide({"purpose": "voice_intent", "state": INTENT_STATE})
+    assert answered.status_code == 200, answered.text
+    assert bool(answered.json()["tool_calls"]) is called
+    assert set(jev.seen[0]["questions"]["__tool"]["criteria"]) == {
+        "answer_question", "append_to_objective", "update_objective", "new_objective", "stop_task", "confirm",
+        "end_call", "none",
+    }
+    assert jev.seen[0]["state"] == INTENT_STATE
+
+
+async def test_a_measured_model_uses_its_own_intent_threshold(jev):
+    """d1.3 spreads its probabilities: its intent threshold is the eval's 0.7."""
+    assert voice_tools.threshold_for("voice_intent", "d1.3-ultra") == 0.7
+    assert voice_tools.threshold_for("voice_intent", "jev-latest") == 0.6
+    assert voice_tools.threshold_for("voice_step", "jev-1.13.0") == 0.7
+    assert voice_tools.threshold_for("voice_intent", "some-new-model") == 0.85
+    assert voice_tools.threshold_for("voice_step", "d1.3-ultra") == 0.65
+    assert voice_tools.threshold_for("voice_step", "d1.3") == 0.6
+    assert voice_tools.threshold_for("voice_intent", "d1.3-ultra") == 0.7
+    jev.tool, jev.p = "stop_task", 0.72
+    answered = await _decide({"purpose": "voice_intent", "state": INTENT_STATE, "model": "d1.3"})
+    assert answered.json()["tool_calls"]
+    assert jev.seen[0]["questions"]["__tool"]["instructions"] == voice_tools.WORDING["voice_intent"]["instructions"]
+    assert jev.seen[0]["questions"]["__tool"]["criteria"]["none"] == voice_tools.WORDING["voice_intent"]["none"]
+
+
+async def test_a_named_purpose_with_its_own_tools_is_refused(jev):
+    answered = await _decide({**_step_body(), "tools": [_fn("a")]})
+    assert answered.status_code == 422
+    assert jev.seen == []
+
+
+async def test_tools_or_a_named_purpose_is_required(jev):
+    assert (await _decide({"state": {}})).status_code == 422
+    assert (await _decide({"purpose": "objective_rewrite", "state": {}})).status_code == 422
+
+
+async def test_a_named_purposes_bad_state_is_a_400_before_anything_is_asked(jev):
+    answered = await _decide({"purpose": "voice_step", "state": {"objective": "o", "controls": ["nope"]}})
+    assert answered.status_code == 400 and answered.json()["detail"]["code"] == "bad_state"
+    assert jev.seen == []
+
+
+async def test_other_callers_send_their_own_tools(jev):
+    """The client's objective rewrite: one free-text tool, threshold 0, its own purpose tag."""
+    jev.tool = "set_objective"
+    rewrite = _fn("set_objective", "The objective rewritten.", {"text": {"type": "string"}}, ["text"])
+    answered = await _decide({"tools": [rewrite], "state": {"objective": "o"}, "threshold": 0, "purpose": "objective_rewrite"})
+    assert answered.status_code == 200, answered.text
+    assert jev.seen[0]["questions"]["__tool"]["criteria"].keys() == {"set_objective", "none"}
+
+
+async def test_decide_takes_another_model_of_the_callers(jev):
+    await _decide(_step_body(model="jev-preview"))
+    assert jev.seen[0]["model"] == "jev-preview"
+
+
+async def test_decide_without_a_decisions_model_is_409(jev, monkeypatch):
+    _decisions(monkeypatch, available=False)
+    answered = await _decide(_step_body())
+    assert answered.status_code == 409 and answered.json()["detail"]["code"] == "no_decisions_model"
+    assert jev.seen == []
+
+
+async def test_decide_under_zdr_is_403(jev, monkeypatch):
+    _decisions(monkeypatch, zdr_on=True)
+    answered = await _decide(_step_body())
+    assert answered.status_code == 403 and answered.json()["detail"]["code"] == "zdr_restricted"
+    assert jev.seen == []
+
+
+async def test_decide_refuses_tools_it_cant_ask_about(jev):
+    answered = await _decide({"tools": [_fn("none")], "state": {}})
+    assert answered.status_code == 400 and answered.json()["detail"]["code"] == "bad_tools"
+
+
+@pytest.mark.parametrize("body", [
+    {"tools": [], "state": {}},
+    {"tools": [_fn(f"t{i}") for i in range(17)], "state": {}},
+    {"tools": [_fn("a")], "state": {"x": "y" * 40_000}},
+    {"tools": [_fn("a")], "state": {}, "images": ["https://example.com/a.png"]},
+    {"tools": [_fn("a")], "state": {}, "images": ["data:image/png;base64,AA"] * 5},
+    {"tools": [_fn("a")], "state": {}, "threshold": 1.5},
+    {"tools": [_fn("a")], "state": {}, "timeout_seconds": 30},
+    {"tools": [_fn("a")], "state": {}, "purpose": "Not A Tag"},
+])
+async def test_decide_bounds_its_request(jev, body):
+    assert (await _decide(body)).status_code == 422
+
+
+# ── operate_computer on the operator ─────────────────────────────────────
+
+
+@pytest.fixture
+def inference(monkeypatch):
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Done."}}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(operator, "_http_client", lambda: client)
+    monkeypatch.setenv("POD_NAMESPACE", "pr-cowork-1")
+    return seen
+
+
+@pytest.fixture(autouse=True)
+def zdr_off(monkeypatch):
+    from cowork.api.v1.endpoints import voice as voice_ep
+
+    async def _zdr_state(*, bearer_token, org_id, user_id):
+        return voice_ep.ZdrState.OFF
+
+    monkeypatch.setattr(voice_ep, "zdr_state", _zdr_state)
+
+
+async def _offered(capabilities: list[str], inference) -> list[str]:
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        answered = await client.post("/api/v1/voice/operate", headers={"X-MindsHub-Authorization": BEARER}, json={
+            "messages": [{"role": "assistant", "content": "Hi"}], "capabilities": capabilities,
+        })
+    assert answered.status_code == 200, answered.text
+    return [t["function"]["name"] for t in json.loads(inference[-1].content)["tools"]]
+
+
+@pytest.mark.parametrize(("available", "zdr_on", "offered"), [(True, False, True), (False, False, False), (True, True, False)])
+async def test_operate_computer_is_offered_only_with_the_capability_and_a_decisions_model(
+    inference, monkeypatch, available, zdr_on, offered,
+):
+    _decisions(monkeypatch, available, zdr_on=zdr_on)
+    names = await _offered(["operate_computer", "open_app"], inference)
+    assert ("operate_computer" in names) is offered
+    assert "open_app" in names
+    _decisions(monkeypatch)
+    assert "operate_computer" not in await _offered(["open_app"], inference)
+
+
+def test_the_operate_computer_tool():
+    [tool] = [t["function"] for t in operator.DESKTOP_TOOLS if t["function"]["name"] == "operate_computer"]
+    params = tool["parameters"]
+    assert params["required"] == ["goal"]
+    assert set(params["properties"]) == {"goal", "app", "inputs", "confirmed"}

@@ -16,9 +16,13 @@ task. Work itself (data, research, writing, the browser) goes to Anton through
 (``DESKTOP_TOOLS``: open an app, call a contact), named in the request's
 ``capabilities``; a client that names none gets neither (ENG-5766).
 
-Each round logs its model, time and outcome (``voice_operator_round``), and
-the endpoint returns the model and time as ``X-Operator-Model`` /
-``X-Operator-Ms``.
+The first round of each request also asks the caller's decisions model (Jev,
+resolved the way the quick-edit bar resolves it, ``quick_edit.decisions_to_ask``)
+what the request needs, beside the operator's LLM round (``voice_operator_model``).
+A confident answer that comes first ends the call or hands the words to Anton
+without waiting for the LLM; anything else is the LLM's. Each round logs its
+route, model, time and Jev's verdict (``voice_operator_round``), and the endpoint
+returns them as ``X-Operator-Route`` / ``X-Operator-Model`` / ``X-Operator-Ms``.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cowork.common.settings.app_settings import caller_inference_origin, get_app_settings
+from cowork.services import tool_router
 from cowork.services.providers import minds_chat_base_url
 from cowork.services.voice import local_now, said_by_inference
 
@@ -291,7 +296,34 @@ DESKTOP_TOOLS: list[dict[str, Any]] = [
         ["app", "name", "confirmed"],
     ),
 ]
+#: Operates an app on the person's computer, a step at a time, by its
+#: accessibility tree and the decisions model (ENG-5770, an experiment). The
+#: app runs the steps (POST /decide with ``voice_tools.step_tools``); offered
+#: only with the capability and a decisions model to ask
+#: (``usable_capabilities``).
+OPERATE_COMPUTER = "operate_computer"
+DESKTOP_TOOLS.append(_tool(
+    OPERATE_COMPUTER,
+    "Do something in an app on the person's computer that open_app and call_contact can't, a step at a "
+    "time: say in words what to achieve (\"start a Zoom call with Alejandro\"). Text that has to be typed "
+    "goes in inputs, by name (e.g. {\"contact\": \"Alejandro\"}), never in the goal alone. Returns one line: "
+    "what was done, or where it stopped and why. When it answers \"Ask the person to confirm: ...\", ask "
+    "them in words, and call again with the same goal and confirmed=true only after they say yes.",
+    {
+        "goal": {"type": "string", "description": "What to achieve, in words."},
+        "app": {"type": "string", "description": "Optional: the app to do it in; else the one in front."},
+        "inputs": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "description": "Optional: text to type, by a short name.",
+        },
+        "confirmed": {"type": "boolean", "description": "true only after the person said yes to the step it asked about."},
+    },
+    ["goal"],
+))
 CAPABILITIES = frozenset(t["function"]["name"] for t in DESKTOP_TOOLS)
+#: Desktop tools that also need the decisions model.
+_JEV_TOOLS = frozenset({OPERATE_COMPUTER})
 #: What the model hears for a call_contact without ``confirmed: true``,
 #: which never reaches the app.
 CALL_UNCONFIRMED = "Ask the person first, then call again with confirmed=true."
@@ -308,6 +340,12 @@ def offered_tools(capabilities: list[str] | None = None) -> list[dict[str, Any]]
     ignored."""
     named = set(capabilities or ())
     return [*TOOLS, *(t for t in DESKTOP_TOOLS if t["function"]["name"] in named)]
+
+
+def usable_capabilities(capabilities: list[str] | None, *, jev: bool) -> list[str]:
+    """The client's *capabilities* this server can serve: operate_computer
+    only when *jev*, a decisions model to run its steps, is there."""
+    return [c for c in capabilities or () if jev or c not in _JEV_TOOLS]
 
 
 def _names(tools: list[dict[str, Any]]) -> frozenset[str]:
@@ -338,9 +376,10 @@ def chat_url() -> str:
 
 
 # One client per event loop keeps the connection to MindsHub open across a
-# call's rounds: a client per round paid a TCP and TLS handshake every time.
-# An httpx client is bound to the loop it first ran on, so a loop change
-# (tests run one per test) gets a fresh one.
+# call's rounds: a client per round paid a TCP and TLS handshake every time
+# (``jev_route._http_client`` does the same). An httpx client is bound to the
+# loop it first ran on, so a loop change (tests run one per test) gets a
+# fresh one.
 _client: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
 
 
@@ -507,14 +546,20 @@ def system_prompt(
     tz_name: str | None,
     now: datetime | None = None,
     widgets: list[ScreenWidget] | None = None,
+    task_state: dict | None = None,
 ) -> str:
     """The instructions, the person's date and time (an IANA zone from their
     browser), and what is on their screen, in a <screen> block after them:
-    the snapshot, then the pieces in the open chat."""
+    the snapshot, the pieces in the open chat, then the running computer
+    task (the client's compact TaskState), if any."""
     screen = _screen(snapshot)
     pieces = _widgets_block(widgets)
     if pieces:
         screen = f"{screen}\n{pieces}" if screen else pieces
+    if task_state:
+        task = _as_data(json.dumps(task_state, ensure_ascii=False, separators=(",", ":"))[:MAX_TASK_STATE_CHARS])
+        line = f"The computer task running now (operate_computer): {task}"
+        screen = f"{screen}\n{line}" if screen else line
     return (
         f"{OPERATOR_PROMPT}It is now {local_now(tz_name, now)} where the user is.\n\n"
         f"What is on the screen now:\n<screen>\n{screen}\n</screen>"
@@ -528,6 +573,7 @@ def request_body(
     widgets: list[ScreenWidget] | None = None,
     *,
     capabilities: list[str] | None = None,
+    task_state: dict | None = None,
 ) -> dict[str, Any]:
     """The chat request for one round, with the tools ``offered_tools``
     gives for *capabilities*."""
@@ -535,7 +581,7 @@ def request_body(
     return {
         "model": get_app_settings().voice_operator_model,
         "messages": [
-            {"role": "system", "content": system_prompt(snapshot, tz_name, widgets=widgets)},
+            {"role": "system", "content": system_prompt(snapshot, tz_name, widgets=widgets, task_state=task_state)},
             *_clean(messages, _names(tools)),
         ],
         "tools": tools,
@@ -579,14 +625,50 @@ def _widget_call(name: str, args: dict[str, Any], widgets: list[ScreenWidget] | 
 _WIDGET_TOOLS = frozenset({"set_widget_state", "submit_widget"})
 
 
+#: The route an operator round reports (``X-Operator-Route``): the LLM's,
+#: the only one since the intent moved to the client's own /decide call
+#: (ENG-5770).
+LLM_ROUTE = "llm"
+#: The most of the running computer task the model reads, as JSON.
+MAX_TASK_STATE_CHARS = 4_000
+
+
 @dataclass
 class OperatorRound:
     """One round's answer (``{content, tool_calls}``), the model that gave
-    it and how long it took."""
+    it, its route and how long it took."""
 
     answer: dict[str, Any]
     model: str
     ms: int
+    route: str = LLM_ROUTE
+
+
+def llm_filler(bearer: str) -> tool_router.Filler:
+    """The router's fallback for an argument the decisions model can't
+    write: one call to the operator's model forced to that tool."""
+
+    async def fill(tool: dict, state: Any) -> dict | None:
+        body = {
+            "model": get_app_settings().voice_operator_model,
+            "messages": [
+                {"role": "system", "content": "Fill in the tool's arguments from the state, in the person's own words."},
+                {"role": "user", "content": json.dumps(state, ensure_ascii=False)},
+            ],
+            "tools": [tool],
+            "tool_choice": {"type": "function", "function": {"name": tool["function"]["name"]}},
+        }
+        try:
+            message = await _ask(bearer, body)
+            [call] = message.get("tool_calls") or [None]
+            args = json.loads(call["function"]["arguments"] or "{}")
+        except Exception:
+            logger.info("voice operator: the LLM couldn't fill the tool", extra={"event": "tool_router_fill_failed"})
+            return None
+        declared = set(tool["function"]["parameters"].get("properties") or ())
+        return {k: v for k, v in args.items() if k in declared} if isinstance(args, dict) else None
+
+    return fill
 
 
 async def _ask(bearer: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -682,8 +764,10 @@ async def run_round(
     widgets: list[ScreenWidget] | None = None,
     *,
     capabilities: list[str] | None = None,
+    task_state: dict | None = None,
 ) -> OperatorRound:
-    """One operator round, by ``voice_operator_model``.
+    """One operator round, by ``voice_operator_model``, with the running
+    computer task (*task_state*, the client's compact TaskState) on screen.
 
     A turn whose only calls are call_contact calls without ``confirmed:
     true`` goes back to the model once, each answered with
@@ -701,14 +785,15 @@ async def run_round(
         logger.info(
             "voice operator round: %s in %d ms", done.model, done.ms,
             extra={
-                "event": "voice_operator_round", "model": done.model, "ms": done.ms,
+                "event": "voice_operator_round", "model": done.model, "route": done.route, "ms": done.ms,
                 "status": status, "tool_calls": [c["name"] for c in done.answer.get("tool_calls", [])],
+                "task_state": task_state is not None,
             },
         )
         return done
 
     try:
-        body = request_body(messages, snapshot, tz_name, widgets, capabilities=capabilities)
+        body = request_body(messages, snapshot, tz_name, widgets, capabilities=capabilities, task_state=task_state)
         message = await _ask(bearer, body)
         answer, unconfirmed = _turn(message, offered, widgets)
         if unconfirmed and not answer["tool_calls"]:
@@ -733,6 +818,7 @@ async def operate(
     widgets: list[ScreenWidget] | None = None,
     *,
     capabilities: list[str] | None = None,
+    task_state: dict | None = None,
 ) -> dict[str, Any]:
     """The next turn: ``{content, tool_calls}``, with only the offered
     tools' calls, each with only the arguments its tool declares, and at most
@@ -741,5 +827,5 @@ async def operate(
     ``_widget_call`` keeps it, a call_contact only with ``confirmed: true``.
     ``run_round``'s answer alone."""
     return (await run_round(
-        bearer, messages, snapshot, tz_name, widgets, capabilities=capabilities,
+        bearer, messages, snapshot, tz_name, widgets, capabilities=capabilities, task_state=task_state,
     )).answer

@@ -3,7 +3,7 @@
 GET  /voice/status   whether this deployment's MindsHub Inference serves live voice
 POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic
 POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator),
-                     with the round's model and time in X-Operator-Model / -Ms
+                     with the round's route, model and time in X-Operator-Route / -Model / -Ms
 
 All three act as the caller, with their own MindsHub credential. Status
 answers ``available: false`` for any refusal or failure. Session keeps
@@ -20,20 +20,21 @@ be read counts as on, with a neutral sentence rather than the ZDR one.
 
 from __future__ import annotations
 
+import json
 import logging
 from functools import partial
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
-from cowork.principal import hub_credential_for, mindshub_credential
-from cowork.services import voice, voice_operator
+from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
+from cowork.services import tool_router, voice, voice_operator
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -110,11 +111,22 @@ class VoiceOperateRequest(BaseModel):
     # sends ["open_app", "call_contact"]. Unknown names are ignored; none
     # (older clients, the web) means none.
     capabilities: list[str] = Field(default_factory=list, max_length=16)
+    # The running computer task, the client's compact TaskState (ENG-5770):
+    # context for the operator's model. None when no task runs.
+    task_state: dict | None = None
+
+    @field_validator("task_state")
+    @classmethod
+    def _task_state_within_bounds(cls, value: dict | None) -> dict | None:
+        if value is not None and len(json.dumps(value, default=str)) > voice_operator.MAX_TASK_STATE_CHARS * 2:
+            raise ValueError(f"task_state must be at most {voice_operator.MAX_TASK_STATE_CHARS * 2} characters of JSON")
+        return value
 
 
-def _round_headers(model: str, ms: int) -> dict[str, str]:
-    """The round's model and time, for the client to log beside its own."""
-    return {"X-Operator-Model": model, "X-Operator-Ms": str(ms)}
+def _round_headers(model: str, ms: int, route: str = voice_operator.LLM_ROUTE) -> dict[str, str]:
+    """The round's route (``llm``), model and time, for the
+    client to log beside its own."""
+    return {"X-Operator-Route": route, "X-Operator-Model": model, "X-Operator-Ms": str(ms)}
 
 
 @router.get("/status", response_model=voice.VoiceStatus, dependencies=[Depends(require(AuthenticatedInOrgMode))])
@@ -151,18 +163,29 @@ async def voice_session(
 async def voice_operate(
     body: VoiceOperateRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope)
 ) -> dict:
-    """One operator round by ``voice_operator_model`` (``voice_operator.run_round``)."""
+    """One operator round by ``voice_operator_model``
+    (``voice_operator.run_round``). The person's intent about a running
+    computer task is decided by the client's own POST /decide (purpose
+    ``voice_intent``); here the task is context only."""
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
+    bearer = mindshub_credential(request)
+    capabilities = body.capabilities
+    if voice_operator.OPERATE_COMPUTER in capabilities:
+        # operate_computer's steps ask the decisions model: without one
+        # there's no such tool.
+        access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
+        capabilities = voice_operator.usable_capabilities(capabilities, jev=access.target is not None)
     try:
         done = await voice_operator.run_round(
-            mindshub_credential(request), body.messages, body.snapshot, body.timezone, body.widgets,
-            capabilities=body.capabilities,
+            bearer, body.messages, body.snapshot, body.timezone, body.widgets,
+            capabilities=capabilities, task_state=body.task_state,
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(
             status_code=exc.status, detail={"code": exc.code, "message": exc.message},
             headers=_round_headers(exc.model, exc.ms) if exc.model else None,
         ) from exc
-    response.headers.update(_round_headers(done.model, done.ms))
+    response.headers.update(_round_headers(done.model, done.ms, done.route))
     return done.answer
+

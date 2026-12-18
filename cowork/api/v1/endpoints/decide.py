@@ -1,0 +1,115 @@
+"""POST /api/v1/decide: the tool router (ENG-5770, cowork.services.tool_router).
+
+Two forms:
+
+* **By purpose** (``voice_intent``, ``voice_step``): the app sends only the
+  ``state``, in that purpose's shape, and the server builds the tools from it
+  (``voice_tools.tools_for``), so the voice call's tool lists live only on
+  the server. ``tools`` alongside a named purpose is refused (422).
+* **With tools**: any other caller sends OpenAI tool schemas itself (and an
+  optional free-form ``purpose`` tag for the log, e.g. ``objective_rewrite``).
+
+The answer is OpenAI ``tool_calls`` (each with ``p``) plus ``{ms, model,
+fast_path}``. ``fast_path`` true with no calls: nothing was sure enough, and
+the app decides. The decisions model is the caller's
+(``quick_edit.decisions_to_ask``), asked at this deployment's own inference
+with the caller's credential. 403 under ZDR, 409 without a decisions model,
+400 for tools (or a purpose's state) the router can't ask about.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.db.scoped import TenantScope, get_tenant_scope
+from cowork.principal import caller_bearer, mindshub_credential
+from cowork.services import tool_router, voice_operator, voice_tools
+from cowork.services.quick_edit import ZDR_ON_REASON
+
+router = APIRouter()
+
+#: The most state one decision reads, as JSON: a step's 25 controls and last
+#: steps are a few kilobytes.
+MAX_STATE_CHARS = 32_000
+#: Images (data URLs) one request may carry, and their size in all. Phase 1
+#: models take none, so they're dropped (``tool_router.route``); the limits
+#: keep the seam bounded until the gateway's per-model limits apply.
+MAX_IMAGES = 4
+MAX_IMAGE_CHARS = 4 * 1024 * 1024
+#: The longest the decisions model is waited on, at most.
+MAX_TIMEOUT_S = 5.0
+
+
+class DecideRequest(BaseModel):
+    # Only without a named purpose: a named purpose's tools are built here.
+    tools: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=tool_router.MAX_TOOLS)
+    state: dict[str, Any] | str
+    images: list[str] = Field(default_factory=list, max_length=MAX_IMAGES)
+    # A decisions model of the caller's provider to use instead of their
+    # default (the eval compares them); asked at the same place.
+    model: str | None = Field(default=None, min_length=1, max_length=64)
+    # Default: the purpose's (voice_tools.THRESHOLDS), else the router's.
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    timeout_seconds: float = Field(default=tool_router.DEFAULT_TIMEOUT_S, gt=0.0, le=MAX_TIMEOUT_S)
+    # voice_intent or voice_step (the server builds the tools), or any other
+    # tag for the log line alongside ``tools``.
+    purpose: str = Field(default="", max_length=32, pattern=r"^[a-z0-9_]*$")
+
+    @model_validator(mode="after")
+    def _tools_or_a_named_purpose(self) -> "DecideRequest":
+        named = self.purpose in voice_tools.PURPOSES
+        if named and self.tools is not None:
+            raise ValueError(f"purpose {self.purpose} builds its own tools: send only its state")
+        if not named and self.tools is None:
+            raise ValueError(f"send tools, or a purpose of {sorted(voice_tools.PURPOSES)}")
+        return self
+
+    @field_validator("state")
+    @classmethod
+    def _state_within_bounds(cls, value: dict | str) -> dict | str:
+        if len(value if isinstance(value, str) else json.dumps(value, default=str)) > MAX_STATE_CHARS:
+            raise ValueError(f"state must be at most {MAX_STATE_CHARS} characters of JSON")
+        return value
+
+    @field_validator("images")
+    @classmethod
+    def _images_are_data_urls(cls, value: list[str]) -> list[str]:
+        if any(not i.startswith("data:image/") or ";base64," not in i for i in value):
+            raise ValueError("each image is a data URL: data:image/<type>;base64,...")
+        if sum(len(i) for i in value) > MAX_IMAGE_CHARS:
+            raise ValueError(f"images must be at most {MAX_IMAGE_CHARS} characters in all")
+        return value
+
+
+@router.post("", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def decide(body: DecideRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)) -> dict:
+    named = body.purpose in voice_tools.PURPOSES
+    try:
+        tools = voice_tools.tools_for(body.purpose, body.state) if named else body.tools
+    except tool_router.ToolSchemaError as exc:
+        raise HTTPException(400, detail={"code": "bad_state", "message": str(exc)}) from exc
+    bearer = mindshub_credential(request)
+    access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
+    if access.target is None:
+        if access.error == ZDR_ON_REASON:
+            raise HTTPException(403, detail={"code": "zdr_restricted", "message": "Decisions are off under zero data retention."})
+        raise HTTPException(409, detail={"code": access.error or "no_decisions_model", "message": "No decisions model serves you."})
+    model = body.model or access.model
+    options = voice_tools.router_options(body.purpose, model) if named else {"threshold": tool_router.DEFAULT_THRESHOLD}
+    if body.threshold is not None:
+        options["threshold"] = body.threshold
+    try:
+        result = await tool_router.route(
+            target=access.target, model=model, tools=tools,
+            state=voice_tools.model_state(body.purpose, body.state) if named else body.state,
+            images=body.images, timeout_seconds=body.timeout_seconds,
+            fill=voice_operator.llm_filler(bearer), purpose=body.purpose, **options,
+        )
+    except tool_router.ToolSchemaError as exc:
+        raise HTTPException(400, detail={"code": "bad_tools", "message": str(exc)}) from exc
+    return result.as_response()

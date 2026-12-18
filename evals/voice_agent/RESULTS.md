@@ -1,0 +1,477 @@
+# Voice agent eval results (ENG-5770)
+
+The eval's targets (ARCHITECTURE.md): step p50 at or under 1.2 s without a frame, intent accuracy at or above 95% at 85% coverage or more, and at least 8 of 10 live dry-run tasks succeeding. Each iteration adds its numbers below, newest last. `run.py --record --label "<what changed>"` appends them.
+
+How to run (from cowork-server/), with a MindsHub API key for the environment named in MINDS_URL:
+
+```
+MINDS_API_KEY=... MINDS_URL=https://api.staging.mindshub.ai \
+  uv run python -m evals.voice_agent.run --set intent --models jev-latest,jev-preview --repeat 2 --record --label "baseline"
+```
+
+Each case is asked the way the app asks it: `POST /decide` by purpose (`voice_intent` or `voice_step`), with the server's tools built from the state and the purpose's threshold (0.85 for the intent, 0.6 for a step).
+
+The desktop client records steps (`COWORK_VOICE_RECORD_DIR`, format `voice_agent.step/1`), and a person labels `expected`; the recordings go in `datasets/steps/`. The hand-written recording runs only with `--include-synthetic` and is never reported. The step split holds out whole episodes, so an episode's steps are never divided between dev and held-out. `--tuning` shows and records the dev slice only.
+
+## Datasets
+
+- **Intent:** 142 utterances, between 17 and 18 for each intent (`none` included). 14 are marked ambiguous, and those accept more than one answer. Every case has a running or waiting task (`datasets/tasks.json`, in the client's compact TaskState shape), because the client only asks the intent while a task is going.
+- **Intent, fresh:** `intent_fresh.jsonl`, 40 utterances, 5 for each intent. They were written after the wording iteration and never tuned on.
+- **Steps:** `steps/recorded_mac.jsonl` holds 199 labelled steps in 80 episodes, recorded by the cowork agent: System Settings 72, Browser 44, Finder 33, Calendar 22, Zoom 18, Notes 10. By expected tool: click 117, done 43, type 21, ask_person 11, press_key 6, none 1. On 2026-12-18 the Finder, System Settings, Zoom and four web episodes were recorded again with the client's ranked cut (cowork#2055): the controls offered changed, so the iterations below, which ran on the earlier 198 steps, are not comparable row for row. A step may carry a `note` (why it is labelled so) and `also_right` (other calls just as right, with arguments); the loader ignores both and grades alternatives through `accept`, which names tools only.
+
+## Iterations
+
+How to read the tables:
+- **accuracy** is the raw pick, whatever its p.
+- **coverage @t** is the share of cases decided at or above the threshold t. From iter1 on, that includes a sure `none`.
+- **accuracy @t** is the accuracy among those decided cases.
+- **ECE** is the expected calibration error.
+- **$ / 100** is the cost per 100 decisions that Liquid reports in `usage.cost`.
+- The **dev** and **held_out** rows split the set 70/30, deterministically, by a hash of each case id.
+- The **held-out @dev t** row applies the lowest threshold that kept dev at 95% accuracy or more.
+
+Latency is measured from a laptop to the provider, one call per case with 4 in flight.
+
+The Liquid runs go straight to Liquid (`--provider liquid`), because d1 isn't served through MindsHub until auth#1007 reaches main. They use the same compiled request and the same parsing.
+
+### 2026-12-17: harness only, no run yet
+
+No MindsHub credential was available. The key in `~/.anton/.env` is empty, and staging, dev and production all answered 401 without one. Jev still needs the command above.
+
+### Notes on the iterations below
+
+- **baseline-liquid.** Both models were mostly right on the raw pick (d1.3 95.1%, d1.3-ultra 97.2%), but their probabilities were spread. At t=0.85 they decided only 49% and 59% of cases, although every decided case was right. Errors by model:
+  - d1.3: `end_call` read as `stop_task` (4 cases); `none` read as `answer_question` or `new_objective` (2); "What are you waiting for?" read as `confirm`.
+  - d1.3-ultra: an append read as an update; "Hold off on that." read as `stop_task`; "Okay, end the call." read as `stop_task`.
+- **iter1** changes the metric only: a sure `none` (chit-chat, where the client correctly does nothing) now counts as decided. The prompts and answers are the same as the baseline.
+- **iter2** changes the wording:
+  - Intent-specific `__tool` instructions: an assistant on a voice call running a computer task for the person.
+  - A `none` that means small talk or a question unrelated to the task.
+  - Sharper tool descriptions:
+    - `end_call` is ending this voice conversation, and `stop_task` stops the task while staying in the conversation.
+    - `answer_question` is a question, not a yes or no.
+    - `confirm` only applies when the task is waiting_confirm.
+    - `new_objective` is separate from the running task even in the same app.
+    - `update_objective` replaces part of the objective ("instead", "not X, Y").
+
+  d1.3's intent threshold also goes to 0.7, which was right on every dev case it decided with 93% decided. Jev keeps 0.85 until it is measured.
+  - Result at t=0.7: d1.3 decides 93.7% at 100%, and d1.3-ultra 94.4% at 100%.
+  - Raw accuracy: d1.3 97.9%, d1.3-ultra 98.6%.
+  - Remaining errors: "Okay, end the call." with a Zoom call task running, which is arguably ambiguous and was left as labelled; "What are you waiting for?"; and two items already marked ambiguous.
+  - **Caveat:** the iter2 wording was written after reading the baseline's errors across the whole set, held-out cases included. Iter2's held-out row is therefore not a clean test, which is why the fresh set below exists.
+- **Fresh set** (`datasets/intent_fresh.jsonl`): 40 new utterances, 5 per class, written after iter2 and never tuned on. Both models got all 40 right on the raw pick, and decided 97.5% of them at t=0.7 with 100% accuracy. This is the clean held-out number. It is small, though: 40 cases give a 95% lower bound of about 91% at 40 out of 40.
+
+**Intent cost and latency:** each decision costs about $0.0013 per 100 on d1.3 and $0.0028 per 100 on d1.3-ultra, with p50 around 140 ms and p95 around 390 ms in these runs. The target of 95% accuracy or more at 85% coverage or more is met on both models, on the full set, on the held-out split, and on the fresh set.
+
+### Steps: notes on the iterations
+
+For a step, "accuracy" means the exact step: the tool and every chosen argument (target, input, key, direction). The threshold is 0.6. While tuning, I read only dev cases and dev numbers (`--tuning`, plus a dev-only analysis script). The held-out 30% of episodes was shown once, in the final run.
+
+- **steps-baseline-liquid.** 41 of 198 calls failed with Liquid's 422 "A Choice needs at least 2 options". Every step whose objective has exactly one named input offers `type` with a one-value `input` enum, and the router asked that as a choice with one option. Among the calls that succeeded:
+  - Accuracy at 0.6 was 84–85% on 69–72% coverage.
+  - `type` was mostly answered `ask_person`: the model didn't believe the app holds the text.
+  - `press_key` return after typing was missed.
+  - Targets were wrong on about 10 steps where the tool was right.
+- **iter1 (dev).** A router bug fix: an argument with one allowed value is filled with it and never asked. Dev accuracy rose to 77% (d1.3) and 80% (d1.3-ultra).
+- **iter2 (dev).** A router change: a call's p is the lowest of the tool's and each picked argument's, so a sure "click" on an unsure target no longer passes the threshold. This cut wrong-target calls at threshold. The intent results are unchanged (re-run recorded below).
+- **iter3 (dev).** Step wording and how the model reads the state:
+  - `__tool` asks for the single next step toward the objective, given the steps so far and the controls on screen.
+  - `none` means the control the objective needs isn't among those listed.
+  - `click` covers sliders, fields and pop-ups.
+  - `type` says the app holds every named input's text, so an empty field is typed into rather than asked about, and an input is never typed twice.
+  - `press_key` says return comes right after typing into a search or form field.
+  - `done` means every part of the objective is reached.
+  - `ask_person` is for a decision or information no input holds.
+  - The state goes to the model under names that say what each field is (`voice_tools.model_state`, on the server, from the client's unchanged shape): "controls on screen", "text the app can type, by name (the text itself is never shown)", "steps so far, oldest first".
+
+  Dev accuracy rose to 85% (d1.3) and 84% (d1.3-ultra). At 0.6, d1.3 is 88.7% right on 83.5% coverage.
+- **iter4 (dev, reverted).** A `done` rule for "see / show / check" objectives. It fixed nothing and broke 2–3 dev steps: d1.3 at 0.6 was 89.6% on 83.5%, and d1.3-ultra 85.9% on 83.5%.
+- **iter5 (dev, reverted).** Toggle values said in words ("selected", "checked" instead of "(1)", "(true)"). There was no measurable change: d1.3 89.6% on 83.5%, d1.3-ultra 85.0% on 84.2%.
+- **Final (iter3, threshold 0.6; held-out revealed once):**
+
+  | model | dev, accuracy at 0.6 / coverage | held-out, accuracy at 0.6 / coverage | exact accuracy, all |
+  |---|---|---|---|
+  | d1.3 | 89.5% / 82.7% | 90.0% / 70.4% | 82.8% |
+  | d1.3-ultra | 85.7% / 82.7% | 91.4% / 81.7% | 83.3% |
+
+  Calibration error is 0.06–0.08. p50 is 160–180 ms and p95 270–470 ms. Cost per 100 steps is $0.0030 on d1.3 and $0.0063 on d1.3-ultra.
+
+  The target of 90% or more at 80% or more coverage is met on held-out by d1.3-ultra only, and just missed on dev by both. On d1.3, 0.65 gives about 91% on 78% of dev.
+
+  What remains:
+  - The 6 steps whose expected answer is `none`, because the needed control was cut by the 25-candidate cap.
+  - `ask_person` read as `click`.
+  - About 10 wrong targets among similar controls: Zoom's Home tab before "Schedule", Lock Screen vs Screen Saver.
+  - A few labels that could reasonably go either way: clicking a search suggestion vs pressing return; the gift-wrap checkbox vs typing the name first.
+
+
+### 2026-12-18 04:36 UTC - baseline-liquid
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| intent | d1.3 | all | 142 | 0 | 95.1% | 48.6% (t=0.85) | 100.0% | 0.139 | 150 | 374 | 0.001097 | n/a |
+| intent | d1.3 | dev | 99 | 0 | 98.0% | 50.5% (t=0.85) | 100.0% | 0.161 | 150 | 384 | 0.001096 | n/a |
+| intent | d1.3 | held_out | 43 | 0 | 88.4% | 44.2% (t=0.85) | 100.0% | 0.111 | 150 | 366 | 0.001097 | n/a |
+| intent | d1.3 | held-out @dev t | 43 | 0 | 88.4% | 86.1% (t=0.5) | 91.9% | 0.111 | 150 | 366 | 0.001097 | n/a |
+| intent | d1.3-ultra | all | 142 | 0 | 97.2% | 59.2% (t=0.85) | 100.0% | 0.109 | 149 | 377 | 0.002303 | n/a |
+| intent | d1.3-ultra | dev | 99 | 0 | 98.0% | 57.6% (t=0.85) | 100.0% | 0.121 | 150 | 370 | 0.002302 | n/a |
+| intent | d1.3-ultra | held_out | 43 | 0 | 95.3% | 62.8% (t=0.85) | 100.0% | 0.079 | 143 | 377 | 0.002305 | n/a |
+| intent | d1.3-ultra | held-out @dev t | 43 | 0 | 95.3% | 86.1% (t=0.5) | 94.6% | 0.079 | 143 | 377 | 0.002305 | n/a |
+
+### 2026-12-18 04:37 UTC - iter1: coverage counts a sure none; same wording
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| intent | d1.3 | all | 142 | 0 | 95.1% | 50.7% (t=0.85) | 100.0% | 0.139 | 161 | 495 | 0.001097 | n/a |
+| intent | d1.3 | dev | 99 | 0 | 98.0% | 53.5% (t=0.85) | 100.0% | 0.161 | 158 | 485 | 0.001096 | n/a |
+| intent | d1.3 | held_out | 43 | 0 | 88.4% | 44.2% (t=0.85) | 100.0% | 0.112 | 186 | 495 | 0.001097 | n/a |
+| intent | d1.3 | held-out @dev t | 43 | 0 | 88.4% | 93.0% (t=0.5) | 92.5% | 0.112 | 186 | 495 | 0.001097 | n/a |
+| intent | d1.3-ultra | all | 142 | 0 | 97.2% | 66.9% (t=0.85) | 100.0% | 0.109 | 141 | 284 | 0.002303 | n/a |
+| intent | d1.3-ultra | dev | 99 | 0 | 98.0% | 64.6% (t=0.85) | 100.0% | 0.122 | 140 | 284 | 0.002302 | n/a |
+| intent | d1.3-ultra | held_out | 43 | 0 | 95.3% | 72.1% (t=0.85) | 100.0% | 0.079 | 147 | 276 | 0.002305 | n/a |
+| intent | d1.3-ultra | held-out @dev t | 43 | 0 | 95.3% | 100.0% (t=0.5) | 95.3% | 0.079 | 147 | 276 | 0.002305 | n/a |
+
+### 2026-12-18 04:39 UTC - iter2: intent wording (tools, __tool question, none), d1.3 threshold 0.7
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| intent | d1.3 | all | 142 | 0 | 97.9% | 93.7% (t=0.7) | 100.0% | 0.094 | 138 | 386 | 0.001327 | n/a |
+| intent | d1.3 | dev | 99 | 0 | 98.0% | 92.9% (t=0.7) | 100.0% | 0.093 | 138 | 386 | 0.001326 | n/a |
+| intent | d1.3 | held_out | 43 | 0 | 97.7% | 95.3% (t=0.7) | 100.0% | 0.111 | 139 | 381 | 0.001327 | n/a |
+| intent | d1.3 | held-out @dev t | 43 | 0 | 97.7% | 97.7% (t=0.5) | 97.6% | 0.111 | 139 | 381 | 0.001327 | n/a |
+| intent | d1.3-ultra | all | 142 | 0 | 98.6% | 94.4% (t=0.7) | 100.0% | 0.077 | 142 | 391 | 0.002786 | n/a |
+| intent | d1.3-ultra | dev | 99 | 0 | 99.0% | 95.0% (t=0.7) | 100.0% | 0.079 | 142 | 389 | 0.002785 | n/a |
+| intent | d1.3-ultra | held_out | 43 | 0 | 97.7% | 93.0% (t=0.7) | 100.0% | 0.095 | 139 | 406 | 0.002788 | n/a |
+| intent | d1.3-ultra | held-out @dev t | 43 | 0 | 97.7% | 100.0% (t=0.5) | 97.7% | 0.095 | 139 | 406 | 0.002788 | n/a |
+
+### 2026-12-18 04:39 UTC - fresh set: 40 new utterances written after iter2, never tuned on
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| intent_fresh | d1.3 | all | 40 | 0 | 100.0% | 97.5% (t=0.7) | 100.0% | 0.079 | 144 | 358 | 0.001326 | n/a |
+| intent_fresh | d1.3 | dev | 30 | 0 | 100.0% | 96.7% (t=0.7) | 100.0% | 0.08 | 143 | 358 | 0.001327 | n/a |
+| intent_fresh | d1.3 | held_out | 10 | 0 | 100.0% | 100.0% (t=0.7) | 100.0% | 0.078 | 146 | 385 | 0.001323 | n/a |
+| intent_fresh | d1.3 | held-out @dev t | 10 | 0 | 100.0% | 100.0% (t=0.5) | 100.0% | 0.078 | 146 | 385 | 0.001323 | n/a |
+| intent_fresh | d1.3-ultra | all | 40 | 0 | 100.0% | 97.5% (t=0.7) | 100.0% | 0.081 | 145 | 370 | 0.002784 | n/a |
+| intent_fresh | d1.3-ultra | dev | 30 | 0 | 100.0% | 96.7% (t=0.7) | 100.0% | 0.084 | 145 | 368 | 0.002786 | n/a |
+| intent_fresh | d1.3-ultra | held_out | 10 | 0 | 100.0% | 100.0% (t=0.7) | 100.0% | 0.073 | 136 | 388 | 0.002778 | n/a |
+| intent_fresh | d1.3-ultra | held-out @dev t | 10 | 0 | 100.0% | 100.0% (t=0.5) | 100.0% | 0.073 | 136 | 388 | 0.002778 | n/a |
+
+### 2026-12-18 05:05 UTC - steps-baseline-liquid
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | all | 198 | 41 | 63.1% | 68.7% (t=0.6) | 83.8% | 0.067 | 195 | 463 | 0.002466 | 13.4% |
+| steps | d1.3 | dev | 127 | 14 | 67.7% | 75.6% (t=0.6) | 81.2% | 0.087 | 205 | 494 | 0.002475 | 15.0% |
+| steps | d1.3 | held_out | 71 | 27 | 54.9% | 56.3% (t=0.6) | 90.0% | 0.098 | 190 | 368 | 0.002442 | 9.1% |
+| steps | d1.3 | held-out @dev t | 71 | 27 | 54.9% | 42.2% (t=0.8) | 93.3% | 0.098 | 190 | 368 | 0.002442 | 9.1% |
+| steps | d1.3-ultra | all | 198 | 41 | 65.7% | 71.7% (t=0.6) | 85.2% | 0.066 | 162 | 396 | 0.005179 | 9.6% |
+| steps | d1.3-ultra | dev | 127 | 14 | 71.7% | 79.5% (t=0.6) | 83.2% | 0.086 | 165 | 347 | 0.005198 | 10.6% |
+| steps | d1.3-ultra | held_out | 71 | 27 | 54.9% | 57.8% (t=0.6) | 90.2% | 0.066 | 156 | 450 | 0.005129 | 6.8% |
+| steps | d1.3-ultra | held-out @dev t | 71 | 27 | 54.9% | 29.6% (t=0.95) | 95.2% | 0.066 | 156 | 450 | 0.005129 | 6.8% |
+
+### 2026-12-18 05:06 UTC - steps iter1 (dev only): a one-value enum is used without a question (fixes Liquid's 422 on a single input name)
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | dev | 127 | 0 | 77.2% | 83.5% (t=0.6) | 82.1% | 0.098 | 168 | 307 | 0.002651 | 16.5% |
+| steps | d1.3-ultra | dev | 127 | 0 | 80.3% | 90.5% (t=0.6) | 82.6% | 0.089 | 163 | 277 | 0.005568 | 9.4% |
+
+### 2026-12-18 05:08 UTC - steps iter2 (dev only): a call's p is the lowest of its tool's and its picked arguments'
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | dev | 127 | 0 | 77.2% | 82.7% (t=0.6) | 82.9% | 0.095 | 175 | 404 | 0.002651 | 17.3% |
+| steps | d1.3-ultra | dev | 127 | 0 | 80.3% | 86.6% (t=0.6) | 84.5% | 0.064 | 161 | 410 | 0.005568 | 13.4% |
+
+### 2026-12-18 05:09 UTC - steps iter3 (dev only): step wording (tools, __tool question, none) and the state as the model reads it (server-side model_state)
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | dev | 127 | 0 | 85.0% | 83.5% (t=0.6) | 88.7% | 0.068 | 159 | 338 | 0.002997 | 16.5% |
+| steps | d1.3-ultra | dev | 127 | 0 | 84.2% | 82.7% (t=0.6) | 85.7% | 0.082 | 161 | 400 | 0.006294 | 17.3% |
+
+### 2026-12-18 05:11 UTC - steps final: iter3 wording and state, t=0.6; held-out revealed once, after tuning
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | all | 198 | 0 | 82.8% | 78.3% (t=0.6) | 89.7% | 0.077 | 176 | 472 | 0.002986 | 21.7% |
+| steps | d1.3 | dev | 127 | 0 | 85.0% | 82.7% (t=0.6) | 89.5% | 0.069 | 179 | 472 | 0.002997 | 17.3% |
+| steps | d1.3 | held_out | 71 | 0 | 78.9% | 70.4% (t=0.6) | 90.0% | 0.122 | 175 | 466 | 0.002968 | 29.6% |
+| steps | d1.3 | held-out @dev t | 71 | 0 | 78.9% | 60.6% (t=0.7) | 93.0% | 0.122 | 175 | 466 | 0.002968 | 29.6% |
+| steps | d1.3-ultra | all | 198 | 0 | 83.3% | 82.3% (t=0.6) | 87.7% | 0.059 | 162 | 271 | 0.006272 | 17.7% |
+| steps | d1.3-ultra | dev | 127 | 0 | 84.2% | 82.7% (t=0.6) | 85.7% | 0.082 | 162 | 271 | 0.006294 | 17.3% |
+| steps | d1.3-ultra | held_out | 71 | 0 | 81.7% | 81.7% (t=0.6) | 91.4% | 0.063 | 161 | 245 | 0.006232 | 18.3% |
+| steps | d1.3-ultra | held-out @dev t | 71 | 0 | 81.7% | 60.6% (t=0.85) | 93.0% | 0.063 | 161 | 245 | 0.006232 | 18.3% |
+
+### 2026-12-18 05:11 UTC - intent re-run: a call's p is now the lowest of the tool's and its picked arguments' (confirm's yes)
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| intent | d1.3 | all | 142 | 0 | 97.9% | 93.7% (t=0.7) | 100.0% | 0.094 | 151 | 755 | 0.001327 | n/a |
+| intent | d1.3 | dev | 99 | 0 | 98.0% | 92.9% (t=0.7) | 100.0% | 0.093 | 151 | 660 | 0.001326 | n/a |
+| intent | d1.3 | held_out | 43 | 0 | 97.7% | 95.3% (t=0.7) | 100.0% | 0.111 | 152 | 755 | 0.001327 | n/a |
+| intent | d1.3 | held-out @dev t | 43 | 0 | 97.7% | 97.7% (t=0.5) | 97.6% | 0.111 | 152 | 755 | 0.001327 | n/a |
+| intent | d1.3-ultra | all | 142 | 0 | 98.6% | 94.4% (t=0.7) | 100.0% | 0.077 | 144 | 239 | 0.002786 | n/a |
+| intent | d1.3-ultra | dev | 99 | 0 | 99.0% | 95.0% (t=0.7) | 100.0% | 0.079 | 143 | 305 | 0.002785 | n/a |
+| intent | d1.3-ultra | held_out | 43 | 0 | 97.7% | 93.0% (t=0.7) | 100.0% | 0.095 | 148 | 238 | 0.002788 | n/a |
+| intent | d1.3-ultra | held-out @dev t | 43 | 0 | 97.7% | 100.0% (t=0.5) | 97.7% | 0.095 | 148 | 238 | 0.002788 | n/a |
+
+### 2026-12-18 05:17 UTC - baseline-jev (intent, final wording)
+
+Endpoint: https://api.mindshub.ai/v1
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| intent | jev-1.13.0 | all | 142 | 0 | 95.8% | 80.3% (t=0.85) | 99.1% | 0.046 | 644 | 831 | n/a | n/a |
+| intent | jev-1.13.0 | dev | 99 | 0 | 96.0% | 80.8% (t=0.85) | 98.8% | 0.05 | 642 | 839 | n/a | n/a |
+| intent | jev-1.13.0 | held_out | 43 | 0 | 95.3% | 79.1% (t=0.85) | 100.0% | 0.062 | 651 | 784 | n/a | n/a |
+| intent | jev-1.13.0 | held-out @dev t | 43 | 0 | 95.3% | 97.7% (t=0.5) | 97.6% | 0.062 | 651 | 784 | n/a | n/a |
+
+### 2026-12-18 05:17 UTC - baseline-jev (fresh 40, final wording)
+
+Endpoint: https://api.mindshub.ai/v1
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| intent_fresh | jev-1.13.0 | all | 40 | 0 | 100.0% | 87.5% (t=0.85) | 100.0% | 0.049 | 710 | 1057 | n/a | n/a |
+| intent_fresh | jev-1.13.0 | dev | 30 | 0 | 100.0% | 83.3% (t=0.85) | 100.0% | 0.059 | 707 | 1057 | n/a | n/a |
+| intent_fresh | jev-1.13.0 | held_out | 10 | 0 | 100.0% | 100.0% (t=0.85) | 100.0% | 0.017 | 676 | 1097 | n/a | n/a |
+| intent_fresh | jev-1.13.0 | held-out @dev t | 10 | 0 | 100.0% | 100.0% (t=0.5) | 100.0% | 0.017 | 676 | 1097 | n/a | n/a |
+
+### 2026-12-18 05:18 UTC - baseline-jev (steps, final wording)
+
+Endpoint: https://api.mindshub.ai/v1
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | jev-1.13.0 | all | 198 | 0 | 76.3% | 78.8% (t=0.6) | 85.9% | 0.064 | 801 | 1113 | n/a | 21.2% |
+| steps | jev-1.13.0 | dev | 127 | 0 | 78.0% | 81.1% (t=0.6) | 85.4% | 0.057 | 795 | 1056 | n/a | 18.9% |
+| steps | jev-1.13.0 | held_out | 71 | 0 | 73.2% | 74.7% (t=0.6) | 86.8% | 0.088 | 816 | 1136 | n/a | 25.4% |
+| steps | jev-1.13.0 | held-out @dev t | 71 | 0 | 73.2% | 67.6% (t=0.7) | 89.6% | 0.088 | 816 | 1136 | n/a | 25.4% |
+
+### Jev (jev-1.13.0) beside Liquid: notes on baseline-jev
+
+The Jev run went through the production path: MindsHub `/v1/decisions` on api.mindshub.ai with a test key, `jev-latest` resolving to jev-1.13.0. It used the final wording from the Liquid iterations, unchanged, with one pass per set. The thresholds below come from the recorded probabilities, computed offline. Jev rounds its probabilities to 2 decimals, and it reports no cost.
+
+| | jev-1.13.0 | d1.3 | d1.3-ultra |
+|---|---|---|---|
+| Intent (142), raw accuracy | 95.8% | 97.9% | 98.6% |
+| Intent at 0.85: coverage / accuracy at threshold | 80.3% / 99.1% | 81.0% / 100% | 84.5% / 100% |
+| Intent at its own threshold (Jev 0.6, d1.3 0.7) | 91.5% / 99.2% | 93.7% / 100% | 94.4% / 100% |
+| Intent held-out at that threshold | 93.0% / 100% | 95.3% / 100% | 93.0% / 100% |
+| Intent ECE | 0.046 | 0.094 | 0.077 |
+| Intent, fresh 40 | 40/40; 97.5% decided at 0.6, all right | 40/40; 97.5% decided at 0.7, all right | 40/40; 97.5% decided at 0.7, all right |
+| Intent p50 / p95 | 644 / 831 ms | about 140 / 390 ms | about 140 / 390 ms |
+| Steps (198), exact accuracy | 76.3% | 82.8% | 83.3% |
+| Steps at 0.6: coverage / accuracy at threshold | 78.8% / 85.9% | 78.3% / 89.7% | 82.3% / 87.7% |
+| Steps at 0.7 | 70.2% / 89.9% | 66.2% / 93.1% | 76.8% / 89.5% |
+| Steps held-out at the dev threshold (Jev 0.7) | 67.6% / 89.6% | at 0.6: 70.4% / 90.0% | at 0.6: 81.7% / 91.4% |
+| Steps ECE | 0.064 | 0.077 | 0.059 |
+| Steps p50 / p95 | 801 / 1113 ms | 176 / 472 ms | 162 / 271 ms |
+| Cost per 100 decisions | not reported | $0.0013 intent, $0.0030 steps | $0.0028 intent, $0.0063 steps |
+
+The latencies aren't like for like. Jev's go through the MindsHub gateway, while Liquid's are a direct call to Liquid from a laptop.
+
+**Jev's thresholds, chosen on dev and now in `voice_tools.MODEL_THRESHOLDS`:**
+- **Intent: 0.6.** On dev it is right on 98.9% of the 90.9% it decides; on held-out, 100% of 93.0%. Any threshold from 0.4 up keeps intent at 95% or more, so 0.6 is the point with margin. The old 0.85 decided only 80%.
+- **Steps: 0.7**, the lowest threshold at which dev reaches 90%: 90.1% right on 71.7% of dev. On held-out that is 89.6% on 67.6%. No Jev threshold reaches 90% with 80% coverage on steps.
+
+**Jev's errors:**
+- **Intent:** chit-chat-like questions about the task read as `none` ("How's it going?", "Which app are you in?"); "What are you waiting for?" read as `confirm`; "Nope, wrong person." read as `update_objective`.
+- **Steps:** `ask_person` read as `click` (8); `type` read as `click` (7); `press_key` read as `type` (4); `done` read as `type` or `click` (8); `none` read as `click` (5).
+
+I didn't tune the wording for Jev.
+
+### 2026-12-18 05:43 UTC - steps-reranked (Liquid; same wording, scored with also_right)
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | all | 199 | 0 | 86.9% | 79.4% (t=0.6) | 91.8% | 0.105 | 167 | 252 | 0.002978 | 20.6% |
+| steps | d1.3 | dev | 127 | 0 | 91.3% | 83.5% (t=0.6) | 93.4% | 0.135 | 164 | 278 | 0.002990 | 16.5% |
+| steps | d1.3 | held_out | 72 | 0 | 79.2% | 72.2% (t=0.6) | 88.5% | 0.114 | 171 | 223 | 0.002956 | 27.8% |
+| steps | d1.3 | held-out @dev t | 72 | 0 | 79.2% | 84.7% (t=0.5) | 83.6% | 0.114 | 171 | 223 | 0.002956 | 27.8% |
+| steps | d1.3-ultra | all | 199 | 0 | 86.4% | 83.9% (t=0.6) | 89.8% | 0.048 | 160 | 210 | 0.006254 | 16.1% |
+| steps | d1.3-ultra | dev | 127 | 0 | 88.2% | 85.8% (t=0.6) | 89.9% | 0.062 | 162 | 217 | 0.006279 | 14.2% |
+| steps | d1.3-ultra | held_out | 72 | 0 | 83.3% | 80.6% (t=0.6) | 89.7% | 0.032 | 157 | 196 | 0.006208 | 19.4% |
+| steps | d1.3-ultra | held-out @dev t | 72 | 0 | 83.3% | 76.4% (t=0.7) | 90.9% | 0.032 | 157 | 196 | 0.006208 | 19.4% |
+
+### 2026-12-18 05:44 UTC - steps-reranked (Jev via MindsHub; same wording, scored with also_right)
+
+Endpoint: https://api.mindshub.ai/v1
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | jev-1.13.0 | all | 199 | 0 | 79.9% | 73.4% (t=0.7) | 90.4% | 0.076 | 816 | 1120 | n/a | 17.6% |
+| steps | jev-1.13.0 | dev | 127 | 0 | 81.9% | 78.0% (t=0.7) | 90.9% | 0.097 | 819 | 1145 | n/a | 14.2% |
+| steps | jev-1.13.0 | held_out | 72 | 0 | 76.4% | 65.3% (t=0.7) | 89.4% | 0.046 | 787 | 1065 | n/a | 23.6% |
+| steps | jev-1.13.0 | held-out @dev t | 72 | 0 | 76.4% | 65.3% (t=0.7) | 89.4% | 0.046 | 787 | 1065 | n/a | 23.6% |
+
+### steps-reranked: notes
+
+The step file was re-recorded with the client's objective-ranked 25-control cut. It has 199 steps in 80 episodes, and the target is missing from the 25 in 1 of 139 steps. A step now also counts as right when it is exactly one of its `also_right` calls (same tool and arguments); 4 steps have them. The split is still by episode id (72 held-out steps, 24 episodes), and the wording is unchanged. There was one pass per model: d1.3 and d1.3-ultra direct to Liquid, jev-1.13.0 through MindsHub. The thresholds below come from the recorded probabilities, computed offline.
+
+Accuracy at threshold / coverage:
+
+| model | exact accuracy (all / dev / held-out) | dev at 0.6 | held-out at 0.6 | dev at 0.65 | held-out at 0.65 | dev at 0.7 | held-out at 0.7 | p50 / p95 |
+|---|---|---|---|---|---|---|---|---|
+| d1.3 | 86.9% / 91.3% / 79.2% | 93.4% / 83.5% | 88.5% / 72.2% | 93.1% / 80.3% | 93.6% / 65.3% | 93.5% / 73.2% | 93.5% / 63.9% | 167 / 252 ms |
+| d1.3-ultra | 86.4% / 88.2% / 83.3% | 89.9% / 85.8% | 89.7% / 80.6% | 91.3% / 81.1% | 91.1% / 77.8% | 92.7% / 75.6% | 90.9% / 76.4% | 160 / 210 ms |
+| jev-1.13.0 | 79.9% / 81.9% / 76.4% | 89.9% / 85.8% | 85.5% / 76.4% | 90.3% / 81.1% | 88.0% / 69.4% | 90.9% / 78.0% | 89.4% / 65.3% | 816 / 1120 ms |
+
+Against the target of 90% or more at 80% or more coverage:
+- **On dev,** all three meet it at 0.65 (d1.3 also at 0.6).
+- **On held-out,** none does:
+  - d1.3-ultra comes closest: 89.7% on 80.6% at 0.6, and 91.1% on 77.8% at 0.65.
+  - d1.3 reaches 90% only at 0.65 or above, with 65% coverage.
+  - Jev reaches 90% on held-out only from 0.8 up (90.5% on 58.3%).
+
+**Thresholds:**
+- d1.3-ultra's step threshold is now 0.65. It is the lowest dev threshold at 90%, and held-out confirms 90% or more there (91.1%), where the old 0.6 gave 89.7%.
+- d1.3 stays at 0.6. Its dev-chosen threshold, 0.4, gives 83% on held-out; 0.65 would hold up on held-out but wasn't chosen on dev.
+- Jev stays at 0.7. Its dev-chosen threshold, 0.65, gives 88% on held-out.
+
+### Frames (phase 2): mode and image support
+
+`run.py --frames <dir>` runs the step set as production would. It asks each step without an image first. A step where no call cleared the model's step threshold, or whose window has no labelled control (the client's trigger), is asked again with its frame (`<dir>/<episode>/<n>.jpg`) in `images`, and the combined result is scored. The run reports:
+- how often a step was asked again with its frame;
+- how many frames were missing;
+- the second call's own p50 / p95 time, and the whole step's time on steps that took a frame;
+- the image's input tokens: the second call's input tokens minus the first's;
+- the cost of both calls.
+
+Frames are real screenshots: they stay in a local directory outside the repository (and `.gitignore` covers `evals/voice_agent/frames/`). Nothing the run prints, records or writes contains them.
+
+**Which models take images:**
+- **d1.3 and d1.3-ultra:** yes, through Liquid's `images` (data URLs). A synthetic test picture was answered right by both. Its 400×300 JPEG cost 245 input tokens in all, and $0.0000049 (d1.3) or $0.0000103 (d1.3-ultra) for the call.
+- **jev-1.13.0 through MindsHub production:** no. A request with `images` was refused with 400 "Invalid request." (2026-12-18), so the router doesn't send images to Jev (`tool_router` capabilities) until mindshub_inference#819 ships.
+- **The combined PR environment** (api-pr-cowork-server-1426.dev.mindshub.ai): the production test key is refused with 401, so Jev frames weren't run.
+
+### 2026-12-18 06:09 UTC - steps-frames
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | all | 199 | 0 | 87.4% | 86.4% (t=0.6) | 91.3% | 0.09 | 206 | 692 | 0.003911 | 21.1% |
+| steps | d1.3 | dev | 127 | 0 | 91.3% | 89.0% (t=0.6) | 93.8% | 0.124 | 205 | 711 | 0.003785 | 17.3% |
+| steps | d1.3 | held_out | 72 | 0 | 80.6% | 81.9% (t=0.6) | 86.4% | 0.111 | 219 | 654 | 0.004133 | 27.8% |
+| steps | d1.3 | held-out @dev t | 72 | 0 | 80.6% | 86.1% (t=0.5) | 85.5% | 0.111 | 219 | 654 | 0.004133 | 27.8% |
+| steps | d1.3-ultra | all | 199 | 0 | 85.9% | 86.9% (t=0.65) | 90.2% | 0.028 | 189 | 681 | 0.008069 | 19.6% |
+| steps | d1.3-ultra | dev | 127 | 0 | 87.4% | 86.6% (t=0.65) | 90.9% | 0.051 | 185 | 719 | 0.008058 | 18.9% |
+| steps | d1.3-ultra | held_out | 72 | 0 | 83.3% | 87.5% (t=0.65) | 88.9% | 0.061 | 191 | 537 | 0.008090 | 20.8% |
+| steps | d1.3-ultra | held-out @dev t | 72 | 0 | 83.3% | 84.7% (t=0.7) | 88.5% | 0.061 | 191 | 537 | 0.008090 | 20.8% |
+
+| set | model | slice | re-asked with a frame | fixed / broke | re-asked now clear threshold | frame missing | re-ask p50 / p95 ms | framed step p50 / p95 ms | image tokens (mean) |
+|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | all | 42 (21.1%) | 3 / 2 | 15 | 0 | 365 / 614 | 590 / 880 | 576.9 |
+| steps | d1.3 | dev | 22 (17.3%) | 0 / 0 | 8 | 0 | 379 / 614 | 605 / 880 | 597.3 |
+| steps | d1.3 | held_out | 20 (27.8%) | 3 / 2 | 7 | 0 | 351 / 488 | 590 / 779 | 554.4 |
+| steps | d1.3-ultra | all | 39 (19.6%) | 5 / 6 | 14 | 1 | 354 / 599 | 531 / 910 | 588.9 |
+| steps | d1.3-ultra | dev | 24 (18.9%) | 2 / 3 | 7 | 0 | 381 / 682 | 578 / 922 | 595.5 |
+| steps | d1.3-ultra | held_out | 15 (20.8%) | 3 / 3 | 7 | 1 | 347 / 485 | 522 / 698 | 578.4 |
+
+### 2026-12-18 06:09 UTC - steps-frame-first (held-out only, frame on every first ask)
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| steps | d1.3 | held_out | 72 | 0 | 80.6% | 73.6% (t=0.6) | 90.6% | 0.136 | 477 | 732 | 0.004110 | 0.0% |
+| steps | d1.3-ultra | held_out | 72 | 0 | 83.3% | 80.6% (t=0.65) | 89.7% | 0.065 | 426 | 581 | 0.008632 | 0.0% |
+
+Frame-first sends the frame with the only ask, on all 72 held-out steps (zoom_phone#2 has no frame and was asked without one). No re-ask happens, so the frame-rate column (0%) doesn't apply.
+
+### steps-frames: notes
+
+This is the client's trigger. A step is asked again with its frame when no call clears the model's threshold, which covers three cases: below the threshold, a confident `none`, or an error. It's also asked again when the window has no labelled control. The step set and the episode split are the same as steps-reranked. There are 198 frames for 199 steps; zoom_phone#2 is missing. The frames are JPEGs up to 768 px.
+
+**Held-out accuracy at the threshold, and coverage (target: ≥90% at ≥80%):**
+
+| model | steps-reranked (no frames) | steps-frames (re-ask) | frame-first |
+|---|---|---|---|
+| d1.3 (t=0.6) | 88.5% / 72.2% | 86.4% / 81.9% | 90.6% / 73.6% |
+| d1.3-ultra (t=0.65) | 91.1% / 77.8% | 88.9% / 87.5% | 89.7% / 80.6% |
+
+**Dev, with re-ask:** d1.3 93.8% / 89.0% (was 93.4% / 83.5%); d1.3-ultra 90.9% / 86.6%.
+
+Neither model reaches 90% at 80% on held-out with frames. Re-asking raises coverage by about 10 points, but accuracy at the threshold falls by about 2 points. Frame-first is closer: d1.3-ultra reaches 89.7% at 80.6%. But it doubles the cost and puts about 250 ms on every step.
+
+**What the re-ask did.** "Right" is the raw pick, whatever its p; "clear" means the second answer cleared the threshold.
+
+| model | slice | re-asked | first right → final right | fixed / broke | cleared | cleared and right |
+|---|---|---|---|---|---|---|
+| d1.3 | dev | 22 | 18 → 18 | 0 / 0 | 8 | 8 |
+| d1.3 | held-out | 20 | 11 → 12 | 3 / 2 | 7 | 5 |
+| d1.3-ultra | dev | 24 | 18 → 17 | 2 / 3 | 7 | 6 |
+| d1.3-ultra | held-out | 15 | 8 → 8 | 3 / 3 | 7 | 5 |
+
+The frame mostly raises the model's confidence in the pick it already made; it seldom changes the pick. On held-out, about 1 in 4 re-asked steps that clear the threshold are wrong (5 of 7 right for each model). That is where the accuracy drop comes from.
+
+**Cost and latency:**
+- **Image tokens:** about 555 to 600 per frame. The client's estimate was 540.
+- **Cost per 100 steps, both requests:** d1.3 $0.0039 (was $0.0030); d1.3-ultra $0.0081 (was $0.0063).
+- **Re-asked steps:** about 20% (d1.3 21.1%, d1.3-ultra 19.6%).
+- **Second request alone, p50 / p95:** d1.3 365 / 614 ms; d1.3-ultra 354 / 599 ms.
+- **Whole re-asked step:** d1.3 590 / 880 ms; d1.3-ultra 531 / 910 ms.
+- **Frame-first, every step:** d1.3 477 / 732 ms; d1.3-ultra 426 / 581 ms.
+
+These times don't include capturing the frame on the client.
+
+### 2026-12-18 - steps-frames-t2
+
+This adds a separate bar, `frame_threshold`, that a re-asked step's second answer (the one asked with its frame) has to clear. It's computed offline from the steps-frames run, so no new requests were made (`python -m evals.voice_agent.frame_threshold <steps-frames json>`). The value is picked on dev only: the highest dev accuracy with at least 80% dev coverage, with ties going to the lower bar. The held-out interval is the 95% Wilson interval over the covered held-out steps.
+
+d1.3 (t=0.6; frame_threshold chosen on dev: 0.6)
+| frame_threshold | dev acc / cov | held-out acc / cov (right/covered; 95% interval) |
+|---|---|---|
+| 0.6 (chosen) | 93.8% / 89.0% | 86.4% / 81.9% (51/59; 75.5%-93.0%) |
+| 0.65 | 93.7% / 87.4% | 87.5% / 77.8% (49/56; 76.4%-93.8%) |
+| 0.7 | 93.5% / 85.0% | 89.1% / 76.4% (49/55; 78.2%-94.9%) |
+| 0.75 | 93.5% / 85.0% | 89.1% / 76.4% (49/55; 78.2%-94.9%) |
+| 0.8 | 93.3% / 82.7% | 88.9% / 75.0% (48/54; 77.8%-94.8%) |
+| 0.85 | 93.3% / 82.7% | 88.7% / 73.6% (47/53; 77.4%-94.7%) |
+| 0.9 | 93.3% / 82.7% | 88.5% / 72.2% (46/52; 77.0%-94.6%) |
+| 0.95 | 93.3% / 82.7% | 88.5% / 72.2% (46/52; 77.0%-94.6%) |
+
+d1.3-ultra (t=0.65; frame_threshold chosen on dev: 0.7)
+| frame_threshold | dev acc / cov | held-out acc / cov (right/covered; 95% interval) |
+|---|---|---|
+| 0.6 | 88.7% / 90.5% | 88.9% / 87.5% (56/63; 78.8%-94.5%) |
+| 0.65 | 90.9% / 86.6% | 88.9% / 87.5% (56/63; 78.8%-94.5%) |
+| 0.7 (chosen) | 91.6% / 84.2% | 88.7% / 86.1% (55/62; 78.5%-94.4%) |
+| 0.75 | 91.5% / 83.5% | 88.5% / 84.7% (54/61; 78.2%-94.3%) |
+| 0.8 | 91.5% / 83.5% | 89.7% / 80.6% (52/58; 79.2%-95.2%) |
+| 0.85 | 91.4% / 82.7% | 91.2% / 79.2% (52/57; 81.1%-96.2%) |
+| 0.9 | 91.4% / 82.7% | 91.1% / 77.8% (51/56; 80.7%-96.1%) |
+| 0.95 | 91.3% / 81.9% | 91.1% / 77.8% (51/56; 80.7%-96.1%) |
+
+**Choice and result.** Dev picks the following for each model:
+- **d1.3:** `frame_threshold` 0.6, the same bar as without a frame. Dev accuracy barely moves (93.3% to 93.8%), so a stricter bar only costs coverage.
+- **d1.3-ultra:** 0.7. Held-out comes out at 88.7% / 86.1%, against 88.9% / 87.5% with the plain bar.
+
+Neither choice improves held-out, and neither reaches 90% at 80%. The higher bars that look better on held-out (d1.3-ultra 91.2% / 79.2% at 0.85) weren't chosen on dev. They are also within noise: with about 55 to 63 covered held-out steps, the 95% interval is roughly ±8 points (for example, 51/56 gives 80.7% to 96.1%). Every difference in this table, and between steps-reranked, steps-frames and frame-first, is one to three steps, well inside that interval.
+
+**Not shipped.** Held-out doesn't support a separate `frame_threshold`, so neither the router's thresholds nor the /decide request contract change. To tell differences this size apart, the held-out slice would need to be several times larger, about 300 or more steps for a ±4-point interval.
