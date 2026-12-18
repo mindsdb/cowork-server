@@ -138,7 +138,7 @@ def work_item(item: SeedItem, *, item_id: str) -> WorkItem:
 def first_start(item: SeedItem, *, item_id: str, harness: StartHarness) -> dict:
     """The first agent's proposal the current build writes for ``item`` keyed by ``item_id``."""
     pick = FactoryStartPick(model=None, effort=None, ultracode=False, harness=harness)
-    return first_proposal(item=work_item(item, item_id=item_id), pick=pick).model_dump(mode="json")
+    return first_proposal(item=work_item(item, item_id=item_id), pick=pick, images=()).model_dump(mode="json")
 
 
 def handoff(item: SeedItem, *, item_id: str, note: str) -> dict:

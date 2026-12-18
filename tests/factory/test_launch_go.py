@@ -63,7 +63,7 @@ from cowork.factory.hooks import create_hook_app
 from cowork.factory.kind_of_work import seed_kind_of_work
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.launch_frame import factory_frame
-from cowork.factory.library import write_page
+from cowork.factory.library import store_library_folder, write_page
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.measurement_rollups import get_run_rollup
 from cowork.factory.models import (
@@ -140,6 +140,11 @@ def _session() -> str:
     return str(uuid4())
 
 
+def images_folder(store: Store) -> str:
+    """The real path of the store's project's Library images/, which every launch reads."""
+    return os.path.realpath(store_library_folder(db_uri=store.db_uri) / store.project_id / "images")
+
+
 def _base_name(store: Store) -> str:
     """The first name a Start work launch on the store's work item takes."""
     return f"start-work-{short_work_item_id(store.work_item_id)}"
@@ -204,6 +209,21 @@ async def check(
         **({"expected_opened_seq": expected_opened_seq} if expected_opened_seq is not None else {}),
         **({"shell_effort_override": shell_effort_override} if shell_effort_override is not None else {}),
     })
+
+
+async def test_a_link_at_the_images_folder_grants_nothing_and_the_go_still_answers(store, tmp_path, caplog):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    project = store_library_folder(db_uri=store.db_uri) / store.project_id
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "images").symlink_to(elsewhere, target_is_directory=True)
+    recorded_go(store)
+    async with _client() as client:
+        response = await check(client, session_id=_session())
+    assert response.status_code == 200, response.text
+    assert "read_folders" not in response.json()
+    assert any(getattr(record, "event", None) == "factory_library_images_not_granted" for record in caplog.records)
+    assert list(elsewhere.iterdir()) == []
 
 
 @pytest.mark.parametrize(("contents", "skips"), [('{"permissions":{"defaultMode":"dontAsk"}}', True), ("{", None)])
@@ -293,9 +313,12 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
             "auto_memory_directory": None,
             "extra_folders": [],
             "library_folders": [],
+            "read_folders": [images_folder(store)],
             "plugin_skills": answer["plugin_skills"],
             "sideload_locked": False,
         }
+        # The go made the project's images/ for the agent to read.
+        assert Path(images_folder(store)).is_dir()
         assert [skill["name"] for skill in answer["plugin_skills"]] == ["start-work", "findings-format"]
         for skill in answer["plugin_skills"]:
             assert_inline_builtin(skill)
@@ -477,7 +500,9 @@ def start_work_frame(store: Store, *, skill_available: bool = True) -> str:
 async def test_claude_rewrites_only_the_factory_head_and_keeps_the_approved_suffix(store, monkeypatch, managed, edited_head):
     monkeypatch.setattr(launches, "skill_switches", lambda **_: (False, managed))
     item = get_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id)
-    proposal = first_proposal(item=item, pick=FactoryStartPick(model=None, effort=None, ultracode=False))
+    proposal = first_proposal(
+        item=item, pick=FactoryStartPick(model=None, effort=None, ultracode=False), images=(),
+    )
     head = proposal.start_line_heads["claude_code"]
     clause = skills_instruction(item.work_kind, "start_work", harness="claude_code")
     assert clause in head

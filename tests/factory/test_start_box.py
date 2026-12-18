@@ -14,7 +14,7 @@ from sqlmodel import select
 from cowork import app_secret
 from cowork.coding.project_models import RepositoryResource
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.factory import library, start_box
+from cowork.factory import first_start, library, start_box
 from cowork.factory.ask_broker import get_ask_broker, reopen_launch_ask
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH
@@ -30,7 +30,7 @@ from cowork.factory.records import LibraryUpdateSessionRecord, StartBoxSessionRe
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import canonical_work_item_id, short_work_item_id
 from cowork.factory.work_items import get_work_item
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
 from tests.factory.test_launch_go import BEARER, DESKTOP, HANDOFF, OWNER, WINDOW, check
 
@@ -417,6 +417,69 @@ def test_recognizes_pasted_sources_without_a_connector(text, ref, title):
     assert (draft.text, draft.title) == (text, title or text)
     assert [link.ref for link in draft.sources] == ([ref] if ref else [])
     assert all(link.url in text for link in draft.sources)
+
+
+#: A pasted image's link from the work item's note, as the window inserts it.
+CHART = "![Login chart](../images/0123456789abcdef0123456789abcdef.png)"
+LOGS = "![](../images/fedcba9876543210fedcba9876543210.jpg)"
+
+
+@pytest.mark.parametrize(("text", "title", "refs"), [
+    # A line of image links leaves the title; the text around it stays.
+    (f"Fix the login test.\n{CHART}\n", "Fix the login test.", []),
+    (f"{CHART} {LOGS}\r\nFix the login test.", "Fix the login test.", []),
+    (f"Fix the login test.\n  {CHART}  \nIt fails one run in ten.", "Fix the login test.\nIt fails one run in ten.", []),
+    # Text only: the first image's alt text, else "Image".
+    (f"{CHART}\n{LOGS}", "Login chart", []),
+    (f"{LOGS}\n{CHART}", "Image", []),
+    # An image link inside a sentence stays in the title.
+    (f"See {CHART} for the failure.", f"See {CHART} for the failure.", []),
+    # A lone provider link still leaves the title, and wins over an image's alt text when nothing else is left.
+    (f"https://github.com/acme/widgets/issues/45\n{CHART}", "acme/widgets#45", ["acme/widgets#45"]),
+    (f"Fix the login test.\nhttps://linear.app/acme/issue/ENG-45\n{CHART}", "Fix the login test.", ["ENG-45"]),
+])
+def test_a_line_of_image_links_leaves_the_title_and_stays_in_the_description(text, title, refs):
+    draft = start_box._draft(text=text, kind="feature")
+    assert (draft.text, draft.title) == (text, title)
+    assert [link.ref for link in draft.sources] == refs
+
+
+async def test_the_first_start_line_names_each_image_the_description_links_on_every_harness(api, body, factory_home):
+    """A pasted image the description links, which the project's Library holds, reaches every first agent by its
+    absolute path, whichever harness the card picks. A link to an image the Library doesn't hold names nothing."""
+    images = library.store_library_folder(db_uri=factory_home.db_uri) / body["project_id"] / "images"
+    images.mkdir(parents=True)
+    chart = images / "0123456789abcdef0123456789abcdef.png"
+    chart.write_bytes(b"\x89PNG")
+    request = {**body, "text": f"Fix the login test.\n{CHART}\n{LOGS}\n"}
+    async with api as client:
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json=request)
+        assert posted.status_code == 201, posted.text
+        receipt = posted.json()
+        launch = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
+        assert launch.status_code == 200, launch.text
+    sentence = f" Its description links an image: '{chart}'. Open it with your file tools."
+    assert launch.json()["start_line"] == (
+        f"Plan on work item {short_work_item_id(receipt['id'])} (small fix). "
+        f"Read it with work_item_get for {receipt['id']}, {SKILLS_LINE['small_fix']}.{sentence} "
+        f"Then prepare the ticket draft.{APPROVAL_LINE['small_fix']}"
+    )
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        proposal = Proposal.model_validate(db.get(AskRow, receipt["proposal_ask_id"]).proposal)
+    assert set(proposal.start_line_heads) == {"claude_code", "codex_engine", "codex_tab", "anton"}
+    for harness, line in proposal.start_line_heads.items():
+        assert line.count(sentence) == 1, harness
+    item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
+    assert item.title == "Fix the login test."
+
+
+def test_the_start_line_quotes_each_image_path_as_a_shell_reads_it(tmp_path):
+    first, second = tmp_path / "Team's Library" / "images" / "a.png", tmp_path / "b.png"
+    assert first_start.images_instruction([]) == ""
+    assert first_start.images_instruction([first, second]) == (
+        f" Its description links 2 images: '{tmp_path}/Team'\\''s Library/images/a.png', '{second}'."
+        " Open each with your file tools."
+    )
 
 
 async def test_invalid_or_unproven_starts_make_nothing(api, body, factory_home, add_work_item_project_resources, monkeypatch):

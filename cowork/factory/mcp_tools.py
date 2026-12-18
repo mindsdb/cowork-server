@@ -48,6 +48,8 @@ from cowork.factory.library import (
     get_page,
     get_page_version,
     get_project_page,
+    library_roots,
+    linked_image_files,
     outside_edit_in_own_folder,
     publish_pending_page,
     write_page,
@@ -232,6 +234,9 @@ class WorkItemNote(LibraryText):
 
     version: int
     markdown: str
+    #: The absolute path of each pasted image the description links that the project's Library folder holds
+    #: (``library.linked_image_files``), which the agent opens with its own file tools. Left out when there are none.
+    images: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class LibraryReadResult(LibraryText):
@@ -627,7 +632,8 @@ def _drafts_check(*, texts: Mapping[str, str]) -> str:
 
 def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> WorkItemNote | None:
     """The item's note at its head, or at ``version`` for a later part of a read, so every part of one read holds
-    the same version's text even after an append. None for an item with no note."""
+    the same version's text even after an append, with the images that version's text links. None for an item with
+    no note."""
     scope = caller.scope
     if item.notes_page_id is None:
         if version not in (None, 0):
@@ -646,9 +652,12 @@ def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> WorkIt
             ).body_markdown
         except LibraryError:
             raise ToolRefusal("invalid_argument") from None
+    with read_transaction(db_uri=scope.db_uri) as db:
+        roots = library_roots(session=db, db_uri=scope.db_uri)
+    images = linked_image_files(roots=roots, project_id=page.project_id, page_path=page.path, markdown=markdown)
     return WorkItemNote(
         **_reference_marker(db_uri=scope.db_uri, page=page, version=version),
-        version=version, markdown=markdown,
+        version=version, markdown=markdown, images=[str(path) for path in images],
     )
 
 

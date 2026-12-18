@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from cowork import app_secret
+from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
@@ -44,14 +45,25 @@ from cowork.factory.library_contracts import (
     PageWriteResult,
     SourcePageCreate,
 )
-from cowork.factory.library_files import PAGE_IMAGE_HEADERS, PastedImage, read_page_image, store_pasted_image
+from cowork.factory.library_files import (
+    PAGE_IMAGE_HEADERS,
+    PastedImage,
+    ProjectImage,
+    read_page_image,
+    store_pasted_image,
+    store_project_image,
+)
 from cowork.factory.library_intake import attachment_available, create_attachment_page, create_source_page
 from cowork.factory.library_watcher import WatcherStopStatus, watcher_status
 from cowork.factory.tray import page_writer_context
 from cowork.factory.tray_contracts import TrayWriterContext
 from cowork.services.content_safety import MAX_FILE_BYTES, ContentSafetySettings, check_file_bytes
 
-router = APIRouter(prefix="/library/pages")
+#: The Library's pages, by page id.
+pages_router = APIRouter(prefix="/library/pages")
+#: The Library's project folders, for a surface with no page yet. The project is read in the desktop's active
+#: store (``local_project_in_transaction``), so a deployment that scopes requests to tenants has none.
+projects_router = APIRouter(prefix="/library/projects", dependencies=[Depends(require_single_user)])
 
 
 class PageList(BaseModel):
@@ -135,7 +147,7 @@ def _page_or_404():
         raise
 
 
-@router.get("", response_model=PageList, response_model_exclude_unset=True)
+@pages_router.get("", response_model=PageList, response_model_exclude_unset=True)
 def read_library_pages(
     project_id: str | None = None, work_item_id: str | None = None, writer_session_id: str | None = None,
     q: str = "", kind: Annotated[list[PageKind] | None, Query()] = None, unread_only: bool = False,
@@ -164,14 +176,14 @@ def _action_errors():
         raise HTTPException(status_code=status, detail=error.code) from None
 
 
-@router.post("/actions", dependencies=[Depends(require(WindowProof))])
+@pages_router.post("/actions", dependencies=[Depends(require(WindowProof))])
 def act_on_library_pages(request: Request, action: LibraryActionRequest) -> LibraryActionResult:
     refuse_without_handoff(request)
     with _action_errors():
         return apply_action(db_uri=get_app_settings().database.uri, owner=library_owner(), request=action)
 
 
-@router.post("/actions/{action_id}/undo", dependencies=[Depends(require(WindowProof))])
+@pages_router.post("/actions/{action_id}/undo", dependencies=[Depends(require(WindowProof))])
 def undo_library_action(request: Request, action_id: UUID, undo: LibraryUndoRequest) -> LibraryActionResult:
     refuse_without_handoff(request)
     with _action_errors():
@@ -180,7 +192,7 @@ def undo_library_action(request: Request, action_id: UUID, undo: LibraryUndoRequ
         )
 
 
-@router.get("/{page_id}", response_model=WindowPageDetail)
+@pages_router.get("/{page_id}", response_model=WindowPageDetail)
 def read_library_page(page_id: str) -> WindowPageDetail:
     db_uri = get_app_settings().database.uri
     owner = library_owner()
@@ -191,7 +203,7 @@ def read_library_page(page_id: str) -> WindowPageDetail:
     return WindowPageDetail(**page.model_dump(), watcher_stopped=stopped, writer_context=context)
 
 
-@router.get("/{page_id}/versions/{version}", response_model=PageVersionDetail)
+@pages_router.get("/{page_id}/versions/{version}", response_model=PageVersionDetail)
 def read_library_page_version(page_id: str, version: int) -> PageVersionDetail:
     with _page_or_404():
         return get_page_version(
@@ -199,7 +211,7 @@ def read_library_page_version(page_id: str, version: int) -> PageVersionDetail:
         )
 
 
-@router.get("/{page_id}/versions", response_model=PageVersionList)
+@pages_router.get("/{page_id}/versions", response_model=PageVersionList)
 def read_library_page_versions(page_id: str) -> PageVersionList:
     with _page_or_404():
         return PageVersionList(versions=list_page_versions(
@@ -239,7 +251,7 @@ def _save_refusals():
         ) from None
 
 
-@router.post(
+@pages_router.post(
     "/{page_id}/versions", status_code=201, response_model=PageWriteResult,
     dependencies=[Depends(require(WindowProof))],
 )
@@ -254,7 +266,7 @@ def save_library_page_version(request: Request, page_id: str, save: PageSave) ->
         )
 
 
-@router.post(
+@pages_router.post(
     "/{page_id}/versions/{version}/restore", status_code=201, dependencies=[Depends(require(WindowProof))],
 )
 def restore_library_page_version(request: Request, page_id: str, version: int, restore: PageRestore) -> PageWriteResult:
@@ -267,7 +279,7 @@ def restore_library_page_version(request: Request, page_id: str, version: int, r
         )
 
 
-@router.delete("/{page_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
+@pages_router.delete("/{page_id}", status_code=204, dependencies=[Depends(require(WindowProof))])
 def move_library_page_to_trash(request: Request, page_id: str) -> Response:
     # Archiving a page takes it out of every list and agent read, so only Cowork's window may.
     refuse_without_handoff(request)
@@ -279,7 +291,7 @@ def move_library_page_to_trash(request: Request, page_id: str) -> Response:
     return Response(status_code=204)
 
 
-@router.post("/{page_id}/restore", status_code=204, dependencies=[Depends(require(WindowProof))])
+@pages_router.post("/{page_id}/restore", status_code=204, dependencies=[Depends(require(WindowProof))])
 def restore_library_page_from_trash(request: Request, page_id: str) -> Response:
     refuse_without_handoff(request)
     with _page_or_404():
@@ -287,7 +299,7 @@ def restore_library_page_from_trash(request: Request, page_id: str) -> Response:
     return Response(status_code=204)
 
 
-@router.post("/{page_id}/delete", status_code=204, dependencies=[Depends(require(WindowProof))])
+@pages_router.post("/{page_id}/delete", status_code=204, dependencies=[Depends(require(WindowProof))])
 def delete_archived_library_page(request: Request, page_id: str, delete: ArchivedPageDelete) -> Response:
     # Deleting an archived page removes the user's records for good, so only Cowork's window may.
     refuse_without_handoff(request)
@@ -302,7 +314,7 @@ def delete_archived_library_page(request: Request, page_id: str, delete: Archive
     return Response(status_code=204)
 
 
-@router.post("/{page_id}/file", status_code=204, dependencies=[Depends(require(WindowProof))])
+@pages_router.post("/{page_id}/file", status_code=204, dependencies=[Depends(require(WindowProof))])
 def restore_library_page_file(request: Request, page_id: str, restore: FileRestore | None = None) -> Response:
     # Writes over the page's file for the user, so only Cowork's window may.
     refuse_without_handoff(request)
@@ -327,12 +339,12 @@ def _mark_page(request: Request, page_id: str, opened_version: int | None) -> Re
     return Response(status_code=204)
 
 
-@router.post("/{page_id}/read", dependencies=[Depends(require(WindowProof))], status_code=204)
+@pages_router.post("/{page_id}/read", dependencies=[Depends(require(WindowProof))], status_code=204)
 def mark_page_read(request: Request, page_id: str, opened: PageOpened) -> Response:
     return _mark_page(request, page_id, opened.version)
 
 
-@router.post("/{page_id}/unread", dependencies=[Depends(require(WindowProof))], status_code=204)
+@pages_router.post("/{page_id}/unread", dependencies=[Depends(require(WindowProof))], status_code=204)
 def mark_page_unread(request: Request, page_id: str) -> Response:
     return _mark_page(request, page_id, None)
 
@@ -362,7 +374,7 @@ def _intake_errors():
         raise HTTPException(status_code=statuses.get(error.code, 422), detail=error.code) from None
 
 
-@router.post("", status_code=201, dependencies=[Depends(require(WindowProof))])
+@pages_router.post("", status_code=201, dependencies=[Depends(require(WindowProof))])
 def add_source_page(page: SourcePageCreate, owner: Annotated[str, Depends(signed_in_owner)]) -> PageWriteResult:
     with _intake_errors():
         return create_source_page(db_uri=get_app_settings().database.uri, owner_user_id=owner, page=page)
@@ -372,7 +384,7 @@ class AttachmentAvailability(BaseModel):
     available: bool
 
 
-@router.get("/attachment/availability", dependencies=[Depends(require(WindowProof)), Depends(signed_in_owner)])
+@pages_router.get("/attachment/availability", dependencies=[Depends(require(WindowProof)), Depends(signed_in_owner)])
 def read_attachment_availability(project_id: UUID, name: str) -> AttachmentAvailability:
     with _intake_errors():
         return AttachmentAvailability(available=attachment_available(
@@ -380,7 +392,7 @@ def read_attachment_availability(project_id: UUID, name: str) -> AttachmentAvail
         ))
 
 
-@router.post("/attachment", status_code=201, dependencies=[Depends(require(WindowProof))])
+@pages_router.post("/attachment", status_code=201, dependencies=[Depends(require(WindowProof))])
 async def add_attachment(
     owner: Annotated[str, Depends(signed_in_owner)], request_id: Annotated[UUID, Form()],
     project_id: Annotated[str, Form()], title: Annotated[str, Form()], file: Annotated[UploadFile, File()],
@@ -414,7 +426,20 @@ _PASTED_IMAGE_REFUSALS: dict[PastedImageRefusal, int] = {
 }
 
 
-@router.post("/{page_id}/images", status_code=201, dependencies=[Depends(require(WindowProof))])
+@contextmanager
+def _pasted_image_errors():
+    """Answer an image store's refusal with its status and details, and an unknown page or project with 404."""
+    try:
+        with _page_or_404():
+            yield
+    except LibraryError as error:
+        status = _PASTED_IMAGE_REFUSALS.get(error.code)
+        if status is None:
+            raise
+        raise HTTPException(status_code=status, detail={"error": error.code, **error.details}) from None
+
+
+@pages_router.post("/{page_id}/images", status_code=201, dependencies=[Depends(require(WindowProof))])
 async def add_pasted_image(request: Request, page_id: str, file: Annotated[UploadFile, File()]) -> PastedImage:
     """Store an image the user pasted into the page's editor, under ``images/``
     in the page's project Library folder. The sidecar names the file, and the
@@ -426,20 +451,34 @@ async def add_pasted_image(request: Request, page_id: str, file: Annotated[Uploa
     # Reads at most one byte past the limit into memory. FastAPI has already
     # spooled the whole upload before this route runs.
     data = await file.read(LIBRARY_MAX_FILE_BYTES + 1)
-    try:
-        with _page_or_404():
-            return await run_to_completion(run_in_threadpool(partial(
-                store_pasted_image, db_uri=get_app_settings().database.uri, owner_user_id=owner,
-                page_id=page_key(page_id), data=data,
-            )))
-    except LibraryError as error:
-        status = _PASTED_IMAGE_REFUSALS.get(error.code)
-        if status is None:
-            raise
-        raise HTTPException(status_code=status, detail={"error": error.code, **error.details}) from None
+    with _pasted_image_errors():
+        return await run_to_completion(run_in_threadpool(partial(
+            store_pasted_image, db_uri=get_app_settings().database.uri, owner_user_id=owner,
+            page_id=page_key(page_id), data=data,
+        )))
 
 
-@router.get("/{page_id}/files/{path:path}")
+@projects_router.post("/{project_id}/images", status_code=201, dependencies=[Depends(require(WindowProof))])
+async def add_project_image(request: Request, project_id: str, file: Annotated[UploadFile, File()]) -> ProjectImage:
+    """Store an image the user pasted or dropped where no page exists yet, such
+    as the Start box or an agent's terminal, under ``images/`` in the project's
+    Library folder, and answer its absolute path beside the page route's answer.
+    The sidecar names the file, and the upload's own file name is never read."""
+    # Writes into the project's Library folder as the user's paste, so only Cowork's window may.
+    refuse_without_handoff(request)
+    # The desktop opens the active store for the signed-in account alone, so the owner holds every project there.
+    # Without an owner, nothing is stored.
+    library_owner()
+    # Reads at most one byte past the limit into memory. FastAPI has already
+    # spooled the whole upload before this route runs.
+    data = await file.read(LIBRARY_MAX_FILE_BYTES + 1)
+    with _pasted_image_errors():
+        return await run_to_completion(run_in_threadpool(partial(
+            store_project_image, db_uri=get_app_settings().database.uri, project_id=project_id, data=data,
+        )))
+
+
+@pages_router.get("/{page_id}/files/{path:path}")
 def read_library_page_file(page_id: str, path: str) -> Response:
     """An image file the page names, by its path in the page's project Library folder."""
     try:
@@ -452,3 +491,9 @@ def read_library_page_file(page_id: str, path: str) -> Response:
             raise HTTPException(status_code=413, detail={"error": error.code, **error.details}) from None
         raise
     return Response(content=image.data, media_type=image.media_type, headers=PAGE_IMAGE_HEADERS)
+
+
+#: Every Library page and project route, which the Factory router mounts.
+router = APIRouter()
+router.include_router(pages_router)
+router.include_router(projects_router)
