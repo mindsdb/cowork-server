@@ -17,7 +17,7 @@ wrote in an export of the base commit (git archive, with this module and its tes
 - ``plan_go``: the mode Approve plan sets (``go_mode`` and ``plan_decision``) for a tab seeded with each start
   mode, each flow agent that plans, and the person's approval or Auto's.
 - ``plan_chain``: a go for Build or Start work, from each work item mode, value of Ask in the Inbox, model and
-  mode of the person's own Claude Code settings, then the person's approval of its plan, with the work item still
+  mode of the person's own Claude Code settings (or settings that turn auto mode off), then the person's approval of its plan, with the work item still
   in its mode or switched before the approval. The tab, the go and the work item are the stored rows the hook
   route reads, so the cell's outcome is the approval's mode and whether it adds the writer's worktree rules.
 
@@ -58,8 +58,9 @@ WRITERS_AND_READERS = ("start_work", "build", "review", "debug", "answer", "pr_r
 STARTS = (None, "default", "acceptEdits", "auto", "plan")
 #: A current model, one whose generation Claude Code runs no auto mode for, and Claude Code's own model.
 MODELS = ("claude-opus-5-5", "claude-haiku-4-5", None)
-#: The modes a person's own Claude Code settings start an agent in when the go passes no flag.
-OWN_MODES = ("default", "acceptEdits", "auto")
+#: The person's own Claude Code settings: the mode they start an agent in when the go passes no flag, or
+#: ``auto_off``, a file that sets ``disableAutoMode``, which starts the agent in ``default`` whatever the flag.
+OWN_MODES = ("default", "acceptEdits", "auto", "auto_off")
 
 #: The run of clicks: (project, kind, the Mode pill's pick or None, the window's Ask in the Inbox).
 PROJECT_RUN = (
@@ -228,7 +229,7 @@ def _plan_chain(home, project_id: str) -> list[dict]:
                                     state="running", tab_open=True, opened_at=datetime.now(UTC),
                                     # The flag the go passed, else the person's own mode, as the first hook reports it.
                                     permission_pick=go.permission_mode,
-                                    start_permission_mode=go.permission_mode or own,
+                                    start_permission_mode="default" if own == "auto_off" else go.permission_mode or own,
                                 ))
                                 db.add(_go_row(project_id=project_id, tab=tab, go=go.model_dump(mode="json")))
                                 db.flush()

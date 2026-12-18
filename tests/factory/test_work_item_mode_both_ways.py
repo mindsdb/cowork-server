@@ -15,8 +15,9 @@ The head's rule, per cell:
   no work item (``auto_after_plan``), and sets what it set at the base in every other ``plan_go`` cell.
 - In ``plan_chain``, the person's approval sends an agent that started in ``auto`` back to it while its work item
   is still in Auto, and every other agent on in ``default``, since the head's go always passes ``default`` or
-  ``auto``. It adds the writer's worktree rules exactly when the go recorded Ask in the Inbox, which Manual does, or
-  when the agent started in ``auto`` and its work item is in Manual now, so it goes on as a Manual writer does.
+  ``auto``, unless settings turned auto mode off. It adds the writer's worktree rules exactly when the go recorded
+  Ask in the Inbox, which Manual does, or when the go picked ``auto`` and the approval doesn't keep it, so it goes
+  on as a Manual writer does.
 
 WORK_ITEM_MODE_BOTH_WAYS_OUT=<file> writes this commit's capture, for the export of a base. WORK_ITEM_MODE_BOTH_WAYS_TABLE=<file>
 writes the counts per 100 cells, both ways, and each changed cell with its reason as Markdown.
@@ -52,11 +53,13 @@ def _start(mode: str, model: str) -> dict:
 
 
 def _chain_rule(base: dict) -> dict:
-    item_mode, kept, _ask_first, _own, model, flow_agent = base["id"].split("/")
+    item_mode, kept, _ask_first, own, model, flow_agent = base["id"].split("/")
     go = _start(item_mode, model)
     now = item_mode if kept == "kept" else ("manual" if item_mode == "auto" else "auto")
-    left_auto = go["permission_mode"] == "auto" and now == "manual"
-    return {**base, "set_mode": "auto" if go["permission_mode"] == "auto" and now == "auto" else "default",
+    # Settings that turn auto mode off start the agent in default, so its approval never keeps auto.
+    keeps_auto = go["permission_mode"] == "auto" and now == "auto" and own != "own=auto_off"
+    left_auto = go["permission_mode"] == "auto" and not keeps_auto
+    return {**base, "set_mode": "auto" if keeps_auto else "default",
             "adds_rules": flow_agent == "build" and (go["ask_first"] or left_auto)}
 
 

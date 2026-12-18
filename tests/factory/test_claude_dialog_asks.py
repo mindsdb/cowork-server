@@ -429,3 +429,13 @@ def test_an_agent_that_started_in_auto_goes_back_to_auto_while_its_work_item_hol
     agent.hook(2.5, "UserPromptSubmit", prompt="Plan it", prompt_id="p2", permission_mode="plan")
     with read_transaction(db_uri=home.db_uri) as session:
         assert go_mode(db=session, session_id=SESSION, flow_agent=flow_agent) == mode
+
+
+def test_an_agent_whose_settings_turned_auto_mode_off_goes_on_in_default(home):
+    """The go picked ``auto``, and a settings file's ``disableAutoMode`` started the agent in ``default``, as its first
+    hook reports, so Approve plan never sets a mode Claude Code won't run."""
+    agent = Agent(home, work_item_id=None)
+    agent.spawn(permission_pick="auto")
+    agent.start(permission_mode="default")
+    with read_transaction(db_uri=home.db_uri) as session:
+        assert go_mode(db=session, session_id=SESSION, flow_agent="build") == "default"

@@ -296,19 +296,29 @@ def _started(tab: FactoryHostedTab | None) -> str | None:
     return (tab.permission_pick or tab.start_permission_mode) if tab is not None else None
 
 
-def _left_auto(*, db: Session, tab: FactoryHostedTab | None) -> bool:
-    """Whether the agent started in auto mode and its work item is in Manual now, from the switch on its page."""
-    if _started(tab) != "auto" or tab is None or not tab.work_item_id:
+def _keeps_auto(*, db: Session, tab: FactoryHostedTab | None) -> bool:
+    """Whether Approve plan sends the agent back to auto mode: it started there, as its first hook reported, and its
+    work item isn't in Manual now, from the switch on its page. A settings file that turns auto mode off starts an
+    agent the go picked ``auto`` for in ``default``, and its first hook reports that, so it doesn't keep auto."""
+    if tab is None or _started(tab) != "auto" or tab.start_permission_mode not in (None, "auto"):
         return False
-    item = db.get(FactoryWorkItemRow, tab.work_item_id)
-    return item is not None and item.mode == "manual"
+    item = db.get(FactoryWorkItemRow, tab.work_item_id) if tab.work_item_id else None
+    return item is None or item.mode != "manual"
+
+
+def _left_auto(*, db: Session, tab: FactoryHostedTab | None) -> bool:
+    """Whether the go picked auto mode for the agent and its approval doesn't keep it there: its work item is in
+    Manual now, or auto mode never turned on. It goes on as a Manual agent does."""
+    return _started(tab) == "auto" and not _keeps_auto(db=db, tab=tab)
 
 
 def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
     """The mode Approve plan sets. An agent that started in ``auto`` goes back to it, as a work item in Auto starts
     each Claude Code agent (``first_start.claude_permission``), so the work item's mode holds past the plan. Once its
     work item is in Manual again, from the switch on the work item's page, it goes on as a Manual agent does, since
-    the approval is where Claude Code takes a new mode. Any other agent that writes no code goes on in ``default``, where each edit and command still asks. A writer goes
+    the approval is where Claude Code takes a new mode. An agent whose settings turned auto mode off started in
+    ``default`` whatever the go picked, and goes on as a Manual agent does. Any other agent that writes no code goes
+    on in ``default``, where each edit and command still asks. A writer goes
     on in the mode it started in, when that was ``acceptEdits``: ``plan`` would keep it planning, Claude Code
     ignores ``bypassPermissions`` unless the launch allowed it, and an unknown mode reads as ``default``. A go that
     picked Ask in the Inbox, as Manual's does, starts the agent with ``--permission-mode default`` (``GoPick``),
@@ -316,7 +326,7 @@ def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
     (``hosted_tabs.record_spawned``), so that agent goes on in ``default``."""
     tab = db.get(FactoryHostedTab, session_id)
     started = _started(tab)
-    if started == "auto" and not _left_auto(db=db, tab=tab):
+    if _keeps_auto(db=db, tab=tab):
         return "auto"
     if flow_agent not in WRITERS:
         return "default"
@@ -325,8 +335,8 @@ def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
 
 def approval_edit_rules(*, db: Session, session_id: str, flow_agent: FlowAgent) -> WorktreeEditRules:
     """The rules the user's approval of this agent's plan adds: a Claude Code writer's worktree rules when its go
-    picked Ask in the Inbox, as Manual's does, or when it started in auto mode and its work item is in Manual now,
-    so it goes on as a Manual writer does. Any other agent gets none and keeps asking for each edit as before."""
+    picked Ask in the Inbox, as Manual's does, or when its go picked auto mode and the approval doesn't keep it there
+    (``_left_auto``), so it goes on as a Manual writer does. Any other agent gets none and keeps asking for each edit as before."""
     tab = db.get(FactoryHostedTab, session_id)
     if (flow_agent not in WRITERS or tab is None or tab.harness != "claude_code"
             or not (go_asked_first(go=launch_go(session=db, session_id=session_id)) or _left_auto(db=db, tab=tab))):
