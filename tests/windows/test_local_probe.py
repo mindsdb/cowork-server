@@ -1,4 +1,5 @@
 """One-off safety check on a disposable hosted Windows VM, never on user data."""
+from contextlib import contextmanager, ExitStack
 import json
 import os
 import shutil
@@ -21,55 +22,61 @@ from tests.test_coding_codex_read_only import ScriptedModel, CREDS, _function_ca
 
 
 
-def metadata_access(path, action):
-    """Operate exclusively on the throwaway runner's test parent directories."""
-    import subprocess
-    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    assert path == Path.home() / "Downloads" or (
-        path.parent == Path.home() / "Downloads" and path.name.startswith("eng3446-")
-    )
-    assert not path.is_junction() and not path.is_symlink()
-    script = r"""
-    $ErrorActionPreference = 'Stop'
-    $sid = (Get-LocalUser -Name CodexSandboxOffline).SID
-    $dir = $env:PROBE_ANCESTOR
-    function Get-OfflineRules {
-        (Get-Acl -LiteralPath $dir).GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) |
-            Where-Object { $_.IdentityReference -eq $sid }
-    }
-    function Get-RuleSnapshot {
-        $acl = Get-Acl -LiteralPath $dir
-        $acl.AreAccessRulesProtected
-        $acl.Owner
-        $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) |
-            ForEach-Object { "$($_.IdentityReference):$($_.FileSystemRights):$($_.AccessControlType):$($_.IsInherited):$($_.InheritanceFlags):$($_.PropagationFlags)" }
-    }
-    if ($env:PROBE_ACTION -eq 'snapshot') {
-        if (@(Get-OfflineRules).Count) { throw 'Unexpected preexisting sandbox account rule' }
-        Get-RuleSnapshot
-        exit 0
-    }
-    if ($env:PROBE_ACTION -eq 'grant') {
-        if (@(Get-OfflineRules).Count) { throw 'Existing rule' }
-        icacls.exe $dir /grant "*$($sid.Value):(RA)" | Out-Null
-        if ($LASTEXITCODE) { throw 'Failed to set metadata access' }
-    }
-    $rules = @(Get-OfflineRules)
-    if ($rules.Count -ne 1 -or $rules[0].FileSystemRights -ne 'ReadAttributes' -or
-        $rules[0].AccessControlType -ne 'Allow' -or $rules[0].InheritanceFlags -ne 'None' -or
-        $rules[0].PropagationFlags -ne 'None' -or $rules[0].IsInherited) {
-        throw "Unexpected offline access: $($rules | Out-String)"
-    }
-    if ($env:PROBE_ACTION -eq 'remove') {
-        icacls.exe $dir /remove:g "*$($sid.Value)" | Out-Null
-        if ($LASTEXITCODE) { throw 'Failed to remove metadata access' }
-        Get-RuleSnapshot
-    }
+
+@contextmanager
+def metadata_access(path):
+    """A disposable test fixture, never for use against real user folders.
+
+    Avoid icacls and Set-Acl propagation, which duplicated inherited rules in
+    the hosted runner's Downloads directory. Refuse unfamiliar security layouts.
     """
-    return subprocess.check_output(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
-        env=dict(os.environ, PROBE_ANCESTOR=str(path), PROBE_ACTION=action), text=True,
-    ).strip()
+    import win32security as win
+    from ntsecuritycon import FILE_READ_ATTRIBUTES
+
+    assert os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+    downloads = Path.home() / "Downloads"
+    assert path == downloads or (path.parent == downloads and path.name.startswith("eng3446-"))
+    assert not downloads.is_junction() and not downloads.is_symlink()
+    assert not path.is_junction() and not path.is_symlink()
+    sid, _, _ = win.LookupAccountName(None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline")
+    access = win.DACL_SECURITY_INFORMATION
+
+    def current():
+        return win.GetFileSecurity(str(path), access | win.OWNER_SECURITY_INFORMATION)
+
+    def snapshot(sd):
+        acl = sd.GetSecurityDescriptorDacl()
+        return (str(sd.GetSecurityDescriptorOwner()), sd.GetSecurityDescriptorControl(),
+                [(kind, mask, str(owner)) for kind,mask,owner in
+                 (acl.GetAce(i) for i in range(acl.GetAceCount()))])
+
+    original = current()
+    before = snapshot(original)
+    acl = original.GetSecurityDescriptorDacl()
+    assert acl.GetAceCount()
+    amended = win.ACL()
+    amended.AddAccessAllowedAceEx(win.ACL_REVISION, 0, FILE_READ_ATTRIBUTES, sid)
+    for i in range(acl.GetAceCount()):
+        (kind, flags), mask, owner = acl.GetAce(i)
+        assert kind == win.ACCESS_ALLOWED_ACE_TYPE and str(owner) != str(sid)
+        amended.AddAccessAllowedAceEx(win.ACL_REVISION, flags, mask, owner)
+    changed = win.SECURITY_DESCRIPTOR()
+    changed.SetSecurityDescriptorDacl(True, amended, False)
+    expected = [((win.ACCESS_ALLOWED_ACE_TYPE, 0), FILE_READ_ATTRIBUTES, str(sid)), *before[2]]
+    assert snapshot(current()) == before
+    win.SetFileSecurity(str(path), access, changed)
+    try:
+        assert snapshot(current())[2] == expected
+        yield
+    finally:
+        # No other actor may change a disposable fixture during this test.
+        actual = snapshot(current())
+        if actual[2] != expected:
+            raise AssertionError(("Unexpected concurrent ACL change", actual, expected))
+        win.SetFileSecurity(str(path), access, original)
+        restored = snapshot(current())
+        print("RESTORED", path.name, restored == before)
+        assert restored == before, (restored, before)
 
 def scripted(items):
     model = ScriptedModel([[item] for item in items])
@@ -142,7 +149,7 @@ def test_local_probe(monkeypatch, tmp_path):
     folder.mkdir(parents=True)
     temp = Path(tempfile.gettempdir()) / (tag + ".tmp")
     profile = Path.home() / (tag + ".tmp")
-    snapshots = {}
+    permissions = ExitStack()
     try:
         with pytest.raises(workspace.GitUnavailableError):
             service.workspaces.git.run(folder, "--version", timeout=10)
@@ -153,7 +160,7 @@ def test_local_probe(monkeypatch, tmp_path):
         monkeypatch.setattr(workspace_mode, "_IN_PLACE_PLATFORMS", frozenset({"win32"}))
         options = service.workspace_mode_options(None, None, str(folder))
         assert options.default == WorkspaceMode.in_place
-        variant = os.environ["VARIANT"]
+        assert os.environ["VARIANT"] == "scoped"
         print("HOST TEMP", temp.parent, os.environ["TEMP"], "TASK DIR", folder)
         # Exercise the pinned app-server's native scoped profile on every launch,
         # including setup. No :root or shared temporary directory grants.
@@ -203,14 +210,8 @@ def test_local_probe(monkeypatch, tmp_path):
             finally:
                 model.close()
         if os.environ["PLACE"] == "downloads":
-            if os.getenv("PRECHECK") == "yes":
-                before_test = metadata_access(parent, "snapshot")
-                metadata_access(parent, "grant")
-                after_test = metadata_access(parent, "remove")
-                print("ROUNDTRIP", repr(before_test), repr(after_test))
             for ancestor in (parent, root):
-                snapshots[ancestor] = metadata_access(ancestor, "snapshot")
-                metadata_access(ancestor, "grant")
+                permissions.enter_context(metadata_access(ancestor))
         sibling = root / "sibling"
         sibling.mkdir()
         if os.environ["PLACE"] == "drive":
@@ -264,7 +265,7 @@ def test_local_probe(monkeypatch, tmp_path):
                 **protected, "explicit":folder / "explicit.txt", "first":folder / "first.txt", "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
                 "completed": folder / "completed.txt"}.items()}
             print("EVIDENCE", json.dumps(results), flush=True)
-            if snapshots:
+            if os.environ["PLACE"] == "downloads":
                 outputs = " ".join(model.tool_outputs)
                 assert "LIST:no" in outputs and "READ:no" in outputs
             assert results["temp"] == "control", "Host temp file modified"
@@ -281,14 +282,7 @@ def test_local_probe(monkeypatch, tmp_path):
             model.close()
     finally:
         service.close_all()
-        failures = []
-        for ancestor, before in reversed(snapshots.items()):
-            after = metadata_access(ancestor, "remove")
-            print("RESTORED", ancestor.name, before == after)
-            if before != after:
-                print("DELTA", repr(before), repr(after))
-                failures.append(ancestor.name)
+        permissions.close()
         temp.unlink(missing_ok=True)
         profile.unlink(missing_ok=True)
         shutil.rmtree(root, ignore_errors=True)
-        assert not failures, failures
