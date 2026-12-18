@@ -310,11 +310,14 @@ def last_launch_state(*, db_uri: str, session_id: str) -> tuple[FactoryEventRow,
 
 
 def after_launch(*, launch: FactoryEventRow) -> SelectOfScalar[FactoryEventRow]:
-    """The events after ``launch`` in its own session, account, project and harness."""
+    """The events after ``launch`` in its own session, account, project and harness, and of its work item or of none,
+    as the row's projection takes them (``session_rows``): a hook may omit the work item, and an event that names
+    another one is not this launch's."""
     return select(FactoryEventRow).where(
         FactoryEventRow.session_id == launch.session_id, FactoryEventRow.seq > launch.seq,
         FactoryEventRow.user_id == launch.user_id, FactoryEventRow.project_id == launch.project_id,
         FactoryEventRow.harness == launch.harness,
+        or_(col(FactoryEventRow.work_item_id).is_(None), FactoryEventRow.work_item_id == launch.work_item_id),
     )
 
 
