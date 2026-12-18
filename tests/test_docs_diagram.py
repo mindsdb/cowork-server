@@ -210,9 +210,10 @@ def test_the_frame_takes_no_room_and_never_prints():
     assert "@media print{iframe.diagram-frame{display:none}}" in PAGE_CSS
 
 
-# GHSA-7rqq-prvp-x9jh's proof of concept, its handler set to mark the page. No
-# semicolon in it: one ends a sequence diagram's line, and the source would fail
-# to parse before Mermaid draws anything.
+# GHSA-7rqq-prvp-x9jh's proof of concept. The pinned Mermaid already stops it,
+# so it proves nothing about the frame; it is here as a hostile source that must
+# still draw. No semicolon in it: one ends a sequence diagram's line, and the
+# source would fail to parse before Mermaid draws anything.
 _ADVISORY_POC = (
     "sequenceDiagram\n"
     '    participant A as Alice<img src="x" onerror="window.top.ran=1">$$\\\\text{Alice}$$\n'
@@ -223,24 +224,58 @@ _ADVISORY_POC = (
 # frame (a Mermaid hole not yet known) tries to reach the page, its storage and
 # the network; each attempt answers "blocked" or "reached". The page removes its
 # frame once it has drawn, so the check keeps it to look inside.
+#
+# The check also wraps the page's answer listener. Each answer from the frame is
+# preceded by a forged one from another window, which the page must ignore. The
+# first pass's first answer switches the page to dark and is held until the dark
+# pass has drawn, so the late light picture must not replace the dark one.
 _BROWSER_CHECK = r"""
 const fs = require('fs');
 const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
 const [page_file, csp] = process.argv.slice(1);
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 (async () => {
   const out = {};
   for (const name of ['chromium', 'firefox']) {
     const browser = await pw[name].launch();
     const page = await browser.newPage();
+    await page.exposeFunction('goDark', () => page.emulateMedia({ colorScheme: 'dark' }));
     await page.addInitScript(() => {
       HTMLIFrameElement.prototype.remove = function () { this.dataset.removed = 'yes'; };
+      const forged = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1" data-forged="yes"></svg>';
+      const add = window.addEventListener, drop = window.removeEventListener, wraps = new Map();
+      let passes = 0;
+      const darkDrawn = () => new Promise((ok) => {
+        const t = setInterval(() => {
+          if (document.querySelector('iframe.diagram-frame[data-removed]')) { clearInterval(t); ok(); }
+        }, 20);
+      });
+      window.addEventListener = function (type, fn, opts) {
+        if (type !== 'message' || fn.name !== 'answer') return add.call(this, type, fn, opts);
+        const pass = ++passes;
+        let held = false;
+        const wrap = (e) => {
+          if (!e.data || !e.data.id) return fn(e);
+          fn({ source: window, data: { id: e.data.id, svg: forged } });
+          if (pass === 1 && !held) {
+            held = true;
+            goDark().then(darkDrawn).then(() => fn(e));
+          } else {
+            fn(e);
+          }
+        };
+        wraps.set(fn, wrap);
+        return add.call(this, type, wrap, opts);
+      };
+      window.removeEventListener = function (type, fn, opts) { return drop.call(this, type, wraps.get(fn) || fn, opts); };
     });
-    await page.route('https://doc.test/**', (r) => r.fulfill({
-      headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp },
-      body: fs.readFileSync(page_file),
-    }));
+    await page.route('https://doc.test/**', (r) => r.fulfill(r.request().url().endsWith('.png')
+      ? { headers: { 'content-type': 'image/png' }, body: PNG }
+      : { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp },
+          body: fs.readFileSync(page_file) }));
     await page.goto('https://doc.test/doc.html');
-    await page.waitForFunction(() => document.querySelector('iframe.diagram-frame[data-removed]'), null, { timeout: 30000 });
+    await page.waitForFunction(() => document.querySelectorAll('iframe.diagram-frame[data-removed]').length === 2,
+      null, { timeout: 30000 });
     const frame = page.frames().find((f) => f !== page.mainFrame());
     const attempts = await frame.evaluate(async () => {
       const tries = {
@@ -250,6 +285,9 @@ const [page_file, csp] = process.argv.slice(1);
         cookie: () => document.cookie,
         storage: () => localStorage.length,
         fetch: () => fetch('https://cdn.jsdelivr.net/npm/mermaid@11.17.2/package.json'),
+        image: () => new Promise((ok, no) => {
+          const i = new Image(); i.onload = ok; i.onerror = no; i.src = 'https://doc.test/x.png';
+        }),
       };
       const r = {};
       for (const [k, f] of Object.entries(tries)) {
@@ -259,8 +297,19 @@ const [page_file, csp] = process.argv.slice(1);
     });
     out[name] = {
       attempts,
-      ran: await page.evaluate(() => [Boolean(window.ran), document.title]),
-      drawn: await page.evaluate(() => [...document.querySelectorAll('figure.diagram')].map((f) => Boolean(f.querySelector('img')))),
+      ...await page.evaluate(() => {
+        const probe = document.body.appendChild(document.createElement('span'));
+        probe.style.color = 'var(--bg)';
+        const bg = getComputedStyle(probe).color;
+        probe.remove();
+        const imgs = [...document.querySelectorAll('figure.diagram')].map((f) => f.querySelector('img'));
+        return {
+          dark: matchMedia('(prefers-color-scheme:dark)').matches,
+          drawn: imgs.map(Boolean),
+          forged: imgs.some((i) => i && decodeURIComponent(i.src).includes('data-forged')),
+          backgrounds: imgs.map((i) => i && i.style.background === bg),
+        };
+      }),
     };
     await browser.close();
   }
@@ -287,7 +336,8 @@ def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
     done = subprocess.run([node, "-e", _BROWSER_CHECK, str(page), _PUBLISHED_CSP], capture_output=True, text=True, timeout=180,
                           check=True, env={**os.environ, "NODE_PATH": str(Path(module).parent)})
     for browser, seen in json.loads(done.stdout).items():
-        assert seen["ran"] == [False, "T"], browser
         assert set(seen["attempts"].values()) == {"blocked"}, (browser, seen["attempts"])
         # Both drew: the payload went through Mermaid, not around it.
         assert seen["drawn"] == [True, True], browser
+        assert not seen["forged"], browser
+        assert seen["dark"] and seen["backgrounds"] == [True, True], (browser, seen)

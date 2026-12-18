@@ -81,8 +81,9 @@ def has_diagram(doc: dict[str, Any]) -> bool:
 # origin is opaque, so nothing in it can read or change the page, its storage or
 # its cookies. Mermaid's strict mode has let script through before; such a
 # script would run in the frame. The frame's policy runs only its own script and
-# the pinned Mermaid, and fetches nothing, so a source can't reach another host
-# either. The page fetches Mermaid itself and hands the frame its text: Chrome
+# the pinned Mermaid, and loads nothing, so a diagram can't pull an image or a
+# font from another host; script in the frame could still navigate the frame
+# itself. The page fetches Mermaid itself and hands the frame its text: Chrome
 # keeps nothing an opaque origin downloads, and would fetch it on every view.
 # The frame answers only its parent, with each SVG as text.
 _FRAME_JS = (
