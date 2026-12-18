@@ -87,9 +87,17 @@ class StepCase:
     #: Other exactly right calls, ``{name, arguments}``: right when the pick
     #: is one of them, tool and arguments.
     also_right: tuple[dict, ...] = ()
+    #: A step/2 row's observe answer (redacted, no picture): the state is
+    #: built from it with the server's own ranking and cut, as POST /decide
+    #: builds it (``step_state_from_observe``).
+    observe: dict | None = None
     purpose = voice_tools.VOICE_STEP
 
     def state(self) -> dict:
+        if self.observe is not None:
+            return voice_tools.step_state_from_observe(
+                objective=self.objective, observe=self.observe, inputs=self.inputs, steps=self.history,
+            )
         return voice_tools.step_state(
             objective=self.objective, app=self.app, window=self.window, candidates=self.candidates,
             inputs=self.inputs, steps=self.history,
@@ -196,6 +204,9 @@ def load_intents(path: Path | None = None, tasks_path: Path | None = None) -> li
 
 
 STEP_FORMAT = "voice_agent.step/1"
+#: The recorder's rows with the step's raw observe answer (cowork scripts/voice-eval/record-steps.ts).
+STEP_FORMAT_OBSERVE = "voice_agent.step/2"
+STEP_FORMATS = frozenset({STEP_FORMAT, STEP_FORMAT_OBSERVE})
 
 
 def load_steps(directory: Path | None = None, *, include_synthetic: bool = False) -> list[StepCase]:
@@ -207,8 +218,11 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                 continue
             row = json.loads(line)
             where = f"{path.name}:{n}"
-            if row.get("format") != STEP_FORMAT:
-                raise DatasetError(f"{where}: format isn't {STEP_FORMAT}")
+            if row.get("format") not in STEP_FORMATS:
+                raise DatasetError(f"{where}: format isn't one of {sorted(STEP_FORMATS)}")
+            observe = row.get("observe") if row["format"] == STEP_FORMAT_OBSERVE else None
+            if row["format"] == STEP_FORMAT_OBSERVE and not isinstance(observe, dict):
+                raise DatasetError(f"{where}: a {STEP_FORMAT_OBSERVE} row carries its observe answer")
             if row.get("expected") is None or (row.get("synthetic") and not include_synthetic):
                 continue
             case_id = f"{row['episode']}#{row['n']}"
@@ -216,9 +230,13 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                 raise DatasetError(f"{where}: {case_id} twice")
             seen.add(case_id)
             candidates = row.get("candidates") or []
-            if len(candidates) > MAX_CANDIDATES:
+            if observe is None and len(candidates) > MAX_CANDIDATES:
                 raise DatasetError(f"{where}: more than {MAX_CANDIDATES} candidates")
             ids = [c.get("id") for c in candidates]
+            if observe is not None:
+                # Any control of the table: the server's cut may leave the
+                # labelled target out, which the eval counts as a miss.
+                ids = [f"c{i['n']}" for i in (observe.get("elements") or {}).get("items") or [] if isinstance(i, dict) and "n" in i]
             case = StepCase(
                 id=case_id, episode=row["episode"], synthetic=bool(row.get("synthetic")),
                 objective=row["objective"]["text"], app=row.get("app") or "", window=row.get("window") or "",
@@ -229,6 +247,7 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                 also_right=tuple(
                     {"name": c["name"], "arguments": dict(c.get("arguments") or {})} for c in row.get("also_right") or ()
                 ),
+                observe=observe,
             )
             try:
                 tools = {t["function"]["name"] for t in voice_tools.tools_for(case.purpose, case.state())}

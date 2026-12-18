@@ -289,3 +289,33 @@ async def test_a_route_case_is_asked_as_voice_operate_asks_it(monkeypatch):
     assert "operate_computer" not in criteria and "ask_anton" in criteria
     assert asked["state"]["the person's request"] == web.utterance
     assert done["outcomes"][0]["acted"] is True
+
+
+def test_a_step2_row_is_asked_on_the_servers_own_cut_of_its_observe_answer(tmp_path):
+    """voice_agent.step/2 rows carry the redacted observe answer: the state
+    is step_state_from_observe's, as POST /decide builds it."""
+    from pathlib import Path
+
+    from cowork.services import voice_tools
+    from evals.voice_agent import datasets
+
+    observe = json.loads((Path(__file__).parent / "fixtures" / "computer_contract" / "observe-elements-only.json").read_text())
+    row = {
+        "format": "voice_agent.step/2", "episode": "rec_sound", "n": 1, "app": "System Settings", "window": "",
+        "objective": {"text": "Turn on Mute in Sound", "version": 1, "inputs": []}, "history": [],
+        "observe": observe, "candidates": [{"id": f"c{i}", "label": f"x{i}"} for i in range(40)],
+        "expected": {"name": "click", "arguments": {"target": "c2"}},
+    }
+    (tmp_path / "rec.jsonl").write_text(json.dumps(row) + "\n")
+
+    [case] = datasets.load_steps(tmp_path)
+    assert case.observe == observe
+    assert case.state() == voice_tools.step_state_from_observe(
+        objective="Turn on Mute in Sound", observe=observe, inputs=[], steps=[],
+    )
+    assert any(line.startswith("c2: ") for line in case.state()["controls"])
+
+    row["expected"] = {"name": "click", "arguments": {"target": "c999"}}
+    (tmp_path / "rec.jsonl").write_text(json.dumps(row) + "\n")
+    with pytest.raises(datasets.DatasetError):
+        datasets.load_steps(tmp_path)
