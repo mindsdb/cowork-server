@@ -1573,6 +1573,9 @@ CLAUDE_TRUST_ANSWERS_MAX = MAX_PROJECT_RESOURCES + EXTRA_FOLDERS_MAX + 1
 #: The 422 ``detail.code`` of a save that names a target the Project doesn't hold. The save stored nothing.
 CLAUDE_TRUST_TARGET_UNKNOWN = "claude_trust_target_unknown"
 
+#: The 404 ``detail`` of a read whose ``session_id`` names no agent of the Project with a tab on its newest launch.
+CLAUDE_TRUST_SESSION_UNKNOWN = "claude_trust_session_unknown"
+
 
 class ClaudeTrustTargetKind(StrEnum):
     """What a Claude Code trust answer names. Mirrored in cowork's src/shared/factory-contract.ts."""
@@ -1683,6 +1686,15 @@ class ClaudeTrustWaitFolder(BaseModel):
     #: The Project's trust question can answer it. False for a folder inside a repository, which gets no lasting
     #: trust, so only the agent's terminal answers it.
     answerable: bool
+    #: Only for a folder inside a repository's checkout, which gets no lasting trust. On the spawn receipt, desktop
+    #: main sends that checkout's folder, git's top level. The row's and the event's copy
+    #: (``events.SessionTrustPendingData.trust_folder``) carry the name the window shows in its place
+    #: (``claude_trust.named_wait_folder``): the Project's repository whose folder is that checkout, or the
+    #: checkout's last part. Left out when None.
+    inside: str | None = Field(
+        default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
+        exclude_if=lambda value: value is None,
+    )
 
 
 #: Why a launch ended after the go check's yes.

@@ -18,7 +18,8 @@ from cowork.factory import claude_agent_view
 from cowork.factory.claude_agent_view import HOOK_TIMEOUT, observe_agent_view
 from cowork.factory.claude_trust import named_wait_folder, save_claude_trust
 from cowork.factory.contract import (
-    GO_CHECK_PATH, HOSTED_TAB_PATH, SESSION_END_PATH, AgentViewPoll, AgentViewSession, ClaudeTrustAnswer,
+    CLAUDE_TRUST_SESSION_UNKNOWN, FACTORY_PROJECT_CLAUDE_TRUST_PATH, GO_CHECK_PATH, HOSTED_TAB_PATH, SESSION_END_PATH,
+    AgentViewPoll, AgentViewSession, ClaudeTrustAnswer,
     ClaudeTrustTargetKind, ClaudeTrustWaitFolder, ClaudeTrustWrite,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
@@ -33,7 +34,7 @@ from tests.factory.test_codex_tab_handoffs import CODEX, codex_go, codex_registe
 from tests.factory.test_handoff_answers import _branch_start, _gate, _launch, _only_card, _start_item
 from tests.factory.test_hosted_tab_relaunch import Agent, exited, relaunch, restorable, seq_headers, started
 from tests.factory.test_launch_go import (  # noqa: F401
-    ASK, DESKTOP, HARNESS_VERSION, OWNER, WINDOW, _client, check, recorded_go, store,
+    ASK, BEARER, DESKTOP, HARNESS_VERSION, OWNER, WINDOW, _client, check, recorded_go, store,
 )
 from tests.factory.test_start_box import PICK
 from tests.factory.test_worktrees import make_repository
@@ -366,9 +367,112 @@ async def test_a_reopen_after_end_agent_owes_no_start_line_through_the_restores_
 
 def test_a_folder_of_no_project_keeps_the_name_desktop_main_sent(store):
     folder = ClaudeTrustWaitFolder.model_validate(HASHED)
+    inside = ClaudeTrustWaitFolder.model_validate(INSIDE)
     with read_transaction(db_uri=store.db_uri) as db:
         for project_id in (None, "not-a-project-id", str(uuid4())):
             assert named_wait_folder(session=db, project_id=project_id, folder=folder) == folder, project_id
+            # A folder inside a checkout names the checkout's last part.
+            named = named_wait_folder(session=db, project_id=project_id, folder=inside)
+            assert named == inside.model_copy(update={"inside": "sync-app"}), project_id
+
+
+#: An extra folder inside a repository's checkout, which gets no lasting trust, as desktop main names it.
+INSIDE = {"kind": "extra_folder", "target": "/code/sync-app/docs", "name": "docs", "folder": "/code/sync-app/docs",
+          "working": False, "answerable": False, "inside": "/code/sync-app"}
+
+
+@pytest.mark.parametrize(("held", "shown"), [
+    # The Project's repository whose folder is the checkout gives the line its name.
+    (True, "Sync app"),
+    # With no such repository, the checkout's last part.
+    (False, "sync-app"),
+])
+async def test_a_folder_inside_a_repository_names_the_projects_repository_it_sits_inside(
+    store, tmp_path, add_work_item_project_resources, held, shown,
+):
+    checkout = make_repository(tmp_path, "sync-app")
+    if held:
+        add_work_item_project_resources(RepositoryResource(
+            id="sync-app", name="Sync app", source_url="https://github.com/example/sync-app",
+            local_path=str(checkout), default_branch="staging",
+        ))
+    sent = {**INSIDE, "target": str(checkout / "docs"), "folder": str(checkout / "docs"), "inside": str(checkout)}
+    async with _client() as client:
+        agent, _ = await go(client, store, trust_folders=[sent])
+        waits_on_trust(store, session_id=agent.session_id, seq=agent.launch_seq)
+    assert trust_events(store, session_id=agent.session_id) == [
+        {"prompt": "workspace_trust", "trust_folder": {**sent, "library": False, "inside": shown}},
+    ]
+    assert snapshot_row(store, agent.session_id)["line_args"]["trust_folder"] == {
+        **sent, "library": False, "inside": shown,
+    }
+    # The tab keeps the checkout desktop main sent.
+    assert tab(store, agent.session_id).trust_folders == [{**sent, "library": False}]
+
+
+def _wait_read(project_id: str, session_id: str) -> str:
+    return FACTORY_PROJECT_CLAUDE_TRUST_PATH.format(project_id=project_id) + f"?session_id={session_id}"
+
+
+def _waiting(target: str, folder: str, *, answerable: bool = True) -> dict:
+    return {"kind": "repository", "target": target, "name": target, "folder": folder, "working": False,
+            "answerable": answerable}
+
+
+async def test_the_trust_read_for_a_waiting_agent_lists_only_the_folders_it_waits_on_in_its_order(
+    store, tmp_path, add_work_item_project_resources,
+):
+    checkouts = {name: make_repository(tmp_path, name) for name in ("api", "web", "docs")}
+    add_work_item_project_resources(*(RepositoryResource(
+        id=name, name=f"mindsdb/{name}", source_url=f"https://github.com/example/{name}", local_path=str(checkout),
+        default_branch="staging",
+    ) for name, checkout in checkouts.items()))
+    save_claude_trust(db_uri=store.db_uri, project_id=UUID(store.project_id), write=ClaudeTrustWrite(answers=[
+        ClaudeTrustAnswer(kind=ClaudeTrustTargetKind.repository, target="docs", trusted=False),
+    ]))
+    async with _client() as client:
+        agent, _ = await go(client, store, trust_folders=[
+            {**_waiting("web", "/wt/web"), "working": True},
+            # A folder only the agent's terminal answers, and one the Project no longer holds, are left out.
+            _waiting("docs", "/wt/docs", answerable=False),
+            _waiting("gone", "/wt/gone"),
+            _waiting("api", "/wt/api"),
+            # A target matches on its kind as well: no extra folder of the Project is named "docs".
+            {**_waiting("docs", "/wt/docs"), "kind": "extra_folder"},
+        ])
+        whole = await client.get(FACTORY_PROJECT_CLAUDE_TRUST_PATH.format(project_id=store.project_id), headers=BEARER)
+        waited = await client.get(_wait_read(store.project_id, agent.session_id), headers=BEARER)
+    assert whole.status_code == waited.status_code == 200, (whole.text, waited.text)
+    assert [target["target"] for target in whole.json()["targets"]] == ["api", "web", "docs"]
+    by_target = {target["target"]: target for target in whole.json()["targets"]}
+    assert waited.json() == {**whole.json(), "targets": [by_target["web"], by_target["api"]]}
+
+
+async def test_the_trust_read_refuses_a_session_of_another_project_or_with_no_tab_on_its_newest_launch(
+    store, add_factory_project,
+):
+    other = add_factory_project(name="beta")
+
+    async def refused(project_id: str, session_id: str) -> None:
+        read = await client.get(_wait_read(project_id, session_id), headers=BEARER)
+        assert (read.status_code, read.json()["detail"]) == (404, CLAUDE_TRUST_SESSION_UNKNOWN), session_id
+
+    async with _client() as client:
+        agent, _ = await go(client, store, trust_folders=[WORKING])
+        assert (await client.get(_wait_read(store.project_id, agent.session_id), headers=BEARER)).status_code == 200
+        await refused(other, agent.session_id)
+        await refused(store.project_id, str(uuid4()))
+        # A go whose process never spawned has no tab.
+        unspawned = str(uuid4())
+        recorded_go(store, ask_id="unspawned")
+        assert (await check(client, session_id=unspawned, ask_id="unspawned")).status_code == 200
+        await refused(store.project_id, unspawned)
+        # Start again's launch, before its spawn: the tab names the launch before it.
+        waits_on_trust(store, session_id=agent.session_id, seq=agent.launch_seq)
+        await exited(client=client, agent=agent, quitting=True, exit_code=None, pid=PID)
+        again = await relaunch(client=client, session_id=agent.session_id, intent="start_again", seq=agent.launch_seq)
+        assert again.status_code == 200, again.text
+        await refused(store.project_id, agent.session_id)
 
 
 async def test_start_again_is_refused_after_end_agent_on_a_waiting_go(store):

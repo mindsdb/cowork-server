@@ -1738,11 +1738,16 @@ def test_the_claude_trust_wait_fields_the_desktop_mirrors():
     assert contract.CLAUDE_TRUST_WAIT_FOLDERS_MAX == contract.CLAUDE_TRUST_ANSWERS_MAX == 64 + 16 + 1
     assert contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS == 32_768
     assert list(contract.ClaudeTrustWaitFolder.model_fields) == [
-        "kind", "target", "name", "folder", "library", "working", "answerable",
+        "kind", "target", "name", "folder", "library", "working", "answerable", "inside",
     ]
     folder = {"kind": "repository", "target": "app", "name": "app", "folder": "/work/wt", "working": True,
               "answerable": True}
     assert contract.ClaudeTrustWaitFolder.model_validate(folder).library is False
+    # ``inside`` is left out until a folder sits inside a checkout.
+    assert "inside" not in contract.ClaudeTrustWaitFolder.model_validate(folder).model_dump(mode="json")
+    inside = {**folder, "kind": "extra_folder", "answerable": False, "inside": "/work"}
+    assert contract.ClaudeTrustWaitFolder.model_validate(inside).model_dump(mode="json")["inside"] == "/work"
+    assert contract.CLAUDE_TRUST_SESSION_UNKNOWN == "claude_trust_session_unknown"
     for refused in (
         {**folder, "target": ""}, {**folder, "target": "t" * (contract.CLAUDE_TRUST_TARGET_MAX_CHARS + 1)},
         {**folder, "name": ""}, {**folder, "name": "n" * (contract.CLAUDE_TRUST_TARGET_MAX_CHARS + 1)},
@@ -1750,6 +1755,7 @@ def test_the_claude_trust_wait_fields_the_desktop_mirrors():
         {key: value for key, value in folder.items() if key != "working"},
         {key: value for key, value in folder.items() if key != "answerable"},
         {**folder, "kind": "folder"}, {**folder, "extra": True},
+        {**folder, "inside": ""}, {**folder, "inside": "/" + "f" * contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS},
     ):
         with pytest.raises(ValidationError):
             contract.ClaudeTrustWaitFolder.model_validate(refused)
@@ -1788,5 +1794,7 @@ def test_the_claude_trust_wait_fields_the_desktop_mirrors():
         "The hosted tab's spawn receipt takes `trust_folders`, the folders a Claude Code process will ask to trust, in "
         "Claude Code's order. While a Claude Code agent waits on its folder-trust prompt, its row's `line_args` and its "
         "Inbox entry's `trust_pending` New line name the first of them, and Start again (`start_again`) relaunches a "
-        "Claude Code agent whose process never reached Claude Code with its go's start line on a fresh conversation.\n"
+        "Claude Code agent whose process never reached Claude Code with its go's start line on a fresh conversation. "
+        "A folder inside a repository's checkout carries `inside`, and the trust read takes `session_id` to list only "
+        "the folders that agent waits on.\n"
     )

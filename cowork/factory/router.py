@@ -27,6 +27,7 @@ from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
 from cowork.factory.contract import (
+    CLAUDE_TRUST_SESSION_UNKNOWN,
     CONTINUE_NOT_DUE,
     CONTINUE_ON_ITS_WAY,
     CONTINUE_UNAVAILABLE,
@@ -83,7 +84,9 @@ from cowork.factory.project_connections import (
     get_connections,
     update_connections,
 )
-from cowork.factory.claude_trust import ClaudeTrustTargetUnknown, get_claude_trust, save_claude_trust
+from cowork.factory.claude_trust import (
+    ClaudeTrustSessionUnknown, ClaudeTrustTargetUnknown, get_claude_trust, save_claude_trust,
+)
 from cowork.factory.project_extra_folders import (
     ExtraFolderRefused,
     get_extra_folders,
@@ -269,12 +272,22 @@ def edit_project_extra_folders(
 _CLAUDE_TRUST_ROUTE = factory_route(FACTORY_PROJECT_CLAUDE_TRUST_PATH)
 
 
-@router.get(_CLAUDE_TRUST_ROUTE, dependencies=[Depends(require_single_user)], response_model=ClaudeTrustAnswers)
-def project_claude_trust(*, project_id: UUID) -> ClaudeTrustAnswers:
+@router.get(
+    _CLAUDE_TRUST_ROUTE,
+    dependencies=[Depends(require_single_user)],
+    response_model=ClaudeTrustAnswers,
+    responses={404: {"description": "project_not_found, or CLAUDE_TRUST_SESSION_UNKNOWN for a session_id the read "
+                                    "can't use"}},
+)
+def project_claude_trust(*, project_id: UUID, session_id: SessionIdText | None = None) -> ClaudeTrustAnswers:
+    """The Project's folders and answers. With ``session_id``, the folders are only those that agent waits to trust
+    and the question answers, as the wait form of Answer lists them."""
     try:
-        return get_claude_trust(db_uri=_db_uri(), project_id=project_id)
+        return get_claude_trust(db_uri=_db_uri(), project_id=project_id, session_id=session_id)
     except ProjectNotFoundError:
         raise HTTPException(status_code=404, detail="project_not_found") from None
+    except ClaudeTrustSessionUnknown:
+        raise HTTPException(status_code=404, detail=CLAUDE_TRUST_SESSION_UNKNOWN) from None
 
 
 @router.put(
