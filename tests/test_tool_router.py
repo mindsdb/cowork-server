@@ -5,6 +5,7 @@ operate_computer on top of it."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import logging
 
 import httpx
@@ -589,16 +590,44 @@ async def _offered(capabilities: list[str], inference) -> list[str]:
     return [t["function"]["name"] for t in json.loads(inference[-1].content)["tools"]]
 
 
-@pytest.mark.parametrize(("available", "zdr_on", "offered"), [(True, False, True), (False, False, False), (True, True, False)])
-async def test_operate_computer_is_offered_only_with_the_capability_and_a_decisions_model(
-    inference, monkeypatch, available, zdr_on, offered,
+def _computer(monkeypatch, reason):
+    """``computer.computer_reason`` answering *reason* (None: the Mac can be operated)."""
+    from cowork.services import computer
+
+    async def computer_reason(user, *, read_zdr):
+        return reason, None
+
+    monkeypatch.setattr(computer, "computer_reason", computer_reason)
+
+
+@pytest.mark.parametrize(("available", "zdr_on", "reason", "offered"), [
+    (True, False, None, True),
+    # anton's own computer tool isn't what the voice loop runs on.
+    (True, False, "agent_unsupported", True),
+    (True, False, "disabled", False),
+    (True, False, "not_registered", False),
+    (True, False, "not_desktop", False),
+    (True, False, "org_disabled", False),
+    (False, False, None, False),
+    (True, True, None, False),
+])
+async def test_operate_computer_is_offered_with_computer_control_a_bridge_and_a_decisions_model(
+    inference, monkeypatch, available, zdr_on, reason, offered,
 ):
+    """ENG-5748's gate, not the client's word: computer_control_enabled and a
+    registered helper bridge (``computer.computer_reason``), and a decisions
+    model to run the steps."""
     _decisions(monkeypatch, available, zdr_on=zdr_on)
-    names = await _offered(["operate_computer", "open_app"], inference)
+    _computer(monkeypatch, reason)
+    names = await _offered(["open_app"], inference)
     assert ("operate_computer" in names) is offered
     assert "open_app" in names
+
+
+async def test_a_client_naming_operate_computer_doesnt_get_it(inference, monkeypatch):
     _decisions(monkeypatch)
-    assert "operate_computer" not in await _offered(["open_app"], inference)
+    _computer(monkeypatch, "disabled")
+    assert "operate_computer" not in await _offered(["operate_computer", "open_app"], inference)
 
 
 def test_the_operate_computer_tool():
@@ -680,3 +709,48 @@ def test_no_model_is_named_in_the_decision_paths():
     for module in (decide, voice, voice_operator):
         source = inspect.getsource(module)
         assert '"jev' not in source and '"d1.' not in source, module.__name__
+
+
+# ── the step loop on the computer helper's observe / act (ENG-5748 contract) ──
+
+CONTRACT = Path(__file__).parent / "fixtures" / "computer_contract"
+
+
+def _observe() -> dict:
+    return json.loads((CONTRACT / "observe.json").read_text())
+
+
+def test_a_steps_state_comes_from_the_helpers_element_table():
+    observe = _observe()
+    observe["elements"]["items"][1]["secure"] = True
+    state = voice_tools.step_state_from_observe(objective="Find the invoice", observe=observe, inputs=["query"], steps=[])
+
+    assert state["app"] == "Mail"
+    assert state["controls"][0] == "c1: button 'Send'"
+    assert state["controls"][1] == "c2: textfield 'To'"  # a secure field's value is never read
+    assert state["controls"][2] == "c3: searchfield 'Search'"
+    # It is the state /decide takes for voice_step.
+    names = [t["function"]["name"] for t in voice_tools.tools_for("voice_step", state)]
+    assert names == ["click", "type", "press_key", "scroll", "done", "ask_person"]
+    assert "jpeg_b64" not in json.dumps(state)
+
+
+@pytest.mark.parametrize(("name", "arguments", "command"), [
+    ("click", {"target": "c1"}, {"op": "el_press", "n": 1}),
+    ("type", {"target": "c3", "input": "query"}, {"op": "el_type", "n": 3, "text": "invoice"}),
+    ("press_key", {"key": "return"}, {"op": "press", "keys": ["return"]}),
+    ("scroll", {"target": "c3", "direction": "down"}, {"op": "scroll", "x": 1200, "y": 51, "dx": 0, "dy": 400}),
+])
+def test_a_picked_step_is_the_helpers_act_request(name, arguments, command):
+    body = voice_tools.act_request(name, arguments, observe=_observe(), input_text={"query": "invoice"})
+    assert body == {"frame_seq": 42, "table_id": "t42", "commands": [command]}
+    # Every op is one the contract's act request uses.
+    ops = {c["op"] for c in json.loads((CONTRACT / "act-request.json").read_text())["commands"]}
+    assert command["op"] in ops
+
+
+def test_done_and_ask_person_act_on_nothing_and_an_unknown_target_is_refused():
+    assert voice_tools.act_request("done", {}, observe=_observe(), input_text={}) is None
+    assert voice_tools.act_request("ask_person", {}, observe=_observe(), input_text={}) is None
+    with pytest.raises(ValueError):
+        voice_tools.act_request("click", {"target": "c9"}, observe=_observe(), input_text={})

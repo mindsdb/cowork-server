@@ -278,6 +278,81 @@ def step_state(
     }
 
 
+# ── the computer helper's observe / act (ENG-5748 contract, v1) ─────────
+#
+# The step loop runs on the Mac helper's bridge (tests/fixtures/
+# computer_contract): ``POST /observe`` gives the element table, the step's
+# state is built from it (``step_state_from_observe``), POST /decide picks
+# the step, and ``act_request`` turns the pick into the bridge's
+# ``POST /act`` body. Control ids are ``c<n>``, ``n`` the table's own.
+
+#: How far one scroll step moves, in points.
+SCROLL_POINTS = 400
+
+
+def candidates_from_observe(elements: dict) -> list[dict]:
+    """The helper's element table (``observe.elements``) as step candidates,
+    in its order, at most MAX_CONTROLS: ``c<n>``, role, name and value. A
+    secure field's value is never read."""
+    candidates = []
+    for item in (elements or {}).get("items") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("n"), int):
+            continue
+        candidates.append({
+            "id": f"c{item['n']}",
+            "role": str(item.get("role") or "control"),
+            "label": str(item.get("name") or ""),
+            "value": None if item.get("secure") else item.get("value"),
+            # The element's container (the contract's ``path``, being added),
+            # else its dialog and layer.
+            "path": str(item.get("path") or " > ".join(str(x) for x in (item.get("dialog"), item.get("layer")) if x)),
+            "enabled": item.get("enabled") is not False,
+        })
+        if len(candidates) == MAX_CONTROLS:
+            break
+    return candidates
+
+
+def step_state_from_observe(*, objective: str, observe: dict, inputs: list[str], steps: list[str]) -> dict:
+    """``step_state`` for the helper's ``/observe`` answer: its frontmost app
+    and element table."""
+    elements = observe.get("elements") or {}
+    return step_state(
+        objective=objective, app=str(elements.get("app") or (observe.get("frontmost") or {}).get("app") or ""),
+        window="", candidates=candidates_from_observe(elements), inputs=inputs, steps=steps,
+    )
+
+
+def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[str, str]) -> dict | None:
+    """The bridge's ``POST /act`` body for a step's call (*name*,
+    *arguments*), against the frame and element table it was decided on:
+    click is ``el_press``, type ``el_type`` with the named input's text
+    (*input_text*, held by the client), press_key ``press``, scroll a
+    ``scroll`` over the element's centre. None for done and ask_person,
+    which act on nothing."""
+    frame, elements = observe.get("frame") or {}, observe.get("elements") or {}
+    by_id = {f"c{i['n']}": i for i in elements.get("items") or [] if isinstance(i, dict) and isinstance(i.get("n"), int)}
+
+    def element(key: str = "target") -> dict:
+        if arguments.get(key) not in by_id:
+            raise ValueError(f"{name}'s {key} isn't in the element table")
+        return by_id[arguments[key]]
+
+    if name == CLICK:
+        command = {"op": "el_press", "n": element()["n"]}
+    elif name == TYPE:
+        command = {"op": "el_type", "n": element()["n"], "text": input_text[arguments["input"]]}
+    elif name == PRESS_KEY:
+        command = {"op": "press", "keys": [arguments["key"]]}
+    elif name == SCROLL:
+        item = element()
+        dy = SCROLL_POINTS if arguments.get("direction") == "down" else -SCROLL_POINTS
+        command = {"op": "scroll", "x": item["x"] + item["w"] // 2, "y": item["y"] + item["h"] // 2, "dx": 0, "dy": dy}
+    else:
+        return None
+    return {"frame_seq": frame.get("seq"), "table_id": elements.get("table_id"), "commands": [command]}
+
+
 def _strings(value: Any, what: str, *, most: int, longest: int) -> list[str]:
     if value is None:
         return []

@@ -165,6 +165,27 @@ async def voice_session(
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
 
 
+async def _computer_usable(scope: TenantScope, zdr: ZdrState) -> bool:
+    """Whether the Mac can be operated for this call (ENG-5748): the same
+    check as ``GET /computer/status`` (``computer.computer_reason``: the
+    desktop app, ``computer_control_enabled``, a registered helper bridge,
+    the organization's switch, ZDR), except anton's own computer tool, which
+    the voice loop doesn't use. Never raises."""
+    from cowork.db.units import run_on_unit_threads
+    from cowork.services import computer
+
+    async def read_zdr() -> ZdrState:
+        return zdr
+
+    try:
+        user = await run_on_unit_threads(partial(get_user_settings, scope))
+        reason, _zdr = await computer.computer_reason(user, read_zdr=read_zdr)
+    except Exception:
+        logger.warning("voice: couldn't tell whether the computer can be operated", exc_info=True)
+        return False
+    return reason in (None, "agent_unsupported")
+
+
 @router.post("/operate", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_operate(
     body: VoiceOperateRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope)
@@ -181,7 +202,9 @@ async def voice_operate(
     # the round's tool first, and runs operate_computer's steps; without one
     # there's no such tool and the LLM runs every round.
     access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
-    capabilities = voice_operator.usable_capabilities(body.capabilities, jev=access.target is not None)
+    capabilities = voice_operator.usable_capabilities(
+        body.capabilities, jev=access.target is not None, computer=await _computer_usable(scope, zdr),
+    )
     try:
         done = await voice_operator.run_round(
             bearer, body.messages, body.snapshot, body.timezone, body.widgets,

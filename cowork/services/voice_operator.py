@@ -344,10 +344,14 @@ def offered_tools(capabilities: list[str] | None = None) -> list[dict[str, Any]]
     return [*TOOLS, *(t for t in DESKTOP_TOOLS if t["function"]["name"] in named)]
 
 
-def usable_capabilities(capabilities: list[str] | None, *, jev: bool) -> list[str]:
-    """The client's *capabilities* this server can serve: operate_computer
-    only when *jev*, a decisions model to run its steps, is there."""
-    return [c for c in capabilities or () if jev or c not in _JEV_TOOLS]
+def usable_capabilities(capabilities: list[str] | None, *, jev: bool, computer: bool) -> list[str]:
+    """The desktop tools this round offers: the client's own (open_app,
+    call_contact) as it names them, and operate_computer when the server
+    says so, not the client: the Mac can be operated (*computer*: computer
+    control on and the helper's bridge registered, ENG-5748) and *jev*, a
+    decisions model to run its steps, is there."""
+    named = [c for c in capabilities or () if c not in _JEV_TOOLS]
+    return [*named, OPERATE_COMPUTER] if jev and computer else named
 
 
 def _names(tools: list[dict[str, Any]]) -> frozenset[str]:

@@ -847,10 +847,34 @@ async def test_a_sure_hang_up_needs_no_arguments(inference, decisions_model):
     assert inference.seen == []
 
 
+@pytest.fixture(autouse=True)
+def no_mac(monkeypatch):
+    """The Mac can't be operated unless a test says so (``mac``)."""
+    from cowork.api.v1.endpoints import voice as voice_ep
+
+    async def unusable(scope, zdr):
+        return False
+
+    monkeypatch.setattr(voice_ep, "_computer_usable", unusable)
+
+
+@pytest.fixture
+def mac(monkeypatch):
+    """The Mac can be operated (ENG-5748: computer control on, the helper's bridge registered)."""
+    from cowork.api.v1.endpoints import voice as voice_ep
+
+    async def usable(scope, zdr):
+        return True
+
+    monkeypatch.setattr(voice_ep, "_computer_usable", usable)
+
+
 @pytest.mark.parametrize(("capabilities", "desktop"), [
-    ([], False), (["open_app", "call_contact", "operate_computer"], True),
+    ([], False), (["open_app", "call_contact"], True),
 ])
-async def test_the_decision_is_among_the_rounds_own_tools(inference, decisions_model, capabilities, desktop):
+async def test_the_decision_is_among_the_rounds_own_tools(inference, decisions_model, request, capabilities, desktop):
+    if desktop:
+        request.getfixturevalue("mac")
     await _ask("Open Zoom", capabilities=capabilities)
     criteria = decisions_model.seen[0]["questions"]["__tool"]["criteria"]
     assert ("open_app" in criteria) is desktop and ("operate_computer" in criteria) is desktop
@@ -862,10 +886,10 @@ async def test_the_decision_is_among_the_rounds_own_tools(inference, decisions_m
     ("call_contact", {"name": "Alejandro", "confirmed": True}),
     ("operate_computer", {"goal": "Start a Zoom call", "confirmed": True}),
 ])
-async def test_a_call_the_person_must_confirm_is_the_llms(inference, decisions_model, tool, args):
+async def test_a_call_the_person_must_confirm_is_the_llms(inference, decisions_model, mac, tool, args):
     """The decisions model never calls a contact, or confirms a step, alone: the LLM asks first."""
     decisions_model.answers = _decision_answers(tool, 0.99, **args)
-    answered = await _ask("Call Alejandro on Zoom", capabilities=["call_contact", "operate_computer"])
+    answered = await _ask("Call Alejandro on Zoom", capabilities=["call_contact"])
     assert answered.headers["X-Operator-Route"] == "llm"
     assert answered.json() == {"content": "Done.", "tool_calls": []}
 
@@ -881,8 +905,8 @@ async def test_a_round_that_answers_a_tool_result_isnt_decided(inference, decisi
     assert decisions_model.seen == [] and answered.headers["X-Operator-Route"] == "llm"
 
 
-async def test_without_a_decisions_model_the_llm_runs_every_round(inference):
-    answered = await _ask("Find churn", capabilities=["operate_computer"])
+async def test_without_a_decisions_model_the_llm_runs_every_round(inference, mac):
+    answered = await _ask("Find churn", capabilities=["open_app"])
     assert answered.headers["X-Operator-Route"] == "llm"
     assert "operate_computer" not in [t["function"]["name"] for t in json.loads(inference.seen[0].content)["tools"]]
 
