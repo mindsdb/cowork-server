@@ -681,8 +681,15 @@ def _conversation_for_harness(session: ScopedSession, *, conversation_id: UUID) 
     return conversation
 
 
+def _origin_kw(origin: str | None) -> dict[str, str]:
+    """``save_user_message``'s ``origin`` keyword, only when the message has
+    one: a typed message saves as it always did."""
+    return {"origin": origin} if origin else {}
+
+
 def _start_turn(
     session: ScopedSession, *, lifecycle: TurnLifecycle, conversation_id: UUID, content, sent_at: datetime,
+    origin: str | None = None,
 ) -> _StartedTurn | None:
     """A streamed turn's first unit: load the conversation, then save the
     question as pending (ENG-1231), so a refresh mid-turn shows it while
@@ -694,7 +701,7 @@ def _start_turn(
     if lifecycle.question_id is not None:
         return _StartedTurn(conversation=conversation, question_id=lifecycle.question_id)
     question = ConversationService(session).save_user_message(
-        conversation_id, content, created_at=sent_at, pending=True,
+        conversation_id, content, created_at=sent_at, pending=True, **_origin_kw(origin),
     )
     lifecycle.question_id = question.id
     return _StartedTurn(conversation=conversation, question_id=question.id)
@@ -873,6 +880,7 @@ def _with_moved_paths(events: Sequence[dict], moved: dict[str, str]) -> list[dic
 
 def _save_remote_question(
     session: ScopedSession, *, lifecycle: TurnLifecycle, conversation_id: UUID, content,
+    origin: str | None = None,
 ) -> UUID | None:
     """A remote turn's first write: the question, saved as pending
     so a refresh mid-turn shows it while replayed history
@@ -887,7 +895,7 @@ def _save_remote_question(
     if lifecycle.question_id is not None:
         return lifecycle.question_id
     try:
-        saved = ConversationService(session).save_user_message(conversation_id, content, pending=True)
+        saved = ConversationService(session).save_user_message(conversation_id, content, pending=True, **_origin_kw(origin))
     except IntegrityError as exc:
         if not refused_by_foreign_key(exc):
             raise
@@ -1031,6 +1039,8 @@ class ResponsesHandler:
     interactive: bool = True
     # Same reason: no language line unless a request named one.
     ui_locale: str | None = None
+    # Same reason: a typed message unless the request said otherwise.
+    origin: str | None = None
     schedule_id: str | None = None
     schedule_timezone: str | None = None
 
@@ -1066,6 +1076,9 @@ class ResponsesHandler:
         # direct context responses must never build the Anton harness.
         self.harness_name: str | None = None
         self.harness = None
+        # Where the request's message came from when not typed ("voice"),
+        # saved on its user message (ResponsesRequest.origin). Set by handle().
+        self.origin = None
         self.last_conversation_id: str | None = None
         self.last_run_handle: RunHandle | None = None
         # Whether a person is watching this turn and can answer ask_user cards.
@@ -1132,6 +1145,7 @@ class ResponsesHandler:
             # Server-derived, so it wins over a client key, like the build stamp.
             trace_metadata["ui_locale"] = self.ui_locale
         original_content = self._extract_original_content(request)
+        self.origin = request.origin
         disabled = (
             [dc.model_dump() for dc in request.disabled_connections]
             if request.disabled_connections else None
@@ -2292,7 +2306,7 @@ class ResponsesHandler:
 
             def save_turn(session: ScopedSession) -> UUID:
                 service = ConversationService(session)
-                user_message = service.save_user_message(conversation_id, original_content)
+                user_message = service.save_user_message(conversation_id, original_content, **_origin_kw(self.origin))
                 assistant_message = service.save_assistant_turn(
                     conversation_id, text, events, harness=DIRECT_HARNESS,
                 )
@@ -2411,7 +2425,7 @@ class ResponsesHandler:
                 # cut.
                 return None
             service = ConversationService(session)
-            user_message = service.save_user_message(conv_id, original_content)
+            user_message = service.save_user_message(conv_id, original_content, **_origin_kw(self.origin))
             assistant_message = service.save_assistant_turn(
                 conv_id, route.text, events, harness=DIRECT_HARNESS,
             )
@@ -2586,7 +2600,7 @@ class ResponsesHandler:
                 started = await run_db(
                     partial(
                         _start_turn, lifecycle=lifecycle, conversation_id=conv_id,
-                        content=original_content, sent_at=datetime.now(timezone.utc),
+                        content=original_content, sent_at=datetime.now(timezone.utc), origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -3798,6 +3812,7 @@ class ResponsesHandler:
                     partial(
                         _save_remote_question,
                         lifecycle=lifecycle, conversation_id=conv_id, content=original_content,
+                        origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -4581,7 +4596,7 @@ class ResponsesHandler:
                 started = await run_db(
                     partial(
                         _start_turn, lifecycle=lifecycle, conversation_id=conv_id,
-                        content=original_content, sent_at=sent_at,
+                        content=original_content, sent_at=sent_at, origin=self.origin,
                     ),
                     scope=scope,
                 )
@@ -5111,7 +5126,7 @@ class ResponsesHandler:
         def save_turn(session: ScopedSession) -> UUID:
             service = ConversationService(session)
             user_message = service.save_user_message(
-                conversation_id, original_content, created_at=sent_at,
+                conversation_id, original_content, created_at=sent_at, **_origin_kw(self.origin),
             )
             assistant_message = service.save_assistant_turn(
                 conversation_id, assistant_text, collected_events,
