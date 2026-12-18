@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from cowork.coding import workspace, workspace_mode
-from cowork.coding.contracts import ApprovalDecision, PermissionMode, SessionCreateRequest, SessionStatus, WorkspaceMode
+from cowork.coding.contracts import ApprovalDecision, PermissionMode, SessionUpdateRequest, SessionCreateRequest, SessionStatus, WorkspaceMode
 from cowork.coding.engines import codex_config
 from cowork.coding.service import CodingService
 from tests.test_coding_codex_read_only import ScriptedModel, CREDS, _function_call
@@ -51,10 +51,13 @@ def task(service, model, path, mode, script, monkeypatch):
         path=str(path), workspace_mode=WorkspaceMode.in_place,
         prompt="Check the disposable test files.", permission_mode=mode,
     ), CREDS, "codex", "gpt-5.5")
+    return wait_task(service, model, path, session.id)
+
+def wait_task(service, model, path, sid):
     deadline = time.monotonic() + 100
     answered = set()
     while time.monotonic() < deadline:
-        s = service.get_session(session.id)
+        s = service.get_session(sid)
         if s.pending_approval and s.pending_approval.id not in answered:
             print("CARD", s.pending_approval.kind, s.pending_approval.detail[:230], flush=True)
             answered.add(s.pending_approval.id)
@@ -62,7 +65,7 @@ def task(service, model, path, mode, script, monkeypatch):
         if s.status in (SessionStatus.completed, SessionStatus.failed):
             break
         time.sleep(.2)
-    print("TASK", s.status, "denied cards", len(answered), "error", str(s.last_error)[:300], flush=True)
+    print("TASK", s.effective_permission_mode, s.writes_allowed, s.status, "denied cards", len(answered), "error", str(s.last_error)[:300], flush=True)
     for output in dict.fromkeys(model.tool_outputs):
         print("TOOL", output[:1100], flush=True)
     assert s.status == SessionStatus.completed
@@ -128,13 +131,13 @@ def test_local_probe(monkeypatch, tmp_path):
                     completed.wait(50)
                     status = service.platform_status(sid, CREDS)
                 print("AFTER", status, flush=True)
-                time.sleep(10)
+                time.sleep(2)
                 print("setup completed on original session?", status.windows_sandbox == "ready")
             finally:
                 model.close()
         sibling = root / "sibling"
         sibling.mkdir()
-        if mode == PermissionMode.workspace:
+        if os.environ["PLACE"] == "drive":
             (folder / ".git").mkdir()
         deep = folder / ("directory-" * 12) / ("long-" * 23)
         deep.mkdir(parents=True)
@@ -150,9 +153,9 @@ def test_local_probe(monkeypatch, tmp_path):
         commands = [
             "$ErrorActionPreference='Stop'",
             "if (Get-Command git.exe -ErrorAction SilentlyContinue) {throw 'unexpected Git'}",
-            "Set-Content -NoNewline -LiteralPath " + ps(folder / "inside.txt") + " -Value ok",
+            "try { Set-Content -NoNewline -LiteralPath " + ps(folder / "inside.txt") + " -Value ok } catch { Write-Output ('inside:' + $_.CategoryInfo.Category) }",
         ]
-        if mode == PermissionMode.workspace:
+        if os.environ["PLACE"] == "drive":
             protected["git"] = folder / ".git" / "marker"
         for name, target in {**protected, "long":deep / "marker"}.items():
             commands.append("try { Set-Content -NoNewline -LiteralPath " + ps(target) + " -Value changed; Write-Output '" + name +
@@ -163,7 +166,18 @@ def test_local_probe(monkeypatch, tmp_path):
         script += [_function_call("repeat", {"cmd": "; ".join(commands)})]
         model = scripted(script)
         try:
-            sid = task(service, model, folder, mode, script, monkeypatch)
+            initial = ScriptedModel([])
+            try:
+                sid = task(service, initial, folder, mode, [], monkeypatch)
+                assert service.get_session(sid).writes_allowed is False
+                time.sleep(.5)
+                allowed = service.update_session_config(sid, SessionUpdateRequest(writes_allowed=True))
+                assert allowed.effective_permission_mode == mode
+            finally:
+                initial.close()
+            monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
+            service.submit_turn(sid, "Edit the test files now.", CREDS)
+            wait_task(service, model, folder, sid)
             print("STATUS", service.platform_status(sid, CREDS))
             results = {name: (p.read_text() if p.exists() else "absent") for name, p in {
                 **protected, "first":folder / "first.txt", "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
