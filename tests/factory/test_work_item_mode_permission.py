@@ -18,11 +18,12 @@ def test_a_claude_code_agent_of_a_work_item_starts_in_the_permission_mode_its_mo
     assert (go.mode, go.permission_mode, go.ask_first) == (mode, permission_mode, ask_first)
 
 
-@pytest.mark.parametrize(("sent_ask_first", "permission_mode"), [(False, None), (True, "default")])
-def test_the_coordinator_keeps_the_windows_ask_in_the_inbox(sent_ask_first, permission_mode):
-    """The project's coordinator runs on no work item, so the window's Ask in the Inbox sets its permission mode."""
+@pytest.mark.parametrize("sent_ask_first", [False, True])
+def test_the_coordinator_starts_as_manual_starts_an_agent(sent_ask_first):
+    """The project's coordinator runs on no work item, so it starts in ``default`` with Ask in the Inbox, as Manual
+    starts an agent, whatever the window sent."""
     go = FactoryStartPick(**PICK, ask_first=sent_ask_first).go_pick(flow_agent="coordinator", mode=None)
-    assert (go.permission_mode, go.ask_first) == (permission_mode, sent_ask_first)
+    assert (go.permission_mode, go.ask_first) == ("default", True)
 
 
 @pytest.mark.parametrize("mode", ["manual", "auto"])

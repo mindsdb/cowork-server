@@ -69,17 +69,15 @@ class FactoryStartPick(BaseModel):
         from its Mode pill, and it sets it before the go; any later start leaves it as it is, so each agent takes
         the mode the work item holds at its go.
 
-        A Claude Code agent of a work item takes its permission mode from the work item's mode, whatever the
-        window sent as ``ask_first`` (``claude_permission``). The coordinator keeps the window's Ask in the Inbox,
-        which starts Claude Code with ``--permission-mode default``. A Codex tab keeps the window's Ask in the
-        Inbox, which starts it with its Codex recommendation in desktop main; the go records the Codex engine's
-        mode as the ask showed it."""
-        if self.harness == "claude_code" and mode is not None:
-            claude = claude_permission(mode=mode, model=self.model)
+        A Claude Code agent takes its permission mode from its work item's mode, whatever the window sent as
+        ``ask_first`` (``claude_permission``). The coordinator holds no work item and starts as Manual starts an
+        agent, with Ask in the Inbox. A Codex tab keeps the window's Ask in the Inbox, which starts it with its
+        Codex recommendation in desktop main; the go records the Codex engine's mode as the ask showed it."""
+        if self.harness == "claude_code":
+            claude = claude_permission(mode=mode or "manual", model=self.model)
             permission_mode, ask_first = claude.permission_mode, claude.ask_first
         else:
-            permission_mode = "default" if self.ask_first and self.harness == "claude_code" else None
-            ask_first = self.ask_first
+            permission_mode, ask_first = None, self.ask_first
         return GoPick(
             flow_agent=flow_agent, harness=self.harness, launch_mode=self.launch_mode, model=self.model,
             effort=self.effort, ultracode=self.ultracode, mode=mode or "manual",

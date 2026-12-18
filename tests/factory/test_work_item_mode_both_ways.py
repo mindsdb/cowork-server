@@ -10,7 +10,9 @@ The head's rule, per cell:
   ``auto_mode`` where that differs from the base).
 - A work item starts in the mode the Mode pill picked, else the project's last pick, else its kind's mode, which
   is the base's mode with no pick (``project_pick`` where that differs from the base).
-- A Codex tab, the Codex engine and the project's coordinator start as they did at the base.
+- A Codex tab and the Codex engine start as they did at the base. The project's coordinator runs on no work item
+  and starts as Manual starts an agent, whatever the window sent (``coordinator_manual`` where that differs from the
+  base).
 - Approve plan sends an agent that started in ``auto`` back to ``auto`` while its work item holds Auto, or holds
   no work item (``auto_after_plan``), and sets what it set at the base in every other ``plan_go`` cell.
 - In ``plan_chain``, the person's approval sends an agent that started in ``auto`` back to it while its work item
@@ -79,6 +81,8 @@ def head_rule(base: dict) -> tuple[dict, list[str]]:
             expected["set_mode"] = "auto"
     elif base["group"] == "plan_chain":
         expected = _chain_rule(base)
+    elif base["id"].startswith("coordinator/"):
+        expected.update(MANUAL)
     elif _claude_code(base) and "refused" not in base:
         if base["group"] == "project_run":
             expected["mode"] = _project_mode(base["id"], base["mode"])
@@ -88,7 +92,8 @@ def head_rule(base: dict) -> tuple[dict, list[str]]:
     if expected.get("mode") != base.get("mode"):
         reasons.append("project_pick")
     if (expected.get("permission_mode"), expected.get("ask_first")) != (base.get("permission_mode"), base.get("ask_first")):
-        reasons.append("manual_asks" if expected["mode"] == "manual" else "auto_mode")
+        reasons.append("coordinator_manual" if base["id"].startswith("coordinator/")
+                       else "manual_asks" if expected["mode"] == "manual" else "auto_mode")
     if expected.get("set_mode") != base.get("set_mode"):
         reasons.append("auto_after_plan" if expected["set_mode"] == "auto" else "manual_asks")
     if expected.get("adds_rules") != base.get("adds_rules"):
