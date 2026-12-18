@@ -34,15 +34,11 @@ from __future__ import annotations
 import csv
 import sys
 
-from fastapi.routing import APIRoute, APIWebSocketRoute
-
-from cowork.api.v1.route_walker import declared_permissions, route_key
+from cowork.api.v1.route_walker import CheckedRoute, checked_routes, declared_permissions, route_key
 from cowork.server import app
 
-Route = APIRoute | APIWebSocketRoute
 
-
-def dependency_names(route: Route) -> list[str]:
+def dependency_names(route: CheckedRoute) -> list[str]:
     """Every dependency on the route EXCEPT its permission declaration, which
     gets its own column."""
     return [
@@ -54,11 +50,8 @@ def dependency_names(route: Route) -> list[str]:
 
 def main() -> None:
     rows = []
-    for route in app.routes:
-        # APIWebSocketRoute too: it carries a declaration the same way an
-        # APIRoute does, so leaving it out would under-report the surface.
-        if not isinstance(route, (APIRoute, APIWebSocketRoute)):
-            continue
+    # Websocket routes too: they carry a declaration the same way HTTP routes do.
+    for route in checked_routes(app):
         path, methods = route_key(route)
         rows.append(
             {
