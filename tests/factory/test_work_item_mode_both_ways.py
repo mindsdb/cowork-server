@@ -17,7 +17,7 @@ The head's rule, per cell:
   is still in Auto, and every other agent on in ``default``, since the head's go always passes ``default`` or
   ``auto``, unless settings turned auto mode off. It adds the writer's worktree rules exactly when the go recorded
   Ask in the Inbox, which Manual does, or when the go picked ``auto`` and the approval doesn't keep it, so it goes
-  on as a Manual writer does.
+  on as a Manual writer does (``auto_mode_off`` where settings turned auto mode off in an Auto work item).
 
 WORK_ITEM_MODE_BOTH_WAYS_OUT=<file> writes this commit's capture, for the export of a base. WORK_ITEM_MODE_BOTH_WAYS_TABLE=<file>
 writes the counts per 100 cells, both ways, and each changed cell with its reason as Markdown.
@@ -92,8 +92,17 @@ def head_rule(base: dict) -> tuple[dict, list[str]]:
     if expected.get("set_mode") != base.get("set_mode"):
         reasons.append("auto_after_plan" if expected["set_mode"] == "auto" else "manual_asks")
     if expected.get("adds_rules") != base.get("adds_rules"):
-        reasons.append("manual_asks" if expected["adds_rules"] else "auto_mode")
+        reasons.append(_rules_reason(base["id"]) if expected["adds_rules"] else "auto_mode")
     return expected, sorted(set(reasons))
+
+
+def _rules_reason(cell_id: str) -> str:
+    """Why a writer's approval adds its worktree rules where the base's didn't: the go picked auto mode for an Auto
+    work item and the person's settings turned it off (``auto_mode_off``), else Manual's asks."""
+    item_mode, kept, _ask_first, own, model, _flow_agent = cell_id.split("/")
+    if (item_mode, kept, own) == ("auto", "kept", "own=auto_off") and _start("auto", model)["permission_mode"] == "auto":
+        return "auto_mode_off"
+    return "manual_asks"
 
 
 def _asks(cell: dict) -> str:
