@@ -12,7 +12,8 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -201,6 +202,60 @@ class GitDirectories:
 
     def _ref_folders(self) -> list[Path]:
         return [path for path in (self.common / "refs", self.common / "logs" / "refs") if path.is_dir()]
+
+
+WINDOWS_RUNNER_DIRECTORY_ERROR = "windows sandbox failed: CreateProcessWithLogonW failed: 267"
+
+
+def _has_sandbox_read_grant(cwd: Path) -> bool | None:
+    """Look for the read/execute grant added by Codex's background setup helper."""
+    try:
+        import ntsecuritycon
+        import win32security
+    except ImportError:
+        return None
+    try:
+        group, _, _ = win32security.LookupAccountName(".", "CodexSandboxUsers")
+        descriptor = win32security.GetFileSecurity(str(cwd), win32security.DACL_SECURITY_INFORMATION)
+        acl = descriptor.GetSecurityDescriptorDacl()
+        if acl is None:
+            return None
+        required = ntsecuritycon.FILE_GENERIC_READ | ntsecuritycon.FILE_GENERIC_EXECUTE
+        for index in range(acl.GetAceCount()):
+            ace = acl.GetAce(index)
+            kind, flags = ace[0]
+            if kind != win32security.ACCESS_ALLOWED_ACE_TYPE or flags & win32security.INHERIT_ONLY_ACE:
+                continue
+            if ace[2] == group and ace[1] & required == required:
+                return True
+        return False
+    except (OSError, win32security.error):
+        return None
+
+
+def run_windows_read(
+    cwd: Path, timeout: float, run: Callable[[float], subprocess.CompletedProcess[str]],
+) -> subprocess.CompletedProcess[str]:
+    """Retry a failed Windows runner launch once the sandbox group has its grant."""
+    deadline = time.monotonic() + timeout
+    result = run(timeout)
+    if result.returncode != 1 or result.stdout:
+        return result
+    if (result.stderr or "").strip() != WINDOWS_RUNNER_DIRECTORY_ERROR:
+        return result
+
+    # Codex 0.147.0 grants read access in the background. The runner still
+    # checks effective access, including any restrictions on the account.
+    wait_until = min(deadline, time.monotonic() + 30)
+    while time.monotonic() < wait_until:
+        granted = _has_sandbox_read_grant(cwd)
+        if granted is None:
+            break
+        if granted:
+            remaining = deadline - time.monotonic()
+            return run(remaining) if remaining > 0 else result
+        time.sleep(max(0, min(0.2, wait_until - time.monotonic())))
+    return result
 
 
 def sandbox_codex() -> Path:

@@ -233,7 +233,7 @@ ALLOWLIST = (
     ),
     (
         "coding/workspace.py",
-        "GitRunner.run",
+        "GitRunner.run.run_once",
         "subprocess.run",
         "fixed Git command, optionally wrapped by the bundled sandbox for filtered reads; refused in org mode",
     ),

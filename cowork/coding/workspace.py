@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -263,10 +262,6 @@ def _git_executable() -> str:
     return "git"
 
 
-_WINDOWS_RUNNER_DIRECTORY_ERROR = "windows sandbox failed: CreateProcessWithLogonW failed: 267"
-_WINDOWS_READ_RETRY_DELAYS = (0.25, 1, 2, 4, 8, 10, 10)
-
-
 class GitRunner:
     """Shell-free Git boundary shared by macOS and Windows."""
 
@@ -416,14 +411,9 @@ class GitRunner:
                         if executable and os.path.isabs(executable):
                             argv[0] = executable
                     argv = check_sandbox.sandboxed_argv(argv, policy, (), storage=storage)
-                # Codex 0.147.0 grants folder read access in a background helper.
-                # Only retry runner startup, before Git has produced any output.
-                retry = sandboxed_read and sys.platform == "win32" and output == subprocess.PIPE and stdin is None
-                delays = iter(_WINDOWS_READ_RETRY_DELAYS)
-                deadline = time.monotonic() + timeout
-                remaining = timeout
-                while True:
-                    result = subprocess.run(
+
+                def run_once(remaining: float) -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
                         argv,
                         cwd=str(working_directory),  # lgtm[py/path-injection]
                         env=child_environment,
@@ -438,18 +428,11 @@ class GitRunner:
                         timeout=remaining,
                         shell=False,
                     )
-                    if not (
-                        retry and result.returncode == 1 and not result.stdout
-                        and (result.stderr or "").strip() == _WINDOWS_RUNNER_DIRECTORY_ERROR
-                    ):
-                        break
-                    delay = next(delays, None)
-                    if delay is None or time.monotonic() + delay >= deadline:
-                        break
-                    time.sleep(delay)
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
+
+                if sandboxed_read and sys.platform == "win32" and output == subprocess.PIPE and stdin is None:
+                    result = check_sandbox.run_windows_read(working_directory, timeout, run_once)
+                else:
+                    result = run_once(timeout)
         except FileNotFoundError as exc:
             raise GitUnavailableError("Git is not installed or is not available on PATH") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -459,7 +442,7 @@ class GitRunner:
             if (
                 sandboxed_read
                 and sys.platform == "win32"
-                and detail == _WINDOWS_RUNNER_DIRECTORY_ERROR
+                and detail == check_sandbox.WINDOWS_RUNNER_DIRECTORY_ERROR
             ):
                 raise WorkspaceError(
                     "Windows sandbox could not start in this folder (error 267). "
