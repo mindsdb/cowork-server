@@ -52,12 +52,13 @@ def _pin(folder: Path):
     import win32file
     import win32con as flags
 
+    # 0x00200000 is FILE_FLAG_OPEN_REPARSE_POINT, absent from win32con.
     # Exclude delete sharing while inspecting a path and writing its DACL.
     with ExitStack() as stack:
         for path in [*_parents(folder), folder]:
             handle = win32file.CreateFile(
                 str(path), 0, flags.FILE_SHARE_READ | flags.FILE_SHARE_WRITE, None,
-                flags.OPEN_EXISTING, flags.FILE_FLAG_BACKUP_SEMANTICS | flags.FILE_FLAG_OPEN_REPARSE_POINT, None,
+                flags.OPEN_EXISTING, flags.FILE_FLAG_BACKUP_SEMANTICS | 0x00200000, None,
             )
             stack.callback(handle.Close)
             if path.is_symlink() or path.is_junction() or path.resolve(strict=True) != path:
