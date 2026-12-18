@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 from typing import Any
+
+from cowork.services.preview_shim import js_string
 
 # The version cowork's package.json resolves to. The hash is of that exact file,
 # so the two lines change together.
@@ -76,43 +77,44 @@ def has_diagram(doc: dict[str, Any]) -> bool:
     return any(is_diagram(b) and (b.get("code") or "").strip() for t in doc["tabs"] for b in t["blocks"])
 
 
-# Mermaid runs in a frame of its own: sandboxed without allow-same-origin, so
-# its origin is opaque and nothing in it can reach the page, its storage or
-# its comment layer. Its policy lets it load only this script and Mermaid, and
-# fetch nothing, so a source can't reach another host either. Mermaid's strict
-# mode has let script through before; here such a script runs in the frame.
-# The frame answers only its parent, and sends back the SVG as text.
+# Mermaid runs in a frame of its own, sandboxed without allow-same-origin: its
+# origin is opaque, so nothing in it can read or change the page, its storage or
+# its cookies. Mermaid's strict mode has let script through before; such a
+# script would run in the frame. The frame's policy runs only its own script and
+# the pinned Mermaid, and fetches nothing, so a source can't reach another host
+# either. The page fetches Mermaid itself and hands the frame its text: Chrome
+# keeps nothing an opaque origin downloads, and would fetch it on every view.
+# The frame answers only its parent, with each SVG as text.
 _FRAME_JS = (
-    "(function(){var busy=Promise.resolve();"
-    "function post(m){parent.postMessage(m,'*')}"
-    "function draw(m){if(!window.mermaid)return post({id:m.id});"
-    "mermaid.initialize(m.config);"
-    "return mermaid.render('d'+m.id,m.source).then(function(r){post({id:m.id,svg:r.svg})},function(){post({id:m.id})})}"
-    "addEventListener('message',function(e){if(e.source!==parent||!e.data||!e.data.id)return;"
-    "var m=e.data;busy=busy.then(function(){return draw(m)})});"
-    "addEventListener('load',function(){post({ready:!!window.mermaid})})})()"
+    "(function(){addEventListener('message',function(e){if(e.source!==parent||!e.data)return;var m=e.data;"
+    "if(m.code){var s=document.createElement('script');s.textContent=m.code;document.head.appendChild(s);"
+    "if(window.mermaid)mermaid.initialize(m.config);return}"
+    "if(!window.mermaid)return parent.postMessage({id:m.id},'*');"
+    "mermaid.render('d'+m.id,m.source).then(function(r){parent.postMessage({id:m.id,svg:r.svg},'*')},"
+    "function(){parent.postMessage({id:m.id},'*')})})})()"
 )
 FRAME_POLICY = (
     "default-src 'none'; "
-    f"script-src 'sha256-{base64.b64encode(hashlib.sha256(_FRAME_JS.encode()).digest()).decode()}' {MERMAID_URL}; "
+    f"script-src 'sha256-{base64.b64encode(hashlib.sha256(_FRAME_JS.encode()).digest()).decode()}' '{MERMAID_INTEGRITY}'; "
     "style-src 'unsafe-inline'; img-src data:; font-src data:"
 )
 FRAME_HTML = (
     f'<!DOCTYPE html><html><head><meta charset="utf-8">'
     f'<meta http-equiv="Content-Security-Policy" content="{FRAME_POLICY}">'
-    f"<script>{_FRAME_JS}</script>"
-    f'<script src="{MERMAID_URL}" integrity="{MERMAID_INTEGRITY}" crossorigin="anonymous"></script>'
-    "</head><body></body></html>"
+    f"<script>{_FRAME_JS}</script></head><body></body></html>"
 )
 
-# Added after the window's load event: a frame added earlier would hold load and
-# DOMContentLoaded until the CDN answers, and the comment layer and the view
-# statistics wait for those. A figure whose source does not draw keeps its <pre>,
-# and so does one over `maxTextSize` bytes. The page reads its colours itself
-# and turns the SVG into an image without ever putting it into its document.
+# Started after the window's load event: a fetch or a frame started earlier would
+# hold load and DOMContentLoaded until the CDN answers, and the comment layer and
+# the view statistics wait for those. Each drawing pass (the first, and each
+# switch between light and dark) gets a new frame, removed when the pass ends, so
+# no process stays behind for a page that only reads. A figure whose source does
+# not draw keeps its <pre>, and so does one over `maxTextSize` bytes. The page
+# reads its colours itself and turns each SVG into an image without putting it
+# into its document.
 DIAGRAM_JS = r"""<script>(function(){
-var CONFIG=__CONFIG__,TOKENS=__TOKENS__,FRAME=__FRAME__;
-var d=document,root=d.documentElement,turn=0,seq=0,frame,waiting={},night=matchMedia('(prefers-color-scheme:dark)');
+var CONFIG=__CONFIG__,TOKENS=__TOKENS__,FRAME=__FRAME__,SRC=__SRC__,INTEGRITY=__INTEGRITY__;
+var d=document,root=d.documentElement,turn=0,code,night=matchMedia('(prefers-color-scheme:dark)');
 var figures=[].map.call(d.querySelectorAll('figure.diagram'),function(el){return{el:el,source:el.textContent}})
 .filter(function(f){return f.source.trim()&&new TextEncoder().encode(f.source).length<=CONFIG.maxTextSize});
 var SRGB=/^color\(srgb ([\d.e+-]+) ([\d.e+-]+) ([\d.e+-]+)(?: \/ ([\d.e+-]+))?\)$/;
@@ -136,29 +138,34 @@ el.style.maxWidth='';
 img.alt='Diagram: '+source;img.style.background=page;
 img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(new XMLSerializer().serializeToString(el));
 return img}
-function render(source,config){return new Promise(function(done){var id=++seq;waiting[id]=done;
-frame.contentWindow.postMessage({id:id,source:source,config:config},'*')})}
+function newFrame(){return new Promise(function(ready){
+var f=d.createElement('iframe');
+f.className='diagram-frame';f.setAttribute('sandbox','allow-scripts');
+f.setAttribute('aria-hidden','true');f.tabIndex=-1;f.onload=function(){ready(f)};f.srcdoc=FRAME;
+d.body.appendChild(f)})}
 async function draw(){
-var mine=++turn,now=look();
+var mine=++turn,now=look(),text;
+try{text=await code}catch(e){return}
+var f=await newFrame(),w=f.contentWindow,seq=0,waiting={};
+function answer(e){var done=e.source===w&&e.data&&waiting[e.data.id];if(done){delete waiting[e.data.id];done(e.data)}}
+addEventListener('message',answer);
+w.postMessage({code:text,config:now.config},'*');
+try{
 for(var i=0;i<figures.length&&mine===turn;i++){
-var drawn=await render(figures[i].source,now.config);
+var drawn=await new Promise(function(done){waiting[++seq]=done;w.postMessage({id:seq,source:figures[i].source},'*')});
 if(typeof drawn.svg!=='string')continue;
 try{
 var img=picture(drawn.svg,now.page,figures[i].source);
 await img.decode();
 if(mine===turn)figures[i].el.replaceChildren(img)
-}catch(e){}}}
-addEventListener('message',function(e){
-if(!frame||e.source!==frame.contentWindow||!e.data)return;
-var m=e.data;
-if('ready' in m){if(m.ready){draw();night.addEventListener('change',draw)}return}
-var done=waiting[m.id];if(done){delete waiting[m.id];done(m)}});
+}catch(e){}}
+}finally{removeEventListener('message',answer);f.remove()}}
 function load(){
-frame=d.createElement('iframe');
-frame.className='diagram-frame';frame.setAttribute('sandbox','allow-scripts');
-frame.setAttribute('aria-hidden','true');frame.tabIndex=-1;frame.srcdoc=FRAME;
-d.body.appendChild(frame)}
+code=fetch(SRC,{integrity:INTEGRITY,mode:'cors',credentials:'omit'})
+.then(function(r){if(!r.ok)throw new Error(r.status);return r.text()});
+draw();night.addEventListener('change',draw)}
 if(d.readyState==='complete')load();else addEventListener('load',load);
-})()</script>""".replace("__CONFIG__", json.dumps(CONFIG)).replace("__TOKENS__", json.dumps(THEME_TOKENS)).replace(
-    # The frame's page sits in a string in this script: no `</script>` may end it early.
-    "__FRAME__", json.dumps(FRAME_HTML).replace("</", "<\\/"))
+})()</script>"""
+for _name, _value in (("CONFIG", CONFIG), ("TOKENS", THEME_TOKENS), ("FRAME", FRAME_HTML), ("SRC", MERMAID_URL),
+                      ("INTEGRITY", MERMAID_INTEGRITY)):
+    DIAGRAM_JS = DIAGRAM_JS.replace(f"__{_name}__", js_string(_value))
