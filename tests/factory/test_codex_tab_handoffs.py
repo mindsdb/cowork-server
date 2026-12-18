@@ -206,7 +206,7 @@ def test_a_review_line_on_a_codex_tab_says_when_to_read_the_repositorys_facts(st
     assert REVIEW_FACTS_TIMING not in build.start_line_heads["codex_tab"]
     review = create_work_item(db_uri=store.db_uri, owner_user_id=OWNER, project_id=store.project_id,
                               item=WorkItemCreate(title="Review the patch", work_kind="pr_review"))
-    lines = {harness: _first_start_line(item=review, agent="pr_review", harness=harness, update_page_id=None)
+    lines = {harness: _first_start_line(item=review, agent="pr_review", harness=harness, update_page_id=None, images=())
              for harness in ("claude_code", "codex_engine", "codex_tab")}
     assert lines["codex_tab"].endswith(f"save your findings with library_write. {REVIEW_FACTS_TIMING}")
     assert all(REVIEW_FACTS_TIMING not in lines[harness] for harness in ("claude_code", "codex_engine"))

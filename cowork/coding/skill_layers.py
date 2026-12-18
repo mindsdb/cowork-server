@@ -17,6 +17,7 @@ import errno
 import hashlib
 import json
 import logging
+import os
 import re
 import stat
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -34,8 +35,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from cowork.factory.contract import (
     PLUGIN_SKILL_FILES_MAX, PluginSkill, PluginSkillFile, PluginSkillName, plugin_skill_file_path_key,
 )
+from cowork.coding.guidance_items import is_factory_guidance
 from cowork.coding.workspace import GitRunner, WorkspaceError
+from cowork.common.paths import (
+    O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_lstat, dir_open, dir_scandir, open_pinned_child, read_bounded,
+)
 from cowork.factory.lineage import CheckoutUnreadable, checkout_head
+from cowork.factory.watched_files import is_link
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
 from cowork.managed import ManagedSkills, readonly_skill_dirs
 from cowork.models.skill import Skill
@@ -51,8 +57,11 @@ LAYER_SOURCE_NAMES: Mapping[SkillLayer, str] = {"managed": "Managed", "yours": "
 
 #: The bundle's list, beside the skill folders in the session's snapshot.
 BUNDLE_FILE = "bundle.json"
+#: The 8 MB limit per skill: one skill's copy, in a snapshot, a bundle or a person's copy of a team's skill, holds at
+#: most this many bytes.
+SKILL_MAX_BYTES = 8 * 1024 * 1024
 #: The winner, the packaged original and the replaced team folder can each use 8 MiB.
-BUNDLED_FOLDER_MAX_BYTES = 3 * 8 * 1024 * 1024
+BUNDLED_FOLDER_MAX_BYTES = 3 * SKILL_MAX_BYTES
 #: The folder of a winner's bundled copy that holds the skills it replaced, which the bundle's files take over.
 REPLACED_FOLDER = "replaced"
 #: The shipped ``SKILL.md`` a winner above the built-in replaced, in the winner's bundled folder.
@@ -589,6 +598,90 @@ class FolderFile(NamedTuple):
     content: bytes
     #: Whether the file has an executable bit (``st_mode & 0o111``), which its plugin skill file keeps.
     executable: bool = False
+
+
+class SkillFolderTooLarge(ValueError):
+    """A skill folder past the 8 MB limit per skill (``SKILL_MAX_BYTES``) or the file cap (``PLUGIN_SKILL_FILES_MAX``)
+    that ``skill_folder_files`` reads it under."""
+
+
+def bundle_skips_name(name: str) -> bool:
+    """Whether a Factory bundle's copy of a skill folder leaves out the entry ``name`` at any level: a hidden one, as
+    chat does, which takes in ``.git``, a linked worktree's ``.git`` file and the store's write temps."""
+    return name.startswith(".")
+
+
+def bundle_leaves_out_folder(folder: Path) -> bool:
+    """Whether a skill's copy leaves out its subfolder ``folder``: a junction (Windows' folder link, which Python
+    3.12 walks into), or a subfolder that holds a Factory ``SKILL.md``, which Codex discovers even inside a selected
+    skill."""
+    return folder.is_junction() or is_factory_guidance(folder, SKILL_FILE)
+
+
+def skill_folder_files(folder: PinnedDir, *, document: bool = True, size: int = 0) -> list[FolderFile]:
+    """Every file of the opened skill folder ``folder`` that a Factory bundle's copy takes (``bundle_skips_name``,
+    ``bundle_leaves_out_folder``), binary ones included, by path, each with whether it has an executable bit. The
+    walk goes through the opened folder's descriptor and opens each folder and file below it without following a
+    link, so a link, or anything but a folder or a regular file, stays out. Without ``document``, the folder's own
+    ``SKILL.md``, in any case as discovery finds it, stays out too, counted in ``size`` by the caller. Raises ``SkillFolderTooLarge`` once the bytes,
+    ``size`` included, pass ``SKILL_MAX_BYTES``, or the files pass ``PLUGIN_SKILL_FILES_MAX``, the most a plugin
+    skill carries beside its ``SKILL.md``. A failed read of a folder or a file raises, so a copy never leaves out a
+    file it couldn't read."""
+    files: list[FolderFile] = []
+    total = size
+
+    def visit(directory: PinnedDir, prefix: tuple[str, ...]) -> None:
+        nonlocal total
+        with dir_scandir(directory) as entries:
+            names = sorted(entry.name for entry in entries)
+        for name in names:
+            parts = (*prefix, name)
+            if bundle_skips_name(name) or (not document and not prefix and name.casefold() == SKILL_FILE.casefold()):
+                continue
+            try:
+                info = dir_lstat(directory, name)
+            except FileNotFoundError:
+                continue
+            if is_link(info=info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if bundle_leaves_out_folder(directory.path / name):
+                    continue
+                try:
+                    child = open_pinned_child(directory, name)
+                except OSError as error:
+                    if error.errno in _NOTHING_THERE:
+                        continue
+                    raise
+                try:
+                    visit(child, parts)
+                finally:
+                    child.close()
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                fd = dir_open(directory, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            except OSError as error:
+                if error.errno in _NOTHING_THERE:
+                    continue
+                raise
+            try:
+                opened = os.fstat(fd)
+                if not stat.S_ISREG(opened.st_mode):
+                    continue
+                total += opened.st_size
+                if total > SKILL_MAX_BYTES or len(files) == PLUGIN_SKILL_FILES_MAX:
+                    raise SkillFolderTooLarge(f"The skill folder {directory.path.name!r} is past a skill's limits")
+                content = b"".join(read_bounded(fd, opened.st_size))
+            finally:
+                os.close(fd)
+            files.append(FolderFile(
+                relative="/".join(parts), content=content, executable=bool(opened.st_mode & 0o111),
+            ))
+
+    visit(folder, ())
+    return files
 
 
 def select_plugin_files(*, found: Iterable[FolderFile]) -> PluginFiles:

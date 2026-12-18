@@ -1393,12 +1393,17 @@ def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
     )
 
 
-def _factory_file_access_rules(*, folders: tuple[Path, ...], folder_paths: list[str], sandboxed: bool) -> str:
+def _factory_file_access_rules(
+    *, folders: tuple[Path, ...], folder_paths: list[str], sandboxed: bool, read_folders: tuple[Path, ...],
+) -> str:
     """The prompt sentences that say which files a Factory agent may reach: every folder Factory assigned it, read
-    and write, then what _file_access_rules allows beside an ordinary chat's project."""
+    and write, then what _file_access_rules allows beside an ordinary chat's project, and the images its project's
+    Library holds (``AntonTurnWorkspace.read_folders``), read only."""
     others = "any items that are attached to the conversation"
     if folder_paths:
         others += " and the files in the working folders below"
+    if read_folders:
+        others += f", the images in {', '.join(f'`{folder}`' for folder in read_folders)}, which you may read only"
     shared = ""
     if sandboxed:
         others += f", and the files in the shared folder at `{shared_files_dir()}`"
@@ -1502,6 +1507,8 @@ class AntonHarness:
         docs: bool = False,
         # The handler's ZDR read for this turn; None reads it here (_turn_zdr_state).
         zdr: ZdrState | None = None,
+        # The org's brand (see HarnessProvider).
+        brand: dict | None = None,
     ) -> AsyncIterator[str]:
         if get_app_settings().tenancy_mode == "org":
             # Org-mode turns must run on the remote worker, never in this
@@ -1701,6 +1708,7 @@ class AntonHarness:
                     ui_locale=ui_locale,
                     docs=docs,
                     zdr=zdr,
+                    brand=brand,
                     **({"scheduled": True} if schedule_id is not None else {}),
                 )
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
@@ -2080,6 +2088,7 @@ class AntonHarness:
         zdr: ZdrState | None = None,
         scheduled: bool = False,
         factory_workspace: "AntonTurnWorkspace | None" = None,
+        brand: dict | None = None,
     ) -> BuiltChatSession:
         """Build the same core runtime the Anton CLI uses, scoped to one project
         (_build_turn_session). The live-app stops its prompt tells ride on the
@@ -2106,6 +2115,7 @@ class AntonHarness:
                 docs=docs,
                 zdr=zdr,
                 scheduled=scheduled,
+                brand=brand,
             )
         except BaseException:
             if notices:
@@ -2139,6 +2149,7 @@ class AntonHarness:
         zdr: ZdrState | None = None,
         scheduled: bool = False,
         factory_workspace: "AntonTurnWorkspace | None" = None,
+        brand: dict | None = None,
     ) -> BuiltChatSession:
         """_build_chat_session's work. ``live_app_notices`` gets the launch
         records whose stop the turn's prompt tells, which the turn claimed
@@ -2451,7 +2462,7 @@ class AntonHarness:
         file_access_rules = (
             _file_access_rules(folder_paths, sandboxed=sandboxed) if factory_workspace is None
             else _factory_file_access_rules(folders=factory_workspace.folders, folder_paths=folder_paths,
-                                            sandboxed=sandboxed)
+                                            sandboxed=sandboxed, read_folders=factory_workspace.read_folders)
         )
         project_context = (
             project_paragraph
@@ -2841,6 +2852,9 @@ class AntonHarness:
                 ),
             ]
             read_only_dirs += anton_settings.skills_extra_roots
+            if factory_workspace is not None:
+                # The project's pasted images, which the work item's description links.
+                read_only_dirs += factory_workspace.read_folders
             attachment_dirs = [Path(row.path).parent for row in attachment_rows or () if row.path]
             # None with the sandbox off, and then not passed at all. Built in a
             # worker thread: it lists every person's partition and opens the
@@ -2960,6 +2974,11 @@ class AntonHarness:
                 # Dropped by an anton without the field, which then answers
                 # in the user's language as it always has.
                 **supported_kwargs(ChatSessionConfig, ui_locale=ui_locale),
+                # The org's brand for anton's artifact builders (ENG-5738):
+                # colours, font, radius, the logo as data:, guidelines and
+                # styles. Dropped by an anton without the field, whose pages
+                # then follow only the Brand guidelines skill the agent reads.
+                **supported_kwargs(ChatSessionConfig, brand=brand),
                 # The artifact editor's "does it run in the open preview?"
                 # check (ENG-4207). Dropped by an anton without the field,
                 # whose editor then has no preview check at all.

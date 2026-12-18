@@ -404,7 +404,7 @@ def test_a_reviewer_reads_the_doc_without_the_owners_card(monkeypatch, tmp_path,
     from cowork.services.artifact_metadata import ArtifactMetadata
 
     folder = create_doc(tmp_path, title="Plan", markdown="Hi.").folder
-    reviewer = {"role": "reviewer", "canPreview": True, "canComment": True, "canEdit": False,
+    reviewer = {"role": "commenter", "canPreview": True, "canComment": True, "canEdit": False,
                 "canAddressWithAgent": False, "canResolveComments": False, "ownerUnknown": False}
 
     async def narrowed(scope, capabilities):

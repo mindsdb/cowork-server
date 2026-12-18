@@ -45,7 +45,10 @@ SERVER_NAME = "cowork"
 SESSION_FOLDER_ENV = "COWORK_SESSION_FOLDER"
 DRAFT_PR_TOOL = "pr_create_draft"
 # Mirrored from the contract. This standalone bridge runs without package imports.
-HELD_WRITE_TOOLS = (DRAFT_PR_TOOL, "linear_issue_create", "linear_issue_update")
+HELD_WRITE_TOOLS = (
+    DRAFT_PR_TOOL, "linear_issue_create", "linear_issue_update", "pr_request_reviewers", "pr_thread_reply",
+    "pr_thread_resolve",
+)
 USAGE = "usage: cowork-mcp hooks | cowork-mcp [SESSION_FOLDER [ENGINE_TOKEN_SHA256]]"
 CONNECT_SECONDS = 30.0
 MAX_IN_FLIGHT = 8

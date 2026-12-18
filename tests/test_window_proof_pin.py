@@ -151,6 +151,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/pages/{page_id}/images", ("POST",)): (
         "store an image in the project's Library folder as the person's paste, which the page's next version links"
     ),
+    ("/api/v1/factory/library/projects/{project_id}/images", ("POST",)): (
+        "store an image in the project's Library folder as the person's paste or drop, and learn its path on this"
+        " computer, which the person's Start box or terminal then hands an agent"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/versions", ("POST",)): (
         "save the agent's own words as a Library page version by the person, on any of the person's pages, a source"
         " page that every agent in the Cowork project reads included, so the page's history says the person wrote them"
@@ -499,6 +503,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/coding/skills/sources/{source_id}/apply", ("POST",)): CHANGE_CODE_INSTRUCTIONS,
     ("/api/v1/coding/skills/sources/{source_id}", ("DELETE",)): CHANGE_CODE_INSTRUCTIONS,
     ("/api/v1/coding/skills/sources/{source_id}/projects", ("PUT",)): CHANGE_CODE_INSTRUCTIONS,
+    ("/api/v1/coding/skills/library/folder", ("PUT",)): (
+        "rewrite a team skill's files in the folder a skill source was cloned from, which the person then commits "
+        "and applies as the instructions every Project's agents load"
+    ),
     ("/api/v1/coding/projects/{project_id}/skills/{source_id}", ("PUT",)): CHANGE_CODE_INSTRUCTIONS,
     ("/api/v1/coding/projects/{project_id}/playbook", ("POST",)): CHANGE_CODE_INSTRUCTIONS,
     ("/api/v1/coding/projects/{project_id}/playbook", ("DELETE",)): CHANGE_CODE_INSTRUCTIONS,

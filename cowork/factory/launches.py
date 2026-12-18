@@ -103,7 +103,8 @@ from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import factory_frame, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.library import (
-    AfterResponse, create_project_pages_in_transaction, publish_new_pages_after, publish_pending_page,
+    AfterResponse, agent_images_folder, create_project_pages_in_transaction, publish_new_pages_after,
+    publish_pending_page,
 )
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow
 from cowork.factory.repository_memory import work_item_repository_tiers
@@ -212,6 +213,23 @@ def go_memory_folder(*, db_uri: str, ask_id: str, library_folders: Sequence[Path
             return None
         owner, project_id = row.user_id, row.project_id
     return effective_memory_folder(db_uri=db_uri, owner=owner, project_id=project_id, library_folders=library_folders)
+
+
+def launch_read_folders(*, db_uri: str, project_id: str) -> list[str]:
+    """The folders a hosted tab's launch in ``project_id`` reads and never writes, which its answer carries as
+    ``read_folders``: the project's Library ``images/`` (``library.agent_images_folder``), whatever Shared context
+    says, or none when that folder can't be granted, which never fails the launch."""
+    images = agent_images_folder(db_uri=db_uri, project_id=project_id)
+    return [str(images)] if images is not None else []
+
+
+def go_read_folders(*, db_uri: str, ask_id: str) -> list[str]:
+    """``launch_read_folders`` for a go on ``ask_id``'s project, read before the go's write, since it reads and may
+    make a folder. None for an unknown ask, whose go the go check refuses."""
+    with read_transaction(db_uri=db_uri) as db:
+        row = db.get(AskRow, ask_id)
+        project_id = row.project_id if row is not None else None
+    return launch_read_folders(db_uri=db_uri, project_id=project_id) if project_id is not None else []
 
 
 def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
@@ -902,7 +920,7 @@ def use_go_in_transaction(
 def go_write_in_transaction(
     *, session: Session, request: GoCheckRequest, memory_md: str, extra_folders: list[str],
     library_folders: list[str], auto_memory_directory: str | None = None, released_asks: list[str] | None = None,
-    engine_start_line: str | None = None, rollback: ExitStack | None = None,
+    engine_start_line: str | None = None, rollback: ExitStack | None = None, read_folders: Sequence[str] = (),
 ) -> GoWrite:
     """The go check's write, for a hosted tab's go and a Codex engine session's alike. A first agent's refused
     go returns its code with its write made here, and the caller raises it once that write commits.
@@ -913,7 +931,10 @@ def go_write_in_transaction(
     ``auto_memory_directory`` is the Claude Code memory folder the caller read and checked before the write
     (``go_memory_folder``). Only a Claude Code go answers it, so a Codex go's caller passes none.
     ``library_folders`` are every saved Library folder of this build's stores, which the caller read before the write
-    (``standards.desktop_library_folders``); a Codex engine session's caller and an Anton agent's pass none."""
+    (``standards.desktop_library_folders``); a Codex engine session's caller and an Anton agent's pass none.
+    ``read_folders`` are the folders a hosted tab reads and never writes (``go_read_folders``), read before the write
+    too; a Codex engine session and an Anton agent grant theirs where their runtime opens, so their callers pass
+    none."""
     row, pick, work_item = approved_launch(session=session, request=request)
     proposal = proposal_of(row=row)
     if pick.flow_agent == "coordinator" and row.note_continuation is None:
@@ -1105,8 +1126,8 @@ def go_write_in_transaction(
         start_line_without_plugin=start_line_without_plugin,
         # Codex has no memory folder setting, so only Claude Code's answer names one.
         auto_memory_directory=auto_memory_directory if pick.harness == "claude_code" else None,
-        extra_folders=extra_folders, library_folders=library_folders, plugin_skills=plugin_skills,
-        plugin_skills_next=next_offset, sideload_locked=locked,
+        extra_folders=extra_folders, library_folders=library_folders, read_folders=list(read_folders),
+        plugin_skills=plugin_skills, plugin_skills_next=next_offset, sideload_locked=locked,
         factory_plugin_enabled=plugin_enabled if pick.harness == "claude_code" else None,
     ), created_page_ids=created_page_ids)
 
@@ -1148,8 +1169,8 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
     notice.
 
     Prepare the shim, the memory, Claude Code's memory folder, the
-    Project's extra folders and every saved Library folder of this build's
-    stores first, outside the writer lock, since the folders' checks read the
+    Project's extra folders, its Library ``images/`` (``go_read_folders``)
+    and every saved Library folder of this build's stores first, outside the writer lock, since the folders' checks read the
     disk and the Library folders come from every store. One read of the other
     stores' Library folders serves the memory folder's check, the extra
     folders' check and the answer. A listed folder that
@@ -1176,6 +1197,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
         if request.harness == "claude_code" else None
     )
     extra_folders = go_extra_folders(db_uri=db_uri, ask_id=request.ask_id, others=others)
+    read_folders = go_read_folders(db_uri=db_uri, ask_id=request.ask_id)
     released_asks: list[str] = []
     written: GoWrite | None = None
 
@@ -1187,6 +1209,7 @@ def use_go(*, db_uri: str, request: GoCheckRequest, after_response: AfterRespons
                     session=db, request=request, memory_md=memory_md, extra_folders=extra_folders,
                     library_folders=[str(folder) for folder in library_folders],
                     auto_memory_directory=auto_memory_directory, released_asks=released_asks, rollback=rollback,
+                    read_folders=read_folders,
                 )
                 if time.monotonic() - started > GO_CHECK_BUDGET_SECONDS:
                     raise GoRefused(status_code=503, detail="go_check_late")

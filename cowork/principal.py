@@ -273,11 +273,26 @@ def hub_credential_for(request: Request | None, *, org_mode: bool, org_id: str |
     the desktop app sends with its hub calls (``mindshub_credential``); this
     server's own ``Authorization`` is never forwarded. Empty without one,
     and always empty on a self-hosted server, which forwards nothing to MindsHub."""
+    return select_hub_credential(
+        org_mode=org_mode,
+        org_id=org_id,
+        org_bearer=caller_bearer(request),
+        local_credential=mindshub_credential(request),
+    )
+
+
+def select_hub_credential(*, org_mode: bool, org_id: str | None, org_bearer: str, local_credential: str) -> str:
+    """Which MindsHub credential this server acts as the caller with: in
+    hosted org mode ``org_bearer`` (the gateway-validated ``Authorization``),
+    and only with an org in scope; on a local server ``local_credential``,
+    whichever the surface has (``hub_credential_for``'s header, a turn's
+    held credential). Always empty on a self-hosted server, which forwards
+    nothing to MindsHub."""
     if get_app_settings().deployment_kind == "self-hosted":
         return ""
     if org_mode:
-        return caller_bearer(request) if org_id else ""
-    return mindshub_credential(request)
+        return org_bearer if org_id else ""
+    return local_credential
 
 
 def is_session_jwt(credential: str) -> bool:

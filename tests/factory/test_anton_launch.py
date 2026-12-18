@@ -1,6 +1,7 @@
 """An Anton go binds a real conversation and its prepared checkout before the first send."""
 
 import asyncio
+import os
 import shutil
 import threading
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from cowork.factory.handoff_answers import NextAgentRefused, NextAgentRequest, o
 from cowork.factory.input_contracts import TrayInput
 from cowork.factory.launch_frame import FACTORY_SAFETY_RULES
 from cowork.factory.launches import hosted_skill_runtime
+from cowork.factory.library import store_library_folder
 from cowork.factory.models import (
     AskRow, FactoryBranchLease, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
     FactoryWorktree,
@@ -939,6 +941,41 @@ async def test_a_send_to_an_agent_whose_checkout_is_gone_is_refused_before_it_is
             db_uri=db_uri, conversation_id=agent, project_id=body["project_id"],
         ):
             pytest.fail("A turn started without its checkout")
+
+
+@pytest.mark.parametrize("linked", [False, True])
+async def test_each_turn_reads_its_projects_images_folder_and_a_link_there_grants_nothing(
+    api, body, starts, factory_home, repository, monkeypatch, tmp_path, linked,
+):
+    """Every Anton turn gets its project's Library images/ to read (``AntonTurnWorkspace.read_folders``), made when
+    missing, whatever Shared context says. A link at images/ grants nothing, and the turn still starts."""
+    db_uri = factory_home.db_uri
+    images = store_library_folder(db_uri=db_uri) / body["project_id"] / "images"
+    elsewhere = tmp_path / "elsewhere"
+    if linked:
+        elsewhere.mkdir()
+        images.parent.mkdir(parents=True)
+        images.symlink_to(elsewhere, target_is_directory=True)
+    folders: dict[str, tuple[Path, ...]] = {}
+
+    async def send(*, turn, ui_locale):
+        with anton_turn_workspace(db_uri=db_uri, conversation_id=turn.conversation, project_id=body["project_id"]) as ws:
+            folders[turn.conversation] = ws.read_folders
+
+    monkeypatch.setattr(launch_routes, "start_anton_turn", send)
+    reader = str(uuid4())
+    async with api as client:
+        receipt = await _opening(client, {**body, "work_kind": "feature"}, starts)
+        await _prepare(client=client, receipt=receipt, session_id=reader)
+        launched = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, reader))
+        assert launched.status_code == 200, launched.text
+
+    if linked:
+        assert folders == {reader: ()}
+        assert list(elsewhere.iterdir()) == []
+    else:
+        assert folders == {reader: (Path(os.path.realpath(images)),)}
+        assert images.is_dir()
 
 
 async def test_each_turn_carries_the_standards_its_agents_role_takes(

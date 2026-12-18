@@ -266,6 +266,10 @@ def _without_command_config(environment: dict[str, str] | None) -> dict[str, str
     }
 
 
+#: What ``GitRunner.run`` answers, for a caller that keeps the result without importing ``subprocess`` itself.
+GitResult = subprocess.CompletedProcess[str]
+
+
 class GitRunner:
     """Shell-free Git boundary shared by macOS and Windows."""
 

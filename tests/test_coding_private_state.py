@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -145,6 +146,62 @@ def test_an_extra_folders_agent_settings_and_git_store_stay_read_only(
     filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
     assert filesystem.get(str(extra)) == (None if mode == PermissionMode.read_only else "write")
     assert (filesystem[str(extra / ".claude")], filesystem[str(extra / ".git")]) == ("read", "read")
+
+
+def _glob_names(pattern: str, path: str) -> bool:
+    """Whether Codex's filesystem glob ``pattern`` names ``path``: ``**`` crosses folders, and ``*``, ``?`` and a
+    character class each stay inside one name."""
+    regex, index = "", 0
+    while index < len(pattern):
+        if pattern.startswith("**", index):
+            regex, index = regex + ".*", index + 2
+        elif pattern[index] in "*?":
+            regex, index = regex + ("[^/]*" if pattern[index] == "*" else "[^/]"), index + 1
+        elif pattern[index] == "[":
+            end = pattern.index("]", index + 2)
+            chars = pattern[index + 1:end]
+            regex += f"[^/{re.escape(chars[1:])}]" if chars.startswith("!") else f"[{re.escape(chars)}]"
+            index = end + 1
+        else:
+            regex, index = regex + re.escape(pattern[index]), index + 1
+    return re.fullmatch(regex, path) is not None
+
+
+def _codex_denies(filesystem: dict[str, str], path: Path) -> bool:
+    """Whether a ``none`` entry of the profile's table names ``path`` or a folder it is in."""
+    names = [str(path), *map(str, path.parents)]
+    return any(access == "none" and any(_glob_names(key, name) for name in names) for key, access in filesystem.items())
+
+
+@pytest.mark.parametrize("mode", [PermissionMode.read_only, PermissionMode.supervised, PermissionMode.workspace])
+def test_a_factory_agent_reads_its_projects_images_folder_and_nothing_else_in_the_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode,
+) -> None:
+    """A Factory agent's project Library images/ (``library.agent_images_folder``) sits in Cowork's home, which the
+    profile denies, so it is granted to read whatever the mode, and never to write. Every other folder of the Library
+    stays denied."""
+    library = (tmp_path / "home").resolve() / "library"
+    images = library / "p1" / "images"
+    _home, _workspace, launch = _launch(tmp_path, monkeypatch, mode, read_folders=(str(images),))
+
+    filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+    assert not _codex_denies(filesystem, images / "0123456789abcdef0123456789abcdef.png")
+    assert filesystem.get(str(images), "read") == "read"
+    for private in (library / "p1" / "note", library / "p2" / "images", _home / "cowork.db"):
+        assert _codex_denies(filesystem, private), private
+
+
+def test_a_read_folder_outside_cowork_s_home_changes_no_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``:root`` reads the disk already, so a project's own Library folder's images/ needs no entry."""
+    images = (tmp_path / "Team Library" / "images").resolve()
+    without = _launch(tmp_path / "a", monkeypatch, PermissionMode.workspace)[2]
+    with_folder = _launch(tmp_path / "b", monkeypatch, PermissionMode.workspace, read_folders=(str(images),))[2]
+
+    def table(launch, root: Path) -> dict[str, str]:
+        filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+        return {key.replace(str(root.resolve()), "<root>"): access for key, access in filesystem.items()}
+
+    assert table(with_folder, tmp_path / "b") == table(without, tmp_path / "a")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")

@@ -827,8 +827,12 @@ async def test_an_engine_agent_writes_the_projects_own_library_folder_with_its_g
     assert config.extra_folders == (str(notes),) and config.additional_dirs[-1] == str(notes)
     assert "The Project keeps its Library in this folder." in config.developer_instructions
     assert f'- "{notes}"' in config.developer_instructions
+    # The images/ read grant sits inside the writable Library folder and takes nothing from it: the folder stays a
+    # writable additional folder, and the profile reads the disk there already (``codex_config.task_private_rules``).
+    assert config.read_folders == (os.path.realpath(notes / "images"),)
     filesystem = _filesystem(config, Path(task.workspace_path))
     assert filesystem[str(notes / ".git")] == "read" and filesystem[str(notes / ".claude")] == "read"
+    assert str(notes / "images") not in filesystem and os.path.realpath(notes / "images") not in filesystem
 
 
 async def test_an_engine_go_whose_folder_is_unavailable_is_refused_and_a_runtime_fails_naming_it(

@@ -442,6 +442,9 @@ class CodingTurnOperations:
                 raise RuntimeError(busy)
             if factory_input and factory_input.tray_send_id:
                 self.runtimes.check_factory_turn_terminal(session_id, factory_input.launch_seq)
+            restart_runtime = session.next_permission_mode is not None
+            if restart_runtime and self.runtimes.terminal_is_running(session_id):
+                raise RuntimeError("Stop the task terminal to use the new permissions")
             engine_attachments = validate_references(session, attachments)
             # Mode changes must finish preflight before allocating a new run.
             if continue_completed:
@@ -476,6 +479,7 @@ class CodingTurnOperations:
                 ),
                 kwargs={
                     "compaction": intent.is_compaction,
+                    "restart_runtime": restart_runtime,
                     **({"factory_input": factory_input} if factory_input and not intent.name else {}),
                 },
                 name=f"coding-turn-{session_id[:8]}",

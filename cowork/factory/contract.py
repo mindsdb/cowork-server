@@ -1338,6 +1338,11 @@ DRAFT_PR_TOOL = "pr_create_draft"
 LINEAR_CREATE_TOOL = "linear_issue_create"
 LINEAR_UPDATE_TOOL = "linear_issue_update"
 LINEAR_WRITE_TOOLS = (LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL)
+#: Review's GitHub writes at Ask for reviews, each behind its own card (``cowork.factory.review_writes``).
+PR_REQUEST_REVIEWERS_TOOL = "pr_request_reviewers"
+PR_THREAD_REPLY_TOOL = "pr_thread_reply"
+PR_THREAD_RESOLVE_TOOL = "pr_thread_resolve"
+REVIEW_WRITE_TOOLS = (PR_REQUEST_REVIEWERS_TOOL, PR_THREAD_REPLY_TOOL, PR_THREAD_RESOLVE_TOOL)
 
 #: Cowork's MCP tools that write outside Cowork, to GitHub or Linear. Each opens
 #: its own Reaches other people ask. A hosted session's settings also ask before
@@ -1350,7 +1355,7 @@ LINEAR_WRITE_TOOLS = (LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL)
 #: ``pr_create_draft`` is left off Anton (``mcp_tools.PR_CREATE_DRAFT``), since
 #: its ask holds the call's MCP request.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, *LINEAR_WRITE_TOOLS)
+COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, *LINEAR_WRITE_TOOLS, *REVIEW_WRITE_TOOLS)
 
 #: The commands each Factory launch asks before, whatever the user's own allow rules say, each as its fixed words:
 #: ``git push``, every command of gh's groups in ``GH_ASK_GROUPS`` and gh's writes in ``GH_WRITE_COMMANDS``. A global
@@ -1881,6 +1886,15 @@ class GoCheckAnswer(BaseModel):
     #: tab's own config folders. Empty for a Codex engine session and an
     #: Anton agent, which the sidecar starts with its own environment.
     library_folders: list[str]
+    #: The folders the agent reads and never writes, each by its real path:
+    #: the project's Library ``images/``, which holds the images its work
+    #: item's description links (``cowork.factory.library.agent_images_folder``),
+    #: whatever Shared context says. Desktop main gives each to the tab to read.
+    #: Left out when empty: for a Codex engine session and an Anton agent,
+    #: whose runtime grants the folder itself, and when the folder can't be
+    #: granted, which never fails the launch.
+    #: Mirrored in cowork's src/shared/factory-contract.ts.
+    read_folders: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
     #: The skills the session's ``plugin/`` holds: for each of the agent's
     #: skill names, the winner of its layers, with each version it replaced
     #: beside it as ``replaced/built-in.md``, or as ``replaced/team.md`` with
@@ -2265,6 +2279,9 @@ class RelaunchAnswerFields(BaseModel):
     #: As ``GoCheckAnswer.library_folders``, read when the relaunch writes. A
     #: store whose database can't be read is left out on purpose, as there.
     library_folders: list[str]
+    #: As ``GoCheckAnswer.read_folders``, read before the relaunch writes.
+    #: Mirrored in cowork's src/shared/factory-contract.ts.
+    read_folders: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
     plugin_skills: list[PluginSkill] = Field(max_length=PLUGIN_SKILLS_MAX)
     plugin_skills_next: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     tab_open: bool

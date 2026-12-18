@@ -65,7 +65,11 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_and_ports(
     folders = (checkout / "first", checkout / "second")
     for folder in folders:
         folder.mkdir(parents=True)
-    workspace = AntonTurnWorkspace(folders=folders, ports={"APP_PORT": 6142}, flow_agent=flow_agent)
+    images = factory_home.home / "library" / "p1" / "images"
+    images.mkdir(parents=True)
+    workspace = AntonTurnWorkspace(
+        folders=folders, ports={"APP_PORT": 6142}, flow_agent=flow_agent, read_folders=(images,),
+    )
     built = []
     try:
         with db_session.get_open_session(factory_home.db_uri) as db:
@@ -99,6 +103,8 @@ async def test_factory_and_ordinary_turns_build_with_their_own_paths_and_ports(
         assert [(call["project_dir"], call.get("worktree_dirs", ())) for call in sandbox_calls] == [
             (project, folders), (project, ()),
         ]
+        # Only the Factory turn reads its project's images/, read-only.
+        assert [images in call["read_only_dirs"] for call in sandbox_calls] == [True, False]
         assert saved.model_dump() == before
         # Anton's own state stays in the Project: a checkout's .anton holds only the ignore file the turn writes.
         assert all([path.name for path in (folder / ".anton").iterdir()] == [".gitignore"] for folder in folders)

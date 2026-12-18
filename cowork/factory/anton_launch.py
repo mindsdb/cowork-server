@@ -40,7 +40,7 @@ from cowork.factory.launches import (
     ApprovedLaunch, GoRefused, TeamSourcesUnreadable, approved_launch, check_skill_warnings, checked_skill_graph, dependency_layers, fail_launch,
     hosted_skill_runtime, skill_refusal_headers, use_go_in_transaction,
 )
-from cowork.factory.library import publish_pending_page
+from cowork.factory.library import agent_images_folder, publish_pending_page
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import last_launch_state_in_transaction
@@ -195,6 +195,10 @@ class AntonTurnWorkspace:
     #: reads the user's memory itself, so the standards come without ``FactoryLaunchMemory``'s copy of it.
     standards: str = ""
     pinned_skills: tuple[tuple[str, Path], ...] | None = None
+    #: The folders the agent reads and never writes: its project's Library ``images/``
+    #: (``library.agent_images_folder``), whatever Shared context says. The harness gives them to the turn's sandbox
+    #: as read-only and names them in the agent's file-access rules.
+    read_folders: tuple[Path, ...] = ()
 
 
 class AntonWorkspaceUnavailable(ValueError):
@@ -360,6 +364,9 @@ def anton_turn_workspace(*, db_uri: str | None, conversation_id: str, project_id
             raise AntonWorkspaceUnavailable(CHECKOUT_MOVED) from error
         except (StateConflict, WorktreeHeld, WorktreeRefused, WorkspaceError, OSError) as error:
             raise AntonWorkspaceUnavailable("This Factory agent no longer holds its working folders.") from error
+        images = agent_images_folder(db_uri=db_uri, project_id=project_id)
+        if images is not None:
+            workspace = replace(workspace, read_folders=(images,))
         try:
             yield workspace
         finally:

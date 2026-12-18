@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES, ProjectResource
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ProjectCapabilities, ResourceAttribution
+from cowork.services.sharing_contract import ShareRole
 
 
 class ProjectCreateRequest(CamelRequest):
@@ -103,19 +104,29 @@ class ProjectAccessView(BaseModel):
     mode: Literal["private", "org", "specific"]
     owner_user_id: str | None = None
     is_owner: bool = False
+    # The caller's own role (ShareRole): owner, editor or viewer.
+    role: ShareRole | None = None
     org_allowed: bool = False
     allowed_team_ids: list[str] = Field(default_factory=list)
     allowed_user_ids: list[str] = Field(default_factory=list)
+    # Each principal's role by principal key (``org``, ``team:<id>``,
+    # ``user:<id>``); the owner's only.
+    roles: dict[str, str] = Field(default_factory=dict)
     shared_notice: bool = False
 
 
 class ProjectSharingRequest(CamelRequest):
     """A save of a project's Share dialog: its whole audience. ``notify`` asks
-    to tell the people the save adds."""
+    to tell the people the save adds. ``roles`` gives each principal its
+    role by principal key (``org``, ``team:<id>``, ``user:<id>``):
+    ``viewer`` or ``editor``, and ``editor`` for one it leaves out; None
+    keeps each one's role, and gives anyone the save adds ``editor``
+    (sharing_contract.checked_roles)."""
 
     org_allowed: bool = False
     allowed_team_ids: list[str] = Field(default_factory=list)
     allowed_user_ids: list[str] = Field(default_factory=list)
+    roles: dict[str, str] | None = None
     notify: bool = False
 
 

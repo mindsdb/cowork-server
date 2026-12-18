@@ -982,6 +982,19 @@ def test_the_launch_answers_carry_every_library_folder_on_this_desktop():
         contract.GoCheckAnswer.model_validate(without)
 
 
+def test_the_launch_answers_carry_the_folders_a_tab_reads_only_when_there_are_some():
+    """Desktop main gives a tab each of ``read_folders`` to read: the project's Library images/. An answer with none,
+    a Codex engine session's or an Anton agent's, leaves the field out, and one that lacks it reads as none."""
+    for model in (contract.GoCheckAnswer, contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
+        field = model.model_fields["read_folders"]
+        assert (field.annotation, field.is_required()) == (list[str], False), model.__name__
+    images = ["/Users/me/.cowork-factory/library/p1/images"]
+    answer = contract.GoCheckAnswer.model_validate(_go_answer(read_folders=images))
+    assert (answer.read_folders, answer.model_dump(mode="json")["read_folders"]) == (images, images)
+    empty = contract.GoCheckAnswer.model_validate(_go_answer())
+    assert (empty.read_folders, "read_folders" in empty.model_dump(mode="json")) == ([], False)
+
+
 def test_the_launch_routes_and_codes():
     """The Claude Code launch's routes and codes, as desktop main sends and reads them."""
     assert contract.GO_CHECK_PATH == "/api/v1/factory/launches/go"
@@ -1029,7 +1042,10 @@ def test_the_launch_routes_and_codes():
     assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
     assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
     assert contract.DRAFT_PR_TOOL == "pr_create_draft"
-    assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create", "linear_issue_update")
+    assert contract.COWORK_WRITE_TOOLS == (
+        "pr_create_draft", "linear_issue_create", "linear_issue_update",
+        "pr_request_reviewers", "pr_thread_reply", "pr_thread_resolve",
+    )
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
     # The 409 reasons of an Inbox answer the agent no longer waits on.
@@ -1087,8 +1103,9 @@ def test_the_launch_bodies():
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "plan_approved", "start_line", "memory_md",
-        "auto_memory_directory", "extra_folders", "library_folders", "plugin_skills", "plugin_skills_next",
-        "sideload_locked", "start_line_without_plugin", "memory_without_plugin", "factory_plugin_enabled",
+        "auto_memory_directory", "extra_folders", "library_folders", "read_folders", "plugin_skills",
+        "plugin_skills_next", "sideload_locked", "start_line_without_plugin", "memory_without_plugin",
+        "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
     assert list(contract.PluginSkillFile.model_fields) == ["path", "text", "executable"]
@@ -1235,8 +1252,8 @@ def test_the_relaunch_bodies():
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders",
-        "library_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports", "sideload_locked",
-        "memory_without_plugin", "factory_plugin_enabled", "start_line",
+        "library_folders", "read_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports",
+        "sideload_locked", "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go. Auto
@@ -1748,3 +1765,25 @@ def test_the_wrap_up_causes_and_receipt_reasons_the_desktop_mirrors():
     assert LineArguments.model_fields["cause"].annotation == contract.WrapUpCause | None
     assert StopAttempt.model_fields["overdue"].annotation == contract.WrapUpCause | None
     assert get_args(StopReceiptReason) == ("draft",)
+
+
+def test_review_write_cards_carry_the_shape_the_desktop_reads():
+    """Each of Review's GitHub write cards, as cowork's src/shared/factory-contract.ts reads it
+    (readReviewWrite). ReviewWriteCard.test.tsx reads these same three literals, so a field
+    renamed or added on either side fails one of the two tests."""
+    from pydantic import TypeAdapter
+
+    from cowork.factory.review_write_contracts import ReviewWriteAction, ReviewWriteCard
+
+    pr = {"repo": "acme/api", "number": 7, "url": "https://github.com/acme/api/pull/7", "login": "review-bot"}
+    thread = {"thread_id": "T_1", "path": "sync/retry.py", "line": 12,
+              "thread_url": "https://github.com/acme/api/pull/7#discussion_r1"}
+    desktop_literals = [
+        {**pr, **thread, "action": "reply", "body": "Fixed: the retry backs off.\n\nIt stops after three tries."},
+        {**pr, **thread, "action": "resolve"},
+        {**pr, "action": "reviewers", "reviewers": ["dana", "lee"], "team_reviewers": ["sync-owners"]},
+    ]
+    adapter = TypeAdapter(ReviewWriteCard)
+    for literal in desktop_literals:
+        assert adapter.dump_python(adapter.validate_python(literal), mode="json") == literal
+    assert ReviewWriteAction.__args__ == ("reviewers", "reply", "resolve")

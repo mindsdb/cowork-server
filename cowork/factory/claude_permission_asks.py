@@ -49,7 +49,9 @@ from cowork.factory.hook_inputs import (
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit, tool_key,
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
-from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait, shows_linear_prompt
+from cowork.factory.linear_permission_hooks import (
+    LINEAR_HOOK_TOOLS, WRITE_HOOK_TOOLS, WriteHookWait, shows_write_prompt, write_hook_wait,
+)
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.plan_picks import plan_go_held
@@ -128,7 +130,7 @@ class PermissionChanges:
     enriched: bool = False
     #: An open ask changed where it is answered, as when the prompt an Inbox allow left showing is gone.
     state_changed: bool = False
-    wait: HookWait | LinearHookWait | None = None
+    wait: HookWait | WriteHookWait | None = None
     #: The hook's answer when it needs no ask.
     settled: SettledHook | None = None
 
@@ -222,7 +224,7 @@ class SettledHook:
 
 
 #: What the hook's HTTP call waits on for the JSON it prints.
-HookReply = HookWait | LinearHookWait | SettledHook
+HookReply = HookWait | WriteHookWait | SettledHook
 
 
 class PermissionWait(HookWait):
@@ -937,7 +939,7 @@ def _observe_hook(
             kind = "plan_review"
             plan = plan_text(payload.tool_input)
             actionable = dialog_answers and plan is not None
-        elif tool in LINEAR_HOOK_TOOLS:
+        elif tool in WRITE_HOOK_TOOLS:
             if not dialog_answers:
                 # Older or unbound hooks defer to the tab. A native allow only lets the call reach its tool.
                 return
@@ -946,11 +948,12 @@ def _observe_hook(
                 changes=changes,
             )
             if placeholder is not None:
-                finish_in_transaction(session=db, row=placeholder, state="withdrawn", source="sidecar",
-                                      reason="The Linear approval shows this request")
+                reason = ("The Linear approval shows this request" if tool in LINEAR_HOOK_TOOLS else
+                          "The GitHub approval shows this request")
+                finish_in_transaction(session=db, row=placeholder, state="withdrawn", source="sidecar", reason=reason)
                 changes.closed.append(placeholder.ask_id)
-            changes.wait = LinearHookWait(scope=scope, session_id=session_id, tool_name=LINEAR_HOOK_TOOLS[tool],
-                                          arguments=payload.tool_input, request_id=str(uuid4()))
+            changes.wait = write_hook_wait(tool=tool, scope=scope, session_id=session_id, arguments=payload.tool_input,
+                                           request_id=str(uuid4()))
             return
         elif tool == DRAFT_PR_HOOK_TOOL:
             # The draft PR ask in place of a permission card. The call reuses it, and the tool runs its own checks.
@@ -991,7 +994,7 @@ def _observe_hook(
         matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
         if not matching and origin == "permission_prompt" and payload.agent_id is None:
             # Claude can send a reminder while its Linear hook waits. The Linear card is already the prompt.
-            if shows_linear_prompt(db=db, db_uri=scope.db_uri, session_id=session_id):
+            if shows_write_prompt(db=db, db_uri=scope.db_uri, session_id=session_id):
                 return
             # Claude Code reminds the user of an in-process teammate's dialog
             # about 6 s after it opens, with no agent ID and the lead's prompt

@@ -200,7 +200,7 @@ def _shown_grant(grant: Grant) -> Grant:
 
 _DISPLAY_FIELDS = {
     "summary", "grant", "questions", "plan", "parts", "draft_message", "rules", "memory_change",
-    "proposal", "changes", "files", "draft_pr", "linear_write", "estimate_text",
+    "proposal", "changes", "files", "draft_pr", "linear_write", "review_write", "estimate_text",
 }
 
 
@@ -252,6 +252,17 @@ def shows_start_draft(*, ask: Ask) -> bool:
             and ask.handoff.kind in _START_DRAFT_HANDOFFS)
 
 
+def _redacted(value: object) -> object:
+    """``value`` with each text in it redacted, at any depth."""
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {key: _redacted(part) for key, part in value.items()}
+    if isinstance(value, list):
+        return [_redacted(part) for part in value]
+    return value
+
+
 def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     """Bound and redact the durable display, preserving identity and the separately owned answer fields."""
     grant = ask.grant
@@ -266,6 +277,8 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
     whole = ({"plan"} if own_plan else set()) | ({"summary"} if start_draft else set())
     if ask.linear_write is not None:
         whole.add("linear_write")
+    if ask.review_write is not None:
+        whole.add("review_write")
     if grant is not None:
         # A command or a patch is likewise read whole before the go, within the grant's own bound.
         whole.add("grant")
@@ -275,16 +288,10 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
         display["summary"] = redact_text(ask.summary)[:START_DRAFT_MAX_CHARS]
     if ask.linear_write is not None:
         # Each field has its own model bound. A whole ticket often exceeds the generic log-string limit.
-        card = ask.linear_write.model_dump(mode="json")
-        def redacted(value):
-            if isinstance(value, str):
-                return redact_text(value)
-            if isinstance(value, dict):
-                return {key: redacted(part) for key, part in value.items()}
-            if isinstance(value, list):
-                return [redacted(part) for part in value]
-            return value
-        display["linear_write"] = redacted(card)
+        display["linear_write"] = _redacted(ask.linear_write.model_dump(mode="json"))
+    if ask.review_write is not None:
+        # A reply is read whole before the go, within its own model bound.
+        display["review_write"] = _redacted(ask.review_write.model_dump(mode="json"))
     if grant is not None:
         display["grant"] = _shown_grant(grant).model_dump(mode="json")
     identity = ask.model_dump(exclude=_DISPLAY_FIELDS)
@@ -302,6 +309,7 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
         # with its tail for a PR the allow opens. A PR already open on the branch keeps its own title and body.
         safe.kind == "reaches_people" and (
             safe.linear_write != ask.linear_write if ask.linear_write is not None else
+            safe.review_write != ask.review_write if ask.review_write is not None else
             safe.draft_pr is None or original["draft_pr"] != display.get("draft_pr")
         )
     ) or (
@@ -333,7 +341,8 @@ def validate_answer(*, row: AskRow, body: object) -> ValidAnswer:
             return ValidAnswer(permission, permission.decision,
                                len(permission.note) if permission.note is not None else None, None)
         if ask.kind == "reaches_people":
-            # A draft PR ask takes Allow once or Deny. A Linear ask has its own answers (linear_writes.answer_linear).
+            # A draft PR ask takes Allow once or Deny. A Linear ask and a review write have their own answer routes
+            # (linear_writes.answer_linear and review_writes.answer_review).
             go = ReachesPeopleAnswer.model_validate(body)
             if ask.draft_pr is None or ask.secret or go.decision == "send_back" or go.note is not None:
                 raise invalid_answer()

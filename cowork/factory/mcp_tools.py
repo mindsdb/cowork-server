@@ -25,7 +25,8 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.change_proposals import ChangeProposalInput, ChangeRefusal, propose_change
 from cowork.factory.connector_reads import FactoryConnectorReader, FactoryConnectorRefusal
 from cowork.factory.contract import (
-    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
+    ASK_USER_TIMEOUT_SECONDS, LIBRARY_MAX_BODY_BYTES, LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL, PR_REQUEST_REVIEWERS_TOOL,
+    PR_THREAD_REPLY_TOOL, PR_THREAD_RESOLVE_TOOL, START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
 )
 from cowork.factory.coordinator_suggestions import (
     WorkItemSuggestRefused, read_kind_rows, read_suggestion, store_suggestion,
@@ -48,6 +49,8 @@ from cowork.factory.library import (
     get_page,
     get_page_version,
     get_project_page,
+    library_roots,
+    linked_image_files,
     outside_edit_in_own_folder,
     publish_pending_page,
     write_page,
@@ -61,6 +64,9 @@ from cowork.factory.library_contracts import (
     PageSummary,
 )
 from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearUpdateInput
+from cowork.factory.review_write_contracts import (
+    ReviewersInput, ReviewWriteInput, ReviewWriteRefusal, ThreadReplyInput, ThreadResolveInput,
+)
 from cowork.factory.mail import (
     MAX_WAIT_SECONDS,
     UNREAD_LIMIT,
@@ -232,6 +238,9 @@ class WorkItemNote(LibraryText):
 
     version: int
     markdown: str
+    #: The absolute path of each pasted image the description links that the project's Library folder holds
+    #: (``library.linked_image_files``), which the agent opens with its own file tools. Left out when there are none.
+    images: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class LibraryReadResult(LibraryText):
@@ -627,7 +636,8 @@ def _drafts_check(*, texts: Mapping[str, str]) -> str:
 
 def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> WorkItemNote | None:
     """The item's note at its head, or at ``version`` for a later part of a read, so every part of one read holds
-    the same version's text even after an append. None for an item with no note."""
+    the same version's text even after an append, with the images that version's text links. None for an item with
+    no note."""
     scope = caller.scope
     if item.notes_page_id is None:
         if version not in (None, 0):
@@ -646,9 +656,12 @@ def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> WorkIt
             ).body_markdown
         except LibraryError:
             raise ToolRefusal("invalid_argument") from None
+    with read_transaction(db_uri=scope.db_uri) as db:
+        roots = library_roots(session=db, db_uri=scope.db_uri)
+    images = linked_image_files(roots=roots, project_id=page.project_id, page_path=page.path, markdown=markdown)
     return WorkItemNote(
         **_reference_marker(db_uri=scope.db_uri, page=page, version=version),
-        version=version, markdown=markdown,
+        version=version, markdown=markdown, images=[str(path) for path in images],
     )
 
 
@@ -1142,7 +1155,7 @@ class Tool[Args: BaseModel]:
                 payload = await asyncio.to_thread(self._run, caller=caller, arguments=arguments)
         except (HandoffError, RuleRefusal) as refusal:
             return ToolAnswer(text=refusal.agent_text(), is_error=True)
-        except (ToolRefusal, QuestionError, DraftPrRefusal, LinearRefusal) as refusal:
+        except (ToolRefusal, QuestionError, DraftPrRefusal, LinearRefusal, ReviewWriteRefusal) as refusal:
             return ToolAnswer(text=str(refusal), is_error=True)
         except (LibraryError, MailError) as error:
             text = json.dumps({"error": error.code, **error.details}) if error.details else error.code
@@ -1600,6 +1613,57 @@ LINEAR_WRITES = (
 )
 
 
+def _review_write(tool_name: str):
+    async def handler(caller: Caller, args: ReviewWriteInput) -> dict:
+        from cowork.factory.review_writes import write_review
+
+        await asyncio.to_thread(_require_vault_scope, caller)
+        return await write_review(session_id=caller.session_id, scope=caller.scope, request=caller.request,
+                                  tool_name=tool_name, args=args)
+    return handler
+
+
+#: What each of Review's GitHub writes says about its card and its answers.
+_REVIEW_WRITE_RULES = (
+    " Call it only at Ask for reviews, after the person's Sign off, with one call per write: a reply and a resolve of"
+    " the same thread are two calls. The person sees the write whole in Cowork, with the GitHub account it posts as,"
+    " and nothing reaches GitHub before they choose Allow once. Returns ask_denied when they choose Deny, and no_answer"
+    " when nobody answers in time or the call is cut: nothing was written, so list the write as pending in your"
+    " report, and don't ask again unless they ask for it. Returns not_signed_off before the Sign off, and not_allowed"
+    " when the PR isn't one of the work item's own PRs or the work item isn't at Review. Returns github_refused with"
+    " GitHub's reason when GitHub refuses the write, and provider_unavailable when GitHub didn't answer. Returns"
+    " go_changed when the Project's GitHub connection changed after the card opened: nothing was written. Returns"
+    " invalid_argument when an argument doesn't fit, with the reason after the code."
+)
+REVIEW_WRITES = (
+    Tool(name=PR_REQUEST_REVIEWERS_TOOL, description=(
+        "Request reviews on one of the work item's PRs from the people and teams you propose from your findings and"
+        " the repository's CODEOWNERS. GitHub notifies each of them. Returns the PR's url and the names requested."
+        f"{_REVIEW_WRITE_RULES}"
+    ), input_model=ReviewersInput, allowed_agents=frozenset({"review"}), annotations={},
+         handler=_review_write(PR_REQUEST_REVIEWERS_TOOL), requires_work_item=True, scope_refusal="not_allowed",
+         explains_invalid_arguments=True),
+    Tool(name=PR_THREAD_REPLY_TOOL, description=(
+        "Reply in an open review thread on one of the work item's PRs, by the thread_id that github_pr_status gives in"
+        " unresolved_threads, with the exact text to post. Returns the reply's url. Returns already_posted with the"
+        " reply's url when the connection's account already posted the same text in the thread: don't post it again."
+        " Returns may_have_posted when GitHub didn't answer the reply: read the thread again with github_pr_status"
+        " before any other call. Returns thread_not_open when the PR has no open thread with that thread_id."
+        f"{_REVIEW_WRITE_RULES}"
+    ), input_model=ThreadReplyInput, allowed_agents=frozenset({"review"}), annotations={},
+         handler=_review_write(PR_THREAD_REPLY_TOOL), requires_work_item=True, scope_refusal="not_allowed",
+         explains_invalid_arguments=True),
+    Tool(name=PR_THREAD_RESOLVE_TOOL, description=(
+        "Resolve an open review thread on one of the work item's PRs, by the thread_id that github_pr_status gives in"
+        " unresolved_threads, once its finding is fixed or answered. Returns resolved true. Returns thread_not_open"
+        " when the PR has no open thread with that thread_id."
+        f"{_REVIEW_WRITE_RULES}"
+    ), input_model=ThreadResolveInput, allowed_agents=frozenset({"review"}), annotations={},
+         handler=_review_write(PR_THREAD_RESOLVE_TOOL), requires_work_item=True, scope_refusal="not_allowed",
+         explains_invalid_arguments=True),
+)
+
+
 async def _pr_create_draft(caller: Caller, args: DraftPrInput) -> dict:
     if caller.request is None:
         raise ToolRefusal("invalid_request")
@@ -1673,6 +1737,7 @@ TOOLS = {
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, WORK_ITEM_PROPOSE, STEP_DONE,
         LIBRARY_READ, PROJECT_CONTEXT, SESSION_FINDINGS, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, WORK_ITEM_SUGGEST, TRAY_READ,
         MEMORY_PROPOSE, MEMORY_READ,
-        *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, *LINEAR_WRITES, ESTIMATE_SET,
+        *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, *LINEAR_WRITES, *REVIEW_WRITES,
+        ESTIMATE_SET,
     )
 }

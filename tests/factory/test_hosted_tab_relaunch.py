@@ -47,7 +47,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.launches import hosted_skill_runtime
-from cowork.factory.library import write_page
+from cowork.factory.library import store_library_folder, write_page
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, FactoryWorkItemRow,
 )
@@ -229,6 +229,8 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "auto_memory_directory": None,
             "extra_folders": [],
             "library_folders": [],
+            # The project's Library images/, which every launch reads.
+            "read_folders": [os.path.realpath(store_library_folder(db_uri=store.db_uri) / store.project_id / "images")],
             "plugin_skills": answer["plugin_skills"],
             "tab_open": True, "ports": {}, "sideload_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
             "plan_approved": False, "pick_hint": None,
