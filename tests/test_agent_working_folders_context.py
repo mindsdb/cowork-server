@@ -106,7 +106,7 @@ async def test_a_chats_folders_reach_the_agent(local_mode, tmp_path):
     conversation = await _as_the_harness_gets_it(tmp_path, "ctx-folders", [docs, reports])
 
     assert object_session(conversation) is None
-    assert (await _working_folder_paths(conversation, None)).paths == [str(docs), str(reports)]
+    assert await _working_folder_paths(conversation, None) == [str(docs), str(reports)]
 
 
 @pytest.mark.asyncio
@@ -114,7 +114,7 @@ async def test_a_channel_turn_is_offered_no_folders(local_mode, tmp_path):
     docs = _folder(tmp_path, "docs")
     conversation = await _as_the_harness_gets_it(tmp_path, "ctx-channel", [docs])
 
-    assert (await _working_folder_paths(conversation, ChannelContext(channel_type="slack"))).paths == []
+    assert await _working_folder_paths(conversation, ChannelContext(channel_type="slack")) == []
 
 
 @pytest.mark.asyncio
@@ -124,7 +124,7 @@ async def test_a_folder_that_is_gone_is_left_out(local_mode, tmp_path):
     gone.rmdir()
     conversation = await _as_the_harness_gets_it(tmp_path, "ctx-gone", [docs, gone])
 
-    assert (await _working_folder_paths(conversation, None)).paths == [str(docs)]
+    assert await _working_folder_paths(conversation, None) == [str(docs)]
 
 
 @pytest.mark.asyncio
@@ -136,13 +136,13 @@ async def test_folders_are_checked_off_the_event_loop(local_mode, tmp_path, monk
     checked_on = []
     real_refusal = harness.folder_refusal
 
-    def recording_refusal(path, project_path, project_paths=()):
+    def recording_refusal(path, project_path):
         checked_on.append(threading.get_ident())
-        return real_refusal(path, project_path, project_paths)
+        return real_refusal(path, project_path)
 
     monkeypatch.setattr(harness, "folder_refusal", recording_refusal)
 
-    assert (await _working_folder_paths(conversation, None)).paths == [str(docs)]
+    assert await _working_folder_paths(conversation, None) == [str(docs)]
     assert checked_on and loop_thread not in checked_on
 
 
@@ -152,14 +152,14 @@ async def test_a_folder_check_that_hangs_offers_no_folders(local_mode, tmp_path,
     conversation = await _as_the_harness_gets_it(tmp_path, "ctx-hang", [docs])
     release = threading.Event()
 
-    def hanging_refusal(path, project_path, project_paths=()):
+    def hanging_refusal(path, project_path):
         release.wait(5)
         return None
 
     monkeypatch.setattr(harness, "folder_refusal", hanging_refusal)
     monkeypatch.setattr(harness, "_FOLDER_CHECK_TIMEOUT_S", 0.1)
     try:
-        assert (await _working_folder_paths(conversation, None)).paths == []
+        assert await _working_folder_paths(conversation, None) == []
     finally:
         release.set()
 
@@ -218,8 +218,8 @@ async def test_the_built_prompt_grants_each_folder(local_mode, monkeypatch, tmp_
 async def test_without_folders_the_built_prompt_is_unchanged(local_mode, monkeypatch, tmp_path):
     chat = _chat_in_general(tmp_path, [])
 
-    async def no_lookup(*_args, **_kwargs) -> harness._TurnFolders:
-        return harness._NO_FOLDERS
+    async def no_lookup(*_args, **_kwargs) -> list[str]:
+        return []
 
     suffix = await _suffix(monkeypatch, chat)
     monkeypatch.setattr(harness, "_working_folder_paths", no_lookup)

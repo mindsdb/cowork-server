@@ -38,18 +38,6 @@ NOT_REQUIRED: dict[str, str] = {
         "It also needs anton.core.backends.seatbelt, which no anton release ships yet, so it "
         "skips on macOS too. Require it once the lock names an anton with the Seatbelt sandbox."
     ),
-    "tests/test_project_folder_grants.py::test_the_sandbox_holds_exactly_the_chats_project_folders": (
-        "It needs an anton whose SeatbeltSandbox takes project_grants, which the locked anton "
-        "lacks, so it skips on macOS too. Require it again in the commit that locks that anton."
-    ),
-    "tests/test_project_folder_grants.py::test_a_grant_the_sandbox_refuses_is_dropped_and_the_turn_runs": (
-        "It needs an anton whose SeatbeltSandbox takes project_grants, which the locked anton "
-        "lacks, so it skips on macOS too. Require it again in the commit that locks that anton."
-    ),
-    "tests/test_project_folder_grants.py::test_a_grant_that_resolves_elsewhere_when_the_sandbox_is_built_is_not_given": (
-        "It needs an anton whose SeatbeltSandbox takes project_grants, which the locked anton "
-        "lacks, so it skips on macOS too. Require it again in the commit that locks that anton."
-    ),
 }
 
 

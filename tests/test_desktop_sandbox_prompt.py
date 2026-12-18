@@ -60,23 +60,26 @@ def test_the_rule_passes_the_note_on_with_the_advice(platform):
     assert "with or without a note" in rule
 
 
-@pytest.mark.parametrize(("platform", "project_folders"), [("darwin", False), ("darwin", True), ("win32", False)])
-def test_another_project_s_file_gets_the_move_first_then_a_new_chat(platform, project_folders):
-    rule = _desktop_sandbox_rule(platform, project_folders=project_folders)
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_another_project_s_file_gets_the_move_first_then_a_new_chat(platform):
+    rule = _desktop_sandbox_rule(platform)
     move = rule.index("moving this chat to that project with \"Move to project\u2026\"")
     assert move < rule.index("starting a new chat in that project")
-    if project_folders:
-        assert rule.index("starting a new chat in that project") < rule.index(
-            "adding that project's folder to this chat as a working folder")
-    else:
-        assert "adding that project's folder" not in rule
     assert "open a chat in that project" not in rule
 
 
-@pytest.mark.parametrize(("platform", "project_folders"), [("darwin", False), ("darwin", True), ("win32", False)])
-def test_private_data_is_never_asked_for(platform, project_folders):
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_adding_another_project_s_folder_is_never_suggested(platform):
+    """A chat can't take another project's folder, so the agent never offers it."""
+    rule = _desktop_sandbox_rule(platform)
+    assert "project's folder" not in rule
+    assert "added below as a working folder" not in rule
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_private_data_is_never_asked_for(platform):
     """A prompt injection can steer a cell to ``~/.anton/.env``: the agent must not ask for it."""
-    rule = _desktop_sandbox_rule(platform, project_folders=project_folders)
+    rule = _desktop_sandbox_rule(platform)
     assert "A file the note calls private Cowork data is private: say so, and never ask them to attach or send it" in rule
     assert "When the note can't tell another Cowork project from private data" in rule
     attach = [s for s in rule.split(". ") if re.search(r"\battach\b", s) and "never ask" not in s]
@@ -102,8 +105,6 @@ def test_on_a_mac_another_project_made_from_the_person_s_folder_reads():
     assert "Another Cowork project the person made from a folder of their own is not in Cowork's folders: " \
         "your code can read it but not write in it." in plain
     assert "A Cowork project the person made" not in plain
-    with_folders = _desktop_sandbox_rule("darwin", project_folders=True)
-    assert "can read it but not write in it unless it is added below as a working folder." in with_folders
     assert "folder of their own" not in _desktop_sandbox_rule("win32")
 
 
@@ -114,9 +115,9 @@ def test_on_windows_cowork_s_private_data_is_named_and_never_offered_for_attachi
     assert "Any other refused read outside Cowork's own folders and `~/.anton` is a file" in rule
 
 
-@pytest.mark.parametrize(("platform", "project_folders"), [("darwin", False), ("darwin", True), ("win32", False)])
-def test_the_combined_note_is_passed_on_without_asking_for_the_file(platform, project_folders):
-    rule = _desktop_sandbox_rule(platform, project_folders=project_folders)
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_the_combined_note_is_passed_on_without_asking_for_the_file(platform):
+    rule = _desktop_sandbox_rule(platform)
     combined = next(s for s in rule.split(". ") if s.startswith("When the note can't tell another Cowork project"))
     assert combined.endswith("never ask them to attach it")
 
@@ -183,7 +184,7 @@ async def test_a_desktop_turn_with_the_sandbox_on_tells_the_agent(monkeypatch, t
     folder.mkdir()
 
     async def working_folders(*_args, **_kwargs):
-        return harness._TurnFolders(paths=[str(folder)], project_folders={})
+        return [str(folder)]
 
     monkeypatch.setattr(harness, "_desktop_sandbox_platform", lambda: platform)
     monkeypatch.setattr(harness, "_working_folder_paths", working_folders)
