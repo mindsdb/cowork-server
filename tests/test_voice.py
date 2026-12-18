@@ -15,7 +15,10 @@ BEARER = "Bearer user-jwt"
 
 @pytest.fixture(autouse=True)
 def _fresh_status_cache():
+    import cowork.api.v1.endpoints.voice as endpoint
+
     voice._status_cache.clear()
+    endpoint._computer_cache.clear()
     yield
     voice._status_cache.clear()
 
@@ -386,3 +389,42 @@ async def test_zdr_is_read_for_the_requests_own_org(zdr, org_mode, asked):
     await endpoint._zdr_state(request, scope)
 
     assert zdr.asked == [asked]
+
+
+async def test_a_call_reads_zdr_memory_and_the_computer_at_once_and_caches_the_computer(inference, monkeypatch):
+    """/voice/session's latency: the three reads overlap, and whether the Mac
+    can be operated is kept per person for COMPUTER_CACHE_S."""
+    import asyncio
+
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    running: list[str] = []
+    overlap: list[int] = []
+    asked: list[int] = []
+
+    async def slow(name, value):
+        running.append(name)
+        overlap.append(len(running))
+        await asyncio.sleep(0.05)
+        running.remove(name)
+        return value
+
+    async def call_memory(scope):
+        return await slow("memory", {})
+
+    async def computer_usable(scope, zdr):
+        asked.append(1)
+        return await slow("computer", True)
+
+    monkeypatch.setattr(endpoint, "_call_memory", call_memory)
+    monkeypatch.setattr(endpoint, "_computer_usable", computer_usable)
+    for _ in range(2):
+        started = await _call("POST", "/session", json={"sdp": "offer-sdp"})
+        assert started.status_code == 200, started.text
+    assert max(overlap) == 2  # memory and the computer read at once
+    assert len(asked) == 1  # the second call took the cached answer
+    assert voice.COMPUTER_SCREEN in json.loads(inference.seen[-1].content)["session"]["instructions"]
+
+    monkeypatch.setattr(endpoint, "COMPUTER_CACHE_S", 0.0)
+    await _call("POST", "/session", json={"sdp": "offer-sdp"})
+    assert len(asked) == 2

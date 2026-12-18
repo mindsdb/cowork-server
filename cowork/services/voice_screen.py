@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cowork.handlers import jev_route
 from cowork.services import tool_router
@@ -39,9 +39,11 @@ logger = logging.getLogger(__name__)
 
 MAX_SUMMARY = 20
 #: The other visible windows, displays, and windows per display the block names.
-MAX_VISIBLE = 5
+MAX_VISIBLE = 8
 MAX_DISPLAYS = 4
-MAX_DISPLAY_WINDOWS = 4
+MAX_DISPLAY_WINDOWS = 6
+#: The most of a window title the block keeps.
+MAX_TITLE_CHARS = 120
 MAX_LABEL_CHARS = 120
 MAX_WORK_CHARS = 300
 #: How long the server's own read of the work may take before the round goes on without it.
@@ -76,8 +78,8 @@ class Focused(BaseModel):
 
 
 class FrontWindow(BaseModel):
-    """The front window on the active display, Cowork included: elements
-    only, no picture. Secure fields are never in it (the helper masks them)."""
+    """The front window: elements only, no picture. Secure fields are never
+    in it (the helper masks them)."""
 
     model_config = ConfigDict(extra="ignore")
     app: str = Field(default="", max_length=200)
@@ -85,17 +87,26 @@ class FrontWindow(BaseModel):
     focused: Focused | None = None
     summary: list[Focused | str] = Field(default_factory=list, max_length=MAX_SUMMARY * 2)
     url: str | None = Field(default=None, max_length=2_000)
-    #: The front window is Cowork itself, and what Cowork shows (the client's
-    #: words, e.g. "the chat of 'Q3 report'").
-    is_cowork: bool = False
-    cowork_state: str | dict | None = None
+
+
+class CoworkView(BaseModel):
+    """What Cowork shows when it is in front (the client's words)."""
+
+    model_config = ConfigDict(extra="ignore")
+    view: str = Field(default="", max_length=400)
+    task: str | None = Field(default=None, max_length=400)
+    project: str | None = Field(default=None, max_length=400)
+    pane: str | None = Field(default=None, max_length=400)
 
 
 class VisibleWindow(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    """Another visible window, front to back: how much of it shows, and on which display."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     app: str = Field(default="", max_length=200)
-    window_title: str = Field(default="", max_length=400)
-    visible_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
+    title: str = Field(default="", max_length=400, validation_alias=AliasChoices("title", "window_title"))
+    visible: float | None = Field(default=None, ge=0.0, le=1.0, validation_alias=AliasChoices("visible", "visible_fraction"))
+    display: int | None = None
 
 
 class DisplayWindow(BaseModel):
@@ -106,26 +117,52 @@ class DisplayWindow(BaseModel):
 
 class Display(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    id: str | int = ""
+    id: int | str = 0
     active: bool = False
-    size: Any = None
-    windows: list[DisplayWindow] = Field(default_factory=list, max_length=MAX_DISPLAY_WINDOWS * 4)
+    width: int | None = None
+    height: int | None = None
+    windows: list[DisplayWindow] = Field(default_factory=list)
+
+    @field_validator("windows", mode="before")
+    @classmethod
+    def _cap_windows(cls, value: Any) -> Any:
+        return value[:MAX_DISPLAY_WINDOWS] if isinstance(value, list) else value
 
 
 class ScreenContext(FrontWindow):
     """What is visible on the person's Mac, as the desktop app reads it each
-    round, front to back (``front``, ``visible``, ``displays``). The older
-    flat fields (``app``, ``window_title``, ...) are the front window's,
-    from clients before the change; ``front`` wins when both come."""
+    round: the front window's own fields (flat), ``own`` when that window is
+    Cowork itself with ``cowork`` saying what it shows, the other visible
+    windows front to back, and the displays. All optional. A ``front``
+    object (an earlier draft) is read as the front window."""
 
-    front: FrontWindow | None = None
-    visible: list[VisibleWindow] = Field(default_factory=list, max_length=MAX_VISIBLE * 4)
-    displays: list[Display] = Field(default_factory=list, max_length=MAX_DISPLAYS * 2)
+    own: bool = False
+    cowork: CoworkView | None = None
+    visible: list[VisibleWindow] = Field(default_factory=list)
+    displays: list[Display] = Field(default_factory=list)
 
-    def front_window(self) -> FrontWindow:
-        if self.front is not None:
-            return self.front
-        return FrontWindow.model_validate(self.model_dump(include=set(FrontWindow.model_fields)))
+    @model_validator(mode="before")
+    @classmethod
+    def _front(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("front"), dict):
+            front = data["front"]
+            data = {**front, **{k: v for k, v in data.items() if k not in FrontWindow.model_fields and k != "front"}}
+            if front.get("is_cowork"):
+                data.setdefault("own", True)
+                state = front.get("cowork_state")
+                if state and not data.get("cowork"):
+                    data["cowork"] = state if isinstance(state, dict) else {"view": str(state)}
+        return data
+
+    @field_validator("visible", mode="before")
+    @classmethod
+    def _cap_visible(cls, value: Any) -> Any:
+        return value[:MAX_VISIBLE] if isinstance(value, list) else value
+
+    @field_validator("displays", mode="before")
+    @classmethod
+    def _cap_displays(cls, value: Any) -> Any:
+        return value[:MAX_DISPLAYS] if isinstance(value, list) else value
 
 
 class WorkContext(BaseModel):
@@ -150,61 +187,54 @@ def _item(item: Focused | str) -> str:
     return f"{_line(item.role, 30)} \"{_line(item.label, 80)}\"" if item.role else f"\"{_line(item.label, 80)}\""
 
 
-def _window(app: str, title: str) -> str:
-    return f"{_line(app, 60)}" + (f" \"{_line(title, 80)}\"" if title else "")
-
-
-def _size(size: Any) -> str:
-    if isinstance(size, dict):
-        w, h = size.get("width") or size.get("w"), size.get("height") or size.get("h")
-        return f"{w}x{h}" if w and h else ""
-    if isinstance(size, (list, tuple)) and len(size) == 2:
-        return f"{size[0]}x{size[1]}"
-    return _line(str(size), 20) if size else ""
-
-
-def _cowork_state(state: str | dict | None) -> str:
-    if isinstance(state, dict):
-        state = "; ".join(f"{k}: {v}" for k, v in state.items() if v not in (None, "", [], {}))
-    return _line(str(state or ""), 200)
+def _window(app: str, title: str, sep: str = " — ") -> str:
+    app, title = _line(app, 60), _line(title, MAX_TITLE_CHARS)
+    return f"{app}{sep}{title}" if app and title else app or title
 
 
 def computer_screen_block(screen: ScreenContext | None) -> str:
-    """The <computer_screen> block, as data: the front window on the active
-    display first (saying when it is Cowork and what Cowork shows), then the
-    other visible windows, then the displays; "" without any."""
+    """The <computer_screen> block, as data: what is in front (Cowork itself,
+    with its view, task, project and pane; or the app, window and controls),
+    then the other visible windows front to back, then the displays when
+    there are several; "" without any."""
     if screen is None:
         return ""
-    front = screen.front_window()
     lines: list[str] = []
-    if front.is_cowork:
-        lines.append("Front window: Cowork itself (this app)")
-        if state := _cowork_state(front.cowork_state):
-            lines.append(f"Cowork is showing: {state}")
-    elif front.app or front.window_title or front.summary:
-        lines.append(f"App: {_line(front.app)}")
-        if front.window_title:
-            lines.append(f"Window: {_line(front.window_title, 200)}")
-        if front.url:
-            lines.append(f"Address: {_line(front.url, 300)}")
-        if front.focused and (front.focused.role or front.focused.label):
-            lines.append(f"Focused: {_item(front.focused)}")
-        if front.summary:
-            lines.append("On it: " + "; ".join(_item(s) for s in front.summary[:MAX_SUMMARY]))
-    if screen.visible:
-        shown = []
-        for w in screen.visible[:MAX_VISIBLE]:
-            part = f" ({round(w.visible_fraction * 100)}% visible)" if w.visible_fraction is not None else ""
-            shown.append(_window(w.app, w.window_title) + part)
-        lines.append("Also visible: " + "; ".join(shown))
-    if len(screen.displays) > 1 or any(d.windows for d in screen.displays):
+    if screen.own:
+        lines.append("In front: Cowork itself")
+        view = screen.cowork
+        if view is not None:
+            for name, value in (("View", view.view), ("Task", view.task), ("Project", view.project), ("Pane", view.pane)):
+                if value:
+                    lines.append(f"{name}: {_line(value, MAX_TITLE_CHARS)}")
+    elif screen.app or screen.window_title or screen.summary:
+        lines.append(f"App: {_line(screen.app)}")
+        if screen.window_title:
+            lines.append(f"Window: {_line(screen.window_title, MAX_TITLE_CHARS)}")
+        if screen.url:
+            lines.append(f"Address: {_line(screen.url, 300)}")
+        if screen.focused and (screen.focused.role or screen.focused.label):
+            lines.append(f"Focused: {_item(screen.focused)}")
+        if screen.summary:
+            lines.append("On it: " + "; ".join(_item(s) for s in screen.summary[:MAX_SUMMARY]))
+    shown = []
+    for w in screen.visible:
+        if not (w.app or w.title):
+            continue
+        part = f" (about {round(w.visible * 100)}%)" if w.visible is not None else ""
+        shown.append(_window(w.app, w.title) + part)
+    if shown:
+        lines.append("Also visible (front to back): " + ", ".join(shown))
+    if len(screen.displays) > 1:
         parts = []
-        for n, d in enumerate(screen.displays[:MAX_DISPLAYS], start=1):
-            tags = [t for t in ("active" if d.active else "", _size(d.size)) if t]
-            label = f"Display {_line(str(d.id), 20) or n}" + (f" ({', '.join(tags)})" if tags else "")
-            windows = ", ".join(_window(w.app, w.title) for w in d.windows[:MAX_DISPLAY_WINDOWS])
-            parts.append(f"{label}: {windows}" if windows else label)
-        lines.append(f"Displays ({len(screen.displays)}): " + "; ".join(parts))
+        for d in screen.displays:
+            tags = ["active"] if d.active else []
+            if d.width and d.height:
+                tags.append(f"{d.width}x{d.height}")
+            label = _line(str(d.id), 10) + (f" ({', '.join(tags)})" if tags else "")
+            apps = ", ".join(dict.fromkeys(_line(w.app, 60) for w in d.windows if w.app))
+            parts.append(f"{label}: {apps}" if apps else label)
+        lines.append("Displays: " + "; ".join(parts))
     if not lines:
         return ""
     return "<computer_screen>\n" + "\n".join(lines) + "\n</computer_screen>"

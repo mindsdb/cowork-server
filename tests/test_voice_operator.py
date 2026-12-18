@@ -1200,11 +1200,13 @@ async def test_the_window_and_the_work_are_their_own_blocks_beside_coworks_scree
     ]
     work = prompt.split("<current_work>\n", 1)[1].split("\n</current_work>", 1)[0]
     assert work.splitlines() == ["Task: Churn report", "Status: running", "Step: Reading the CRM export"]
-    assert (
-        "When they ask what they're looking at, describe the front window on the active display first — even if it's "
-        "Cowork — then mention other visible windows or displays only if relevant. Call look_at_screen (optionally "
-        "with display or app) when the fields aren't enough."
-    ) in prompt
+    for line in (
+        "When they ask what they're looking at, name the frontmost window first, then what else is visible; when "
+        "Cowork is in front, say so and describe it from its view.",
+        "A question about 'this window' while Cowork is in front is about Cowork.",
+        "With several displays, the active one is where they're working; say which display when it helps.",
+    ):
+        assert line in prompt
 
 
 async def test_screen_text_cant_forge_a_block(inference, mac, no_server_work):
@@ -1231,8 +1233,14 @@ def test_look_at_screen_is_offered_only_while_the_mac_can_be_operated():
     assert operator.usable_capabilities(["open_app"], jev=False, computer=True) == ["open_app", "look_at_screen"]
     assert operator.usable_capabilities([], jev=True, computer=True) == ["look_at_screen", "operate_computer"]
     [tool] = [t["function"] for t in operator.DESKTOP_TOOLS if t["function"]["name"] == "look_at_screen"]
-    assert tool["description"].startswith("Look at what the person sees as a picture")
-    assert set(tool["parameters"]["properties"]) == {"display", "app"} and tool["parameters"]["required"] == []
+    assert tool["description"] == (
+        "Look at a window on the person's screen as a picture: by default the frontmost window that isn't Cowork on "
+        "the display they're working on. Pass display (its id from <computer_screen>) or app (an app's name; 'Cowork' "
+        "for Cowork's own window) to look elsewhere."
+    )
+    props = tool["parameters"]["properties"]
+    assert (props["display"]["type"], props["app"]["type"]) == ("integer", "string")
+    assert tool["parameters"]["required"] == []
 
 
 def _look(choice, p):
@@ -1452,34 +1460,60 @@ def test_no_one_says_an_app_isnt_open():
 
 
 VISIBLE = {
-    "front": {"app": "Cowork", "window_title": "Cowork", "is_cowork": True, "cowork_state": "the chat of 'Q3 report'"},
-    "visible": [{"app": "Slack", "window_title": "#general", "visible_fraction": 0.4}],
-    "displays": [
-        {"id": 1, "active": True, "size": {"width": 1512, "height": 982},
-         "windows": [{"app": "Cowork", "title": "Q3 report"}, {"app": "Slack", "title": "#general"}]},
-        {"id": 2, "active": False, "size": [2560, 1440], "windows": [{"app": "Safari", "title": "Docs"}]},
+    # The client's shape (#2045): the front window's own fields, flat.
+    "app": "Cowork", "window_title": "Cowork", "own": True,
+    "cowork": {"view": "chat", "task": "Q3 report", "project": "Finance", "pane": "the report artifact"},
+    "visible": [
+        {"app": "Slack", "title": "general", "visible": 0.6, "display": 1},
+        {"app": "Safari", "title": "x" * 300, "visible": 0.2, "display": 2},
     ],
-    # The old flat fields, an alias for front during the change: front wins.
-    "app": "Slack", "window_title": "#general",
+    "displays": [
+        {"id": 1, "active": True, "width": 1512, "height": 982,
+         "windows": [{"app": "Cowork", "title": "Q3 report"}, {"app": "Slack", "title": "general"}]},
+        {"id": 2, "active": False, "width": 1920, "height": 1080, "windows": [{"app": "Safari", "title": "Docs"}]},
+    ],
 }
 
 
-async def test_the_screen_is_read_front_to_back_cowork_included(inference, mac, no_server_work):
+def _computer_screen(prompt: str) -> list[str]:
+    return prompt.split("<computer_screen>\n", 1)[1].split("\n</computer_screen>", 1)[0].splitlines()
+
+
+async def test_cowork_in_front_is_said_and_the_rest_is_read_front_to_back(inference, mac, no_server_work):
     await _ask("What am I looking at?", screen=VISIBLE)
 
-    computer = _system(inference.seen[0]).split("<computer_screen>\n", 1)[1].split("\n</computer_screen>", 1)[0]
-    assert computer.splitlines() == [
-        "Front window: Cowork itself (this app)",
-        "Cowork is showing: the chat of 'Q3 report'",
-        'Also visible: Slack "#general" (40% visible)',
-        'Displays (2): Display 1 (active, 1512x982): Cowork "Q3 report", Slack "#general"; '
-        'Display 2 (2560x1440): Safari "Docs"',
+    assert _computer_screen(_system(inference.seen[0])) == [
+        "In front: Cowork itself",
+        "View: chat", "Task: Q3 report", "Project: Finance", "Pane: the report artifact",
+        "Also visible (front to back): Slack — general (about 60%), Safari — " + "x" * 119 + "… (about 20%)",
+        "Displays: 1 (active, 1512x982): Cowork, Slack; 2 (1920x1080): Safari",
     ]
 
 
-def test_the_old_flat_screen_is_the_front_window():
+async def test_another_app_in_front_keeps_its_window_and_controls(inference, mac, no_server_work):
+    await _ask("What am I looking at?", screen={**SCREEN, "visible": [{"app": "Slack", "title": "general", "visible": 0.6}]})
+    lines = _computer_screen(_system(inference.seen[0]))
+    assert lines[0] == "App: Safari" and "In front: Cowork itself" not in lines
+    assert lines[-1] == "Also visible (front to back): Slack — general (about 60%)"
+
+
+def test_the_screen_caps_what_it_takes_and_reads_the_earlier_front_draft():
     from cowork.services import voice_screen
 
-    old = voice_screen.ScreenContext.model_validate(SCREEN)
-    assert old.front_window().app == "Safari" and not old.front_window().is_cowork
-    assert voice_screen.ScreenContext.model_validate(VISIBLE).front_window().is_cowork
+    many = voice_screen.ScreenContext.model_validate({
+        "visible": [{"app": f"A{i}"} for i in range(20)],
+        "displays": [{"id": i, "windows": [{"app": f"W{j}"} for j in range(20)]} for i in range(9)],
+    })
+    assert len(many.visible) == 8 and len(many.displays) == 4 and len(many.displays[0].windows) == 6
+    draft = voice_screen.ScreenContext.model_validate({"front": {"app": "Cowork", "is_cowork": True, "cowork_state": "chat"}})
+    assert draft.own and draft.cowork.view == "chat"
+    assert voice_screen.ScreenContext.model_validate(SCREEN).own is False
+
+
+async def test_look_at_screens_display_and_app_pass_through(inference, mac, no_server_work):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [
+        {"id": "l1", "type": "function", "function": {"name": "look_at_screen", "arguments": '{"display": 2, "app": "Safari"}'}},
+    ]}}]})
+    answered = await _ask("What's on my second screen?", screen=VISIBLE)
+    [call] = answered.json()["tool_calls"]
+    assert call["arguments"] == {"display": 2, "app": "Safari"}

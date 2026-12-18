@@ -21,6 +21,7 @@ be read counts as on, with a neutral sentence rather than the ZDR one.
 from __future__ import annotations
 
 import asyncio
+import time
 import json
 import logging
 from functools import partial
@@ -165,25 +166,57 @@ async def voice_status(request: Request, scope: TenantScope = Depends(get_tenant
 async def voice_session(
     body: VoiceSessionRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
 ) -> dict:
-    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
-        raise _refuse_under_zdr(zdr, body.mode)
-    context = ""
-    if body.mode == "call":
-        # Memory lives on the shared file store: read it in run_efs's slots and the
-        # person's share of them. A busy store starts the call without memory.
-        # Dictation and computer mode only transcribe, so they read none.
-        try:
-            memory = await run_efs(partial(_person_memory, scope), scope=scope)
-        except FilesystemBusy:
-            logger.warning("voice: the file store is busy, so the call starts without memory")
-            memory = {}
-        context = voice.voice_context(
-            tz_name=body.timezone, memory=memory, computer=await _computer_usable(scope, zdr),
+    if body.mode != "call":
+        # Dictation and computer mode only transcribe, so they read no memory.
+        if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+            raise _refuse_under_zdr(zdr, body.mode)
+        context = ""
+    else:
+        # ZDR, the person's memory and whether the Mac can be operated are
+        # read at once: nothing leaves the server until ZDR says off.
+        zdr, memory, computer_on = await asyncio.gather(
+            _zdr_state(request, scope), _call_memory(scope), _computer_usable_for_call(scope),
         )
+        if zdr is not ZdrState.OFF:
+            raise _refuse_under_zdr(zdr, body.mode)
+        context = voice.voice_context(tz_name=body.timezone, memory=memory, computer=computer_on)
     try:
         return await voice.start_session(mindshub_credential(request), body.sdp, body.voice, context, body.mode)
     except voice.VoiceError as exc:
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
+
+
+async def _call_memory(scope: TenantScope) -> dict[str, str]:
+    """The person's memory for the call. Memory lives on the shared file
+    store: read it in run_efs's slots and the person's share of them. A busy
+    store starts the call without memory."""
+    try:
+        return await run_efs(partial(_person_memory, scope), scope=scope)
+    except FilesystemBusy:
+        logger.warning("voice: the file store is busy, so the call starts without memory")
+        return {}
+
+
+#: Whether the Mac can be operated, per person, for a call's instructions
+#: only (/voice/session): COMPUTER_CACHE_S old at most. /voice/operate and
+#: the screen reads check afresh, so turning it off takes effect at once.
+COMPUTER_CACHE_S = 30.0
+_computer_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+
+
+async def _computer_usable_for_call(scope: TenantScope) -> bool:
+    """``_computer_usable`` with ZDR off (the caller refuses the call
+    otherwise), cached per person for COMPUTER_CACHE_S."""
+    key = (str(scope.org_id or ""), str(scope.user_id or ""))
+    now = time.monotonic()
+    hit = _computer_cache.get(key)
+    if hit is not None and now - hit[0] < COMPUTER_CACHE_S:
+        return hit[1]
+    usable = await _computer_usable(scope, ZdrState.OFF)
+    if len(_computer_cache) > 1024:
+        _computer_cache.clear()
+    _computer_cache[key] = (now, usable)
+    return usable
 
 
 async def _computer_usable(scope: TenantScope, zdr: ZdrState) -> bool:

@@ -748,3 +748,15 @@ is on the main screen when the active display isn't the first).
 | d1.3 | 6 of 6 | 92.3% | 143 / 222 ms |
 | d1.3-ultra | 6 of 6 | 100.0% | 124 / 175 ms |
 | jev-1.13.0 | 5 of 5 answered (1 error, sc_22) | 87.5% of 24 answered (2 errors) | 618 / 1184 ms |
+
+### screen, in the client's final shape (re-run)
+
+The same 26 rows, with sc_20 to sc_25 in the shape the client sends (#2045): the front window's fields flat, `own` and
+`cowork` {view, task, project, pane} when Cowork is in front, `visible` [{app, title, visible, display}] and `displays`
+[{id, active, width, height, windows}].
+
+| model | sc_20 to sc_25 | all 26: right action | p50 / p95 |
+|---|---|---|---|
+| d1.3 | 6 of 6 | 92.3% | 134 / 318 ms |
+| d1.3-ultra | 6 of 6 | 100.0% | 125 / 184 ms |
+| jev-1.13.0 | 6 of 6 | 84.6% (no errors) | 606 / 996 ms |
