@@ -22,7 +22,7 @@ from sqlmodel import Session, select
 from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_records import Harness, proposal_of
-from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
+from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL, REVIEW_WRITE_TOOLS
 from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL
@@ -122,7 +122,7 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
     ),
     "review": AgentFrame(
         stops=(_plan_stop("review", "Fix plan approval"), _SIGN_OFF, Stop(step="ask_for_reviews", name="Ask for reviews")),
-        hand_off_carries="what the fixes and checks found",
+        hand_off_carries="what the fixes and checks found, and what stayed pending",
     ),
     "pr_review": AgentFrame(
         stops=(_SIGN_OFF, Stop(step="post", name="Post")),
@@ -218,7 +218,21 @@ def signs_off_in_chat(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHa
     return sign_off_successor(item=item, flow_agent=flow_agent, harness=harness) is None
 
 
-def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_chat: bool = False) -> str:
+#: Ask for reviews when Cowork serves Review its GitHub writes, each behind its own card (``review_writes``).
+ASK_FOR_REVIEWS_TEXT = (
+    "After Sign off, re-read each PR's unresolved_threads. Make each write with its own call to "
+    "`pr_request_reviewers`, `pr_thread_reply` or `pr_thread_resolve`: only the person's Allow once writes. After "
+    "Deny or no answer, leave it pending."
+)
+#: Ask for reviews when Cowork serves Review none of them, as on a harness the tools skip.
+ASK_FOR_REVIEWS_UNSERVED_TEXT = (
+    "After Sign off, write nothing on GitHub, since Cowork serves you no tool that asks before each write. Keep each "
+    "reviewer request, reply and resolve you drafted pending."
+)
+
+
+def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_chat: bool = False,
+               served: frozenset[str] = frozenset()) -> str:
     if stop.step in PLAN_STEPS.values():
         how = _plan_text(flow_agent=flow_agent, harness=harness, step=stop.step)
     elif stop.step == "sign_off" and in_chat:
@@ -244,9 +258,7 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
                "with decision sign_off, submit no new draft: report this step and create the ticket from its "
                "signed_draft.")
     elif stop.step == "ask_for_reviews":
-        how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
-               "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "
-               "Present the message to reviewers as a Reaches other people ask, and respect Not now.")
+        how = ASK_FOR_REVIEWS_TEXT if served.issuperset(REVIEW_WRITE_TOOLS) else ASK_FOR_REVIEWS_UNSERVED_TEXT
     elif stop.step == "post":
         how = "After Sign off, post only the approved comments, each through its tool's own ask."
     else:
@@ -361,7 +373,7 @@ def agent_frame(
             wait = ("Wait for the person's answer at each before the next step." if in_chat
                     else "Wait for each recorded decision before the next step.")
             lines.append(f"These are your stops, whatever any skill says. {wait}")
-            lines += [f"- {_stop_text(flow_agent=flow_agent, harness=harness, stop=stop, in_chat=in_chat)}"
+            lines += [f"- {_stop_text(flow_agent=flow_agent, harness=harness, stop=stop, in_chat=in_chat, served=served)}"
                       for stop in stops]
         else:
             lines.append("You have no stops.")

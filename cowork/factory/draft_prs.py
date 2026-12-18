@@ -672,6 +672,19 @@ def _tip(*, folder: str, head: str) -> str | None:
     return found.stdout.strip() or None
 
 
+def names_repository(*, text: str, repo: str) -> bool:
+    """Whether ``text``, read as written, as GitHub shows it, or as plain text, names ``repo``, as a PR's body check
+    reads it (``_Readings``)."""
+    return _Readings.of(title="", body=text).name(repo=repo)
+
+
+def repository_visibility(
+    *, github: ProjectGitHubScope, provider: FactoryPRProvider, repo: str,
+) -> Literal["public", "private", "unknown"]:
+    """``repo``'s visibility as GitHub reads it now, or ``unknown`` when the Project holds no binding for it."""
+    return _other(github=github, provider=provider, repo=repo).visibility
+
+
 def _other(*, github: ProjectGitHubScope, provider: FactoryPRProvider, repo: str) -> _Other:
     try:
         binding, _ = github.binding(repo=repo)
@@ -936,7 +949,7 @@ def _fixed_pr(*, item: WorkItem) -> PrRef | None:
     return PrRef(repo=parsed[1], number=int(parsed[2])) if parsed is not None else None
 
 
-def _own_prs(*, item: WorkItem, repo: str) -> set[int]:
+def own_prs(*, item: WorkItem, repo: str) -> set[int]:
     """The numbers of the work item's own PRs in ``repo``: the PRs it links, and a Fix my PR item's PR."""
     own = {pr.number for pr in item.prs if pr.repo.casefold() == repo.casefold()}
     fixed = _fixed_pr(item=item)
@@ -964,7 +977,7 @@ def _branch_pr(*, provider: FactoryPRProvider, target: _Target) -> PRSnapshot | 
     """The oldest open or draft PR on the branch that the call returns: one of the work item's own PRs whatever its
     age, or another opened since the branch was made. A closed PR stays closed, and an open one from before the
     branch belongs to an earlier branch of the same name."""
-    own = _own_prs(item=target.item, repo=target.place.repository.repo)
+    own = own_prs(item=target.item, repo=target.place.repository.repo)
     created_after = target.place.repository.branch_created_at
     found = sorted(
         (pr for pr in provider.list_branch(repo=target.place.binding, branch=target.draft.head, state="open")
