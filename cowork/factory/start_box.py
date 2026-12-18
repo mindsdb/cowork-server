@@ -317,7 +317,9 @@ _GITHUB_ITEM = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/([1
 _PR_TABS = frozenset({"files", "commits", "checks", "changes"})
 
 
-def _source(*, url: str) -> SourceLink | None:
+def source_link(*, url: str) -> SourceLink | None:
+    """The source an https link to a Linear issue, or to a GitHub issue or pull request, names; None for any other
+    link. The Start box reads each link of its text with it, and so does the coordinator's ``work_item_create``."""
     try:
         parsed = urlsplit(url)
         port = parsed.port
@@ -377,7 +379,7 @@ def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -
         only_link = False
         for match in _URL.finditer(line):
             url = match[0].rstrip(".,;:!?)]}")
-            source = _source(url=url)
+            source = source_link(url=url)
             if source is not None:
                 sources.setdefault((source.provider, source.ref.casefold()), source)
                 only_link = line.strip() in (url, f"<{url}>")

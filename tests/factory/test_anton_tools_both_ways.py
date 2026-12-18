@@ -70,9 +70,9 @@ ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
               "session_findings")
        for chat in ("claude_code", "claude_code_updater", "claude_code_ended")},
     # The coordinator proposes a change to a work item's card. The coordinator also stores its suggestion
-    # for a work item or a to-do.
+    # for a work item or a to-do, and adds a to-do the user asks it for.
     "claude_code_coordinator": ("work_item_propose", "work_item_note_append", "work_item_suggest", "project_context",
-                                "session_findings"),
+                                "session_findings", "work_item_create"),
 }
 #: The Anton chats with a launch that stays open, each with its Claude Code twin.
 LIVE_TWINS = {chat: twin for chat, twin in TWINS.items() if chat != "anton_ended"}

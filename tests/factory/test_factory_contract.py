@@ -1723,6 +1723,7 @@ def test_the_coordinator_prepares_new_work_values():
     from cowork.factory.coordinator_suggestions import CoordinatorSuggestion
     from cowork.factory.model_menu import MODEL_MENU_MAX_MODELS, FactoryModelMenu, ModelMenuEntry
     from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
+    from cowork.factory.work_item_contracts import Origin
     from cowork.factory.start_box import FactoryStartRequest
     from cowork.factory.work_item_contracts import Depth
 
@@ -1749,6 +1750,9 @@ def test_the_coordinator_prepares_new_work_values():
         "and coordinator_suggest lines.\n"
     )
     assert "start-own-picks" in factory_api_markers()
+    assert "coordinator-creates-todo" in factory_api_markers()
+    assert list(Origin.model_fields) == ["page_id", "session_id", "url", "line", "added_by"]
+    assert get_args(get_args(Origin.model_fields["added_by"].annotation)[0]) == ("coordinator",)
 
 
 def test_the_wrap_up_causes_and_receipt_reasons_the_desktop_mirrors():

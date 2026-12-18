@@ -105,6 +105,7 @@ NOT_THE_COORDINATORS = {"step_done", "linear_issue_update"}
 COORDINATOR_TOOL_FIELDS = {
     "work_item_list": {"state", "limit"},
     "work_item_suggest": {"work_item_id", "work_kind", "model", "depth", "reason"},
+    "work_item_create": {"title", "description", "source_url"},
     "work_item_propose": {"action", "work_item_id", "target_id", "value", "reason"},
     "session_propose": {
         "flow_agent", "work_item_id", "start_line", "recommended_harness", "recommended_model", "recommended_effort",
@@ -1426,6 +1427,7 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         "session_propose": {"flow_agent": "build", "work_item_id": item.id, "start_line": "Build the fix."},
         "work_item_propose": {"action": "set_priority", "work_item_id": item.id, "value": 3, "reason": "Blocks others."},
         "work_item_suggest": {"work_item_id": item.id, "depth": "lean", "reason": "A short fix."},
+        "work_item_create": {"title": "Follow up on the login test", "description": "The user asked for it."},
     }
     outcomes = {}
     for agent in get_args(FlowAgent):
@@ -1458,9 +1460,9 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
     allowed = {key for key, outcome in outcomes.items() if outcome == "allowed"}
     assert allowed == {(agent, "session_list") for agent in get_args(FlowAgent)} | {
         ("coordinator", "work_item_list"), ("coordinator", "session_propose"), ("coordinator", "work_item_propose"),
-        ("coordinator", "work_item_suggest"),
+        ("coordinator", "work_item_suggest"), ("coordinator", "work_item_create"),
     }
-    assert (len(allowed), len(outcomes) - len(allowed)) == (11, 24)
+    assert (len(allowed), len(outcomes) - len(allowed)) == (12, 30)
 
 
 async def test_the_coordinators_tool_schemas(caller):

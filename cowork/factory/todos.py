@@ -46,8 +46,9 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.project_connections import connector_read_scope
 from cowork.factory.source_text import quote_source_text, strip_hidden_characters
+from cowork.factory.session_launches import active_agent_launch_in_transaction
 from cowork.factory.work_item_contracts import (
-    SourceLink, TodoCapture, WorkItem, WorkItemComment, WorkItemComments, WorkItemCreate,
+    Origin, SourceLink, TodoCapture, WorkItem, WorkItemComment, WorkItemComments, WorkItemCreate,
 )
 from cowork.factory.work_item_repositories import resolve_work_item_repositories
 from cowork.factory.work_items import _owned_row, create_work_item_in_transaction
@@ -183,23 +184,72 @@ def capture_todo(*, db_uri: str, owner: str, capture: TodoCapture) -> WorkItem:
 
     Raises ``WorkItemProjectNotFound``, ``WorkItemRepositoryError`` and ``OriginPageUnknown``, each before anything
     is written and before the ticket lookup calls Linear."""
-    with read_transaction(db_uri=db_uri) as session:
-        # The write checks the same again; a capture it will refuse never calls Linear.
-        resolve_work_item_repositories(session=session, project_id=capture.project_id, selection=None)
-        _origin_link(session=session, owner=owner, capture=capture)
+    _check_project_and_origin(db_uri=db_uri, owner=owner, capture=capture)
     sources = []
     if capture.ticket_refs:
         source = ticket_source(db_uri=db_uri, project_id=capture.project_id, ticket_refs=capture.ticket_refs)
         sources = [source] if source is not None else []
     with write_transaction(db_uri=db_uri) as session:
-        created = create_work_item_in_transaction(
-            session=session, owner_user_id=owner, project_id=capture.project_id,
-            item=WorkItemCreate(
-                title=capture.title, text=_note_body(session=session, owner=owner, capture=capture), sources=sources,
-                priority=capture.priority, due=capture.due,
-            ),
-            item_type="todo", flow_step=None, origin=capture.origin,
+        created = _create_todo_in_transaction(
+            session=session, owner=owner, capture=capture, sources=sources, origin=capture.origin,
         )
+    return _published(db_uri=db_uri, created=created)
+
+
+class CoordinatorTodoRefused(Exception):
+    """``wrong_agent``: the caller isn't the project's current coordinator, so ``add_coordinator_todo`` adds nothing."""
+
+
+def add_coordinator_todo(
+    *, db_uri: str, owner: str, project_id: str, session_id: str, title: str, description: str,
+    source: SourceLink | None,
+) -> WorkItem:
+    """Add the to-do the person asked the coordinator ``session_id`` for, as Capture's Add makes one: a Draft in
+    ``project_id`` with ``description`` as its note and ``source`` as its one source. Its origin names the
+    coordinator's session and marks it ``added_by="coordinator"``, which the window shows on the to-do's row and page.
+
+    Raises ``CoordinatorTodoRefused`` for a session that isn't the project's current coordinator, the session of its
+    newest open coordinator launch, as ``work_item_suggest`` refuses one (``coordinator_suggestions.store_suggestion``).
+    The write reads the current coordinator, so the to-do is added beside the fact it checked. Also raises
+    ``WorkItemProjectNotFound`` and ``WorkItemRepositoryError``, before anything is written."""
+    capture = TodoCapture(title=title, project_id=project_id, note=description, origin=Origin(session_id=session_id))
+    _check_project_and_origin(db_uri=db_uri, owner=owner, capture=capture)
+    origin = Origin(session_id=session_id, added_by="coordinator")
+    with write_transaction(db_uri=db_uri) as session:
+        current = active_agent_launch_in_transaction(
+            session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
+        )
+        if current is None or current.session_id != session_id:
+            # A coordinator that a replacement took over from keeps running until it ends, and adds nothing.
+            raise CoordinatorTodoRefused("wrong_agent")
+        created = _create_todo_in_transaction(
+            session=session, owner=owner, capture=capture, sources=[source] if source is not None else [],
+            origin=origin,
+        )
+    return _published(db_uri=db_uri, created=created)
+
+
+def _check_project_and_origin(*, db_uri: str, owner: str, capture: TodoCapture) -> None:
+    with read_transaction(db_uri=db_uri) as session:
+        # The write checks the same again; a capture it will refuse never calls Linear.
+        resolve_work_item_repositories(session=session, project_id=capture.project_id, selection=None)
+        _origin_link(session=session, owner=owner, capture=capture)
+
+
+def _create_todo_in_transaction(
+    *, session: Session, owner: str, capture: TodoCapture, sources: list[SourceLink], origin: Origin | None,
+) -> WorkItem:
+    return create_work_item_in_transaction(
+        session=session, owner_user_id=owner, project_id=capture.project_id,
+        item=WorkItemCreate(
+            title=capture.title, text=_note_body(session=session, owner=owner, capture=capture), sources=sources,
+            priority=capture.priority, due=capture.due,
+        ),
+        item_type="todo", flow_step=None, origin=origin,
+    )
+
+
+def _published(*, db_uri: str, created: WorkItem) -> WorkItem:
     notifier_for(db_uri=db_uri).publish()
     assert created.notes_page_id is not None
     publish_pending_page(db_uri=db_uri, page_id=created.notes_page_id)
