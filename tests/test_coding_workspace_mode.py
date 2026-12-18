@@ -541,3 +541,48 @@ def test_windows_parent_grants_are_shared_and_released_after_failure(tmp_path, m
             assert calls == [("grant", tmp_path)]
             raise RuntimeError("cancel")
     assert calls == [("grant", tmp_path), ("restore", tmp_path)]
+
+
+def test_windows_local_consent_survives_restart_and_not_a_replaced_folder(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cowork.coding import windows_local
+
+    monkeypatch.setattr(windows_local, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_local, "_setup", lambda root: None)
+    root, folder = tmp_path / "root", tmp_path / "project"
+    folder.mkdir()
+    windows_local.WindowsLocal(root).enable(folder)
+    assert windows_local.WindowsLocal(root).configured(folder)
+    folder.rename(tmp_path / "old")
+    folder.mkdir()
+    assert not windows_local.WindowsLocal(root).configured(folder)
+
+
+def test_a_refused_restore_moves_its_journal_aside_and_does_not_block_later_grants(tmp_path, monkeypatch):
+    import sys
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from cowork.coding import windows_ancestors as acl
+
+    sid, other = "S-1-5-21-sandbox", "S-1-5-21-user"
+    win = SimpleNamespace(ACCESS_ALLOWED_ACE_TYPE=0, LookupAccountName=lambda *_: (sid,))
+    monkeypatch.setitem(sys.modules, "win32security", win)
+    monkeypatch.setitem(sys.modules, "ntsecuritycon", SimpleNamespace(FILE_READ_ATTRIBUTES=0x80))
+    monkeypatch.setenv("COMPUTERNAME", "PC")
+    record = tmp_path / "lease.json"
+    record.write_text(json.dumps({"path": str(tmp_path), "identity": [0, 0], "before": "x"}))
+
+    @contextmanager
+    def exclusive(path):
+        yield record
+
+    # Someone else's rule now sits beside ours, so restoring would overwrite it.
+    state = ("owner", 0, [((0, 0), 0x80, sid), ((0, 0), 0x1F01FF, other)])
+    monkeypatch.setattr(acl, "_exclusive", exclusive)
+    monkeypatch.setattr(acl, "_state", lambda path: state)
+    monkeypatch.setattr(acl, "_replace", lambda *_: pytest.fail("must not rewrite the ACL"))
+    with acl._grant(tmp_path):
+        pass
+    assert not record.exists() and record.with_suffix(".refused").exists()
+    with acl._grant(tmp_path):
+        pass

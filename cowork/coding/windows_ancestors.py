@@ -6,7 +6,7 @@ grant writes, follow a redirect, or restore a saved descriptor over new rules.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import hashlib
 import json
 import logging
@@ -103,13 +103,25 @@ def _replace(path: Path, before, after) -> None:
         raise RuntimeError("Unable to verify Windows folder permissions.")
 
 
+class RestoreRefused(RuntimeError):
+    """Our rule could not be removed without overwriting someone else's change."""
+
+
+def _refuse(path: Path, record: Path, message: str) -> None:
+    # Keep the journal for manual cleanup, but out of the way: left in place,
+    # every later grant on this folder would retry the same refused restore.
+    record.replace(record.with_suffix(".refused"))
+    log.warning("Windows Local left a read-attributes rule on %s: %s", path, message)
+    raise RestoreRefused(message)
+
+
 def _revoke(path: Path, record: Path) -> None:
     from ntsecuritycon import FILE_READ_ATTRIBUTES
     import win32security as win
 
     data = json.loads(record.read_text(encoding="utf8"))
     if data["path"] != str(path) or data["identity"] != _identity(path):
-        raise RuntimeError("Windows folder identity changed. Refusing permission cleanup.")
+        _refuse(path, record, "Windows folder identity changed. Refusing permission cleanup.")
     current = _state(path)
     if _signature(current) != data["before"]:
         sid = win.LookupAccountName(None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline")[0]
@@ -117,7 +129,7 @@ def _revoke(path: Path, record: Path) -> None:
         previous = (*current[:2], others)
         if (first[:2] != ((win.ACCESS_ALLOWED_ACE_TYPE, 0), FILE_READ_ATTRIBUTES)
                 or str(first[2]) != str(sid) or _signature(previous) != data["before"]):
-            raise RuntimeError("Windows permissions changed independently. Refusing to overwrite them.")
+            _refuse(path, record, "Windows permissions changed independently. Refusing to overwrite them.")
         _replace(path, current, previous)
     record.unlink()
 
@@ -129,10 +141,16 @@ def _grant(path: Path):
 
     with _exclusive(path) as record:
         if record.exists():
-            _revoke(path, record)
+            with suppress(RestoreRefused):
+                _revoke(path, record)
         sid = win.LookupAccountName(None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline")[0]
         original = _state(path)
-        if any(str(entry[2]) == str(sid) for entry in original[2]):
+        rules = [mask for _, mask, ace_sid in original[2] if str(ace_sid) == str(sid)]
+        if rules and all(mask & FILE_READ_ATTRIBUTES for mask in rules):
+            # A refused restore left our rule behind; the access is already there.
+            yield
+            return
+        if rules:
             raise RuntimeError("This folder already has a custom Windows sandbox rule.")
         # Write ahead. The journal never supplies an ACL, SID or permissions to apply.
         tmp = record.with_suffix(".tmp")

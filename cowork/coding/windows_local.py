@@ -1,6 +1,9 @@
 """Windows Local is opt-in per folder. Never elevate while enumerating modes."""
 from __future__ import annotations
 
+import json
+import logging
+import os
 from pathlib import Path
 import sys
 import threading
@@ -8,7 +11,10 @@ from contextlib import contextmanager
 
 from cowork.coding.contracts import PermissionMode
 
+log = logging.getLogger(__name__)
 _SETUP = threading.Lock()
+# Covers the UAC prompt as well as setup, so leave room for a slow approval.
+_SETUP_SECONDS = 300
 _ERROR = "Windows sandbox setup did not complete. Check the Windows prompt and try again."
 
 
@@ -61,7 +67,7 @@ def _client(root: Path):
         cwd=str(cwd), env={"CODEX_HOME": str(home), "CODEX_API_KEY": "", "CODEX_ACCESS_TOKEN": ""},
         config_overrides=profile(False) + ("analytics.enabled=false", "feedback.enabled=false"),
     )) as client:
-        timer = threading.Timer(100, client.close)
+        timer = threading.Timer(_SETUP_SECONDS, client.close)
         timer.daemon = True
         timer.start()
         try:
@@ -113,9 +119,30 @@ def folder_key(folder: Path, root: Path) -> tuple[Path, int, int]:
 
 
 class WindowsLocal:
+    """Folders the user set up. Persisted so consent outlives an app restart;
+    the folder identity in each key makes a replaced folder ask again."""
+
     def __init__(self, root: Path):
         self.root = root
-        self.enabled: set[tuple[Path, int, int]] = set()
+        self._path = local_home(root) / "folders.json"
+        self.enabled: set[tuple[Path, int, int]] = self._load()
+
+    def _load(self) -> set[tuple[Path, int, int]]:
+        try:
+            items = json.loads(self._path.read_text(encoding="utf8"))
+            return {(Path(path), int(dev), int(ino)) for path, dev, ino in items}
+        except FileNotFoundError:
+            return set()
+        except (OSError, ValueError, TypeError):
+            log.warning("Ignoring unreadable Windows Local folder list")
+            return set()
+
+    def _save(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".tmp")
+        items = sorted([str(path), dev, ino] for path, dev, ino in self.enabled)
+        tmp.write_text(json.dumps(items), encoding="utf8")
+        os.replace(tmp, self._path)
 
     def configured(self, folder: Path) -> bool:
         return folder_key(folder, self.root) in self.enabled
@@ -128,11 +155,15 @@ class WindowsLocal:
             raise RuntimeError("Windows sandbox setup is already running.")
         try:
             self.enabled.discard(key)
-            _setup(self.root)
+            try:
+                _setup(self.root)
+            except Exception as exc:
+                raise RuntimeError(_ERROR) from exc
             if key != folder_key(folder, self.root):
-                raise ValueError("The selected folder changed during setup.")
+                raise ValueError("The selected folder changed during setup. Choose it again.")
             self.enabled.add(key)
-        except Exception as exc:
-            raise RuntimeError(_ERROR) from exc
         finally:
-            _SETUP.release()
+            try:
+                self._save()
+            finally:
+                _SETUP.release()
