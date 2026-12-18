@@ -933,3 +933,16 @@ async def test_a_big_page_with_long_labels_and_four_digit_ids_is_taken(jev):
     lines = jev.seen[0]["state"]["controls on screen"]
     assert all(len(line) <= voice_tools.MAX_CONTROL_CHARS for line in lines)
     assert any(line.startswith("c1007:") for line in lines)
+
+
+@pytest.mark.parametrize("stopped", [True, {"reason": "person", "at": 1734500000}, None])
+async def test_an_observe_answer_reporting_a_pending_stop_is_read_like_any_other(jev, stopped):
+    """Contract v1.3: an /observe asked with keep_stop reports a pending stop in
+    ``stopped``. The server reads answers only; the field changes nothing here."""
+    jev.tool = "click"
+    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.9}}}
+    answered = await _decide({"purpose": "voice_step", "state": {
+        "observe": {**_observe(), "stopped": stopped}, "objective": "Open row 2", "inputs": [], "last_steps": []}})
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["act"]["commands"] == voice_tools.act_request(
+        "click", {"target": "c2"}, observe=_observe())["commands"]
