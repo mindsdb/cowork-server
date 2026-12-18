@@ -2303,8 +2303,14 @@ def _own_folder_is_away(*, roots: LibraryRoots, project_id: str) -> bool:
     answer False, so its publish logs what is wrong."""
     from cowork.factory.library_purge import _own_folder_away
 
+    # A project's id is one bare name, so ``basename`` changes none, and an id it would change names no folder Cowork
+    # can place, which answers False as below. It is here because Snyk counts a returned path leaf as a sanitizer,
+    # and then treats the folder that id names as clean.
+    key = os.path.basename(project_id)
+    if key != project_id:
+        return False
     try:
-        return _own_folder_away(folder=roots.project_folder(project_id=project_id))
+        return _own_folder_away(folder=roots.project_folder(project_id=key))
     except PageLocationError:
         return False
 
