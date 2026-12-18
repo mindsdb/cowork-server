@@ -355,6 +355,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/{repair_id}/decision", ("POST",)): (
         "accept or reject the agent's own repair of an artifact"
     ),
+    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): (
+        "answer the preview check that decides whether the agent's edit is kept, so the previewed page passes itself"
+    ),
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/release", ("POST",)): END_A_REPAIR_REVIEW,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/agent-repairs/{repair_id}/cancel", ("POST",)): (
         END_A_REPAIR_REVIEW
@@ -526,7 +529,6 @@ CALLER_WITHOUT_THE_PROOF = (
 #: it, or is open by design (tests/test_open_by_design_pin.py).
 WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Artifacts.
-    ("/api/v1/artifacts/checks/{check_id}", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/comment-images", ("POST",)): (
         CHANGES_THE_PERSONS_OWN_WORK
     ),
