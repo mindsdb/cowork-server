@@ -25,68 +25,6 @@ from cowork.coding.engines import codex_config
 from cowork.coding.service import CodingService
 from tests.test_coding_codex_read_only import ScriptedModel, CREDS
 
-
-@contextmanager
-def metadata_access(path):
-    """A disposable test fixture, never for use against real user folders.
-
-    Avoid icacls and Set-Acl propagation, which duplicated inherited rules in
-    the hosted runner's Downloads directory. Refuse unfamiliar security layouts.
-    """
-    import win32security as win
-    from ntsecuritycon import FILE_READ_ATTRIBUTES
-
-    assert os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
-    downloads = Path.home() / "Downloads"
-    assert path == downloads or (path.parent == downloads and path.name.startswith("eng3446-"))
-    assert not downloads.is_junction() and not downloads.is_symlink()
-    assert not path.is_junction() and not path.is_symlink()
-    sid, _, _ = win.LookupAccountName(None, os.environ["COMPUTERNAME"] + r"\CodexSandboxOffline")
-    access = win.DACL_SECURITY_INFORMATION
-
-    def current():
-        return win.GetFileSecurity(str(path), access | win.OWNER_SECURITY_INFORMATION)
-
-    def snapshot(sd):
-        acl = sd.GetSecurityDescriptorDacl()
-        return (
-            str(sd.GetSecurityDescriptorOwner()),
-            sd.GetSecurityDescriptorControl(),
-            [
-                (kind, mask, str(owner))
-                for kind, mask, owner in (acl.GetAce(i) for i in range(acl.GetAceCount()))
-            ],
-        )
-
-    original = current()
-    before = snapshot(original)
-    acl = original.GetSecurityDescriptorDacl()
-    assert acl.GetAceCount()
-    amended = win.ACL()
-    amended.AddAccessAllowedAceEx(win.ACL_REVISION, 0, FILE_READ_ATTRIBUTES, sid)
-    for i in range(acl.GetAceCount()):
-        (kind, flags), mask, owner = acl.GetAce(i)
-        assert kind == win.ACCESS_ALLOWED_ACE_TYPE and str(owner) != str(sid)
-        amended.AddAccessAllowedAceEx(win.ACL_REVISION, flags, mask, owner)
-    changed = win.SECURITY_DESCRIPTOR()
-    changed.SetSecurityDescriptorDacl(True, amended, False)
-    expected = [((win.ACCESS_ALLOWED_ACE_TYPE, 0), FILE_READ_ATTRIBUTES, str(sid)), *before[2]]
-    assert snapshot(current()) == before
-    win.SetFileSecurity(str(path), access, changed)
-    try:
-        assert snapshot(current())[2] == expected
-        yield
-    finally:
-        # No other actor may change a disposable fixture during this test.
-        actual = snapshot(current())
-        if actual[2] != expected:
-            raise AssertionError(("Unexpected concurrent ACL change", actual, expected))
-        win.SetFileSecurity(str(path), access, original)
-        restored = snapshot(current())
-        print("RESTORED", path.name, restored == before)
-        assert restored == before, (restored, before)
-
-
 def shell(call_id, command):
     return {
         "type": "function_call",
@@ -145,7 +83,7 @@ def wait_task(service, model, path, sid):
 
 
 @pytest.mark.skipif(
-    sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true", reason="Windows CI only"
+    sys.platform != "win32" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted", reason="Windows CI only"
 )
 def test_local_probe(monkeypatch, tmp_path):
     mode = PermissionMode(os.environ["PROBE_MODE"])
@@ -166,82 +104,24 @@ def test_local_probe(monkeypatch, tmp_path):
     folder.mkdir(parents=True)
     temp = Path(tempfile.gettempdir()) / (tag + ".tmp")
     profile = Path.home() / (tag + ".tmp")
-    permissions = ExitStack()
+    from cowork.coding.windows_ancestors import _state, _signature
+    def snapshot():
+        return [_signature(_state(path)) for path in (parent,root)]
+    before = snapshot()
     try:
         with pytest.raises(workspace.GitUnavailableError):
             service.workspaces.git.run(folder, "--version", timeout=10)
         original = service.workspace_mode_options(None, None, str(folder))
         print("STAGING", original.supported, original.worktree_unavailable_code)
         assert WorkspaceMode.in_place not in original.supported
-        # Test-only eligibility and scoped permissions. Never change the runtime on disk.
-        monkeypatch.setattr(workspace_mode, "_IN_PLACE_PLATFORMS", frozenset({"win32"}))
-        options = service.workspace_mode_options(None, None, str(folder))
+        assert original.windows_local_setup
+        options = service.setup_windows_local(str(folder), None)
+        assert options.windows_local_ready
+
+
         assert options.default == WorkspaceMode.in_place
         print("HOST TEMP", temp.parent, os.environ["TEMP"], "TASK DIR", folder)
-        # Exercise the pinned app-server's native scoped profile on every launch,
-        # including setup. No :root or shared temporary directory grants.
-        from dataclasses import replace
 
-        normal = codex_config.prepare_launch
-
-        def restricted(config, workspace, endpoint, **kwargs):
-            launch = normal(config, workspace, endpoint, **kwargs)
-            access = {"readOnly": "read", "workspaceWrite": "write"}[launch.sandbox_policy["type"]]
-            fs = {":minimal": "read", ":workspace_roots": access}
-            if (workspace / ".git").is_dir():
-                fs[str(workspace / ".git")] = "read"
-            rules = ",".join(f"{json.dumps(k)}={json.dumps(v)}" for k, v in fs.items())
-            flags = tuple(v for v in launch.config_overrides if not v.startswith("sandbox_mode="))
-            flags += (
-                'default_permissions="local_test"',
-                f"permissions.local_test.filesystem={{{rules}}}",
-                "permissions.local_test.network={enabled=false}",
-            )
-            thread = {k: v for k, v in launch.thread_params.items() if k != "sandbox"}
-            print("SCOPED", access, flush=True)
-            return replace(launch, config_overrides=flags, sandbox_policy=None, thread_params=thread)
-
-        monkeypatch.setattr(codex_config, "prepare_launch", restricted)
-
-        def setup_sandbox():
-            import threading
-            from cowork.coding.engines.codex_client import PatchFilesCodexClient
-
-            completed = threading.Event()
-            setup_result = {}
-            read = PatchFilesCodexClient._read_message
-
-            def observed(self):
-                msg = read(self)
-                if msg.get("method") == "windowsSandbox/setupCompleted":
-                    print("SETUP EVENT", str(msg["params"])[:220], flush=True)
-                    setup_result.update(msg["params"])
-                    completed.set()
-                return msg
-
-            monkeypatch.setattr(PatchFilesCodexClient, "_read_message", observed)
-            warm = folder
-            model = ScriptedModel([])
-            try:
-                sid = task(service, model, warm, mode, monkeypatch)
-                status = service.platform_status(sid, CREDS)
-                print("BEFORE", status, flush=True)
-                if status.windows_sandbox != "ready":
-                    status = service.setup_windows_sandbox(sid, CREDS)
-                    print("SETUP", status, flush=True)
-                    assert status.setup_started and completed.wait(50)
-                    assert setup_result.get("success") is True, setup_result
-                    status = service.platform_status(sid, CREDS)
-                print("AFTER", status, flush=True)
-                time.sleep(2)
-                print("setup completed on original session?", status.windows_sandbox == "ready")
-            finally:
-                model.close()
-
-        setup_sandbox()
-        if downloads:
-            for ancestor in (parent, root):
-                permissions.enter_context(metadata_access(ancestor))
         sibling = root / "sibling"
         sibling.mkdir()
         if metadata:
@@ -372,7 +252,7 @@ def test_local_probe(monkeypatch, tmp_path):
         try:
             service.close_all()
         finally:
-            permissions.close()
+            assert snapshot() == before
         temp.unlink(missing_ok=True)
         profile.unlink(missing_ok=True)
         shutil.rmtree(root, ignore_errors=True)

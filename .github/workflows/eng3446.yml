@@ -17,16 +17,24 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: 6dfc77dbf3905332372f5634543b37663823b8a7
+          path: feature
+      - run: Copy-Item tests/windows/test_local_probe.py feature/tests/windows/test_local_probe.py
       - uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.12'
           enable-cache: false
-      - run: uv sync --locked --group dev
+      - working-directory: feature
+        run: uv sync --locked --group dev
       - name: Record host properties
         run: |
           Get-Volume -DriveLetter C | Select-Object FileSystem
           Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AntivirusEnabled,RealTimeProtectionEnabled
       - name: Run native Local task
+        working-directory: feature
         env:
           PLACE: ${{ matrix.place }}
           PROBE_MODE: ${{ matrix.mode }}
