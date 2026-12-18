@@ -196,11 +196,11 @@ async def _computer_usable(scope: TenantScope, zdr: ZdrState) -> bool:
 
     try:
         user = await run_on_unit_threads(partial(get_user_settings, scope))
-        reason, _zdr = await computer.computer_reason(user, read_zdr=read_zdr)
+        reason, _zdr = await computer.computer_reason(user, read_zdr=read_zdr, agent=False)
     except Exception:
         logger.warning("voice: couldn't tell whether the computer can be operated", exc_info=True)
         return False
-    return reason in (None, "agent_unsupported")
+    return reason is None
 
 
 def _screen_round(scope: TenantScope, body: VoiceOperateRequest) -> voice_screen.ScreenRound | None:

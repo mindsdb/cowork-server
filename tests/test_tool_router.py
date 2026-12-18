@@ -594,7 +594,8 @@ def _computer(monkeypatch, reason):
     """``computer.computer_reason`` answering *reason* (None: the Mac can be operated)."""
     from cowork.services import computer
 
-    async def computer_reason(user, *, read_zdr):
+    async def computer_reason(user, *, read_zdr, agent=True):
+        assert agent is False  # voice steps don't run in anton
         return reason, None
 
     monkeypatch.setattr(computer, "computer_reason", computer_reason)
@@ -602,8 +603,6 @@ def _computer(monkeypatch, reason):
 
 @pytest.mark.parametrize(("available", "zdr_on", "reason", "offered"), [
     (True, False, None, True),
-    # anton's own computer tool isn't what the voice loop runs on.
-    (True, False, "agent_unsupported", True),
     (True, False, "disabled", False),
     (True, False, "not_registered", False),
     (True, False, "not_desktop", False),

@@ -101,14 +101,15 @@ def zdr_blocks(user_settings: "UserSettings", zdr: ZdrState) -> bool:
     return bool(provider_api_key_str(user_settings, Provider.MINDS_CLOUD))
 
 
-def unavailable_reason(user_settings: "UserSettings") -> ComputerUnavailableReason | None:
+def unavailable_reason(user_settings: "UserSettings", *, agent: bool = True) -> ComputerUnavailableReason | None:
     """The first reason the computer can't run that needs no network read,
-    or None: off the desktop, an anton without the tool, the person's switch
-    off, or no bridge registered. ``computer_reason`` adds the
-    organization's switch and ZDR."""
+    or None: off the desktop, an anton without the tool (only with *agent*:
+    voice steps don't go through anton), the person's switch off, or no
+    bridge registered. ``computer_reason`` adds the organization's switch
+    and ZDR."""
     if not on_desktop():
         return "not_desktop"
-    if computer_config_class() is None:
+    if agent and computer_config_class() is None:
         return "agent_unsupported"
     if not user_settings.computer_control_enabled:
         return "disabled"
@@ -126,14 +127,15 @@ async def organization_off() -> bool:
 
 
 async def computer_reason(
-    user_settings: "UserSettings", *, read_zdr: Callable[[], Awaitable[ZdrState]],
+    user_settings: "UserSettings", *, read_zdr: Callable[[], Awaitable[ZdrState]], agent: bool = True,
 ) -> tuple[ComputerUnavailableReason | None, ZdrState | None]:
     """The first reason the computer can't run, or None, and the ZDR answer
     when one was read. The one check behind both a turn's tool
     (harness._computer_config) and ``GET /computer/status``, so they never
     disagree. The organization's switch and ZDR (*read_zdr*) are read only
-    once the local checks pass."""
-    reason = unavailable_reason(user_settings)
+    once the local checks pass. *agent* False (voice, whose steps run on the
+    helper, not in anton) skips the anton-tool check and nothing else."""
+    reason = unavailable_reason(user_settings, agent=agent)
     if reason is not None:
         return reason, None
     if await organization_off():

@@ -828,3 +828,32 @@ def test_health_lists_computer_control_only_with_an_anton_that_has_the_tool(monk
     assert "computer_control" in health()["capabilities"]
     monkeypatch.setitem(sys.modules, "anton.core.computer", None)
     assert "computer_control" not in health()["capabilities"]
+
+
+# ── voice's gate: the same checks, without anton's own tool ────────────────
+
+
+@pytest.mark.parametrize(("enabled", "registered", "org_off", "usable"), [
+    (True, True, False, True),
+    (False, True, False, False),   # the setting off
+    (True, False, False, False),   # no helper bridge registered
+    (True, True, True, False),     # the organization turned it off
+])
+async def test_voice_operates_the_mac_only_through_the_whole_gate_on_an_anton_without_the_tool(
+    monkeypatch, anton_lacks_computer, org_switch, enabled, registered, org_off, usable,
+):
+    """Voice steps run on the helper, not in anton, so an anton that predates
+    the computer tool doesn't stop them; nothing else is skipped."""
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    assert svc.computer_config_class() is None
+    monkeypatch.setattr(voice_ep, "get_user_settings", lambda scope: _settings(computer_control_enabled=enabled))
+    org_switch.off = org_off
+    if registered:
+        runtime_credential.set_computer_bridge(BRIDGE)
+    try:
+        assert await voice_ep._computer_usable(LOCAL_SCOPE, ZdrState.OFF) is usable
+        assert await voice_ep._computer_usable(LOCAL_SCOPE, ZdrState.ON) is False
+    finally:
+        runtime_credential.clear_computer_bridge()
