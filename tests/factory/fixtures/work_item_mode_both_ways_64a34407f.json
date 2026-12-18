@@ -1,6 +1,6 @@
 {
-  "commit": "1c2f236c4",
-  "tree": "head-1c2f236c4",
+  "commit": "64a34407f",
+  "tree": "head-64a34407f",
   "cells": [
     {
       "group": "first_start",
@@ -1532,8 +1532,8 @@
       "group": "later_go",
       "id": "coordinator/claude_code/ask_first=False",
       "mode": "manual",
-      "permission_mode": null,
-      "ask_first": false
+      "permission_mode": "default",
+      "ask_first": true
     },
     {
       "group": "later_go",
