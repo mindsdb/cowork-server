@@ -20,8 +20,9 @@ from tests.test_coding_codex_read_only import ScriptedModel, CREDS, _function_ca
 
 
 
-def metadata_access(path, *, remove=False):
-    """Use the hosted VM's local offline SID and a directory-only, non-inherited ACE."""
+
+def metadata_access(path, action):
+    """Operate exclusively on the throwaway runner's test parent directories."""
     import subprocess
     assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     assert path == Path.home() / "Downloads" or (
@@ -32,24 +33,42 @@ def metadata_access(path, *, remove=False):
     $ErrorActionPreference = 'Stop'
     $sid = (Get-LocalUser -Name CodexSandboxOffline).SID
     $dir = $env:PROBE_ANCESTOR
-    $acl = Get-Acl -LiteralPath $dir
-    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
-        $sid, 'ReadAttributes', 'None', 'None', 'Allow')
-    $before = $acl.GetSecurityDescriptorSddlForm('Access')
-    if ($env:PROBE_REMOVE -eq 'True') {
-        $acl.RemoveAccessRuleSpecific($rule)
-    } else {
-        if ($before.Contains($sid.Value)) { throw 'Unexpected preexisting sandbox account rule' }
-        $acl.AddAccessRule($rule)
+    function Get-OfflineRules {
+        (Get-Acl -LiteralPath $dir).GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) |
+            Where-Object { $_.IdentityReference -eq $sid }
     }
-    Set-Acl -LiteralPath $dir -AclObject $acl
-    $after = (Get-Acl -LiteralPath $dir).GetSecurityDescriptorSddlForm('Access')
-    if ($after -ne $acl.GetSecurityDescriptorSddlForm('Access')) { throw 'Unexpected access rule change' }
-    if ($env:PROBE_REMOVE -eq 'True') { $after } else { $before }
+    function Get-RuleSnapshot {
+        $acl = Get-Acl -LiteralPath $dir
+        $acl.AreAccessRulesProtected
+        $acl.Owner
+        $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) |
+            ForEach-Object { "$($_.IdentityReference):$($_.FileSystemRights):$($_.AccessControlType):$($_.IsInherited):$($_.InheritanceFlags):$($_.PropagationFlags)" }
+    }
+    if ($env:PROBE_ACTION -eq 'snapshot') {
+        if (@(Get-OfflineRules).Count) { throw 'Unexpected preexisting sandbox account rule' }
+        Get-RuleSnapshot
+        exit 0
+    }
+    if ($env:PROBE_ACTION -eq 'grant') {
+        if (@(Get-OfflineRules).Count) { throw 'Existing rule' }
+        icacls.exe $dir /grant "*$($sid.Value):(RA)" | Out-Null
+        if ($LASTEXITCODE) { throw 'Failed to set metadata access' }
+    }
+    $rules = @(Get-OfflineRules)
+    if ($rules.Count -ne 1 -or $rules[0].FileSystemRights -ne 'ReadAttributes' -or
+        $rules[0].AccessControlType -ne 'Allow' -or $rules[0].InheritanceFlags -ne 'None' -or
+        $rules[0].PropagationFlags -ne 'None' -or $rules[0].IsInherited) {
+        throw "Unexpected offline access: $($rules | Out-String)"
+    }
+    if ($env:PROBE_ACTION -eq 'remove') {
+        icacls.exe $dir /remove:g "*$($sid.Value)" | Out-Null
+        if ($LASTEXITCODE) { throw 'Failed to remove metadata access' }
+        Get-RuleSnapshot
+    }
     """
     return subprocess.check_output(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
-        env=dict(os.environ, PROBE_ANCESTOR=str(path), PROBE_REMOVE=str(remove)), text=True,
+        env=dict(os.environ, PROBE_ANCESTOR=str(path), PROBE_ACTION=action), text=True,
     ).strip()
 
 def scripted(items):
@@ -182,7 +201,8 @@ def test_local_probe(monkeypatch, tmp_path):
                 model.close()
         if os.environ["PLACE"] == "downloads":
             for ancestor in (parent, root):
-                snapshots[ancestor] = metadata_access(ancestor)
+                snapshots[ancestor] = metadata_access(ancestor, "snapshot")
+                metadata_access(ancestor, "grant")
         sibling = root / "sibling"
         sibling.mkdir()
         if os.environ["PLACE"] == "drive":
@@ -254,7 +274,7 @@ def test_local_probe(monkeypatch, tmp_path):
     finally:
         service.close_all()
         for ancestor, before in reversed(snapshots.items()):
-            after = metadata_access(ancestor, remove=True)
+            after = metadata_access(ancestor, "remove")
             print("RESTORED", ancestor.name, before == after)
             assert before == after
         temp.unlink(missing_ok=True)
