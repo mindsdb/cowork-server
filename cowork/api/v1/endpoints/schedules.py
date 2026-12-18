@@ -22,6 +22,7 @@ from cowork.schemas.schedules import (
 )
 from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.persist import turn_vault_for_scope
+from cowork.services.project_access import ProjectRoleRefused
 from cowork.services.schedules import InvalidSchedule, ScheduleConflict, ScheduleRunService, ScheduleService
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,8 @@ def _create_schedule(scoped: ScopedSession, *, body: ScheduleCreateRequest, excl
     except ValueError as e:
         # e.g. a project_id that isn't visible in this scope
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     return _serialize(schedule, scoped)
 
 
@@ -195,6 +198,8 @@ def _update_schedule(scoped: ScopedSession, *, schedule_id: UUID, changes: dict)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     return _serialize(schedule, scoped)
 
 
@@ -223,6 +228,8 @@ def resume_schedule(schedule_id: UUID, scoped: ScopedSessionDep):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
 
 @router.post("/{schedule_id}/run-now", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require(WindowProof))])
@@ -293,7 +300,7 @@ def run_schedule_now(
             topic=schedule_conversation_topic(schedule.title),
             project_id=schedule.project_id,
         )
-    except BaseException:
+    except BaseException as exc:
         release_run_place()
         try:
             scoped.rollback()
@@ -304,6 +311,9 @@ def run_schedule_now(
                 "Could not abandon a scheduled run after conversation creation failed",
                 extra={"event": "schedule_abandon_failed", "schedule_id": str(schedule_id)},
             )
+        if isinstance(exc, ProjectRoleRefused):
+            # A viewer of the schedule's project (ENG-5283) runs no task there.
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
         raise
     # FastAPI closes this session only after the background run ends, which
     # can take minutes. Give the request's connection back before it starts.

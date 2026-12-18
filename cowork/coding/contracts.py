@@ -469,6 +469,9 @@ class CodingSession(BaseModel):
     engine_adapter_version: str
     model: str
     permission_mode: PermissionMode = PermissionMode.supervised
+    # Chosen while a turn was running, which keeps the mode it started with;
+    # the next turn takes this one.
+    next_permission_mode: PermissionMode | None = None
     task_mode: TaskMode = "build"
     reasoning_effort: ReasoningEffort | None = None
     service_tier: ServiceTier = "standard"

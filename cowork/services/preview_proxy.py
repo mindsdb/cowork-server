@@ -37,6 +37,8 @@ from cowork.services.artifacts import (
     _org_mode,
     backend_port_is_the_callers,
     preview_mount_for,
+    _ADOPTED_SNAPSHOTS,
+    adopted_backend_port,
 )
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.comments_layer import ACTIVATION_PARAM
@@ -182,7 +184,8 @@ async def proxy_artifact_request(
     # several people's connections, forward to none (as mount_preview does).
     if _backends_cross_people():
         return PlainTextResponse(_SHARED_PROJECT_BACKEND_DETAIL, status_code=409, headers=cors)
-    backend_port = _read_backend_port(artifact_dir)
+    backend_port = (adopted_backend_port(token, artifact_dir) if token in _ADOPTED_SNAPSHOTS
+                    else _read_backend_port(artifact_dir))
     if backend_port is None or not backend_port_is_the_callers(
         artifact_dir, port=backend_port, scope=scope
     ):

@@ -224,12 +224,33 @@ def _shed_skills(params: dict, *, size: int, budget: int, always_on: bool) -> in
     return size
 
 
+def _shed_brand_logo(params: dict, *, size: int, budget: int, original: int, conversation_id: str) -> int:
+    """Drop the brand's logo when the request is over ``budget``; the
+    request's size after. Pages then build without the logo. The rest of the
+    brand is a few KB and stays."""
+    brand = params.get("brand")
+    if size <= budget or not isinstance(brand, dict) or "logo_data_uri" not in brand:
+        return size
+    params["brand"] = {key: value for key, value in brand.items() if key != "logo_data_uri"}
+    logger.warning(
+        "[producer] dropped the org's logo from a turn's request: the request line was over its cap",
+        extra={
+            "event": "turn_brand_logo_dropped",
+            "conversation_id": conversation_id,
+            "request_bytes": original,
+            "cap_bytes": budget,
+        },
+    )
+    return _request_wire_size(params)
+
+
 def _fit_request(params: dict, conversation_id: str) -> dict:
     """Shed what is optional until the request fits, least needed first: the
     skills recalled on demand, one at a time from the end of the block, which
-    orders them by slug; then project memory; then the always-on skills one
-    at a time, team ones before the ones shared with everyone (_shed_skills).
-    Then warn if the request still will not fit.
+    orders them by slug; then the brand's logo (_shed_brand_logo); then
+    project memory; then the always-on skills one at a time, team ones
+    before the ones shared with everyone (_shed_skills). Then warn if the
+    request still will not fit.
 
     Personal/global memory lives on read-only mounts. Project memory
     does not: the worker mounts only this conversation's workspace, so its two
@@ -245,6 +266,7 @@ def _fit_request(params: dict, conversation_id: str) -> dict:
     size = original = _request_wire_size(params)
     skill_count = len(params["skills"]) if isinstance(params.get("skills"), dict) else 0
     size = _shed_skills(params, size=size, budget=budget, always_on=False)
+    size = _shed_brand_logo(params, size=size, budget=budget, original=original, conversation_id=conversation_id)
     if size > budget and params.pop("memory", None) is not None:
         logger.warning(
             "[producer] dropped project memory from a turn's request: the request line was over its cap",
@@ -1599,6 +1621,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 host_tools: list[dict] | None = None,
                                 writable_artifacts: list[str] | None = None,
                                 ui_locale: str | None = None,
+                                brand: dict | None = None,
                                 reasoning_effort: str | None = None,
                                 memory_off: bool = False,
                                 zdr: ZdrState | None = None,
@@ -1637,6 +1660,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     `ui_locale` is the app's language (cowork.common.ui_locale), which the
     pod's anton replies in when the user's message does not say; None for a
     turn with no request behind it.
+    `brand` is the org's brand for the pod's artifact builders
+    (cowork.services.org_branding.turn_brand, ENG-5738), its logo a data:
+    URI; None without one. `_fit_request` sheds its logo before project
+    memory when a request is over its cap.
     `workspace` is the project the turn runs in; None runs it in the org's
     default project with no project on the job.
     `skills` is the caller's visible skills, each with `always_on` set on the
@@ -1922,6 +1949,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # Absent without one. scratchpad-controller relays it to the pod
               # (mindsdb/scratchpad-controller#124, which merges first).
               **({"ui_locale": ui_locale} if ui_locale else {}),
+              # The org's brand (ENG-5738), read by anton's TurnRequestV1.
+              # Absent without one. scratchpad-controller relays it to the
+              # pod; a controller or pod that predates it drops it.
+              **({"brand": brand} if brand else {}),
               **({"memory": memory_block} if memory_block else {}),
               **({"memory_off": True} if memory_off else {}),
               # Only the skills the caller sees, and the pod's whole
