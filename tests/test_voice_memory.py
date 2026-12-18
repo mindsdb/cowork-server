@@ -224,3 +224,16 @@ def test_similarity_sees_rewordings_and_keeps_different_sentences_apart():
     assert voice_memory.similarity("Starting a meeting in Zoom now.", "Now starting the Zoom meeting!") >= voice_memory.SAME
     assert voice_memory.similarity("Zoom is open.", "Alejandro joined the call.") < voice_memory.SAME
     assert voice_memory.similarity("", "anything") == 0.0
+
+
+def test_the_same_lesson_written_at_once_is_kept_once(tmp_path):
+    """The check for a like lesson and the write are one step per folder."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from anton.core.memory.hippocampus import Hippocampus
+
+    text = "Clock's alarms are under the Alarms tab at the top."
+    with ThreadPoolExecutor(8) as pool:
+        kept = list(pool.map(lambda _: voice_memory.keep_lesson(tmp_path, text), range(8)))
+    assert kept.count(True) == 1
+    assert [e.text for e in Hippocampus(tmp_path).get_lessons() if e.topic == voice_memory.LESSON_TOPIC] == [text]

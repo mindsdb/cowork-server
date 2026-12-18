@@ -22,6 +22,7 @@ consult's fix worked (``record_outcome``), it is a lesson candidate.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import json
 import logging
 import re
@@ -150,12 +151,17 @@ def checked_next(call: Any, tools: list[dict], observe: dict) -> dict | None:
     return {"name": name, "arguments": arguments}
 
 
-def _memories(scope: Any, objective: str, app: str) -> str:
+async def _memories(scope: Any, objective: str, app: str) -> str:
     """The person's lessons and past actions that share words with the
-    objective, as a short block; none while their memory is off. Blocking."""
-    gate = voice_memory.gate_for(scope)
+    objective, as a short block; none while their memory is off."""
+    gate = await voice_memory._settings(voice_memory.gate_for, scope)
     if not gate.recall:
         return ""
+    return await voice_memory._store(partial(_read_memories, scope, objective, app), scope)
+
+
+def _read_memories(scope: Any, objective: str, app: str) -> str:
+    """Blocking."""
     words = voice_tools.hint_words(f"{objective} {app}")
     root = voice_memory.memory_root(scope)
     found = [
@@ -186,7 +192,7 @@ async def consult(
     started = time.monotonic()
     out = Consulted(id=f"consult_{uuid.uuid4().hex[:16]}")
     try:
-        memories = await asyncio.wait_for(asyncio.to_thread(_memories, scope, objective, app), 1.0)
+        memories = await asyncio.wait_for(_memories(scope, objective, app), 1.0)
     except Exception:
         memories = ""
     shown = image_blocks(images or []) if mode == "help" else []

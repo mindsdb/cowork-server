@@ -43,12 +43,14 @@ import logging
 import re
 import time
 from collections import OrderedDict
+import threading
 from collections.abc import Awaitable, Callable
+from functools import partial
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from cowork.handlers import jev_route
 from cowork.services import tool_router, voice_tools
@@ -430,14 +432,50 @@ async def select(
 LessonWriter = Callable[[str], Awaitable[str | None]]
 
 
+_T = TypeVar("_T")
+#: One lesson write at a time per memory folder in this process: the
+#: check for a like lesson and the write are one step (anton's Hippocampus
+#: locks each write of lessons.md itself, not the check before it).
+_LESSON_LOCKS: dict[str, threading.Lock] = {}
+_LESSON_LOCKS_GUARD = threading.Lock()
+
+
+def _lesson_lock(root: Path) -> threading.Lock:
+    with _LESSON_LOCKS_GUARD:
+        return _LESSON_LOCKS.setdefault(str(root), threading.Lock())
+
+
+async def _settings(fn: Callable[[Any], _T], scope: Any) -> _T:
+    """A read of the person's settings, on the threads units run on."""
+    from cowork.db.units import run_on_unit_threads
+
+    return await run_on_unit_threads(partial(fn, scope))
+
+
+async def _store(fn: Callable[[], _T], scope: Any) -> _T:
+    """Work on the person's memory folder, on the file store's threads
+    (``run_efs``), or a plain thread where there is no tenant scope (tests)."""
+    from cowork.db.scoped import TenantScope
+    from cowork.db.units import run_efs
+
+    if isinstance(scope, TenantScope):
+        return await run_efs(fn, scope=scope)
+    return await asyncio.to_thread(fn)
+
+
 def keep_lesson(root: Path, text: str) -> bool:
     """Keep *text* as a voice lesson unless one like it is kept; the oldest
     voice lessons go past MAX_VOICE_LESSONS. Blocking."""
-    from anton.core.memory.hippocampus import Hippocampus
-
     text = _clip(text)
     if not text:
         return False
+    with _lesson_lock(root):
+        return _keep_lesson(root, text)
+
+
+def _keep_lesson(root: Path, text: str) -> bool:
+    from anton.core.memory.hippocampus import Hippocampus
+
     memory = Hippocampus(root)
     voice = [e for e in memory.get_lessons() if (e.topic or "") == LESSON_TOPIC]
     if any(similarity(text, e.text) >= SAME for e in voice):
@@ -449,7 +487,7 @@ def keep_lesson(root: Path, text: str) -> bool:
 
 
 async def consider_lesson(
-    access: tool_router.Access, root: Path, action: Action, write: LessonWriter,
+    access: tool_router.Access, root: Path, action: Action, write: LessonWriter, scope: Any = None,
 ) -> bool:
     """After a computer task ends: the decisions model says save or skip,
     and on save the LLM words the lesson. Never raises."""
@@ -470,7 +508,7 @@ async def consider_lesson(
         text = await write(action.text())
         if not text:
             return False
-        kept = await asyncio.to_thread(keep_lesson, root, text)
+        kept = await _store(partial(keep_lesson, root, text), scope)
         logger.info("voice memory: lesson %s", "kept" if kept else "already kept",
                     extra={"event": "voice_lesson", "kept": kept})
         return kept
@@ -494,11 +532,11 @@ def learn_from(scope: Any, access: tool_router.Access, action: Action, write: Le
 
     async def run() -> None:
         try:
-            gate = await asyncio.to_thread(gate_for, scope)
+            gate = await _settings(gate_for, scope)
             if not gate.learn:
                 return
-            root = await asyncio.to_thread(memory_root, scope)
-            await consider_lesson(access, root, action, write)
+            root = await _store(partial(memory_root, scope), scope)
+            await consider_lesson(access, root, action, write, scope)
         except Exception:
             logger.info("voice memory: no lesson", extra={"event": "voice_lesson_failed"}, exc_info=True)
 
@@ -526,21 +564,21 @@ class VoiceMemory:
     async def _run(self, messages: list[Any], request: str | None, recent: list[str]) -> Recall | None:
         started = time.monotonic()
         try:
-            gate = await asyncio.to_thread(gate_for, self.scope)
+            gate = await _settings(gate_for, self.scope)
             if not (gate.recall or gate.record):
                 return None
-            root = await asyncio.to_thread(memory_root, self.scope)
+            root = await _store(partial(memory_root, self.scope), self.scope)
             if gate.record:
-                new = await asyncio.to_thread(record, root, self.session, actions_in(messages))
+                new = await _store(partial(record, root, self.session, actions_in(messages)), self.scope)
                 if gate.learn and self.access is not None and self.access.target is not None and self.write is not None:
                     for action in new:
                         if action.finished is not None:
-                            _keep(asyncio.create_task(consider_lesson(self.access, root, action, self.write)))
+                            _keep(asyncio.create_task(consider_lesson(self.access, root, action, self.write, self.scope)))
             if not gate.recall or not request or self.access is None or self.access.target is None:
                 return None
             window = {a.call_id for a in actions_in(messages)}
             words = voice_tools.hint_words(" ".join([request, *recent[-3:]]))
-            found = await asyncio.to_thread(candidates, root, self.session, words, window)
+            found = await _store(partial(candidates, root, self.session, words, window), self.scope)
             done = await select(self.access, request, recent, found)
             self._cache(done)
             logger.info(
@@ -562,10 +600,10 @@ class VoiceMemory:
 
         async def run() -> None:
             try:
-                gate = await asyncio.to_thread(gate_for, self.scope)
+                gate = await _settings(gate_for, self.scope)
                 if gate.record:
-                    root = await asyncio.to_thread(memory_root, self.scope)
-                    await asyncio.to_thread(record, root, self.session, [action])
+                    root = await _store(partial(memory_root, self.scope), self.scope)
+                    await _store(partial(record, root, self.session, [action]), self.scope)
             except Exception:
                 logger.info("voice memory: couldn't keep an action", extra={"event": "voice_memory_failed"}, exc_info=True)
 
