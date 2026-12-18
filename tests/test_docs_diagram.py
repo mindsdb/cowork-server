@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -11,6 +16,8 @@ import pytest
 from cowork.docs.diagram import (
     CONFIG,
     DIAGRAM_JS,
+    FRAME_HTML,
+    FRAME_POLICY,
     MERMAID_INTEGRITY,
     MERMAID_URL,
     THEME_TOKENS,
@@ -80,11 +87,54 @@ def test_a_page_with_nothing_to_draw_loads_nothing_from_outside(blocks):
     assert "cdn.jsdelivr.net" not in doc_html(doc)
 
 
-def test_the_script_is_pinned_and_waits_for_the_page():
+# The JSON string literal the page's script holds the frame's page in.
+_FRAME_LITERAL = r'(?<=FRAME=)"(?:[^"\\]|\\.)*"'
+
+
+def _frame_in_page() -> str:
+    """FRAME_HTML as the page's script holds it, read back the way a browser reads the literal."""
+    (literal,) = re.findall(_FRAME_LITERAL, DIAGRAM_JS)
+    return json.loads(literal)
+
+
+def test_mermaid_loads_only_in_the_frame_pinned_and_after_the_page():
     assert MERMAID_INTEGRITY.startswith("sha384-")
-    assert MERMAID_URL in DIAGRAM_JS and MERMAID_INTEGRITY in DIAGRAM_JS
-    # Never a <script src>: one in the page holds its load event until the CDN answers.
-    assert "<script src" not in DIAGRAM_JS and DIAGRAM_JS.count("</script>") == 1
+    assert _frame_in_page() == FRAME_HTML
+    assert f'<script src="{MERMAID_URL}" integrity="{MERMAID_INTEGRITY}" crossorigin="anonymous">' in FRAME_HTML
+    page_code = re.sub(_FRAME_LITERAL, "FRAME", DIAGRAM_JS)
+    # The page itself never loads or calls Mermaid, and holds one script: a frame's
+    # </script> inside it must not end it early.
+    assert "mermaid" not in page_code and "cdn.jsdelivr.net" not in page_code
+    assert DIAGRAM_JS.count("</script>") == 1
+    assert "addEventListener('load',load)" in DIAGRAM_JS
+
+
+def test_the_frame_is_sandboxed_without_its_own_origin():
+    assert "frame.setAttribute('sandbox','allow-scripts')" in DIAGRAM_JS
+    assert "allow-same-origin" not in DIAGRAM_JS
+    # Its answers count only from that frame.
+    assert "e.source!==frame.contentWindow" in DIAGRAM_JS
+
+
+def test_the_frame_runs_its_own_script_and_mermaid_and_fetches_nothing():
+    (script,) = re.findall(r"<script>(.*?)</script>", FRAME_HTML)
+    digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    assert FRAME_POLICY == (
+        f"default-src 'none'; script-src 'sha256-{digest}' {MERMAID_URL}; "
+        "style-src 'unsafe-inline'; img-src data:; font-src data:")
+    assert f'content="{FRAME_POLICY}"' in FRAME_HTML
+    # The frame answers its parent only.
+    assert "e.source!==parent" in script
+
+
+def test_the_page_and_frame_scripts_parse(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    (frame_script,) = re.findall(r"<script>(.*?)</script>", FRAME_HTML)
+    for name, code in (("page.js", DIAGRAM_JS.removeprefix("<script>").removesuffix("</script>")), ("frame.js", frame_script)):
+        (tmp_path / name).write_text(code)
+        subprocess.run([node, "--check", str(tmp_path / name)], check=True)
 
 
 def test_the_picture_reads_as_its_source():
@@ -133,6 +183,74 @@ def test_the_version_settings_and_colours_are_the_contracts():
     assert THEME_TOKENS == _CONTRACT["theme_variables"]
 
 
-def test_mermaids_scratch_node_stays_out_of_the_layout():
-    assert ("body>[id^=ddiagram-]{position:absolute;top:0;left:0;width:100%;"
-            "visibility:hidden;pointer-events:none}") in PAGE_CSS
+def test_the_frame_takes_no_room_and_never_prints():
+    assert "iframe.diagram-frame{position:fixed;left:-10000px" in PAGE_CSS
+    assert "@media print{iframe.diagram-frame{display:none}}" in PAGE_CSS
+
+
+# GHSA-7rqq-prvp-x9jh's proof of concept, its handler set to mark the page. No
+# semicolon in it: one ends a sequence diagram's line, and the source would fail
+# to parse before Mermaid draws anything.
+_ADVISORY_POC = (
+    "sequenceDiagram\n"
+    '    participant A as Alice<img src="x" onerror="window.top.ran=1">$$\\\\text{Alice}$$\n'
+    "    A->>John: Hello John, how are you?\n"
+    "    Alice-)John: See you later!"
+)
+# Script that does run in the frame (a Mermaid hole not yet known) tries to
+# reach the page, its storage and the network. Each attempt answers "blocked" or
+# what it got.
+_BROWSER_CHECK = r"""
+const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
+(async () => {
+  const out = {};
+  for (const name of ['chromium', 'firefox']) {
+    const browser = await pw[name].launch();
+    const page = await browser.newPage();
+    await page.goto(process.argv[1]);
+    await page.waitForFunction(() => document.querySelector('#blk-b_flow img'), null, { timeout: 30000 });
+    await page.waitForTimeout(1500);
+    const frame = page.frames().find((f) => f !== page.mainFrame());
+    const attempts = await frame.evaluate(async () => {
+      const tries = {
+        page: () => parent.document.title,
+        mark: () => { parent.ran = 1; return parent.ran; },
+        top: () => String(top.location.href),
+        cookie: () => document.cookie,
+        storage: () => localStorage.length,
+        fetch: () => fetch('https://cdn.jsdelivr.net/npm/mermaid@11.17.2/package.json'),
+      };
+      const r = {};
+      for (const [k, f] of Object.entries(tries)) {
+        try { await f(); r[k] = 'reached'; } catch (e) { r[k] = 'blocked'; }
+      }
+      return r;
+    });
+    out[name] = {
+      attempts,
+      ran: await page.evaluate(() => [Boolean(window.ran), document.title]),
+      drawn: await page.evaluate(() => [...document.querySelectorAll('figure.diagram')].map((f) => Boolean(f.querySelector('img')))),
+    };
+    await browser.close();
+  }
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
+    """Opt-in: set COWORK_TEST_PLAYWRIGHT to a playwright-core package with Chromium
+    and Firefox installed (cowork's node_modules has one). Needs jsDelivr."""
+    module = os.environ.get("COWORK_TEST_PLAYWRIGHT")
+    node = shutil.which("node")
+    if not module or not node:
+        pytest.skip("COWORK_TEST_PLAYWRIGHT is not set")
+    page = tmp_path / "doc.html"
+    page.write_text(doc_html(_doc([_diagram(_ADVISORY_POC, id_="b_poc"), _diagram(id_="b_flow")])))
+    done = subprocess.run([node, "-e", _BROWSER_CHECK, page.as_uri()], capture_output=True, text=True, timeout=180,
+                          check=True, env={**os.environ, "NODE_PATH": str(Path(module).parent)})
+    for browser, seen in json.loads(done.stdout).items():
+        assert seen["ran"] == [False, "T"], browser
+        assert set(seen["attempts"].values()) == {"blocked"}, (browser, seen["attempts"])
+        # Both drew: the payload went through Mermaid, not around it.
+        assert seen["drawn"] == [True, True], browser
