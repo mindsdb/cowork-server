@@ -37,16 +37,19 @@ def zdr(monkeypatch):
 
 @pytest.fixture
 def inference(monkeypatch):
+    """MindsHub's chat: ``answer`` for every request, or the next of ``answers`` while there are any."""
     seen: list[httpx.Request] = []
 
     class Fake:
         answer = httpx.Response(200, json={"choices": [{"message": {"content": "Done."}}]})
+        answers: list[httpx.Response] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return Fake.answer
+        return Fake.answers.pop(0) if Fake.answers else Fake.answer
 
-    monkeypatch.setattr(operator, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(operator, "_http_client", lambda: client)
     monkeypatch.setenv("POD_NAMESPACE", "pr-cowork-1")
     Fake.seen = seen
     return Fake
@@ -662,3 +665,162 @@ async def test_a_change_artifact_call_comes_back_with_only_its_request(inference
     assert answered.json()["tool_calls"] == [
         {"id": "c1", "name": "change_artifact", "arguments": {"request": "Make the title blue"}},
     ]
+
+
+# ── the round's model, time and client (ENG-5766) ──
+
+
+HOME = "On screen: Home. A request for work starts a new task.\nProjects: none."
+
+
+async def _ask(text, **extra):
+    return await _operate({"messages": [{"role": "user", "content": text}], "snapshot": HOME, **extra})
+
+
+async def test_the_operator_llm_stays_the_operator_model(inference):
+    from cowork.common.settings.app_settings import get_app_settings
+
+    answered = await _ask("hi")
+
+    model = get_app_settings().voice_operator_model
+    assert json.loads(inference.seen[0].content)["model"] == model
+    assert answered.headers["X-Operator-Model"] == model
+    assert int(answered.headers["X-Operator-Ms"]) >= 0
+
+
+async def test_an_error_still_carries_the_headers(inference):
+    inference.answer = httpx.Response(402, json={"error": {"message": "Your balance is empty."}})
+    answered = await _ask("hi")
+    assert answered.status_code == 402
+    assert "X-Operator-Model" in answered.headers and "X-Operator-Ms" in answered.headers
+
+
+async def test_the_round_reuses_one_http_client():
+    first = operator._http_client()
+    assert operator._http_client() is first
+    await first.aclose()
+    second = operator._http_client()
+    assert second is not first
+    await second.aclose()
+
+
+# ── the desktop app's own tools (ENG-5766) ───────────────────────────────
+
+
+def _tool_names(request: httpx.Request) -> list[str]:
+    return [t["function"]["name"] for t in json.loads(request.content)["tools"]]
+
+
+def test_the_desktop_tools_as_the_model_sees_them():
+    by_name = {t["function"]["name"]: t["function"] for t in operator.DESKTOP_TOOLS}
+    assert by_name["open_app"]["description"] == (
+        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar."
+    )
+    assert by_name["open_app"]["parameters"]["properties"] == {"name": {"type": "string"}}
+    assert by_name["open_app"]["parameters"]["required"] == ["name"]
+    assert by_name["call_contact"]["description"] == (
+        "Start a call with one of the person's contacts. First ask the person, in words, whether to call <name> "
+        "on <app>, and wait for a yes. Call this with confirmed=true only after they say yes."
+    )
+    assert by_name["call_contact"]["parameters"]["properties"] == {
+        "app": {"type": "string", "enum": ["zoom"]}, "name": {"type": "string"}, "confirmed": {"type": "boolean"},
+    }
+    assert sorted(by_name["call_contact"]["parameters"]["required"]) == ["app", "confirmed", "name"]
+
+
+@pytest.mark.parametrize(("capabilities", "desktop"), [
+    (None, []),
+    ([], []),
+    (["open_app"], ["open_app"]),
+    (["call_contact", "open_app", "take_screenshot", ""], ["open_app", "call_contact"]),
+])
+async def test_desktop_tools_are_offered_only_when_the_client_names_them(inference, capabilities, desktop):
+    body = {"messages": [{"role": "user", "content": "open zoom"}]}
+    if capabilities is not None:
+        body["capabilities"] = capabilities
+    answered = await _operate(body)
+
+    assert answered.status_code == 200, answered.text
+    names = _tool_names(inference.seen[0])
+    assert names[: len(operator.TOOLS)] == [t["function"]["name"] for t in operator.TOOLS]
+    assert names[len(operator.TOOLS):] == desktop
+
+
+async def test_a_desktop_call_the_client_cant_run_goes_nowhere(inference):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Opening it.", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "open_app", "arguments": '{"name": "Zoom"}'}},
+    ]}}]})
+
+    web = await _operate({"messages": [{"role": "user", "content": "open zoom"}]})
+    desktop = await _operate({"messages": [{"role": "user", "content": "open zoom"}], "capabilities": ["open_app"]})
+
+    assert web.json()["tool_calls"] == []
+    assert desktop.json()["tool_calls"] == [{"id": "c1", "name": "open_app", "arguments": {"name": "Zoom"}}]
+
+
+def test_the_history_keeps_desktop_calls_only_while_they_are_offered():
+    history = [operator.OperatorMessage.model_validate(m) for m in [
+        {"role": "user", "content": "open zoom"},
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "open_app", "arguments": '{"name": "Zoom"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "Opened Zoom."},
+    ]]
+    assert len(operator.request_body(history, "", capabilities=["open_app"])["messages"]) == 4
+    assert len(operator.request_body(history, "")["messages"]) == 2
+
+
+def _call_contact(confirmed, call_id="c1"):
+    args = {"app": "zoom", "name": "Alejandro"}
+    if confirmed is not None:
+        args["confirmed"] = confirmed
+    return {"id": call_id, "type": "function", "function": {"name": "call_contact", "arguments": json.dumps(args)}}
+
+
+async def test_a_confirmed_call_goes_to_the_app(inference):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [_call_contact(True)]}}]})
+
+    answered = await _operate({"messages": [{"role": "user", "content": "yes"}], "capabilities": ["call_contact"]})
+
+    assert answered.json()["tool_calls"] == [
+        {"id": "c1", "name": "call_contact", "arguments": {"app": "zoom", "name": "Alejandro", "confirmed": True}},
+    ]
+    assert len(inference.seen) == 1
+
+
+@pytest.mark.parametrize("confirmed", [False, None, "true", 1])
+async def test_an_unconfirmed_call_never_reaches_the_app_and_the_model_is_told_to_ask(inference, confirmed):
+    inference.answers = [
+        httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [_call_contact(confirmed)]}}]}),
+        httpx.Response(200, json={"choices": [{"message": {"content": "Should I call Alejandro on Zoom?"}}]}),
+    ]
+
+    answered = await _operate({"messages": [{"role": "user", "content": "call Alejandro on zoom"}], "capabilities": ["call_contact"]})
+
+    assert answered.json() == {"content": "Should I call Alejandro on Zoom?", "tool_calls": []}
+    assert len(inference.seen) == 2
+    follow_up = json.loads(inference.seen[1].content)["messages"]
+    assert follow_up[-2]["role"] == "assistant"
+    assert [c["function"]["name"] for c in follow_up[-2]["tool_calls"]] == ["call_contact"]
+    assert follow_up[-1]["role"] == "tool" and follow_up[-1]["tool_call_id"] == "c1"
+    assert operator.CALL_UNCONFIRMED in follow_up[-1]["content"]
+    assert operator.CALL_UNCONFIRMED == "Ask the person first, then call again with confirmed=true."
+
+
+async def test_the_model_is_told_once_and_an_unconfirmed_call_still_goes_nowhere(inference):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Calling.", "tool_calls": [_call_contact(False)]}}]})
+
+    answered = await _operate({"messages": [{"role": "user", "content": "call Alejandro"}], "capabilities": ["call_contact"]})
+
+    assert answered.json() == {"content": "Calling.", "tool_calls": []}
+    assert len(inference.seen) == 2
+
+
+async def test_an_unconfirmed_call_beside_other_calls_is_dropped_and_the_rest_go(inference):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+        {"id": "c0", "type": "function", "function": {"name": "open_app", "arguments": '{"name": "Zoom"}'}},
+        _call_contact(False),
+    ]}}]})
+
+    answered = await _operate({"messages": [{"role": "user", "content": "call Alejandro"}], "capabilities": ["open_app", "call_contact"]})
+
+    assert answered.json()["tool_calls"] == [{"id": "c0", "name": "open_app", "arguments": {"name": "Zoom"}}]
+    assert len(inference.seen) == 1

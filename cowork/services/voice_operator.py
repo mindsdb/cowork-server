@@ -12,7 +12,13 @@ again until the model answers in words, which GPT-Live then says.
 The actions are fixed here (``TOOLS``) and run in the web app, as the person,
 through the same code their clicks use: nothing here changes a project or a
 task. Work itself (data, research, writing, the browser) goes to Anton through
-``ask_anton``, in a task the person can watch.
+``ask_anton``, in a task the person can watch. The desktop app offers two more
+(``DESKTOP_TOOLS``: open an app, call a contact), named in the request's
+``capabilities``; a client that names none gets neither (ENG-5766).
+
+Each round logs its model, time and outcome (``voice_operator_round``), and
+the endpoint returns the model and time as ``X-Operator-Model`` /
+``X-Operator-Ms``.
 """
 
 from __future__ import annotations
@@ -20,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
@@ -264,9 +272,46 @@ TOOLS: list[dict[str, Any]] = [
     ),
 ]
 TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOLS)
+
+#: Tools only the desktop app can run (ENG-5766, macOS first), offered only
+#: when the request's ``capabilities`` names them. The app runs them in
+#: Electron's main process and answers each with one line.
+DESKTOP_TOOLS: list[dict[str, Any]] = [
+    _tool(
+        "open_app",
+        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar.",
+        {"name": {"type": "string"}},
+        ["name"],
+    ),
+    _tool(
+        "call_contact",
+        "Start a call with one of the person's contacts. First ask the person, in words, whether to call <name> "
+        "on <app>, and wait for a yes. Call this with confirmed=true only after they say yes.",
+        {"app": {"type": "string", "enum": ["zoom"]}, "name": {"type": "string"}, "confirmed": {"type": "boolean"}},
+        ["app", "name", "confirmed"],
+    ),
+]
+CAPABILITIES = frozenset(t["function"]["name"] for t in DESKTOP_TOOLS)
+#: What the model hears for a call_contact without ``confirmed: true``,
+#: which never reaches the app.
+CALL_UNCONFIRMED = "Ask the person first, then call again with confirmed=true."
 #: The arguments each tool declares. A schema's ``additionalProperties: False``
 #: only asks the model, so ``operate`` drops the rest before the app sees them.
-_TOOL_PARAMS = {t["function"]["name"]: frozenset(t["function"]["parameters"]["properties"]) for t in TOOLS}
+_TOOL_PARAMS = {
+    t["function"]["name"]: frozenset(t["function"]["parameters"]["properties"]) for t in [*TOOLS, *DESKTOP_TOOLS]
+}
+
+
+def offered_tools(capabilities: list[str] | None = None) -> list[dict[str, Any]]:
+    """The tools the model is offered: ``TOOLS``, and each desktop tool the
+    client named in ``capabilities``. Names this server doesn't know are
+    ignored."""
+    named = set(capabilities or ())
+    return [*TOOLS, *(t for t in DESKTOP_TOOLS if t["function"]["name"] in named)]
+
+
+def _names(tools: list[dict[str, Any]]) -> frozenset[str]:
+    return frozenset(t["function"]["name"] for t in tools)
 
 
 class OperatorError(Exception):
@@ -275,6 +320,9 @@ class OperatorError(Exception):
         self.status = status
         self.code = code
         self.message = message
+        # The round's model and time, for the endpoint's headers (``run_round``).
+        self.model = ""
+        self.ms = 0
 
 
 _REFUSALS = {
@@ -289,8 +337,19 @@ def chat_url() -> str:
     return f"{minds_chat_base_url(caller_inference_origin())}/chat/completions"
 
 
-def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=httpx.Timeout(_TIMEOUT_S))
+# One client per event loop keeps the connection to MindsHub open across a
+# call's rounds: a client per round paid a TCP and TLS handshake every time.
+# An httpx client is bound to the loop it first ran on, so a loop change
+# (tests run one per test) gets a fresh one.
+_client: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
+
+
+def _http_client() -> httpx.AsyncClient:
+    global _client
+    loop = asyncio.get_running_loop()
+    if _client is None or _client[0] is not loop or _client[1].is_closed:
+        _client = (loop, httpx.AsyncClient(timeout=httpx.Timeout(_TIMEOUT_S)))
+    return _client[1]
 
 
 class OperatorFunction(BaseModel):
@@ -316,11 +375,11 @@ class OperatorMessage(BaseModel):
     tool_call_id: str | None = Field(default=None, max_length=MAX_MESSAGE_CHARS)
 
 
-def _clean(messages: list[OperatorMessage]) -> list[dict[str, Any]]:
-    """The last MAX_MESSAGES turns, with only our tools' calls, each tool result
-    as data, and only the tool results whose call is kept: none whose call fell
-    off the front of the window, or named a tool this server doesn't offer,
-    such as one an older server offered while the call was on."""
+def _clean(messages: list[OperatorMessage], offered: frozenset[str] = TOOL_NAMES) -> list[dict[str, Any]]:
+    """The last MAX_MESSAGES turns, with only the offered tools' calls, each
+    tool result as data, and only the tool results whose call is kept: none
+    whose call fell off the front of the window, or named a tool this round
+    doesn't offer, such as one an older server offered while the call was on."""
     kept: list[dict[str, Any]] = []
     kept_call_ids: set[str] = set()
     for m in messages[-MAX_MESSAGES:]:
@@ -330,7 +389,7 @@ def _clean(messages: list[OperatorMessage]) -> list[dict[str, Any]]:
             calls = [
                 {"id": str(c.id or ""), "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments or "{}"}}
                 for c in m.tool_calls or []
-                if c.function.name in TOOL_NAMES
+                if c.function.name in offered
             ]
             if calls:
                 kept_call_ids.update(call["id"] for call in calls)
@@ -467,11 +526,19 @@ def request_body(
     snapshot: str,
     tz_name: str | None = None,
     widgets: list[ScreenWidget] | None = None,
+    *,
+    capabilities: list[str] | None = None,
 ) -> dict[str, Any]:
+    """The chat request for one round, with the tools ``offered_tools``
+    gives for *capabilities*."""
+    tools = offered_tools(capabilities)
     return {
         "model": get_app_settings().voice_operator_model,
-        "messages": [{"role": "system", "content": system_prompt(snapshot, tz_name, widgets=widgets)}, *_clean(messages)],
-        "tools": TOOLS,
+        "messages": [
+            {"role": "system", "content": system_prompt(snapshot, tz_name, widgets=widgets)},
+            *_clean(messages, _names(tools)),
+        ],
+        "tools": tools,
         "tool_choice": "auto",
     }
 
@@ -512,26 +579,23 @@ def _widget_call(name: str, args: dict[str, Any], widgets: list[ScreenWidget] | 
 _WIDGET_TOOLS = frozenset({"set_widget_state", "submit_widget"})
 
 
-async def operate(
-    bearer: str,
-    messages: list[OperatorMessage],
-    snapshot: str,
-    tz_name: str | None = None,
-    widgets: list[ScreenWidget] | None = None,
-) -> dict[str, Any]:
-    """The model's next turn: ``{content, tool_calls}``, with only our tools'
-    calls, each with only the arguments its tool declares, and at most
-    MAX_TOOL_CALLS of them: the app sends the turn back in the call's history,
-    where ``OperatorMessage`` takes no more. A widget call goes back only as
-    ``_widget_call`` keeps it."""
-    if not bearer:
-        raise OperatorError(401, "unauthorized", "Sign in to MindsHub.")
+@dataclass
+class OperatorRound:
+    """One round's answer (``{content, tool_calls}``), the model that gave
+    it and how long it took."""
+
+    answer: dict[str, Any]
+    model: str
+    ms: int
+
+
+async def _ask(bearer: str, body: dict[str, Any]) -> dict[str, Any]:
+    """MindsHub's message for *body*, or OperatorError."""
     try:
-        async with _client() as client:
-            response = await asyncio.wait_for(
-                client.post(chat_url(), json=request_body(messages, snapshot, tz_name, widgets), headers={"Authorization": f"Bearer {bearer}"}),
-                _TIMEOUT_S,
-            )
+        response = await asyncio.wait_for(
+            _http_client().post(chat_url(), json=body, headers={"Authorization": f"Bearer {bearer}"}),
+            _TIMEOUT_S,
+        )
     except Exception as exc:
         logger.warning("voice operator unreachable", extra={"event": "voice_operator_unreachable", "error_type": type(exc).__name__})
         raise OperatorError(424, "unreachable", "Couldn't reach MindsHub.") from exc
@@ -559,11 +623,20 @@ async def operate(
         raise OperatorError(424, "bad_answer", "MindsHub answered without a reply.") from exc
     if not isinstance(message, dict):
         raise OperatorError(424, "bad_answer", "MindsHub answered without a reply.")
+    return message
+
+
+def _turn(
+    message: dict[str, Any], offered: frozenset[str], widgets: list[ScreenWidget] | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The model's turn as the app takes it, and the call_contact calls
+    dropped for want of ``confirmed: true``, as the model sent them."""
     tool_calls = message.get("tool_calls")
-    calls = []
+    calls: list[dict[str, Any]] = []
+    unconfirmed: list[dict[str, Any]] = []
     for call in tool_calls if isinstance(tool_calls, list) else []:
         fn = call.get("function") if isinstance(call, dict) else None
-        if not isinstance(fn, dict) or fn.get("name") not in TOOL_NAMES:
+        if not isinstance(fn, dict) or fn.get("name") not in offered:
             continue
         try:
             args = json.loads(fn.get("arguments") or "{}")
@@ -575,7 +648,98 @@ async def operate(
             kept = _widget_call(fn["name"], kept, widgets)
             if kept is None:
                 continue
+        if fn["name"] == "call_contact" and kept.get("confirmed") is not True:
+            unconfirmed.append(call)
+            continue
         calls.append({"id": call.get("id"), "name": fn["name"], "arguments": kept})
         if len(calls) == MAX_TOOL_CALLS:
             break
-    return {"content": message.get("content") or "", "tool_calls": calls}
+    return {"content": message.get("content") or "", "tool_calls": calls}, unconfirmed
+
+
+def _unconfirmed_answered(message: dict[str, Any], unconfirmed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The model's turn of only its unconfirmed call_contact calls, each
+    answered with ``CALL_UNCONFIRMED``, for it to ask the person first."""
+    calls = [
+        {
+            "id": str(call.get("id") or f"call_contact_{i}"),
+            "type": "function",
+            "function": {"name": "call_contact", "arguments": str(call["function"].get("arguments") or "{}")},
+        }
+        for i, call in enumerate(unconfirmed)
+    ]
+    return [
+        {"role": "assistant", "content": message.get("content") or None, "tool_calls": calls},
+        *({"role": "tool", "tool_call_id": c["id"], "content": _tool_result(CALL_UNCONFIRMED)} for c in calls),
+    ]
+
+
+async def run_round(
+    bearer: str,
+    messages: list[OperatorMessage],
+    snapshot: str,
+    tz_name: str | None = None,
+    widgets: list[ScreenWidget] | None = None,
+    *,
+    capabilities: list[str] | None = None,
+) -> OperatorRound:
+    """One operator round, by ``voice_operator_model``.
+
+    A turn whose only calls are call_contact calls without ``confirmed:
+    true`` goes back to the model once, each answered with
+    ``CALL_UNCONFIRMED``, so it asks the person in words; beside other calls
+    such a call is dropped. Logs one ``voice_operator_round`` line, and puts
+    the model and time on an OperatorError it raises."""
+    if not bearer:
+        raise OperatorError(401, "unauthorized", "Sign in to MindsHub.")
+    started = time.monotonic()
+    model = get_app_settings().voice_operator_model
+    offered = _names(offered_tools(capabilities))
+
+    def finish(status: str, answer: dict[str, Any] | None = None) -> OperatorRound:
+        done = OperatorRound(answer=answer or {}, model=model, ms=_ms(started))
+        logger.info(
+            "voice operator round: %s in %d ms", done.model, done.ms,
+            extra={
+                "event": "voice_operator_round", "model": done.model, "ms": done.ms,
+                "status": status, "tool_calls": [c["name"] for c in done.answer.get("tool_calls", [])],
+            },
+        )
+        return done
+
+    try:
+        body = request_body(messages, snapshot, tz_name, widgets, capabilities=capabilities)
+        message = await _ask(bearer, body)
+        answer, unconfirmed = _turn(message, offered, widgets)
+        if unconfirmed and not answer["tool_calls"]:
+            body = {**body, "messages": [*body["messages"], *_unconfirmed_answered(message, unconfirmed)]}
+            answer, _ = _turn(await _ask(bearer, body), offered, widgets)
+    except OperatorError as exc:
+        done = finish(exc.code)
+        exc.model, exc.ms = done.model, done.ms
+        raise
+    return finish("ok", answer)
+
+
+def _ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
+async def operate(
+    bearer: str,
+    messages: list[OperatorMessage],
+    snapshot: str,
+    tz_name: str | None = None,
+    widgets: list[ScreenWidget] | None = None,
+    *,
+    capabilities: list[str] | None = None,
+) -> dict[str, Any]:
+    """The next turn: ``{content, tool_calls}``, with only the offered
+    tools' calls, each with only the arguments its tool declares, and at most
+    MAX_TOOL_CALLS of them: the app sends the turn back in the call's history,
+    where ``OperatorMessage`` takes no more. A widget call goes back only as
+    ``_widget_call`` keeps it, a call_contact only with ``confirmed: true``.
+    ``run_round``'s answer alone."""
+    return (await run_round(
+        bearer, messages, snapshot, tz_name, widgets, capabilities=capabilities,
+    )).answer
