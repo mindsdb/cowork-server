@@ -477,20 +477,6 @@ class DeveloperIntegrationService:
             url=url,
         ).status(include_details=github_origin is None)
 
-    def project_pull_request(
-        self, *, project: CodeProject, origin: str, repo: str, number: int, connection_name: str,
-    ) -> GitHubPullRequests:
-        """A client of one PR in one of the Project's repositories, on the Project's exact GitHub connection, which
-        follows no redirect."""
-        _, fields = self._connection(project, "github", connection_name, exact=True)
-        self._check_github_origin(fields=fields, origin=origin)
-        api, token, host = self._github_credentials(fields)
-        owner, repository = self._github_repository(f"{origin}/{repo}", host)
-        return GitHubPullRequests(
-            partial(self._request, allow_redirects=False), api=api, token=token, host=host, owner=owner,
-            repository=repository, number=str(number), url=f"{origin}/{owner}/{repository}/pull/{number}",
-        )
-
     def github_login(self, project: CodeProject, connection_name: str, *, github_origin: str) -> str:
         """The login of the account a Project's GitHub connection signs in as."""
         _, fields = self._connection(project, "github", connection_name, exact=True)

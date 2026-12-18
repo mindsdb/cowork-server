@@ -12,7 +12,6 @@ from cowork.coding.project_models import (
     PullRequestCheck,
     PullRequestFeedback,
     PullRequestStatus,
-    UnresolvedReviewThread,
 )
 from cowork.coding.workspace import WorkspaceError
 
@@ -155,11 +154,6 @@ class GitHubPullRequests:
         return self.status()
 
     def resolve_thread(self, thread_id: str) -> PullRequestStatus:
-        self.resolve(thread_id)
-        return self.status()
-
-    def resolve(self, thread_id: str) -> None:
-        """Resolve one review thread, or raise ``WorkspaceError`` when GitHub didn't."""
         payload = self._graphql(
             "mutation CodeResolve($thread: ID!) { "
             "resolveReviewThread(input: {threadId: $thread}) { thread { id isResolved } } }",
@@ -168,34 +162,7 @@ class GitHubPullRequests:
         resolved = ((payload.get("data") or {}).get("resolveReviewThread") or {}).get("thread") or {}
         if not resolved.get("isResolved"):
             raise WorkspaceError("GitHub did not resolve this review thread")
-
-    def unresolved_threads(self) -> list[UnresolvedReviewThread]:
-        """Every open review thread on the PR, each with its comments, read whole or not at all."""
-        return read_unresolved_threads(
-            graphql=self._graphql, owner=self._owner, repository=self._repository, number=int(self._number),
-        )
-
-    def request_reviewers(self, *, reviewers: list[str], team_reviewers: list[str]) -> None:
-        """Ask the named people and teams to review the PR. GitHub notifies each of them."""
-        self._request(
-            "POST", f"{self._pull_url}/requested_reviewers", headers=self._headers,
-            json={"reviewers": reviewers, "team_reviewers": team_reviewers},
-        )
-
-    def reply(self, *, comment_id: int, body: str) -> str:
-        """Reply in the thread that ``comment_id`` opened, and return the reply's page."""
-        payload = self._request(
-            "POST", f"{self._pull_url}/comments/{comment_id}/replies", headers=self._headers, json={"body": body},
-        ).json()
-        url = payload.get("html_url") if isinstance(payload, dict) else None
-        if not isinstance(url, str) or not url:
-            raise WorkspaceError("GitHub did not return the reply")
-        return url
-
-    @property
-    def url(self) -> str:
-        """The PR's page on GitHub."""
-        return self._url
+        return self.status()
 
     @property
     def _repo_url(self) -> str:
