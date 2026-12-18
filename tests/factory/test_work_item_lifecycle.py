@@ -1,6 +1,7 @@
 """The window's single and grouped transitions, with real asks, agent rows and PR observations."""
 
-from datetime import timedelta
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -13,14 +14,16 @@ from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
 from cowork.factory.launches import hosted_skill_runtime
 from cowork.factory.lifecycle_contracts import Confirmation
+from cowork.factory.lifecycle_wake import cleanup_wake
 from cowork.factory.linear_contracts import LinearTicketCard
-from cowork.factory.models import FactoryWorkItemRow
+from cowork.factory.models import FactoryBranchWorktree, FactoryWorkItemRow
 from cowork.factory.pr_records import apply_pr_observations
 from cowork.factory.records import read_session_record
 from cowork.factory.work_item_cleanup import CleanupInventory, CleanupResult, CleanupTarget
+from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item
-from cowork.factory.write_path import dispose_engines, write_transaction
+from cowork.factory.write_path import dispose_engines, read_transaction, write_transaction
 from tests._launch_handoff import PROOF
 from tests.factory import test_tray_reopen as tray
 from tests.factory.test_ask_broker import Hold
@@ -29,6 +32,8 @@ from tests.factory.test_session_end import (
     DRAFT_PR, Store, ask_row, claude_code_asks, codex_tab_question, launch, open_ask,
 )
 from tests.factory.test_stop_commands import HEADERS as PROCESS_HEADERS, agent, desktop
+from tests.factory.test_work_item_branch import git
+from tests.factory.test_work_item_cleanup import close as close_with_checks, make_folder, make_item  # noqa: F401
 from tests.factory.test_work_item_patch import work_item_api
 
 
@@ -41,6 +46,27 @@ PROVED = {app_secret.WINDOW_PROOF_HEADER: PROOF}
 def running(db_uri, item_id):
     with write_transaction(db_uri=db_uri) as db:
         db.get(FactoryWorkItemRow, item_id).state = "in_progress"
+
+
+def sweep_after_the_toast(db_uri, *, owner="owner"):
+    """The background removal's pass (``follow_pending_cleanup``) once every close's Undo toast is over, run for the
+    store's signed-in ``owner`` as the worker runs. It answers as ``_pending`` does: when the next toast ends, or
+    None."""
+    with pytest.MonkeyPatch.context() as signed_in:
+        signed_in.setenv(FACTORY_OWNER_USER_ID_VAR, owner)
+        return lifecycle._pending(db_uri, at=datetime.now(UTC) + CLOSE_UNDO_GRACE)
+
+
+def consent(db_uri, item_id):
+    with read_transaction(db_uri=db_uri) as db:
+        return db.get(FactoryWorkItemRow, item_id).cleanup_consent
+
+
+def toast_ends(db_uri, item_id):
+    """When the Undo toast of the item's latest close ends: its receipt's ``closed_at`` plus the grace."""
+    with read_transaction(db_uri=db_uri) as db:
+        closed_at = db.get(FactoryWorkItemRow, item_id).lifecycle_receipt["closed_at"]
+    return datetime.fromisoformat(closed_at) + CLOSE_UNDO_GRACE
 
 
 def test_clean_close_and_group_undo(work_item_api, factory_home):
@@ -146,6 +172,8 @@ def test_group_confirmation_withdraws_held_asks_and_keeps_rules(work_item_api, f
     assert member_pin.is_dir()
     confirm["confirmation_token"] = again["confirmation_token"]
     assert client.post(f"{ROOT}/bulk", headers=PROVED, json=confirm).json()["closed"]
+    assert member_pin.is_dir()
+    sweep_after_the_toast(db_uri)
     assert not member_pin.exists() and unrelated_pin.is_dir()
     assert ask_row(store, rule).state == "open"
     for key in (permission, rerun, next_agent, later):
@@ -258,7 +286,9 @@ def test_dirty_fingerprint_and_deferred_cleanup_require_fresh_consent(work_item_
     again = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": check["confirmation_token"]}).json()
     assert again["needs_confirm"] and not seen
     committed = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": again["confirmation_token"]}).json()
-    assert committed["closed"] and committed["results"][0]["pending_close"] == "cleanup"
+    assert committed["closed"] and committed["results"][0]["pending_close"] is None and not seen
+    sweep_after_the_toast(factory_home.db_uri)
+    assert get_work_item(db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id).pending_close == "cleanup"
     assert snapshot.is_dir()
     assert seen == [target.fingerprint]
     changed = client.post(url, headers=PROVED).json()
@@ -266,6 +296,7 @@ def test_dirty_fingerprint_and_deferred_cleanup_require_fresh_consent(work_item_
     monkeypatch.setattr(lifecycle, "apply_item", lambda **_: CleanupResult(status="complete", remaining=CleanupInventory()))
     final = client.post(url, headers=PROVED, json={"confirm": True, "confirmation_token": changed["confirmation_token"]})
     assert final.json()["results"][0]["pending_close"] is None
+    sweep_after_the_toast(factory_home.db_uri)
     assert not snapshot.exists()
 
 
@@ -323,8 +354,10 @@ def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_i
     check = client.post(f"{ROOT}/bulk", headers=PROVED, json=selected).json()
     committed = client.post(f"{ROOT}/bulk", headers=PROVED,
                             json={**selected, "confirm": True, "confirmation_token": check["confirmation_token"]}).json()
-    assert committed["dropped"] and committed["results"][1]["pending_close"] == "cleanup"
+    assert committed["dropped"] and committed["results"][1]["pending_close"] is None
     assert [agent["session_id"] for agent in committed["running_agents"]] == [who]
+    sweep_after_the_toast(db_uri)
+    assert get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=other.id).pending_close == "cleanup"
     inspected.clear()
     target.fingerprint = "B"
     recheck = client.post(f"{ROOT}/bulk", headers=PROVED, json=selected).json()
@@ -342,6 +375,8 @@ def test_bulk_cleanup_retry_skips_settled_siblings_and_keeps_grouped_undo(work_i
     assert response["results"] == settled["results"] and response["undo_token"] == settled["undo_token"]
     assert response["dropped"] and not response["running_agents"] and not inspected
     assert events_after(db_uri=db_uri, after=latest) == []
+    sweep_after_the_toast(db_uri)
+    assert consent(db_uri, other.id) is None
     undo = client.post(f"{ROOT}/bulk/undo", headers=PROVED, json={"undo_token": committed["undo_token"]}).json()
     assert {i["id"]: i["state"] for i in undo["results"]} == {draft.id: "draft", other.id: "in_progress"}
 
@@ -431,18 +466,19 @@ def test_recovery_only_opens_the_signed_in_owners_current_local_store(work_item_
     uri = factory_home.db_uri
     with write_transaction(db_uri=uri) as db:
         db.get(FactoryWorkItemRow, item.id).merge_check_due = True
-    lifecycle._pending(uri)
+    now = datetime.now(UTC)
+    lifecycle._pending(uri, at=now)
     assert ready == [item.id]
     ready.clear()
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "other-account")
-    lifecycle._pending(uri)
+    lifecycle._pending(uri, at=now)
     assert not ready
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
     # A stale store URI must be refused before a read could create or open its database.
     monkeypatch.setattr(lifecycle, "read_transaction", lambda **_: pytest.fail("opened an inactive store"))
-    lifecycle._pending("sqlite:///:memory:")
+    lifecycle._pending("sqlite:///:memory:", at=now)
     monkeypatch.setattr(lifecycle, "tenant_scope_required", lambda: True)
-    lifecycle._pending(uri)
+    lifecycle._pending(uri, at=now)
 
 
 def test_stop_header_cannot_reserve_an_interrupt_for_a_replacement_launch(desktop, factory_home):
@@ -665,6 +701,214 @@ def test_two_disjoint_selections_cannot_share_an_operation_during_inspection(wor
             proceed.set()
         assert original.result().dropped
     assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=second.id).state == "draft"
+
+
+# The background removal
+
+
+FOLDER = CleanupTarget(resource_id="repo", repo="org/code", branch="fix", worktree_id="wt_1", fingerprint="A")
+
+
+def _removals(monkeypatch):
+    """Inspect one clean folder at each close, and record each item whose folders the removal takes."""
+    monkeypatch.setattr(lifecycle, "inspect_item", lambda **_: CleanupInventory(targets=[FOLDER]))
+    removed = []
+
+    def apply(*, work_item_id, **_):
+        removed.append(work_item_id)
+        return CleanupResult(status="complete", remaining=CleanupInventory())
+    monkeypatch.setattr(lifecycle, "apply_item", apply)
+    return removed
+
+
+def test_a_close_answers_once_its_state_is_saved_and_leaves_its_folders(work_item_api, factory_home, monkeypatch):
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    running(uri, item.id)
+    monkeypatch.setattr(lifecycle, "inspect_item", lambda **_: CleanupInventory(targets=[FOLDER]))
+    monkeypatch.setattr(lifecycle, "apply_item", lambda **_: pytest.fail("the close removed a folder before it answered"))
+    woken = []
+
+    def wake():
+        woken.append((get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id).state, consent(uri, item.id)))
+    monkeypatch.setattr(cleanup_wake(uri), "publish", wake)
+    closed = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()
+    assert closed["closed"] and closed["undo_token"] and not closed["needs_confirm"]
+    assert [(row["state"], row["pending_close"]) for row in closed["results"]] == [("done", None)]
+    granted = CleanupInventory(targets=[FOLDER]).model_dump(mode="json")
+    assert consent(uri, item.id) == granted
+    # The close wakes the background removal once, after its commit.
+    assert woken == [("done", granted)]
+
+
+def test_the_background_pass_takes_each_closes_folders_once_its_undo_toast_is_over(
+    work_item_api, factory_home, monkeypatch,
+):
+    client, first = work_item_api
+    uri = factory_home.db_uri
+    second = create_work_item(db_uri=uri, owner_user_id="owner", project_id=first.project_id,
+                              item=WorkItemCreate(title="Dropped a moment later"))
+    for key in (first.id, second.id):
+        running(uri, key)
+    removed = _removals(monkeypatch)
+    assert client.post(f"{ROOT}/{first.id}/done", headers=PROVED).json()["closed"]
+    assert client.post(f"{ROOT}/{second.id}/drop", headers=PROVED).json()["dropped"]
+    ends = {key: toast_ends(uri, key) for key in (first.id, second.id)}
+    assert ends[first.id] < ends[second.id]
+    # Inside both toasts nothing goes, and the pass answers when the first toast ends.
+    assert lifecycle._pending(uri, at=ends[first.id] - timedelta(seconds=1)) == ends[first.id]
+    assert removed == [] and consent(uri, first.id) and consent(uri, second.id)
+    # Once the first toast ends, only its item's folders go, and the pass answers when the second toast ends.
+    assert lifecycle._pending(uri, at=ends[first.id]) == ends[second.id]
+    assert removed == [first.id] and consent(uri, first.id) is None and consent(uri, second.id)
+    assert lifecycle._pending(uri, at=ends[second.id]) is None
+    assert removed == [first.id, second.id] and consent(uri, second.id) is None
+
+
+@pytest.mark.parametrize("undo", [True, False])
+def test_an_undo_inside_the_toast_finds_every_folder_on_disk(make_item, monkeypatch, undo):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    args, repos = make_item("api", "web")
+    uri, item_id = args["db_uri"], args["work_item_id"]
+    folders = [make_folder(args, repo)[1] for repo in repos.values()]
+    review, confirmed = close_with_checks(args)
+    closed = confirmed or review
+    assert closed.closed and closed.undo_token
+    # A pass inside the toast, such as the one the close wakes, leaves every folder.
+    ends = toast_ends(uri, item_id)
+    assert lifecycle._pending(uri, at=ends - timedelta(seconds=1)) == ends
+    assert all(folder.is_dir() for folder in folders)
+    if undo:
+        undone = lifecycle.undo_group(db_uri=uri, owner="owner", undo_token=closed.undo_token)
+        assert [row.state for row in undone.results] == ["in_progress"] and consent(uri, item_id) is None
+    assert sweep_after_the_toast(uri) is None
+    branches = [git(repo.checkout, "branch", "--list", "factory-test") for repo in repos.values()]
+    if undo:
+        assert all(folder.is_dir() for folder in folders) and all(branches)
+    else:
+        assert not any(folder.exists() for folder in folders) and not any(branches)
+        assert consent(uri, item_id) is None
+
+
+def test_a_held_folder_waits_for_its_holders_release_after_the_toast(make_item, monkeypatch):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "owner")
+    args, repos = make_item("api")
+    uri, item_id = args["db_uri"], args["work_item_id"]
+    row_id, folder = make_folder(args, repos["api"], holder="build")
+    review, confirmed = close_with_checks(args)
+    assert (confirmed or review).closed
+    sweep_after_the_toast(uri)
+    assert folder.is_dir() and consent(uri, item_id) is not None
+    with write_transaction(db_uri=uri) as db:
+        db.get(FactoryBranchWorktree, row_id).holder_session_id = None
+    sweep_after_the_toast(uri)
+    assert not folder.exists() and consent(uri, item_id) is None
+
+
+@pytest.mark.parametrize("case", ["merge_check", "cleanup_retry", "no_closed_at"])
+def test_a_cleanup_that_gave_no_undo_is_due_at_once(work_item_api, factory_home, monkeypatch, case):
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    url = f"{ROOT}/{item.id}/done"
+    running(uri, item.id)
+    removed = _removals(monkeypatch)
+    if case == "merge_check":
+        with write_transaction(db_uri=uri) as db:
+            db.get(FactoryWorkItemRow, item.id).merge_check_due = True
+        lifecycle.check_merged_item(db_uri=uri, owner="owner", work_item_id=item.id)
+        assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id).state == "done"
+        # The moment of the close, when a toast would show.
+        at = toast_ends(uri, item.id) - CLOSE_UNDO_GRACE
+    elif case == "cleanup_retry":
+        assert client.post(url, headers=PROVED).json()["closed"]
+        with monkeypatch.context() as changed:
+            changed.setattr(lifecycle, "apply_item",
+                            lambda *, confirmed, **_: CleanupResult(status="changed", remaining=confirmed))
+            sweep_after_the_toast(uri)
+        assert get_work_item(db_uri=uri, owner_user_id="owner", work_item_id=item.id).pending_close == "cleanup"
+        check = client.post(url, headers=PROVED).json()
+        assert check["needs_confirm"]
+        confirmed = {"confirm": True, "confirmation_token": check["confirmation_token"]}
+        assert client.post(url, headers=PROVED, json=confirmed).json()["kind"] == "cleanup"
+        # Still inside the original close's toast.
+        at = toast_ends(uri, item.id) - timedelta(seconds=1)
+    else:
+        # A consent stored before closes recorded when they closed.
+        with write_transaction(db_uri=uri) as db:
+            row = db.get(FactoryWorkItemRow, item.id)
+            row.state, row.undo_token, row.lifecycle_receipt = "done", "older-group", {"selection": "older"}
+            row.cleanup_consent = CleanupInventory(targets=[FOLDER]).model_dump(mode="json")
+        at = datetime.now(UTC)
+    assert removed == []
+    assert lifecycle._pending(uri, at=at) is None
+    assert removed == [item.id] and consent(uri, item.id) is None
+
+
+def test_a_close_that_lands_while_the_pass_waits_for_the_lock_keeps_its_folders_through_its_own_toast(
+    work_item_api, factory_home, monkeypatch,
+):
+    client, item = work_item_api
+    uri = factory_home.db_uri
+    running(uri, item.id)
+    removed = _removals(monkeypatch)
+    first = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()
+    first_ends = toast_ends(uri, item.id)
+    lock = lifecycle.work_item_lock
+    raced = []
+
+    @contextmanager
+    def undo_and_close_again_first(key):
+        if not raced:
+            raced.append(key)
+            lifecycle.undo_group(db_uri=uri, owner="owner", undo_token=first["undo_token"])
+            assert lifecycle.transition(db_uri=uri, owner="owner", ids=[key], action="done", choice=Confirmation()).closed
+        with lock(key):
+            yield
+
+    monkeypatch.setattr(lifecycle, "work_item_lock", undo_and_close_again_first)
+    # The pass read the first close's grant as due. Under the lock it finds the new close's toast still showing.
+    lifecycle._pending(uri, at=first_ends)
+    assert raced == [item.id] and removed == [] and consent(uri, item.id)
+    assert toast_ends(uri, item.id) > first_ends
+    sweep_after_the_toast(uri)
+    assert removed == [item.id]
+
+
+async def test_the_worker_waits_only_until_the_next_undo_toast_ends(monkeypatch):
+    now = datetime.now(UTC)
+    answers = [now + timedelta(seconds=5), now - timedelta(seconds=1), now + timedelta(hours=1), None]
+    sweeps, timeouts = [], []
+
+    class Finished(Exception):
+        pass
+
+    class Wake:
+        def clear(self):
+            pass
+
+        async def wait(self, *, timeout):
+            timeouts.append(timeout)
+            if len(timeouts) == len(answers):
+                raise Finished
+            return False
+
+    class Notifier:
+        @asynccontextmanager
+        async def subscribe(self):
+            yield Wake()
+
+    def sweep(db_uri, *, at):
+        sweeps.append(at)
+        return answers[len(sweeps) - 1]
+
+    monkeypatch.setattr(lifecycle, "_pending", sweep)
+    monkeypatch.setattr(lifecycle, "cleanup_wake", lambda db_uri: Notifier())
+    with pytest.raises(Finished):
+        await lifecycle.follow_pending_cleanup(db_uri="sqlite:///unused.db")
+    assert len(sweeps) == len(answers)
+    # A toast that ends later, one that ended during the sweep, one past the long timeout, and none.
+    assert 4 < timeouts[0] <= 5
+    assert timeouts[1:] == [0.0, 600.0, 600.0]
 
 
 # To-dos
