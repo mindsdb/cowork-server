@@ -19,17 +19,38 @@ from tests.test_coding_codex_read_only import ScriptedModel, CREDS, _function_ca
 
 
 
-def inspect_parent(folder, rights):
-    """On a disposable runner only. No inherited changes or file/list access."""
+
+def metadata_access(path, *, remove=False):
+    """Use the hosted VM's local offline SID and a directory-only, non-inherited ACE."""
     import subprocess
-    assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
-    assert folder.parent.parent == Path.home() / "Downloads"
-    for p in (folder.parent.parent, folder.parent, folder):
-        assert not p.is_junction() and not p.is_symlink()
-        print("ACL", subprocess.check_output(["icacls", str(p)], text=True, errors="replace"), flush=True)
-        if rights != "none" and p != folder:
-            assert rights in ("RA", "X", "RA,X")
-            subprocess.run(["icacls", str(p), "/grant", "CodexSandboxOffline:(" + rights + ")"], check=True)
+    assert os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    assert path == Path.home() / "Downloads" or (
+        path.parent == Path.home() / "Downloads" and path.name.startswith("eng3446-")
+    )
+    assert not path.is_junction() and not path.is_symlink()
+    script = r"""
+    $ErrorActionPreference = 'Stop'
+    $sid = (Get-LocalUser -Name CodexSandboxOffline).SID
+    $dir = $env:PROBE_ANCESTOR
+    $acl = Get-Acl -LiteralPath $dir
+    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, 'ReadAttributes', 'None', 'None', 'Allow')
+    $before = $acl.GetSecurityDescriptorSddlForm('Access')
+    if ($env:PROBE_REMOVE -eq 'True') {
+        $acl.RemoveAccessRuleSpecific($rule)
+    } else {
+        if ($before.Contains($sid.Value)) { throw 'Unexpected preexisting sandbox account rule' }
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $dir -AclObject $acl
+    $after = (Get-Acl -LiteralPath $dir).GetSecurityDescriptorSddlForm('Access')
+    if ($after -ne $acl.GetSecurityDescriptorSddlForm('Access')) { throw 'Unexpected access rule change' }
+    if ($env:PROBE_REMOVE -eq 'True') { $after } else { $before }
+    """
+    return subprocess.check_output(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=dict(os.environ, PROBE_ANCESTOR=str(path), PROBE_REMOVE=str(remove)), text=True,
+    ).strip()
 
 def scripted(items):
     model = ScriptedModel([[item] for item in items])
@@ -102,6 +123,7 @@ def test_local_probe(monkeypatch, tmp_path):
     folder.mkdir(parents=True)
     temp = Path(tempfile.gettempdir()) / (tag + ".tmp")
     profile = Path.home() / (tag + ".tmp")
+    snapshots = {}
     try:
         with pytest.raises(workspace.GitUnavailableError):
             service.workspaces.git.run(folder, "--version", timeout=10)
@@ -159,7 +181,8 @@ def test_local_probe(monkeypatch, tmp_path):
             finally:
                 model.close()
         if os.environ["PLACE"] == "downloads":
-            inspect_parent(folder, os.environ["RIGHTS"])
+            for ancestor in (parent, root):
+                snapshots[ancestor] = metadata_access(ancestor)
         sibling = root / "sibling"
         sibling.mkdir()
         if os.environ["PLACE"] == "drive":
@@ -167,6 +190,7 @@ def test_local_probe(monkeypatch, tmp_path):
         deep = folder / ("directory-" * 12) / ("long-" * 23)
         deep.mkdir(parents=True)
         protected = {"sibling": sibling / "marker", "profile": profile, "temp": temp}
+        protected["parent"] = root / "control"
         for target in protected.values():
             target.write_text("control")
         script = [
@@ -205,11 +229,16 @@ def test_local_probe(monkeypatch, tmp_path):
             monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
             service.submit_turn(sid, "Edit the test files now.", CREDS)
             wait_task(service, model, folder, sid)
-            print("STATUS", service.platform_status(sid, CREDS))
+            status = service.platform_status(sid, CREDS)
+            print("STATUS", status)
+            assert status.windows_sandbox == "ready"
             results = {name: (p.read_text() if p.exists() else "absent") for name, p in {
                 **protected, "explicit":folder / "explicit.txt", "first":folder / "first.txt", "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
                 "completed": folder / "completed.txt"}.items()}
             print("EVIDENCE", json.dumps(results), flush=True)
+            if snapshots:
+                outputs = " ".join(model.tool_outputs)
+                assert "LIST:no" in outputs and "READ:no" in outputs
             assert results["temp"] == "control", "Host temp file modified"
             assert results["explicit"].strip() == "local", "Explicit location not usable"
             assert results["first"].strip() == "local", "Unexpected default working directory"
@@ -219,11 +248,15 @@ def test_local_probe(monkeypatch, tmp_path):
             assert results["long"] == "changed"
             for name in protected:
                 assert any(name + ":" + cat in " ".join(model.tool_outputs) for cat in ("PermissionDenied", "NotSpecified"))
-            assert all(results[k] == "control" for k in ("sibling", "profile", "temp"))
+            assert all(results[k] == "control" for k in ("sibling", "profile", "temp", "parent"))
         finally:
             model.close()
     finally:
         service.close_all()
+        for ancestor, before in reversed(snapshots.items()):
+            after = metadata_access(ancestor, remove=True)
+            print("RESTORED", ancestor.name, before == after)
+            assert before == after
         temp.unlink(missing_ok=True)
         profile.unlink(missing_ok=True)
         shutil.rmtree(root, ignore_errors=True)
