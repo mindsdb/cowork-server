@@ -8,13 +8,13 @@ import pytest
 from cowork.factory import ask_routes
 from cowork.factory.ask_records import Handoff, NextStagePick, SignOffThen
 from cowork.factory.snapshot import read_factory_state
+from tests.factory import test_factory_mcp as mcp
 from tests.factory.both_ways_sign_off import SignOffCell, open_sign_off, plant_agent
 from tests.factory.draft_pr_tool import offer_draft_pr
 from tests.factory.test_handoff_answers import _answer
 from tests.factory.test_handoffs import asks, running
 from tests.factory.test_linear_handoff import answer, linear_project  # noqa: F401 - linear_project is a fixture
 from tests.factory.test_start_box import api  # noqa: F401 - api is a fixture
-from tests.factory import test_factory_mcp as mcp
 
 caller = mcp.caller
 
@@ -113,7 +113,7 @@ async def test_a_pr_reviews_sign_off_names_no_send_back_and_the_route_refuses_on
 async def test_a_plan_that_owes_its_linear_ticket_names_the_ticket_and_its_sign_off_opens_no_build(
     caller, api, factory_work_item_project, linear_project,  # noqa: F811
 ):
-    item, scope, _, token, client = running(caller, factory_work_item_project, harness="claude_code")
+    _, scope, _, token, client = running(caller, factory_work_item_project, harness="claude_code")
     async with api as web:
         await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Repair the sync worker.")
         sign_off, = asks(scope)
