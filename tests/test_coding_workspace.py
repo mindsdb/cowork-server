@@ -1086,16 +1086,21 @@ def test_windows_finds_git_installed_after_the_server_started(
     for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv(env_key, str(tmp_path))
+    monkeypatch.setenv("PATH", "/stale")
     assert workspace_module._git_executable() == "git"
+    assert os.environ["PATH"] == "/stale"
 
     executable = tmp_path / relative
     executable.parent.mkdir(parents=True)
     executable.touch()
 
-    assert workspace_module._git_executable() == str(executable)
-    # An existing PATH installation continues to take precedence.
-    monkeypatch.setattr(shutil, "which", lambda _name: "/existing/git")
+    # Plain "git" calls and later child processes find it through PATH.
     assert workspace_module._git_executable() == "git"
+    assert os.environ["PATH"] == os.pathsep.join([str(executable.parent), "/stale"])
+    # Once Git is on PATH, nothing is added again.
+    monkeypatch.setattr(shutil, "which", lambda _name: str(executable))
+    assert workspace_module._git_executable() == "git"
+    assert os.environ["PATH"] == os.pathsep.join([str(executable.parent), "/stale"])
 
 
 def test_git_installation_fallback_is_windows_only_and_ignores_relative_locations(
@@ -1108,6 +1113,7 @@ def test_git_installation_fallback_is_windows_only_and_ignores_relative_location
     executable.parent.mkdir(parents=True)
     executable.touch()
     monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.setenv("PATH", "/stale")
     monkeypatch.setattr(workspace_module, "sys", SimpleNamespace(platform="darwin"))
     assert workspace_module._git_executable() == "git"
     monkeypatch.setattr(workspace_module, "sys", SimpleNamespace(platform="win32"))
@@ -1116,3 +1122,4 @@ def test_git_installation_fallback_is_windows_only_and_ignores_relative_location
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     monkeypatch.chdir(tmp_path)
     assert workspace_module._git_executable() == "git"
+    assert os.environ["PATH"] == "/stale"

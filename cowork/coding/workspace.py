@@ -245,18 +245,20 @@ def _git_executable() -> str:
     if sys.platform != "win32" or shutil.which("git"):
         return "git"
     # A new installer updates the registry PATH, not the running app's copy.
-    # Recheck standard Git for Windows locations on every call so recovery
-    # also works when Git was installed after this server started.
+    # Recheck standard Git for Windows locations while Git is missing, and put
+    # the one found on this process's PATH: that also reaches sandboxed steps
+    # that run a plain "git", and every process started afterwards.
     locations = [
-        (os.environ.get("ProgramFiles"), Path("Git/cmd/git.exe")),
-        (os.environ.get("ProgramFiles(x86)"), Path("Git/cmd/git.exe")),
-        (os.environ.get("LOCALAPPDATA"), Path("Programs/Git/cmd/git.exe")),
+        (os.environ.get("ProgramFiles"), Path("Git/cmd")),
+        (os.environ.get("ProgramFiles(x86)"), Path("Git/cmd")),
+        (os.environ.get("LOCALAPPDATA"), Path("Programs/Git/cmd")),
     ]
     for parent, relative in locations:
         if parent:
-            candidate = Path(parent) / relative
-            if candidate.is_absolute() and candidate.is_file():
-                return str(candidate)
+            folder = Path(parent) / relative
+            if folder.is_absolute() and (folder / "git.exe").is_file():
+                os.environ["PATH"] = os.pathsep.join(filter(None, [str(folder), os.environ.get("PATH")]))
+                break
     return "git"
 
 
