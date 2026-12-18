@@ -262,3 +262,30 @@ def test_a_frame_answer_can_have_its_own_bar():
     low, high = metrics.wilson(51, 56)
     assert round(low, 3) == 0.807 and round(high, 3) == 0.961
     assert metrics.wilson(0, 0) is None
+
+
+def test_the_route_set_loads_with_both_capability_sets():
+    cases = datasets.load_routes()
+    assert len(cases) >= 70
+    assert {c.capabilities for c in cases} == {"web", "desktop"}
+    assert not any(c.tool in ("operate_computer", "open_app", "call_contact") for c in cases if c.capabilities == "web")
+    assert {"ask_anton", "queue_for_anton", "operate_computer", "hang_up", "none"} <= {c.tool for c in cases}
+
+
+async def test_a_route_case_is_asked_as_voice_operate_asks_it(monkeypatch):
+    web = next(c for c in datasets.load_routes() if c.capabilities == "web" and c.recent == [])
+    seen = []
+
+    async def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"model": "d1.3", "answers": {
+            "__tool": {"type": "choice", "choice": "hang_up", "probabilities": {"hang_up": 0.99}}}})
+
+    monkeypatch.setattr(jev_route, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    done = await run.run_set("route", [web], target=jev_route.JevTarget(url="https://x", api_key="k"), model="d1.3",
+                             timeout=1.0, concurrency=1, repeat=1)
+    [asked] = seen
+    criteria = asked["questions"]["__tool"]["criteria"]
+    assert "operate_computer" not in criteria and "ask_anton" in criteria
+    assert asked["state"]["the person's request"] == web.utterance
+    assert done["outcomes"][0]["acted"] is True

@@ -44,7 +44,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from cowork.handlers import jev_route
-from cowork.services import tool_router, voice_tools
+from cowork.services import tool_router, voice_operator, voice_tools
 from evals.voice_agent import datasets, metrics
 
 SWEEP = (0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 0.97)
@@ -53,7 +53,8 @@ LIQUID_URL = "https://api.liquid.ai/decisions/v1/systemone"
 #: (a step's episode).
 HELD_OUT = 0.3
 #: The accuracy at threshold each set aims for (ARCHITECTURE.md, Eval).
-TARGET_ACCURACY = {"intent": 0.95, "steps": 0.90}
+#: Route: no wrong pick on dev, since a pick acts without the LLM.
+TARGET_ACCURACY = {"intent": 0.95, "steps": 0.90, "route": 1.0}
 RESULTS = Path(__file__).parent / "RESULTS.md"
 
 
@@ -95,6 +96,15 @@ def held_out(case_id: str) -> bool:
 async def ask(case, *, target, model, timeout, images: list[str] | None = None) -> tool_router.RouterResult:
     """One case, asked as POST /decide asks its purpose (with *images*, as a
     frame re-ask sends them)."""
+    if case.purpose == voice_tools.VOICE_ROUTE:
+        # As /voice/operate asks it: the operator's own tools, no LLM fill
+        # (the pick and its p are graded; free text isn't).
+        result = await voice_operator.decide(
+            tool_router.Access(target=target, model=model),
+            [voice_operator.OperatorMessage(**m) for m in case.messages()], case.screen,
+            capabilities=list(datasets.CAPABILITY_SETS[case.capabilities]), task_state=case.task,
+        )
+        return result or tool_router.RouterResult(tool_calls=[], model=model, ms=0, fast_path=True, error="not_asked")
     state = case.state()
     return await tool_router.route(
         target=target, model=model, tools=voice_tools.tools_for(case.purpose, state),
@@ -173,6 +183,7 @@ async def _one(case, *, target, model, timeout, semaphore, frames: Path | None =
         labelled=getattr(case, "labelled", None), usage=usage, app=getattr(case, "app", ""),
         framed=framed, frame_missing=missing, frame_ms=frame_ms, frame_tokens=frame_tokens,
         first_correct=first_correct, first_p=first_p,
+        acted=bool(result.tool_calls) if case.purpose == voice_tools.VOICE_ROUTE else None,
     )
 
 
@@ -199,9 +210,9 @@ async def run_set(name, cases, *, target, model, timeout, concurrency, repeat, f
         "held_out_at_dev_threshold": metrics.summarize(test, threshold=tuned, steps=steps) if tuned is not None else None,
         "sweep": metrics.sweep(outcomes, SWEEP),
         "per_class": metrics.per_class(outcomes, threshold=threshold),
-        "per_app": metrics.per_class(outcomes, "app", threshold=threshold) if steps else None,
+        "per_app": metrics.per_class(outcomes, "app", threshold=threshold) if steps or name == "route" else None,
         "dev_per_class": metrics.per_class(dev, threshold=threshold),
-        "dev_per_app": metrics.per_class(dev, "app", threshold=threshold) if steps else None,
+        "dev_per_app": metrics.per_class(dev, "app", threshold=threshold) if steps or name == "route" else None,
         "confusion": metrics.confusion(outcomes),
         "dev_confusion": metrics.confusion(dev),
         "outcomes": [asdict(o) for o in outcomes],
@@ -264,7 +275,7 @@ def _row(r: dict, slice_: str, s: dict) -> str:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=("intent", "steps", "all"), default="all")
+    parser.add_argument("--set", choices=("intent", "steps", "route", "all"), default="all")
     parser.add_argument("--models", default="jev-latest", help="comma-separated decisions models")
     parser.add_argument("--provider", choices=("mindshub", "liquid"), default="mindshub",
                         help="liquid: straight to Liquid with LIQUID_API_KEY (eval only)")
@@ -291,6 +302,8 @@ async def main() -> None:
     if args.set in ("intent", "all"):
         path = Path(args.intent_file) if args.intent_file else None
         sets.append((path.stem if path else "intent", datasets.load_intents(path)))
+    if args.set in ("route", "all"):
+        sets.append(("route", datasets.load_routes()))
     if args.set in ("steps", "all"):
         steps = datasets.load_steps(include_synthetic=args.include_synthetic)
         if args.held_out_only:

@@ -104,6 +104,71 @@ class StepCase:
         return len(self.accept) > 1
 
 
+#: The client's capability sets a route case runs with: the web app offers
+#: no desktop tools, the Mac app all three.
+CAPABILITY_SETS = {"web": (), "desktop": ("open_app", "call_contact", "operate_computer")}
+
+
+@dataclass(frozen=True)
+class RouteCase:
+    """A voice request for the route question (``voice_operator.decide``):
+    the operator's own tools for its capability set, over its screen."""
+
+    id: str
+    capabilities: str
+    screen: str
+    recent: list[str]
+    utterance: str
+    tool: str
+    args: dict[str, Any]
+    accept: frozenset[str]
+    ambiguous: bool
+    task: dict | None = None
+    purpose = voice_tools.VOICE_ROUTE
+
+    @property
+    def app(self) -> str:
+        return self.capabilities
+
+    def messages(self) -> list[dict]:
+        """The call's history as the client sends it: earlier turns, then the request."""
+        turns = []
+        for line in self.recent:
+            who, _, text = line.partition(": ")
+            turns.append({"role": "user" if who == "person" else "assistant", "content": text})
+        return [*turns, {"role": "user", "content": self.utterance}]
+
+
+def load_routes(path: Path | None = None) -> list[RouteCase]:
+    from cowork.services import voice_operator
+
+    known = {t["function"]["name"] for t in voice_operator.offered_tools(list(CAPABILITY_SETS["desktop"]))} | {"none"}
+    cases: list[RouteCase] = []
+    seen: set[str] = set()
+    for n, line in enumerate((path or HERE / "route.jsonl").read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        where = f"route.jsonl:{n}"
+        if row["id"] in seen:
+            raise DatasetError(f"{where}: duplicate id {row['id']}")
+        seen.add(row["id"])
+        accept = frozenset(row.get("accept") or ()) | {row["tool"]}
+        if not accept <= known:
+            raise DatasetError(f"{where}: unknown tool in {sorted(accept - known)}")
+        if row["capabilities"] not in CAPABILITY_SETS:
+            raise DatasetError(f"{where}: capabilities is one of {sorted(CAPABILITY_SETS)}")
+        offered = {t["function"]["name"] for t in voice_operator.offered_tools(list(CAPABILITY_SETS[row["capabilities"]]))}
+        if row["tool"] not in offered | {"none"}:
+            raise DatasetError(f"{where}: {row['tool']} isn't offered on {row['capabilities']}")
+        cases.append(RouteCase(
+            id=row["id"], capabilities=row["capabilities"], screen=row["screen_text"], recent=list(row.get("recent") or ()),
+            utterance=row["utterance"], tool=row["tool"], args=row.get("args") or {}, accept=accept,
+            ambiguous=bool(row.get("ambiguous")), task=row.get("task"),
+        ))
+    return cases
+
+
 def load_intents(path: Path | None = None, tasks_path: Path | None = None) -> list[IntentCase]:
     tasks = json.loads((tasks_path or HERE / "tasks.json").read_text())
     cases: list[IntentCase] = []

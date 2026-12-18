@@ -23,11 +23,16 @@ from cowork.services.tool_router import NO_TOOL, ToolSchemaError
 
 VOICE_INTENT = "voice_intent"
 VOICE_STEP = "voice_step"
+#: What /decide asks by name; the tools are built here from the state.
 PURPOSES = frozenset({VOICE_INTENT, VOICE_STEP})
+#: The server's own question on each voice request, before the operator's LLM
+#: (``voice_operator.run_round``): which of the operator's own tools it needs.
+#: Not a /decide purpose: its tools are the operator's, gated by capability.
+VOICE_ROUTE = "voice_route"
 #: Each purpose's threshold, unless the request says: the intent acts with no
 #: model to second-guess it; a step below 0.6 is re-asked with a frame
 #: (phase 2) or handed back.
-THRESHOLDS = {VOICE_INTENT: 0.85, VOICE_STEP: 0.6}
+THRESHOLDS = {VOICE_INTENT: 0.85, VOICE_STEP: 0.6, VOICE_ROUTE: 0.85}
 #: Thresholds measured for a model family (evals/voice_agent/RESULTS.md),
 #: chosen on the eval's dev split, over THRESHOLDS:
 #: - d1.3 / d1.3-ultra intent 0.7: every dev case it decided was right, 93-95% decided.
@@ -37,9 +42,18 @@ THRESHOLDS = {VOICE_INTENT: 0.85, VOICE_STEP: 0.6}
 #:   on the re-ranked recording 90.9% on 78.0% (held-out 89.4% on 65.3%).
 #: - d1.3-ultra step 0.65 (re-ranked recording): the lowest dev threshold at
 #:   90% (91.3% on 81.1%); held-out 91.1% on 77.8%, where 0.6 gave 89.7%.
+#: - route (``voice_route``, 76 labelled requests, web and desktop): the
+#:   lowest dev threshold with no wrong pick, as acting skips the LLM.
+#:   d1.3 0.6 (dev 100% on 92.3%; held-out 100% on 95.8%), d1.3-ultra 0.7
+#:   (dev 100% on 92.3%; held-out 100% on 83.3%), Jev 0.7 (dev 100% on
+#:   76.9%; held-out 88.9% on 75.0%: open_app or ask_anton for two
+#:   operate_computer requests, at p 0.71-0.75).
 #: The first matching prefix wins: d1.3-ultra before d1.3.
 MODEL_THRESHOLDS = {
     ("d1.3-ultra", VOICE_STEP): 0.65,
+    ("d1.3-ultra", VOICE_ROUTE): 0.7,
+    ("d1.3", VOICE_ROUTE): 0.6,
+    ("jev", VOICE_ROUTE): 0.7,
     ("d1.3", VOICE_INTENT): 0.7,
     ("jev", VOICE_INTENT): 0.6,
     ("jev", VOICE_STEP): 0.7,
@@ -317,6 +331,18 @@ WORDING: dict[str, dict[str, str]] = {
         ),
         "none": "None of these leads toward the objective: the control it needs isn't among the listed ones.",
     },
+    VOICE_ROUTE: {
+        "instructions": (
+            "The person is on a voice call with the assistant for MindsHub Cowork, an app where Anton, their AI "
+            "coworker, does work in tasks. Given what is on their screen, which one of these does their latest "
+            "request need done now?"
+        ),
+        "none": (
+            "Anything else: small talk, thanks, a question the assistant can answer by itself, a request too "
+            "vague to act on without asking them first (such as a new task with no aim), or something none of "
+            "these does."
+        ),
+    },
     VOICE_INTENT: {
         "instructions": (
             "The person is on a voice call with an assistant that is running a computer task for them (the "
@@ -337,6 +363,26 @@ def threshold_for(purpose: str, model: str = "") -> float:
         if measured_purpose == purpose and name.startswith(prefix):
             return threshold
     return THRESHOLDS[purpose]
+
+
+#: How much of the call the route question reads: the request, the turns
+#: before it, and the screen.
+MAX_ROUTE_RECENT = 4
+MAX_ROUTE_SCREEN_CHARS = 8_000
+
+
+def route_state(*, request: str, recent: list[str], screen: str, task: dict | None = None) -> dict:
+    """The route question's state: the person's latest request, the call's
+    last turns before it (oldest first), the screen (the client's snapshot)
+    and the running computer task, if any."""
+    state = {
+        "the person's request": request[:MAX_UTTERANCE_CHARS],
+        "the call so far, oldest first": [line[:MAX_UTTERANCE_CHARS] for line in recent[-MAX_ROUTE_RECENT:]] or ["nothing yet"],
+        "on screen": screen[:MAX_ROUTE_SCREEN_CHARS],
+    }
+    if task:
+        state["the computer task running now"] = json.dumps(task, ensure_ascii=False)[:MAX_TASK_STATE_CHARS]
+    return state
 
 
 def model_state(purpose: str, state: dict) -> dict:

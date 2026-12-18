@@ -38,6 +38,9 @@ class Outcome:
     #: A re-asked step's first (frameless) answer: right or not, and its p.
     first_correct: bool | None = None
     first_p: float | None = None
+    #: Route: the router returned a call at the model's threshold with every
+    #: required argument the model itself filled (no LLM fill in the eval).
+    acted: bool | None = None
 
 
 def is_correct(
@@ -111,6 +114,11 @@ def summarize(outcomes: list[Outcome], *, threshold: float, steps: bool = False)
         "input_tokens_mean": _mean([o.usage.get("input_tokens") for o in answered]),
         "cost_per_100": _cost_per_100(answered),
     }
+    routed = [o for o in outcomes if o.acted is not None]
+    if routed:
+        acted = [o for o in routed if o.acted]
+        summary["acted_without_llm"] = _ratio(len(acted), len(routed))
+        summary["acted_right"] = _ratio(sum(1 for o in acted if o.correct), len(acted))
     if steps:
         reasked = [o for o in outcomes if o.framed]
         if reasked or any(o.frame_missing for o in outcomes):

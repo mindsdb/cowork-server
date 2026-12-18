@@ -540,7 +540,7 @@ async def test_decide_refuses_tools_it_cant_ask_about(jev):
 
 @pytest.mark.parametrize("body", [
     {"tools": [], "state": {}},
-    {"tools": [_fn(f"t{i}") for i in range(17)], "state": {}},
+    {"tools": [_fn(f"t{i}") for i in range(tool_router.MAX_TOOLS + 1)], "state": {}},
     {"tools": [_fn("a")], "state": {"x": "y" * 40_000}},
     {"tools": [_fn("a")], "state": {}, "images": ["https://example.com/a.png"]},
     {"tools": [_fn("a")], "state": {}, "images": ["data:image/png;base64,AA"] * 5},
@@ -606,3 +606,77 @@ def test_the_operate_computer_tool():
     params = tool["parameters"]
     assert params["required"] == ["goal"]
     assert set(params["properties"]) == {"goal", "app", "inputs", "confirmed"}
+
+
+# ── the caller's configured decisions model drives every decision (ENG-5770) ──
+
+
+def _settings_model(monkeypatch, model: str, *, base_url="https://api.dev.mindshub.ai/v1", api_key="k"):
+    """The caller's settings resolve to *model* (``quick_edit.decisions_to_ask``)."""
+    from cowork.services import quick_edit
+    from cowork.services.quick_edit import Decisions
+
+    async def decisions_for_scope(anton, scope):
+        return None, Decisions(True, model=model, base_url=base_url, api_key=api_key)
+
+    async def zdr_blocks(decisions, **kwargs):
+        return False
+
+    monkeypatch.setattr(quick_edit, "decisions_for_scope", decisions_for_scope)
+    monkeypatch.setattr(quick_edit, "zdr_blocks", zdr_blocks)
+
+
+PNG = "data:image/png;base64,iVBORw0KGgo="
+
+
+@pytest.mark.parametrize(("model", "text", "images"), [("jev-1.13.0", False, False), ("d1.3", True, True)])
+async def test_decide_asks_the_settings_model_with_its_capabilities(jev, monkeypatch, model, text, images):
+    _settings_model(monkeypatch, model)
+
+    await _decide({"purpose": "voice_intent", "state": INTENT_STATE})
+    await _decide(_step_body(images=[PNG]))
+
+    intent, step = jev.seen
+    assert intent["model"] == step["model"] == model
+    # Free text is asked only of a model that writes it; Jev's is text-only choices.
+    assert ("append_to_objective__text" in intent["questions"]) is text
+    assert ("images" in step) is images
+
+
+@pytest.mark.parametrize(("model", "purpose", "threshold"), [
+    ("jev-1.13.0", "voice_intent", 0.6), ("jev-1.13.0", "voice_step", 0.7),
+    ("d1.3", "voice_intent", 0.7), ("d1.3-ultra", "voice_step", 0.65), ("a-new-model", "voice_step", 0.6),
+])
+async def test_decide_uses_the_settings_models_threshold(jev, monkeypatch, model, purpose, threshold):
+    _settings_model(monkeypatch, model)
+    jev.tool = "stop_task" if purpose == "voice_intent" else "click"
+    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.99}}}
+    body = {"purpose": purpose, "state": INTENT_STATE} if purpose == "voice_intent" else _step_body()
+    jev.p = round(threshold - 0.01, 2)
+    assert (await _decide(body)).json()["tool_calls"] == []
+    jev.p = threshold
+    assert (await _decide(body)).json()["tool_calls"]
+
+
+async def test_an_organizations_own_decision_model_is_asked_at_its_own_url(jev, monkeypatch):
+    _settings_model(monkeypatch, "our-router", base_url="https://decide.example.com/v1/decisions", api_key="own-key")
+
+    await _decide(_step_body())
+
+    [request] = jev.requests
+    assert str(request.url) == "https://decide.example.com/v1/decisions"
+    assert request.headers["authorization"] == "Bearer own-key"
+    assert jev.seen[0]["model"] == "our-router"
+
+
+def test_no_model_is_named_in_the_decision_paths():
+    """The model always comes from the caller's settings; only capability
+    families and measured thresholds name model prefixes."""
+    import inspect
+
+    from cowork.api.v1.endpoints import decide, voice
+    from cowork.services import voice_operator
+
+    for module in (decide, voice, voice_operator):
+        source = inspect.getsource(module)
+        assert '"jev' not in source and '"d1.' not in source, module.__name__

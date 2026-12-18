@@ -53,7 +53,7 @@ DEFAULT_THRESHOLD = 0.85
 DEFAULT_TIMEOUT_S = 3.0
 #: Bounds on what one request asks: the gateway's and the providers' limits
 #: are far above these; they keep a request a fast one.
-MAX_TOOLS = 16
+MAX_TOOLS = 24
 MAX_CHOICES = 64
 MAX_QUESTIONS = 64
 #: An extracted value (``text``, ``number``) counts only when the model found
@@ -363,9 +363,11 @@ def decisions_base_url() -> str:
 
 async def access_for(scope: Any, *, bearer: str, org_bearer: str = "") -> Access:
     """The caller's decisions model, resolved as the quick-edit bar resolves
-    it (``quick_edit.decisions_to_ask``: their provider, Jev's opt-out,
-    ZDR); with none, no target and why. Asked at ``decisions_base_url``
-    with the caller's own credential. Never raises."""
+    it (``quick_edit.decisions_to_ask``: their settings' model, their
+    provider, Jev's opt-out, ZDR); with none, no target and why. A model on
+    MindsHub is asked at ``decisions_base_url`` with the caller's own
+    credential; an organization's own decision model at its own URL with its
+    key. Never raises."""
     from cowork.services import quick_edit
 
     try:
@@ -377,6 +379,9 @@ async def access_for(scope: Any, *, bearer: str, org_bearer: str = "") -> Access
         return Access(error="resolution_failed")
     if blocked is not None:
         return Access(error=blocked)
+    if not quick_edit._decisions_on_mindshub(decisions) and decisions.base_url and decisions.api_key:
+        # The organization's own decision model, at its own URL with its key.
+        return Access(target=jev_route.JevTarget(url=decisions.base_url, api_key=decisions.api_key), model=str(decisions.model))
     if not bearer:
         return Access(error="no_credential")
     return Access(target=jev_route.JevTarget.mindshub(decisions_base_url(), bearer), model=str(decisions.model))

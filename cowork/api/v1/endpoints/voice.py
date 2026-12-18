@@ -124,8 +124,8 @@ class VoiceOperateRequest(BaseModel):
 
 
 def _round_headers(model: str, ms: int, route: str = voice_operator.LLM_ROUTE) -> dict[str, str]:
-    """The round's route (``llm``), model and time, for the
-    client to log beside its own."""
+    """The round's route (``decision`` or ``llm``), model and time, for
+    the client to log beside its own."""
     return {"X-Operator-Route": route, "X-Operator-Model": model, "X-Operator-Ms": str(ms)}
 
 
@@ -163,23 +163,24 @@ async def voice_session(
 async def voice_operate(
     body: VoiceOperateRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope)
 ) -> dict:
-    """One operator round by ``voice_operator_model``
-    (``voice_operator.run_round``). The person's intent about a running
-    computer task is decided by the client's own POST /decide (purpose
-    ``voice_intent``); here the task is context only."""
+    """One operator round (``voice_operator.run_round``): the caller's
+    decisions model picks among the round's own tools first, and the LLM
+    (``voice_operator_model``) answers when it isn't sure. The person's
+    intent about a running computer task is the client's own POST /decide
+    (purpose ``voice_intent``); here the task is context only."""
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
     bearer = mindshub_credential(request)
-    capabilities = body.capabilities
-    if voice_operator.OPERATE_COMPUTER in capabilities:
-        # operate_computer's steps ask the decisions model: without one
-        # there's no such tool.
-        access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
-        capabilities = voice_operator.usable_capabilities(capabilities, jev=access.target is not None)
+    # The caller's decisions model (their settings' and provider's): it picks
+    # the round's tool first, and runs operate_computer's steps; without one
+    # there's no such tool and the LLM runs every round.
+    access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
+    capabilities = voice_operator.usable_capabilities(body.capabilities, jev=access.target is not None)
     try:
         done = await voice_operator.run_round(
             bearer, body.messages, body.snapshot, body.timezone, body.widgets,
             capabilities=capabilities, task_state=body.task_state,
+            decisions=access if access.target is not None else None,
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(

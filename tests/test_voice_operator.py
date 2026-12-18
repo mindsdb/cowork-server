@@ -738,22 +738,161 @@ async def test_without_a_task_the_screen_says_nothing_of_one(inference):
     assert "computer task running" not in json.loads(inference.seen[0].content)["messages"][0]["content"]
 
 
-async def test_the_operator_never_asks_the_decisions_model_now(inference, monkeypatch):
-    """The intent is the client's own /decide call; a round is the LLM's alone."""
+# ── the decisions model picks the round's tool first (ENG-5770) ──
+
+
+def _decision_answers(tool: str, p: float, **args) -> dict:
+    """The decisions model's answers: *tool* at *p*, and *args* as found text (or a noul for a bool)."""
+    answers: dict = {"__tool": {"type": "choice", "choice": tool, "probabilities": {tool: p}, "confidence": p}}
+    for name, value in args.items():
+        if isinstance(value, bool):
+            answers[f"{tool}__{name}"] = {"type": "noul", "noul": 0.99 if value else 0.01}
+        else:
+            answers[f"{tool}__{name}"] = {"type": "text", "text": value, "found": 0.95}
+    return answers
+
+
+@pytest.fixture
+def decisions_model(monkeypatch):
+    """The caller's decisions model on MindsHub, answering ``answers``; each request kept in ``seen``."""
     from cowork.handlers import jev_route
 
-    _decisions(monkeypatch, _jev_model())
-    asked = []
+    class Fake:
+        model = "d1.3"
+        answers: dict = _decision_answers("none", 0.9)
+        status = 200
+        seen: list[dict] = []
+        urls: list[str] = []
+
+    def use(model: str):
+        Fake.model = model
+        _decisions(monkeypatch, Decisions(True, model=model, base_url="https://api.mindshub.ai/v1", api_key="k"))
 
     async def handler(request):
-        asked.append(request)
-        return httpx.Response(500)
+        Fake.seen.append(json.loads(request.content))
+        Fake.urls.append(str(request.url))
+        return httpx.Response(Fake.status, json={"model": Fake.model, "answers": Fake.answers})
 
+    from cowork.services.quick_edit import Decisions
+
+    Fake.seen, Fake.urls = [], []
+    Fake.use = staticmethod(use)
+    use("d1.3")
     monkeypatch.setattr(jev_route, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    answered = await _ask("That's all, bye.", task_state=TASK, capabilities=["task_intents", "operate_computer"])
+    return Fake
 
-    assert asked == []
+
+async def test_a_sure_pick_with_its_arguments_acts_without_the_llm(inference, decisions_model):
+    decisions_model.answers = _decision_answers("ask_anton", 0.97, request="Find last quarter's churn", task_id="new")
+
+    answered = await _ask("Find last quarter's churn")
+
+    assert answered.status_code == 200, answered.text
+    [call] = answered.json()["tool_calls"]
+    assert call["name"] == "ask_anton"
+    assert call["arguments"] == {"request": "Find last quarter's churn", "task_id": "new"}
+    assert answered.json()["content"] == ""
+    assert answered.headers["X-Operator-Route"] == "decision"
+    assert answered.headers["X-Operator-Model"] == "d1.3"
+    assert inference.seen == []
+    [asked] = decisions_model.seen
+    assert asked["model"] == "d1.3"
+    assert asked["state"]["the person's request"] == "Find last quarter's churn"
+    assert "ask_anton" in asked["questions"]["__tool"]["criteria"]
+
+
+@pytest.mark.parametrize("answers", [
+    _decision_answers("ask_anton", 0.5, request="Find churn", task_id="new"),
+    _decision_answers("none", 0.99),
+])
+async def test_an_unsure_pick_or_none_is_the_llms(inference, decisions_model, answers):
+    decisions_model.answers = answers
+
+    answered = await _ask("Find churn")
+
     assert answered.json() == {"content": "Done.", "tool_calls": []}
+    assert answered.headers["X-Operator-Route"] == "llm"
+    assert len(decisions_model.seen) == 1 and len(inference.seen) == 1
+
+
+async def test_a_failed_decision_is_the_llms(inference, decisions_model):
+    decisions_model.status = 500
+    answered = await _ask("Find churn")
+    assert answered.status_code == 200 and answered.headers["X-Operator-Route"] == "llm"
+
+
+async def test_on_jev_free_text_is_filled_by_one_llm_call_forced_to_the_tool(inference, decisions_model):
+    decisions_model.use("jev-1.13.0")
+    decisions_model.answers = _decision_answers("ask_anton", 0.97)
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
+        {"id": "f1", "type": "function", "function": {
+            "name": "ask_anton", "arguments": '{"request": "Find churn", "task_id": "new"}'}},
+    ]}}]})
+
+    answered = await _ask("Find churn")
+
+    [asked] = decisions_model.seen
+    assert set(asked["questions"]) <= {"__tool", "call_contact__confirmed", "operate_computer__confirmed"}
+    [fill] = inference.seen
+    assert json.loads(fill.content)["tool_choice"] == {"type": "function", "function": {"name": "ask_anton"}}
+    assert answered.headers["X-Operator-Route"] == "decision"
+    assert answered.json()["tool_calls"][0]["arguments"] == {"request": "Find churn", "task_id": "new"}
+
+
+async def test_a_sure_hang_up_needs_no_arguments(inference, decisions_model):
+    decisions_model.use("jev-1.13.0")
+    decisions_model.answers = _decision_answers("hang_up", 0.95)
+    answered = await _ask("That's all, bye.")
+    assert [c["name"] for c in answered.json()["tool_calls"]] == ["hang_up"]
+    assert inference.seen == []
+
+
+@pytest.mark.parametrize(("capabilities", "desktop"), [
+    ([], False), (["open_app", "call_contact", "operate_computer"], True),
+])
+async def test_the_decision_is_among_the_rounds_own_tools(inference, decisions_model, capabilities, desktop):
+    await _ask("Open Zoom", capabilities=capabilities)
+    criteria = decisions_model.seen[0]["questions"]["__tool"]["criteria"]
+    assert ("open_app" in criteria) is desktop and ("operate_computer" in criteria) is desktop
+    assert "ask_anton" in criteria and "hang_up" in criteria and "none" in criteria
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("call_contact", {"name": "Alejandro", "confirmed": False}),
+    ("call_contact", {"name": "Alejandro", "confirmed": True}),
+    ("operate_computer", {"goal": "Start a Zoom call", "confirmed": True}),
+])
+async def test_a_call_the_person_must_confirm_is_the_llms(inference, decisions_model, tool, args):
+    """The decisions model never calls a contact, or confirms a step, alone: the LLM asks first."""
+    decisions_model.answers = _decision_answers(tool, 0.99, **args)
+    answered = await _ask("Call Alejandro on Zoom", capabilities=["call_contact", "operate_computer"])
+    assert answered.headers["X-Operator-Route"] == "llm"
+    assert answered.json() == {"content": "Done.", "tool_calls": []}
+
+
+async def test_a_round_that_answers_a_tool_result_isnt_decided(inference, decisions_model):
+    body = {"snapshot": HOME, "messages": [
+        {"role": "user", "content": "Find churn"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "ask_anton", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "Anton has it."},
+    ]}
+    answered = await _operate(body)
+    assert decisions_model.seen == [] and answered.headers["X-Operator-Route"] == "llm"
+
+
+async def test_without_a_decisions_model_the_llm_runs_every_round(inference):
+    answered = await _ask("Find churn", capabilities=["operate_computer"])
+    assert answered.headers["X-Operator-Route"] == "llm"
+    assert "operate_computer" not in [t["function"]["name"] for t in json.loads(inference.seen[0].content)["tools"]]
+
+
+async def test_the_route_uses_the_models_own_threshold(inference, decisions_model):
+    from cowork.services import voice_tools
+
+    decisions_model.use("some-new-decisions-model")
+    decisions_model.answers = _decision_answers("hang_up", voice_tools.THRESHOLDS["voice_route"] - 0.01)
+    answered = await _ask("bye")
     assert answered.headers["X-Operator-Route"] == "llm"
 
 

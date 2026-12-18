@@ -475,3 +475,58 @@ d1.3-ultra (t=0.65; frame_threshold chosen on dev: 0.7)
 Neither choice improves held-out, and neither reaches 90% at 80%. The higher bars that look better on held-out (d1.3-ultra 91.2% / 79.2% at 0.85) weren't chosen on dev. They are also within noise: with about 55 to 63 covered held-out steps, the 95% interval is roughly ±8 points (for example, 51/56 gives 80.7% to 96.1%). Every difference in this table, and between steps-reranked, steps-frames and frame-first, is one to three steps, well inside that interval.
 
 **Not shipped.** Held-out doesn't support a separate `frame_threshold`, so neither the router's thresholds nor the /decide request contract change. To tell differences this size apart, the held-out slice would need to be several times larger, about 300 or more steps for a ±4-point interval.
+
+### 2026-12-18 07:05 UTC - route-baseline (Liquid)
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| route | d1.3 | all | 76 | 0 | 97.4% | 93.4% (t=0.6) | 100.0% | 0.081 | 264 | 354 | 0.006019 | n/a |
+| route | d1.3 | dev | 52 | 0 | 96.2% | 92.3% (t=0.6) | 100.0% | 0.07 | 264 | 316 | 0.006098 | n/a |
+| route | d1.3 | held_out | 24 | 0 | 100.0% | 95.8% (t=0.6) | 100.0% | 0.119 | 256 | 543 | 0.005850 | n/a |
+| route | d1.3 | held-out @dev t | 24 | 0 | 100.0% | 95.8% (t=0.6) | 100.0% | 0.119 | 256 | 543 | 0.005850 | n/a |
+| route | d1.3-ultra | all | 76 | 0 | 97.4% | 89.5% (t=0.7) | 100.0% | 0.056 | 218 | 283 | 0.012641 | n/a |
+| route | d1.3-ultra | dev | 52 | 0 | 98.1% | 92.3% (t=0.7) | 100.0% | 0.048 | 220 | 277 | 0.012806 | n/a |
+| route | d1.3-ultra | held_out | 24 | 0 | 95.8% | 83.3% (t=0.7) | 100.0% | 0.075 | 214 | 285 | 0.012284 | n/a |
+| route | d1.3-ultra | held-out @dev t | 24 | 0 | 95.8% | 83.3% (t=0.7) | 100.0% | 0.075 | 214 | 285 | 0.012284 | n/a |
+
+### 2026-12-18 07:06 UTC - route-baseline (Jev, MindsHub production)
+
+Endpoint: https://api.mindshub.ai/v1
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| route | jev-1.13.0 | all | 76 | 1 | 88.2% | 76.3% (t=0.7) | 96.5% | 0.133 | 643 | 792 | n/a | n/a |
+| route | jev-1.13.0 | dev | 52 | 0 | 92.3% | 76.9% (t=0.7) | 100.0% | 0.141 | 643 | 792 | n/a | n/a |
+| route | jev-1.13.0 | held_out | 24 | 1 | 79.2% | 75.0% (t=0.7) | 88.9% | 0.209 | 656 | 763 | n/a | n/a |
+| route | jev-1.13.0 | held-out @dev t | 24 | 1 | 79.2% | 75.0% (t=0.7) | 88.9% | 0.209 | 656 | 763 | n/a | n/a |
+
+### route-baseline: notes
+
+**What is asked.** `/voice/operate` now asks the caller's decisions model before the operator's LLM. The question is which of the round's own tools the request needs: the same tools the LLM gets, gated by capability (`voice_operator.decide`, purpose `voice_route`). A pick that clears the model's threshold, with its required arguments filled, is the round's answer, and the LLM is skipped.
+
+**The set.** `datasets/route.jsonl` has 76 labelled requests, written for this eval:
+- ask_anton 12, queue_for_anton 6, operate_computer 10, app actions 21, open_app 4, call_contact 3, hang_up 6, none 14;
+- 42 desktop and 34 web. On the web, desktop requests are labelled `none` (or ask_anton), since there is no operate_computer there;
+- 24 held out, split by id.
+
+**Scoring.** A case is graded on the tool and on its choice or yes/no arguments; free text isn't graded. "Acted without LLM" is the share of cases where the router returned a call at the model's threshold with every required argument written by the model itself (Liquid's `text`). Jev can't write text, so in production one LLM call forced to the tool fills it.
+
+**Thresholds,** chosen on dev as the lowest with no wrong pick, since a pick acts without the LLM:
+
+| model | threshold | dev acc / cov | held-out acc / cov (right/covered; 95% interval) | acted without LLM (all) | p50 / p95 |
+|---|---|---|---|---|---|
+| d1.3 | 0.6 | 100% / 92.3% | 100% / 95.8% (23/23; 86-100%) | 64.5% | 264 / 354 ms |
+| d1.3-ultra | 0.7 | 100% / 92.3% | 100% / 83.3% (20/20; 84-100%) | 57.9% | 218 / 283 ms |
+| jev-1.13.0 | 0.7 | 100% / 76.9% | 88.9% / 75.0% (16/18; 67-97%) | 6.6% (hang_up only) | 643 / 792 ms |
+
+**Where the models go wrong:**
+- **Jev, held-out at 0.7:** two operate_computer requests acted on wrongly.
+  - "In Slack, send Maria a message..." became open_app at p 0.75.
+  - "Create a calendar event..." became ask_anton at p 0.71.
+- **Jev, a second run:** in another run the same picks came out at different p (0.80 and 0.68), so Jev's p varies from run to run on this set. At 0.8, Jev's held-out is 100% / 62.5%.
+- **Jev, everywhere else:** it confuses ask_anton with open_task on a task's screen, and operate_computer with open_app or ask_anton. These all fall below 0.7.
+- **All three models:** each gives "Call Alejandro on Zoom" `confirmed=true` at p 0.5-0.6, which is below threshold. The server never acts on a decided call_contact, or on any `confirmed: true`. Those always go to the LLM, which asks first.
+
+**Limits.** The set is small and hand-written, so held-out intervals are wide. Treat these thresholds as starting points, to be checked against `voice_operator_round` logs from real calls.

@@ -16,13 +16,15 @@ task. Work itself (data, research, writing, the browser) goes to Anton through
 (``DESKTOP_TOOLS``: open an app, call a contact), named in the request's
 ``capabilities``; a client that names none gets neither (ENG-5766).
 
-The first round of each request also asks the caller's decisions model (Jev,
-resolved the way the quick-edit bar resolves it, ``quick_edit.decisions_to_ask``)
-what the request needs, beside the operator's LLM round (``voice_operator_model``).
-A confident answer that comes first ends the call or hands the words to Anton
-without waiting for the LLM; anything else is the LLM's. Each round logs its
-route, model, time and Jev's verdict (``voice_operator_round``), and the endpoint
-returns them as ``X-Operator-Route`` / ``X-Operator-Model`` / ``X-Operator-Ms``.
+A request's first round asks the caller's decisions model first (their
+settings' model, resolved by ``quick_edit.decisions_to_ask``; ENG-5770) which
+of this round's own tools it needs (``decide``, the tool router's pick-a-tool
+question). A call that clears the model's threshold with its arguments
+filled is the round's answer, and the LLM isn't asked; anything else, and
+every later round, is the LLM's (``voice_operator_model``). Each round logs
+its route, model, time and the decision (``voice_operator_round``), and the
+endpoint returns them as ``X-Operator-Route`` (``decision`` or ``llm``) /
+``X-Operator-Model`` / ``X-Operator-Ms``.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cowork.common.settings.app_settings import caller_inference_origin, get_app_settings
-from cowork.services import tool_router
+from cowork.services import tool_router, voice_tools
 from cowork.services.providers import minds_chat_base_url
 from cowork.services.voice import local_now, said_by_inference
 
@@ -625,10 +627,11 @@ def _widget_call(name: str, args: dict[str, Any], widgets: list[ScreenWidget] | 
 _WIDGET_TOOLS = frozenset({"set_widget_state", "submit_widget"})
 
 
-#: The route an operator round reports (``X-Operator-Route``): the LLM's,
-#: the only one since the intent moved to the client's own /decide call
-#: (ENG-5770).
+#: The route an operator round reports (``X-Operator-Route``): the
+#: decisions model's pick of one of the round's own tools (``decide``), or
+#: the LLM's round.
 LLM_ROUTE = "llm"
+DECISION_ROUTE = "decision"
 #: The most of the running computer task the model reads, as JSON.
 MAX_TASK_STATE_CHARS = 4_000
 
@@ -756,6 +759,67 @@ def _unconfirmed_answered(message: dict[str, Any], unconfirmed: list[dict[str, A
     ]
 
 
+def route_request(messages: list[OperatorMessage]) -> tuple[str, list[str]] | None:
+    """The person's latest request and the call's turns before it, in words;
+    None when the round answers a tool's result (the LLM says what it did)."""
+    if not messages or messages[-1].role != "user" or not (messages[-1].content or "").strip():
+        return None
+    recent = [
+        f"{'person' if m.role == 'user' else 'assistant'}: {m.content.strip()}"
+        for m in messages[-1 - voice_tools.MAX_ROUTE_RECENT:-1]
+        if m.role in ("user", "assistant") and (m.content or "").strip()
+    ]
+    return messages[-1].content.strip(), recent
+
+
+#: Calls the decisions model never makes alone: a call to a contact (the
+#: person says yes to the LLM's question first), and a step the person has
+#: to confirm (``confirmed: true``), which the LLM asks about in words.
+_CONFIRMED_BY_THE_LLM = frozenset({"call_contact"})
+
+
+def _needs_the_llm(calls: list[dict[str, Any]]) -> bool:
+    for call in calls:
+        fn = call.get("function") or {}
+        if fn.get("name") in _CONFIRMED_BY_THE_LLM:
+            return True
+        try:
+            if json.loads(fn.get("arguments") or "{}").get("confirmed") is True:
+                return True
+        except (ValueError, AttributeError):
+            return True
+    return False
+
+
+async def decide(
+    access: tool_router.Access,
+    messages: list[OperatorMessage],
+    snapshot: str,
+    *,
+    capabilities: list[str] | None = None,
+    task_state: dict | None = None,
+    fill: tool_router.Filler | None = None,
+) -> tool_router.RouterResult | None:
+    """The decisions model's pick among this round's own tools
+    (``offered_tools``: the ones the LLM would get) for the person's latest
+    request, at its model's ``voice_route`` threshold. None when there is no
+    model to ask or nothing to decide (the round answers a tool's result)."""
+    asked = route_request(messages)
+    if access.target is None or asked is None:
+        return None
+    request, recent = asked
+    try:
+        return await tool_router.route(
+            target=access.target, model=access.model, tools=offered_tools(capabilities),
+            state=voice_tools.route_state(request=request, recent=recent, screen=_screen(snapshot), task=task_state),
+            fill=fill, purpose=voice_tools.VOICE_ROUTE,
+            **voice_tools.router_options(voice_tools.VOICE_ROUTE, access.model),
+        )
+    except tool_router.ToolSchemaError:
+        logger.warning("voice operator: the route question couldn't be asked", exc_info=True)
+        return None
+
+
 async def run_round(
     bearer: str,
     messages: list[OperatorMessage],
@@ -765,9 +829,16 @@ async def run_round(
     *,
     capabilities: list[str] | None = None,
     task_state: dict | None = None,
+    decisions: tool_router.Access | None = None,
 ) -> OperatorRound:
-    """One operator round, by ``voice_operator_model``, with the running
-    computer task (*task_state*, the client's compact TaskState) on screen.
+    """One operator round. First the caller's decisions model (*decisions*)
+    picks among the round's own tools (``decide``): a call that clears its
+    threshold with every required argument filled (by the model, or by one
+    LLM call forced to that tool) is the round's answer, with no words, and
+    the LLM isn't asked (route ``decision``). Otherwise, or without a
+    decisions model, ``voice_operator_model`` runs the round (route
+    ``llm``), with the running computer task (*task_state*, the client's
+    compact TaskState) on screen.
 
     A turn whose only calls are call_contact calls without ``confirmed:
     true`` goes back to the model once, each answered with
@@ -779,18 +850,39 @@ async def run_round(
     started = time.monotonic()
     model = get_app_settings().voice_operator_model
     offered = _names(offered_tools(capabilities))
+    decided: tool_router.RouterResult | None = None
 
-    def finish(status: str, answer: dict[str, Any] | None = None) -> OperatorRound:
-        done = OperatorRound(answer=answer or {}, model=model, ms=_ms(started))
+    def finish(status: str, answer: dict[str, Any] | None = None, route: str = LLM_ROUTE) -> OperatorRound:
+        done = OperatorRound(
+            answer=answer or {}, model=decided.model if route == DECISION_ROUTE and decided else model,
+            ms=_ms(started), route=route,
+        )
         logger.info(
-            "voice operator round: %s in %d ms", done.model, done.ms,
+            "voice operator round: %s %s in %d ms", done.route, done.model, done.ms,
             extra={
                 "event": "voice_operator_round", "model": done.model, "route": done.route, "ms": done.ms,
                 "status": status, "tool_calls": [c["name"] for c in done.answer.get("tool_calls", [])],
                 "task_state": task_state is not None,
+                "decision_model": decided.model if decided else None,
+                "decision_tool": decided.chosen if decided else None,
+                "decision_p": decided.p if decided else None,
+                "decision_ms": decided.ms if decided else None,
+                "decision_error": decided.error if decided else None,
+                "decision_filled_by_llm": decided.filled_by_llm if decided else None,
             },
         )
         return done
+
+    if decisions is not None:
+        decided = await decide(
+            decisions, messages, snapshot, capabilities=capabilities, task_state=task_state, fill=llm_filler(bearer),
+        )
+        if decided is not None and decided.tool_calls and not _needs_the_llm(decided.tool_calls):
+            # The same checks as the LLM's calls: declared arguments only, a
+            # widget's.
+            answer, _unconfirmed = _turn({"content": "", "tool_calls": decided.tool_calls}, offered, widgets)
+            if answer["tool_calls"]:
+                return finish("ok", answer, DECISION_ROUTE)
 
     try:
         body = request_body(messages, snapshot, tz_name, widgets, capabilities=capabilities, task_state=task_state)
