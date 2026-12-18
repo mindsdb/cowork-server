@@ -33,7 +33,7 @@ from pathlib import Path
 import httpx
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.services import tool_router, voice_memory, voice_operator
+from cowork.services import tool_router, voice_memory, voice_operator, voice_screen
 from evals.voice_agent.run import _credentials, target_for
 
 HERE = Path(__file__).parent / "datasets"
@@ -78,6 +78,33 @@ async def memory_set(target, model: str) -> dict:
     }
 
 
+async def screen_set(target, model: str) -> dict:
+    """``voice_screen.decide_look`` per case: graded on the round's action
+    (look or not), and on the choice itself."""
+    access = tool_router.Access(target=target, model=model)
+    rows = []
+    for case in _rows("screen.jsonl"):
+        right_now = voice_screen.right_now_block(
+            voice_screen.ScreenContext(**case["screen"]), voice_screen.WorkContext(**case["work"]),
+        )
+        got = await voice_screen.decide_look(access, case["question"], right_now)
+        want_look = case["expect"] == voice_screen.LOOK
+        rows.append({
+            "id": case["id"], "expect": case["expect"], "choice": got.choice, "p": round(got.p, 3), "looks": got.look,
+            "action_right": got.look == want_look, "choice_right": got.choice == case["expect"],
+            "ms": got.ms, "error": got.error,
+        })
+    good = [r for r in rows if not r["error"]]
+    return {
+        "model": model, "n": len(rows), "errors": len(rows) - len(good),
+        "action_accuracy": _pct([r["action_right"] for r in good]),
+        "choice_accuracy": _pct([r["choice_right"] for r in good]),
+        "context_cases_looked": sum(1 for r in good if r["expect"] == "answer_from_context" and r["looks"]),
+        "look_cases_not_looked": sum(1 for r in good if r["expect"] == voice_screen.LOOK and not r["looks"]),
+        "latency": _ms([r["ms"] for r in good]), "cases": rows,
+    }
+
+
 async def repeat_set(env_file: str) -> dict:
     url, key = _credentials(env_file)
     chat = url.rstrip("/") + ("/chat/completions" if url.rstrip("/").endswith("/v1") else "/v1/chat/completions")
@@ -118,15 +145,16 @@ async def repeat_set(env_file: str) -> dict:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=["memory", "repeat"], required=True)
+    parser.add_argument("--set", choices=["memory", "repeat", "screen"], required=True)
     parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
     parser.add_argument("--models", default="jev-1.13.0")
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
     parser.add_argument("--out")
     args = parser.parse_args()
-    if args.set == "memory":
+    if args.set in ("memory", "screen"):
         target, _url = target_for(args.provider, args.env_file)
-        results = [await memory_set(target, m) for m in args.models.split(",")]
+        run = memory_set if args.set == "memory" else screen_set
+        results = [await run(target, m) for m in args.models.split(",")]
     else:
         results = [await repeat_set(args.env_file)]
     for r in results:

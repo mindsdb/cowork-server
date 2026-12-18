@@ -42,7 +42,7 @@ MAX_SDP_CHARS = 64_000
 
 # GPT-Live's voices, by API name. A session's voice is set when it starts and
 # can't change during it, so the app starts a new session to switch voices.
-DEFAULT_VOICE = "cinder"
+DEFAULT_VOICE = "marin"
 #: Each voice and how it sounds, for the app's voice picker.
 VOICE_STYLES = {
     "cinder": "masculine, Southern U.S.",

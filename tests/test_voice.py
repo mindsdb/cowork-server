@@ -89,7 +89,7 @@ async def test_starts_a_gpt_live_session_as_the_caller_with_the_fixed_session(in
     assert body["session"] == {
         "model": "gpt-live-1",
         "delegation": {"type": "client"},
-        "audio": {"output": {"voice": "cinder"}},
+        "audio": {"output": {"voice": "marin"}},
     }
     # The fixed prompt, then the person's date and time (UTC with no zone sent).
     assert instructions.startswith(voice.VOICE_PROMPT + "\n\nIt is now ")
@@ -135,7 +135,7 @@ def test_local_now_reads_the_persons_zone_or_falls_back_to_utc():
     assert voice.voice_context(tz_name=None, memory={"profile": "x" * 5000}, now=at).count("x") == voice.MAX_MEMORY_CHARS
 
 
-@pytest.mark.parametrize(("asked", "sent"), [("willow", "willow"), ("cedar", "cedar"), ("not-a-voice", "cinder")])
+@pytest.mark.parametrize(("asked", "sent"), [("willow", "willow"), ("cedar", "cedar"), ("not-a-voice", "marin")])
 async def test_the_session_speaks_in_the_chosen_voice_or_the_default(inference, asked, sent):
     started = await _call("POST", "/session", json={"sdp": "offer-sdp", "voice": asked})
 
@@ -237,7 +237,7 @@ async def test_a_session_answer_that_isnt_json_is_a_bad_answer(inference):
 async def test_status_lists_the_voices_a_call_can_speak_in(inference):
     status = (await _call("GET", "/status")).json()
 
-    assert status["defaultVoice"] == voice.DEFAULT_VOICE
+    assert status["defaultVoice"] == voice.DEFAULT_VOICE == "marin"
     assert status["voices"][0] == {"name": "cinder", "style": voice.VOICE_STYLES["cinder"]}
     assert [v["name"] for v in status["voices"]] == list(voice.VOICE_STYLES)
 

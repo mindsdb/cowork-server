@@ -662,3 +662,22 @@ What the model did instead of repeating: on a short reply ("ok", "thanks", "mm-h
 tool in 5 of the 7 `no_repeat` cases. It called `hang_up` twice, `search_tasks` twice, and once `ask_anton`, which
 asked Anton to start the Zoom call again. Re-acting on an acknowledgement reads like the same thing twice.
 LLM latency p50 2.5 s, p95 7.0 s.
+
+## screen: answer from context or look (2026-12-18)
+
+`memory_eval.py --set screen`: 20 questions labelled before the run (`screen.jsonl`). 9 can be answered from
+the Right now context ("what app am I in", "what's Anton working on", "am I muted"), 8 need the window's
+picture ("what does the chart show", "read me the error"), and 3 are not about the screen. One decisions
+call each (`voice_screen.decide_look`); the round looks when the choice is look_at_screen, or
+answer_from_context below 0.75.
+
+| model | right action (look or not) | right choice | misses | latency |
+|---|---|---|---|---|
+| d1.3 | 95.0% | 90.0% | sc_14 "What's on my screen?" from context at 0.82 | p50 149 / p95 368 ms |
+| d1.3-ultra | 95.0% | 90.0% | sc_09 "What does the chart show?" from context at 0.79 | p50 140 / p95 207 ms |
+| jev-1.13.0 | 85.0% | 85.0% | sc_14 from context at 0.87; sc_15 "Who is talking in the meeting?" not about the screen at 0.78; sc_08 looked when context was enough (0.74) | p50 555 / p95 1642 ms |
+
+Every miss on a look case answers from the labels instead of the picture, so the LLM still gets the Right
+now block and can call look_at_screen itself. The decision runs beside the route's own pick, so it adds no
+time to the fast path. The vision answer's own latency isn't measured here: it needs a real window picture
+and the person's configured agent model.
