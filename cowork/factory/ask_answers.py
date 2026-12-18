@@ -64,7 +64,8 @@ class QuestionAnswer(_Body):
 
 class ReachesPeopleAnswer(_Body):
     """The go on a write that other people see. ``allow_once`` is the card's go; a draft PR ask takes
-    ``allow_once`` or ``deny`` only, with no note."""
+    ``allow_once`` or ``deny`` only, with no note, and so does a ``repository_add`` ask, whose go adds the
+    repository to the work item."""
 
     decision: Literal["allow_once", "deny", "send_back"]
     note: str | None = None
@@ -200,7 +201,7 @@ def _shown_grant(grant: Grant) -> Grant:
 
 _DISPLAY_FIELDS = {
     "summary", "grant", "questions", "plan", "parts", "draft_message", "rules", "memory_change",
-    "proposal", "changes", "files", "draft_pr", "linear_write", "estimate_text",
+    "proposal", "changes", "files", "draft_pr", "linear_write", "estimate_text", "repository_add",
 }
 
 
@@ -305,6 +306,11 @@ def prepare_opening(*, ask: Ask, tool_name: str | None = None) -> Ask:
             safe.draft_pr is None or original["draft_pr"] != display.get("draft_pr")
         )
     ) or (
+        # A repository ask's card shows in full what its Allow once adds and why.
+        safe.kind == "repository_add" and (
+            safe.repository_add is None or original["repository_add"] != display.get("repository_add")
+        )
+    ) or (
         # A Claude Code agent's own plan is answered only when it shows whole: redaction or the length cut
         # changed none of it.
         own_plan and (not safe.plan or safe.plan != ask.plan)
@@ -336,6 +342,12 @@ def validate_answer(*, row: AskRow, body: object) -> ValidAnswer:
             # A draft PR ask takes Allow once or Deny. A Linear ask has its own answers (linear_writes.answer_linear).
             go = ReachesPeopleAnswer.model_validate(body)
             if ask.draft_pr is None or ask.secret or go.decision == "send_back" or go.note is not None:
+                raise invalid_answer()
+            return ValidAnswer(go, go.decision, None, None)
+        if ask.kind == "repository_add":
+            # Allow once adds the repository to the work item, and Deny adds nothing. Neither tells the agent more.
+            go = ReachesPeopleAnswer.model_validate(body)
+            if ask.repository_add is None or ask.secret or go.decision == "send_back" or go.note is not None:
                 raise invalid_answer()
             return ValidAnswer(go, go.decision, None, None)
         if hook_plan(row=row) and not ask.secret:

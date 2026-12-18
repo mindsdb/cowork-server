@@ -65,9 +65,9 @@ TOOL_FIELDS = {
     "session_list": set(),
     "work_item_get": {"work_item_id", "cursor"},
     # The four recommended_ fields are the picks an agent suggests for the next agent; the mode is not an agent's
-    # to suggest, so no field names it.
+    # to suggest, so no field names it. ``repositories`` goes only with Start work's sign-off.
     "step_done": {"agent_step", "summary", "next", "findings", "parts", "work_kind", "recommended_harness",
-                  "recommended_model", "recommended_effort", "recommended_ultracode"},
+                  "recommended_model", "recommended_effort", "recommended_ultracode", "repositories"},
     "library_read": {"address", "from_page_id"},
     "project_context": set(),
     "session_findings": {"name"},
@@ -91,6 +91,8 @@ TOOL_FIELDS = {
     "linear_issue_update": {"issue", "status", "description_patch", "relations"},
     "memory_propose": {"slot", "scope", "kind", "text", "quote", "replaces", "repo", "evidence"},
     "memory_read": {"scope", "slot", "repo"},
+    # Adds one of the Project's repositories to the work item, on the person's Allow once in the Inbox.
+    "repository_add": {"repository", "reason"},
 }
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
 DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
@@ -98,13 +100,13 @@ DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "bo
 CREATE_FIELDS = {"linear_issue_create": {"parent", "part_label", "title", "description"}}
 BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | CREATE_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
-#: The coordinator works on no work item, so it reports no step and hands nothing off.
-NOT_THE_COORDINATORS = {"step_done", "linear_issue_update"}
+#: The coordinator works on no work item, so it reports no step, hands nothing off and adds no repository to one.
+NOT_THE_COORDINATORS = {"step_done", "linear_issue_update", "repository_add"}
 
 
 COORDINATOR_TOOL_FIELDS = {
     "work_item_list": {"state", "limit"},
-    "work_item_suggest": {"work_item_id", "work_kind", "model", "depth", "reason"},
+    "work_item_suggest": {"work_item_id", "work_kind", "model", "depth", "reason", "repositories", "repositories_from"},
     "work_item_propose": {"action", "work_item_id", "target_id", "value", "reason"},
     "session_propose": {
         "flow_agent", "work_item_id", "start_line", "recommended_harness", "recommended_model", "recommended_effort",
@@ -202,7 +204,7 @@ async def test_handshake_and_typed_tool(caller):
             assert tools[name]["annotations"] == {}
         elif name in {
             "library_write", "resume_card_write", "work_item_note_append", "session_close", "ask_user", "step_done",
-            "memory_propose", "estimate_set",
+            "memory_propose", "estimate_set", "repository_add",
         } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
         elif name in {"mail_read", "mail_who", "mail_wait", "session_list"}:
@@ -474,6 +476,8 @@ async def test_work_item_reads_follow_membership_and_the_coordinators_project(
         "gates": {"start_work": "ask_me", "build": "ask_me", "review": "ask_me"},
         "sources": [source.model_dump()], "branch": None, "parts": [], "prs": [],
         "repositories": [{"resource_id": "remote", "repo": "example/repository", "base_branch": "staging"}],
+        # Every repository of the Project with a remote, which repository_add may add.
+        "project_repositories": [{"name": "Repository", "repo": "example/repository"}],
         "combined_from": [], "suggestion": None, "next": None,
     }
     assert await read(member, item.id) == (False, expected)

@@ -55,7 +55,7 @@ def harness_offers(*, harness: Harness, effort: str | None) -> bool:
 AskKind = Literal[
     "permission", "question", "plan_review", "next_agent", "sign_off", "reaches_people",
     "rule_proposal", "work_item_change", "memory_change", "session_close",
-    "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask",
+    "coordinator_replace", "coordinator_restart", "writer_reopen", "kept_ask", "repository_add",
 ]
 #: Kinds that never hold their agent: it keeps working while they wait. A
 #: ``session_close`` is an agent's own request to end, which the user confirms
@@ -459,6 +459,19 @@ class DraftPr(BaseModel):
     failure: DraftPrFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class RepositoryAddRequest(BaseModel):
+    """What a ``repository_add`` ask's Allow once adds to the work item: one of the Project's repositories, by its
+    resource id, its name in Project settings and owner/name, and the agent's one-line reason
+    (``cowork.factory.repository_asks``). Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    resource_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    repo: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class KeptPlan(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -560,6 +573,8 @@ class AskOpening(BaseModel):
     linear_write: LinearCard | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
     draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The repository a ``repository_add`` ask adds to its work item; None on every other ask.
+    repository_add: RepositoryAddRequest | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A ``kept_ask`` card's copy and offer; None on every other ask. ``AskOpenedData`` carries it, so the card's
     #: ``ask.opened`` names ``kept.kept_from``.
     kept: KeptAsk | None = Field(default=None, exclude_if=lambda value: value is None)

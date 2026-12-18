@@ -171,6 +171,8 @@ def _answer_schema() -> dict:
             "permission_deny_note": {"summary": "Deny a permission and tell the agent what to do instead",
                                      "value": {"decision": "deny", "note": "Run the unit tests only."}},
             "draft_pr": {"summary": "Allow a draft PR ask's push once", "value": {"decision": "allow_once"}},
+            "repository_add": {"summary": "Deny a running agent's ask to add a repository to its work item",
+                               "value": {"decision": "deny"}},
             "linear_ticket": {
                 "summary": "Create a Linear ticket with the text its card shows, edits included",
                 "value": {"decision": "allow_once", "title": "Keep a file's BOM", "description": "Uploads drop it."},
