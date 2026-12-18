@@ -398,6 +398,14 @@ async def _reject_browser_that_cant_run(
 # gating on org-scoped keys stays in _require_org_admin_for below — it's
 # conditional on which keys are in the request body, not a blanket per-route
 # check a declared dependency can express.
+def _forget_voice_computer(scope, keys) -> None:
+    """Turning computer control on or off takes effect on the next voice call."""
+    from cowork.services import computer
+
+    if computer.CALL_CACHE_SETTINGS.intersection(keys):
+        computer.forget_for_call(scope)
+
+
 @router.put("/", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def bulk_upsert_settings(
     body: SettingsBulkUpsertRequest,
@@ -429,6 +437,7 @@ async def bulk_upsert_settings(
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    _forget_voice_computer(scope, live_keys)
     return {"updated": updated}
 
 
@@ -455,12 +464,14 @@ async def upsert_setting(
     await _reject_router_for_code(scope, {key: body.value})
     await _reject_browser_that_cant_run(scope, {key: body.value}, request)
     try:
-        return await run_db(
+        saved = await run_db(
             lambda session: unit_setting_service(session).upsert_setting(key, body.value),
             scope=scope,
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    _forget_voice_computer(scope, [key])
+    return saved
 
 
 # AuthenticatedInOrgMode, declared explicitly: same _require_writable
@@ -477,6 +488,7 @@ def delete_setting(key: str, session: SessionDep, scope: ScopeDep, principal: Pr
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Setting '{key}' is not set",
         )
+    _forget_voice_computer(scope, [key])
     return {"ok": True}
 
 
@@ -1023,6 +1035,13 @@ async def recommended_models(
     # key, or from a MindsHub that predates `kind`.
     image_models: list[str] = []
 
+    # `decisionModels` is MindsHub's decisions models (`kind: "decision"`: Jev,
+    # and Liquid's d1 models once the catalog publishes them), in its order: the
+    # decision-model picker's whole list. Never in `recommendedModels`: they
+    # can't chat. Lock state and labels ride `modelEnabled` / `modelLabels`.
+    # Empty with no MindsHub key, or from a MindsHub that lists none.
+    decision_models: list[str] = []
+
     # `routerModels` is the `minds-cloud` ids that are routers (`kind: "router"`,
     # such as `auto`): offered for every chat role and the composer, never as a
     # default. Empty with no MindsHub key or no router.
@@ -1143,6 +1162,9 @@ async def recommended_models(
         minds_ids.update(live or ())
         minds_ids.update(listing.image_models)
         image_models = list(listing.image_models)
+        model_enabled.update(listing.decision_models)
+        minds_ids.update(listing.decision_models)
+        decision_models = list(listing.decision_models)
         if live:
             router_models = [r for r in listing.router_models if r not in hidden_routers] + carried_routers
             model_enabled.update(dict.fromkeys(carried_routers, True))
@@ -1177,6 +1199,11 @@ async def recommended_models(
                 image_models = list(stored_images)
                 model_enabled.update(stored_images)
                 minds_ids.update(stored_images)
+            if not decision_models:
+                stored_decisions = s._minds_decision_enabled_map()
+                decision_models = list(stored_decisions)
+                model_enabled.update(stored_decisions)
+                minds_ids.update(stored_decisions)
             # This member's restrictions are stored on their own, so the picker
             # can still say "Restricted" rather than offer credits, which cannot
             # lift an admin's rule.
@@ -1288,7 +1315,8 @@ async def recommended_models(
     # use), so Settings can show the decision-model section and say what it
     # does. `gate` above stays for UIs that predate this; they ship OTA apart
     # from this server.
-    from cowork.handlers.jev_route import decisions_model, gate_mode
+    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.handlers.jev_route import decision_model_for, decisions_model, gate_mode
 
     # `decisions`: what picks the shared browser's steps ("mindshub", "own"),
     # or None, and the browser doesn't run. "own" only where the organization's
@@ -1318,6 +1346,9 @@ async def recommended_models(
         # Under ZDR MindsHub refuses Jev, so the browser has no decisions model unless the org set its own.
         "decisions": decisions_model(gate_settings, zdr_on=zdr),
         "canSetDecisionModel": not scope.org_mode or can_manage_org(principal),
+        # The decisions model every decision asks now (`jev_route.decision_model_for`):
+        # the one chosen (`decision_model`) while MindsHub lists it, else the default.
+        "decisionModel": decision_model_for(gate_settings),
     }
 
     # Under ZDR Jev, classify and voice are off whatever their switches say, so Settings shows them off and disabled.
@@ -1340,6 +1371,10 @@ async def recommended_models(
         # Left out while MindsHub lists no image model (a gateway that has not
         # published them yet), so the picker has nothing to show.
         **({"imageModelDefault": gate_settings._image_model_default()} if image_models else {}),
+        "decisionModels": decision_models,
+        # What an unset or unlisted `decision_model` resolves to (Jev), left out
+        # while MindsHub lists no decisions model.
+        **({"decisionModelDefault": TurnQueueSettings().jev_route_model} if decision_models else {}),
         "modelEfforts": model_efforts,
         "modelEnabled": model_enabled,
         "modelDisabledReasons": model_disabled_reasons,

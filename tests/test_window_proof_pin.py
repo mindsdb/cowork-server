@@ -293,6 +293,16 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/runtime-credential/browser", ("PUT",)): (
         "point the agent's browser at a loopback address and key the caller chose, or clear it"
     ),
+    ("/api/v1/runtime-credential/computer", ("PUT",)): (
+        "point the agent's computer tool, which sees and drives the Mac, at a loopback address and key "
+        "the caller chose"
+    ),
+    ("/api/v1/runtime-credential/computer", ("DELETE",)): (
+        "drop the Mac's computer bridge the desktop app registered, so the widget's turns lose the computer tool"
+    ),
+    ("/api/v1/voice/consult/outcome", ("POST",)): (
+        "turn a voice fix into a lesson in the person's memory, which later voice prompts read"
+    ),
     # Connections and their credentials.
     ("/api/v1/connectors/oauth/{engine}/credentials", ("GET",)): (
         "read a built-in connector's bundled OAuth client values, which ship in every installer and "
@@ -684,6 +694,8 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Voice.
     ("/api/v1/voice/session", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/operate", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
 }
 
 
@@ -795,8 +807,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     budget to spend down. Code mode's write routes are most of the set;
     Anton's twins of them (its turns, scheduled tasks, skills, memory and
     publishing) and the other writes the criterion covers are the rest. Both
-    walkers put each new write route in it unless the route says why not."""
-    assert len(proof_routes) <= 160, (
+    walkers put each new write route in it unless the route says why not.
+    161: voice's consult outcome, which writes a lesson into memory (ENG-5748)."""
+    assert len(proof_routes) <= 161, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )
