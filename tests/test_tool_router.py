@@ -716,8 +716,8 @@ def test_no_model_is_named_in_the_decision_paths():
 CONTRACT = Path(__file__).parent / "fixtures" / "computer_contract"
 
 
-def _observe() -> dict:
-    return json.loads((CONTRACT / "observe.json").read_text())
+def _observe(name: str = "observe.json") -> dict:
+    return json.loads((CONTRACT / name).read_text())
 
 
 def test_a_steps_state_comes_from_the_helpers_element_table():
@@ -726,9 +726,9 @@ def test_a_steps_state_comes_from_the_helpers_element_table():
     state = voice_tools.step_state_from_observe(objective="Find the invoice", observe=observe, inputs=["query"], steps=[])
 
     assert state["app"] == "Mail"
-    assert state["controls"][0] == "c1: button 'Send'"
-    assert state["controls"][1] == "c2: textfield 'To'"  # a secure field's value is never read
-    assert state["controls"][2] == "c3: searchfield 'Search'"
+    assert state["controls"][0] == "c1: button 'Send' in New Message > Toolbar"
+    assert state["controls"][1] == "c2: textfield 'To' in New Message"  # a secure field's value is never read
+    assert state["controls"][2] == "c3: searchfield 'Search' in Inbox > Toolbar"
     # It is the state /decide takes for voice_step.
     names = [t["function"]["name"] for t in voice_tools.tools_for("voice_step", state)]
     assert names == ["click", "type", "press_key", "scroll", "done", "ask_person"]
@@ -754,3 +754,25 @@ def test_done_and_ask_person_act_on_nothing_and_an_unknown_target_is_refused():
     assert voice_tools.act_request("ask_person", {}, observe=_observe(), input_text={}) is None
     with pytest.raises(ValueError):
         voice_tools.act_request("click", {"target": "c9"}, observe=_observe(), input_text={})
+
+
+def test_an_elements_only_observe_is_a_step_and_acts_on_its_own_frame():
+    """Contract v1.1 ``frame: false``: the table alone, no picture; /act maps its seq."""
+    observe = _observe("observe-elements-only.json")
+    state = voice_tools.step_state_from_observe(objective="Mute the sound", observe=observe, inputs=[], steps=[])
+    assert state["app"] == observe["elements"]["app"]
+    assert len(state["controls"]) == len(observe["elements"]["items"])
+    assert all(line.startswith("c") for line in state["controls"])
+    n = observe["elements"]["items"][0]["n"]
+    body = voice_tools.act_request("click", {"target": f"c{n}"}, observe=observe, input_text={})
+    assert body == {"frame_seq": observe["frame"]["seq"], "table_id": observe["elements"]["table_id"],
+                    "commands": [{"op": "el_press", "n": n}]}
+
+
+def test_a_window_frame_without_elements_is_a_step_with_no_controls():
+    """Contract v1.1 ``window: true, elements: false``: the window's picture alone (the step's frame)."""
+    observe = _observe("observe-window.json")
+    state = voice_tools.step_state_from_observe(objective="Mute the sound", observe=observe, inputs=[], steps=[])
+    assert state["app"] == "System Settings" and state["controls"] == []
+    assert [t["function"]["name"] for t in voice_tools.tools_for("voice_step", state)] == ["press_key", "done", "ask_person"]
+    assert max(observe["frame"]["width"], observe["frame"]["height"]) <= 768

@@ -278,13 +278,15 @@ def step_state(
     }
 
 
-# ── the computer helper's observe / act (ENG-5748 contract, v1) ─────────
+# ── the computer helper's observe / act (ENG-5748 contract, v1.1) ───────
 #
 # The step loop runs on the Mac helper's bridge (tests/fixtures/
-# computer_contract): ``POST /observe`` gives the element table, the step's
-# state is built from it (``step_state_from_observe``), POST /decide picks
-# the step, and ``act_request`` turns the pick into the bridge's
-# ``POST /act`` body. Control ids are ``c<n>``, ``n`` the table's own.
+# computer_contract): ``POST /observe`` gives the element table (``frame:
+# false`` for the table alone), the step's state is built from it
+# (``step_state_from_observe``), POST /decide picks the step (with the
+# window's picture, ``window: true``, as its frame when it is unsure), and
+# ``act_request`` turns the pick into the bridge's ``POST /act`` body.
+# Control ids are ``c<n>``, ``n`` the table's own.
 
 #: How far one scroll step moves, in points.
 SCROLL_POINTS = 400
@@ -303,8 +305,8 @@ def candidates_from_observe(elements: dict) -> list[dict]:
             "role": str(item.get("role") or "control"),
             "label": str(item.get("name") or ""),
             "value": None if item.get("secure") else item.get("value"),
-            # The element's container (the contract's ``path``, being added),
-            # else its dialog and layer.
+            # The element's container (contract v1.1's ``path``), else its
+            # dialog and layer.
             "path": str(item.get("path") or " > ".join(str(x) for x in (item.get("dialog"), item.get("layer")) if x)),
             "enabled": item.get("enabled") is not False,
         })
