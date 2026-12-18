@@ -206,9 +206,10 @@ class GitDirectories:
 def sandbox_codex() -> Path:
     try:
         from codex_cli_bin import bundled_codex_path
-    except ImportError as exc:
+
+        return Path(bundled_codex_path())
+    except (ImportError, FileNotFoundError) as exc:
         raise WorkspaceError("The sandbox for project checks is not available on this computer") from exc
-    return Path(bundled_codex_path())
 
 
 def sandboxed_argv(

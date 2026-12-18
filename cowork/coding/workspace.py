@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -262,6 +263,10 @@ def _git_executable() -> str:
     return "git"
 
 
+_WINDOWS_RUNNER_DIRECTORY_ERROR = "windows sandbox failed: CreateProcessWithLogonW failed: 267"
+_WINDOWS_READ_RETRY_DELAYS = (0.25, 1, 2, 4, 8, 10, 10)
+
+
 class GitRunner:
     """Shell-free Git boundary shared by macOS and Windows."""
 
@@ -404,28 +409,63 @@ class GitRunner:
                             break
                     common = self.run(working_directory, "rev-parse", "--git-common-dir", check=False, environment=environment)
                     storage = self.filter_storage(working_directory, (working_directory / common.stdout.strip()).resolve()) if common.returncode == 0 else []
+                    if sys.platform == "win32":
+                        # The runner starts under a different account. Its executable
+                        # search path need not include a per-user Git installation.
+                        executable = shutil.which("git.exe")
+                        if executable and os.path.isabs(executable):
+                            argv[0] = executable
                     argv = check_sandbox.sandboxed_argv(argv, policy, (), storage=storage)
-                result = subprocess.run(
-                    argv,
-                    cwd=str(working_directory),  # lgtm[py/path-injection]
-                    env=child_environment,
-                    input=input_text,
-                    stdin=stdin,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    stdout=output,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    timeout=timeout,
-                    shell=False,
-                )
+                # Codex 0.147.0 grants folder read access in a background helper.
+                # Only retry runner startup, before Git has produced any output.
+                retry = sandboxed_read and sys.platform == "win32" and output == subprocess.PIPE and stdin is None
+                delays = iter(_WINDOWS_READ_RETRY_DELAYS)
+                deadline = time.monotonic() + timeout
+                remaining = timeout
+                while True:
+                    result = subprocess.run(
+                        argv,
+                        cwd=str(working_directory),  # lgtm[py/path-injection]
+                        env=child_environment,
+                        input=input_text,
+                        stdin=stdin,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        stdout=output,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                        timeout=remaining,
+                        shell=False,
+                    )
+                    if not (
+                        retry and result.returncode == 1 and not result.stdout
+                        and (result.stderr or "").strip() == _WINDOWS_RUNNER_DIRECTORY_ERROR
+                    ):
+                        break
+                    delay = next(delays, None)
+                    if delay is None or time.monotonic() + delay >= deadline:
+                        break
+                    time.sleep(delay)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
         except FileNotFoundError as exc:
             raise GitUnavailableError("Git is not installed or is not available on PATH") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise WorkspaceError(f"Git could not run: {exc}") from exc
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "Git command failed").strip()
+            if (
+                sandboxed_read
+                and sys.platform == "win32"
+                and detail == _WINDOWS_RUNNER_DIRECTORY_ERROR
+            ):
+                raise WorkspaceError(
+                    "Windows sandbox could not start in this folder (error 267). "
+                    "Check that the folder is available locally and retry. "
+                    "If it persists, try another local folder or ask your administrator to check folder access."
+                )
             raise WorkspaceError(detail[:4_000])
         return result
 
