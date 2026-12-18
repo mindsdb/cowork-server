@@ -205,7 +205,7 @@ def test_the_datasource_report_migration_upgrades_and_downgrades(tmp_path, monke
     config = _alembic_config(uri)
     with engine.begin() as connection:
         config.attributes["connection"] = connection
-        command.downgrade(config, "b4e7d1a9c3f2")
+        command.downgrade(config, "e5283a1b2c3d")
     assert not {"datasource_grants", "datasource_lost"} & columns()
     with engine.begin() as connection:
         config.attributes["connection"] = connection
