@@ -213,6 +213,9 @@ class CodexEngineSession:
         # home that owns their rollout files. Keep that home under Cowork's
         # persistent data root instead of inheriting the launching shell's
         # CODEX_HOME (or the user's unrelated Codex Desktop state).
+        if config.windows_local:
+            from cowork.coding.windows_local import local_home
+            cowork_root = local_home(cowork_root)
         codex_home = codex_config.prepare_home(cowork_root=cowork_root)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
@@ -281,6 +284,10 @@ class CodexEngineSession:
             thread_params = launch.thread_params
             self._client.start()
             self._client.initialize()
+            if config.windows_local:
+                from cowork.coding.windows_local import ready
+                if not ready(self._client):
+                    raise RuntimeError("The Windows sandbox is not ready. Set up Local again.")
             self._register_skill_roots()
             if existing_session_id:
                 response = self._client.thread_resume(existing_session_id, thread_params)
