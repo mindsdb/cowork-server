@@ -481,6 +481,14 @@ FACTORY_LIBRARY_THREADS_PATH = FACTORY_LIBRARY_PAGES_PATH + "/{page_id}/threads"
 FACTORY_LIBRARY_THREAD_PATH = FACTORY_LIBRARY_THREADS_PATH + "/{thread_id}"
 FACTORY_LIBRARY_ATTACHMENT_PATH = FACTORY_LIBRARY_PAGES_PATH + "/attachment"
 FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH = FACTORY_LIBRARY_ATTACHMENT_PATH + "/availability"
+#: One level of a project's own Library folder, which the Library list's folder group reads as each folder opens
+#: (``cowork.factory.library_folder_tree``). Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_LIBRARY_FOLDER_TREE_PATH = "/api/v1/factory/library/folder-tree"
+#: How many of a folder level's own files one read answers when it names no ``limit``, and the most it answers.
+#: The list reads a long folder a part at a time, and a refresh reads each open level's loaded rows again in one
+#: read, up to the most. Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_FOLDER_LEVEL_PART = 200
+LIBRARY_FOLDER_LEVEL_MAX = 1_000
 
 #: The Library tray's routes. The window adds, lists and removes notes, and
 #: resolves a send or takes it back to the tray (Back to tray); desktop main

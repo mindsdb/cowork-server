@@ -68,7 +68,7 @@ from cowork.factory.library_contracts import (
 )
 from cowork.factory.findings_asks import sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_section import read_needs_your_word, unclosed_block_end, with_answer
-from cowork.factory.library_listing import listed
+from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
 from cowork.factory.mail import write_notice_in_transaction
@@ -2659,10 +2659,28 @@ def _own_folder_is_away(*, roots: LibraryRoots, project_id: str) -> bool:
         return False
 
 
+def own_folder_row(*, session: Session, project_id: str) -> FactoryProjectLibraryFolder | None:
+    """The project's own Library folder row, read in the caller's
+    transaction, or None for a project that keeps its pages in the store's
+    Library folder and for an id that names no Project."""
+    try:
+        return session.get(FactoryProjectLibraryFolder, UUID(project_id))
+    except ValueError:
+        # Only a Project's id, a UUID, names a folder row.
+        return None
+
+
+def page_names(*, folder: FactoryProjectLibraryFolder | None) -> NameFolding:
+    """How a project's Library folder compares names: the rule its Save
+    learned, or the store's Library folder's rule for a project with no
+    folder of its own (``folder`` None)."""
+    return NameFolding.of(folder) if folder is not None else NameFolding()
+
+
 def list_pages(
     *, db_uri: str, owner_user_id: str, project_id: str | None = None, work_item_id: str | None = None,
     writer_session_id: str | None = None, q: str = "", kinds: Sequence[str] = (), unread_only: bool = False,
-    include_trashed: bool = False, include_reminded: bool = False,
+    include_trashed: bool = False, include_reminded: bool = False, folder_tree: bool = False, path: str | None = None,
 ) -> list[PageListItem]:
     """The owner's pages, newest first. Archived pages come back only with
     ``include_trashed``. Each listed page with no pending write says whether
@@ -2671,11 +2689,28 @@ def list_pages(
     project whose own Library folder isn't there, as on a drive the person
     unplugged (``_own_folder_away``): each of those publishes would take the
     writer only to fail, at every list, so they wait for the folder, and the
-    first list, open or start after it is back publishes them."""
+    first list, open or start after it is back publishes them.
+
+    ``folder_tree`` leaves out the pages the Library list's folder group
+    reads a folder at a time (``folder_tree_page``), and still publishes
+    their pending writes under the same rule. ``path`` answers only the
+    project's page at that path in its Library folder, as the folder's
+    volume compares names (``page_names``), whatever ``folder_tree`` says,
+    so the window finds the page a relative link names. It needs
+    ``project_id``, and raises ``LibraryError`` ``project_required``
+    without one."""
+    if path is not None and project_id is None:
+        raise LibraryError("project_required")
     with read_transaction(db_uri=db_uri) as session:
         query = _page_query(
             owner_user_id=owner_user_id, project_id=project_id, include_trashed=include_trashed,
         ).where(LibraryPageRow.kind != "resume")
+        if path is not None:
+            assert project_id is not None
+            names = page_names(folder=own_folder_row(session=session, project_id=project_id))
+            query = query.where(LibraryPageRow.path_key == names.key(path=path))
+        elif folder_tree:
+            query = query.where(~folder_tree_page())
         # A reminder hides a page only in the Library. Its agent, work item,
         # file recovery and direct page links can still reach it.
         if not include_reminded:
@@ -2694,12 +2729,22 @@ def list_pages(
             query = query.where(page_text_matches(q=q))
         rows = session.exec(query.order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)).all()
         roots = library_roots(session=session, db_uri=db_uri)
-        # An archived page keeps its pending write until a Restore.
-        waiting = [page for page, _, _ in rows if page.pending_version is not None and page.trashed_at is None]
-        away = {project for project in {page.project_id for page in waiting} if _own_folder_is_away(
-            roots=roots, project_id=project,
-        )}
-        pending = [page.page_id for page in waiting if page.project_id not in away]
+        # An archived page keeps its pending write until a Restore. Each waiting page's project, by its id.
+        waiting = {
+            page.page_id: page.project_id for page, _, _ in rows
+            if page.pending_version is not None and page.trashed_at is None
+        }
+        if folder_tree and path is None:
+            # The folder group's pages are out of this list, and their reads publish only the part they answer.
+            tree_waiting = select(LibraryPageRow.page_id, LibraryPageRow.project_id).where(
+                LibraryPageRow.owner_user_id == owner_user_id, folder_tree_page(),
+                col(LibraryPageRow.pending_version).is_not(None),
+            )
+            if project_id is not None:
+                tree_waiting = tree_waiting.where(LibraryPageRow.project_id == project_id)
+            waiting.update(session.exec(tree_waiting).all())
+        away = {project for project in set(waiting.values()) if _own_folder_is_away(roots=roots, project_id=project)}
+        pending = [page_id for page_id, project in waiting.items() if project not in away]
         # A pending write puts a missing file back right after this list.
         file_states = _file_states(roots=roots, pages=[page for page, _, _ in rows if page.trashed_at is None])
         from cowork.factory.library_purge import delete_keeps_files
