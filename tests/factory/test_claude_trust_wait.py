@@ -437,8 +437,6 @@ async def test_a_writers_go_and_relaunch_leave_out_a_declined_repositorys_worktr
         session_id, seq, folders = await _writer(client, body, factory_home)
         decline(factory_home, body, resource="web")
         # The go's spawn leaves the declined repository's worktree off, as desktop main does.
-        full = await _writer_spawn(client, session_id, seq, folders, extra=[folders[1]["path"]])
-        assert (full.status_code, full.json()["detail"]) == (404, "launch_ended")
         assert (await _writer_spawn(client, session_id, seq, folders, extra=[])).status_code == 204
         await exited(client=client, agent=Agent(session_id, seq, CONVERSATION), quitting=False, exit_code=1, pid=PID)
         resumed = await relaunch(client=client, session_id=session_id, intent="resume", seq=seq)
@@ -458,6 +456,40 @@ async def test_a_writers_go_and_relaunch_leave_out_a_declined_repositorys_worktr
         spawned = await _writer_spawn(client, session_id, restored.json()["launch_seq"], folders,
                                       extra=[folders[1]["path"]])
     assert spawned.status_code == 204, spawned.text
+
+
+@pytest.mark.parametrize(("extra", "registers"), [
+    # Desktop main read the answers before a decline the person saved since, so it still names the worktree.
+    (lambda folders: [folders[1]["path"]], True),
+    # It read them before a trust saved since, so it leaves the worktree out.
+    (lambda folders: [], True),
+    # A folder the session holds no lease on is never passed.
+    (lambda folders: [folders[1]["path"], "/tmp/elsewhere"], False),
+    # The working folder is never passed as another folder, and no folder twice.
+    (lambda folders: [folders[0]["path"]], False),
+    (lambda folders: [folders[1]["path"], folders[1]["path"]], False),
+])
+async def test_a_claude_code_writers_spawn_may_leave_out_a_leased_worktree_and_names_no_other_folder(
+    api, body, factory_home, repositories, extra, registers,
+):
+    async with api as client:
+        session_id, seq, folders = await _writer(client, body, factory_home)
+        decline(factory_home, body, resource="web")
+        spawned = await _writer_spawn(client, session_id, seq, folders, extra=extra(folders))
+    if registers:
+        assert spawned.status_code == 204, spawned.text
+    else:
+        assert (spawned.status_code, spawned.json()["detail"]) == (404, "launch_ended")
+
+
+async def test_a_codex_writers_spawn_still_names_every_leased_folder(api, body, factory_home, repositories):
+    async with api as client:
+        session_id, seq, folders = await _writer(client, body, factory_home, pick=CODEX)
+        decline(factory_home, body, resource="web")
+        short = await _writer_spawn(client, session_id, seq, folders, extra=[])
+        assert (short.status_code, short.json()["detail"]) == (404, "launch_ended")
+        whole = await _writer_spawn(client, session_id, seq, folders, extra=[folders[1]["path"]])
+    assert whole.status_code == 204, whole.text
 
 
 async def test_a_declined_working_repository_keeps_the_working_folder(api, body, factory_home, repositories):

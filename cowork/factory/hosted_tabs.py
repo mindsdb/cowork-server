@@ -1,6 +1,7 @@
 """Persist the lifecycle of the desktop process separately from its terminal's visibility."""
 
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from sqlmodel import Session, col, select
@@ -9,7 +10,6 @@ from cowork.coding.skill_runtime import remove_skill_snapshot
 from cowork.common.paths import desktop_coding_root
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import AGENT_INTERRUPTED, get_ask_broker, withdraw_for_session_event
-from cowork.factory.claude_trust import declined_worktrees, launch_claude_trust
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned, session_key
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.kept_asks import keep_quit_closes_in_transaction, keep_withdrawn_in_transaction
@@ -62,6 +62,12 @@ def record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, e
     if (key := session_key(replaced)) is not None:
         remove_skill_snapshot(coding_root=desktop_coding_root(), session_id=key)
     return replaced
+
+
+def _kept_in_order(*, kept: Sequence[str], leased: Sequence[str]) -> bool:
+    """Whether ``kept`` is ``leased`` with some folders left out: each one once, in the leased order."""
+    rest = iter(leased)
+    return all(path in rest for path in kept)
 
 
 def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, expected_seq: int | None,
@@ -168,14 +174,16 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
             try:
                 folders = branch_worktrees.session_folders(session=db, session_id=session_id, owner=launch.user_id)
                 paths = [entry.folder.path for entry in folders]
-                if launch.harness == "claude_code" and paths:
-                    # Claude Code gets no worktree of a repository the Project declined, but for its working folder.
-                    dropped = declined_worktrees(
-                        trust=launch_claude_trust(session=db, project_id=launch.project_id), cwd=paths[0],
-                        folders=[entry.folder for entry in folders],
+                if launch.harness == "claude_code":
+                    # Claude Code goes without each worktree whose repository the Project declined, by the answers
+                    # desktop main read for this launch, and a decline or a trust saved since can differ from them.
+                    # So its spawn may leave out any leased worktree but the working one, and names no other folder.
+                    fits = bool(paths) and spawned.cwd == paths[0] and _kept_in_order(
+                        kept=spawned.extra_dirs, leased=paths[1:],
                     )
-                    paths = [path for path in paths if path not in dropped]
-                if not paths or [spawned.cwd, *spawned.extra_dirs] != paths or spawned.worktree != folders[0].folder.public_id:
+                else:
+                    fits = bool(paths) and [spawned.cwd, *spawned.extra_dirs] == paths
+                if not fits or spawned.worktree != folders[0].folder.public_id:
                     raise LaunchEnded(session_id)
                 branch_worktrees.confirm(session=db, session_id=session_id, owner=launch.user_id,
                                          project_id=launch.project_id, work_item_id=launch.work_item_id)
