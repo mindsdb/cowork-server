@@ -412,3 +412,68 @@ def test_a_mode_this_computer_cannot_prepare_is_refused_with_a_code() -> None:
     assert options.in_place_unavailable_code == WorkspaceReasonCode.in_place_other_computer
     # Older clients still read the sentence.
     assert "another computer" in (options.in_place_unavailable_reason or "")
+
+
+
+@pytest.mark.parametrize("in_project", [False, True])
+def test_windows_missing_git_is_detected_and_rechecked_before_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_project: bool,
+) -> None:
+    from types import SimpleNamespace
+    from cowork.coding import service as service_module, workspace as workspace_module
+
+    _windows_like(monkeypatch)
+    monkeypatch.setattr(service_module, "sys", SimpleNamespace(platform="win32"))
+    folder = tmp_path / "new folder"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="New project", folders=[ProjectFolder(id="app", name="App", path=str(folder))],
+        default_engine_id="fake", default_model="fake-model",
+    )) if in_project else None
+    project_id = project.id if project else None
+    real_executable = workspace_module._git_executable
+    monkeypatch.setattr(workspace_module, "_git_executable", lambda: str(tmp_path / "missing-git"))
+
+    for _ in range(2):
+        options = service.workspace_mode_options(project_id, None, str(folder) if not project else None)
+        assert options.supported == []
+        assert options.default is None
+        assert options.worktree_unavailable_code == WorkspaceReasonCode.git_unavailable
+        assert "not installed" in options.worktree_unavailable_reason
+        assert options.can_initialize_git is False
+    assert not (folder / ".git").exists()
+    assert service.list_sessions().items == []
+    # A fresh check discovers Git, but does not initialize or start anything.
+    monkeypatch.setattr(workspace_module, "_git_executable", real_executable)
+    options = service.workspace_mode_options(project_id, None, str(folder) if not project else None)
+    assert options.worktree_unavailable_code == WorkspaceReasonCode.not_a_repository
+    assert options.can_initialize_git is True
+    assert not (folder / ".git").exists()
+    assert service.list_sessions().items == []
+    options = service.initialize_git(str(folder) if not project else None, project_id)
+    assert options.supported == [WorkspaceMode.worktree]
+    created = service.create_session(SessionCreateRequest(
+        project_id=project_id, path=str(folder) if not project else None, prompt="Create a README",
+    ), CREDS, "fake", "fake-model")
+    assert wait_for_workspace(service, created.id).workspace_kind == WorkspaceKind.git_worktree
+
+
+def test_missing_git_does_not_remove_local_mode_on_mac(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from cowork.coding import service as service_module, workspace as workspace_module
+
+    monkeypatch.setattr(service_module, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("cowork.coding.workspace_mode._IN_PLACE_PLATFORMS", frozenset({sys.platform}))
+    monkeypatch.setattr(workspace_module, "_git_executable", lambda: str(tmp_path / "missing-git"))
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    service = service_with(tmp_path, FakeEngine())
+
+    options = service.workspace_mode_options(None, None, str(folder))
+
+    assert options.supported == [WorkspaceMode.in_place]
+    assert options.default == WorkspaceMode.in_place
+    assert options.worktree_unavailable_code == WorkspaceReasonCode.not_a_repository
