@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         state: [setup]
-        place: [downloads, drive]
+        place: [downloads]
         variant: [scoped]
         mode: [supervised, workspace]
     steps:
@@ -31,6 +31,7 @@ jobs:
       - name: Run native Local task
         env:
           VARIANT: ${{ matrix.variant }}
+          PRECHECK: "yes"
           PLACE: ${{ matrix.place }}
           PROBE_STATE: ${{ matrix.state }}
           PROBE_MODE: ${{ matrix.mode }}

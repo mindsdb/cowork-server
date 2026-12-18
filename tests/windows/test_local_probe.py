@@ -203,6 +203,11 @@ def test_local_probe(monkeypatch, tmp_path):
             finally:
                 model.close()
         if os.environ["PLACE"] == "downloads":
+            if os.getenv("PRECHECK") == "yes":
+                before_test = metadata_access(parent, "snapshot")
+                metadata_access(parent, "grant")
+                after_test = metadata_access(parent, "remove")
+                print("ROUNDTRIP", repr(before_test), repr(after_test))
             for ancestor in (parent, root):
                 snapshots[ancestor] = metadata_access(ancestor, "snapshot")
                 metadata_access(ancestor, "grant")
@@ -281,6 +286,7 @@ def test_local_probe(monkeypatch, tmp_path):
             after = metadata_access(ancestor, "remove")
             print("RESTORED", ancestor.name, before == after)
             if before != after:
+                print("DELTA", repr(before), repr(after))
                 failures.append(ancestor.name)
         temp.unlink(missing_ok=True)
         profile.unlink(missing_ok=True)
