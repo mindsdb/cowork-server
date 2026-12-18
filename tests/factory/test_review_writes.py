@@ -42,7 +42,7 @@ world = draft_pr_world.world
 #: The work item's own PR, and a PR on the same repository that isn't the work item's.
 OWN, OTHER = 7, 8
 REPO = "acme/alpha"
-LOGIN = "lucas-review-bot"
+REVIEW_BOT = "lucas-review-bot"
 #: The reply Review drafted for the first thread.
 REPLY = "Fixed in the latest commit: the retry now backs off."
 
@@ -79,7 +79,7 @@ class FakePullRequest:
         self.github.writes.append(("reply", self.number, comment_id, body))
         thread = next(thread for thread in self.github.threads[self.number]
                       if thread.comments[0].database_id == comment_id)
-        posted = _comment(n=len(thread.comments) + 50, author=self.github.login, body=body, thread=thread.id)
+        posted = _comment(n=len(thread.comments) + 50, author=self.github.signed_in_as, body=body, thread=thread.id)
         thread.comments.append(posted)
         if self.github.lose_reply:
             raise WorkspaceError("GitHub did not answer")
@@ -96,7 +96,7 @@ class FakePullRequest:
 class FakeGitHub:
     """GitHub's PRs on ``acme/alpha``, its account and each write the tools sent."""
 
-    login: str = LOGIN
+    signed_in_as: str = REVIEW_BOT
     threads: dict[int, list[UnresolvedReviewThread]] = field(default_factory=dict)
     resolved: set[str] = field(default_factory=set)
     writes: list[tuple] = field(default_factory=list)
@@ -122,7 +122,7 @@ class FakeIntegrations:
         return FakePullRequest(github=self.github, number=number)
 
     def github_login(self, project, connection_name, *, github_origin) -> str:
-        return self.github.login
+        return self.github.signed_in_as
 
     def close(self) -> None:
         return None
@@ -259,7 +259,7 @@ async def test_a_reply_opens_one_card_that_shows_it_whole_and_allow_once_posts_i
     assert row.kind == "reaches_people" and row.summary == f"Reply to a review thread on {REPO}#{OWN}"
     assert row.review_write == {
         "action": "reply", "repo": REPO, "number": OWN, "url": f"https://github.com/acme/alpha/pull/{OWN}",
-        "login": LOGIN, "thread_id": "T_1", "path": "sync/retry.py", "line": 12,
+        "login": REVIEW_BOT, "thread_id": "T_1", "path": "sync/retry.py", "line": 12,
         "thread_url": f"https://github.com/acme/alpha/pull/{OWN}#discussion_r1001", "body": REPLY,
     }
     assert (row.grant["type"], row.grant["tool_name"]) == ("mcp_tool", "mcp__cowork__pr_thread_reply")
@@ -449,9 +449,9 @@ async def test_reviewers_need_a_name_and_no_repeats(review):
 
 
 async def test_a_reply_already_on_the_thread_opens_no_card(review):
-    review.github.threads[OWN][0].comments.append(_comment(n=3, author=LOGIN, body=REPLY, thread="T_1"))
+    review.github.threads[OWN][0].comments.append(_comment(n=3, author=REVIEW_BOT, body=REPLY, thread="T_1"))
     result = await _call(review, "pr_thread_reply", **_reply())
-    assert isinstance(result, Refused) and result.text.startswith(f"already_posted: {LOGIN} already posted")
+    assert isinstance(result, Refused) and result.text.startswith(f"already_posted: {REVIEW_BOT} already posted")
     assert _open_review_cards(review.world) == [] and review.github.writes == []
 
 
@@ -459,7 +459,7 @@ async def test_a_reply_that_lands_while_the_card_waits_posts_nothing_more(review
     task = asyncio.create_task(_call(review, "pr_thread_reply", **_reply()))
     row = await _card(review, task)
     # The same account posts the reply by hand while the card waits.
-    review.github.threads[OWN][0].comments.append(_comment(n=3, author=LOGIN, body=REPLY, thread="T_1"))
+    review.github.threads[OWN][0].comments.append(_comment(n=3, author=REVIEW_BOT, body=REPLY, thread="T_1"))
     await answer(review.world, row, {"decision": "allow_once"})
     assert await task == {"url": f"https://github.com/acme/alpha/pull/{OWN}#discussion_r1003", "already_posted": True}
     assert review.github.writes == []
@@ -493,7 +493,7 @@ async def test_a_spent_approval_writes_nothing_more(review):
 async def test_a_connection_that_now_signs_in_as_another_account_writes_nothing(review):
     task = asyncio.create_task(_call(review, "pr_thread_reply", **_reply()))
     row = await _card(review, task)
-    review.github.login = "someone-else"
+    review.github.signed_in_as = "someone-else"
     await answer(review.world, row, {"decision": "allow_once"})
     result = await task
     assert isinstance(result, Refused) and result.text.startswith("go_changed:")
