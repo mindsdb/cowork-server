@@ -1176,7 +1176,7 @@ def no_server_work(monkeypatch):
     """The server's own read of the work finds nothing, at once."""
     from cowork.services import voice_screen
 
-    async def none(scope):
+    async def none(scope, running_turns=None):
         return None
 
     monkeypatch.setattr(voice_screen, "work_now", none)
@@ -1214,7 +1214,7 @@ async def test_screen_text_cant_forge_a_block(inference, mac, no_server_work):
 async def test_the_servers_own_read_of_the_work_wins_over_the_clients(monkeypatch, inference):
     from cowork.services import voice_screen
 
-    async def server(scope):
+    async def server(scope, running_turns=None):
         return voice_screen.WorkContext(task="Pricing page copy", status="idle", result="Here is the draft.")
 
     monkeypatch.setattr(voice_screen, "work_now", server)

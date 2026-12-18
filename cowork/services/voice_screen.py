@@ -27,6 +27,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -151,25 +152,30 @@ def _text_of(content: Any) -> str:
     return ""
 
 
-async def work_now(scope: Any) -> WorkContext | None:
+#: The conversations with a turn running, as ``{"in_flight": [{conversation_id, ...}]}``
+#: (the responses endpoint's ``in_flight_list``, which the caller passes in:
+#: services import nothing from the API package).
+RunningTurns = Callable[[Any], Awaitable[dict]]
+
+
+async def work_now(scope: Any, running_turns: RunningTurns | None = None) -> WorkContext | None:
     """The person's work as the server sees it: a task with a turn running
     (the newest), else the latest task, with its last words. None when it
     can't be read in WORK_TIMEOUT_S. Never raises."""
     try:
-        return await asyncio.wait_for(_work_now(scope), WORK_TIMEOUT_S)
+        return await asyncio.wait_for(_work_now(scope, running_turns), WORK_TIMEOUT_S)
     except Exception:
         logger.info("voice screen: no work read", extra={"event": "voice_work_unread"}, exc_info=True)
         return None
 
 
-async def _work_now(scope: Any) -> WorkContext | None:
-    from cowork.api.v1.endpoints.responses import in_flight_list
+async def _work_now(scope: Any, running_turns: RunningTurns | None) -> WorkContext | None:
     from cowork.db.units import run_db
     from cowork.models.message import Message
     from cowork.services.conversations import _MESSAGE_ORDER_NEWEST_FIRST, ConversationService
 
     try:
-        running = {str(row["conversation_id"]) for row in (await in_flight_list(scope))["in_flight"]}
+        running = {str(row["conversation_id"]) for row in (await running_turns(scope))["in_flight"]} if running_turns else set()
     except Exception:
         running = set()
 

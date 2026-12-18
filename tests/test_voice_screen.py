@@ -24,12 +24,18 @@ def test_the_work_is_the_persons_latest_task_read_by_the_server():
         work = asyncio.run(voice_screen.work_now(LOCAL_SCOPE))
         assert work is not None
         assert work.task == "Voice screen work probe" and work.status == "idle"
+
+        async def running(scope):
+            return {"in_flight": [{"conversation_id": created.json()["id"]}]}
+
+        busy = asyncio.run(voice_screen.work_now(LOCAL_SCOPE, running))
+        assert busy is not None and busy.status == "running"
     finally:
         client.delete(f"/api/v1/conversations/{created.json()['id']}")
 
 
 def test_a_read_that_fails_is_none(monkeypatch):
-    async def boom(scope):
+    async def boom(scope, running_turns):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(voice_screen, "_work_now", boom)

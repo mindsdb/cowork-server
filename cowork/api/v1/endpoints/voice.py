@@ -213,7 +213,9 @@ def _screen_round(scope: TenantScope, body: VoiceOperateRequest) -> voice_screen
     pictured = bool(body.messages and body.messages[-1].image)
     if body.screen is None and body.work is None and body.frame is None and not pictured:
         return None
-    work_task = asyncio.create_task(voice_screen.work_now(scope))
+    from cowork.api.v1.endpoints.responses import in_flight_list
+
+    work_task = asyncio.create_task(voice_screen.work_now(scope, in_flight_list))
     _BACKGROUND.add(work_task)
     work_task.add_done_callback(_BACKGROUND.discard)
     return voice_screen.ScreenRound(scope=scope, screen=body.screen, work=body.work, work_task=work_task, frame=body.frame)
