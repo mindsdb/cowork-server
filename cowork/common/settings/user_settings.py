@@ -902,6 +902,24 @@ class UserSettings(Settings):
         title="Computer Control Enabled",
         description="Let the agent see and control this Mac from the floating voice widget (beta).",
     )
+    # Which risky clicks the app's guard asks about, once, at the click (pill
+    # or voice), while computer control runs. The person's own, like
+    # computer_control_enabled; the server never asks itself.
+    computer_ask_before_delete: bool = Field(
+        default=True,
+        title="Ask Before Deleting",
+        description="Computer control asks before deleting anything.",
+    )
+    computer_ask_before_buy: bool = Field(
+        default=False,
+        title="Ask Before Buying",
+        description="Computer control asks before buying or paying for anything.",
+    )
+    computer_ask_before_send: bool = Field(
+        default=False,
+        title="Ask Before Sending",
+        description="Computer control asks before sending a message or email.",
+    )
     # `hub_workspace_id`, not `workspace_id`: in this repo `workspace` already
     # means a filesystem location (the per-conversation private directory, the
     # project tree, the paths on AntonSettings), and that meaning is load-bearing

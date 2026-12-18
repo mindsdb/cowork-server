@@ -228,6 +228,29 @@ def test_computer_control_is_off_by_default_and_the_persons_own(client):
     assert get_user_settings(LOCAL_SCOPE).computer_control_enabled is True
 
 
+@pytest.mark.parametrize(("key", "default"), [
+    ("computer_ask_before_delete", True),
+    ("computer_ask_before_buy", False),
+    ("computer_ask_before_send", False),
+])
+def test_what_computer_control_asks_before_is_the_persons_own(client, key, default):
+    """The app's guard asks once, at the click: before deleting by default, and
+    before buying or sending only once the person turns it on."""
+    from cowork.common.settings.user_settings import UserSettings, get_user_settings, setting_is_org_scoped
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    assert UserSettings.model_fields[key].default is default
+    assert getattr(UserSettings(), key) is default
+    assert setting_is_org_scoped(key) is False
+    flipped = not default
+    assert client.put(f"/api/v1/settings/{key}", json={"value": str(flipped).lower()}).status_code == 200
+    stored = {row["key"]: row["value"] for row in client.get("/api/v1/settings/").json()}
+    assert stored[key].lower() == str(flipped).lower()
+    assert getattr(get_user_settings(LOCAL_SCOPE), key) is flipped
+    assert client.delete(f"/api/v1/settings/{key}").status_code in (200, 204)
+    assert getattr(get_user_settings(LOCAL_SCOPE), key) is default
+
+
 # ── registering the bridge ─────────────────────────────────────────────────
 
 
