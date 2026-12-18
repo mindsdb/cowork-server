@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlmodel import Session, col, delete, func, select
+from sqlmodel import Session, col, delete, func, or_, select
 
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory import measurement_rollup_tables as totals
@@ -122,9 +122,10 @@ def stored_work_item_id(*, session: Session, work_item_id: str) -> str | None:
     return canonical
 
 
-def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[WorkItem]:
+def _read_many(*, session: Session, rows: list[FactoryWorkItemRow], with_repositories: bool = True) -> list[WorkItem]:
     """Build each row's record with one query per child table, whatever the number of rows, and one read of each
-    Project's repositories for their tier keys."""
+    Project's repositories for their tier keys. Without ``with_repositories`` it reads no repository row and no
+    Project, and each record's ``repositories`` is empty, so only a caller that drops the field passes False."""
     ids = [row.id for row in rows]
     session_ids: dict[str, list[str]] = {row_id: [] for row_id in ids}
     for work_item_id, session_id in session.exec(
@@ -134,12 +135,13 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
     ):
         session_ids[work_item_id].append(session_id)
     repositories: dict[str, list[FactoryWorkItemRepositoryRow]] = {row_id: [] for row_id in ids}
-    for repo in session.exec(
-        select(FactoryWorkItemRepositoryRow)
-        .where(col(FactoryWorkItemRepositoryRow.work_item_id).in_(ids))
-        .order_by(col(FactoryWorkItemRepositoryRow.position))
-    ):
-        repositories[repo.work_item_id].append(repo)
+    if with_repositories:
+        for repo in session.exec(
+            select(FactoryWorkItemRepositoryRow)
+            .where(col(FactoryWorkItemRepositoryRow.work_item_id).in_(ids))
+            .order_by(col(FactoryWorkItemRepositoryRow.position))
+        ):
+            repositories[repo.work_item_id].append(repo)
     rollups = {
         key: {"outcome": outcome or "open", "finished_at": finished_at, "took_hours": took,
               "first_estimate_high_hours": high if took is not None else None}
@@ -191,15 +193,23 @@ def _read(*, session: Session, row: FactoryWorkItemRow) -> WorkItem:
     return _read_many(session=session, rows=[row])[0]
 
 
-def read_owner_work_items(*, session: Session, owner_user_id: str) -> list[WorkItem]:
-    """Every work item the owner has, oldest first by creation time and then by
-    ID, read in the caller's transaction."""
-    rows = list(session.exec(
-        select(FactoryWorkItemRow)
-        .where(FactoryWorkItemRow.owner_user_id == owner_user_id)
-        .order_by(col(FactoryWorkItemRow.created_at), col(FactoryWorkItemRow.id))
-    ))
-    return _read_many(session=session, rows=rows)
+def read_owner_work_items(
+    *, session: Session, owner_user_id: str, with_repositories: bool, with_dropped: bool,
+) -> list[WorkItem]:
+    """The owner's work items, oldest first by creation time and then by ID, read in the caller's transaction.
+    Without ``with_dropped`` it leaves out each work item whose ``closed_reason`` is ``dropped`` and whose close is
+    settled; a dropped item with a ``pending_close`` stays, since the window finishes that close from it. Without
+    ``with_repositories`` each record's ``repositories`` is empty and unread (``_read_many``)."""
+    query = select(FactoryWorkItemRow).where(FactoryWorkItemRow.owner_user_id == owner_user_id)
+    if not with_dropped:
+        # The close writes ``state`` and ``closed_reason`` together, and Reopen clears ``closed_reason``.
+        query = query.where(or_(
+            col(FactoryWorkItemRow.closed_reason).is_(None),
+            col(FactoryWorkItemRow.closed_reason) != "dropped",
+            col(FactoryWorkItemRow.pending_close).is_not(None),
+        ))
+    rows = list(session.exec(query.order_by(col(FactoryWorkItemRow.created_at), col(FactoryWorkItemRow.id))))
+    return _read_many(session=session, rows=rows, with_repositories=with_repositories)
 
 
 def _add_repositories(
