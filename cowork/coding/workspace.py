@@ -196,7 +196,7 @@ def _platform_config_args() -> tuple[str, ...]:
 _NO_FILTER_COMMANDS = {
     "config", "rev-parse", "var", "init", "symbolic-ref", "check-ref-format", "update-ref", "for-each-ref",
     "show-ref", "merge-base", "rev-list", "branch", "remote", "ls-remote", "write-tree", "commit-tree",
-    "stripspace", "check-attr", "pack-objects", "unpack-objects",
+    "stripspace", "check-attr", "pack-objects", "unpack-objects", "--version",
 }
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
 
@@ -239,6 +239,25 @@ def _host_safety_args(args: tuple[str, ...]) -> tuple[str, ...]:
         return ()
     # An fsmonitor setting names a program, which may live in the checkout.
     return ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false")
+
+
+def _git_executable() -> str:
+    if sys.platform != "win32" or shutil.which("git"):
+        return "git"
+    # A new installer updates the registry PATH, not the running app's copy.
+    # Recheck standard Git for Windows locations on every call so recovery
+    # also works when Git was installed after this server started.
+    locations = [
+        (os.environ.get("ProgramFiles"), Path("Git/cmd/git.exe")),
+        (os.environ.get("ProgramFiles(x86)"), Path("Git/cmd/git.exe")),
+        (os.environ.get("LOCALAPPDATA"), Path("Programs/Git/cmd/git.exe")),
+    ]
+    for parent, relative in locations:
+        if parent:
+            candidate = Path(parent) / relative
+            if candidate.is_absolute() and candidate.is_file():
+                return str(candidate)
+    return "git"
 
 
 class GitRunner:
@@ -348,7 +367,7 @@ class GitRunner:
                 # A read keeps the repository's filters, so a required one
                 # still converts content. It runs them inside the sandbox.
                 drivers = ()
-            argv = ["git", *_platform_config_args(), *_host_safety_args(args), *drivers, *args]
+            argv = [_git_executable(), *_platform_config_args(), *_host_safety_args(args), *drivers, *args]
             with ExitStack() as resources:
                 output = subprocess.PIPE
                 if sandboxed_read:

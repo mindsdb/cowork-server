@@ -546,6 +546,7 @@ def test_git_runner_enables_long_paths_only_on_windows(
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(workspace_module.sys, "platform", platform)
+    monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(subprocess, "run", record)
 
     GitRunner().run(tmp_path, "status")
@@ -1067,3 +1068,51 @@ def test_an_author_only_environment_is_still_a_missing_identity(monkeypatch: pyt
         WorkspaceManager(tmp_path / "coding").check_git_identity(str(repo))
 
     assert raised.value.missing == ["user.name", "user.email"]
+
+
+
+@pytest.mark.parametrize(("env_key", "relative"), [
+    ("ProgramFiles", "Git/cmd/git.exe"),
+    ("ProgramFiles(x86)", "Git/cmd/git.exe"),
+    ("LOCALAPPDATA", "Programs/Git/cmd/git.exe"),
+])
+def test_windows_finds_git_installed_after_the_server_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_key: str, relative: str,
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(workspace_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(env_key, str(tmp_path))
+    assert workspace_module._git_executable() == "git"
+
+    executable = tmp_path / relative
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+
+    assert workspace_module._git_executable() == str(executable)
+    # An existing PATH installation continues to take precedence.
+    monkeypatch.setattr(shutil, "which", lambda _name: "/existing/git")
+    assert workspace_module._git_executable() == "git"
+
+
+def test_git_installation_fallback_is_windows_only_and_ignores_relative_locations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    executable = tmp_path / "Git/cmd/git.exe"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.setattr(workspace_module, "sys", SimpleNamespace(platform="darwin"))
+    assert workspace_module._git_executable() == "git"
+    monkeypatch.setattr(workspace_module, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("ProgramFiles", ".")
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert workspace_module._git_executable() == "git"
