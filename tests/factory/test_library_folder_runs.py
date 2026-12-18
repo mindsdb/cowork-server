@@ -12,7 +12,7 @@ from uuid import UUID
 import pytest
 from sqlmodel import select
 
-from cowork.factory import library_folder
+from cowork.factory import library, library_folder
 from cowork.factory.library_folder import (
     list_library_folders_at_start,
     list_project_library_folder,
@@ -350,16 +350,16 @@ def test_a_shutdown_stops_a_saves_run_after_its_committed_batches(
         _put(folder=notes, path=name, body=f"# {name}\n".encode())
     monkeypatch.setattr(library_folder, "LISTING_BATCH_PAGES", 1)
     second = _Hold()
-    read_batches = library_folder._read_batches
+    batches = library_folder._batches
 
-    def held_reads(**options):
-        for index, read in enumerate(read_batches(**options)):
+    def held_batches(**options):
+        for index, batch in enumerate(batches(**options)):
             if index == 1:
-                # The second batch waits, read but unwritten, until the shutdown has set the stop.
+                # The second batch waits, taken up but unwritten, until the shutdown has set the stop.
                 second.wait()
-            yield read
+            yield batch
 
-    monkeypatch.setattr(library_folder, "_read_batches", held_reads)
+    monkeypatch.setattr(library_folder, "_batches", held_batches)
 
     with _saving(db_uri=db_uri, project_id=project, folder=notes) as saved:
         saved()
@@ -419,18 +419,21 @@ def test_a_failed_run_says_how_far_it_got_and_why(
 
 
 def test_a_saves_run_ends_with_the_files_it_skipped_and_every_file_taken_up(
-    factory_home, factory_work_item_project, notes,
+    factory_home, factory_work_item_project, notes, monkeypatch,
 ):
     """The Save answers no listing, so its run carries what the listing skipped, each file with its reason, and
-    ``done`` counts a skipped file too, so it reaches ``total``."""
+    ``done`` counts a skipped file too, so it reaches ``total``. A file that isn't UTF-8 text lists, since the
+    listing reads no file."""
     db_uri, project = factory_home.db_uri, factory_work_item_project
+    monkeypatch.setattr(library, "LIBRARY_MAX_BODY_BYTES", 16)
     _put(folder=notes, path="a.md", body=b"# A\n")
     _put(folder=notes, path="latin-1.md", body=b"# Caf\xe9\n")
+    _put(folder=notes, path="large.md", body=b"# Over the size limit\n")
 
     with _saving(db_uri=db_uri, project_id=project, folder=notes) as saved:
         saved()
     ended = wait_for_library_folder_run(db_uri=db_uri, project_id=project, timeout=WAIT)
 
     assert ended is not None
-    assert (ended.phase, ended.total, ended.done, ended.listed, ended.unlisted_files) == ("listed", 2, 2, 1, 1)
-    assert [(file.path, file.reason) for file in ended.skipped_files] == [("latin-1.md", "not_utf8")]
+    assert (ended.phase, ended.total, ended.done, ended.listed, ended.unlisted_files) == ("listed", 3, 3, 2, 1)
+    assert [(file.path, file.reason) for file in ended.skipped_files] == [("large.md", "too_large")]

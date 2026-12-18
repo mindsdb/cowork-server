@@ -113,8 +113,8 @@ def test_a_save_with_no_hand_over_lists_each_top_level_file_as_a_source_beside_i
 ):
     """The coordinator's first launch made the project's four pages from their templates, and nobody changed them.
     The person then saves their notes folder, which holds a README.md, a context.md, a state.md and a log.md at its
-    top, and keeps all four as ordinary pages. Each file lists beside the project's page as a source, its version 1 by an
-    outside writer, and the templates stay the project's pages, listed, with their files copied into the folder. No
+    top, and keeps all four as ordinary pages. Each file lists beside the project's page as a source, with no version
+    until its first read, and the templates stay the project's pages, listed, with their files copied into the folder. No
     project page goes to Archived, so no Restore can ever list a second page of a kind, and the coordinator's next go
     makes no page."""
     db_uri, project_id = factory_home.db_uri, factory_work_item_project
@@ -128,7 +128,7 @@ def test_a_save_with_no_hand_over_lists_each_top_level_file_as_a_source_beside_i
     assert {kind: listed[kind] for kind in PROJECT_NOTE_KINDS} == templates
     assert sorted(set(listed) - set(PROJECT_NOTE_KINDS)) == sorted(FILES)
     for name, kind in KIND_OF.items():
-        assert _versions(factory_home, listed[name]) == [(1, "external", None)]
+        assert _versions(factory_home, listed[name]) == []
         assert _versions(factory_home, templates[kind]) == [(1, "user", OWNER)]
         assert _project_page(db_uri=db_uri, project_id=project_id, kind=kind) == templates[kind]
         assert (notes / _row_path(db_uri=db_uri, page_id=templates[kind])).read_bytes() == TEMPLATE[kind][1].encode()
@@ -203,7 +203,7 @@ def test_a_save_ends_the_same_whether_the_coordinator_started_before_it_or_not(
         assert sorted(listed) == ["README.md", "context", "log", "log.md", "readme", "state"]
         assert saved.project_page_files == []
         for kind, name in at_top.items():
-            assert _versions(factory_home, listed[name]) == [(1, "external", None)]
+            assert _versions(factory_home, listed[name]) == []
             assert _versions(factory_home, listed[kind]) == [(1, "user", OWNER)]
     assert read_library_folder(db_uri=db_uri, project_id=UUID(project_id)).project_page_files == saved.project_page_files
 
@@ -410,7 +410,7 @@ def test_a_file_added_after_the_save_lists_as_a_source_beside_its_page_at_look_f
     listed = _pages(db_uri=db_uri, project_id=project_id, listed=True)
     assert _pages(db_uri=db_uri, project_id=project_id, listed=False) == {}
     assert listed["readme"] == templates["readme"]
-    assert _versions(factory_home, listed["README.md"]) == [(1, "external", None)]
+    assert _versions(factory_home, listed["README.md"]) == []
     assert _project_page(db_uri=db_uri, project_id=project_id, kind="readme") == templates["readme"]
     assert template_file.read_bytes() == TEMPLATE["readme"][1].encode()
 
@@ -617,8 +617,9 @@ async def test_no_agent_but_the_current_coordinator_writes_a_listed_page_and_non
     for name, body in FILES.items():
         assert (notes / name).read_bytes() == body
     assert (notes / "plans/retry.md").read_bytes() == b"# Retry plan\n\nTwice.\n"
+    # The source keeps no version: no refused write read its file.
     for key, page_id in listed.items():
-        assert _versions(factory_home, page_id) == (HANDED_OVER if key in PROJECT_NOTE_KINDS else HANDED_OVER[:1])
+        assert _versions(factory_home, page_id) == (HANDED_OVER if key in PROJECT_NOTE_KINDS else [])
 
 
 async def test_a_log_entry_goes_under_the_persons_title_and_after_their_front_matter_never_above_it(
@@ -738,6 +739,8 @@ async def test_the_persons_save_of_their_own_context_file_ends_its_reference_dat
     async with api as client, hooks(factory_home) as mcp:
         coord = await coordinator(client, factory_home, project_id=project_id)
         before = await library_call(mcp, coord.token, "library_read", address="project:context")
+        # The person saves the source from the window, which opened it first and so kept its file as version 1.
+        assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=listed["plans/retry.md"]).version == 1
         for page_id, base, markdown in ((listed["context"], 2, "# Context\n\nRun the tests with pnpm. Mine.\n"),
                                         (listed["plans/retry.md"], 1, "# Retry plan\n\nTwice. Mine.\n")):
             library.save_page_version(

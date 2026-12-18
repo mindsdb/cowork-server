@@ -38,9 +38,10 @@ class LibraryFolderRun(BaseModel):
     phase: LibraryFolderRunPhase
     #: The Markdown files the walk has counted so far, ignored ones left out.
     found: int
-    #: The files the listing reads and lists, once the walk ends and the listing knows which are new.
+    #: The files the listing lists, once the walk ends and the listing knows which are new.
     total: int | None
-    #: The files of ``total`` the listing has taken up so far, the ones it skipped or found gone included.
+    #: The files of ``total`` the listing has taken up so far, before their batch's write, the ones it skipped
+    #: included. It reaches ``total`` before the run waits for its watches.
     done: int
     #: The pages the listing has written. A failed run answers only those its writes committed.
     listed: int
@@ -98,7 +99,7 @@ class Run:
         ended = self.ended
         return LibraryFolderRun(
             id=self.id, kind=self.kind, phase=phase, found=self.walk.markdown_files, total=self.count.total,
-            done=self.count.read,
+            done=self.count.prepared,
             listed=ended.listed if ended is not None else self.count.committed,
             unlisted_files=ended.unlisted_files if ended is not None else 0,
             unread_folders=ended.unread_folders if ended is not None else 0,
@@ -146,6 +147,13 @@ def library_folder_run(*, db_uri: str, project_id: str) -> LibraryFolderRun | No
     with _runs_lock:
         run = _runs.get((db_uri, project_id))
     return None if run is None else run.answer()
+
+
+def running_project_ids(*, db_uri: str) -> frozenset[str]:
+    """The projects of the store whose run goes now, whose unread pages the word index's pass leaves until the
+    run's end kicks it (``cowork.factory.library_text_index``)."""
+    with _runs_lock:
+        return frozenset(project_id for (store, project_id), run in _runs.items() if store == db_uri and run.running)
 
 
 def stop_library_folder_runs(*, timeout: float = _STOP_WAIT_SECONDS) -> None:

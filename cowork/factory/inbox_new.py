@@ -51,7 +51,6 @@ NewLineCode = Literal[
     "ask.question", "ask.plan_review", "ask.next_agent", "ask.next_agent_final", "ask.next_agent_ended",
     "ask.next_agent_sent_back", "ask.sign_off", "ask.reaches_people", "ask.draft_pr",
     "ask.linear_ticket", "ask.linear_sub_issues", "ask.linear_update",
-    "ask.review_reviewers", "ask.review_reply", "ask.review_resolve",
     "trust_pending", "setup_pending", "waiting", "report.findings", "report.plan", "report.answer",
     "pr.opened", "pr.merged", "pr.closed", "ci.failing", "ci.passing_again", "part.done", "part.failed",
     "failed", "interrupted", "resume_needed", "mail.stopped", "mail.loop_stopped", "mail.permission_class",
@@ -73,11 +72,11 @@ class NewLineParams(BaseModel):
     #: pushes, the Linear issue that a Linear ask changes or adds sub-issues to, or the name of the folder a Claude
     #: Code agent waits to trust (``trust_pending``).
     target: str | None = None
-    #: The repository, as ``owner/name``, that a draft PR ask opens its PR on, or that holds a review write's PR.
+    #: The repository, as ``owner/name``, that a draft PR ask opens its PR on.
     repo: str | None = None
     #: A page's summary line (``library_contracts.summary_line``).
     summary: str | None = None
-    #: A PR's number, such as the PR a review write writes on.
+    #: A PR's number.
     number: int | None = None
     #: The failing CI checks.
     checks: list[str] = Field(default_factory=list)
@@ -171,15 +170,6 @@ def _linear_line(*, agent: FlowAgent | None, write: dict | str) -> NewLine:
     return NewLine(code="ask.reaches_people", params=NewLineParams(agent=agent))
 
 
-def _review_line(*, agent: FlowAgent | None, write: dict | str) -> NewLine:
-    """The line of one of Review's GitHub writes, from the card its event stored. A card the event's bounds cut whole
-    is plain text, and its line then says only that the ask reaches other people."""
-    match write:
-        case {"action": "reviewers" | "reply" | "resolve" as action, "repo": str() as repo, "number": int() as number}:
-            return NewLine(code=f"ask.review_{action}", params=NewLineParams(agent=agent, repo=repo, number=number))
-    return NewLine(code="ask.reaches_people", params=NewLineParams(agent=agent))
-
-
 def _ask_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
     data = row.data
     kind = data.get("kind")
@@ -226,9 +216,6 @@ def _ask_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
         # A Linear ask's summary is the sidecar's English too, so its line says which write it is and names the issue.
         if (write := data.get("linear_write")) is not None:
             return _linear_line(agent=agent, write=write)
-        # A review write's summary is the sidecar's English too, so its line says which write it is and names the PR.
-        if (write := data.get("review_write")) is not None:
-            return _review_line(agent=agent, write=write)
         # A draft PR call whose input the card can't show keeps the tool's name as its summary, which names no action.
         tool = (data.get("grant") or {}).get("tool_name")
         target = None if tool == DRAFT_PR_HOOK_TOOL else data.get("summary")

@@ -380,9 +380,8 @@ def prompt_gone_in_transaction(*, session: Session, row: AskRow, at: datetime, s
 
 def held_by_tool_call(*, row: AskRow | OpenAsk) -> bool:
     """Whether the agent's own Cowork tool call holds the ask and waits for its answer: an ``ask_user``
-    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), the
-    card of a ticket or an update in Linear (``cowork.factory.linear_writes``), or the card of one of Review's GitHub
-    writes (``cowork.factory.review_writes``)."""
+    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), or the
+    card of a ticket or an update in Linear (``cowork.factory.linear_writes``)."""
     return row.source == "mcp" and row.kind in ("question", "reaches_people")
 
 
@@ -1052,12 +1051,6 @@ class AskBroker:
 
             self._require_oldest(session=session, row=row)
             answer_linear(db=session, row=row, body=body)
-            return _Reservation(ask_from_row(row=row))
-        if row.review_write is not None:
-            from cowork.factory.review_writes import answer_review
-
-            self._require_oldest(session=session, row=row)
-            answer_review(db=session, row=row, body=body)
             return _Reservation(ask_from_row(row=row))
         validated = validate_answer(row=row, body=body)
         self._require_oldest(session=session, row=row)

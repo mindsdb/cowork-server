@@ -1766,7 +1766,7 @@ def test_a_send_whose_page_check_cannot_run_is_refused(
     detail = library_api.get(f"/api/v1/factory/library/pages/{page}").json()
     page_file = factory_home.home / "library" / detail["project_id"] / detail["path"]
     if failure == "unreadable-file":
-        monkeypatch.setattr(library, "_read_page_file", _denied)
+        monkeypatch.setattr(library, "_page_snapshot", _denied)
     elif failure == "busy-writer":
         # An outside edit takes the writer lock to keep it, and the lock stays busy.
         page_file.write_text("# Clock test\n\nEdited.\n")

@@ -21,11 +21,17 @@ from cowork.db import migrations
 from cowork.db.migrations import _alembic_config, run_schema_migrations
 from cowork.dev_setup import run_dev_setup
 from cowork.factory import lineage
+from cowork.factory.autogenerate import skip_factory_tables
 from cowork.factory.backup import backup_path
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.contract import factory_newer_refusal_line
 from cowork.factory.lineage import FactoryMigrationFailed
-from cowork.factory.models import FACTORY_METADATA, FactoryModel
+from cowork.factory.models import (
+    FACTORY_METADATA,
+    LIBRARY_TEXT_INDEX_TABLE,
+    LIBRARY_TEXT_INDEX_TABLES,
+    FactoryModel,
+)
 from cowork.factory.start import FactoryDataIsNewer, look_at_database, store_schema
 from tests.factory.conftest import FactoryHome, LineageCopy
 
@@ -61,6 +67,9 @@ LIBRARY_FOLDER_ROLLBACK = f"{LIBRARY_FOLDER_REVISION}@a6e9c78b1510"
 #: the preceding sidecar starts on.
 LIBRARY_FOLDER_ROLLBACK_HEADS = ("33340991466e",)
 THREAD_TABLES = {"library_threads", "library_thread_replies"}
+#: The word index's tables, which its revision makes: the companion table, and the FTS5 table with the shadow
+#: tables a contentless index keeps.
+TEXT_INDEX_TABLES = {"library_page_texts", *LIBRARY_TEXT_INDEX_TABLES} - {f"{LIBRARY_TEXT_INDEX_TABLE}_content"}
 
 
 def _factory_heads() -> tuple[str, ...]:
@@ -1237,7 +1246,7 @@ def test_the_send_records_rollback_drops_its_table_and_the_release_attempt_alone
             command.downgrade(config, "63ab4ed912fc")
             assert lineage.factory_heads(connection=connection) == ("63ab4ed912fc",)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {"factory_send_records", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_project_library_folders", "library_unlisted_files",
                                "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
@@ -1660,7 +1669,7 @@ def test_factory_tables_stay_out_of_the_apps_metadata():
         "factory_project_worktree_folders", "factory_project_extra_folders", "factory_project_shared_contexts",
         "factory_project_claude_trust",
         "factory_session_records", "factory_conversation_records", "factory_intervention_records",
-        "library_pages", "page_versions", "page_blobs", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
+        "library_pages", "page_versions", "page_blobs", "library_page_texts", "library_source_requests", "library_action_receipts", "library_action_keys", "factory_worktrees",
         *THREAD_TABLES,
         "library_tray_notes", "library_tray_sends", "library_tray_send_notes", "factory_send_records",
         "factory_project_library_folders", "library_unlisted_files",
@@ -2007,6 +2016,11 @@ def test_the_apps_autogenerate_proposes_nothing_for_the_factory_tables(factory_h
 
     assert all(table_name not in proposed for table_name in FACTORY_METADATA.tables)
     assert lineage.FACTORY_VERSION_TABLE not in proposed
+    # The word index and its shadow tables, which no model holds, are there and stay out of it too.
+    made = {name for (name,) in factory_home.rows(sql="SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert TEXT_INDEX_TABLES <= made
+    assert all(table_name not in proposed for table_name in LIBRARY_TEXT_INDEX_TABLES)
+    assert not any(skip_factory_tables(table_name, "table", {}) for table_name in LIBRARY_TEXT_INDEX_TABLES)
 
 
 def test_factory_autogenerate_preserves_the_cross_lineage_project_key(factory_home):
@@ -2176,7 +2190,7 @@ def test_the_rollback_before_mindshub_reads_drops_its_table_and_the_upgrade_crea
             command.downgrade(config, "3f6c2a9d8e14@-1")
 
             assert lineage.factory_heads(connection=connection) == ("825d18dd80a9",)
-            assert set(inspect(connection).get_table_names()) == head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - {
+            assert set(inspect(connection).get_table_names()) == head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {
                 "factory_claude_usage_periods",
                 "factory_mindshub_reads", "factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                 "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_plan_estimates", "factory_work_item_comments",
@@ -2232,7 +2246,7 @@ def test_the_rollback_before_the_cost_lines_drops_its_column_and_the_tray_tables
             assert lineage.factory_heads(connection=connection) == ("91ce472d89ce",)
             assert "cost_line" not in rollup_columns(connection)
             assert set(inspect(connection).get_table_names()) == (
-                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
+                head_tables - HARNESS_MEASUREMENT_TABLES - THREAD_TABLES - TEXT_INDEX_TABLES - {"factory_project_worktree_folders", "factory_memory_folders", "factory_lifecycle_operations",
                                "factory_memory_sources", "factory_inbox_read_state", "factory_change_turns", "factory_claude_usage_periods",
                                "factory_plan_estimates", "factory_work_item_comments", "factory_hook_timings",
                                "factory_coordinator_suggestions", "factory_linear_writes"} - tray_tables

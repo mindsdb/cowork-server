@@ -899,6 +899,7 @@ async def lifespan(app: FastAPI):
     tray_checks = None
     mindshub_reads = None
     library_watch = None
+    library_text_index = None
     library_folder_listing = None
     pr_worker = None
     work_item_cleanup = None
@@ -926,6 +927,7 @@ async def lifespan(app: FastAPI):
             from cowork.factory.inbox_watch import watch_inbox
             from cowork.factory.library_folder import list_library_folders_after_start
             from cowork.factory.library_reminders import watch_library_reminders
+            from cowork.factory.library_text_index import index_library_text
             from cowork.factory.library_watcher import watch_library
             from cowork.factory.pr_worker import follow_work_item_prs
             from cowork.factory.tray_checks import watch_send_checks
@@ -938,6 +940,8 @@ async def lifespan(app: FastAPI):
             # Its first pass settles the send checks that fell due while no sidecar ran.
             tray_checks = asyncio.create_task(watch_send_checks(db_uri=factory_store))
             library_watch = asyncio.create_task(watch_library(db_uri=factory_store))
+            # Its first pass indexes the words of each page the store's word index lacks.
+            library_text_index = asyncio.create_task(index_library_text(db_uri=factory_store))
             if factory_owner_user_id():
                 pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
                 # Beside the port, not before it: each project's own Library folder the owner saved lists its new files.
@@ -996,6 +1000,7 @@ async def lifespan(app: FastAPI):
         await _cancel_and_wait(tray_checks)
         await _cancel_and_wait(mindshub_reads)
         await _cancel_and_wait(library_watch)
+        await _cancel_and_wait(library_text_index)
         await _cancel_and_wait(library_folder_listing)
         if factory_store is not None:
             from cowork.factory.library_folder_runs import stop_library_folder_runs

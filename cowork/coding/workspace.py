@@ -198,7 +198,7 @@ def _platform_config_args() -> tuple[str, ...]:
 _NO_FILTER_COMMANDS = {
     "config", "rev-parse", "var", "init", "symbolic-ref", "check-ref-format", "update-ref", "for-each-ref",
     "show-ref", "merge-base", "rev-list", "branch", "remote", "ls-remote", "fetch", "write-tree", "commit-tree",
-    "stripspace", "check-attr", "pack-objects", "unpack-objects",
+    "stripspace", "check-attr", "pack-objects", "unpack-objects", "--version",
 }
 _FILTER_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$")
 
@@ -268,6 +268,27 @@ def _without_command_config(environment: dict[str, str] | None) -> dict[str, str
 
 #: What ``GitRunner.run`` answers, for a caller that keeps the result without importing ``subprocess`` itself.
 GitResult = subprocess.CompletedProcess[str]
+
+
+def _git_executable() -> str:
+    if sys.platform != "win32" or shutil.which("git"):
+        return "git"
+    # A new installer updates the registry PATH, not the running app's copy.
+    # Recheck standard Git for Windows locations while Git is missing, and put
+    # the one found on this process's PATH: that also reaches sandboxed steps
+    # that run a plain "git", and every process started afterwards.
+    locations = [
+        (os.environ.get("ProgramFiles"), Path("Git/cmd")),
+        (os.environ.get("ProgramFiles(x86)"), Path("Git/cmd")),
+        (os.environ.get("LOCALAPPDATA"), Path("Programs/Git/cmd")),
+    ]
+    for parent, relative in locations:
+        if parent:
+            folder = Path(parent) / relative
+            if folder.is_absolute() and (folder / "git.exe").is_file():
+                os.environ["PATH"] = os.pathsep.join(filter(None, [str(folder), os.environ.get("PATH")]))
+                break
+    return "git"
 
 
 class GitRunner:
@@ -421,7 +442,7 @@ class GitRunner:
                 # A read keeps the repository's filters, so a required one
                 # still converts content. It runs them inside the sandbox.
                 drivers = ()
-            argv = ["git", *_platform_config_args(), *_host_safety_args(args), *drivers, *args]
+            argv = [_git_executable(), *_platform_config_args(), *_host_safety_args(args), *drivers, *args]
             with ExitStack() as resources:
                 output = subprocess.PIPE
                 if sandboxed_read:

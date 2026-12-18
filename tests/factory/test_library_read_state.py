@@ -150,7 +150,10 @@ def test_search_matches_literal_titles_and_current_text_within_the_list_scope(li
         return {row["page_id"] for row in rows}
 
     assert matches("strasse") == {title_hit.page_id, body_hit.page_id}
+    # LIKE's wildcards hold no word, so they match the head's text as typed, and only the head's.
     assert matches("%_") == {body_hit.page_id}
+    assert matches("logged 15") == {body_hit.page_id}
+    assert matches("15") == {body_hit.page_id, near.page_id}
     assert matches("no longer current") == set()
     assert matches("  ") == {title_hit.page_id, body_hit.page_id, near.page_id}
 

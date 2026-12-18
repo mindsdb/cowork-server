@@ -55,9 +55,9 @@ async def test_native_editor_save_and_new_folder_open_only_registered_names(watc
     seen = []
     check_page = library_watcher.check_page_file
 
-    def observed_check(*, db_uri, page_id, notify):
+    def observed_check(*, db_uri, page_id, notify, keep_unread):
         seen.append(page_id)
-        return check_page(db_uri=db_uri, page_id=page_id, notify=notify)
+        return check_page(db_uri=db_uri, page_id=page_id, notify=notify, keep_unread=keep_unread)
 
     monkeypatch.setattr(library_watcher, "check_page_file", observed_check)
     async with _running(home=home) as watcher:
@@ -115,13 +115,13 @@ async def test_watch_resumes_when_a_registered_folder_returns_and_the_store_writ
     check = library_watcher.check_page_file
     blocked = []
 
-    def busy_once(*, db_uri, page_id, notify):
+    def busy_once(*, db_uri, page_id, notify, keep_unread):
         if not blocked:
             blocked.append(page_id)
             error = sqlite3.OperationalError("database is locked")
             error.sqlite_errorcode = sqlite3.SQLITE_BUSY
             raise OperationalError(None, None, error)
-        return check(db_uri=db_uri, page_id=page_id, notify=notify)
+        return check(db_uri=db_uri, page_id=page_id, notify=notify, keep_unread=keep_unread)
 
     monkeypatch.setattr(library_watcher, "check_page_file", busy_once)
     task = asyncio.create_task(library_watcher.watch_library(db_uri=home.db_uri))
@@ -217,9 +217,9 @@ def test_a_page_folder_gone_before_the_subscription_keeps_every_watch_and_rechec
         checked = []
         check = library_watcher.check_page_file
 
-        def observed_check(*, db_uri, page_id, notify):
+        def observed_check(*, db_uri, page_id, notify, keep_unread):
             checked.append(page_id)
-            return check(db_uri=db_uri, page_id=page_id, notify=notify)
+            return check(db_uri=db_uri, page_id=page_id, notify=notify, keep_unread=keep_unread)
 
         def switch_then_watch(*paths, **options):
             gone_path.parent.rename(away)
@@ -268,9 +268,9 @@ def test_a_poll_watcher_that_refuses_a_page_folder_gone_since_the_discovery_keep
     checked = []
     check = library_watcher.check_page_file
 
-    def observed_check(*, db_uri, page_id, notify):
+    def observed_check(*, db_uri, page_id, notify, keep_unread):
         checked.append(page_id)
-        return check(db_uri=db_uri, page_id=page_id, notify=notify)
+        return check(db_uri=db_uri, page_id=page_id, notify=notify, keep_unread=keep_unread)
 
     def refused(*_, **__):
         raise FileNotFoundError("No such file or directory")
