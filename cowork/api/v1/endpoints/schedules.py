@@ -82,21 +82,29 @@ async def _resolve_exclusions(
     shows no box for a missing connection, so refusing it would refuse every
     later edit. Kept rather than dropped, so a connection that comes back
     under the same name or id is still left out.
+
+    A connection shared with the member is found by id only, and its entry is
+    marked ``shared`` from the listing, never from the request, so an app
+    that drops the mark cannot unmark it. A name matches the member's own
+    connections only.
     """
     if not exclusions:
         return []
     kept = {(e.get("engine"), e.get("name"), e.get("datasource_id")): e for e in stored or [] if isinstance(e, dict)}
     if scope.org_mode:
         settings = OAuthSettings()
-        catalogue, datasources, custom = await asyncio.gather(
+        catalogue, overview, custom = await asyncio.gather(
             auth_proxy.proxy_catalogue(request, settings),
-            auth_proxy.proxy_datasource_list(request, settings),
+            auth_proxy.proxy_datasource_overview(request, settings),
             auth_proxy.proxy_custom_connection_list(request, settings),
         )
         known = {(c["engine"], c["name"]) for item in catalogue.get("items", []) for c in item.get("connections", [])}
         known.update((c["connector_id"], c["name"]) for c in custom)
-        by_id = {(c["connector_id"], c["id"]): c for c in datasources}
-        by_name = {(c["connector_id"], c["name"]): c for c in datasources}
+        own = [c for c in overview.get("items") or [] if isinstance(c, dict)]
+        shared = [c for c in overview.get("shared_with_you") or [] if isinstance(c, dict)]
+        by_id = {(c["connector_id"], c["id"]): (c, False) for c in own}
+        by_id.update({(c["connector_id"], c["id"]): (c, True) for c in shared})
+        by_name = {(c["connector_id"], c["name"]): (c, False) for c in own}
     else:
         rows = await run_efs_unit(lambda _: turn_vault_for_scope(scope).list_connections(), scope=scope)
         known = {(c["engine"], c["name"]) for c in rows}
@@ -112,7 +120,7 @@ async def _resolve_exclusions(
             if key in known:
                 if source is not None:
                     raise HTTPException(status_code=422, detail="Two connectors match this exclusion. Select it again.")
-                canonical.append(item.model_dump())
+                canonical.append(item.model_copy(update={"shared": None}).model_dump())
                 continue
         if source is None:
             already = kept.get((item.engine, item.name, item.datasource_id))
@@ -120,8 +128,9 @@ async def _resolve_exclusions(
                 canonical.append(already)
                 continue
             raise HTTPException(status_code=422, detail="An excluded connector could not be found in your connections.")
+        row, is_shared = source
         canonical.append(DisabledConnection(
-            engine=item.engine, name=source["name"], datasource_id=source["id"],
+            engine=item.engine, name=row["name"], datasource_id=row["id"], shared=is_shared or None,
         ).model_dump())
     return canonical
 
