@@ -11,9 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        state: [setup]
-        place: [downloads, drive]
-        variant: [scoped]
+        place: [downloads, downloads-metadata, drive]
         mode: [supervised, workspace]
     steps:
       - uses: actions/checkout@v5
@@ -30,8 +28,6 @@ jobs:
           Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AntivirusEnabled,RealTimeProtectionEnabled
       - name: Run native Local task
         env:
-          VARIANT: ${{ matrix.variant }}
           PLACE: ${{ matrix.place }}
-          PROBE_STATE: ${{ matrix.state }}
           PROBE_MODE: ${{ matrix.mode }}
         run: uv run --no-sync python -m pytest -q -s --tb=short tests/windows/test_local_probe.py

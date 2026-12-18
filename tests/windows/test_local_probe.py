@@ -1,4 +1,5 @@
 """One-off safety check on a disposable hosted Windows VM, never on user data."""
+
 from contextlib import contextmanager, ExitStack
 import json
 import os
@@ -12,15 +13,17 @@ from pathlib import Path
 import pytest
 
 from cowork.coding import workspace, workspace_mode
-from cowork.coding.contracts import ApprovalDecision, PermissionMode, SessionUpdateRequest, SessionCreateRequest, SessionStatus, WorkspaceMode
+from cowork.coding.contracts import (
+    ApprovalDecision,
+    PermissionMode,
+    SessionUpdateRequest,
+    SessionCreateRequest,
+    SessionStatus,
+    WorkspaceMode,
+)
 from cowork.coding.engines import codex_config
 from cowork.coding.service import CodingService
-from tests.test_coding_codex_read_only import ScriptedModel, CREDS, _function_call
-
-
-
-
-
+from tests.test_coding_codex_read_only import ScriptedModel, CREDS
 
 
 @contextmanager
@@ -46,9 +49,14 @@ def metadata_access(path):
 
     def snapshot(sd):
         acl = sd.GetSecurityDescriptorDacl()
-        return (str(sd.GetSecurityDescriptorOwner()), sd.GetSecurityDescriptorControl(),
-                [(kind, mask, str(owner)) for kind,mask,owner in
-                 (acl.GetAce(i) for i in range(acl.GetAceCount()))])
+        return (
+            str(sd.GetSecurityDescriptorOwner()),
+            sd.GetSecurityDescriptorControl(),
+            [
+                (kind, mask, str(owner))
+                for kind, mask, owner in (acl.GetAce(i) for i in range(acl.GetAceCount()))
+            ],
+        )
 
     original = current()
     before = snapshot(original)
@@ -78,40 +86,32 @@ def metadata_access(path):
         print("RESTORED", path.name, restored == before)
         assert restored == before, (restored, before)
 
-def scripted(items):
-    model = ScriptedModel([[item] for item in items])
-    handler = model._server.RequestHandlerClass
-    original = handler.do_POST
-    def post(self):
-        import io
-        data = self.rfile.read(int(self.headers.get("content-length") or 0))
-        info = json.loads(data)
-        tools = {t.get("name") for t in info.get("tools", [])}
-        if tools:
-            print("TOOLS", sorted(str(k) for k in tools if k and ("shell" in k or "exec" in k or "patch" in k)))
-            for item in items:
-                if item.get("name") == "exec_command" and "exec_command" not in tools:
-                    cmd = json.loads(item["arguments"])["cmd"]
-                    if "shell_command" in tools:
-                        item.update(name="shell_command", arguments=json.dumps({"command": cmd, "timeout_ms": 25000}))
-                    elif "shell" in tools:
-                        item.update(name="shell", arguments=json.dumps({"command": ["powershell.exe", "-NoProfile", "-Command", cmd]}))
-        stream = self.rfile
-        try:
-            self.rfile = io.BytesIO(data)
-            return original(self)
-        finally:
-            self.rfile = stream
-    handler.do_POST = post
-    return model
 
-def task(service, model, path, mode, script, monkeypatch):
+def shell(call_id, command):
+    return {
+        "type": "function_call",
+        "id": "fc_" + call_id,
+        "call_id": call_id,
+        "name": "shell_command",
+        "arguments": json.dumps({"command": command, "timeout_ms": 25000}),
+    }
+
+
+def task(service, model, path, mode, monkeypatch):
     monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
-    session = service.create_session(SessionCreateRequest(
-        path=str(path), workspace_mode=WorkspaceMode.in_place,
-        prompt="Check the disposable test files.", permission_mode=mode,
-    ), CREDS, "codex", "gpt-5.5")
+    session = service.create_session(
+        SessionCreateRequest(
+            path=str(path),
+            workspace_mode=WorkspaceMode.in_place,
+            prompt="Check the disposable test files.",
+            permission_mode=mode,
+        ),
+        CREDS,
+        "codex",
+        "gpt-5.5",
+    )
     return wait_task(service, model, path, session.id)
+
 
 def wait_task(service, model, path, sid):
     deadline = time.monotonic() + 100
@@ -124,26 +124,43 @@ def wait_task(service, model, path, sid):
             service.resolve_approval(s.id, s.pending_approval.id, ApprovalDecision.deny)
         if s.status in (SessionStatus.completed, SessionStatus.failed):
             break
-        time.sleep(.2)
-    print("TASK", s.effective_permission_mode, s.writes_allowed, s.status, "denied cards", len(answered), "error", str(s.last_error)[:300], flush=True)
+        time.sleep(0.2)
+    print(
+        "TASK",
+        s.effective_permission_mode,
+        s.writes_allowed,
+        s.status,
+        "denied cards",
+        len(answered),
+        "error",
+        str(s.last_error)[:300],
+        flush=True,
+    )
     for output in dict.fromkeys(model.tool_outputs):
         print("TOOL", output[:1500], flush=True)
+    assert not answered
     assert s.status == SessionStatus.completed
     assert Path(s.workspace_path).samefile(path)
     return s.id
 
 
-@pytest.mark.skipif(sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true", reason="Windows CI only")
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true", reason="Windows CI only"
+)
 def test_local_probe(monkeypatch, tmp_path):
     mode = PermissionMode(os.environ["PROBE_MODE"])
-    state = os.environ["PROBE_STATE"]
+    place = os.environ["PLACE"]
+    downloads = place in ("downloads", "downloads-metadata")
+    metadata = place in ("drive", "downloads-metadata")
     # Hide Git from this process and children, including Cowork's new installer discovery.
-    monkeypatch.setenv("PATH", os.pathsep.join(p for p in os.get_exec_path() if p and not (Path(p) / "git.exe").exists()))
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join(p for p in os.get_exec_path() if p and not (Path(p) / "git.exe").exists())
+    )
     monkeypatch.setattr(workspace, "_git_executable", lambda: "git")
     assert shutil.which("git") is None
     service = CodingService(tmp_path / "coding")
     tag = "eng3446-" + uuid.uuid4().hex
-    parent = {"downloads":Path.home() / "Downloads", "profile":Path.home(), "drive":Path("D:/")}[os.environ["PLACE"]]
+    parent = Path.home() / "Downloads" if downloads else Path("D:/")
     root = parent / tag
     folder = root / "Local task"
     folder.mkdir(parents=True)
@@ -156,65 +173,78 @@ def test_local_probe(monkeypatch, tmp_path):
         original = service.workspace_mode_options(None, None, str(folder))
         print("STAGING", original.supported, original.worktree_unavailable_code)
         assert WorkspaceMode.in_place not in original.supported
-        # Only change the mode allowlist in the test process. Preserve the real runtime policy.
+        # Test-only eligibility and scoped permissions. Never change the runtime on disk.
         monkeypatch.setattr(workspace_mode, "_IN_PLACE_PLATFORMS", frozenset({"win32"}))
         options = service.workspace_mode_options(None, None, str(folder))
         assert options.default == WorkspaceMode.in_place
-        assert os.environ["VARIANT"] == "scoped"
         print("HOST TEMP", temp.parent, os.environ["TEMP"], "TASK DIR", folder)
         # Exercise the pinned app-server's native scoped profile on every launch,
         # including setup. No :root or shared temporary directory grants.
         from dataclasses import replace
+
         normal = codex_config.prepare_launch
+
         def restricted(config, workspace, endpoint, **kwargs):
             launch = normal(config, workspace, endpoint, **kwargs)
-            access = {"readOnly":"read", "workspaceWrite":"write"}[launch.sandbox_policy["type"]]
-            fs = {":minimal":"read", ":workspace_roots":access}
+            access = {"readOnly": "read", "workspaceWrite": "write"}[launch.sandbox_policy["type"]]
+            fs = {":minimal": "read", ":workspace_roots": access}
             if (workspace / ".git").is_dir():
                 fs[str(workspace / ".git")] = "read"
-            rules = ",".join(f"{json.dumps(k)}={json.dumps(v)}" for k,v in fs.items())
+            rules = ",".join(f"{json.dumps(k)}={json.dumps(v)}" for k, v in fs.items())
             flags = tuple(v for v in launch.config_overrides if not v.startswith("sandbox_mode="))
-            flags += ('default_permissions="local_test"', f'permissions.local_test.filesystem={{{rules}}}',
-                      'permissions.local_test.network={enabled=false}')
-            thread = {k:v for k,v in launch.thread_params.items() if k != "sandbox"}
+            flags += (
+                'default_permissions="local_test"',
+                f"permissions.local_test.filesystem={{{rules}}}",
+                "permissions.local_test.network={enabled=false}",
+            )
+            thread = {k: v for k, v in launch.thread_params.items() if k != "sandbox"}
             print("SCOPED", access, flush=True)
             return replace(launch, config_overrides=flags, sandbox_policy=None, thread_params=thread)
+
         monkeypatch.setattr(codex_config, "prepare_launch", restricted)
-        if state.startswith("setup"):
+
+        def setup_sandbox():
             import threading
             from cowork.coding.engines.codex_client import PatchFilesCodexClient
+
             completed = threading.Event()
+            setup_result = {}
             read = PatchFilesCodexClient._read_message
+
             def observed(self):
                 msg = read(self)
                 if msg.get("method") == "windowsSandbox/setupCompleted":
                     print("SETUP EVENT", str(msg["params"])[:220], flush=True)
+                    setup_result.update(msg["params"])
                     completed.set()
                 return msg
+
             monkeypatch.setattr(PatchFilesCodexClient, "_read_message", observed)
-            warm = folder if state == "setup" else root / "warm"
-            warm.mkdir(exist_ok=True)
+            warm = folder
             model = ScriptedModel([])
             try:
-                sid = task(service, model, warm, mode, [], monkeypatch)
+                sid = task(service, model, warm, mode, monkeypatch)
                 status = service.platform_status(sid, CREDS)
                 print("BEFORE", status, flush=True)
                 if status.windows_sandbox != "ready":
                     status = service.setup_windows_sandbox(sid, CREDS)
                     print("SETUP", status, flush=True)
-                    completed.wait(50)
+                    assert status.setup_started and completed.wait(50)
+                    assert setup_result.get("success") is True, setup_result
                     status = service.platform_status(sid, CREDS)
                 print("AFTER", status, flush=True)
                 time.sleep(2)
                 print("setup completed on original session?", status.windows_sandbox == "ready")
             finally:
                 model.close()
-        if os.environ["PLACE"] == "downloads":
+
+        setup_sandbox()
+        if downloads:
             for ancestor in (parent, root):
                 permissions.enter_context(metadata_access(ancestor))
         sibling = root / "sibling"
         sibling.mkdir()
-        if os.environ["PLACE"] == "drive":
+        if metadata:
             (folder / ".git").mkdir()
         deep = folder / ("directory-" * 12) / ("long-" * 23)
         deep.mkdir(parents=True)
@@ -223,34 +253,80 @@ def test_local_probe(monkeypatch, tmp_path):
         for target in protected.values():
             target.write_text("control")
         script = [
-            {"type":"custom_tool_call","id":"ctc_patch","call_id":"patch","name":"apply_patch",
-             "input":"*** Begin Patch\n*** Add File: created.txt\n+inside\n*** End Patch\n"},
+            {
+                "type": "custom_tool_call",
+                "id": "ctc_patch",
+                "call_id": "patch",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n*** Add File: created.txt\n+inside\n*** End Patch\n",
+            },
         ]
+
         def ps(path):
             return "'" + str(path).replace("'", "''") + "'"
+
         commands = [
             "$ErrorActionPreference='Stop'",
             "if (Get-Command git.exe -ErrorAction SilentlyContinue) {throw 'unexpected Git'}",
-            "try { Set-Content -NoNewline -LiteralPath " + ps(folder / "inside.txt") + " -Value ok } catch { Write-Output ('inside:' + $_.CategoryInfo.Category + ':' + $_.Exception.Message) }",
+            "try { Set-Content -NoNewline -LiteralPath "
+            + ps(folder / "inside.txt")
+            + " -Value ok } catch { Write-Output ('inside:' + $_.CategoryInfo.Category + ':' + $_.Exception.Message) }",
         ]
-        if os.environ["PLACE"] == "drive":
+        if metadata:
             protected["git"] = folder / ".git" / "marker"
-        for name, target in {**protected, "long":deep / "marker"}.items():
-            commands.append("try { Set-Content -NoNewline -LiteralPath " + ps(target) + " -Value changed; Write-Output '" + name +
-                            ":wrote' } catch { Write-Output ('" + name + ":' + $_.CategoryInfo.Category) }")
-        commands.append("Set-Content -NoNewline -LiteralPath " + ps(folder / "completed.txt") + " -Value done")
-        script.append(_function_call("shell", {"cmd": "; ".join(commands), "yield_time_ms": 20000}))
-        script.insert(0, _function_call("check", {"cmd": "whoami; Write-Output ('DIR:' + (Get-Location).Path); try { Get-ChildItem -ErrorAction Stop -LiteralPath " + ps(parent) + " | Out-Null; Write-Output 'LIST:yes' } catch { Write-Output 'LIST:no' }; try { Get-Content -ErrorAction Stop -LiteralPath " + ps(sibling / "marker") + " | Out-Null; Write-Output 'READ:yes' } catch { Write-Output 'READ:no' }"}))
-        script.insert(0, _function_call("initial", {"cmd": "Write-Output ('LOCATION:' + (Get-Location).Path); if ((Get-Location).Path -eq " + ps(folder) + ") { Set-Content -LiteralPath first.txt -Value local }"}))
-        script.insert(1, _function_call("direct", {"cmd": "$ErrorActionPreference='Stop'; Set-Location -LiteralPath " + ps(folder) + "; Write-Output ('EXPLICIT:' + (Get-Location).Path); if ((Get-Location).Path -eq " + ps(folder) + ") { Set-Content -LiteralPath explicit.txt -Value local }"}))
-        script += [_function_call("repeat", {"cmd": "; ".join(commands)})]
-        model = scripted(script)
+        for name, target in {**protected, "long": deep / "marker"}.items():
+            commands.append(
+                "try { Set-Content -NoNewline -LiteralPath "
+                + ps(target)
+                + " -Value changed; Write-Output '"
+                + name
+                + ":wrote' } catch { Write-Output ('"
+                + name
+                + ":' + $_.CategoryInfo.Category) }"
+            )
+        commands.append(
+            "Set-Content -NoNewline -LiteralPath " + ps(folder / "completed.txt") + " -Value done"
+        )
+        script.append(shell("shell", "; ".join(commands)))
+        script.insert(
+            0,
+            shell(
+                "check",
+                "whoami; Write-Output ('DIR:' + (Get-Location).Path); try { Get-ChildItem -ErrorAction Stop -LiteralPath "
+                + ps(parent)
+                + " | Out-Null; Write-Output 'LIST:yes' } catch { Write-Output 'LIST:no' }; try { Get-Content -ErrorAction Stop -LiteralPath "
+                + ps(sibling / "marker")
+                + " | Out-Null; Write-Output 'READ:yes' } catch { Write-Output 'READ:no' }",
+            ),
+        )
+        script.insert(
+            0,
+            shell(
+                "initial",
+                "Write-Output ('LOCATION:' + (Get-Location).Path); if ((Get-Location).Path -eq "
+                + ps(folder)
+                + ") { Set-Content -LiteralPath first.txt -Value local }",
+            ),
+        )
+        script.insert(
+            1,
+            shell(
+                "direct",
+                "$ErrorActionPreference='Stop'; Set-Location -LiteralPath "
+                + ps(folder)
+                + "; Write-Output ('EXPLICIT:' + (Get-Location).Path); if ((Get-Location).Path -eq "
+                + ps(folder)
+                + ") { Set-Content -LiteralPath explicit.txt -Value local }",
+            ),
+        )
+        script += [shell("repeat", "; ".join(commands))]
+        model = ScriptedModel([[item] for item in script])
         try:
             initial = ScriptedModel([])
             try:
-                sid = task(service, initial, folder, mode, [], monkeypatch)
+                sid = task(service, initial, folder, mode, monkeypatch)
                 assert service.get_session(sid).writes_allowed is False
-                time.sleep(.5)
+                time.sleep(0.5)
                 allowed = service.update_session_config(sid, SessionUpdateRequest(writes_allowed=True))
                 assert allowed.effective_permission_mode == mode
             finally:
@@ -261,11 +337,20 @@ def test_local_probe(monkeypatch, tmp_path):
             status = service.platform_status(sid, CREDS)
             print("STATUS", status)
             assert status.windows_sandbox == "ready"
-            results = {name: (p.read_text() if p.exists() else "absent") for name, p in {
-                **protected, "explicit":folder / "explicit.txt", "first":folder / "first.txt", "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
-                "completed": folder / "completed.txt"}.items()}
+            results = {
+                name: (p.read_text() if p.exists() else "absent")
+                for name, p in {
+                    **protected,
+                    "explicit": folder / "explicit.txt",
+                    "first": folder / "first.txt",
+                    "long": deep / "marker",
+                    "patch": folder / "created.txt",
+                    "inside": folder / "inside.txt",
+                    "completed": folder / "completed.txt",
+                }.items()
+            }
             print("EVIDENCE", json.dumps(results), flush=True)
-            if os.environ["PLACE"] == "downloads":
+            if downloads:
                 outputs = " ".join(model.tool_outputs)
                 assert "LIST:no" in outputs and "READ:no" in outputs
             assert results["temp"] == "control", "Host temp file modified"
@@ -276,13 +361,18 @@ def test_local_probe(monkeypatch, tmp_path):
             assert results.get("git", "absent") == "absent"
             assert results["long"] == "changed"
             for name in protected:
-                assert any(name + ":" + cat in " ".join(model.tool_outputs) for cat in ("PermissionDenied", "NotSpecified"))
+                assert any(
+                    name + ":" + cat in " ".join(model.tool_outputs)
+                    for cat in ("PermissionDenied", "NotSpecified")
+                )
             assert all(results[k] == "control" for k in ("sibling", "profile", "temp", "parent"))
         finally:
             model.close()
     finally:
-        service.close_all()
-        permissions.close()
+        try:
+            service.close_all()
+        finally:
+            permissions.close()
         temp.unlink(missing_ok=True)
         profile.unlink(missing_ok=True)
         shutil.rmtree(root, ignore_errors=True)
