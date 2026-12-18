@@ -53,6 +53,7 @@ from cowork.schemas.mindshub_workspaces import (
     MindsHubWorkspaceView,
 )
 from cowork.services.mindshub_workspaces import (
+    clear_pick_if_still,
     fetch_mindshub_workspaces,
     resolve_active,
     selectable,
@@ -100,19 +101,13 @@ async def _forget_view_only_pick(scope: TenantScope, stored: str) -> None:
     """
     try:
         await run_db(
-            lambda session: _clear_if_still(unit_setting_service(session), stored), scope=scope
+            lambda session: clear_pick_if_still(unit_setting_service(session), stored), scope=scope
         )
         token, organization_id = runtime_credential.get_minds_credential(), runtime_credential.get_organization()
         if token and organization_id:
             await asyncio.to_thread(refresh_inference_key, token, organization_id)
     except Exception:
         logger.warning("could not clear a view-only hub workspace pick", exc_info=True)
-
-
-def _clear_if_still(settings, stored: str) -> None:
-    # Only while it still names that workspace: a newer pick must survive.
-    if settings.load().hub_workspace_id == stored:
-        settings.upsert_setting(SETTING_KEY, "")
 
 
 @router.get("/", response_model=MindsHubWorkspaceView)

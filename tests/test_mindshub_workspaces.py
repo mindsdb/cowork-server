@@ -281,6 +281,18 @@ def test_a_view_only_pick_is_cleared_and_a_desktop_mints_again(session, calls, m
     assert minted == [("jwt", ORG_A)]
 
 
+@pytest.mark.parametrize("stored, expected", [(WS_CLIENT_A, ""), (WS_DEFAULT, WS_DEFAULT)])
+def test_a_pick_is_cleared_only_while_it_still_names_the_workspace(session, stored, expected):
+    # A newer pick, made since the refusal was read, must survive.
+    settings = SettingService(session, _scope())
+    settings.upsert_setting(ep.SETTING_KEY, stored)
+
+    cleared = svc.clear_pick_if_still(settings, WS_CLIENT_A)
+
+    assert cleared is (expected == "")
+    assert settings.load().hub_workspace_id == expected
+
+
 def test_a_row_with_no_id_is_dropped_without_losing_the_listing(session, calls):
     calls.answers[WORKSPACES] = {"results": [{"display_name": "nameless"}, *_rows()["results"]]}
 

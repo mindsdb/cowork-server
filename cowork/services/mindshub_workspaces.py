@@ -164,6 +164,14 @@ def resolve_active(
     return (usable or workspaces)[0] if workspaces else None
 
 
+def clear_pick_if_still(settings, workspace_id: str) -> bool:
+    """Clear the stored pick only while it still names ``workspace_id``; a newer pick survives."""
+    if settings.load().hub_workspace_id != workspace_id:
+        return False
+    settings.upsert_setting("hub_workspace_id", "")
+    return True
+
+
 def forget_stale_mindshub_workspace(*, org_id: str, user_id: str, workspace_id: str) -> None:
     """Clear a stored pick MindsHub just refused to mint against.
 
@@ -184,9 +192,7 @@ def forget_stale_mindshub_workspace(*, org_id: str, user_id: str, workspace_id: 
     session = None
     try:
         session = get_open_session()
-        settings = SettingService(session, scope)
-        if settings.load().hub_workspace_id == workspace_id:
-            settings.upsert_setting("hub_workspace_id", "")
+        clear_pick_if_still(SettingService(session, scope), workspace_id)
     except Exception:
         logger.warning(
             "could not clear stale hub workspace pick for org %s user %s",
