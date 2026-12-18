@@ -20,7 +20,7 @@ from cowork.factory.library_listing import listed
 from cowork.factory.models import (
     FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, LibraryPageRow,
 )
-from cowork.factory.session_state import SessionRow
+from cowork.factory.session_state import SessionProjection, SessionRow
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
 
@@ -112,16 +112,90 @@ def runs_the_trust_step(*, launch: FactoryEventRow, tab: FactoryHostedTab | None
     return opened_the_trust_step(launch=launch) or trust_step_in_place(launch=launch, tab=tab)
 
 
-def owes_start_line(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
-    """Whether the Codex tab launch ``launch`` still owes the agent its go's start line, which Start again sends:
-    the launch opened the trust step (``opened_the_trust_step``), or it is a Start again whose start line no
-    process received. Either no process registered on it (``registered_on``, with ``tab`` the session's
-    hosted-tab row), as when desktop main lost the relaunch's answer or a step before its spawn failed, or the
-    process that registered ran Codex's trust step in place of it (``trust_step_in_place``), as desktop main does
-    while Codex doesn't trust Cowork's hooks. End agent doesn't change it; the relaunch reads End agent on its own
-    (``ended_by_user_in_transaction``)."""
+def reached_harness(*, session: Session, launch: FactoryEventRow) -> bool:
+    """Whether this launch's process reached its harness, so that its exit code alone says whether it failed.
+
+    A start or turn event after the launch shows it did, and so does any
+    event a hook stored, since only the harness runs hooks, and a records
+    delete that removed them and seeded the session's record. A Codex tab
+    whose own ``[otel]`` table keeps Cowork's telemetry out
+    (``user_exporter``) may run with no hook and no telemetry, so its exit
+    code decides. Any other process that ends before its first event, as at
+    a declined trust prompt, failed to start even when its CLI returned 0.
+    ``hosted_tabs._project_exit`` and ``hosted_tabs._releases`` both read it,
+    so a row that reads Done gives up its folders and one that reads Failed
+    keeps them, and a Claude Code launch's owed start line reads it too
+    (``owes_start_line``).
+    """
+    stored = session.get(FactorySessionRow, launch.session_id)
+    row = SessionProjection.model_validate(stored.projection) if stored is not None else None
+    # A row still in a start state never reached the harness, so the delete removed no start there, and neither
+    # did a Stopped row that its resume keeps Stopped until the new process's first start
+    # (``awaiting_relaunch_start``).
+    reseeded = row is not None and row.reseeded_launch_seq == launch.seq and not row.starting and not (
+        row.state == "stopped" and row.awaiting_relaunch_start
+    )
+    if reseeded:
+        return True
+    if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
+        return True
+    return session.exec(after_launch(launch=launch).where(or_(
+        col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
+        FactoryEventRow.source == "hook",
+    )).limit(1)).first() is not None
+
+
+#: The launch intents whose process gets the go's start line as its launch prompt: the go's own launch and Start again.
+_GIVES_START_LINE = (None, "start_again")
+#: The relaunch intents that bring the agent's process back on its own conversation, with no start line.
+_BRINGS_BACK = ("restore", "resume")
+
+
+def _claude_start_line_launch(*, session: Session, launch: FactoryEventRow) -> FactoryEventRow | None:
+    """The Claude Code launch whose go's start line ``launch``'s process would have run: ``launch`` itself when it is
+    the go's first launch or a Start again, which gave its process the line as its launch prompt, or, for a
+    restore or Resume, the newest such launch before it, when only restores and Resumes followed it. None after a
+    reopen, which starts the agent on its own conversation. Each launch's intent is read from its ``relaunch``
+    alone, since an old Claude Code launch can hold a cut-short launch snapshot that fails a whole read."""
+    if launch.data.get("relaunch") in _GIVES_START_LINE:
+        return launch
+    if launch.data.get("relaunch") not in _BRINGS_BACK:
+        return None
+    relaunch = col(FactoryEventRow.data)["relaunch"].as_string()
+    before = session.exec(select(FactoryEventRow).where(
+        FactoryEventRow.session_id == launch.session_id, FactoryEventRow.kind == "session.launching",
+        FactoryEventRow.source == "launcher", FactoryEventRow.seq < launch.seq,
+        or_(relaunch.is_(None), relaunch.not_in(_BRINGS_BACK)),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    return before if before is not None and before.data.get("relaunch") in _GIVES_START_LINE else None
+
+
+def owes_start_line(*, session: Session, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
+    """Whether the hosted launch ``launch`` still owes the agent its go's start line, which Start again sends.
+
+    A Codex tab's launch owes it when it opened the trust step (``opened_the_trust_step``), or when it is a Start
+    again whose start line no process received. Either no process registered on it (``registered_on``, with
+    ``tab`` the session's hosted-tab row), as when desktop main lost the relaunch's answer or a step before its
+    spawn failed, or the process that registered ran Codex's trust step in place of it (``trust_step_in_place``),
+    as desktop main does while Codex doesn't trust Cowork's hooks.
+
+    A Claude Code process gets the line as its launch prompt, which Claude Code runs only once its folder-trust
+    prompt clears. So a Claude Code launch owes it while no process since the go's first launch or the newest
+    Start again reached Claude Code (``reached_harness``), whether or not a process registered, and through the
+    restores and Resumes that brought such a process back (``_claude_start_line_launch``). Once any process of
+    the agent reached Claude Code, or after a reopen, it owes nothing, and desktop main resumes the agent instead.
+    A process that exited on its own, as when the person declined the prompt, ended the launch: its ended card's
+    Run again starts the step again, so the launch owes nothing either. Only desktop main's kept stop, a quit,
+    leaves it owing.
+
+    End agent doesn't change it; the relaunch reads End agent on its own (``ended_by_user_in_transaction``)."""
     if opened_the_trust_step(launch=launch):
         return True
+    if launch.harness == "claude_code":
+        origin = _claude_start_line_launch(session=session, launch=launch)
+        return origin is not None and not reached_harness(session=session, launch=origin) and session.exec(
+            after_launch(launch=launch).where(FactoryEventRow.kind == "session.ended").limit(1),
+        ).first() is None
     if launch.harness != "codex_tab":
         return False
     data = SessionLaunchingData.model_validate(launch.data)
@@ -131,21 +205,22 @@ def owes_start_line(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) ->
     return data.replaces is not None and trust_step_in_place(launch=launch, tab=tab)
 
 
-def started_no_agent(*, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
-    """Whether no agent ran in the Codex tab launch ``launch``, with ``tab`` the session's hosted-tab row: the launch
+def started_no_agent(*, session: Session, launch: FactoryEventRow, tab: FactoryHostedTab | None) -> bool:
+    """Whether no agent ran in the hosted launch ``launch``, with ``tab`` the session's hosted-tab row: the launch
     still owes the agent its go's start line (``owes_start_line``), or desktop main ran Codex's trust step in place
     of the process the launch asked for (``trust_step_in_place``). Unless End agent ended the launch
     (``ended_by_user_in_transaction``), the user's Start again or Resume of the session starts or resumes the
     agent, so a run again of it would start a second agent beside it."""
-    return owes_start_line(launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
+    return owes_start_line(session=session, launch=launch, tab=tab) or trust_step_in_place(launch=launch, tab=tab)
 
 
 def start_lines_owed_in_transaction(*, session: Session, rows: Collection[SessionRow]) -> set[str]:
     """The sessions among ``rows`` whose newest launch, the one each row names in ``launch_seq``, owes the agent
-    its go's start line (``owes_start_line``), read in the caller's transaction. Only a Codex tab's row can be
-    one. A launch whose data no longer reads is logged and left out, so the other rows still read."""
+    its go's start line (``owes_start_line``), read in the caller's transaction. Only a hosted agent's row, Claude
+    Code's or a Codex tab's, can be one. A launch whose data no longer reads is logged and left out, so the other
+    rows still read."""
     named = {row.launch_seq: row.session_id for row in rows
-             if row.harness == "codex_tab" and row.launch_seq is not None}
+             if row.harness in ("claude_code", "codex_tab") and row.launch_seq is not None}
     if not named:
         return set()
     launches = session.exec(select(FactoryEventRow).where(
@@ -160,7 +235,7 @@ def start_lines_owed_in_transaction(*, session: Session, rows: Collection[Sessio
         if launch.session_id is None or named[launch.seq] != launch.session_id:
             continue
         try:
-            if owes_start_line(launch=launch, tab=tabs.get(launch.session_id)):
+            if owes_start_line(session=session, launch=launch, tab=tabs.get(launch.session_id)):
                 owed.add(launch.session_id)
         except ValidationError:
             logger.warning(

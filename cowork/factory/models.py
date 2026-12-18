@@ -590,6 +590,12 @@ class FactoryHostedTab(FactoryModel, table=True):
     #: from the launcher's ``adapter.degraded`` with reason
     #: ``events.TRUST_STEP_REASON``, which the spawn's registration stores.
     trust_step: bool = Field(default=False, sa_column_kwargs={"server_default": sa.false()})
+    #: The folders this launch's Claude Code process asks to trust, in Claude Code's order, each a
+    #: ``contract.ClaudeTrustWaitFolder`` as its spawn record named it (``HostedTabSpawned.trust_folders``). The
+    #: agent's row names the first while the agent waits on trust (``claude_agent_view``). Empty on Codex.
+    trust_folders: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=sa.Column(sa.JSON, nullable=False, server_default=sa.text("'[]'")),
+    )
     #: Whether an editor tab shows the agent; closing the tab changes nothing else.
     tab_open: bool
     closed_at: datetime | None = Field(default=None, sa_type=UTCDateTime)

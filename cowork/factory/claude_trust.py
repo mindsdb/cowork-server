@@ -7,6 +7,7 @@ its resources by id, or one of its extra folders or its own Library folder by th
 answer can reach a folder the person never added.
 """
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import PurePath
 from uuid import UUID
@@ -21,9 +22,12 @@ from cowork.factory.contract import (
     ClaudeTrustRefusalDetail,
     ClaudeTrustTarget,
     ClaudeTrustTargetKind,
+    ClaudeTrustWaitFolder,
     ClaudeTrustWrite,
 )
-from cowork.factory.models import FactoryProjectClaudeTrust, FactoryProjectExtraFolders, FactoryProjectLibraryFolder
+from cowork.factory.models import (
+    FactoryProjectClaudeTrust, FactoryProjectExtraFolders, FactoryProjectLibraryFolder, FactoryWorktree,
+)
 from cowork.factory.shared_context import shared_context_is_on
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.project_repositories import ProjectRepositoryService
@@ -170,3 +174,28 @@ def launch_claude_trust(*, session: Session, project_id: str | None) -> ClaudeTr
         trusted_folders=targets(ClaudeTrustTargetKind.extra_folder, trusted=True),
         declined_folders=targets(ClaudeTrustTargetKind.extra_folder, trusted=False),
     )
+
+
+def named_wait_folder(*, session: Session, project_id: str | None,
+                      folder: ClaudeTrustWaitFolder) -> ClaudeTrustWaitFolder:
+    """``folder``, a folder a Claude Code process asks to trust, with its repository's name as the Project's trust
+    question shows it (``_listed``). Desktop main names a repository's worktree by its path's last part, a folder it
+    made, so the name comes from the Project. A folder the person can't answer for, an extra folder, or a repository
+    the Project no longer holds keeps the name desktop main sent."""
+    if folder.kind != ClaudeTrustTargetKind.repository or not folder.answerable or project_id is None:
+        return folder
+    try:
+        listed = _listed(session=session, project_id=UUID(project_id))
+    except (ValueError, ProjectNotFoundError):
+        return folder
+    for target in listed:
+        if target.target == folder.target:
+            return folder.model_copy(update={"name": target.name})
+    return folder
+
+
+def declined_worktrees(*, trust: ClaudeTrust, cwd: str, folders: Sequence[FactoryWorktree]) -> set[str]:
+    """The paths among a session's ``folders`` whose repository ``trust`` declines, which a Claude Code launch leaves
+    off its ``--add-dir`` list. The working folder ``cwd`` is never among them: Claude Code always works there."""
+    declined = set(trust.declined_resources)
+    return {row.path for row in folders if row.resource_id in declined and row.path != cwd}

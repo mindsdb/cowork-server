@@ -62,8 +62,9 @@ from cowork.factory.ask_broker import (
 )
 from cowork.factory.ask_records import Ask, AskKind, HookMatch, opened_ahead
 from cowork.factory.claude_hook_watch import open_window, policy_at
+from cowork.factory.claude_trust import named_wait_folder
 from cowork.factory.contract import (
-    AgentViewAnswer, AgentViewPoll, AgentViewSession, AgentViewStatus, AgentViewTurn,
+    AgentViewAnswer, AgentViewPoll, AgentViewSession, AgentViewStatus, AgentViewTurn, ClaudeTrustWaitFolder,
 )
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -269,6 +270,8 @@ class _Step:
     changes: _Changes
     observed: AgentViewSession
     launch: FactoryEventRow
+    #: The session's tab row, on ``launch`` (``_live_launch``).
+    tab: FactoryHostedTab
     #: This launch's hook receipts; None when no hook came.
     hook: FactoryClaudeHookState | None
     previous: _Seen | None
@@ -297,12 +300,24 @@ class _Step:
         if self.hook is not None or listed_before or not self.overdue:
             return
         setup = self.launch.data.get("first_run_setup") is True
+        data = SessionTrustPendingData(prompt="first_run_setup") if setup else self._workspace_trust()
         self._append(event=SessionTrustPending(
             user_id=self.launch.user_id, project_id=self.launch.project_id, session_id=self.session_id,
             work_item_id=self.launch.work_item_id, harness="claude_code", source="agent_view", at=self.polled_at,
-            source_event_id=f"session.trust_pending:{self.launch.seq}",
-            data=SessionTrustPendingData(prompt="first_run_setup" if setup else "workspace_trust"),
+            source_event_id=f"session.trust_pending:{self.launch.seq}", data=data,
         ))
+
+    def _workspace_trust(self) -> SessionTrustPendingData:
+        """The folder-trust prompt's data: the first folder this launch's process asks to trust, and how many more it
+        asks about, as its spawn record named them (``FactoryHostedTab.trust_folders``), the first under the name
+        the Project's trust question gives it (``named_wait_folder``). A process whose spawn named none names no
+        folder."""
+        if not self.tab.trust_folders:
+            return SessionTrustPendingData(prompt="workspace_trust")
+        first, *rest = self.tab.trust_folders
+        folder = named_wait_folder(session=self.db, project_id=self.launch.project_id,
+                                   folder=ClaudeTrustWaitFolder.model_validate(first))
+        return SessionTrustPendingData(prompt="workspace_trust", trust_folder=folder, more_folders=len(rest))
 
     def _listed_turn(self, *, status: AgentViewStatus) -> None:
         """Open the session's turn on busy and end it on idle, while no hook speaks for it. Waiting keeps it open.
@@ -576,7 +591,7 @@ def observe_agent_view(*, db_uri: str, poll: AgentViewPoll, now: datetime) -> Ag
                     previous = None
                 if previous is None or polled_at > previous.polled_at:
                     seen[observed.session_id] = _Step(
-                        db=db, db_uri=db_uri, tracker=tracker, changes=changes, observed=observed, launch=launch,
+                        db=db, db_uri=db_uri, tracker=tracker, changes=changes, observed=observed, launch=launch, tab=tab,
                         hook=_hook_state(db=db, session_id=observed.session_id, launch_seq=launch.seq),
                         previous=previous, polled_at=polled_at, received_at=now,
                     ).run()

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_records import AskKind
+from cowork.factory.events import SessionTrustPendingData
 from cowork.factory.models import (
     AskRow,
     FactoryEventRow,
@@ -68,7 +69,8 @@ class NewLineParams(BaseModel):
     #: The agent a Next agent ask starts, or the other agent of a cut message chain.
     other_agent: FlowAgent | None = None
     #: A permission's command, path, host or tool, a Reaches other people ask's action, the branch a draft PR ask
-    #: pushes, or the Linear issue that a Linear ask changes or adds sub-issues to.
+    #: pushes, the Linear issue that a Linear ask changes or adds sub-issues to, or the name of the folder a Claude
+    #: Code agent waits to trust (``trust_pending``).
     target: str | None = None
     #: The repository, as ``owner/name``, that a draft PR ask opens its PR on.
     repo: str | None = None
@@ -80,7 +82,8 @@ class NewLineParams(BaseModel):
     checks: list[str] = Field(default_factory=list)
     #: A part's label.
     part: str | None = None
-    #: Held messages, or the passes a cut chain made.
+    #: Held messages, the passes a cut chain made, or how many more folders a Claude Code agent waits to trust after
+    #: ``target`` (``trust_pending``; None when none).
     count: int | None = None
 
 
@@ -249,7 +252,12 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
         case "session.trust_pending" if data.get("prompt") == "first_run_setup":
             return NewLine(code="setup_pending", params=NewLineParams(agent=agent))
         case "session.trust_pending":
-            return NewLine(code="trust_pending", params=NewLineParams(agent=agent))
+            waiting = SessionTrustPendingData.model_validate(data)
+            if waiting.trust_folder is None:
+                return NewLine(code="trust_pending", params=NewLineParams(agent=agent))
+            return NewLine(code="trust_pending", params=NewLineParams(
+                agent=agent, target=waiting.trust_folder.name, count=waiting.more_folders or None,
+            ))
         case "waiting.user" if data.get("marked_new") is True:
             # A hand-off often leaves its agent waiting, and the hand-off's line keeps the next step's name. An agent
             # whose step another launch now runs waits on nothing the person has to do.

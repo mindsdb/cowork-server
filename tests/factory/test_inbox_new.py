@@ -24,7 +24,7 @@ from cowork.factory import events as ev
 from cowork.factory import inbox_new, inbox_watch
 from cowork.factory.ask_broker import record_opening_in_transaction
 from cowork.factory.ask_records import Ask, AskQuestion, DraftPr, Grant, Handoff, Proposal
-from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, ClaudeTrustTargetKind, ClaudeTrustWaitFolder
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, stream_position
@@ -258,6 +258,12 @@ def test_the_start_boxs_own_proposal_marks_nothing(store):
     assert store.changed_seq() == before
 
 
+_WAIT_FOLDER = ClaudeTrustWaitFolder(
+    kind=ClaudeTrustTargetKind.repository, target="parser", name="parser", folder="/work/parser", working=True,
+    answerable=True,
+)
+
+
 @pytest.mark.parametrize(("event", "line"), [
     (lambda s: ev.SessionTrustPending(**s.scope(), source="sidecar"), ("trust_pending", {"agent": "build"})),
     (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view",
@@ -266,6 +272,13 @@ def test_the_start_boxs_own_proposal_marks_nothing(store):
     (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view",
                                       data=ev.SessionTrustPendingData(prompt="first_run_setup")),
      ("setup_pending", {"agent": "build"})),
+    # A Claude Code agent's line names the folder it waits to trust, and how many more it asks about.
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
+        trust_folder=_WAIT_FOLDER, more_folders=0,
+    )), ("trust_pending", {"agent": "build", "target": "parser"})),
+    (lambda s: ev.SessionTrustPending(**s.scope(), source="agent_view", data=ev.SessionTrustPendingData(
+        trust_folder=_WAIT_FOLDER, more_folders=3,
+    )), ("trust_pending", {"agent": "build", "target": "parser", "count": 3})),
     (lambda s: ev.WaitingUser(**s.scope(), source="hook", data=ev.WaitingUserData(marked_new=True)),
      ("waiting", {"agent": "build"})),
     (lambda s: ev.LimitResumeNeeded(**s.scope(), source="hook",

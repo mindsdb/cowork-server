@@ -650,15 +650,22 @@ async def test_start_again_is_refused_after_end_agent(store):
     assert (row.group, row.owes_start_line) == ("ended", True)
 
 
-async def test_start_again_is_refused_on_claude_code(store):
+async def test_start_again_is_refused_on_a_claude_code_agent_that_reached_claude_code(store):
+    """Its process ran the start line it got as its launch prompt, so nothing is owed."""
     recorded_go(store)
     session_id = str(uuid4())
     async with _client() as client:
         answer = await codex_check(client, session_id=session_id, harness="claude_code")
         seq = answer.json()["launch_seq"]
-        spawn = {**codex_spawn(), "harness_session_id": str(uuid4())}
+        conversation = str(uuid4())
+        spawn = {**codex_spawn(), "harness_session_id": conversation}
         assert (await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=seq),
                                  json=spawn)).status_code == 204
+        append_event(db_uri=store.db_uri, event=SessionStarted(
+            user_id=OWNER, project_id=store.project_id, session_id=session_id,
+            work_item_id=store.work_item_id, harness="claude_code", source="hook", harness_session_id=conversation,
+            data={"cwd": "/work/wt"},
+        ))
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=1)
         response = await relaunch(client=client, session_id=session_id, intent="start_again", seq=seq)
     assert (response.status_code, response.json()["detail"]) == (409, "not_startable_again")

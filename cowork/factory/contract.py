@@ -1651,6 +1651,40 @@ class ClaudeTrust(BaseModel):
     declined_folders: list[str] = Field(default_factory=list, max_length=CLAUDE_TRUST_ANSWERS_MAX)
 
 
+#: The most folders one Claude Code launch waits to trust (``HostedTabSpawned.trust_folders``). Each folder a launch
+#: gets is one of the Project's trust targets, so a launch never names more of them than the Project holds. Mirrored
+#: in cowork's src/shared/factory-contract.ts.
+CLAUDE_TRUST_WAIT_FOLDERS_MAX = CLAUDE_TRUST_ANSWERS_MAX
+
+#: The longest folder Claude Code asks to trust: the bound a Project's own folder paths take
+#: (``cowork.coding.project_models.ProjectFolder.path``). Mirrored in cowork's src/shared/factory-contract.ts.
+CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS = 32_768
+
+
+class ClaudeTrustWaitFolder(BaseModel):
+    """One folder a Claude Code process asks to trust when it starts, as desktop main reads it at the spawn, after
+    Cowork wrote Claude Code's lasting trust for the folders the person trusted. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kind: ClaudeTrustTargetKind
+    #: What an answer names (``ClaudeTrustTarget.target``): the resource's id, or the extra folder's path as stored.
+    target: str = Field(min_length=1, max_length=CLAUDE_TRUST_TARGET_MAX_CHARS)
+    #: The resource's name, or the folder's last part (``ClaudeTrustTarget.name``). A resource's name is at most 120
+    #: characters, and a folder's last part is never longer than its target.
+    name: str = Field(min_length=1, max_length=CLAUDE_TRUST_TARGET_MAX_CHARS)
+    #: The folder Claude Code asks about: the agent's worktree, the Project's own folder, or the extra folder.
+    folder: str = Field(min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS)
+    #: The Project's own Library folder.
+    library: bool = False
+    #: The launch's working folder, Claude Code's cwd.
+    working: bool
+    #: The Project's trust question can answer it. False for a folder inside a repository, which gets no lasting
+    #: trust, so only the agent's terminal answers it.
+    answerable: bool
+
+
 #: Why a launch ended after the go check's yes.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LaunchFailedReason = Literal[
@@ -2121,6 +2155,11 @@ class HostedTabSpawned(BaseModel):
     #: receipt leaves the launch open for the next start's restore, as for any
     #: other process. False on Claude Code.
     trust_step: bool = Field(default=False, strict=True)
+    #: The folders the Claude Code process will ask to trust, in Claude Code's order (the working folder first, then
+    #: the ``--add-dir`` folders in their order), read after Cowork's own trust write. The agent's row names the
+    #: first while the agent waits on trust (``claude_agent_view``). Empty on Codex, and from a desktop that predates
+    #: the ``claude-trust-wait`` marker, which never sends it: this model refuses fields it doesn't know.
+    trust_folders: list[ClaudeTrustWaitFolder] = Field(default_factory=list, max_length=CLAUDE_TRUST_WAIT_FOLDERS_MAX)
 
 
 class HostedTabExit(BaseModel):
@@ -2185,7 +2224,8 @@ RelaunchIntent = Literal[
     "resume",
     # The user reopens an agent whose launch ended, End agent's included.
     "reopen",
-    # The user's Start again after a Codex tab's trust step: the agent starts
+    # The user's Start again after a Codex tab's trust step, or after a Claude
+    # Code process that stopped at its folder-trust prompt: the agent starts
     # with its go's start line, on a new conversation.
     "start_again",
 ]
@@ -2399,9 +2439,9 @@ class HeldPlanGo(BaseModel):
 
 class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     """A Claude Code agent's relaunch: ``claude --resume`` on its recorded
-    session. It carries a Codex tab's fields too, always empty, so both
-    answers name the same fields. Mirrored in cowork's
-    src/shared/factory-contract.ts."""
+    session, or Start again's fresh start with the go's start line. It carries
+    a Codex tab's fields too, always empty, so both answers name the same
+    fields. Mirrored in cowork's src/shared/factory-contract.ts."""
 
     harness: Literal["claude_code"]
     launch_mode: LaunchMode = "own_login"
@@ -2431,12 +2471,22 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     #: plan's conversation carries it until a prompt starts a turn in a launch after the plan's: a Resume
     #: after a start again that failed carries it too. Left out otherwise.
     held_plan_go: HeldPlanGo | None = Field(default=None, exclude_if=lambda value: value is None)
-    start_line: None = None
+    #: The go's start line on Start again, after a process that stopped at Claude Code's folder-trust prompt, which
+    #: never ran the line it got as its launch prompt. ``conversation_empty`` is then true, so desktop main starts a
+    #: fresh session with this line as its prompt, as the first launch did, and ``harness_session_id`` is the
+    #: stopped process's. None on every relaunch that resumes a conversation.
+    start_line: str | None = None
     trust_step: Literal[False] = False
     #: Claude Code resumes its recorded permission flags, not Ask in the Inbox.
     ask_first: Literal[False] = False
     plan_approved: Literal[False] = False
     pick_hint: None = None
+
+    @model_validator(mode="after")
+    def _start_again_starts_fresh(self) -> Self:
+        if self.start_line is not None and (not self.conversation_empty or self.held_plan_go is not None):
+            raise ValueError("Start again starts a fresh session with its start line and resumes no plan")
+        return self
 
 
 class CodexRelaunchAnswer(RelaunchAnswerFields):

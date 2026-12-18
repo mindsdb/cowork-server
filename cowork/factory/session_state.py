@@ -18,7 +18,9 @@ from pydantic import (
 )
 
 from cowork.factory.ask_records import opened_ahead
-from cowork.factory.contract import HOSTED_HARNESSES, LaunchFailedReason, SessionState, StopHow, WrapUpCause
+from cowork.factory.contract import (
+    HOSTED_HARNESSES, ClaudeTrustWaitFolder, LaunchFailedReason, SessionState, StopHow, WrapUpCause,
+)
 from cowork.factory.events import (
     CHAT_DELETED_REASON,
     ENGINE_INTERRUPTION_REASONS,
@@ -29,6 +31,7 @@ from cowork.factory.events import (
     HarnessPick,
     MailWakeReason,
     SessionLaunchingData,
+    SessionTrustPendingData,
     ToolUsedData,
     ran_late,
 )
@@ -114,6 +117,11 @@ class LineArguments(BaseModel):
     until: AwareDatetime | None = None
     #: Only with ``stop_wrap_up_unfinished``.
     cause: WrapUpCause | None = None
+    #: Only with a Claude Code row's ``waiting_on_trust``: the first folder its process asks to trust
+    #: (``events.SessionTrustPendingData.trust_folder``). Left out when the spawn named none.
+    trust_folder: ClaudeTrustWaitFolder | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: With ``trust_folder``: how many more folders the process asks to trust after it. Left out when none.
+    more_folders: NonNegativeInt = Field(default=0, exclude_if=lambda value: value == 0)
 
 
 WakeSenderFallback = Literal["agent", "claude_session"]
@@ -971,7 +979,10 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
         else:
             state = "waiting_on_trust"
         row = row.model_copy(update={"watch_level": "agent_list"})
-        return _transition(row, state, state, event.at, action="open_terminal")
+        # The folder a folder-trust prompt asks about, so the row can offer the Project's trust question for it.
+        waiting = SessionTrustPendingData.model_validate(data)
+        args = LineArguments(trust_folder=waiting.trust_folder, more_folders=waiting.more_folders)
+        return _transition(row, state, state, event.at, action="open_terminal", args=args)
     if kind.startswith("ask.") and source in {harness_source, "agent_view", "window", "mcp", "sidecar"}:
         changed = _ask(row, event)
         if claude and source == "hook" and row.state not in INACTIVE_SESSION_STATES:

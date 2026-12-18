@@ -3,12 +3,13 @@
 import re
 from datetime import UTC, datetime
 
-from sqlmodel import Session, col, or_, select
+from sqlmodel import Session, col, select
 
 from cowork.coding.skill_runtime import remove_skill_snapshot
 from cowork.common.paths import desktop_coding_root
 from cowork.factory import branch_worktrees
 from cowork.factory.ask_broker import AGENT_INTERRUPTED, get_ask_broker, withdraw_for_session_event
+from cowork.factory.claude_trust import declined_worktrees, launch_claude_trust
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_ID_PATTERN, HostedTabExit, HostedTabSpawned, session_key
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.kept_asks import keep_quit_closes_in_transaction, keep_withdrawn_in_transaction
@@ -22,8 +23,8 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
-    after_launch, ended_by_user_in_transaction, launch_for_sequence, runs_the_trust_step, session_boundary,
-    trust_step_in_place,
+    after_launch, ended_by_user_in_transaction, launch_for_sequence, reached_harness, runs_the_trust_step,
+    session_boundary, trust_step_in_place,
 )
 from cowork.factory.session_rows import finish_managed_hook_gap
 from cowork.factory.session_state import SessionProjection
@@ -109,6 +110,7 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
             raise SessionIdMissing(session_id)
         if launch.harness != "claude_code":
             tab_fields["claude_config_dir"] = None
+            tab_fields["trust_folders"] = []
         if ended_by_user_in_transaction(session=db, launch=launch):
             raise LaunchEnded(session_id)
         receipt = db.get(FactoryHostedExit, session_id)
@@ -166,6 +168,13 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
             try:
                 folders = branch_worktrees.session_folders(session=db, session_id=session_id, owner=launch.user_id)
                 paths = [entry.folder.path for entry in folders]
+                if launch.harness == "claude_code" and paths:
+                    # Claude Code gets no worktree of a repository the Project declined, but for its working folder.
+                    dropped = declined_worktrees(
+                        trust=launch_claude_trust(session=db, project_id=launch.project_id), cwd=paths[0],
+                        folders=[entry.folder for entry in folders],
+                    )
+                    paths = [path for path in paths if path not in dropped]
                 if not paths or [spawned.cwd, *spawned.extra_dirs] != paths or spawned.worktree != folders[0].folder.public_id:
                     raise LaunchEnded(session_id)
                 branch_worktrees.confirm(session=db, session_id=session_id, owner=launch.user_id,
@@ -262,37 +271,6 @@ def _record_spawned(*, db_uri: str, session_id: str, spawned: HostedTabSpawned, 
     return replaced
 
 
-def _reached_harness(*, db: Session, launch: FactoryEventRow) -> bool:
-    """Whether this launch's process reached its harness, so that its exit code alone says whether it failed.
-
-    A start or turn event after the launch shows it did, and so does any
-    event a hook stored, since only the harness runs hooks, and a records
-    delete that removed them and seeded the session's record. A Codex tab
-    whose own ``[otel]`` table keeps Cowork's telemetry out
-    (``user_exporter``) may run with no hook and no telemetry, so its exit
-    code decides. Any other process that ends before its first event, as at
-    a declined trust prompt, failed to start even when its CLI returned 0.
-    ``_project_exit`` and ``_releases`` both read it, so a row that reads
-    Done gives up its folders and one that reads Failed keeps them.
-    """
-    stored = db.get(FactorySessionRow, launch.session_id)
-    row = SessionProjection.model_validate(stored.projection) if stored is not None else None
-    # A row still in a start state never reached the harness, so the delete removed no start there, and neither
-    # did a Stopped row that its resume keeps Stopped until the new process's first start
-    # (``awaiting_relaunch_start``).
-    reseeded = row is not None and row.reseeded_launch_seq == launch.seq and not row.starting and not (
-        row.state == "stopped" and row.awaiting_relaunch_start
-    )
-    if reseeded:
-        return True
-    if launch.harness == "codex_tab" and SessionLaunchingData.model_validate(launch.data).telemetry == "user_exporter":
-        return True
-    return db.exec(after_launch(launch=launch).where(or_(
-        col(FactoryEventRow.kind).in_(("session.started", "conversation.started", "turn.started", "turn.ended")),
-        FactoryEventRow.source == "hook",
-    )).limit(1)).first() is not None
-
-
 def _release_after_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExit) -> None:
     if _releases(db=db, launch=launch, receipt=receipt):
         if launch.harness == "codex_tab":
@@ -309,7 +287,7 @@ def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExi
     Claude Code's or Codex's, that ends alone with a code other than 0, or
     with none, keeps them for Resume, as the desktop's page offers it, and
     so does one that exits 0 before it reached its harness, which reads
-    Failed (``_reached_harness``). Any other exit 0 is the agent's end,
+    Failed (``session_launches.reached_harness``). Any other exit 0 is the agent's end,
     except a Codex trust step's (``session_launches.runs_the_trust_step``).
     """
     if ended_by_user_in_transaction(session=db, launch=launch):
@@ -321,7 +299,7 @@ def _releases(*, db: Session, launch: FactoryEventRow, receipt: FactoryHostedExi
     if runs_the_trust_step(launch=launch, tab=db.get(FactoryHostedTab, launch.session_id)):
         # The user's Start again after Codex's trust step runs the agent on them.
         return False
-    return receipt.exit_code == 0 and _reached_harness(db=db, launch=launch)
+    return receipt.exit_code == 0 and reached_harness(session=db, launch=launch)
 
 
 def _apply_exit(row: FactoryHostedTab, receipt: FactoryHostedExit) -> None:
@@ -401,7 +379,7 @@ def _project_exit(*, db: Session, launch: FactoryEventRow, receipt: FactoryHoste
     else:
         # The trust step's exit, whatever its code, leaves the agent Stopped for Start again.
         failed = receipt.exit_code != 0 or (
-            last_end is None and hook_end is None and not _reached_harness(db=db, launch=launch)
+            last_end is None and hook_end is None and not reached_harness(session=db, launch=launch)
         )
         if failed and not runs_the_trust_step(launch=launch, tab=tab):
             append_in_transaction(session=db, event=Failed(**scope, data=FailedData(

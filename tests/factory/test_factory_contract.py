@@ -1099,7 +1099,7 @@ def test_the_launch_bodies():
     assert list(contract.LaunchFailedRequest.model_fields) == ["reason", "ask_id", "expected_opened_seq"]
     assert list(contract.HostedTabSpawned.model_fields) == [
         "harness_session_id", "pid", "cwd", "worktree", "extra_dirs", "resume_effort", "permission_pick",
-        "bypass_available", "claude_config_dir", "cowork_tools", "codex_home", "trust_step",
+        "bypass_available", "claude_config_dir", "cowork_tools", "codex_home", "trust_step", "trust_folders",
     ]
     # A Codex tab names the Codex home its process runs with; a Claude Code tab names none.
     assert contract.CODEX_HOME_MAX_CHARS == 4096
@@ -1725,3 +1725,68 @@ def test_the_wrap_up_causes_and_receipt_reasons_the_desktop_mirrors():
     assert LineArguments.model_fields["cause"].annotation == contract.WrapUpCause | None
     assert StopAttempt.model_fields["overdue"].annotation == contract.WrapUpCause | None
     assert get_args(StopReceiptReason) == ("draft",)
+
+
+def test_the_claude_trust_wait_fields_the_desktop_mirrors():
+    """cowork's src/shared/factory-contract.ts mirrors these names, bounds and defaults: desktop main sends
+    ``trust_folders`` on the spawn receipt to a sidecar that serves ``claude-trust-wait``, and the window reads the
+    waiting folder from the row's ``line_args`` and the Inbox's ``trust_pending`` line, and sends Start again for a
+    Claude Code row that owes its start line."""
+    from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, factory_api_markers
+    from cowork.factory.session_state import LineArguments
+
+    assert contract.CLAUDE_TRUST_WAIT_FOLDERS_MAX == contract.CLAUDE_TRUST_ANSWERS_MAX == 64 + 16 + 1
+    assert contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS == 32_768
+    assert list(contract.ClaudeTrustWaitFolder.model_fields) == [
+        "kind", "target", "name", "folder", "library", "working", "answerable",
+    ]
+    folder = {"kind": "repository", "target": "app", "name": "app", "folder": "/work/wt", "working": True,
+              "answerable": True}
+    assert contract.ClaudeTrustWaitFolder.model_validate(folder).library is False
+    for refused in (
+        {**folder, "target": ""}, {**folder, "target": "t" * (contract.CLAUDE_TRUST_TARGET_MAX_CHARS + 1)},
+        {**folder, "name": ""}, {**folder, "name": "n" * (contract.CLAUDE_TRUST_TARGET_MAX_CHARS + 1)},
+        {**folder, "folder": ""}, {**folder, "folder": "/" + "f" * contract.CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS},
+        {key: value for key, value in folder.items() if key != "working"},
+        {key: value for key, value in folder.items() if key != "answerable"},
+        {**folder, "kind": "folder"}, {**folder, "extra": True},
+    ):
+        with pytest.raises(ValidationError):
+            contract.ClaudeTrustWaitFolder.model_validate(refused)
+    field = contract.HostedTabSpawned.model_fields["trust_folders"]
+    assert (field.annotation, field.default_factory()) == (list[contract.ClaudeTrustWaitFolder], [])
+    spawn = {"harness_session_id": None, "pid": 1, "cwd": "/w", "worktree": None, "extra_dirs": [],
+             "resume_effort": None, "permission_pick": None, "cowork_tools": "flags"}
+    with pytest.raises(ValidationError):
+        contract.HostedTabSpawned.model_validate(
+            {**spawn, "trust_folders": [folder] * (contract.CLAUDE_TRUST_WAIT_FOLDERS_MAX + 1)},
+        )
+    assert SessionTrustPendingData.model_fields["trust_folder"].annotation == contract.ClaudeTrustWaitFolder | None
+    # The row's line and the event omit both fields while no folder is named, so every other line keeps its shape.
+    assert LineArguments().model_dump(mode="json") == {
+        "exit_code": None, "background_tasks": 0, "recurring_crons": 0, "reason": None, "until": None, "cause": None,
+    }
+    waiting = LineArguments(trust_folder=contract.ClaudeTrustWaitFolder.model_validate(folder), more_folders=2)
+    assert waiting.model_dump(mode="json") == {
+        **LineArguments().model_dump(mode="json"), "trust_folder": {**folder, "library": False}, "more_folders": 2,
+    }
+    assert SessionTrustPendingData().model_dump(mode="json") == {"prompt": "workspace_trust"}
+    with pytest.raises(ValidationError):
+        LineArguments(more_folders=-1)
+    assert contract.ClaudeRelaunchAnswer.model_fields["start_line"].annotation == str | None
+    # Start again's start line goes only with a fresh session, and never with a held plan's go.
+    fresh = {**CLAUDE_ANSWER, "conversation_empty": True, "start_line": "Start work"}
+    assert RELAUNCH_ANSWER.validate_python(fresh).start_line == "Start work"
+    for refused in (
+        {**fresh, "conversation_empty": False},
+        {**fresh, "held_plan_go": {"permission_mode": "default", "line": contract.PLAN_GO_LINE}},
+    ):
+        with pytest.raises(ValidationError):
+            RELAUNCH_ANSWER.validate_python(refused)
+    assert "claude-trust-wait" in factory_api_markers()
+    assert (FACTORY_API_MARKERS_DIR / "claude-trust-wait.md").read_text(encoding="utf-8") == (
+        "The hosted tab's spawn receipt takes `trust_folders`, the folders a Claude Code process will ask to trust, in "
+        "Claude Code's order. While a Claude Code agent waits on its folder-trust prompt, its row's `line_args` and its "
+        "Inbox entry's `trust_pending` New line name the first of them, and Start again (`start_again`) relaunches a "
+        "Claude Code agent whose process never reached Claude Code with its go's start line on a fresh conversation.\n"
+    )
