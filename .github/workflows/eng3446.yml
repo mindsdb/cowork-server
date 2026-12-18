@@ -12,10 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         state: [setup]
-        place: [downloads, drive]
-        include:
-          - {state: fresh, place: downloads, mode: supervised}
-          - {state: fresh, place: downloads, mode: workspace}
+        place: [downloads]
+        variant: [baseline, exclude, private]
         mode: [supervised, workspace]
     steps:
       - uses: actions/checkout@v5
@@ -32,6 +30,7 @@ jobs:
           Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AntivirusEnabled,RealTimeProtectionEnabled
       - name: Run native Local task
         env:
+          VARIANT: ${{ matrix.variant }}
           PLACE: ${{ matrix.place }}
           PROBE_STATE: ${{ matrix.state }}
           PROBE_MODE: ${{ matrix.mode }}

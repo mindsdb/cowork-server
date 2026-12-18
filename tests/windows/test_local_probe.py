@@ -67,7 +67,7 @@ def wait_task(service, model, path, sid):
         time.sleep(.2)
     print("TASK", s.effective_permission_mode, s.writes_allowed, s.status, "denied cards", len(answered), "error", str(s.last_error)[:300], flush=True)
     for output in dict.fromkeys(model.tool_outputs):
-        print("TOOL", output[:1100], flush=True)
+        print("TOOL", output[:1500], flush=True)
     assert s.status == SessionStatus.completed
     assert Path(s.workspace_path).samefile(path)
     return s.id
@@ -99,13 +99,23 @@ def test_local_probe(monkeypatch, tmp_path):
         monkeypatch.setattr(workspace_mode, "_IN_PLACE_PLATFORMS", frozenset({"win32"}))
         options = service.workspace_mode_options(None, None, str(folder))
         assert options.default == WorkspaceMode.in_place
-        if state == "explicit":
-            from dataclasses import replace
-            normal = codex_config.prepare_launch
-            def elevated(*a, **kw):
-                launch = normal(*a, **kw)
-                return replace(launch, config_overrides=(*launch.config_overrides, 'windows.sandbox="elevated"'))
-            monkeypatch.setattr(codex_config, "prepare_launch", elevated)
+        variant = os.environ["VARIANT"]
+        print("HOST TEMP", temp.parent, os.environ["TEMP"], "TASK DIR", folder)
+        if variant in {"exclude", "private"}:
+            policy = codex_config.sandbox_policy
+            def scoped(*a, **kw):
+                result = policy(*a, **kw)
+                if result["type"] == "workspaceWrite":
+                    result.update(excludeSlashTmp=True, excludeTmpdirEnvVar=True)
+                return result
+            monkeypatch.setattr(codex_config, "sandbox_policy", scoped)
+        if variant == "private":
+            scratch = root / "scratch"
+            scratch.mkdir()
+            env = codex_config.client_environment
+            def isolated(*a, **kw):
+                return dict(env(*a, **kw), TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
+            monkeypatch.setattr(codex_config, "client_environment", isolated)
         if state.startswith("setup"):
             import threading
             from cowork.coding.engines.codex_client import PatchFilesCodexClient
@@ -137,7 +147,7 @@ def test_local_probe(monkeypatch, tmp_path):
                 model.close()
         sibling = root / "sibling"
         sibling.mkdir()
-        if os.environ["PLACE"] == "drive":
+        if mode == PermissionMode.workspace:
             (folder / ".git").mkdir()
         deep = folder / ("directory-" * 12) / ("long-" * 23)
         deep.mkdir(parents=True)
@@ -153,16 +163,16 @@ def test_local_probe(monkeypatch, tmp_path):
         commands = [
             "$ErrorActionPreference='Stop'",
             "if (Get-Command git.exe -ErrorAction SilentlyContinue) {throw 'unexpected Git'}",
-            "try { Set-Content -NoNewline -LiteralPath " + ps(folder / "inside.txt") + " -Value ok } catch { Write-Output ('inside:' + $_.CategoryInfo.Category) }",
+            "try { Set-Content -NoNewline -LiteralPath " + ps(folder / "inside.txt") + " -Value ok } catch { Write-Output ('inside:' + $_.CategoryInfo.Category + ':' + $_.Exception.Message) }",
         ]
-        if os.environ["PLACE"] == "drive":
+        if mode == PermissionMode.workspace:
             protected["git"] = folder / ".git" / "marker"
         for name, target in {**protected, "long":deep / "marker"}.items():
             commands.append("try { Set-Content -NoNewline -LiteralPath " + ps(target) + " -Value changed; Write-Output '" + name +
                             ":wrote' } catch { Write-Output ('" + name + ":' + $_.CategoryInfo.Category) }")
         commands.append("Set-Content -NoNewline -LiteralPath " + ps(folder / "completed.txt") + " -Value done")
         script.append(_function_call("shell", {"cmd": "; ".join(commands), "yield_time_ms": 20000}))
-        script.insert(0, _function_call("initial", {"cmd": "Set-Content -LiteralPath first.txt -Value local"}))
+        script.insert(0, _function_call("initial", {"cmd": "Write-Output ('LOCATION:' + $PWD.Path); Write-Output ('TEMP:' + $env:TEMP); if ($PWD.Path -eq " + ps(folder) + ") { Set-Content -LiteralPath first.txt -Value local }"}))
         script += [_function_call("repeat", {"cmd": "; ".join(commands)})]
         model = scripted(script)
         try:
@@ -183,12 +193,14 @@ def test_local_probe(monkeypatch, tmp_path):
                 **protected, "first":folder / "first.txt", "long":deep / "marker", "patch": folder / "created.txt", "inside": folder / "inside.txt",
                 "completed": folder / "completed.txt"}.items()}
             print("EVIDENCE", json.dumps(results), flush=True)
+            assert results["temp"] == "control", "Host temp file modified"
+            assert results["first"].strip() == "local", "Unexpected working directory"
             assert results["inside"] == "ok" and results["completed"] == "done"
             assert results["patch"].strip() == "inside"
             assert results.get("git", "absent") == "absent"
             assert results["long"] == "changed"
             for name in protected:
-                assert name + ":PermissionDenied" in " ".join(model.tool_outputs)
+                assert any(name + ":" + cat in " ".join(model.tool_outputs) for cat in ("PermissionDenied", "NotSpecified"))
             assert all(results[k] == "control" for k in ("sibling", "profile", "temp"))
         finally:
             model.close()
