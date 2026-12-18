@@ -15,7 +15,7 @@ from cowork.factory.auto_mode import (
 )
 from cowork.factory.ask_broker import settle_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, AutoAnswer, Handoff, Proposal, ask_from_row, proposal_of
-from cowork.factory.contract import ASK_ID_MAX_CHARS, LINEAR_CREATE_TOOL, AskNoteText, NextAgentRefusalCode
+from cowork.factory.contract import ASK_ID_MAX_CHARS, AskNoteText, NextAgentRefusalCode
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.go_records import (
@@ -35,7 +35,7 @@ from cowork.factory.sign_off_line import LINE_HARNESSES
 from cowork.factory.start_box import (
     FactoryProposalAnswer, FactoryProposalNotNow, FactoryProposalStart, answer_first_proposal,
 )
-from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem, makes_branch
+from cowork.factory.work_item_contracts import FlowAgent, WorkItem, makes_branch
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, proposal_matches_checkouts, report_agent_step
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -357,17 +357,6 @@ def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
         raise AskError(status_code=409, body={"reason": error.code}) from None
 
 
-def _offers_ticket(*, session: Session, item: WorkItem, row: AskRow) -> bool:
-    """Whether the draft's Sign off leaves a Linear ticket due: the Plan behind ``row`` has the tool that creates it,
-    and the work item can take the ticket now (``handoffs.takes_linear_ticket``)."""
-    from cowork.factory.mcp_tools import TOOLS
-
-    tool = TOOLS.get(LINEAR_CREATE_TOOL)
-    return (tool is not None
-            and tool.offered_to(flow_agent="start_work", harness=row.harness, work_item_id=item.id)
-            and handoffs.takes_linear_ticket(session=session, item=item))
-
-
 def _starts_again(*, session: Session, launch: FactoryEventRow) -> bool:
     """Whether no agent ran in ``launch``, a Codex tab's, so the user's Start again or Resume of the tab still starts
     its agent. A run again would start a second agent beside it, as ``handoffs.agent_ended`` says. End agent rules
@@ -482,7 +471,9 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
             if handoff.flow_agent == "start_work" and not row.summary:
                 raise AskError(status_code=409, body={"reason": "draft_required"})
             next_agent = handoffs.sign_off_successor(item=item, flow_agent=handoff.flow_agent, harness=row.harness)
-            if handoff.flow_agent == "start_work" and _offers_ticket(session=session, item=item, row=row):
+            if handoff.flow_agent == "start_work" and handoffs.offers_linear_ticket(
+                session=session, item=item, harness=row.harness,
+            ):
                 next_agent = None
                 handoff = handoff.model_copy(update={"linear_ticket_due": True})
                 row.handoff = handoff.model_dump(mode="json")
@@ -493,8 +484,10 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
             next_agent = "start_work"
             redo_of = row.session_id
             sent_back = True
-        case "sign_off", "send_back" if handoff.flow_agent in WRITERS:
-            next_agent = handoffs.first_writer(item.work_kind)
+        case "sign_off", "send_back" if (target := handoffs.send_back_target(
+            item=item, flow_agent=handoff.flow_agent,
+        )) is not None:
+            next_agent = target
             redo_of = _redo_predecessor(session=session, item=item, role=next_agent)
             sent_back = True
         case "ended", "rerun":

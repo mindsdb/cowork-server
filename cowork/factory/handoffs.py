@@ -16,10 +16,11 @@ from cowork.factory.ask_broker import (
     finish_in_transaction, pending_start_draft, record_opening_in_transaction, reopen_launch_ask,
 )
 from cowork.factory.ask_records import (
-    CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, SentBack, SuggestedPicks, ask_from_row, proposal_of,
+    CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, SentBack, SignOffThen, SuggestedPicks, ask_from_row,
+    proposal_of,
 )
 from cowork.factory.contract import (
-    DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
+    DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
     ModelId, StartHarness,
 )
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
@@ -722,7 +723,9 @@ def _open(
                                 session=session, item=item, subject_session_id=subject_session_id,
                                 draft=summary if kind == "sign_off" else "",
                             ),
-                            suggested=kept, sent_back=sent_back_mark),
+                            suggested=kept, sent_back=sent_back_mark,
+                            then=sign_off_then(session=session, item=item, flow_agent=item.flow_step,
+                                               harness=launch.harness) if kind == "sign_off" else None),
         ),
     )
     assert opened is not None
@@ -755,16 +758,55 @@ def open_next_in_transaction(
 _SIGN_OFF_AGENTS = {"start_work", "build", "debug", "review", "pr_review"}
 
 
-def sign_off_successor(*, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None) -> FlowAgent | None:
-    """The successor Cowork proposes on approval, once this writer has no separate draft PR action due."""
+def _offers_draft_pr(*, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None) -> bool:
+    """Whether this writer's own draft PR requests come after its Sign off, so the Sign off opens no next agent."""
     from cowork.factory.mcp_tools import TOOLS
 
     draft_pr = TOOLS.get(DRAFT_PR_TOOL)
-    if flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
+    return flow_agent in CODE_FIRST_AGENTS and draft_pr is not None and draft_pr.offered_to(
         flow_agent=flow_agent, harness=harness, work_item_id=item.id,
-    ):
+    )
+
+
+def sign_off_successor(*, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None) -> FlowAgent | None:
+    """The successor Cowork proposes on approval, once this writer has no separate draft PR action due."""
+    if _offers_draft_pr(item=item, flow_agent=flow_agent, harness=harness):
         return None
     return following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
+
+
+def offers_linear_ticket(*, session: Session, item: WorkItem, harness: Harness | None) -> bool:
+    """Whether Plan's draft Sign off leaves a Linear ticket due: the Plan has the tool that creates it, and the work
+    item can take the ticket now (``takes_linear_ticket``)."""
+    from cowork.factory.mcp_tools import TOOLS
+
+    tool = TOOLS.get(LINEAR_CREATE_TOOL)
+    return (tool is not None and tool.offered_to(flow_agent="start_work", harness=harness, work_item_id=item.id)
+            and takes_linear_ticket(session=session, item=item))
+
+
+def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | None:
+    """The agent a sign-off's Send back runs again: Plan its own draft, and a writer the kind's first writer
+    (``first_writer``). None where a sign-off takes no Send back."""
+    if flow_agent == "start_work":
+        return "start_work"
+    return first_writer(item.work_kind) if flow_agent in WRITERS else None
+
+
+def sign_off_then(*, session: Session, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None) -> SignOffThen | None:
+    """What a sign-off of ``flow_agent`` leads to now (``SignOffThen``), by the rules its answer follows
+    (``handoff_answers``). None while the work item has no kind, since no agent follows Plan yet."""
+    if item.work_kind is None:
+        return None
+    send_back_to = send_back_target(item=item, flow_agent=flow_agent)
+    if flow_agent == "start_work" and offers_linear_ticket(session=session, item=item, harness=harness):
+        return SignOffThen(goes_on="linear_ticket", send_back_to=send_back_to)
+    if _offers_draft_pr(item=item, flow_agent=flow_agent, harness=harness):
+        return SignOffThen(goes_on="draft_pr", send_back_to=send_back_to)
+    next_agent = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
+    if next_agent is None:
+        return SignOffThen(goes_on="own_work", send_back_to=send_back_to)
+    return SignOffThen(next_agent=next_agent, send_back_to=send_back_to)
 
 
 def _check_sign_off(*, item: WorkItem) -> None:

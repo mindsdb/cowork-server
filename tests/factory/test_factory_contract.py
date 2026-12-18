@@ -712,7 +712,7 @@ def test_the_answer_history_route_and_body():
     assert AnswerHistory.model_fields["next_before"].annotation == str | None
     assert AnswerHistoryQuery.model_fields["before"].annotation == str | None
     assert list(AnsweredAsk.model_fields)[-1] == "go_pick"
-    assert list(Handoff.model_fields)[-1] == "sent_back"
+    assert list(Handoff.model_fields)[-1] == "then"
 
 
 def test_the_library_folder_routes_and_bodies():

@@ -1,0 +1,1 @@
+A sign-off ask's `handoff.then` says what its answers lead to: Sign off starts `next_agent`, or the agent's own work goes on (`goes_on`: `draft_pr`, `linear_ticket` or `own_work`), and Send back runs `send_back_to` again, or isn't offered when that is absent. The window names the sign-off's buttons from it.

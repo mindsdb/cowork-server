@@ -294,6 +294,30 @@ class SuggestedPicks(BaseModel):
 #: What a Send back's next-agent ask does with the person's go (``Handoff.sent_back``).
 SentBack = Literal["starts", "waits"]
 
+#: The agent's own work that a Sign off leads to when it opens no next agent (``SignOffThen.goes_on``): its draft PR
+#: requests, Plan's Linear ticket, or the agent's own next step, such as Review's Ask for reviews.
+SignOffGoesOn = Literal["draft_pr", "linear_ticket", "own_work"]
+
+
+class SignOffThen(BaseModel):
+    """What a sign-off's two answers lead to, as the sign-off opened (``handoffs.sign_off_then``), so the window names
+    its buttons for them: Sign off starts ``next_agent``, or the agent's own work goes on (``goes_on``), and Send back
+    runs ``send_back_to`` again, or is not offered when that is None. The answer decides again from the work item as it
+    stands, so the window starts the next agent with the same click only when the ask the Sign off opened proposes the
+    ``next_agent`` its button named."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    next_agent: FlowAgent | None = None
+    goes_on: SignOffGoesOn | None = None
+    send_back_to: FlowAgent | None = None
+
+    @model_validator(mode="after")
+    def _one_way_on(self) -> Self:
+        if (self.next_agent is None) == (self.goes_on is None):
+            raise ValueError("a Sign off opens a next agent or lets the agent's own work go on, never both")
+        return self
+
 
 class Handoff(BaseModel):
     kind: Literal["next", "sign_off", "ended", "final", "plan"]
@@ -321,6 +345,8 @@ class Handoff(BaseModel):
     #: ``HandoffStart.by_send_back``. ``waits`` when the ask waits on the person's Start: the attempt's picks can't
     #: start again, or the ask opened again after its go (``ask_broker.reopen_launch_ask``).
     sent_back: SentBack | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Set on a sign-off ask when it opens: what its Sign off and its Send back lead to (``SignOffThen``).
+    then: SignOffThen | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RuleItem(BaseModel):
