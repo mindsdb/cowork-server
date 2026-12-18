@@ -1,0 +1,141 @@
+"""Voice memory and repetition evals (ENG-5748).
+
+``--set memory`` asks each case's recall the way a round does
+(``voice_memory.select``: one decisions call over the candidates) and grades
+whether memory was needed at all (none vs some), and the picks against the
+labelled relevant candidates (precision, recall, exact).
+
+``--set repeat`` asks the operator's LLM (``voice_operator_model``) each
+conversation the way a round does (``voice_operator.request_body``, with the
+call's last lines quoted) and grades the raw answer and the answer after the
+guard (``voice_operator.repeats_itself``): a ``no_repeat`` case must not say
+again what was just said; an ``answer`` case must still get words.
+
+Usage (from cowork-server/):
+
+    uv run python -m evals.voice_agent.memory_eval --set memory --provider liquid --models d1.3,d1.3-ultra
+    MINDS_API_KEY=... MINDS_URL=https://api.mindshub.ai/v1 \\
+        uv run python -m evals.voice_agent.memory_eval --set memory --models jev-1.13.0
+    MINDS_API_KEY=... MINDS_URL=https://api.mindshub.ai/v1 uv run python -m evals.voice_agent.memory_eval --set repeat
+
+Keys are never printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import statistics
+import time
+from pathlib import Path
+
+import httpx
+
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.services import tool_router, voice_memory, voice_operator
+from evals.voice_agent.run import _credentials, target_for
+
+HERE = Path(__file__).parent / "datasets"
+
+
+def _rows(name: str) -> list[dict]:
+    return [json.loads(line) for line in (HERE / name).read_text().splitlines() if line.strip()]
+
+
+def _pct(values: list[int]) -> str:
+    return f"{statistics.mean(values):.1%}" if values else "n/a"
+
+
+def _ms(values: list[int]) -> str:
+    if not values:
+        return "n/a"
+    values = sorted(values)
+    return f"p50 {values[len(values) // 2]} / p95 {values[min(len(values) - 1, int(len(values) * 0.95))]} ms"
+
+
+async def memory_set(target, model: str) -> dict:
+    access = tool_router.Access(target=target, model=model)
+    rows = []
+    for case in _rows("memory.jsonl"):
+        found = [voice_memory.Memory(f"m{i}", c["kind"], c["text"]) for i, c in enumerate(case["candidates"])]
+        got = await voice_memory.select(access, case["request"], case["recent"], found)
+        picked = {int(m.id[1:]) for m in got.picked}
+        relevant = set(case["relevant"])
+        rows.append({
+            "id": case["id"], "need": got.need, "p": got.p, "picked": sorted(picked), "relevant": sorted(relevant),
+            "need_right": (case["need"] == "none") == (not picked),
+            "precision": len(picked & relevant) / len(picked) if picked else (1.0 if not relevant else 0.0),
+            "recall": len(picked & relevant) / len(relevant) if relevant else (1.0 if not picked else 0.0),
+            "wrong_picks": sorted(picked - relevant), "ms": got.ms, "error": got.error,
+        })
+    return {
+        "model": model, "n": len(rows), "errors": sum(1 for r in rows if r["error"]),
+        "need_accuracy": _pct([r["need_right"] for r in rows]),
+        "precision": f"{statistics.mean(r['precision'] for r in rows):.1%}",
+        "recall": f"{statistics.mean(r['recall'] for r in rows):.1%}",
+        "latency": _ms([r["ms"] for r in rows if not r["error"]]), "cases": rows,
+    }
+
+
+async def repeat_set(env_file: str) -> dict:
+    url, key = _credentials(env_file)
+    chat = url.rstrip("/") + ("/chat/completions" if url.rstrip("/").endswith("/v1") else "/v1/chat/completions")
+    rows = []
+    async with httpx.AsyncClient(timeout=30) as client:
+        for case in _rows("repeat.jsonl"):
+            messages = [voice_operator.OperatorMessage(**m) for m in case["messages"]]
+            body = voice_operator.request_body(messages, "On screen: Home.")
+            started = time.monotonic()
+            response = await client.post(chat, json=body, headers={"Authorization": f"Bearer {key}"})
+            ms = int((time.monotonic() - started) * 1000)
+            if response.status_code >= 400:
+                rows.append({"id": case["id"], "error": response.status_code, "ms": ms})
+                continue
+            message = response.json()["choices"][0]["message"]
+            raw = str(message.get("content") or "")
+            said, _heard = voice_operator.recent_turns(messages)
+            raw_repeat = any(voice_memory.similarity(raw, s) >= voice_memory.SAME for s in said[-voice_operator.REPEAT_WINDOW:])
+            dropped = voice_operator.repeats_itself(raw, messages)
+            final = "" if dropped else raw
+            if case["expect"] == "no_repeat":
+                ok = not any(voice_memory.similarity(final, s) >= voice_memory.SAME for s in said[-voice_operator.REPEAT_WINDOW:])
+            else:
+                ok = bool(final or message.get("tool_calls"))
+            rows.append({
+                "id": case["id"], "expect": case["expect"], "raw": raw, "final": final, "raw_repeat": raw_repeat,
+                "dropped": dropped, "tool_calls": [c["function"]["name"] for c in message.get("tool_calls") or []],
+                "ok": ok, "ms": ms,
+            })
+    good = [r for r in rows if "error" not in r]
+    return {
+        "model": get_app_settings().voice_operator_model, "n": len(rows), "errors": len(rows) - len(good),
+        "raw_repeat_rate": _pct([r["raw_repeat"] for r in good if r["expect"] == "no_repeat"]),
+        "dropped_by_guard": sum(r["dropped"] for r in good),
+        "ok": _pct([r["ok"] for r in good]), "latency": _ms([r["ms"] for r in good]), "cases": rows,
+    }
+
+
+async def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--set", choices=["memory", "repeat"], required=True)
+    parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
+    parser.add_argument("--models", default="jev-1.13.0")
+    parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
+    parser.add_argument("--out")
+    args = parser.parse_args()
+    if args.set == "memory":
+        target, _url = target_for(args.provider, args.env_file)
+        results = [await memory_set(target, m) for m in args.models.split(",")]
+    else:
+        results = [await repeat_set(args.env_file)]
+    for r in results:
+        print(json.dumps({k: v for k, v in r.items() if k != "cases"}))
+        for c in r["cases"]:
+            print("  ", json.dumps(c, ensure_ascii=False))
+    if args.out:
+        Path(args.out).write_text(json.dumps(results, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

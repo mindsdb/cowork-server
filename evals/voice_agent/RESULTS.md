@@ -638,3 +638,27 @@ open_task at p 0.6 (an accepted answer), and Jev was below its threshold (p 0.64
 Jev's one wrong acting pick is not about show_cowork: f_cal_00 ("Move my 2 pm meeting in Calendar to
 4 pm", labelled operate_computer) is open_app at p 0.82, 0.84 and 0.88 across three runs, so it sits on
 Jev's 0.85 line. Acting on it opens Calendar without moving the meeting.
+
+## memory selection and repetition (2026-12-18)
+
+`memory_eval.py`, both sets labelled before the first run.
+
+**Memory selection** (`memory.jsonl`, 12 requests over the same 8 candidates: past actions and lessons; 4
+need nothing). One decisions call per request (`voice_memory.select`).
+
+| model | need right (none vs some) | precision | recall | latency |
+|---|---|---|---|---|
+| d1.3 | 100% | 94.2% | 94.2% | p50 155 / p95 447 ms |
+| d1.3-ultra | 100% | 94.2% | 98.3% | p50 145 / p95 202 ms |
+| jev-1.13.0 | 100% | 95.8% | 95.0% | p50 778 / p95 1116 ms |
+
+The recall runs beside the round's own decision and the fast path never waits for it; at these times it
+is ready before the LLM round starts (the LLM's own p50 is about 2.5 s).
+
+**Repetition** (`repeat.jsonl`, 10 conversations; the operator's LLM, `mindshub_air`, with the call's
+last lines quoted). No answer repeated a line already said (0 of 7 `no_repeat` cases), so the guard
+dropped nothing. 9 of 10 passed. In the one failure, "Is it started?", the model gave no words and no call.
+What the model did instead of repeating: on an acknowledgement ("ok", "thanks", "mm-hmm") it called a tool
+in 4 of 7 cases. It called `hang_up` twice, `search_tasks` twice, and once `ask_anton`, which asked Anton to start
+the Zoom call again. Re-acting on an acknowledgement reads like the same thing twice.
+LLM latency p50 2.5 s, p95 7.0 s.
