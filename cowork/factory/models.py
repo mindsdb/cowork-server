@@ -1478,6 +1478,22 @@ class LibraryPageRow(FactoryModel, table=True):
     #: The hidden file's path in ``set_aside_root``, ``/``-separated, ending
     #: in the hidden name; None with ``set_aside_root``.
     set_aside_path: str | None = None
+    #: The page file's stamp, the watcher's ``FileStamp``
+    #: (``cowork.factory.watch_inventory``), field by field: for a page whose
+    #: text Cowork has read, the file as it was when a read proved it holds
+    #: the head, byte for byte; for a page whose text Cowork hasn't read yet
+    #: (``head_version`` 0), the file as its listing or the watcher last saw
+    #: it. All seven are None while no stamp is kept, as after each new head.
+    #: Only ``cowork.factory.library.store_file_stamp`` writes them. The
+    #: device and inode are text, since a volume may number either past what
+    #: a signed 64-bit column holds.
+    file_device: str | None = None
+    file_inode: str | None = None
+    file_links: int | None = None
+    file_mode: int | None = None
+    file_size: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
+    file_mtime_ns: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
+    file_ctime_ns: int | None = Field(default=None, sa_type=sa.BigInteger)  # type: ignore[call-overload]
 
 
 class LibraryUnlistedFile(FactoryModel, table=True):
@@ -1578,6 +1594,39 @@ class PageVersionRow(FactoryModel, table=True):
     #: with one holds the person's own word on its text
     #: (``outside_edit_in_own_folder``).
     save_id: str | None = None
+
+
+#: The FTS5 table that holds the words of each page ``LibraryPageTextRow``
+#: indexes, under the row's ``id`` as its rowid: contentless, so it keeps no
+#: copy of the text, tokenized by ``unicode61`` with diacritics folded. Its
+#: revision makes it, and a trigger that deletes a row's words when the row
+#: goes, by hand, since no model holds a virtual table.
+LIBRARY_TEXT_INDEX_TABLE = "library_page_text_index"
+
+#: The word index and the shadow tables FTS5 keeps beside it, which the
+#: app's Alembic autogenerate leaves alone (``cowork.factory.autogenerate``).
+#: A contentless table has no ``_content`` table; it is named in case a
+#: later revision gives it one.
+LIBRARY_TEXT_INDEX_TABLES = frozenset({
+    LIBRARY_TEXT_INDEX_TABLE,
+    *(f"{LIBRARY_TEXT_INDEX_TABLE}_{shadow}" for shadow in ("data", "idx", "docsize", "config", "content")),
+})
+
+
+class LibraryPageTextRow(FactoryModel, table=True):
+    """A page whose current text the word index holds: its head version's,
+    or, for a page whose text Cowork hasn't read yet (``head_version`` 0),
+    its file's as the stamp the page keeps names it. Each new head replaces
+    the row, and a new stamp on an unread page deletes it, so the
+    background pass (``cowork.factory.library_text_index``) indexes the file
+    again. The words go with the row, by the revision's trigger, and the row
+    goes with its page."""
+
+    __tablename__ = "library_page_texts"
+
+    #: The rowid of the page's words in ``LIBRARY_TEXT_INDEX_TABLE``.
+    id: int | None = Field(default=None, primary_key=True)
+    page_id: str = Field(foreign_key="library_pages.page_id", unique=True, ondelete="CASCADE")
 
 
 class LibraryTrayNoteRow(FactoryModel, table=True):

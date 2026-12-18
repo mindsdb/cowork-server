@@ -24,6 +24,7 @@ from cowork.factory.lineage import factory_alembic_config
 from cowork.factory.memory_versions import publish_rule_slots, save_rule_items
 from cowork.factory.models import LibraryPageRow
 from cowork.factory.notifier import notifier_for
+from cowork.factory.watched_files import NamedFileSnapshot
 from cowork.factory.write_path import write_transaction
 from tests._launch_handoff import PROOF
 from tests.test_router_probe_lifespan import boot  # noqa: F401  (a fixture)
@@ -275,7 +276,7 @@ def test_the_start_check_skips_a_page_in_the_trash_without_reading_its_file(fact
     _trash(library_api=library_api, page_id=clock_test)
     path = _file(factory_home=factory_home, page_id=clock_test)
     path.write_bytes(b"edited while in the Trash")
-    read, read_whole = library._read_page_file, library_purge._whole_file
+    read, read_whole = library._page_snapshot, library_purge._whole_file
     names = []
 
     def recorded(*, location):
@@ -286,7 +287,7 @@ def test_the_start_check_skips_a_page_in_the_trash_without_reading_its_file(fact
         names.append(name)
         return read_whole(folder=folder, name=name)
 
-    monkeypatch.setattr(library, "_read_page_file", recorded)
+    monkeypatch.setattr(library, "_page_snapshot", recorded)
     monkeypatch.setattr(library_purge, "_whole_file", recorded_whole)
     capture_outside_edits(db_uri=factory_home.db_uri)
     assert path.name not in names
@@ -322,9 +323,9 @@ def test_the_file_check_answers_missing_for_a_page_in_the_trash_without_reading_
 
     def recorded(*, location):
         names.append(location.name)
-        return b"three"
+        return NamedFileSnapshot(b"three")
 
-    monkeypatch.setattr(library, "_read_page_file", recorded)
+    monkeypatch.setattr(library, "_page_snapshot", recorded)
     assert library.check_page_file(db_uri=factory_home.db_uri, page_id=clock_test) == "missing"
     assert names == []
 
@@ -585,6 +586,7 @@ async def test_the_lifespan_runs_no_library_purge(boot, factory_home, monkeypatc
     async with server.lifespan(app):
         names = {running.get_coro().__name__ for running in asyncio.all_tasks()}
     assert "watch_library" in names
+    assert "index_library_text" in names
     assert "purge_trash_hourly" not in names
 
 

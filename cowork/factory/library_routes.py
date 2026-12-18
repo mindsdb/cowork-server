@@ -194,10 +194,20 @@ def undo_library_action(request: Request, action_id: UUID, undo: LibraryUndoRequ
 
 @pages_router.get("/{page_id}", response_model=WindowPageDetail)
 def read_library_page(page_id: str) -> WindowPageDetail:
+    """The page as its file holds it. A page whose file its first read can't
+    keep as version 1 answers 409 with the file's refusal and its details,
+    and one whose first read the store refused answers as a save does: 503
+    ``store_busy`` with Retry-After, or 507 ``disk_full``."""
     db_uri = get_app_settings().database.uri
     owner = library_owner()
-    with _page_or_404():
-        page = get_page(db_uri=db_uri, owner_user_id=owner, page_id=page_id)
+    try:
+        with _page_or_404():
+            page = get_page(db_uri=db_uri, owner_user_id=owner, page_id=page_id)
+    except LibraryError as error:
+        status_code = _FIRST_READ_REFUSALS.get(error.code)
+        if status_code is None:
+            raise
+        raise _refused(error=error, status_code=status_code) from None
     stopped = watcher_status(db_uri=db_uri, owner=owner, project_id=page.project_id, page_id=page.page_id)
     context = page_writer_context(db_uri=db_uri, owner=owner, page_id=page.page_id) if page.writer_session_id else None
     return WindowPageDetail(**page.model_dump(), watcher_stopped=stopped, writer_context=context)
@@ -231,13 +241,24 @@ _SAVE_REFUSALS: dict[SaveRefusal, int] = {
     "store_busy": 503,
 }
 
+#: The status of each refusal the first read of a page with no version answers with its code and details: a file
+#: it can't keep, no file there (``page_file_missing``), and a store that couldn't write the file's version 1.
+_FIRST_READ_REFUSALS: dict[str, int] = {
+    **dict.fromkeys(_PAGE_FILE_CONFLICTS, 409), "page_file_missing": 409, "disk_full": 507, "store_busy": 503,
+}
+
+
+def _refused(*, error: LibraryError, status_code: int) -> HTTPException:
+    """The answer to a refusal: its status, code and details. A busy store also names the wait in Retry-After, as
+    the server's busy-database answer does."""
+    headers = {"Retry-After": str(busy_retry_seconds())} if error.code == "store_busy" else None
+    return HTTPException(status_code=status_code, detail={"error": error.code, **error.details}, headers=headers)
+
 
 @contextmanager
 def _save_refusals():
     """Answer a refused save or restore: ``not_found`` with 404, a code in
-    ``_SAVE_REFUSALS`` with its status, code and details, and any other with
-    422. A busy store also names the wait in Retry-After, as the server's
-    busy-database answer does."""
+    ``_SAVE_REFUSALS`` as ``_refused`` answers it, and any other with 422."""
     try:
         with _page_or_404():
             yield
@@ -245,10 +266,7 @@ def _save_refusals():
         status_code = _SAVE_REFUSALS.get(error.code)
         if status_code is None:
             raise HTTPException(status_code=422, detail=error.code) from None
-        headers = {"Retry-After": str(busy_retry_seconds())} if error.code == "store_busy" else None
-        raise HTTPException(
-            status_code=status_code, detail={"error": error.code, **error.details}, headers=headers,
-        ) from None
+        raise _refused(error=error, status_code=status_code) from None
 
 
 @pages_router.post(

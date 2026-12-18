@@ -1479,7 +1479,8 @@ def remove_dropped_store_file(*, dropped: DroppedTemplate) -> None:
 def _delete_rows(*, session: Session, page: LibraryPageRow, digests: frozenset[str]) -> None:
     """Delete the page's versions, its row and each of its blobs, of
     ``digests``, that no other version and no memory slot version names, in
-    the caller's write."""
+    the caller's write. The page's words in the word index go with its row
+    (``LibraryPageTextRow``)."""
     from cowork.factory.tray_reopen import withdraw_reopen
 
     for send in session.exec(select(LibraryTraySendRow).where(
