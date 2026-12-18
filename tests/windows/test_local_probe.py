@@ -123,6 +123,19 @@ def test_local_probe(monkeypatch, tmp_path):
                 default_engine_id="codex", default_model="gpt-5.5",
             )).id
         options = service.setup_windows_local(None if project_id else str(folder), project_id)
+        from cowork.coding.windows_local import WindowsLocal, local_home
+        local = service.session_factory.windows_local = WindowsLocal(service.root)
+        assert local.has_consent(folder)
+        if place == "downloads":
+            # Displace only this test's private runtime home, preserving folders.json.
+            home = local_home(service.root) / "codex-home"
+            home.rename(home.with_name("original-codex-home"))
+            target = None if project_id else str(folder)
+            broken = service.workspace_mode_options(project_id, None, target)
+            assert broken.windows_local_setup and not broken.windows_local_ready, broken
+            assert not broken.supported
+            options = service.setup_windows_local(target, project_id)
+            print("RESTORED sandbox after lost configuration", flush=True)
         if downloads:
             import subprocess
             from cowork.coding.windows_ancestors import recover
@@ -228,6 +241,14 @@ with access(Path(sys.argv[1])):
                 sid = task(service, initial, folder, mode, monkeypatch, project_id)
                 assert service.get_session(sid).writes_allowed is False
                 time.sleep(0.5)
+                if place == "drive":
+                    service.runtimes.close_session(sid)
+                    home = local_home(service.root) / "codex-home"
+                    config = home / "config.toml"
+                    config.rename(home / "original-config.toml")
+                    assert service.platform_status(sid, CREDS).windows_sandbox != "ready"
+                    assert service.setup_windows_sandbox(sid, CREDS).windows_sandbox == "ready"
+                    print("RESTORED sandbox through task settings", flush=True)
                 allowed = service.update_session_config(sid, SessionUpdateRequest(writes_allowed=True))
                 assert allowed.effective_permission_mode == mode
             finally:

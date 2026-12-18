@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          ref: d49650fa00e0b0e24f8b86976c54e0428b735aae
+          ref: 3ae18ed2a1952a75fd7d49f3cdb8072e425d8823
           path: feature
       - run: Copy-Item tests/windows/test_local_probe.py feature/tests/windows/test_local_probe.py
       - uses: astral-sh/setup-uv@v7
