@@ -580,3 +580,16 @@ Each model ran once at its chosen threshold:
 In production, Jev's open_app would be filled by the LLM and then acted on: Calendar opens, but nothing moves. At 0.85 Jev makes no wrong pick on this set (12/12), but covers only 40%.
 
 **Where the Liquid models stand.** Neither made a wrong pick at its threshold. d1.3-ultra is more careful on the desktop and covers only 54.5% of it.
+
+### route: Jev at 0.85
+
+Jev's route threshold is now **0.85**, up from 0.8. A route pick acts without the LLM, so a wrong pick costs more than falling back to the LLM. At 0.8, Jev still made two wrong picks that would have acted on the fresh set: open_app for "Move my 2 pm meeting in Calendar" and for "Decline the budget sync invite", both at p 0.82.
+
+At 0.85, the same runs give:
+- **Fresh set:** 100% on 40% coverage (12/12; 95% interval 76-100%).
+- **Held-out:** 100% on 50% (12/12).
+- **Dev:** 100% on 59.6%.
+
+Like 0.8, this was chosen after seeing held-out and the fresh set, so neither is a clean estimate at 0.85.
+
+Liquid's d1.3 family is the target for the route; on Jev, most requests now fall back to the LLM. No new requests were made for this change; the numbers come from the recorded runs.
