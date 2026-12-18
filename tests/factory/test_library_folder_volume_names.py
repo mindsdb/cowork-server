@@ -671,10 +671,12 @@ def test_a_case_only_rename_of_a_listed_files_folder_lists_its_new_spelling_as_a
     """The volume opens ``reports/q4.md`` as another file than ``Reports/q4.md`` once the person renames the
     folder, as it would ``archive/q4.md``, so "Look for new files" lists it with the person's new line, and the
     page of the old spelling finds no file there. A save of that page from the window writes its own path, as
-    after any rename, and leaves the person's file as they left it."""
+    after any rename, and leaves the person's file as they left it. The page was opened before the rename, so
+    its first read kept the file as version 1."""
     db, project = factory_home.db_uri, factory_work_item_project
     _write(case_sensitive / "Reports" / "q4.md", b"# Q4\n")
     assert _save(folder_api, project_id=project, folder=case_sensitive).status_code == 200
+    assert _bodies(db_uri=db, project_id=project) == {"Reports/q4.md": ("# Q4\n", "ok")}
     old = _pages(db_uri=db, project_id=project)["Reports/q4.md"]
     os.rename(case_sensitive / "Reports", case_sensitive / "reports")
     theirs = b"# Q4\n\nThe person's new line.\n"
