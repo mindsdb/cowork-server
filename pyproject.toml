@@ -180,9 +180,6 @@ dependencies = [
     # Used to terminate the complete coding-agent subprocess tree on both
     # macOS and Windows; killing only the app-server can orphan commands.
     "psutil>=7.0",
-    # Windows Git reads check the sandbox group's folder grant before retrying
-    # a runner launch (cowork/coding/check_sandbox.py).
-    "pywin32>=312; sys_platform == 'win32'",
     "psycopg[binary]>=3.2",
     # psycopg 3 is what the code targets, but the hosted DB URIs come from the
     # shared mindsdb DB stack, which mints every service's URI as bare

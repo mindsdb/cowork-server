@@ -214,3 +214,12 @@ def test_an_unknown_grant_is_logged_once(monkeypatch, tmp_path, caplog):
     assert [record.message for record in caplog.records].count(
         "Cannot check the Windows sandbox folder grant; Git reads will not retry: lookup failed"
     ) == 1
+
+
+def test_windows_installs_keep_pywin32():
+    # The grant check imports pywin32, which only arrives through mcp's Windows
+    # dependency. Without it the retry quietly stops, so fail here instead.
+    import re
+
+    lock = (Path(__file__).resolve().parents[1] / "cowork" / "release-requirements.txt").read_text()
+    assert re.search(r"^pywin32==\S+ ; sys_platform == 'win32'", lock, re.MULTILINE)
