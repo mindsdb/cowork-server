@@ -1,5 +1,5 @@
 """A work item's mode, both ways: each cell of work_item_mode_both_ways.py runs at the head and is held to the rule
-the head states, from the cell's own fields and its outcome at the base, the merge base 7596401b4. ``FIXTURE`` holds
+the head states, from the cell's own fields and its outcome at the base, the merge base f051eb6bd. ``FIXTURE`` holds
 the base's outcomes, which work_item_mode_both_ways.py captured in an export of that commit.
 
 The head's rule, per cell:
@@ -36,8 +36,8 @@ from tests.factory import test_start_box
 from tests.factory.work_item_mode_both_ways import PROJECT_RUN, capture
 
 api = test_start_box.api
-FIXTURE = Path(__file__).parent / "fixtures" / "work_item_mode_both_ways_7596401b4.json"
-HEAD_FIXTURE = Path(__file__).parent / "fixtures" / "work_item_mode_both_ways_64a34407f.json"
+FIXTURE = Path(__file__).parent / "fixtures" / "work_item_mode_both_ways_f051eb6bd.json"
+HEAD_FIXTURE = Path(__file__).parent / "fixtures" / "work_item_mode_both_ways_53fd047d8.json"
 PICK_MODEL = "claude-opus-5-5"
 MANUAL = {"permission_mode": "default", "ask_first": True}
 AUTO = {"permission_mode": "auto", "ask_first": False}
@@ -160,7 +160,7 @@ async def test_the_capture_writes_this_commits_outcomes(api, factory_home):
 
 async def test_each_cell_gives_the_heads_rule_and_each_change_has_its_reason(api, factory_home):
     base = json.loads(FIXTURE.read_text())
-    assert base["commit"] == "7596401b4"
+    assert base["commit"] == "f051eb6bd"
     head = await capture(client=api, home=factory_home, commit=os.environ.get("WORK_ITEM_MODE_BOTH_WAYS_COMMIT", "head"))
     assert [cell["id"] for cell in head["cells"]] == [cell["id"] for cell in base["cells"]]
     for old, new in zip(base["cells"], head["cells"], strict=True):
@@ -171,11 +171,11 @@ async def test_each_cell_gives_the_heads_rule_and_each_change_has_its_reason(api
 
 
 def test_the_head_column_captured_at_its_commit_holds_the_rule():
-    """The head's column as captured in an export of 64a34407f, the last commit that changes the rule, kept beside
+    """The head's column as captured in an export of 53fd047d8, the last commit that changes the rule, kept beside
     the base's."""
     base = json.loads(FIXTURE.read_text())
     head = json.loads(HEAD_FIXTURE.read_text())
-    assert (head["commit"], head["tree"]) == ("64a34407f", "head-64a34407f")
+    assert (head["commit"], head["tree"]) == ("53fd047d8", "head-53fd047d8")
     assert [cell["id"] for cell in head["cells"]] == [cell["id"] for cell in base["cells"]]
     for old, new in zip(base["cells"], head["cells"], strict=True):
         assert new == head_rule(old)[0], old["id"]
