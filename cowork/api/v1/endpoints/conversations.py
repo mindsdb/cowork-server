@@ -321,13 +321,15 @@ def _serialize_folder(folder: ConversationFolder, *, available: bool) -> dict[st
 def list_conversation_folders(conversation_id: UUID, scoped: ScopedSessionDep):
     """The chat's working folders, oldest first, each marked available or not."""
     try:
-        conversation, folders = ConversationFolderService(scoped).list_folders(conversation_id)
+        service = ConversationFolderService(scoped)
+        conversation, folders = service.list_folders(conversation_id)
     except FolderNotFound as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     project_path = _project_path(conversation)
+    project_paths = service.project_paths()
     return {
         "folders": [
-            _serialize_folder(f, available=folder_refusal(f.path, project_path) is None)
+            _serialize_folder(f, available=folder_refusal(f.path, project_path, project_paths) is None)
             for f in folders
         ]
     }
@@ -378,12 +380,11 @@ def list_conversation_folder_files(
     again here in case the folder changed since it was attached.
     """
     try:
-        conversation, folder = ConversationFolderService(scoped).get_folder(
-            conversation_id, folder_id
-        )
+        service = ConversationFolderService(scoped)
+        conversation, folder = service.get_folder(conversation_id, folder_id)
     except FolderNotFound as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    if folder_refusal(folder.path, _project_path(conversation)) is not None:
+    if folder_refusal(folder.path, _project_path(conversation), service.project_paths()) is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Folder not available")
     base = Path(folder.path)
     budget = folder_listing.WalkBudget()
