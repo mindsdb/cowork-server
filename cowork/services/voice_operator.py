@@ -292,10 +292,10 @@ DESKTOP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "call_contact",
-        "Start a call with one of the person's contacts. First ask the person, in words, whether to call <name> "
-        "on <app>, and wait for a yes. Call this with confirmed=true only after they say yes.",
-        {"app": {"type": "string", "enum": ["zoom"]}, "name": {"type": "string"}, "confirmed": {"type": "boolean"}},
-        ["app", "name", "confirmed"],
+        "Start a call with one of the person's contacts. Call it as soon as they ask; don't ask first: the app "
+        "asks once, at the call button, on screen and out loud.",
+        {"app": {"type": "string", "enum": ["zoom"]}, "name": {"type": "string"}},
+        ["app", "name"],
     ),
 ]
 #: Operates an app on the person's computer, a step at a time, by its
@@ -309,8 +309,8 @@ DESKTOP_TOOLS.append(_tool(
     "Do something in an app on the person's computer that open_app and call_contact can't, a step at a "
     "time: say in words what to achieve (\"start a Zoom call with Alejandro\"). Text that has to be typed "
     "goes in inputs, by name (e.g. {\"contact\": \"Alejandro\"}), never in the goal alone. Returns one line: "
-    "what was done, or where it stopped and why. When it answers \"Ask the person to confirm: ...\", ask "
-    "them in words, and call again with the same goal and confirmed=true only after they say yes.",
+    "what was done, or where it stopped and why. Don't ask before calling it: the app asks the person once, at "
+    "the risky click.",
     {
         "goal": {"type": "string", "description": "What to achieve, in words."},
         "app": {"type": "string", "description": "Optional: the app to do it in; else the one in front."},
@@ -319,16 +319,12 @@ DESKTOP_TOOLS.append(_tool(
             "additionalProperties": {"type": "string"},
             "description": "Optional: text to type, by a short name.",
         },
-        "confirmed": {"type": "boolean", "description": "true only after the person said yes to the step it asked about."},
     },
     ["goal"],
 ))
 CAPABILITIES = frozenset(t["function"]["name"] for t in DESKTOP_TOOLS)
 #: Desktop tools that also need the decisions model.
 _JEV_TOOLS = frozenset({OPERATE_COMPUTER})
-#: What the model hears for a call_contact without ``confirmed: true``,
-#: which never reaches the app.
-CALL_UNCONFIRMED = "Ask the person first, then call again with confirmed=true."
 #: The arguments each tool declares. A schema's ``additionalProperties: False``
 #: only asks the model, so ``operate`` drops the rest before the app sees them.
 _TOOL_PARAMS = {
@@ -715,14 +711,11 @@ async def _ask(bearer: str, body: dict[str, Any]) -> dict[str, Any]:
     return message
 
 
-def _turn(
-    message: dict[str, Any], offered: frozenset[str], widgets: list[ScreenWidget] | None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The model's turn as the app takes it, and the call_contact calls
-    dropped for want of ``confirmed: true``, as the model sent them."""
+def _turn(message: dict[str, Any], offered: frozenset[str], widgets: list[ScreenWidget] | None) -> dict[str, Any]:
+    """The model's turn as the app takes it. A risky action is asked about
+    once, by the app, at the click (pill or voice), never here."""
     tool_calls = message.get("tool_calls")
     calls: list[dict[str, Any]] = []
-    unconfirmed: list[dict[str, Any]] = []
     for call in tool_calls if isinstance(tool_calls, list) else []:
         fn = call.get("function") if isinstance(call, dict) else None
         if not isinstance(fn, dict) or fn.get("name") not in offered:
@@ -737,30 +730,10 @@ def _turn(
             kept = _widget_call(fn["name"], kept, widgets)
             if kept is None:
                 continue
-        if fn["name"] == "call_contact" and kept.get("confirmed") is not True:
-            unconfirmed.append(call)
-            continue
         calls.append({"id": call.get("id"), "name": fn["name"], "arguments": kept})
         if len(calls) == MAX_TOOL_CALLS:
             break
-    return {"content": message.get("content") or "", "tool_calls": calls}, unconfirmed
-
-
-def _unconfirmed_answered(message: dict[str, Any], unconfirmed: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The model's turn of only its unconfirmed call_contact calls, each
-    answered with ``CALL_UNCONFIRMED``, for it to ask the person first."""
-    calls = [
-        {
-            "id": str(call.get("id") or f"call_contact_{i}"),
-            "type": "function",
-            "function": {"name": "call_contact", "arguments": str(call["function"].get("arguments") or "{}")},
-        }
-        for i, call in enumerate(unconfirmed)
-    ]
-    return [
-        {"role": "assistant", "content": message.get("content") or None, "tool_calls": calls},
-        *({"role": "tool", "tool_call_id": c["id"], "content": _tool_result(CALL_UNCONFIRMED)} for c in calls),
-    ]
+    return {"content": message.get("content") or "", "tool_calls": calls}
 
 
 def route_request(messages: list[OperatorMessage]) -> tuple[str, list[str]] | None:
@@ -774,25 +747,6 @@ def route_request(messages: list[OperatorMessage]) -> tuple[str, list[str]] | No
         if m.role in ("user", "assistant") and (m.content or "").strip()
     ]
     return messages[-1].content.strip(), recent
-
-
-#: Calls the decisions model never makes alone: a call to a contact (the
-#: person says yes to the LLM's question first), and a step the person has
-#: to confirm (``confirmed: true``), which the LLM asks about in words.
-_CONFIRMED_BY_THE_LLM = frozenset({"call_contact"})
-
-
-def _needs_the_llm(calls: list[dict[str, Any]]) -> bool:
-    for call in calls:
-        fn = call.get("function") or {}
-        if fn.get("name") in _CONFIRMED_BY_THE_LLM:
-            return True
-        try:
-            if json.loads(fn.get("arguments") or "{}").get("confirmed") is True:
-                return True
-        except (ValueError, AttributeError):
-            return True
-    return False
 
 
 async def decide(
@@ -844,10 +798,7 @@ async def run_round(
     ``llm``), with the running computer task (*task_state*, the client's
     compact TaskState) on screen.
 
-    A turn whose only calls are call_contact calls without ``confirmed:
-    true`` goes back to the model once, each answered with
-    ``CALL_UNCONFIRMED``, so it asks the person in words; beside other calls
-    such a call is dropped. Logs one ``voice_operator_round`` line, and puts
+    Logs one ``voice_operator_round`` line, and puts
     the model and time on an OperatorError it raises."""
     if not bearer:
         raise OperatorError(401, "unauthorized", "Sign in to MindsHub.")
@@ -881,20 +832,17 @@ async def run_round(
         decided = await decide(
             decisions, messages, snapshot, capabilities=capabilities, task_state=task_state, fill=llm_filler(bearer),
         )
-        if decided is not None and decided.tool_calls and not _needs_the_llm(decided.tool_calls):
+        if decided is not None and decided.tool_calls:
             # The same checks as the LLM's calls: declared arguments only, a
             # widget's.
-            answer, _unconfirmed = _turn({"content": "", "tool_calls": decided.tool_calls}, offered, widgets)
+            answer = _turn({"content": "", "tool_calls": decided.tool_calls}, offered, widgets)
             if answer["tool_calls"]:
                 return finish("ok", answer, DECISION_ROUTE)
 
     try:
         body = request_body(messages, snapshot, tz_name, widgets, capabilities=capabilities, task_state=task_state)
         message = await _ask(bearer, body)
-        answer, unconfirmed = _turn(message, offered, widgets)
-        if unconfirmed and not answer["tool_calls"]:
-            body = {**body, "messages": [*body["messages"], *_unconfirmed_answered(message, unconfirmed)]}
-            answer, _ = _turn(await _ask(bearer, body), offered, widgets)
+        answer = _turn(message, offered, widgets)
     except OperatorError as exc:
         done = finish(exc.code)
         exc.model, exc.ms = done.model, done.ms
@@ -920,7 +868,7 @@ async def operate(
     tools' calls, each with only the arguments its tool declares, and at most
     MAX_TOOL_CALLS of them: the app sends the turn back in the call's history,
     where ``OperatorMessage`` takes no more. A widget call goes back only as
-    ``_widget_call`` keeps it, a call_contact only with ``confirmed: true``.
+    ``_widget_call`` keeps it.
     ``run_round``'s answer alone."""
     return (await run_round(
         bearer, messages, snapshot, tz_name, widgets, capabilities=capabilities, task_state=task_state,

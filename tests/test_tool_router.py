@@ -634,7 +634,7 @@ def test_the_operate_computer_tool():
     [tool] = [t["function"] for t in operator.DESKTOP_TOOLS if t["function"]["name"] == "operate_computer"]
     params = tool["parameters"]
     assert params["required"] == ["goal"]
-    assert set(params["properties"]) == {"goal", "app", "inputs", "confirmed"}
+    assert set(params["properties"]) == {"goal", "app", "inputs"}
 
 
 # ── the caller's configured decisions model drives every decision (ENG-5770) ──

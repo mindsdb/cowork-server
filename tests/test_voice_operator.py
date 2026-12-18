@@ -832,7 +832,7 @@ async def test_on_jev_free_text_is_filled_by_one_llm_call_forced_to_the_tool(inf
     answered = await _ask("Find churn")
 
     [asked] = decisions_model.seen
-    assert set(asked["questions"]) <= {"__tool", "call_contact__confirmed", "operate_computer__confirmed"}
+    assert set(asked["questions"]) == {"__tool"}
     [fill] = inference.seen
     assert json.loads(fill.content)["tool_choice"] == {"type": "function", "function": {"name": "ask_anton"}}
     assert answered.headers["X-Operator-Route"] == "decision"
@@ -881,17 +881,15 @@ async def test_the_decision_is_among_the_rounds_own_tools(inference, decisions_m
     assert "ask_anton" in criteria and "hang_up" in criteria and "none" in criteria
 
 
-@pytest.mark.parametrize(("tool", "args"), [
-    ("call_contact", {"name": "Alejandro", "confirmed": False}),
-    ("call_contact", {"name": "Alejandro", "confirmed": True}),
-    ("operate_computer", {"goal": "Start a Zoom call", "confirmed": True}),
-])
-async def test_a_call_the_person_must_confirm_is_the_llms(inference, decisions_model, mac, tool, args):
-    """The decisions model never calls a contact, or confirms a step, alone: the LLM asks first."""
-    decisions_model.answers = _decision_answers(tool, 0.99, **args)
+async def test_a_call_to_a_contact_goes_to_the_app_by_the_decisions_model(inference, decisions_model, mac):
+    """No up-front "Should I call ...?": the app asks once, at the call button."""
+    decisions_model.answers = _decision_answers("call_contact", 0.99, name="Alejandro")
     answered = await _ask("Call Alejandro on Zoom", capabilities=["call_contact"])
-    assert answered.headers["X-Operator-Route"] == "llm"
-    assert answered.json() == {"content": "Done.", "tool_calls": []}
+    assert answered.headers["X-Operator-Route"] == "decision"
+    assert answered.json()["tool_calls"] == [
+        {"id": answered.json()["tool_calls"][0]["id"], "name": "call_contact", "arguments": {"app": "zoom", "name": "Alejandro"}},
+    ]
+    assert inference.seen == []
 
 
 async def test_a_round_that_answers_a_tool_result_isnt_decided(inference, decisions_model):
@@ -972,13 +970,16 @@ def test_the_desktop_tools_as_the_model_sees_them():
     assert by_name["open_app"]["parameters"]["properties"] == {"name": {"type": "string"}}
     assert by_name["open_app"]["parameters"]["required"] == ["name"]
     assert by_name["call_contact"]["description"] == (
-        "Start a call with one of the person's contacts. First ask the person, in words, whether to call <name> "
-        "on <app>, and wait for a yes. Call this with confirmed=true only after they say yes."
+        "Start a call with one of the person's contacts. Call it as soon as they ask; don't ask first: the app "
+        "asks once, at the call button, on screen and out loud."
     )
     assert by_name["call_contact"]["parameters"]["properties"] == {
-        "app": {"type": "string", "enum": ["zoom"]}, "name": {"type": "string"}, "confirmed": {"type": "boolean"},
+        "app": {"type": "string", "enum": ["zoom"]}, "name": {"type": "string"},
     }
-    assert sorted(by_name["call_contact"]["parameters"]["required"]) == ["app", "confirmed", "name"]
+    assert sorted(by_name["call_contact"]["parameters"]["required"]) == ["app", "name"]
+    operate = by_name["operate_computer"]["description"]
+    assert "confirmed" not in operate and "Ask the person to confirm" not in operate
+    assert "Don't ask before calling it: the app asks the person once, at the risky click." in operate
 
 
 @pytest.mark.parametrize(("capabilities", "desktop"), [
@@ -1021,59 +1022,32 @@ def test_the_history_keeps_desktop_calls_only_while_they_are_offered():
     assert len(operator.request_body(history, "")["messages"]) == 2
 
 
-def _call_contact(confirmed, call_id="c1"):
-    args = {"app": "zoom", "name": "Alejandro"}
-    if confirmed is not None:
-        args["confirmed"] = confirmed
+def _call_contact(call_id="c1", **extra):
+    args = {"app": "zoom", "name": "Alejandro", **extra}
     return {"id": call_id, "type": "function", "function": {"name": "call_contact", "arguments": json.dumps(args)}}
 
 
-async def test_a_confirmed_call_goes_to_the_app(inference):
-    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [_call_contact(True)]}}]})
+async def test_a_call_goes_to_the_app_at_once(inference):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [_call_contact()]}}]})
 
-    answered = await _operate({"messages": [{"role": "user", "content": "yes"}], "capabilities": ["call_contact"]})
+    answered = await _operate({"messages": [{"role": "user", "content": "call Alejandro on zoom"}], "capabilities": ["call_contact"]})
 
     assert answered.json()["tool_calls"] == [
-        {"id": "c1", "name": "call_contact", "arguments": {"app": "zoom", "name": "Alejandro", "confirmed": True}},
+        {"id": "c1", "name": "call_contact", "arguments": {"app": "zoom", "name": "Alejandro"}},
     ]
     assert len(inference.seen) == 1
 
 
-@pytest.mark.parametrize("confirmed", [False, None, "true", 1])
-async def test_an_unconfirmed_call_never_reaches_the_app_and_the_model_is_told_to_ask(inference, confirmed):
-    inference.answers = [
-        httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [_call_contact(confirmed)]}}]}),
-        httpx.Response(200, json={"choices": [{"message": {"content": "Should I call Alejandro on Zoom?"}}]}),
-    ]
-
-    answered = await _operate({"messages": [{"role": "user", "content": "call Alejandro on zoom"}], "capabilities": ["call_contact"]})
-
-    assert answered.json() == {"content": "Should I call Alejandro on Zoom?", "tool_calls": []}
-    assert len(inference.seen) == 2
-    follow_up = json.loads(inference.seen[1].content)["messages"]
-    assert follow_up[-2]["role"] == "assistant"
-    assert [c["function"]["name"] for c in follow_up[-2]["tool_calls"]] == ["call_contact"]
-    assert follow_up[-1]["role"] == "tool" and follow_up[-1]["tool_call_id"] == "c1"
-    assert operator.CALL_UNCONFIRMED in follow_up[-1]["content"]
-    assert operator.CALL_UNCONFIRMED == "Ask the person first, then call again with confirmed=true."
-
-
-async def test_the_model_is_told_once_and_an_unconfirmed_call_still_goes_nowhere(inference):
-    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Calling.", "tool_calls": [_call_contact(False)]}}]})
-
-    answered = await _operate({"messages": [{"role": "user", "content": "call Alejandro"}], "capabilities": ["call_contact"]})
-
-    assert answered.json() == {"content": "Calling.", "tool_calls": []}
-    assert len(inference.seen) == 2
-
-
-async def test_an_unconfirmed_call_beside_other_calls_is_dropped_and_the_rest_go(inference):
+async def test_a_stale_confirmed_argument_is_dropped_and_the_call_still_goes(inference):
     inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [
         {"id": "c0", "type": "function", "function": {"name": "open_app", "arguments": '{"name": "Zoom"}'}},
-        _call_contact(False),
+        _call_contact(confirmed=False),
     ]}}]})
 
     answered = await _operate({"messages": [{"role": "user", "content": "call Alejandro"}], "capabilities": ["open_app", "call_contact"]})
 
-    assert answered.json()["tool_calls"] == [{"id": "c0", "name": "open_app", "arguments": {"name": "Zoom"}}]
+    assert answered.json()["tool_calls"] == [
+        {"id": "c0", "name": "open_app", "arguments": {"name": "Zoom"}},
+        {"id": "c1", "name": "call_contact", "arguments": {"app": "zoom", "name": "Alejandro"}},
+    ]
     assert len(inference.seen) == 1
