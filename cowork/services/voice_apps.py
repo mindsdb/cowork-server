@@ -46,7 +46,7 @@ PURPOSES: dict[str, tuple[str, ...]] = {
     "alarm": ("Clock", "Alarms"), "timer": ("Clock",), "stopwatch": ("Clock",), "wak": ("Clock",),
     "note": ("Notes", "Notion", "Obsidian", "Bear", "Evernote"), "notes": ("Notes", "Notion", "Obsidian"),
     "remind": ("Reminders", "Things 3", "Todoist", "OmniFocus"), "reminder": ("Reminders", "Things 3", "Todoist"),
-    "todo": ("Reminders", "Things 3", "Todoist"), "task": ("Reminders", "Things 3", "Todoist"),
+    "todo": ("Reminders", "Things 3", "Todoist"), "jot": ("Notes",), "write": ("Notes", "TextEdit"), "task": ("Reminders", "Things 3", "Todoist"),
     "meet": ("Calendar", "Zoom", "Microsoft Teams", "Google Meet", "FaceTime"),
     "meeting": ("Calendar", "Zoom", "Microsoft Teams", "FaceTime"),
     "event": ("Calendar", "Fantastical"), "calendar": ("Calendar", "Fantastical"), "schedul": ("Calendar", "Fantastical"),
@@ -100,7 +100,7 @@ def clean_installed(names: list[str] | None) -> list[str]:
 
 
 def _words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+", text.lower())
+    return re.findall(r"[a-z0-9]+", re.sub(r"\bto[- ]dos?\b", "todo", text.lower()))
 
 
 def named_app(request: str, installed: list[str]) -> str:
@@ -143,6 +143,11 @@ def candidates(request: str, installed: list[str], most: int = MAX_CANDIDATES) -
         key=lambda t: -t[0],
     )
     out.extend(name for score, name in scored if score > 0)
+    if out:
+        # Then the well-known apps on this Mac, so a purpose word the table
+        # lacks ("jot this down") still has its app among the choices.
+        known = {app.lower() for apps in PURPOSES.values() for app in apps}
+        out.extend(name for name in installed if name.lower() in known and name not in out)
     return out[:most]
 
 

@@ -33,7 +33,7 @@ from pathlib import Path
 import httpx
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.services import tool_router, voice_memory, voice_operator, voice_screen
+from cowork.services import tool_router, voice_apps, voice_memory, voice_operator, voice_screen
 from evals.voice_agent.run import _credentials, target_for
 
 HERE = Path(__file__).parent / "datasets"
@@ -143,17 +143,42 @@ async def repeat_set(env_file: str) -> dict:
     }
 
 
+async def apps_set(target, model: str) -> dict:
+    """``voice_apps.choose`` per request (no memory): right when the pick is
+    one of the expected apps, or ``none_fits`` / ``no_app_needed`` as
+    expected; "<no question>" when the prefilter rightly asks nothing."""
+    access = tool_router.Access(target=target, model=model)
+    rows = []
+    for case in _rows("apps.jsonl"):
+        started = time.monotonic()
+        got = await voice_apps.choose(access, case["request"], case["installed"])
+        said = got.app or got.choice or "<no question>"
+        rows.append({
+            "id": case["id"], "request": case["request"], "expect": case["expect"], "got": said,
+            "p": round(got.p, 3) if got.p is not None else None, "candidates": got.candidates[:6],
+            "right": said in case["expect"], "opens_wrong_app": bool(got.app) and got.app not in case["expect"],
+            "ms": got.ms or int((time.monotonic() - started) * 1000), "error": got.error,
+        })
+    good = [r for r in rows if not r["error"]]
+    return {
+        "model": model, "n": len(rows), "errors": len(rows) - len(good),
+        "accuracy": _pct([r["right"] for r in good]),
+        "wrong_app_opened": sum(1 for r in good if r["opens_wrong_app"]),
+        "latency": _ms([r["ms"] for r in good if r["got"] != "<no question>"]), "cases": rows,
+    }
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=["memory", "repeat", "screen"], required=True)
+    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps"], required=True)
     parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
     parser.add_argument("--models", default="jev-1.13.0")
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
     parser.add_argument("--out")
     args = parser.parse_args()
-    if args.set in ("memory", "screen"):
+    if args.set in ("memory", "screen", "apps"):
         target, _url = target_for(args.provider, args.env_file)
-        run = memory_set if args.set == "memory" else screen_set
+        run = {"memory": memory_set, "screen": screen_set, "apps": apps_set}[args.set]
         results = [await run(target, m) for m in args.models.split(",")]
     else:
         results = [await repeat_set(args.env_file)]

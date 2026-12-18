@@ -22,7 +22,9 @@ def test_a_purpose_points_at_its_apps(request_, first):
 
 def test_only_installed_apps_are_candidates_and_do_not_isnt_notes():
     assert voice_apps.candidates("set an alarm", ["Notes", "Safari"]) == []
-    assert "Notes" not in voice_apps.candidates("do not call me", INSTALLED)
+    # "not" isn't a purpose: the call apps lead, the rest only pad the choice.
+    assert voice_apps.candidates("do not call me", INSTALLED)[:2] == ["FaceTime", "Zoom"]
+    assert voice_apps.candidates("jot this down: call the plumber", INSTALLED)[:3] == ["Notes", "FaceTime", "Zoom"]
 
 
 def test_the_app_a_request_names_wins():

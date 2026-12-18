@@ -698,3 +698,39 @@ Four route rows ("What's on my screen?", "What am I looking at?", "Read this to 
 say?") take the LLM path on every model: the route answers none, at p 0.75 to 0.99. `route_cowork` (10
 rows) has no wrong acting pick on any model: d1.3 100% coverage at 0.6, d1.3-ultra 90% at 0.7, Jev 60%
 at 0.85, all 100% accurate.
+
+### purpose → app (`memory_eval --set apps`, `datasets/apps.jsonl`)
+
+18 requests, labelled before the first run: 13 on a Mac with 22 common apps, where the expected app is installed
+(alarm → Clock, note → Notes, meeting → Calendar or Zoom, reminder → Reminders, message, music, weather), 3
+where it isn't (none_fits), and 2 that need no app. Graded on `voice_apps.choose` without memory. A wrong app
+opened is the costly mistake.
+
+| run | model | right | wrong app opened | p50 / p95 |
+|---|---|---|---|---|
+| first | d1.3 | 88.9% | 0 | 121 / 276 ms |
+| first | d1.3-ultra | 88.9% | 0 | 122 / 272 ms |
+| first | jev-1.13.0 | 88.9% | 0 | 905 / 1676 ms |
+| after the prefilter fix | d1.3 | 100% | 0 | 149 / 514 ms |
+| after the prefilter fix | d1.3-ultra | 100% | 0 | 130 / 167 ms |
+| after the prefilter fix | jev-1.13.0 | 100% of 17 (1 timeout) | 0 | 836 / 985 ms |
+
+In the first run, every model missed the same two requests, both through the prefilter, not the model:
+- "jot this down: call the plumber": "jot" wasn't a purpose word, so only FaceTime and Zoom were offered, and the
+  model rightly answered none_fits.
+- "add pay the electricity bill to my to-do list": "to-do" split into "to" and "do", so nothing was asked.
+
+The fix normalises "to-do", adds "jot", and pads the choice with the Mac's well-known apps up to 15. The second run
+uses the same rows, so it isn't a held-out estimate. Jev's one error was a timeout on a none_fits case, which falls
+to the LLM.
+
+### screen, with the work in the client's shape (re-run)
+
+The earlier re-run sent the work with the old keys (`title`, `last`), which the new `WorkContext` drops: it ran
+without the work. With the rows migrated to `{task, status, step | result}`:
+
+| model | right action | right choice | p50 / p95 |
+|---|---|---|---|
+| d1.3 | 90.0% | 90.0% | 141 / 732 ms |
+| d1.3-ultra | 100.0% | 90.0% | 153 / 278 ms |
+| jev-1.13.0 | 80.0% | 85.0% | 800 / 1333 ms |
