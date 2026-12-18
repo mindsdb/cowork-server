@@ -533,6 +533,8 @@ def _write(*, pr: GitHubPullRequests, approved: _Approved) -> dict:
             return {"thread_id": card.thread_id, "resolved": True, "already_resolved": True}
         try:
             pr.resolve(card.thread_id)
+        except _REFUSED as refused:
+            raise _github_refused(refused, what="the resolve") from None
         except _UNANSWERED:
             # Resolving a resolved thread changes nothing, so another call is safe.
             raise ReviewWriteRefusal(

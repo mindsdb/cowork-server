@@ -16,7 +16,7 @@ import pytest
 from pydantic import JsonValue
 
 from cowork.capability_tokens import SessionScope
-from cowork.coding.integrations import DeveloperIntegrationService, DeveloperRequestRefused
+from cowork.coding.integrations import DeveloperAccessRefused, DeveloperIntegrationService, DeveloperRequestRefused
 from cowork.coding.project_models import ReviewThreadComment, UnresolvedReviewThread
 from cowork.coding.workspace import WorkspaceError
 from cowork.factory import auto_mode, mcp_questions, review_writes
@@ -86,6 +86,8 @@ class FakePullRequest:
         return posted.url
 
     def resolve(self, thread_id: str) -> None:
+        if self.github.refuse_writes:
+            raise DeveloperAccessRefused("Resource not accessible by integration", response=httpx.Response(403))
         self.github.writes.append(("resolve", self.number, thread_id))
         self.github.resolved.add(thread_id)
 
@@ -505,6 +507,16 @@ async def test_a_github_refusal_names_githubs_reason(review):
     result = await task
     assert isinstance(result, Refused) and result.text.startswith("github_refused:")
     assert "collaborators" in result.text
+
+
+async def test_a_github_refusal_of_a_resolve_names_githubs_reason(review):
+    review.github.refuse_writes = True
+    task = asyncio.create_task(_call(review, "pr_thread_resolve", **_resolve()))
+    await answer(review.world, await _card(review, task), {"decision": "allow_once"})
+    result = await task
+    assert isinstance(result, Refused) and result.text.startswith("github_refused:")
+    assert "not accessible" in result.text
+    assert review.github.writes == []
 
 
 # --- Who gets the tools ---------------------------------------------------------------------------------------------
