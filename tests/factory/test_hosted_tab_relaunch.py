@@ -1368,6 +1368,9 @@ async def test_an_agent_started_with_ask_in_the_inbox_is_relaunched_in_the_defau
         answer = await restored_answer(client=client, agent=agent)
     assert hosted_tab(store=store, session_id=session_id).permission_pick == "default"
     assert answer["permission_pick"] == "default"
+    # The go's Ask in the Inbox comes back too, so the session's settings keep useAutoModeDuringPlan off. Start
+    # work writes no code, so it has no plan approval to carry.
+    assert (answer["ask_first"], answer["plan_approved"]) == (True, False)
 
 
 # --- After a records delete ----------------------------------------------------

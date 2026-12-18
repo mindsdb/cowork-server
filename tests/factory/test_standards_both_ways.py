@@ -20,6 +20,8 @@ memory and before the memory proposal instruction. An engine session's go still 
 and PR review's frames gained a line after the base, right after the one that reads the work item, that has the agent
 list its provisional findings before it reads a repository's facts. Their hand-offs now send counts in the findings
 argument (``with_review_findings``).
+Every Claude Code frame gained a line after the base, right before its last lines, that has the agent run a
+command that only reads in its own Bash call (``both_ways_frame.with_head_reads_apart``).
 
 One case changes with the draft PR tool. The base's Build and Debug frames end with a hand-off that offers Start
 Review on Sign off. With ``pr_create_draft`` served, the head's Build and Debug open their draft PRs after Sign off and
@@ -47,7 +49,7 @@ from cowork.factory.work_item_contracts import FlowAgent
 from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_frame import (
-    with_default_factory_instructions,
+    REACH_OTHER_AGENTS, with_default_factory_instructions, with_head_reads_apart,
     with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_review_writes, with_head_send_back,
     with_head_sign_off_and_ticket,
 )
@@ -176,9 +178,17 @@ def _with_answer_end(launch: StandardsLaunch) -> StandardsLaunch:
     return launch.model_copy(update=update)
 
 
+def _with_head_reads_apart(launch: StandardsLaunch) -> StandardsLaunch:
+    """A Claude Code ``launch`` with the head's line on running reads in their own Bash call, in its memory.md."""
+    if launch.case.harness != "claude_code" or launch.memory_md is None or REACH_OTHER_AGENTS not in launch.memory_md:
+        return launch
+    return launch.model_copy(update={"memory_md": with_head_reads_apart(launch.memory_md)})
+
+
 def _base(case: StandardsCase) -> list[StandardsLaunch]:
     # The historical draft PR substitution recognizes Review by its original summary.
-    launches = [_with_answer_end(_with_head_frame(_with_draft_pr_hand_off(_with_head_instruction(_with_head_note_append(launch)))))
+    launches = [_with_head_reads_apart(_with_answer_end(_with_head_frame(_with_draft_pr_hand_off(
+                    _with_head_instruction(_with_head_note_append(launch))))))
                 for launch in BASE.launches if launch.case == case]
     # The runtime's engine instructions carry the rules. Its go still returns empty memory_md.
     field = "engine_instructions" if case.harness == "codex_engine" else "memory_md"

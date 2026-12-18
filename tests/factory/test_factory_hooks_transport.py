@@ -1,6 +1,7 @@
 """The desktop registers through the TCP API and the helper sends hooks over Unix."""
 
 import asyncio
+import os
 import hashlib
 import json
 import socket
@@ -25,7 +26,8 @@ from cowork.factory.event_stream import append_event
 from cowork.factory.hook_listener import SOCKET_NAME, SOCKET_POINTER, serve_hook_app, start_hook_listener
 from cowork.factory.hooks import MAX_HOOK_BYTES, HookReceiver, create_hook_app
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryHostedTab
+from cowork.factory.go_records import GoPick
+from cowork.factory.models import AskRow, FactoryHostedTab
 from cowork.factory.records import launch_pick
 from cowork.factory.write_path import write_transaction
 from cowork.models.setting import Setting
@@ -1552,3 +1554,85 @@ async def test_approve_plan_reaches_its_hook_with_the_plan_and_the_mode_after_th
                 "updatedPermissions": [{"type": "setMode", "mode": mode, "destination": "session"}],
             }
     assert factory_home.rows(sql="SELECT start_permission_mode FROM factory_hosted_tabs") == [(started,)]
+
+
+def _ask_first_go(factory_home, *, ask_first: bool) -> None:
+    """The go that launched the fixture's session, with or without Ask in the Inbox."""
+    pick = GoPick(flow_agent="build", harness="claude_code", launch_mode="own_login", mode="manual",
+                  permission_mode="default" if ask_first else None, ask_first=ask_first)
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.add(AskRow(
+            ask_id="go", user_id="owner", project_id="project", source="sidecar", kind="next_agent", summary="Build",
+            questions=[], parts=[], secret=False, rules=[], messages_unchecked=False, changes=[], files=[],
+            answerable_in=["inbox"], state="answered", decision="start", opened_at=datetime.now(UTC),
+            work_item_id="item", go_pick=pick.model_dump(mode="json"), go_by="click", launch_session_id=SESSION,
+        ))
+
+
+def _worktree_tab(factory_home, *, cwd: Path, extra: Path, worktree: str | None) -> None:
+    (seq,), = factory_home.rows(sql="SELECT seq FROM factory_events WHERE kind = 'session.launching'")
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.add(FactoryHostedTab(
+            tab_id=SESSION, launch_seq=seq, user_id="owner", project_id="project", harness="claude_code",
+            name="Hooks integration", flow_agent="build", work_item_id="item", cwd=str(cwd), worktree=worktree,
+            extra_dirs=[str(extra)], launch_mode="own_login", ultracode=False, permission_pick="default",
+            harness_session_id="harness-id", state="running", opened_at=datetime.now(UTC), tab_open=True,
+        ))
+
+
+def _edit_rules(*folders: Path) -> list[dict]:
+    """The two ``addRules`` updates for ``folders``, at their real paths."""
+    reals = [os.path.realpath(folder) for folder in folders]
+    return [
+        {"type": "addRules", "behavior": "allow", "destination": "session",
+         "rules": [{"toolName": "Edit", "ruleContent": f"/{real}/**"} for real in reals]},
+        {"type": "addRules", "behavior": "ask", "destination": "session",
+         "rules": [{"toolName": "Edit", "ruleContent": f"/{real}/{path}"}
+                   for real in reals for path in (".git", ".codex/**", ".agents/**", ".mcp.json")]},
+    ]
+
+
+@pytest.mark.parametrize(("ask_first", "worktree", "by_auto", "adds"), [
+    pytest.param(True, "wt-1", False, ("wt", "other"), id="users-approval-under-ask-first"),
+    pytest.param(True, "wt-1", True, (), id="autos-approval"),
+    pytest.param(False, "wt-1", False, (), id="ask-first-off"),
+    pytest.param(True, None, False, ("other",), id="project-folder-keeps-asking"),
+])
+async def test_the_users_plan_approval_adds_the_writers_worktree_rules_and_records_them(
+    sidecar, factory_home, monkeypatch, tmp_path, ask_first, worktree, by_auto, adds,
+):
+    """Approve plan from the user, on a writer whose go asked first in the Inbox, adds an Edit allow and the four
+    ask rules for each of its worktrees, and records the approval on the tab for a relaunch to carry. Auto's
+    approval and a go without Ask in the Inbox add none and record none, and a Project's own folder gets none."""
+    from cowork.factory import auto_mode, claude_permission_asks
+
+    monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    if by_auto:
+        monkeypatch.setattr(auto_mode, "require_auto_answer", lambda **_: None)
+        monkeypatch.setattr(auto_mode, "claimed_answer", lambda *, body: body)
+        monkeypatch.setattr(auto_mode, "log_auto_answer_in_transaction", lambda **_: None)
+    cwd, extra = tmp_path / "wt", tmp_path / "other"
+    cwd.mkdir()
+    extra.mkdir()
+    plan = {"plan": "# Plan\n\n1. Fix slugify."}
+    async with sidecar() as server, asyncio.timeout(10):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        _ask_first_go(factory_home, ask_first=ask_first)
+        _worktree_tab(factory_home, cwd=cwd, extra=extra, worktree=worktree)
+        for hook in ({**STOP, "hook_event_name": "SessionStart", "source": "startup"},
+                     {**STOP, "hook_event_name": "UserPromptSubmit", "prompt_id": "prompt", "prompt": "Plan it",
+                      "permission_mode": "default"}):
+            assert (await server.hooks.post(HOOKS_PATH, json=hook)).json() == {}
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", tool_name="ExitPlanMode", tool_input=plan, permission_mode="plan")))
+            ask, = await _open_asks(server, 1)
+            body = {"decision": "plan_accepted", **({"by_auto": True} if by_auto else {})}
+            answer = await server.api.post(f"/api/v1/factory/asks/{ask['ask_id']}/answer", headers=WINDOW, json=body)
+            assert answer.status_code == 200, answer.text
+            updates = (await request).json()["hookSpecificOutput"]["decision"]["updatedPermissions"]
+    expected = _edit_rules(*(tmp_path / name for name in adds)) if adds else []
+    assert updates == [{"type": "setMode", "mode": "default", "destination": "session"}, *expected]
+    (recorded,), = factory_home.rows(sql="SELECT approved_plan_seq FROM factory_hosted_tabs")
+    (opened,), = factory_home.rows(sql="SELECT opened_seq FROM asks WHERE kind = 'plan_review'")
+    assert recorded == (opened if adds else None)

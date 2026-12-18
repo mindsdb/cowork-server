@@ -3,6 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
+from cowork.factory.worktree_edit_rules import NO_EDIT_RULES, WorktreeEditRules
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.claude_hook_decisions import (
@@ -166,7 +167,7 @@ def test_the_plan_card_shows_the_plan_and_refuses_an_empty_one():
 @pytest.mark.parametrize("mode", ["default", "acceptEdits"])
 def test_approve_plan_ends_plan_mode_with_the_original_input(mode):
     for note in (None, "Also keep the cookie read."):
-        decision = _decision(plan_decision(tool_input=PLAN, answer=PlanAnswer(decision="plan_accepted", note=note), go_mode=mode))
+        decision = _decision(plan_decision(tool_input=PLAN, answer=PlanAnswer(decision="plan_accepted", note=note), go_mode=mode, edit_rules=NO_EDIT_RULES))
         # The note goes to the agent's Terminal after the allow, never in the hook's answer.
         assert decision == {
             "behavior": "allow", "updatedInput": PLAN,
@@ -174,11 +175,38 @@ def test_approve_plan_ends_plan_mode_with_the_original_input(mode):
         }
 
 
+RULES = WorktreeEditRules(allow=("//wt/a/**",), ask=("//wt/a/.git", "//wt/a/.codex/**"))
+
+
+def test_the_users_approval_adds_the_writers_worktree_rules_after_the_mode():
+    decision = _decision(plan_decision(
+        tool_input=PLAN, answer=PlanAnswer(decision="plan_accepted"), go_mode="default", edit_rules=RULES,
+    ))
+    assert decision["updatedPermissions"] == [
+        {"type": "setMode", "mode": "default", "destination": "session"},
+        {"type": "addRules", "behavior": "allow", "destination": "session",
+         "rules": [{"toolName": "Edit", "ruleContent": "//wt/a/**"}]},
+        {"type": "addRules", "behavior": "ask", "destination": "session",
+         "rules": [{"toolName": "Edit", "ruleContent": "//wt/a/.git"}, {"toolName": "Edit", "ruleContent": "//wt/a/.codex/**"}]},
+    ]
+
+
+def test_autos_approval_and_keep_planning_add_no_rule():
+    auto = _decision(plan_decision(
+        tool_input=PLAN, answer=PlanAnswer(decision="plan_accepted", by_auto=True), go_mode="default", edit_rules=RULES,
+    ))
+    assert auto["updatedPermissions"] == [{"type": "setMode", "mode": "default", "destination": "session"}]
+    kept = _decision(plan_decision(
+        tool_input=PLAN, answer=PlanAnswer(decision="send_back"), go_mode="default", edit_rules=RULES,
+    ))
+    assert "updatedPermissions" not in kept
+
+
 def test_keep_planning_denies_with_the_persons_input_or_the_fixed_line():
     noted = _decision(plan_decision(tool_input=PLAN, answer=PlanAnswer(decision="send_back", note="Split it out."),
-                                    go_mode="default"))
+                                    go_mode="default", edit_rules=NO_EDIT_RULES))
     assert noted == {"behavior": "deny", "message": "Split it out."}
-    bare = _decision(plan_decision(tool_input=PLAN, answer=PlanAnswer(decision="send_back"), go_mode="acceptEdits"))
+    bare = _decision(plan_decision(tool_input=PLAN, answer=PlanAnswer(decision="send_back"), go_mode="acceptEdits", edit_rules=NO_EDIT_RULES))
     assert bare == {"behavior": "deny", "message": KEEP_PLANNING}
 
 

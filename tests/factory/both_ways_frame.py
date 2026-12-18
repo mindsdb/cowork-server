@@ -7,7 +7,7 @@ here, never written into the fixture. Each substitution first asserts that the b
 import json
 
 from cowork.factory.launch_frame import (
-    ASK_FOR_REVIEWS_TEXT, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text,
+    ASK_FOR_REVIEWS_TEXT, CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text,
 )
 from cowork.factory.shared_context import PLAN_SHARED_CONTEXT_INSTRUCTION, SHARED_CONTEXT_INSTRUCTION
 
@@ -109,6 +109,17 @@ PLAN_HAND_OFF_WORDS = (
     ("The summary carries the ticket draft only. Never start the next agent yourself.\n"
      "Your ticket draft is your report. Submit it only for sign-off, without a separate findings page."),
 )
+
+
+#: The line every frame's last lines open with, before which the head puts Claude Code's read line.
+REACH_OTHER_AGENTS = "Reach other agents only with `mail_send`"
+
+
+def with_head_reads_apart(text: str) -> str:
+    """A Claude Code frame ``text`` with the head's line that has the agent run reads in their own Bash call, right
+    before the frame's last lines. Codex and the engine get no such line."""
+    assert text.count(REACH_OTHER_AGENTS) == 1
+    return text.replace(REACH_OTHER_AGENTS, f"{CLAUDE_CODE_READS_APART}\n{REACH_OTHER_AGENTS}")
 
 
 def with_head_plan_hand_off(fixture: str) -> str:
