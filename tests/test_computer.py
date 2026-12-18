@@ -774,15 +774,33 @@ def test_a_turn_without_its_own_zdr_read_follows_the_real_zdr_rules(mindshub_per
 
 
 def _chat_session_config_with_computer(monkeypatch):
-    """anton's ChatSessionConfig with anton#989's ``computer`` field, which
-    the pinned anton lacks."""
+    """anton's ChatSessionConfig with anton#989's ``computer`` field, whether
+    or not the pinned anton has it."""
     import anton.core.session as session_module
+
+    if any(f.name == "computer" for f in dataclasses.fields(session_module.ChatSessionConfig)):
+        return
 
     @dataclasses.dataclass
     class WithComputer(session_module.ChatSessionConfig):
         computer: object = None
 
     monkeypatch.setattr(session_module, "ChatSessionConfig", WithComputer)
+
+
+def _chat_session_config_without_computer(monkeypatch):
+    """anton's ChatSessionConfig as an anton before #989 has it: no
+    ``computer`` field."""
+    import anton.core.session as session_module
+
+    original = session_module.ChatSessionConfig
+    kept = [
+        (f.name, f.type, f)
+        for f in dataclasses.fields(original)
+        if f.name != "computer"
+    ]
+    without = dataclasses.make_dataclass("ChatSessionConfig", kept)
+    monkeypatch.setattr(session_module, "ChatSessionConfig", without)
 
 
 @pytest.mark.parametrize("field", [True, False])
@@ -796,6 +814,8 @@ async def test_a_built_turn_hands_anton_the_computer_with_its_prompt_note(monkey
 
     if field:
         _chat_session_config_with_computer(monkeypatch)
+    else:
+        _chat_session_config_without_computer(monkeypatch)
     runtime_credential.set_computer_bridge(BRIDGE)
     async with built_turn(
         monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, settings={"computer_control_enabled": True},
