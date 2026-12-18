@@ -881,6 +881,18 @@ async def test_the_decision_is_among_the_rounds_own_tools(inference, decisions_m
     assert "ask_anton" in criteria and "hang_up" in criteria and "none" in criteria
 
 
+@pytest.mark.parametrize("model", ["d1.3", "jev-1.13.0"])
+async def test_show_cowork_goes_to_the_app_by_the_decisions_model(inference, decisions_model, model):
+    """No arguments, so nothing to fill: the decisions model alone brings Cowork to the front."""
+    decisions_model.use(model)
+    decisions_model.answers = _decision_answers("show_cowork", 0.99)
+    answered = await _ask("Show me what you did", capabilities=["show_cowork"])
+    assert answered.headers["X-Operator-Route"] == "decision"
+    [call] = answered.json()["tool_calls"]
+    assert (call["name"], call["arguments"]) == ("show_cowork", {})
+    assert inference.seen == []
+
+
 async def test_a_call_to_a_contact_goes_to_the_app_by_the_decisions_model(inference, decisions_model, mac):
     """No up-front "Should I call ...?": the app asks once, at the call button."""
     decisions_model.answers = _decision_answers("call_contact", 0.99, name="Alejandro")
@@ -977,6 +989,18 @@ def test_the_desktop_tools_as_the_model_sees_them():
         "app": {"type": "string", "enum": ["zoom"]}, "name": {"type": "string"},
     }
     assert sorted(by_name["call_contact"]["parameters"]["required"]) == ["app", "name"]
+    assert by_name["show_cowork"]["description"] == (
+        "Bring this app (Cowork) to the front: when the person says \"open Cowork\", \"show me\", \"show me what "
+        "you did\", \"go back to the app\", or to show them a result. Never use open_app or operate_computer for "
+        "this app."
+    )
+    assert by_name["show_cowork"]["parameters"] == {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": False,
+    }
+    assert [t["function"]["name"] for t in operator.DESKTOP_TOOLS] == [
+        "open_app", "call_contact", "show_cowork", "operate_computer",
+    ]
+    assert "show_cowork" in operator.CAPABILITIES and "show_cowork" not in operator._JEV_TOOLS
     operate = by_name["operate_computer"]["description"]
     assert "confirmed" not in operate and "Ask the person to confirm" not in operate
     assert "Don't ask before calling it: the app asks the person once, at the risky click." in operate
@@ -987,6 +1011,7 @@ def test_the_desktop_tools_as_the_model_sees_them():
     ([], []),
     (["open_app"], ["open_app"]),
     (["call_contact", "open_app", "take_screenshot", ""], ["open_app", "call_contact"]),
+    (["show_cowork"], ["show_cowork"]),
 ])
 async def test_desktop_tools_are_offered_only_when_the_client_names_them(inference, capabilities, desktop):
     body = {"messages": [{"role": "user", "content": "open zoom"}]}

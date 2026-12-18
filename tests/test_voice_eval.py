@@ -268,7 +268,7 @@ def test_the_route_set_loads_with_both_capability_sets():
     cases = datasets.load_routes()
     assert len(cases) >= 70
     assert {c.capabilities for c in cases} == {"web", "desktop"}
-    assert not any(c.tool in ("operate_computer", "open_app", "call_contact") for c in cases if c.capabilities == "web")
+    assert not any(c.tool in ("operate_computer", "open_app", "call_contact", "show_cowork") for c in cases if c.capabilities == "web")
     assert {"ask_anton", "queue_for_anton", "operate_computer", "hang_up", "none"} <= {c.tool for c in cases}
 
 

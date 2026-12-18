@@ -106,7 +106,7 @@ class StepCase:
 
 #: The client's capability sets a route case runs with: the web app offers
 #: no desktop tools, the Mac app all three.
-CAPABILITY_SETS = {"web": (), "desktop": ("open_app", "call_contact", "operate_computer")}
+CAPABILITY_SETS = {"web": (), "desktop": ("open_app", "call_contact", "show_cowork", "operate_computer")}
 
 
 @dataclass(frozen=True)

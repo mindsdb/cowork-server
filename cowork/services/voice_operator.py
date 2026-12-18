@@ -297,6 +297,14 @@ DESKTOP_TOOLS: list[dict[str, Any]] = [
         {"app": {"type": "string", "enum": ["zoom"]}, "name": {"type": "string"}},
         ["app", "name"],
     ),
+    _tool(
+        "show_cowork",
+        "Bring this app (Cowork) to the front: when the person says \"open Cowork\", \"show me\", \"show me what "
+        "you did\", \"go back to the app\", or to show them a result. Never use open_app or operate_computer for "
+        "this app.",
+        {},
+        [],
+    ),
 ]
 #: Operates an app on the person's computer, a step at a time, by its
 #: accessibility tree and the decisions model (ENG-5770, an experiment). The
