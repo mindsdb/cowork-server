@@ -36,7 +36,7 @@ from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, hook_refusal
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.hook_inputs import PermissionRequest
 from cowork.factory.mcp_questions import RECEIPT_TIMEOUT_SECONDS, RecentCancellations, call_ask_id
-from cowork.factory.linear_permission_hooks import WRITE_HOOK_TOOLS, WriteHookWait, write_hook_wait
+from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait
 from cowork.factory.models import AskRow
 from cowork.factory.write_path import read_transaction, writer_lock
 
@@ -185,7 +185,7 @@ class CodexPermissions:
         self.db_uri = db_uri
         self.broker = get_ask_broker(db_uri=db_uri)
         self._live: dict[str, CodexPermissionHold] = {}
-        self._write_waits: dict[str, WriteHookWait] = {}
+        self._linear: dict[str, LinearHookWait] = {}
         self._cancelled = RecentCancellations()
 
     def open(self, *, capability: CapabilityRecord, call: PermissionCall, ask_id: str) -> PermissionWait | None:
@@ -258,25 +258,26 @@ class CodexPermissions:
             self._live[ask_id] = hold
             return hold.wait
 
-    def _write_wait(self, *, capability: CapabilityRecord, call: PermissionCall, ask_id: str) -> WriteHookWait | None:
+    def _linear_wait(self, *, capability: CapabilityRecord, call: PermissionCall, ask_id: str) -> LinearHookWait | None:
         scope = capability.scope
         assert scope is not None
         with writer_lock(db_uri=self.db_uri):
-            if ask_id in self._cancelled or ask_id in self._write_waits:
+            if ask_id in self._cancelled or ask_id in self._linear:
                 return None
             with read_transaction(db_uri=self.db_uri) as db:
                 launch = tab_launch(db=db, capability=capability)
                 if launch is None or not inbox_answers(SessionLaunchingData.model_validate(launch.data).harness_version):
                     return None
-            wait = write_hook_wait(tool=call.arguments.tool_name, scope=scope, session_id=capability.session_id,
-                                   arguments=call.arguments.tool_input, request_id=ask_id,
-                                   timeout_seconds=CODEX_PERMISSION_HOLD_SECONDS)
-            self._write_waits[ask_id] = wait
+            wait = LinearHookWait(scope=scope, session_id=capability.session_id,
+                                  tool_name=LINEAR_HOOK_TOOLS[call.arguments.tool_name],
+                                  arguments=call.arguments.tool_input, request_id=ask_id,
+                                  timeout_seconds=CODEX_PERMISSION_HOLD_SECONDS)
+            self._linear[ask_id] = wait
             return wait
 
-    def _write_finished(self, *, ask_id: str) -> None:
+    def _linear_finished(self, *, ask_id: str) -> None:
         with writer_lock(db_uri=self.db_uri):
-            self._write_waits.pop(ask_id, None)
+            self._linear.pop(ask_id, None)
             self._cancelled.add(ask_id)
 
     def _draft_pr_refusal(self, *, capability: CapabilityRecord, call: PermissionCall) -> str:
@@ -297,8 +298,8 @@ class CodexPermissions:
             text = await asyncio.to_thread(self._draft_pr_refusal, capability=capability, call=call)
             if text:
                 return PermissionOutcome(text=text)
-        if call.arguments.tool_name in WRITE_HOOK_TOOLS:
-            wait = await asyncio.to_thread(self._write_wait, capability=capability, call=call, ask_id=ask_id)
+        if call.arguments.tool_name in LINEAR_HOOK_TOOLS:
+            wait = await asyncio.to_thread(self._linear_wait, capability=capability, call=call, ask_id=ask_id)
             if wait is None:
                 return PermissionOutcome(text="")
             try:
@@ -308,7 +309,7 @@ class CodexPermissions:
                 await asyncio.to_thread(wait.to_tab)
                 raise
             finally:
-                await asyncio.to_thread(self._write_finished, ask_id=ask_id)
+                await asyncio.to_thread(self._linear_finished, ask_id=ask_id)
             # The shared window decision is durable. The tool checks and consumes it when the native call arrives.
             return PermissionOutcome(text=answer.model_dump_json(by_alias=True, exclude_none=True) if answer else "")
         wait = await asyncio.to_thread(self.open, capability=capability, call=call, ask_id=ask_id)
@@ -338,9 +339,9 @@ class CodexPermissions:
         """Codex canceled the call, or its bridge went away. The ask turns tab-only, since Codex shows its own
         prompt, and the call returns no decision."""
         with writer_lock(db_uri=self.db_uri):
-            if wait := self._write_waits.pop(ask_id, None):
+            if linear := self._linear.pop(ask_id, None):
                 self._cancelled.add(ask_id)
-                wait.to_tab()
+                linear.to_tab()
                 return
             if ask_id in self._live:
                 self.broker.release(ask_id=ask_id)

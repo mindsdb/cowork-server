@@ -1338,11 +1338,6 @@ DRAFT_PR_TOOL = "pr_create_draft"
 LINEAR_CREATE_TOOL = "linear_issue_create"
 LINEAR_UPDATE_TOOL = "linear_issue_update"
 LINEAR_WRITE_TOOLS = (LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL)
-#: Review's GitHub writes at Ask for reviews, each behind its own card (``cowork.factory.review_writes``).
-PR_REQUEST_REVIEWERS_TOOL = "pr_request_reviewers"
-PR_THREAD_REPLY_TOOL = "pr_thread_reply"
-PR_THREAD_RESOLVE_TOOL = "pr_thread_resolve"
-REVIEW_WRITE_TOOLS = (PR_REQUEST_REVIEWERS_TOOL, PR_THREAD_REPLY_TOOL, PR_THREAD_RESOLVE_TOOL)
 
 #: Cowork's MCP tools that write outside Cowork, to GitHub or Linear. Each opens
 #: its own Reaches other people ask. A hosted session's settings also ask before
@@ -1355,7 +1350,7 @@ REVIEW_WRITE_TOOLS = (PR_REQUEST_REVIEWERS_TOOL, PR_THREAD_REPLY_TOOL, PR_THREAD
 #: ``pr_create_draft`` is left off Anton (``mcp_tools.PR_CREATE_DRAFT``), since
 #: its ask holds the call's MCP request.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
-COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, *LINEAR_WRITE_TOOLS, *REVIEW_WRITE_TOOLS)
+COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, *LINEAR_WRITE_TOOLS)
 
 #: The commands each Factory launch asks before, whatever the user's own allow rules say, each as its fixed words:
 #: ``git push``, every command of gh's groups in ``GH_ASK_GROUPS`` and gh's writes in ``GH_WRITE_COMMANDS``. A global

@@ -56,12 +56,3 @@ def linear_write_lock(*, work_item_id: str, target: str) -> Iterator[None]:
     person's clicks on it don't wait for Linear. A caller that also needs that lock takes it inside this one."""
     with _held(f"{_canonical(work_item_id)}:linear:{target}"):
         yield
-
-
-@contextmanager
-def review_write_lock(*, work_item_id: str, target: str) -> Iterator[None]:
-    """Keep one of Review's GitHub writes at a time on each PR, ``target`` as ``owner/name#number``, from its fresh read
-    of the PR to GitHub's answer (``review_writes._complete``), so two replies with the same text can't both find the
-    thread without it and post twice."""
-    with _held(f"{_canonical(work_item_id)}:review:{target.casefold()}"):
-        yield
