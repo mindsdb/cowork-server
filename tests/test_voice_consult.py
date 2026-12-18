@@ -1,0 +1,206 @@
+"""POST /voice/consult (ENG-5748): the stuck step loop asks the person's own
+agent model for a plan, then for help with a screenshot; ``next`` is always
+a voice_step call over the observed table."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from cowork.server import create_app
+from cowork.services import voice_consult, voice_memory
+
+CONTRACT = Path(__file__).parent / "fixtures" / "computer_contract"
+OBSERVE = json.loads((CONTRACT / "observe-elements-only.json").read_text())
+PNG = "data:image/png;base64,iVBORw0KGgo="
+
+
+class FakeLLM:
+    """anton's LLMClient as consult uses it: ``code`` for plan, ``plan`` for help."""
+
+    def __init__(self, content="", calls=(), delay=0.0, error=None):
+        self.content, self.calls, self.delay, self.error = content, list(calls), delay, error
+        self.seen: list[tuple[str, dict]] = []
+
+    async def _answer(self, role, **kwargs):
+        self.seen.append((role, kwargs))
+        await asyncio.sleep(self.delay)
+        if self.error:
+            raise self.error
+        return SimpleNamespace(content=self.content, tool_calls=self.calls, model="the-persons-model")
+
+    async def code(self, **kwargs):
+        return await self._answer("code", **kwargs)
+
+    async def plan(self, **kwargs):
+        return await self._answer("plan", **kwargs)
+
+
+def _call(tool, **arguments):
+    return SimpleNamespace(id="t1", name=tool, input=arguments)
+
+
+@pytest.fixture
+def llm(monkeypatch):
+    from cowork.services import quick_edit
+
+    holder = SimpleNamespace(llm=FakeLLM(), closed=0)
+
+    async def resolve_backend(scope, *args, **kwargs):
+        async def close():
+            holder.closed += 1
+
+        return SimpleNamespace(llm=holder.llm, close=close)
+
+    monkeypatch.setattr(quick_edit, "resolve_backend", resolve_backend)
+    monkeypatch.setattr(voice_memory, "gate_for", lambda scope: voice_memory.Gate())
+    return holder
+
+
+@pytest.fixture(autouse=True)
+def no_zdr(monkeypatch):
+    from cowork.api.v1.endpoints import voice as voice_ep
+    from cowork.services.mindshub_zdr import ZdrState
+
+    async def off(request, scope):
+        return ZdrState.OFF
+
+    monkeypatch.setattr(voice_ep, "_zdr_state", off)
+
+
+async def _consult(body):
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        return await client.post("/api/v1/voice/consult", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
+
+
+def _body(mode="plan", **extra):
+    return {"mode": mode, "objective": "Turn on Mute in Sound", "app": "System Settings",
+            "last_steps": ["1. click \"Search\": ok"], "observe": OBSERVE, **extra}
+
+
+async def test_a_plan_with_a_checked_next_step(llm):
+    llm.llm = FakeLLM(
+        content='```json\n{"plan": ["Open Sound", "Tick Mute"], "confident": true, "where": "The Sound row is on the left."}\n```',
+        calls=[_call("click", target="c2")],
+    )
+    answered = await _consult(_body())
+
+    assert answered.status_code == 200, answered.text
+    got = answered.json()
+    assert got["plan"] == ["Open Sound", "Tick Mute"]
+    assert got["next"] == {"name": "click", "arguments": {"target": "c2"}}
+    assert got["confident"] is True and got["where"] == "The Sound row is on the left."
+    assert got["id"].startswith("consult_")
+    [(role, asked)] = llm.llm.seen
+    assert role == "code" and asked["max_tokens"] == voice_consult.MAX_TOKENS
+    assert {t["name"] for t in asked["tools"]} >= {"click", "press_key", "scroll", "done", "ask_person"}
+    text = asked["messages"][0]["content"][0]["text"]
+    assert "Objective: Turn on Mute in Sound" in text and "- c2: " in text
+    assert llm.closed == 1
+    assert answered.headers["X-Consult-Model"] == "the-persons-model"
+
+
+@pytest.mark.parametrize("call", [
+    _call("click", target="c999"),          # not in the table
+    _call("press_key", key="space"),        # not one of the keys
+    _call("open_app", name="Zoom"),         # not a step tool
+    _call("type", target="c1", input="q"),  # no inputs, so no typing
+])
+async def test_a_next_step_outside_the_table_or_the_tools_is_dropped(llm, call):
+    llm.llm = FakeLLM(content='{"plan": [], "confident": true}', calls=[call])
+    got = (await _consult(_body())).json()
+    assert got["next"] is None and got["confident"] is False
+
+
+async def test_help_sends_the_screenshot_to_the_agent_model(llm):
+    llm.llm = FakeLLM(content='{"plan": ["Click Mute"], "confident": false, "where": "A dialog covers the window."}')
+    got = (await _consult(_body("help", images=[PNG, "https://example.com/x.png"]))).json()
+
+    assert got == {"id": got["id"], "plan": ["Click Mute"], "next": None, "confident": False, "where": "A dialog covers the window."}
+    [(role, asked)] = llm.llm.seen
+    assert role == "plan"
+    [_text, image] = asked["messages"][0]["content"]
+    assert image == {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+    assert "screenshot" in asked["system"]
+
+
+async def test_plan_mode_never_sends_images(llm):
+    llm.llm = FakeLLM(content='{"plan": ["x"], "confident": true}')
+    await _consult(_body("plan", images=[PNG]))
+    [(_role, asked)] = llm.llm.seen
+    assert len(asked["messages"][0]["content"]) == 1 and "screenshot" not in asked["system"]
+
+
+async def test_a_slow_or_failing_model_is_not_confident(llm, monkeypatch):
+    monkeypatch.setattr(voice_consult, "TIMEOUT_S", 0.05)
+    llm.llm = FakeLLM(content='{"plan": ["x"], "confident": true}', delay=1)
+    slow = (await _consult(_body())).json()
+    assert slow["confident"] is False and slow["plan"] == [] and slow["next"] is None
+
+    llm.llm = FakeLLM(error=RuntimeError("boom"))
+    failed = (await _consult(_body())).json()
+    assert failed["confident"] is False and failed["next"] is None
+
+
+async def test_an_unreadable_observe_answer_is_a_400(llm):
+    answered = await _consult(_body(observe={"elements": "nope"}))
+    assert answered.status_code == 400
+    assert answered.json()["detail"]["code"] == "bad_state"
+
+
+async def test_the_frame_picture_never_rides_in_observe(llm):
+    llm.llm = FakeLLM(content='{"plan": [], "confident": false}')
+    observe = {**OBSERVE, "frame": {**(OBSERVE.get("frame") or {}), "jpeg_b64": "AAAA" * 10}}
+    await _consult(_body(observe=observe))
+    [(_role, asked)] = llm.llm.seen
+    assert "AAAA" not in json.dumps(asked)
+
+
+async def test_lessons_and_past_actions_that_share_words_go_in_the_prompt(llm, monkeypatch, tmp_path):
+    from anton.core.memory.hippocampus import Hippocampus
+
+    Hippocampus(tmp_path).encode_lesson("In System Settings, Mute is under Sound, at the bottom.", topic="voice")
+    Hippocampus(tmp_path).encode_lesson("Slack's huddle button is at the top right of a channel.", topic="voice")
+    monkeypatch.setattr(voice_memory, "gate_for", lambda scope: voice_memory.Gate(recall=True, record=True, learn=True))
+    monkeypatch.setattr(voice_memory, "memory_root", lambda scope: tmp_path)
+    llm.llm = FakeLLM(content='{"plan": [], "confident": false}')
+
+    await _consult(_body())
+
+    [(_role, asked)] = llm.llm.seen
+    text = asked["messages"][0]["content"][0]["text"]
+    assert "Mute is under Sound" in text and "huddle" not in text
+
+
+async def test_a_fix_that_worked_is_a_lesson_candidate_for_its_own_person(llm, monkeypatch):
+    llm.llm = FakeLLM(content='{"plan": ["Open Sound", "Tick Mute"], "confident": true}', calls=[_call("click", target="c2")])
+    consulted = (await _consult(_body())).json()
+
+    seen: list = []
+    monkeypatch.setattr(voice_memory, "learn_from", lambda scope, access, action, write: seen.append(action))
+
+    async def access_for(scope, **kwargs):
+        from cowork.handlers import jev_route
+        from cowork.services import tool_router
+
+        return tool_router.Access(target=jev_route.JevTarget.mindshub("https://api.mindshub.ai/v1", "t"), model="d1.3")
+
+    from cowork.services import tool_router
+
+    monkeypatch.setattr(tool_router, "access_for", access_for)
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        done = await client.post("/api/v1/voice/consult/outcome", headers={"X-MindsHub-Authorization": "Bearer t"},
+                                 json={"id": consulted["id"], "worked": True})
+        again = await client.post("/api/v1/voice/consult/outcome", headers={"X-MindsHub-Authorization": "Bearer t"},
+                                  json={"id": consulted["id"], "worked": True})
+
+    assert done.status_code == 204 and again.status_code == 204
+    [action] = seen
+    assert action.arguments == {"goal": "Turn on Mute in Sound", "app": "System Settings"}
+    assert action.result == 'The steps were stuck; this worked: Open Sound; Tick Mute; then click {"target": "c2"}'

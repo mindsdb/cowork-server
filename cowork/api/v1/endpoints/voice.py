@@ -34,7 +34,7 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import tool_router, voice, voice_memory, voice_operator
+from cowork.services import tool_router, voice, voice_consult, voice_memory, voice_operator, voice_tools
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -227,3 +227,90 @@ async def voice_operate(
     response.headers.update(_round_headers(done.model, done.ms, done.route))
     return done.answer
 
+
+
+class VoiceConsultRequest(BaseModel):
+    """The stuck step loop's question (``voice_consult``): its objective,
+    app, last steps and the helper's elements-only ``/observe`` answer;
+    ``help`` adds the window's picture."""
+
+    mode: Literal["plan", "help"]
+    objective: str = Field(min_length=1, max_length=voice_tools.MAX_OBJECTIVE_CHARS)
+    app: str = Field(default="", max_length=200)
+    last_steps: list[str] = Field(default_factory=list, max_length=voice_tools.MAX_STEP_LINES)
+    inputs: list[str] = Field(default_factory=list, max_length=voice_tools.MAX_INPUTS)
+    observe: dict
+    images: list[str] = Field(default_factory=list, max_length=2)
+
+    @field_validator("observe")
+    @classmethod
+    def _observe_within_bounds(cls, value: dict) -> dict:
+        # Elements only: a frame's picture goes in ``images``, never here.
+        if isinstance(value.get("frame"), dict):
+            value = {**value, "frame": {k: v for k, v in value["frame"].items() if k != "jpeg_b64"}}
+        if len(json.dumps(value, default=str)) > 512_000:
+            raise ValueError("observe must be at most 512000 characters of JSON")
+        return value
+
+    @field_validator("images")
+    @classmethod
+    def _images_within_bounds(cls, value: list[str]) -> list[str]:
+        if sum(len(i) for i in value) > 4_000_000:
+            raise ValueError("images must be at most 4000000 characters in all")
+        return value
+
+
+@router.post("/consult", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_consult_route(
+    body: VoiceConsultRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope)
+) -> dict:
+    """``{id, plan, next, confident, where}`` from the person's own agent
+    model (``voice_consult.consult``); ``next`` is a voice_step tool call
+    over the observed table, or null. Not confident on a timeout (6 s) or
+    a model failure; 400 on an observe answer it can't read; 403 under ZDR."""
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
+    from cowork.services import quick_edit
+
+    try:
+        backend = await quick_edit.resolve_backend(scope)
+    except Exception:
+        logger.warning("voice consult: no model to ask", exc_info=True)
+        return voice_consult.Consulted(error="no_model").as_response()
+    try:
+        done = await voice_consult.consult(
+            scope, mode=body.mode, objective=body.objective, app=body.app, last_steps=body.last_steps,
+            observe=body.observe, inputs=body.inputs, images=body.images if body.mode == "help" else [],
+            llm=backend.llm,
+        )
+    except tool_router.ToolSchemaError as exc:
+        raise HTTPException(status_code=400, detail={"code": "bad_state", "message": str(exc)}) from exc
+    finally:
+        await backend.close()
+    response.headers["X-Consult-Ms"] = str(done.ms)
+    if done.model:
+        response.headers["X-Consult-Model"] = done.model
+    return done.as_response()
+
+
+class VoiceConsultOutcome(BaseModel):
+    """The client's word that a consult's fix worked, or didn't."""
+
+    id: str = Field(min_length=1, max_length=64)
+    worked: bool
+
+
+@router.post("/consult/outcome", status_code=204, dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def voice_consult_outcome(
+    body: VoiceConsultOutcome, request: Request, scope: TenantScope = Depends(get_tenant_scope)
+) -> Response:
+    """A consult whose fix worked is a lesson candidate: the decisions model
+    says save or skip and the LLM words it, in the background
+    (``voice_memory.consider_lesson``). Always 204."""
+    action = voice_consult.outcome_action(scope, body.id)
+    if body.worked and action is not None:
+        bearer = mindshub_credential(request)
+        access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
+        if access.target is not None:
+            voice_memory.learn_from(scope, access, action, voice_operator.lesson_writer(bearer))
+    return Response(status_code=204)
