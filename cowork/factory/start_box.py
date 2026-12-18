@@ -337,10 +337,28 @@ def _source(*, url: str) -> SourceLink | None:
     return None
 
 
-#: A Markdown image link, as a pasted or dropped image's link reads: ``![alt](path)``.
-_IMAGE_LINK = re.compile(r"!\[([^\]\n]*)\]\(([^)\n]*)\)")
-#: A line that holds only image links and whitespace.
-_IMAGE_LINKS_LINE = re.compile(rf"\s*(?:{_IMAGE_LINK.pattern}\s*)+")
+def _image_link_alts(line: str) -> list[str] | None:
+    """The alt texts of ``line`` when it holds only Markdown image links, as a pasted or dropped image's link reads
+    (``![alt](path)``), and whitespace; else None. The alt text runs to the first ``]``, which ``(`` must follow, and
+    the path to the next ``)``; neither holds a newline. A scan by index rather than a regular expression, so a long
+    line costs one pass, however its ``![`` repeat."""
+    alts: list[str] = []
+    at, end = 0, len(line)
+    while True:
+        while at < end and line[at].isspace():
+            at += 1
+        if at == end:
+            return alts or None
+        if not line.startswith("![", at):
+            return None
+        close = line.find("]", at + 2)
+        if close < 0 or not line.startswith("(", close + 1):
+            return None
+        path_end = line.find(")", close + 2)
+        if path_end < 0 or "\n" in line[at + 2:close] or "\n" in line[close + 2:path_end]:
+            return None
+        alts.append(line[at + 2:close])
+        at = path_end + 1
 
 
 def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -> WorkItemCreate:
@@ -352,8 +370,8 @@ def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -
     removed_link = False
     image_alts: list[str] = []
     for line in text.splitlines(keepends=True):
-        if _IMAGE_LINKS_LINE.fullmatch(line):
-            image_alts.extend(match[1] for match in _IMAGE_LINK.finditer(line))
+        if (alts := _image_link_alts(line)) is not None:
+            image_alts.extend(alts)
             removed_link = True
             continue
         only_link = False

@@ -513,7 +513,7 @@ def test_a_project_image_is_stored_under_images_by_a_uuid4_hex_and_answers_its_n
 
     assert response.status_code == 201, response.text
     stored = response.json()
-    name = stored["path"].removeprefix("images/")
+    name = os.path.basename(stored["path"])
     assert STORED_NAME.fullmatch(name)
     assert uuid.UUID(hex=name.removesuffix(".png")).version == 4
     image = _project_images(factory_home=factory_home, project_id=project) / name
@@ -522,8 +522,8 @@ def test_a_project_image_is_stored_under_images_by_a_uuid4_hex_and_answers_its_n
         "path": f"images/{name}", "link": f"../images/{name}", "size": len(PNG), "media_type": "image/png",
         "absolute_path": str(image),
     }
-    assert Path(stored["absolute_path"]).is_absolute()
-    assert Path(stored["absolute_path"]).read_bytes() == PNG
+    assert image.is_absolute()
+    assert image.read_bytes() == PNG
     assert _files(factory_home=factory_home) - before == {f"{project}/images/{name}"}
 
 
@@ -539,9 +539,10 @@ def test_a_project_image_lands_in_the_projects_own_library_folder_whose_path_hol
 
     assert response.status_code == 201, response.text
     stored = response.json()
-    assert stored["absolute_path"] == str(own / stored["path"])
-    assert os.path.commonpath([stored["absolute_path"], str(own)]) == str(own)
-    assert Path(stored["absolute_path"]).read_bytes() == PNG
+    name = os.path.basename(stored["path"])
+    assert stored["path"] == f"images/{name}"
+    assert stored["absolute_path"] == str(own / "images" / name)
+    assert (own / "images" / name).read_bytes() == PNG
     assert stored["link"] == f"../{stored['path']}"
     assert not _project_images(factory_home=factory_home, project_id=project).exists()
 
@@ -586,8 +587,10 @@ def test_a_project_image_under_a_linked_folder_answers_the_real_path_the_launch_
     stored = response.json()
     granted = library.agent_images_folder(db_uri=factory_home.db_uri, project_id=project)
     assert granted == Path(os.path.realpath(real)) / "library" / project / "images"
-    assert stored["absolute_path"] == str(granted / stored["path"].removeprefix("images/"))
-    assert Path(stored["absolute_path"]).read_bytes() == PNG
+    name = os.path.basename(stored["path"])
+    assert stored["path"] == f"images/{name}"
+    assert stored["absolute_path"] == str(granted / name)
+    assert (granted / name).read_bytes() == PNG
 
 
 #: Each refusal a project image answers, with its status and details, as the page route answers it.

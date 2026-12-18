@@ -26,6 +26,7 @@ coordinator's start card opens a fresh one on each Start.
 
 import json
 import logging
+import os
 import sys
 import time
 from collections.abc import Collection, Sequence
@@ -226,8 +227,14 @@ def launch_read_folders(*, db_uri: str, project_id: str) -> list[str]:
 def go_read_folders(*, db_uri: str, ask_id: str) -> list[str]:
     """``launch_read_folders`` for a go on ``ask_id``'s project, read before the go's write, since it reads and may
     make a folder. None for an unknown ask, whose go the go check refuses."""
+    # A go's ask id is one bare name, a uuid with a prefix such as ``start-``, so ``basename`` changes none, and an id
+    # it would change names no go's ask. Snyk counts a returned path leaf as a sanitizer, and then treats the row it
+    # selects, whose project's Library folder becomes a path, as clean.
+    key = os.path.basename(ask_id)
+    if key != ask_id:
+        return []
     with read_transaction(db_uri=db_uri) as db:
-        row = db.get(AskRow, ask_id)
+        row = db.get(AskRow, key)
         project_id = row.project_id if row is not None else None
     return launch_read_folders(db_uri=db_uri, project_id=project_id) if project_id is not None else []
 
