@@ -183,10 +183,13 @@ DIRECTIONS = ("up", "down")
 STEP_NAMES = frozenset({CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON, READ, LIST_TABS, SWITCH_TAB})
 #: The browsers whose tabs the client lists and switches (AppleScript).
 BROWSERS = frozenset({"google chrome", "chrome", "safari", "arc", "microsoft edge", "brave browser", "brave"})
-MAX_TABS = 40
+MAX_TABS = 60
 MAX_TAB_TITLE_CHARS = 120
+MAX_TAB_HOST_CHARS = 100
+#: A tab address's host, as the client sends it: letters, digits, dots, dashes, a port.
+_HOST = re.compile(r"^[A-Za-z0-9.-]{1,100}(:[0-9]{1,5})?$")
 #: A tab's id in a step's state: ``t<window>.<tab>``, both 1-based.
-_TAB_ID = re.compile(r"^t([0-9]{1,3})\.([0-9]{1,4})$")
+_TAB_ID = re.compile(r"^t([0-9]{1,4})\.([0-9]{1,4})$")
 #: An objective that asks for content: its step ends by reading it out.
 _READING = re.compile(
     r"\b(read|check|what'?s new|what is new|unread|latest|summari[sz]e|catch me up|any new|new messages|"
@@ -209,8 +212,11 @@ def tab_id(tab: dict) -> str:
 
 
 def tab_line(tab: dict) -> str:
+    """A tab as the decisions model reads it: its title and its address's host
+    (a mail tab may say only "Inbox"), its window, and whether it shows."""
     title = _field(str(tab.get("title") or ""), MAX_TAB_TITLE_CHARS) or "untitled"
-    return f"tab '{title}' in window {tab['window']}" + (", active" if tab.get("active") else "")
+    host = f" ({tab['host']})" if tab.get("host") else ""
+    return f"tab '{title}'{host} in window {tab['window']}" + (", active" if tab.get("active") else "")
 
 
 def clean_tabs(value: Any) -> list[dict]:
@@ -221,11 +227,17 @@ def clean_tabs(value: Any) -> list[dict]:
         if not isinstance(item, dict):
             continue
         window, tab = item.get("window"), item.get("tab")
-        if not all(isinstance(v, int) and not isinstance(v, bool) and 0 < v < 1000 for v in (window, tab)):
+        if (window is None or tab is None) and isinstance(item.get("id"), str):
+            match = _TAB_ID.match(item["id"])
+            if match is not None:
+                window, tab = int(match.group(1)), int(match.group(2))
+        if not all(isinstance(v, int) and not isinstance(v, bool) and 0 < v < 10_000 for v in (window, tab)):
             continue
+        host = str(item.get("host") or "").strip().lower()
         out.append({
             "window": window, "tab": tab, "title": _field(str(item.get("title") or ""), MAX_TAB_TITLE_CHARS),
             "active": item.get("active") is True,
+            "host": host if _HOST.match(host) else "",
         })
         if len(out) == MAX_TABS:
             break
@@ -236,10 +248,13 @@ def finish_call(name: str, arguments: dict) -> dict:
     """A decided step's arguments as the client runs them: switch_tab's
     ``tab`` id becomes ``{window, tab}``."""
     if name == SWITCH_TAB:
-        match = _TAB_ID.match(str(arguments.get("tab") or ""))
-        if match is None:
-            raise ValueError("switch_tab's tab isn't one of the listed tabs")
-        return {"window": int(match.group(1)), "tab": int(match.group(2))}
+        window, tab = arguments.get("window"), arguments.get("tab")
+        match = _TAB_ID.match(str(tab or ""))
+        if match is not None:
+            return {"window": int(match.group(1)), "tab": int(match.group(2))}
+        if all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (window, tab)):
+            return {"window": window, "tab": tab}
+        raise ValueError("switch_tab's tab isn't one of the listed tabs")
     return arguments
 
 
@@ -609,20 +624,55 @@ def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[s
     return {"frame_seq": frame.get("seq"), "table_id": elements.get("table_id"), "commands": [command]}
 
 
-#: The most lines of a window a read gets, and of each line.
-MAX_READ_LINES = 150
+#: The most lines of a window a read gets, of each line, and in all
+#: (contract v1.5's ``elements.text``: 250 lines, 300 a line, 6000 in all).
+MAX_READ_LINES = 250
 MAX_READ_LINE_CHARS = 300
+MAX_READ_CHARS = 6_000
+
+
+def _text_lines(elements: dict) -> list[str]:
+    """The helper's ``elements.text.lines`` (static text, never a field's
+    value), each with where it sits, within the read's limits."""
+    text = elements.get("text")
+    raw = text.get("lines") if isinstance(text, dict) else None
+    secure = {
+        str(i.get("value") or "").strip() for i in elements.get("items") or []
+        if isinstance(i, dict) and (i.get("secure") or str(i.get("role") or "").lower() == "securetextfield")
+    } - {""}
+    lines: list[str] = []
+    total = 0
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        said = " ".join(item["text"].split())
+        if not said or said in secure:
+            continue
+        path = " ".join(str(item.get("path") or "").split())
+        line = _field(f"{said} (in {path})" if path else said, MAX_READ_LINE_CHARS)
+        if total + len(line) > MAX_READ_CHARS:
+            break
+        lines.append(line)
+        total += len(line)
+        if len(lines) == MAX_READ_LINES:
+            break
+    return lines
 
 
 def readable_lines(observe: dict | None = None, controls: list[str] | None = None) -> list[str]:
-    """What a window shows, as lines for a read: the helper's whole element
+    """What a window shows, as lines for a read: the helper's text read
+    (``elements.text``, contract v1.5) when it sent one, else its element
     table (every item with text, in its reading order, never a secure
     field's), else a step's control lines."""
     if observe is None:
         return [_field(c, MAX_READ_LINE_CHARS) for c in (controls or [])][:MAX_READ_LINES]
+    elements = observe.get("elements") if isinstance(observe.get("elements"), dict) else {}
+    if text := _text_lines(elements):
+        return text
     lines: list[str] = []
     seen: set[str] = set()
-    for item in (observe.get("elements") or {}).get("items") or []:
+    total = 0
+    for item in elements.get("items") or []:
         if not isinstance(item, dict) or item.get("secure") or str(item.get("role") or "").lower() == "securetextfield":
             continue
         name, value = str(item.get("name") or "").strip(), str(item.get("value") or "").strip()
@@ -632,9 +682,13 @@ def readable_lines(observe: dict | None = None, controls: list[str] | None = Non
         if item.get("path"):
             line += f" in {item['path']}"
         line = _field(line, MAX_READ_LINE_CHARS)
-        if line not in seen:
-            seen.add(line)
-            lines.append(line)
+        if line in seen:
+            continue
+        if total + len(line) > MAX_READ_CHARS:
+            break
+        seen.add(line)
+        lines.append(line)
+        total += len(line)
         if len(lines) == MAX_READ_LINES:
             break
     return lines

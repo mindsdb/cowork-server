@@ -501,8 +501,12 @@ async def test_turning_computer_control_on_reaches_the_next_call(inference, monk
     assert voice.COMPUTER_SCREEN not in json.loads(inference.seen[-1].content)["session"]["instructions"]
     transport = httpx.ASGITransport(app=create_app())
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        saved = await client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
-    assert saved.status_code == 200, saved.text
-    await _call("POST", "/session", json={"sdp": "offer-sdp"})
-    assert voice.COMPUTER_SCREEN in json.loads(inference.seen[-1].content)["session"]["instructions"]
-    computer.forget_for_call()
+        try:
+            saved = await client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+            assert saved.status_code == 200, saved.text
+            await _call("POST", "/session", json={"sdp": "offer-sdp"})
+            assert voice.COMPUTER_SCREEN in json.loads(inference.seen[-1].content)["session"]["instructions"]
+        finally:
+            # The settings store outlives the test: put the switch back.
+            await client.delete("/api/v1/settings/computer_control_enabled")
+            computer.forget_for_call()

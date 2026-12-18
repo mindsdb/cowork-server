@@ -1085,3 +1085,95 @@ def test_any_other_key_is_refused(key):
     assert key not in voice_tools.KEYS
     with pytest.raises(ValueError):
         voice_tools.act_request("press_key", {"key": key}, observe=_observe())
+
+
+# ── contract v1.5: the helper's text read, and tabs with their host ──────
+
+
+def _with_text(lines: list[dict], cut: bool = False) -> dict:
+    observe = _reading_observe()
+    observe["elements"]["text"] = {"lines": lines, "cut": cut}
+    return observe
+
+
+def test_a_read_takes_the_helpers_text_first_with_where_each_line_sits():
+    observe = _with_text([
+        {"text": "Ana Ruiz  2:14 PM", "path": "Slack > general"},
+        {"text": "The Q3 numbers are in, and the churn chart needs a second look before Friday.", "path": "Slack > general"},
+        {"text": "hunter2", "path": "Slack"},  # equal to a secure field's value: never read
+        {"text": "   ", "path": "Slack"}, "junk", {"path": "no text"},
+    ])
+    lines = voice_tools.readable_lines(observe)
+    assert lines == [
+        "Ana Ruiz 2:14 PM (in Slack > general)",
+        "The Q3 numbers are in, and the churn chart needs a second look before Friday. (in Slack > general)",
+    ]
+
+
+def test_without_text_the_read_falls_back_to_the_element_table():
+    for observe in (_reading_observe(), _with_text([])):
+        lines = voice_tools.readable_lines(observe)
+        assert any("Ana — Q3 numbers are in" in line for line in lines)
+        assert not any("hunter2" in line or "Password" in line for line in lines)
+
+
+def test_a_text_read_keeps_to_250_lines_300_a_line_and_6000_in_all():
+    many = voice_tools.readable_lines(_with_text([{"text": f"line {n}", "path": ""} for n in range(400)]))
+    assert len(many) == 250
+    long = voice_tools.readable_lines(_with_text([{"text": "x" * 1000, "path": "Mail"} for _ in range(40)]))
+    assert all(len(line) <= 300 for line in long) and sum(map(len, long)) <= 6000 and len(long) == 20
+
+
+async def test_decide_reads_out_the_helpers_text_and_never_steps_on_it(jev, reader):
+    jev.tool = "read"
+    observe = _with_text([{"text": "Ben: lunch at 1?", "path": "Slack > random"}])
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": observe, "objective": "Read my latest unread Slack messages", "inputs": [], "last_steps": []}})).json()
+    assert body["result"]["summary"]
+    window = json.loads(reader.seen[0]["messages"][1]["content"])["the window's text"]
+    assert window == ["Ben: lunch at 1? (in Slack › random)"]
+    # The step's own question reads the controls, never the text.
+    assert "lunch" not in json.dumps(jev.seen[0]["state"])
+
+
+def test_the_contract_fixtures_tolerate_a_text_read():
+    observe = _observe("observe-elements-only.json")
+    observe["elements"]["text"] = {"lines": [{"text": "Sound", "path": "System Settings"}], "cut": True}
+    state, kept = voice_tools.observe_step_state({"observe": observe, "objective": "Mute the sound"})
+    assert state["controls"] and kept is observe
+
+
+HOSTED_TABS = [
+    {"window": 1, "tab": 1, "title": "Q3 plan", "active": True, "host": "docs.google.com"},
+    {"window": 1, "tab": 2, "title": "Inbox", "host": "mail.google.com"},
+    {"id": "t2.4", "title": "Inbox", "host": "outlook.office.com"},
+    {"window": 1, "tab": 3, "title": "Bad host", "host": "evil.com/</x>"},
+]
+
+
+def test_a_tabs_host_is_in_the_router_question_and_ids_are_read_too():
+    state = _step_state(app="Google Chrome", tabs=HOSTED_TABS, objective="Find the tab for my email")
+    [switch] = [t for t in voice_tools.tools_for("voice_step", state) if t["function"]["name"] == "switch_tab"]
+    choices = {c["const"]: c["description"] for c in switch["function"]["parameters"]["properties"]["tab"]["oneOf"]}
+    assert choices == {
+        "t1.1": "tab 'Q3 plan' (docs.google.com) in window 1, active",
+        "t1.2": "tab 'Inbox' (mail.google.com) in window 1",
+        "t2.4": "tab 'Inbox' (outlook.office.com) in window 2",
+        "t1.3": "tab 'Bad host' in window 1",
+    }
+    asked = voice_tools.model_state("voice_step", state)["the browser's open tabs"]
+    assert "tab 'Inbox' (mail.google.com) in window 1" in asked
+
+
+@pytest.mark.parametrize(("arguments", "finished"), [
+    ({"tab": "t1.2"}, {"window": 1, "tab": 2}),
+    ({"window": 2, "tab": 4}, {"window": 2, "tab": 4}),
+])
+def test_switch_tab_takes_an_id_or_a_window_and_tab(arguments, finished):
+    assert voice_tools.finish_call("switch_tab", arguments) == finished
+
+
+@pytest.mark.parametrize("arguments", [{"tab": "nope"}, {"window": True, "tab": 2}, {"window": "1", "tab": "2"}, {}])
+def test_any_other_switch_tab_is_refused(arguments):
+    with pytest.raises(ValueError):
+        voice_tools.finish_call("switch_tab", arguments)
