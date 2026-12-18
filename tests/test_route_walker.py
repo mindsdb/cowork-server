@@ -19,6 +19,7 @@ from cowork.api.v1.route_walker import (
     route_key,
     undeclared_routes,
 )
+from cowork import server as cowork_server
 from cowork.server import create_app
 
 
@@ -122,6 +123,25 @@ def test_the_gap_message_names_a_websocket_route_instead_of_raising():
     rendered = ", ".join(f"{list(methods)} {path}" for path, methods in map(route_key, gaps))
     assert "/undeclared-ws" in rendered
     assert "WEBSOCKET" in rendered
+
+
+def test_create_app_names_an_undeclared_websocket_route_inside_a_router(monkeypatch):
+    """The ticket's partial-fix trap: websocket routes take a different path through the walk."""
+    router = APIRouter()
+
+    @router.websocket("/smuggled-ws")
+    async def _smuggled_ws(websocket):
+        await websocket.accept()
+
+    real_install = cowork_server._install_channels
+
+    def _install_with_smuggled_route(app, paths):
+        real_install(app, paths)
+        app.include_router(router, prefix="/api/v1/smuggled")
+
+    monkeypatch.setattr(cowork_server, "_install_channels", _install_with_smuggled_route)
+    with pytest.raises(RuntimeError, match=r"no declared Permission.*\['WEBSOCKET'\] /api/v1/smuggled/smuggled-ws"):
+        create_app()
 
 
 def test_create_app_refuses_to_boot_on_a_gap(monkeypatch):

@@ -75,10 +75,14 @@ def _route_of(context: Any) -> CheckedRoute | None:
     # RouteContext reads path, methods and dependant off the built route, websockets included.
     if not isinstance(context.original_route, _CHECKED_ROUTE_TYPES):
         return None
-    if getattr(context, "dependant", None) is None:
-        # Fail closed: a route whose guards can't be read must not pass as checked.
-        raise RuntimeError(_UNREADABLE.format(route=repr(context.original_route.path)))
-    return context
+    if getattr(context, "dependant", None) is not None:
+        return context
+    # FastAPI 0.138-0.144 leave a nested websocket's context blank; its built route has everything.
+    built = getattr(getattr(context, "_route_context", None), "starlette_route", None)
+    if getattr(built, "dependant", None) is not None:
+        return built
+    # Fail closed: a route whose guards can't be read must not pass as checked.
+    raise RuntimeError(_UNREADABLE.format(route=repr(context.original_route.path)))
 
 
 def undeclared_routes(app: FastAPI) -> list[CheckedRoute]:
