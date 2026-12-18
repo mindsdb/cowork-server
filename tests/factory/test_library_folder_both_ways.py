@@ -1361,6 +1361,8 @@ def _delete_a_listed_committed_note(scene: Scene) -> Seen:
 def _delete_a_listed_note_edited_in_cowork(scene: Scene) -> Seen:
     assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
     page = _pages(db_uri=scene.store.db_uri, project_id=scene.project_id)["people/Sam.md"]
+    # The window opens the note before its editor saves it, and the open keeps the file as version 1.
+    assert scene.api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page.page_id}").json()["version"] == 1
     saved = scene.api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page.page_id}/versions", json={
         "base_version": 1, "body_markdown": "# Sam\n\n1:1 notes.\n\nEdited in Cowork.\n",
         "save_id": "6b2c41a4-0d1e-4c55-9d43-0f9f1c2b7a10",
@@ -1716,7 +1718,8 @@ ROWS: list[tuple[Row, tuple[pytest.MarkDecorator, ...]]] = [
     (Row("walk-a-hidden-draft", "skip", _file(".draft.md")), ()),
     (Row("walk-an-icloud-placeholder", "skip", _file(".Plan.md.icloud", b"bplist00")), ()),
     (Row("walk-another-stores-cowork-named-file", "skip", _walked(_another_stores_cowork_named_file)), ()),
-    (Row("walk-a-note-that-isnt-utf-8", "skip", _file("latin1.md", b"Caf\xe9 au lait\n")), ()),
+    # The listing reads no file, so a note that isn't UTF-8 lists, and its first read answers why it has no text.
+    (Row("walk-a-note-that-isnt-utf-8", "list", _file("latin1.md", b"Caf\xe9 au lait\n")), ()),
     (Row("walk-a-note-one-byte-past-2-mib", "skip", _file("export.md", b"a" * (LIBRARY_MAX_BODY_BYTES + 1))), ()),
     (Row("walk-a-note-past-the-path-depth", "skip", _file(_deep(MAX_PATH_PARTS + 1))), ()),
     (Row("walk-a-nested-note", "list", _file("areas/eng/2026/Q4 review/Login flake.md")), ()),

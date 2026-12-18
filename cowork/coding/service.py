@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -36,6 +37,7 @@ from cowork.coding.contracts import (
     TaskCapability,
     WorkspaceInspection,
     WorkspaceMode,
+    WorkspaceReasonCode,
     WorkspaceModeOptions,
     WorkspaceUsagePage,
 )
@@ -78,7 +80,7 @@ from cowork.coding.store import CodingStore
 from cowork.coding.task_delivery import TaskDeliveryService
 from cowork.coding.terminal_service import TaskTerminalService
 from cowork.coding.turns import RunningTurn, TurnExecutor, finish_turn, interrupt_turn
-from cowork.coding.workspace import WorkspaceError, WorkspaceManager, _org_mode
+from cowork.coding.workspace import GitUnavailableError, WorkspaceError, WorkspaceManager, _org_mode
 from cowork.coding.workspace_mode import without_in_place, without_worktree, workspace_mode_options
 from cowork.coding.workspace_retention import RetentionPolicy, WorkspaceRetention
 from cowork.coding.workspace_usage import WorkspaceUsage
@@ -383,6 +385,14 @@ class CodingService(
         )
         if not runs_locally:
             return options
+        if sys.platform == "win32" and not _org_mode():
+            try:
+                self.workspaces.git.run(self.root, "--version", timeout=10)
+            except GitUnavailableError as exc:
+                # Initialization cannot repair a missing executable. Keep this
+                # separate from a folder that merely needs a repository.
+                problem = WorkspaceError(str(exc), reason=WorkspaceReasonCode.git_unavailable)
+                return without_worktree(options, problem)
         if WorkspaceMode.in_place in options.supported and (project is not None or path):
             try:
                 self.session_factory.in_place_roots(project, None, path)

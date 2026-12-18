@@ -192,6 +192,9 @@ class LibraryWatcher:
         self.recover_legacy_memory = True
         self.done = threading.Event()
         self.pages: dict[Path, str] = {}
+        #: The file stamp each page in ``pages`` kept at the last discovery
+        #: (``WatchedPage.stamp``), which the first look at its file compares.
+        self.page_stamps: dict[Path, FileStamp | None] = {}
         self.slots: dict[Path, tuple[str, str]] = {}
         self.owners: dict[str, str] = {}
         #: Each page folder the watch may cover, whether or not it exists, by
@@ -329,6 +332,7 @@ class LibraryWatcher:
                     owners.setdefault(project, owner)
         self.owners = owners
         self.pages, self.slots = pages, slots
+        self.page_stamps = {path: target.stamp for path, target in targets.pages.items()}
         tiers = {path.parent: project for path, (project, _) in slots.items()}
         live_tiers = {folder for folder, key in tiers.items() if memory_tier_exists(directory=folder, project_key=key)}
         self.tiers = tiers
@@ -467,16 +471,28 @@ class LibraryWatcher:
                 yield candidate
 
     def _reconcile(self, *, path: Path, stamp: FileStamp | None) -> bool:
+        """Check a registered file, and answer whether its page's state
+        changed. The first look at a page's file whose stamp is the one the
+        page keeps (``page_stamps``) reads nothing: the file holds what the
+        page last proved it held. Every other look checks the file
+        (``check_page_file``), and a page whose text Cowork hasn't read yet
+        stays unread, its stamp following the file (``keep_unread``)."""
         from cowork.factory.memory_watch import check_memory_slot
 
         page = self.pages.get(path)
         if page is not None and path.parent in self.stops:
             page = None
+        first_look = path not in self.file_stamps
         try:
             if path in self.slots:
                 key, slot = self.slots[path]
                 check_memory_slot(db_uri=self.db_uri, project_key=key, slot=slot)
-            state = check_page_file(db_uri=self.db_uri, page_id=page, notify=False) if page is not None else None
+            if page is None:
+                state = None
+            elif first_look and stamp is not None and stamp == self.page_stamps.get(path):
+                state = "unchanged"
+            else:
+                state = check_page_file(db_uri=self.db_uri, page_id=page, notify=False, keep_unread=True)
         except (OSError, OperationalError, PageLocationError) as error:
             if isinstance(error, PageLocationError):
                 # No Library folder holds the page's stored path any more, as
@@ -643,7 +659,7 @@ class LibraryWatcher:
         previous watches and asks for another pass."""
         from cowork.factory.library_folder import _one_folder
 
-        prior_pages, prior_slots = self.pages, self.slots
+        prior_pages, prior_page_stamps, prior_slots = self.pages, self.page_stamps, self.slots
         page_folders, tiers = self._discover()
         for path in prior_slots.keys() & self.slots.keys():
             if path.parent in self.roots and path.parent not in tiers:
@@ -674,7 +690,7 @@ class LibraryWatcher:
                         # and slots this pass registered as new, so it rechecks
                         # them once its subscription opens.
                         new.close()
-                        self.pages, self.slots = prior_pages, prior_slots
+                        self.pages, self.page_stamps, self.slots = prior_pages, prior_page_stamps, prior_slots
                         self.replaced_roots |= replaced
                         self.refresh.set()
                         return False

@@ -193,6 +193,8 @@ class WorkItem(WorkItemFields):
     created_at: AwareDatetime
     updated_at: AwareDatetime
     closed_reason: Literal["done", "dropped"] | None = None
+    #: The open state a dropped work item left, which its Reopen gives back. None unless the work item is dropped.
+    dropped_from: Literal["draft", "in_progress"] | None = None
     pending_close: Literal["merge", "cleanup"] | None = None
     outcome: Literal["open", "accepted", "abandoned", "merged", "combined"] = "open"
     finished_at: AwareDatetime | None = None

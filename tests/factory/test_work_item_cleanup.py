@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -76,10 +78,10 @@ def test_confirmed_close_removes_only_its_released_codex_copies_from_the_retaine
     make_item, factory_work_item_project, tmp_path, monkeypatch,
 ):
     from cowork.factory.lifecycle_contracts import Confirmation
-    from cowork.factory.work_item_lifecycle import retry_cleanup, transition
+    from cowork.factory.work_item_lifecycle import transition
     from cowork.factory.work_items import join_work_item
     from tests.factory.test_session_end import Store, launch
-    from tests.factory.test_work_item_lifecycle import running
+    from tests.factory.test_work_item_lifecycle import running, sweep_after_the_toast
 
     args, repos = make_item("api")
     db_uri, item_id = args["db_uri"], args["work_item_id"]
@@ -121,7 +123,7 @@ def test_confirmed_close_removes_only_its_released_codex_copies_from_the_retaine
     assert closed.closed and all((skills / name / "SKILL.md").is_file() for name in (owned, former_copy))
     with write_transaction(db_uri=db_uri) as db:
         db.get(FactoryBranchWorktree, row_id).holder_session_id = None
-    retry_cleanup(**args)
+    sweep_after_the_toast(db_uri)
 
     assert not (snapshots / member).exists() and not (snapshots / former).exists()
     assert (snapshots / unrelated / "ordinary.txt").read_text() == "private instructions"
@@ -698,6 +700,8 @@ def test_rebase_in_users_checkout_keeps_its_branch(make_item):
 
 @pytest.mark.parametrize("existing_branch", ["published", "missing"])
 def test_drop_reopen_and_restart_factory_branch(api, existing_branch):
+    from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
+
     repo = api.repository("api")
     item_id = api.work_item()
     response = api.create(item_id)
@@ -714,6 +718,7 @@ def test_drop_reopen_and_restart_factory_branch(api, existing_branch):
     signed_in = {FACTORY_SIGNED_IN_HEADER: "1"}
     dropped = api.http.post(path + "/drop", headers=signed_in, json={})
     assert dropped.status_code == 200 and dropped.json()["dropped"], dropped.text
+    sweep_after_the_toast(api.db_uri)
     assert not git(repo.checkout, "branch", "--list", branch)
     reopened = api.http.post(path + "/reopen", headers=signed_in, json={})
     assert reopened.status_code == 200, reopened.text
@@ -957,6 +962,9 @@ def test_a_compare_that_failed_on_one_side_of_the_consent_reads_as_changed(make_
 
 
 def test_close_that_keeps_the_branch_retires_only_its_folder(make_item):
+    from cowork.factory.work_items import get_work_item
+    from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
+
     args, repos = make_item("api")
     repo = repos["api"]
     row_id, folder = make_folder(args, repo)
@@ -964,6 +972,8 @@ def test_close_that_keeps_the_branch_retires_only_its_folder(make_item):
     review, closed = close(args)
     assert [b.commits for b in review.unpushed_branches] == [1]
     assert closed is not None and closed.closed and closed.results[0].pending_close is None
+    sweep_after_the_toast(args["db_uri"])
+    assert get_work_item(db_uri=args["db_uri"], owner_user_id="owner", work_item_id=args["work_item_id"]).pending_close is None
     assert not folder.exists()
     assert next((legacy_root() / "retained-worktrees" / args["work_item_id"]).glob("*/*/files/README.md")).is_file()
     assert git(repo.checkout, "rev-parse", "refs/heads/factory-test") == tip
@@ -975,18 +985,24 @@ def test_close_that_keeps_the_branch_retires_only_its_folder(make_item):
 
 
 def test_close_that_discards_the_branch_deletes_and_retires_it(make_item):
+    from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
+
     args, repos = make_item("api")
     repo = repos["api"]
     _, folder = make_folder(args, repo)
     tip = commit_locally(repo.checkout)
     _, closed = close(args, keep_branches=False)
-    assert closed is not None and closed.closed and not folder.exists()
+    assert closed is not None and closed.closed
+    sweep_after_the_toast(args["db_uri"])
+    assert not folder.exists()
     assert not git(repo.checkout, "branch", "--list", "factory-test")
     retired_at, retired_tip, intervals = ownership(args)
     assert retired_at is not None and retired_tip == tip and intervals["factory-test"][-1][1] is not None
 
 
 def test_keep_deletes_a_pushed_branch_and_keeps_an_unpushed_one_in_the_same_close(make_item):
+    from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
+
     args, repos = make_item("api")
     repo = repos["api"]
     git(repo.checkout, "branch", "factory-test-a", "factory-test")
@@ -996,7 +1012,9 @@ def test_keep_deletes_a_pushed_branch_and_keeps_an_unpushed_one_in_the_same_clos
     part_tip = commit_locally(repo.checkout, "factory-test-a")
     review, closed = close(args)
     assert [b.branch for b in review.unpushed_branches] == ["factory-test-a"]
-    assert closed is not None and closed.closed and not main_folder.exists() and not part_folder.exists()
+    assert closed is not None and closed.closed
+    sweep_after_the_toast(args["db_uri"])
+    assert not main_folder.exists() and not part_folder.exists()
     assert not git(repo.checkout, "branch", "--list", "factory-test")
     assert git(repo.checkout, "rev-parse", "refs/heads/factory-test-a") == part_tip
     assert ownership(args)[0] is not None
@@ -1006,7 +1024,7 @@ def test_keep_deletes_a_pushed_branch_and_keeps_an_unpushed_one_in_the_same_clos
 
 def test_a_deferred_cleanup_keeps_the_choice_made_at_close(make_item):
     from cowork.factory.models import FactoryWorkItemRow
-    from cowork.factory.work_item_lifecycle import retry_cleanup
+    from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
 
     args, repos = make_item("api")
     repo = repos["api"]
@@ -1019,8 +1037,132 @@ def test_a_deferred_cleanup_keeps_the_choice_made_at_close(make_item):
     assert [t["keep_ref"] for t in consent["targets"]] == [True]
     with write_transaction(db_uri=args["db_uri"]) as db:
         db.get(FactoryBranchWorktree, row_id).holder_session_id = None
-    retry_cleanup(**args)
+    sweep_after_the_toast(args["db_uri"])
     with read_transaction(db_uri=args["db_uri"]) as db:
         assert db.get(FactoryWorkItemRow, args["work_item_id"]).cleanup_consent is None
     assert not folder.exists() and git(repo.checkout, "rev-parse", "refs/heads/factory-test") == tip
     assert ownership(args)[0] is None
+
+
+class Overlap:
+    """Wraps ``_snapshot`` with a short wait, and records which locations' checks ran at the same time."""
+
+    def __init__(self, monkeypatch, wait: float = 0.3) -> None:
+        self.lock = threading.Lock()
+        self.running: set[tuple[str, str]] = set()
+        self.together: list[set[tuple[str, str]]] = []
+        original = cleanup._snapshot
+
+        def snapshot(location):
+            with self.lock:
+                self.running.add(location.key)
+                self.together.append(set(self.running))
+            time.sleep(wait)
+            try:
+                return original(location)
+            finally:
+                with self.lock:
+                    self.running.discard(location.key)
+
+        monkeypatch.setattr(cleanup, "_snapshot", snapshot)
+
+    def peak(self) -> int:
+        return max(len(group) for group in self.together)
+
+
+def test_the_close_checks_each_repository_at_once_and_answers_what_a_serial_check_answers(make_item, monkeypatch):
+    args, repos = make_item("api", "web", "docs")
+    for name, repo in repos.items():
+        _, folder = make_folder(args, repo)
+        (folder / f"{name}.txt").write_text("an uncommitted file\n")
+    with monkeypatch.context() as one_at_a_time:
+        one_at_a_time.setattr(cleanup, "_PARALLEL_CHECKOUTS", 1)
+        serial = cleanup.inspect_item(**args)
+    overlap = Overlap(monkeypatch)
+    parallel = cleanup.inspect_item(**args)
+    assert overlap.peak() == 3
+    assert parallel == serial
+    assert [f["path"] for f in parallel.files] == ["api.txt", "docs.txt", "web.txt"]
+
+
+def test_one_repositorys_folders_take_turns(make_item, monkeypatch):
+    args, repos = make_item("api", "web")
+    for repo in repos.values():
+        git(repo.checkout, "branch", "factory-test-a", "factory-test")
+        for branch in ("factory-test", "factory-test-a"):
+            make_folder(args, repo, branch=branch)
+    overlap = Overlap(monkeypatch)
+    inventory = cleanup.inspect_item(**args)
+    assert len(inventory.targets) == 4
+    assert overlap.peak() == 2
+    assert all(len({resource for resource, _ in group}) == len(group) for group in overlap.together)
+    assert cleanup.apply_item(**args, confirmed=inventory).status == "complete"
+    assert all(len({resource for resource, _ in group}) == len(group) for group in overlap.together)
+
+
+def test_a_change_in_one_repository_stops_the_removal_in_every_repository(make_item):
+    args, repos = make_item("api", "web", "docs")
+    folders = [make_folder(args, repo)[1] for repo in repos.values()]
+    granted = cleanup.inspect_item(**args)
+    (folders[1] / "late.txt").write_text("written after the check\n")
+    assert cleanup.apply_item(**args, confirmed=granted).status == "changed"
+    assert all(folder.exists() for folder in folders)
+    for repo in repos.values():
+        assert git(repo.checkout, "branch", "--list", "factory-test")
+
+
+def _location(resource_id: str, source: Path, branch: str = "factory-test") -> cleanup._Location:
+    from cowork.factory.work_item_contracts import WorkItemRepository
+
+    return cleanup._Location(WorkItemRepository(resource_id=resource_id, repo=f"example/{resource_id}", base_branch="staging"),
+                             branch, source, None, None, True, True, False, None, None)
+
+
+def test_a_stop_in_one_repository_starts_no_further_location_anywhere(tmp_path):
+    first, second, third = (_location("api", tmp_path / "api"), _location("web", tmp_path / "web"),
+                            _location("web", tmp_path / "web", "factory-test-a"))
+    started, stopped = threading.Event(), threading.Event()
+    ran = []
+
+    def work(location):
+        ran.append(location.key)
+        if location is second:
+            # The web repository's first location still runs to its end once the api repository stops.
+            started.set()
+            stopped.wait(timeout=5)
+            time.sleep(0.1)
+            return "retired"
+        started.wait(timeout=5)
+        return "changed"
+
+    def stop(step):
+        if step == "changed":
+            stopped.set()
+            return True
+        return False
+
+    answers = cleanup._by_checkout([first, second, third], work, stop=stop)
+    assert answers == ["changed", "retired", None]
+    assert third.key not in ran
+
+
+def test_a_failure_in_one_repository_starts_no_further_location_and_raises(tmp_path):
+    first, second, third = (_location("api", tmp_path / "api"), _location("web", tmp_path / "web"),
+                            _location("web", tmp_path / "web", "factory-test-a"))
+    started, failed = threading.Event(), threading.Event()
+    ran = []
+
+    def work(location):
+        ran.append(location.key)
+        if location is first:
+            started.wait(timeout=5)
+            failed.set()
+            raise OSError("the disk went away")
+        started.set()
+        failed.wait(timeout=5)
+        time.sleep(0.1)
+        return "retired"
+
+    with pytest.raises(OSError, match="the disk went away"):
+        cleanup._by_checkout([first, second, third], work)
+    assert third.key not in ran

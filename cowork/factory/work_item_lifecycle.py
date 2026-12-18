@@ -1,4 +1,5 @@
-"""Confirm a selection once, commit its transitions together, then remove the approved local work."""
+"""Confirm a selection once and commit its transitions together. The approved local work goes in the background
+(``follow_pending_cleanup``) once the close's Undo toast is over."""
 
 import asyncio
 import hashlib
@@ -9,6 +10,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import or_
@@ -39,11 +41,11 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
 from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_item, restore_item
-from cowork.factory.work_item_close_ends import close_ends, processless_ends
+from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE, close_ends, processless_ends
 from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import (
-    WorkItemNotFound, _change_in_transaction, _owned_row, _read, get_work_item, get_work_item_in_transaction,
+    WorkItemNotFound, _change_in_transaction, _dropped_from, _owned_row, _read, get_work_item, get_work_item_in_transaction,
 )
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
@@ -194,8 +196,7 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                     # A to-do never leaves its Draft for work in progress.
                     row.state = "draft"
                 else:
-                    previous = row.dropped_from or ("in_progress" if row.first_launch_id else "draft")
-                    row.state = previous if row.state == "dropped" else "in_progress"
+                    row.state = _dropped_from(row) or "in_progress"
                 first = (row.lifecycle_receipt or {}).get("first_start")
                 if first:
                     ask = session.get(AskRow, first["ask_id"])
@@ -260,12 +261,29 @@ def _notify_coordinators(*, session: Session, items: Sequence[WorkItem], action:
         )
 
 
-def _cleanup_locked(*, db_uri: str, owner: str, item_id: str) -> None:
-    """Run under the item's lifecycle lock; a concurrent Reopen cannot race the removal."""
+def _undo_toast_ends(*, undo_token: str | None, receipt: dict[str, Any] | None) -> datetime | None:
+    """When the Undo toast of the close that stored the item's cleanup consent ends: ``CLOSE_UNDO_GRACE`` after the
+    receipt's ``closed_at``. None when that consent came with no Undo: a merge check's close or a close from a
+    pending prompt, which store no ``undo_token``, a cleanup-only retry, which leaves its ``cleanup`` receipt, or a
+    receipt with no ``closed_at``."""
+    receipt = receipt or {}
+    closed_at = receipt.get("closed_at")
+    if undo_token is None or closed_at is None or "cleanup" in receipt:
+        return None
+    return datetime.fromisoformat(closed_at) + CLOSE_UNDO_GRACE
+
+
+def _cleanup_locked(*, db_uri: str, owner: str, item_id: str, at: datetime) -> None:
+    """Run under the item's lifecycle lock; a concurrent Reopen cannot race the removal. Nothing goes while the Undo
+    toast of the close that stored the consent still shows at ``at``, so an Undo finds every folder on disk."""
     with read_transaction(db_uri=db_uri) as session:
         row = _owned_row(session=session, owner_user_id=owner, work_item_id=item_id)
         consent = row.cleanup_consent
         if consent is None or row.pending_close is not None:
+            return
+        # A Reopen and a new close can land while this waited on the lock, so the toast is read again here.
+        toast_ends = _undo_toast_ends(undo_token=row.undo_token, receipt=row.lifecycle_receipt)
+        if toast_ends is not None and toast_ends > at:
             return
         approved = CleanupInventory.model_validate(consent)
         # A release for another item can also wake the worker. An item whose remaining folders
@@ -397,6 +415,7 @@ def _replay(db: Session, rows: list[FactoryWorkItemRow], ids: list[str], action:
 def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choice: Confirmation,
                merge_check: bool = False, undo_token: str | None = None, end_idle_agents: bool = False) -> LifecycleResult:
     """Close, drop or reopen the work items ``ids`` once their checks pass or the user confirms what they found.
+    A close stores the user's cleanup consent and answers; the folders go later, in ``follow_pending_cleanup``.
 
     ``end_idle_agents`` counts an Idle agent as done with its step: the close ends it with the work item
     (``work_item_close_ends``) instead of listing it as running."""
@@ -535,8 +554,10 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
         if released:
             get_ask_broker(db_uri=db_uri).release_closed(ask_ids=released)
         notifier_for(db_uri=db_uri).publish()
-        for item_id in inventories:
-            _cleanup_locked(db_uri=db_uri, owner=owner, item_id=item_id)
+        if inventories:
+            # The window has its answer once the new state is saved. The background removal takes the approved
+            # local work after the close's Undo toast (``follow_pending_cleanup``).
+            cleanup_wake(db_uri).publish()
         result.results = [get_work_item(db_uri=db_uri, owner_user_id=owner, work_item_id=i) for i in ids]
         return result
 
@@ -583,46 +604,65 @@ def check_merged_item(*, db_uri: str, owner: str, work_item_id: str) -> None:
         notifier_for(db_uri=db_uri).publish()
 
 
-def retry_cleanup(*, db_uri: str, owner: str, work_item_id: str) -> None:
+def retry_cleanup(*, db_uri: str, owner: str, work_item_id: str, at: datetime) -> None:
+    """Remove the item's approved local work, unless the close's Undo toast still shows at ``at``."""
     with work_item_lock(work_item_id), branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
-        _cleanup_locked(db_uri=db_uri, owner=owner, item_id=work_item_id)
+        _cleanup_locked(db_uri=db_uri, owner=owner, item_id=work_item_id, at=at)
 
 
-def _pending(db_uri: str) -> None:
+def _pending(db_uri: str, *, at: datetime) -> datetime | None:
+    """Run the close checks and the removals due at ``at``. Answer when the earliest removal still inside its close's
+    Undo toast falls due, or None when none waits on a toast."""
     owner = factory_owner_user_id()
     if not owner or tenant_scope_required() or db_uri != get_app_settings().database.uri:
-        return
+        return None
     with read_transaction(db_uri=db_uri) as session:
-        items = session.exec(select(FactoryWorkItemRow.id, FactoryWorkItemRow.merge_check_due).where(
+        items = session.exec(select(
+            FactoryWorkItemRow.id, FactoryWorkItemRow.merge_check_due, FactoryWorkItemRow.undo_token,
+            FactoryWorkItemRow.lifecycle_receipt,
+        ).where(
             FactoryWorkItemRow.owner_user_id == owner,
             or_(col(FactoryWorkItemRow.merge_check_due).is_(True),
                 col(FactoryWorkItemRow.cleanup_consent).is_not(None) & col(FactoryWorkItemRow.pending_close).is_(None)),
         )).all()
-    for work_item_id, merge in items:
+    next_due: datetime | None = None
+    for work_item_id, merge, undo_token, receipt in items:
         if owner != factory_owner_user_id() or db_uri != get_app_settings().database.uri or tenant_scope_required():
-            return
+            return None
+        # A merge check runs on an In progress item, which holds no undo token, so it never waits.
+        toast_ends = _undo_toast_ends(undo_token=undo_token, receipt=receipt)
+        if toast_ends is not None and toast_ends > at:
+            next_due = toast_ends if next_due is None else min(next_due, toast_ends)
+            continue
         try:
             if merge:
                 check_merged_item(db_uri=db_uri, owner=owner, work_item_id=work_item_id)
             else:
-                retry_cleanup(db_uri=db_uri, owner=owner, work_item_id=work_item_id)
+                retry_cleanup(db_uri=db_uri, owner=owner, work_item_id=work_item_id, at=at)
         except Exception as error:
             # Disk or a checkout may be unavailable. Preserve the exact consent for the next pass.
             logger.warning("Factory lifecycle check for %s will retry (%s)", work_item_id, type(error).__name__)
+    return next_due
 
 
 async def follow_pending_cleanup(*, db_uri: str) -> None:
-    """Recover interrupted close checks and clean released worktrees, including after a restart."""
+    """Recover interrupted close checks and clean released worktrees, including after a restart. A close's folders
+    wait for its Undo toast to end (``_pending``)."""
     async with cleanup_wake(db_uri).subscribe() as wake:
         while True:
             wake.clear()
-            sweep = asyncio.create_task(asyncio.to_thread(_pending, db_uri))
+            sweep = asyncio.create_task(asyncio.to_thread(_pending, db_uri, at=datetime.now(UTC)))
+            next_due = None
             try:
-                await asyncio.shield(sweep)
+                next_due = await asyncio.shield(sweep)
             except asyncio.CancelledError:
                 await asyncio.gather(sweep, return_exceptions=True)
                 raise
             except Exception as error:
                 logger.warning("Factory lifecycle checks will retry (%s)", type(error).__name__)
-            # A folder release wakes this immediately. The long timeout also retries a transient I/O error.
-            await wake.wait(timeout=600)
+            # A close or a folder release wakes this at once, and a close's folders fall due when its Undo toast
+            # ends. The long timeout also retries a transient I/O error.
+            timeout = 600.0
+            if next_due is not None:
+                timeout = min(timeout, max(0.0, (next_due - datetime.now(UTC)).total_seconds()))
+            await wake.wait(timeout=timeout)

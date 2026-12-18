@@ -224,7 +224,7 @@ def test_watcher_registration_uses_only_listed_page_records(factory_home, page, 
     def no_content(**_):
         pytest.fail("The watcher index read a file")
 
-    monkeypatch.setattr(library, "_read_page_file", no_content)
+    monkeypatch.setattr(library, "_page_snapshot", no_content)
     def registered() -> dict:
         targets = library.page_watch_targets(db_uri=factory_home.db_uri).pages
         return {path: (target.page_id, target.project_id) for path, target in targets.items()}
@@ -305,7 +305,7 @@ def test_restore_file_needs_the_confirm_to_replace_a_file_it_cannot_read(factory
     def failed(**_):
         raise OSError(errno.EIO, "the disk failed")
 
-    monkeypatch.setattr(library, "_read_page_file", failed)
+    monkeypatch.setattr(library, "_page_snapshot", failed)
     path.write_bytes(b"the user's words\n")
     refused = _restore_file(library_api=library_api, page_id=page)
     assert refused.status_code == 409
