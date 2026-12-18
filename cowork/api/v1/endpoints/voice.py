@@ -29,7 +29,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
@@ -329,7 +329,9 @@ class VoiceConsultOutcome(BaseModel):
     worked: bool
 
 
-@router.post("/consult/outcome", status_code=204, dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post(
+    "/consult/outcome", status_code=204, dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
+)
 async def voice_consult_outcome(
     body: VoiceConsultOutcome, request: Request, scope: TenantScope = Depends(get_tenant_scope)
 ) -> Response:

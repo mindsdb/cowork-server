@@ -204,3 +204,22 @@ async def test_a_fix_that_worked_is_a_lesson_candidate_for_its_own_person(llm, m
     [action] = seen
     assert action.arguments == {"goal": "Turn on Mute in Sound", "app": "System Settings"}
     assert action.result == 'The steps were stuck; this worked: Open Sound; Tick Mute; then click {"target": "c2"}'
+
+
+async def test_turning_a_fix_into_a_lesson_needs_the_window_proof(handoff_held, monkeypatch):
+    """A lesson reaches later voice prompts, so agent code holding the bearer
+    token alone can't write one."""
+    from tests._launch_handoff import PROOF, TOKEN
+
+    seen: list = []
+    monkeypatch.setattr(voice_memory, "learn_from", lambda *a: seen.append(a))
+    transport = httpx.ASGITransport(app=create_app(), client=("127.0.0.1", 50000))
+    bearer = {"Authorization": f"Bearer {TOKEN}", "X-MindsHub-Authorization": "Bearer t"}
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        refused = await client.post("/api/v1/voice/consult/outcome", headers=bearer, json={"id": "x", "worked": True})
+        allowed = await client.post(
+            "/api/v1/voice/consult/outcome", headers={**bearer, "X-Cowork-Window-Proof": PROOF},
+            json={"id": "x", "worked": True},
+        )
+    assert refused.status_code == 403 and refused.json()["detail"] == "window_proof_required"
+    assert allowed.status_code == 204 and seen == []  # an unknown id: nothing to learn
