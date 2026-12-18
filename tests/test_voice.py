@@ -109,8 +109,8 @@ async def test_the_call_knows_the_persons_date_and_time_and_what_memory_holds_ab
     assert started.status_code == 200, started.text
     instructions = json.loads(inference.seen[0].content)["session"]["instructions"]
     assert "(America/Los_Angeles) where the user is" in instructions
-    assert "What you know about the user:\nJorge, founder; lives in SF." in instructions
-    assert "The user's standing preferences:\nAlways use metric." in instructions
+    assert "What you know about the user (background):\nJorge, founder; lives in SF." in instructions
+    assert "The user's standing preferences (background):\nAlways use metric." in instructions
 
 
 async def test_a_busy_file_store_starts_the_call_without_memory(inference, monkeypatch):

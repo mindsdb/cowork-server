@@ -145,6 +145,20 @@ async def decide(body: DecideRequest, request: Request, scope: TenantScope = Dep
     except tool_router.ToolSchemaError as exc:
         raise HTTPException(400, detail={"code": "bad_tools", "message": str(exc)}) from exc
     answer = result.as_response()
+    if body.purpose == voice_tools.VOICE_STEP:
+        try:
+            _finish_step_calls(answer)
+        except (ValueError, KeyError, TypeError):
+            logger.info("decide: a step's tab isn't a listed one", extra={"event": "decide_bad_tab"})
+            answer["tool_calls"] = []
+            if observe is not None:
+                answer["act"] = None
+            return answer
+        if _reads(answer, state):
+            # A reading task ends with what it read: the window's text, read
+            # out by the operator's model, for the call to say.
+            lines = voice_tools.readable_lines(observe, None if observe is not None else state.get("controls"))
+            answer["result"] = await voice_operator.read_out(bearer, state["objective"], lines)
     if observe is not None:
         try:
             answer["act"] = _act(result, observe)
@@ -153,6 +167,22 @@ async def decide(body: DecideRequest, request: Request, scope: TenantScope = Dep
             logger.info("decide: a step's target isn't in the element table", extra={"event": "decide_bad_target"})
             answer["tool_calls"], answer["act"] = [], None
     return answer
+
+
+def _finish_step_calls(answer: dict) -> None:
+    """Each decided step's arguments as the client runs them (switch_tab's ``{window, tab}``)."""
+    for call in answer.get("tool_calls") or []:
+        fn = call["function"]
+        args = voice_tools.finish_call(fn["name"], json.loads(fn["arguments"] or "{}"))
+        fn["arguments"] = json.dumps(args)
+
+
+def _reads(answer: dict, state: dict) -> bool:
+    """Whether the decided step ends a reading task: read, or done on an objective that asks for content."""
+    names = [c["function"]["name"] for c in answer.get("tool_calls") or []]
+    return voice_tools.READ in names or (
+        voice_tools.DONE in names and voice_tools.reads_content(str(state.get("objective") or ""))
+    )
 
 
 def _act(result: tool_router.RouterResult, observe: dict) -> dict | None:

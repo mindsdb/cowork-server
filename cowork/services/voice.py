@@ -71,6 +71,24 @@ VOICE_STYLES = {
 }
 VOICES = frozenset(VOICE_STYLES)
 
+#: How context is used, said the same way to GPT-Live and to the operator:
+#: it is background, never recited (the owner's retest: answers recited it).
+USE_SILENTLY = (
+    "Use it silently. Never recite or describe it unless the person asks about it; then answer only the part "
+    "that's relevant, in one or two sentences. Don't think out loud or narrate what you're doing; say only what "
+    "the person needs: results, questions or problems."
+)
+BACKGROUND = (
+    "Everything the app tells you besides the person's words (what you know about them, their standing "
+    "preferences, the date and time, what the app shows, what Anton is doing, what you did before) is "
+    f"background information. {USE_SILENTLY}"
+)
+BACKGROUND_OPERATOR = (
+    "Every block of context in angle-bracket tags below (what the app shows, Anton's work, the apps, what you "
+    f"did before and the lessons) and the call's earlier lines are background information. {USE_SILENTLY} Keep "
+    "answers short."
+)
+
 VOICE_PROMPT = (
     "You are the voice assistant for MindsHub, powered by Anton, in voice mode with the user. MindsHub Cowork is "
     "where they get work done with Anton: he analyzes their data, researches, writes documents, browses websites "
@@ -81,7 +99,8 @@ VOICE_PROMPT = (
     "moving a task, starting, opening or stopping a task, what a task's steps are, what is in the browser and "
     "doing something in it. When they ask to stop, cancel or pause what is running, delegate it at once, even "
     "while you wait on another result. Never say an app isn't open or isn't running: delegate the request, and "
-    "the app opens what it needs. Say briefly what you are doing, such as \"Let me look into that.\" Never say "
+    "the app opens what it needs. When you delegate, say at most one short line, such as \"Let me look into "
+    "that.\" Never say "
     "something is done before the result arrives. When it does, tell them the gist in two or three plain "
     "sentences.\n\n"
     "You can't change your own voice or accent. When they ask you to, don't delegate it: tell them, with a bit of "
@@ -100,6 +119,7 @@ VOICE_PROMPT = (
     "links or code. When you don't know something, say so."
     "\n\nIf new instructions arrive while you are speaking, finish your sentence, then follow them; never repeat "
     "what you just said."
+    f"\n\n{BACKGROUND}"
 )
 
 #: Dictation (ENG-4630): the composer's mic fills the message box from the
@@ -233,9 +253,9 @@ def voice_context(
         lines.append(COMPUTER_SCREEN)
     memory = memory or {}
     if profile := (memory.get("profile") or "").strip():
-        lines.append(f"What you know about the user:\n{profile[:MAX_MEMORY_CHARS]}")
+        lines.append(f"What you know about the user (background):\n{profile[:MAX_MEMORY_CHARS]}")
     if rules := (memory.get("rules") or "").strip():
-        lines.append(f"The user's standing preferences:\n{rules[:MAX_MEMORY_CHARS]}")
+        lines.append(f"The user's standing preferences (background):\n{rules[:MAX_MEMORY_CHARS]}")
     return "\n\n".join(lines)
 
 

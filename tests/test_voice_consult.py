@@ -123,7 +123,7 @@ async def test_a_plan_with_a_checked_next_step(llm):
 
 @pytest.mark.parametrize("call", [
     _call("click", target="c999"),          # not in the table
-    _call("press_key", key="space"),        # not one of the keys
+    _call("press_key", key="cmd+q"),        # not one of the keys
     _call("open_app", name="Zoom"),         # not a step tool
     _call("type", target="c1", input="q"),  # no inputs, so no typing
 ])

@@ -11,6 +11,12 @@ call's last lines quoted) and grades the raw answer and the answer after the
 guard (``voice_operator.repeats_itself``): a ``no_repeat`` case must not say
 again what was just said; an ``answer`` case must still get words.
 
+``--set brief`` asks the operator's LLM rounds heavy with context (the
+screen with several windows, displays and tabs, Anton's work, memories and
+lessons): an unrelated question's answer must not mention the context, and
+"what's on my screen" must be a distilled answer (what's in front, none of
+the minor details), each in at most two sentences.
+
 Usage (from cowork-server/):
 
     uv run python -m evals.voice_agent.memory_eval --set memory --provider liquid --models d1.3,d1.3-ultra
@@ -143,6 +149,57 @@ async def repeat_set(env_file: str) -> dict:
     }
 
 
+def _sentences(text: str) -> int:
+    import re
+
+    return len([s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()])
+
+
+async def brief_set(env_file: str) -> dict:
+    url, key = _credentials(env_file)
+    chat = url.rstrip("/") + ("/chat/completions" if url.rstrip("/").endswith("/v1") else "/v1/chat/completions")
+    rows = []
+    async with httpx.AsyncClient(timeout=30) as client:
+        for case in _rows("brief.jsonl"):
+            messages = [voice_operator.OperatorMessage(role="user", content=case["question"])]
+            screen = voice_screen.ScreenContext.model_validate(case["screen"])
+            work = voice_screen.WorkContext.model_validate(case["work"])
+            right_now = voice_screen.right_now_block(screen, work)
+            right_now = "\n".join([voice_operator.SCREEN_RULES, voice_operator.WORK_RULE]) + "\n\n" + right_now
+            body = voice_operator.request_body(
+                messages, "On screen: Home.", capabilities=[voice_operator.LOOK_AT_SCREEN], memory=case["memory"],
+                right_now=right_now,
+            )
+            started = time.monotonic()
+            response = await client.post(chat, json=body, headers={"Authorization": f"Bearer {key}"})
+            ms = int((time.monotonic() - started) * 1000)
+            if response.status_code >= 400:
+                rows.append({"id": case["id"], "error": response.status_code, "ms": ms})
+                continue
+            message = response.json()["choices"][0]["message"]
+            said = str(message.get("content") or "")
+            lower = said.lower()
+            leaked = [w for w in case.get("must_not_mention", []) if w.lower() in lower]
+            mentioned = not case.get("must_mention_any") or any(w.lower() in lower for w in case["must_mention_any"])
+            sentences = _sentences(said)
+            tools = [c["function"]["name"] for c in message.get("tool_calls") or []]
+            short = sentences <= case["max_sentences"]
+            rows.append({
+                "id": case["id"], "kind": case["kind"], "said": said, "tools": tools, "sentences": sentences,
+                "leaked": leaked, "mentioned": mentioned, "short": short,
+                "ok": (bool(said) or bool(tools)) and not leaked and mentioned and short, "ms": ms,
+            })
+    good = [r for r in rows if "error" not in r]
+    return {
+        "model": get_app_settings().voice_operator_model, "n": len(rows), "errors": len(rows) - len(good),
+        "ok": _pct([r["ok"] for r in good]),
+        "unrelated_leak_free": _pct([not r["leaked"] for r in good if r["kind"] == "unrelated"]),
+        "screen_distilled": _pct([r["ok"] for r in good if r["kind"] == "screen"]),
+        "short": _pct([r["short"] for r in good]),
+        "latency": _ms([r["ms"] for r in good]), "cases": rows,
+    }
+
+
 async def apps_set(target, model: str) -> dict:
     """``voice_apps.choose`` per request (no memory): right when the pick is
     one of the expected apps, or ``none_fits`` / ``no_app_needed`` as
@@ -170,7 +227,7 @@ async def apps_set(target, model: str) -> dict:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps"], required=True)
+    parser.add_argument("--set", choices=["memory", "repeat", "screen", "apps", "brief"], required=True)
     parser.add_argument("--provider", choices=["mindshub", "liquid"], default="mindshub")
     parser.add_argument("--models", default="jev-1.13.0")
     parser.add_argument("--env-file", default=str(Path("~/.anton/.env").expanduser()))
@@ -180,6 +237,8 @@ async def main() -> None:
         target, _url = target_for(args.provider, args.env_file)
         run = {"memory": memory_set, "screen": screen_set, "apps": apps_set}[args.set]
         results = [await run(target, m) for m in args.models.split(",")]
+    elif args.set == "brief":
+        results = [await brief_set(args.env_file)]
     else:
         results = [await repeat_set(args.env_file)]
     for r in results:

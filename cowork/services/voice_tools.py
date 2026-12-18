@@ -167,9 +167,80 @@ PRESS_KEY = "press_key"
 SCROLL = "scroll"
 DONE = "done"
 ASK_PERSON = "ask_person"
-KEYS = ("return", "escape", "tab", "down", "up")
+READ = "read"
+LIST_TABS = "list_tabs"
+SWITCH_TAB = "switch_tab"
+#: The keys a step may press, none of them destructive (the client's delete
+#: guard still applies): cmd+1-9 picks a browser tab, cmd+opt+left/right the
+#: tab beside, cmd+l the address bar, cmd+f find.
+KEYS = (
+    "return", "escape", "tab", "down", "up", "space", "pagedown", "pageup", "cmd+l", "cmd+f",
+    "cmd+opt+left", "cmd+opt+right", *(f"cmd+{n}" for n in range(1, 10)),
+)
+#: A key's name as the helper's ``press`` takes it (modifiers cmd ctrl alt shift fn).
+_HELPER_KEY = {"opt": "alt"}
 DIRECTIONS = ("up", "down")
-STEP_NAMES = frozenset({CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON})
+STEP_NAMES = frozenset({CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON, READ, LIST_TABS, SWITCH_TAB})
+#: The browsers whose tabs the client lists and switches (AppleScript).
+BROWSERS = frozenset({"google chrome", "chrome", "safari", "arc", "microsoft edge", "brave browser", "brave"})
+MAX_TABS = 40
+MAX_TAB_TITLE_CHARS = 120
+#: A tab's id in a step's state: ``t<window>.<tab>``, both 1-based.
+_TAB_ID = re.compile(r"^t([0-9]{1,3})\.([0-9]{1,4})$")
+#: An objective that asks for content: its step ends by reading it out.
+_READING = re.compile(
+    r"\b(read|check|what'?s new|what is new|unread|latest|summari[sz]e|catch me up|any new|new messages|"
+    r"new emails?|inbox|messages|notifications|tell me what)\b",
+    re.IGNORECASE,
+)
+
+
+def reads_content(objective: str) -> bool:
+    """Whether *objective* asks for content (read my unread messages, what's new in my email)."""
+    return bool(_READING.search(objective or ""))
+
+
+def is_browser(app: str) -> bool:
+    return (app or "").strip().lower() in BROWSERS
+
+
+def tab_id(tab: dict) -> str:
+    return f"t{tab['window']}.{tab['tab']}"
+
+
+def tab_line(tab: dict) -> str:
+    title = _field(str(tab.get("title") or ""), MAX_TAB_TITLE_CHARS) or "untitled"
+    return f"tab '{title}' in window {tab['window']}" + (", active" if tab.get("active") else "")
+
+
+def clean_tabs(value: Any) -> list[dict]:
+    """The client's ``tabs`` (``[{window, tab, title, active?}]``, 1-based), the
+    well-formed ones only, at most MAX_TABS."""
+    out: list[dict] = []
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, dict):
+            continue
+        window, tab = item.get("window"), item.get("tab")
+        if not all(isinstance(v, int) and not isinstance(v, bool) and 0 < v < 1000 for v in (window, tab)):
+            continue
+        out.append({
+            "window": window, "tab": tab, "title": _field(str(item.get("title") or ""), MAX_TAB_TITLE_CHARS),
+            "active": item.get("active") is True,
+        })
+        if len(out) == MAX_TABS:
+            break
+    return out
+
+
+def finish_call(name: str, arguments: dict) -> dict:
+    """A decided step's arguments as the client runs them: switch_tab's
+    ``tab`` id becomes ``{window, tab}``."""
+    if name == SWITCH_TAB:
+        match = _TAB_ID.match(str(arguments.get("tab") or ""))
+        if match is None:
+            raise ValueError("switch_tab's tab isn't one of the listed tabs")
+        return {"window": int(match.group(1)), "tab": int(match.group(2))}
+    return arguments
 
 
 def candidate_line(candidate: dict) -> str:
@@ -203,11 +274,17 @@ MAX_CANDIDATE_FIELD_CHARS = 200
 _INPUT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
 
-def step_tools(controls: list[tuple[str, str]], inputs: list[str]) -> list[dict]:
+def step_tools(
+    controls: list[tuple[str, str]], inputs: list[str], *, tabs: list[dict] | None = None, browser: bool = False,
+    reading: bool = False,
+) -> list[dict]:
     """The next step's tools over the window's *controls* (``(id,
     description)``, the description ``candidate_line``'s) and the names of
     the *inputs* the app may type. Typing comes only with inputs, and acting
-    on a control only with controls."""
+    on a control only with controls. With the browser's *tabs* (the client's
+    list), switch_tab picks one by its title; in a *browser* whose tabs
+    aren't listed yet, list_tabs asks for them. For an objective that asks
+    for content (*reading*), read ends the task by reading it out."""
     target = {
         "description": "The listed control the step acts on: the one that leads toward the objective.",
         "oneOf": [{"const": cid, "description": about} for cid, about in controls],
@@ -236,7 +313,8 @@ def step_tools(controls: list[tuple[str, str]], inputs: list[str]) -> list[dict]
     tools.append(_tool(
         PRESS_KEY,
         "Press a key: return right after typing into a search or form field, to submit it; escape to close; tab "
-        "to move on; down or up in a list.",
+        "to move on; down or up in a list; space, pagedown or pageup to page through; cmd+f to find on the page; "
+        "cmd+l for a browser's address bar; cmd+1 to cmd+9 or cmd+opt+left/right for a browser's tabs.",
         {"key": {"type": "string", "enum": list(KEYS), "description": "The key."}},
         ["key"],
     ))
@@ -246,6 +324,29 @@ def step_tools(controls: list[tuple[str, str]], inputs: list[str]) -> list[dict]
             "Scroll a list or area, when what the objective needs isn't visible yet.",
             {"target": target, "direction": {"type": "string", "enum": list(DIRECTIONS), "description": "Which way."}},
             ["target", "direction"],
+        ))
+    if tabs:
+        tools.append(_tool(
+            SWITCH_TAB,
+            "Bring one of the browser's open tabs to the front: the one whose title fits the objective (the tab "
+            "for their email, a document, a site).",
+            {"tab": {
+                "description": "The listed tab that fits the objective.",
+                "oneOf": [{"const": tab_id(t), "description": tab_line(t)} for t in tabs],
+            }},
+            ["tab"],
+        ))
+    elif browser:
+        tools.append(_tool(
+            LIST_TABS,
+            "List the browser's open tabs by title, when the objective needs a page that may be open in another "
+            "tab and the tabs aren't listed yet.",
+        ))
+    if reading:
+        tools.append(_tool(
+            READ,
+            "The objective asks to read, check or catch up on something (unread messages, new emails, "
+            "notifications, a page) and it is visible on screen now: read it out. Use this, not done, for those.",
         ))
     tools.append(_tool(
         DONE,
@@ -268,6 +369,7 @@ def step_line(step: dict) -> str:
 
 def step_state(
     *, objective: str, app: str, window: str, candidates: list[dict], inputs: list[str], steps: list[str],
+    tabs: list[dict] | None = None,
 ) -> dict:
     """What the step reads, as the client sends it (cowork
     lib/voice/computerNav.js ``stepState``): the objective, the app and
@@ -280,6 +382,7 @@ def step_state(
         "controls": [f"{c['id']}: {candidate_line(c)}" for c in candidates],
         "inputs": list(inputs),
         "last_steps": list(steps),
+        **({"tabs": list(tabs)} if tabs else {}),
     }
 
 
@@ -454,7 +557,9 @@ def candidates_from_observe(elements: dict | None, hint: str = "", most: int = M
     return [k["candidate"] for k in _pick(kept, most)]
 
 
-def step_state_from_observe(*, objective: str, observe: dict, inputs: list[str], steps: list[str]) -> dict:
+def step_state_from_observe(
+    *, objective: str, observe: dict, inputs: list[str], steps: list[str], tabs: list[dict] | None = None,
+) -> dict:
     """``step_state`` for the helper's ``/observe`` answer: its app, and its
     element table ranked against the objective and the inputs' names."""
     elements = observe.get("elements") or {}
@@ -462,6 +567,7 @@ def step_state_from_observe(*, objective: str, observe: dict, inputs: list[str],
     return step_state(
         objective=objective, app=str(app), window="",
         candidates=candidates_from_observe(elements, " ".join([objective, *inputs])), inputs=inputs, steps=steps,
+        tabs=tabs,
     )
 
 
@@ -472,8 +578,8 @@ def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[s
     ``scroll`` at the element's centre (the table's ``x``/``y``). A typed
     input's text is the client's: with *input_text* it is filled in
     (``text``), else the command names the input (``"input": <name>``) for
-    the client to put its text in place. None for done and ask_person,
-    which act on nothing."""
+    the client to put its text in place. None for done, read, ask_person,
+    list_tabs and switch_tab, which the client does itself or act on nothing."""
     frame, elements = observe.get("frame") or {}, observe.get("elements") or {}
     by_id = {f"c{i['n']}": i for i in elements.get("items") or [] if isinstance(i, dict) and isinstance(i.get("n"), int)}
 
@@ -491,7 +597,9 @@ def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[s
         else:
             command["input"] = arguments["input"]
     elif name == PRESS_KEY:
-        command = {"op": "press", "keys": [arguments["key"]]}
+        if arguments.get("key") not in KEYS:
+            raise ValueError("press_key's key isn't an allowed key")
+        command = {"op": "press", "keys": [_HELPER_KEY.get(k, k) for k in arguments["key"].split("+")]}
     elif name == SCROLL:
         item = element()
         dy = SCROLL_POINTS if arguments.get("direction") == "down" else -SCROLL_POINTS
@@ -499,6 +607,37 @@ def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[s
     else:
         return None
     return {"frame_seq": frame.get("seq"), "table_id": elements.get("table_id"), "commands": [command]}
+
+
+#: The most lines of a window a read gets, and of each line.
+MAX_READ_LINES = 150
+MAX_READ_LINE_CHARS = 300
+
+
+def readable_lines(observe: dict | None = None, controls: list[str] | None = None) -> list[str]:
+    """What a window shows, as lines for a read: the helper's whole element
+    table (every item with text, in its reading order, never a secure
+    field's), else a step's control lines."""
+    if observe is None:
+        return [_field(c, MAX_READ_LINE_CHARS) for c in (controls or [])][:MAX_READ_LINES]
+    lines: list[str] = []
+    seen: set[str] = set()
+    for item in (observe.get("elements") or {}).get("items") or []:
+        if not isinstance(item, dict) or item.get("secure") or str(item.get("role") or "").lower() == "securetextfield":
+            continue
+        name, value = str(item.get("name") or "").strip(), str(item.get("value") or "").strip()
+        if not name and not value:
+            continue
+        line = f"{item.get('role') or 'text'} '{name}'" + (f" ({value})" if value and value != name else "")
+        if item.get("path"):
+            line += f" in {item['path']}"
+        line = _field(line, MAX_READ_LINE_CHARS)
+        if line not in seen:
+            seen.add(line)
+            lines.append(line)
+        if len(lines) == MAX_READ_LINES:
+            break
+    return lines
 
 
 def observe_step_state(state: dict) -> tuple[dict, dict]:
@@ -512,7 +651,9 @@ def observe_step_state(state: dict) -> tuple[dict, dict]:
         raise ToolSchemaError("state.objective is the task's objective")
     inputs = _strings(state.get("inputs"), "inputs", most=MAX_INPUTS, longest=40)
     steps = _strings(state.get("last_steps"), "last_steps", most=MAX_STEP_LINES, longest=MAX_STEP_LINE_CHARS)
-    built = step_state_from_observe(objective=state["objective"], observe=observe, inputs=inputs, steps=steps)
+    built = step_state_from_observe(
+        objective=state["objective"], observe=observe, inputs=inputs, steps=steps, tabs=clean_tabs(state.get("tabs")),
+    )
     return built, observe
 
 
@@ -555,7 +696,12 @@ def tools_for(purpose: str, state: Any) -> list[dict]:
             raise ToolSchemaError("state.task is the running task's compact state as JSON text")
         return intent_tools()
     if purpose == VOICE_STEP:
-        return step_tools(*_step_controls(state))
+        if state.get("tabs") is not None and not isinstance(state["tabs"], list):
+            raise ToolSchemaError("state.tabs is a list of {window, tab, title, active?}")
+        return step_tools(
+            *_step_controls(state), tabs=clean_tabs(state.get("tabs")), browser=is_browser(str(state.get("app") or "")),
+            reading=reads_content(state["objective"]),
+        )
     raise ToolSchemaError(f"unknown purpose {purpose!r}")
 
 
@@ -637,6 +783,7 @@ def model_state(purpose: str, state: dict) -> dict:
         "controls on screen": state.get("controls") or [],
         "text the app can type, by name (the text itself is never shown)": state.get("inputs") or [],
         "steps so far, oldest first": state.get("last_steps") or ["none yet"],
+        **({"the browser's open tabs": [tab_line(t) for t in clean_tabs(state["tabs"])]} if state.get("tabs") else {}),
     }
 
 

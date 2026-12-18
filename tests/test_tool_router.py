@@ -946,3 +946,142 @@ async def test_an_observe_answer_reporting_a_pending_stop_is_read_like_any_other
     assert answered.status_code == 200, answered.text
     assert answered.json()["act"]["commands"] == voice_tools.act_request(
         "click", {"target": "c2"}, observe=_observe())["commands"]
+
+
+# ── reading tasks, browser tabs and keys (the owner's retest) ─────────────
+
+
+@pytest.fixture
+def reader(monkeypatch):
+    """The operator's model reading a window out: answers ``read_out`` with ``args``; ``seen`` holds the requests."""
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(seen=[], args={
+        "items": [{"from": "Ana", "gist": "Q3 numbers are in"}, {"from": "Ben", "gist": "lunch at 1?"}],
+        "summary": "Ana says the Q3 numbers are in, and Ben asks about lunch at one.",
+    })
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        state.seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [
+            {"id": "r1", "type": "function", "function": {"name": "read_out", "arguments": json.dumps(state.args)}},
+        ]}}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(operator, "_http_client", lambda: client)
+    return state
+
+
+def _reading_observe() -> dict:
+    observe = _observe()
+    observe["elements"]["items"] += [
+        {"n": 7, "role": "row", "name": "Ana — Q3 numbers are in", "value": "unread", "enabled": True, "x": 400,
+         "y": 300, "w": 300, "h": 40, "secure": False, "path": "Inbox > Messages"},
+        {"n": 8, "role": "textfield", "name": "Password", "value": "hunter2", "enabled": True, "x": 1, "y": 1, "w": 1,
+         "h": 1, "secure": True, "path": "Inbox"},
+    ]
+    return observe
+
+
+@pytest.mark.parametrize("tool", ["read", "done"])
+async def test_a_reading_task_ends_with_what_it_read(jev, reader, tool):
+    jev.tool = tool
+    answered = await _decide({"purpose": "voice_step", "state": {
+        "observe": _reading_observe(), "objective": "Read my latest unread emails", "inputs": [], "last_steps": [],
+    }})
+    assert answered.status_code == 200, answered.text
+    body = answered.json()
+    assert [c["function"]["name"] for c in body["tool_calls"]] == [tool] and body["act"] is None
+    assert body["result"] == {
+        "summary": "Ana says the Q3 numbers are in, and Ben asks about lunch at one.",
+        "items": [{"from": "Ana", "gist": "Q3 numbers are in"}, {"from": "Ben", "gist": "lunch at 1?"}],
+    }
+    [asked] = reader.seen
+    window = json.loads(asked["messages"][1]["content"])
+    assert window["objective"] == "Read my latest unread emails"
+    assert "row 'Ana — Q3 numbers are in' (unread) in Inbox \u203a Messages" in window["the window's text"]
+    text = json.dumps(asked)
+    assert "hunter2" not in text and "Password" not in text
+    assert asked["tool_choice"]["function"]["name"] == "read_out"
+
+
+async def test_done_on_a_task_that_reads_nothing_has_no_result(jev, reader):
+    jev.tool = "done"
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": _observe(), "objective": "Find the invoice", "inputs": [], "last_steps": []}})).json()
+    assert "result" not in body and reader.seen == []
+
+
+async def test_a_read_the_model_cant_make_is_a_null_result(jev, reader):
+    jev.tool = "read"
+    reader.args = {"items": "nope", "summary": ""}
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": _reading_observe(), "objective": "Check my Slack messages", "inputs": [], "last_steps": []}})).json()
+    assert body["result"] is None
+
+
+def test_read_is_offered_only_for_an_objective_that_asks_for_content():
+    names = lambda objective: [t["function"]["name"] for t in voice_tools.tools_for("voice_step", _step_state(objective=objective))]  # noqa: E731
+    assert "read" in names("Read my latest unread Slack messages")
+    assert "read" in names("check what's new in my email")
+    assert "read" not in names("Start a Zoom call with Alejandro")
+
+
+TABS = [
+    {"window": 1, "tab": 1, "title": "Q3 plan - Google Docs", "active": True},
+    {"window": 1, "tab": 2, "title": "Inbox (3) - Gmail"},
+    {"window": 2, "tab": 1, "title": "general | Slack"},
+]
+
+
+def test_a_browsers_tabs_are_offered_by_title_and_list_tabs_only_without_them():
+    with_tabs = voice_tools.tools_for("voice_step", _step_state(app="Google Chrome", tabs=TABS))
+    [switch] = [t for t in with_tabs if t["function"]["name"] == "switch_tab"]
+    choices = switch["function"]["parameters"]["properties"]["tab"]["oneOf"]
+    assert [c["const"] for c in choices] == ["t1.1", "t1.2", "t2.1"]
+    assert choices[1]["description"] == "tab 'Inbox (3) - Gmail' in window 1"
+    assert "list_tabs" not in [t["function"]["name"] for t in with_tabs]
+    browser = [t["function"]["name"] for t in voice_tools.tools_for("voice_step", _step_state(app="Safari"))]
+    assert "list_tabs" in browser and "switch_tab" not in browser
+    assert "list_tabs" not in [t["function"]["name"] for t in voice_tools.tools_for("voice_step", _step_state())]
+
+
+async def test_the_decisions_model_picks_the_tab_and_the_client_gets_its_window_and_index(jev):
+    jev.tool = "switch_tab"
+    jev.answers = {"switch_tab__tab": {"type": "choice", "choice": "t1.2", "probabilities": {"t1.2": 0.95}}}
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": _observe(), "objective": "Find the tab for my email", "inputs": [], "last_steps": [], "tabs": TABS,
+    }})).json()
+    [call] = body["tool_calls"]
+    assert call["function"]["name"] == "switch_tab"
+    assert json.loads(call["function"]["arguments"]) == {"window": 1, "tab": 2}
+    assert body["act"] is None
+    assert "tab 'Inbox (3) - Gmail' in window 1" in json.dumps(jev.seen[0]["state"])
+
+
+async def test_a_tab_that_isnt_listed_is_no_call(jev, monkeypatch):
+    jev.tool = "switch_tab"
+    jev.answers = {"switch_tab__tab": {"type": "choice", "choice": "t1.2", "probabilities": {"t1.2": 0.95}}}
+    monkeypatch.setattr(voice_tools, "_TAB_ID", __import__("re").compile(r"^never$"))
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": _observe(), "objective": "Find the tab for my email", "inputs": [], "last_steps": [], "tabs": TABS,
+    }})).json()
+    assert body["tool_calls"] == [] and body["act"] is None
+
+
+@pytest.mark.parametrize(("key", "keys"), [
+    ("cmd+1", ["cmd", "1"]), ("cmd+9", ["cmd", "9"]), ("cmd+opt+left", ["cmd", "alt", "left"]),
+    ("cmd+opt+right", ["cmd", "alt", "right"]), ("cmd+l", ["cmd", "l"]), ("cmd+f", ["cmd", "f"]),
+    ("pagedown", ["pagedown"]), ("pageup", ["pageup"]), ("space", ["space"]),
+])
+def test_the_new_keys_press_as_the_helper_takes_them(key, keys):
+    assert key in voice_tools.KEYS
+    act = voice_tools.act_request("press_key", {"key": key}, observe=_observe())
+    assert act["commands"] == [{"op": "press", "keys": keys}]
+
+
+@pytest.mark.parametrize("key", ["cmd+q", "cmd+w", "delete", "cmd+backspace", "cmd+shift+q"])
+def test_any_other_key_is_refused(key):
+    assert key not in voice_tools.KEYS
+    with pytest.raises(ValueError):
+        voice_tools.act_request("press_key", {"key": key}, observe=_observe())

@@ -760,3 +760,23 @@ The same 26 rows, with sc_20 to sc_25 in the shape the client sends (#2045): the
 | d1.3 | 6 of 6 | 92.3% | 134 / 318 ms |
 | d1.3-ultra | 6 of 6 | 100.0% | 125 / 184 ms |
 | jev-1.13.0 | 6 of 6 | 84.6% (no errors) | 606 / 996 ms |
+
+## brief: context is background (`memory_eval --set brief`, `datasets/brief.jsonl`, 2026-12-18)
+
+Ten operator rounds heavy with context (the screen with several windows, two displays and three browser tabs,
+Anton's work, memories and a lesson), on `mindshub_air` (the voice operator model). Six ask something unrelated
+(arithmetic, spelling, a joke, thanks): the answer must not mention any of the context. Four ask what's on the
+screen: the answer must name what's in front and none of the minor details (other windows' titles, tabs, the
+displays' sizes, Anton's step). Every answer must be at most two sentences.
+
+| prompt | all | unrelated: no context | screen: distilled | at most 2 sentences | p50 / p95 |
+|---|---|---|---|---|---|
+| before (no background rule; screen in one to three sentences) | 70% | 100% | 25% (1 of 4) | 100% | 2141 / 4941 ms |
+| background rule, first screen wording | 80% | 100% | 50% (2 of 4) | 100% | 1617 / 3029 ms |
+| background rule, final screen wording, run 1 | 90% | 100% | 75% (3 of 4) | 100% | 1562 / 2931 ms |
+| background rule, final screen wording, run 2 | 100% | 100% | 100% (4 of 4) | 100% | 1620 / 2016 ms |
+
+Before, the screen answers read out the other tabs ("flights to Lisbon") and the other windows' titles; with the
+final wording they name the app in front and what it shows, and the others by app at most. The one miss left (run 1,
+br_06) named Notes as "on your other display". One unrelated question (the capital of Australia) went to Anton in
+every run, a routing choice the brevity check doesn't grade.

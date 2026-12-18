@@ -43,6 +43,9 @@ MAX_SUMMARY = 20
 MAX_VISIBLE = 8
 MAX_DISPLAYS = 4
 MAX_DISPLAY_WINDOWS = 6
+#: The browser tabs <computer_screen> names (titles only), and each title's length.
+MAX_TABS = 12
+MAX_TAB_CHARS = 80
 #: The most of a window title the block keeps.
 MAX_TITLE_CHARS = 120
 MAX_LABEL_CHARS = 120
@@ -196,6 +199,22 @@ class Display(BaseModel):
         return _entries(value, MAX_DISPLAY_WINDOWS)
 
 
+class BrowserTab(BaseModel):
+    """An open browser tab, as the client lists it (AppleScript): its title is all that's read."""
+
+    model_config = ConfigDict(extra="ignore")
+    app: Name = ""
+    window: Annotated[int | None, BeforeValidator(_int_or_none)] = None
+    tab: Annotated[int | None, BeforeValidator(_int_or_none)] = None
+    title: Title = ""
+    active: bool = False
+
+    @field_validator("active", mode="before")
+    @classmethod
+    def _active(cls, value: Any) -> Any:
+        return value is True
+
+
 class ScreenContext(FrontWindow):
     """What is visible on the person's Mac, as the desktop app reads it each
     round: the front window's own fields (flat), ``own`` when that window is
@@ -208,6 +227,7 @@ class ScreenContext(FrontWindow):
     cowork: CoworkView | None = None
     visible: list[VisibleWindow] = Field(default_factory=list)
     displays: list[Display] = Field(default_factory=list)
+    tabs: list[BrowserTab] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -239,6 +259,11 @@ class ScreenContext(FrontWindow):
     @classmethod
     def _cap_visible(cls, value: Any) -> Any:
         return _entries(value, MAX_VISIBLE)
+
+    @field_validator("tabs", mode="before")
+    @classmethod
+    def _cap_tabs(cls, value: Any) -> Any:
+        return _entries(value, MAX_TABS * 4)
 
     @field_validator("displays", mode="before")
     @classmethod
@@ -333,6 +358,12 @@ def computer_screen_block(screen: ScreenContext | None) -> str:
             apps = ", ".join(dict.fromkeys(_name(w.app) for w in d.windows if _line(w.app)))
             parts.append(f"{label}: {apps}" if apps else label)
         lines.append("Displays: " + "; ".join(parts))
+    tabs = [t for t in screen.tabs if _line(t.title)][:MAX_TABS]
+    if tabs:
+        browsers = ", ".join(dict.fromkeys(_name(t.app) for t in tabs if _line(t.app)))
+        titles = ", ".join(_quoted(t.title, MAX_TAB_CHARS) + (" (active)" if t.active else "") for t in tabs)
+        more = len([t for t in screen.tabs if _line(t.title)]) - len(tabs)
+        lines.append(f"Browser tabs{f' ({browsers})' if browsers else ''}: {titles}" + (f", and {more} more" if more > 0 else ""))
     if not lines:
         return ""
     return "<computer_screen>\n" + "\n".join(lines) + "\n</computer_screen>"
