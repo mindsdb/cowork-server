@@ -299,6 +299,20 @@ SentBack = Literal["starts", "waits"]
 SignOffGoesOn = Literal["draft_pr", "linear_ticket", "own_work"]
 
 
+class NextStagePick(BaseModel):
+    """The picks the ask a Sign off opens would propose for the next agent, as the sign-off opened: the kind's
+    opening with the signed-off agent's suggestion laid over it (``handoffs._suggestion``). The window's picks pill
+    opens on them, and its one-click Start sends the pick the pill shows. Mode stays the work item's."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    harness: Harness
+    launch_mode: Literal["own_login", "mindshub"] | None = None
+    model: ModelId | None = None
+    effort: ReasoningEffort | None = None
+    ultracode: bool = False
+
+
 class SignOffThen(BaseModel):
     """What a sign-off's two answers lead to, as the sign-off opened (``handoffs.sign_off_then``), so the window names
     its buttons for them: Sign off starts ``next_agent``, or the agent's own work goes on (``goes_on``), and Send back
@@ -311,11 +325,15 @@ class SignOffThen(BaseModel):
     next_agent: FlowAgent | None = None
     goes_on: SignOffGoesOn | None = None
     send_back_to: FlowAgent | None = None
+    #: Set with ``next_agent`` alone, and None when no start could open on the kind's picks.
+    next_pick: NextStagePick | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _one_way_on(self) -> Self:
         if (self.next_agent is None) == (self.goes_on is None):
             raise ValueError("a Sign off opens a next agent or lets the agent's own work go on, never both")
+        if self.next_pick is not None and self.next_agent is None:
+            raise ValueError("only a Sign off that opens a next agent has picks for it")
         return self
 
 

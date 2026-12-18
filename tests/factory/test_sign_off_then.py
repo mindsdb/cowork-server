@@ -6,7 +6,7 @@ said, so a button's name can't drift from what its click does."""
 import pytest
 
 from cowork.factory import ask_routes
-from cowork.factory.ask_records import Handoff, SignOffThen
+from cowork.factory.ask_records import Handoff, NextStagePick, SignOffThen
 from cowork.factory.snapshot import read_factory_state
 from tests.factory.both_ways_sign_off import SignOffCell, open_sign_off, plant_agent
 from tests.factory.draft_pr_tool import offer_draft_pr
@@ -37,6 +37,18 @@ def _then(row) -> SignOffThen | None:
     return Handoff.model_validate(row.handoff).then
 
 
+def _where(row) -> SignOffThen | None:
+    """``then`` without its ``next_pick``: where each answer leads, which the cells name."""
+    then = _then(row)
+    return then and then.model_copy(update={"next_pick": None})
+
+
+def _open_picks(db_uri: str, item_id: str) -> list[NextStagePick]:
+    return [NextStagePick.model_validate(ask.proposal.model_dump(include=set(NextStagePick.model_fields)))
+            for ask in read_factory_state(db_uri=db_uri).open_asks
+            if ask.work_item_id == item_id and ask.kind == "next_agent"]
+
+
 def _open_agents(db_uri: str, item_id: str) -> list[str]:
     return [ask.proposal.flow_agent for ask in read_factory_state(db_uri=db_uri).open_asks
             if ask.work_item_id == item_id and ask.kind == "next_agent"]
@@ -53,11 +65,15 @@ async def test_a_sign_offs_then_names_what_its_sign_off_opens(
     item_id, session_id = plant_agent(db_uri=db_uri, project_id=factory_work_item_project, cell=cell)
     sign_off = open_sign_off(db_uri=db_uri, project_id=factory_work_item_project, item_id=item_id,
                              session_id=session_id, flow_agent=agent)
-    assert _then(sign_off) == then
+    assert _where(sign_off) == then
+    # The pill opens on the pick the opened ask proposes, and only a Sign off that opens an agent has one.
+    shown = _then(sign_off).next_pick
+    assert (shown is not None) is (then.next_agent is not None)
     async with api as client:
         answered = await _answer(client, sign_off, "sign_off")
     assert answered.status_code == 200, answered.text
     assert _open_agents(db_uri, item_id) == ([then.next_agent] if then.next_agent else [])
+    assert _open_picks(db_uri, item_id) == ([shown] if shown else [])
     # The agent's own work goes on after a Sign off that opens no next agent, on every harness Cowork sends a line to.
     assert answered.json().get("continue_line", False) is (then.goes_on is not None)
 
@@ -113,6 +129,8 @@ def test_a_then_leads_one_way_on():
         SignOffThen(next_agent="build", goes_on="draft_pr")
     with pytest.raises(ValueError, match="never both"):
         SignOffThen(send_back_to="build")
+    with pytest.raises(ValueError, match="only a Sign off that opens a next agent"):
+        SignOffThen(goes_on="draft_pr", next_pick=NextStagePick(harness="claude_code"))
 
 
 def test_a_work_item_with_no_kind_has_no_then_yet():

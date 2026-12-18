@@ -215,16 +215,24 @@ async def test_a_sign_offs_suggestion_opens_the_next_agents_ask_and_the_setting_
     }
     # The ask's start_opening stays the picks it would open on without the suggestion.
     assert _start_opening(factory_home, kept.ask_id) == _start_opening(factory_home, dropped.ask_id)
+    # Each sign-off named, for the window's picks pill, the pick its Sign off's ask then opened on.
+    assert sign_off.handoff.then.next_pick.model_dump() == opened
+    assert dropped_sign_off.handoff.then.next_pick.model_dump() == unsuggested
 
 
 async def test_a_suggested_claude_code_keeps_the_claude_path_of_the_persons_own_picks(api, body, factory_home):
     """The agent that suggests runs on the other path each time, and the card opens on the person's own."""
     async with api as client:
         await _general_on_claude_code(client)
-        _, after_mindshub = await _signed_off(client, factory_home, body, pick=MINDSHUB, recommended_harness="claude_code")
+        mindshub_sign_off, after_mindshub = await _signed_off(client, factory_home, body, pick=MINDSHUB,
+                                                              recommended_harness="claude_code")
         await _own_picks(client, OWN_MINDSHUB)
-        _, after_sign_in = await _signed_off(client, factory_home, body, pick=PICK, recommended_harness="claude_code")
+        sign_in_sign_off, after_sign_in = await _signed_off(client, factory_home, body, pick=PICK,
+                                                            recommended_harness="claude_code")
     assert (_opened_on(after_mindshub)["launch_mode"], _opened_on(after_sign_in)["launch_mode"]) == ("own_login", "mindshub")
+    # The window's picks pill opens on the same path.
+    assert mindshub_sign_off.handoff.then.next_pick.model_dump() == _opened_on(after_mindshub)
+    assert sign_in_sign_off.handoff.then.next_pick.model_dump() == _opened_on(after_sign_in)
 
 
 @pytest.mark.parametrize("suggestion", [

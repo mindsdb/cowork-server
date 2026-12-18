@@ -16,8 +16,8 @@ from cowork.factory.ask_broker import (
     finish_in_transaction, pending_start_draft, record_opening_in_transaction, reopen_launch_ask,
 )
 from cowork.factory.ask_records import (
-    CODEX_HARNESSES, Ask, Handoff, Harness, Proposal, ProposedPart, SentBack, SignOffThen, SuggestedPicks, ask_from_row,
-    proposal_of,
+    CODEX_HARNESSES, Ask, Handoff, Harness, NextStagePick, Proposal, ProposedPart, SentBack, SignOffThen, SuggestedPicks,
+    ask_from_row, proposal_of,
 )
 from cowork.factory.contract import (
     DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
@@ -725,7 +725,8 @@ def _open(
                             ),
                             suggested=kept, sent_back=sent_back_mark,
                             then=sign_off_then(session=session, item=item, flow_agent=item.flow_step,
-                                               harness=launch.harness) if kind == "sign_off" else None),
+                                               harness=launch.harness, launch=launch,
+                                               suggested=kept) if kind == "sign_off" else None),
         ),
     )
     assert opened is not None
@@ -793,9 +794,14 @@ def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | No
     return first_writer(item.work_kind) if flow_agent in WRITERS else None
 
 
-def sign_off_then(*, session: Session, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None) -> SignOffThen | None:
+def sign_off_then(
+    *, session: Session, item: WorkItem, flow_agent: FlowAgent, harness: Harness | None,
+    launch: FactoryEventRow | None = None, suggested: SuggestedPicks | None = None,
+) -> SignOffThen | None:
     """What a sign-off of ``flow_agent`` leads to now (``SignOffThen``), by the rules its answer follows
-    (``handoff_answers``). None while the work item has no kind, since no agent follows Plan yet."""
+    (``handoff_answers``). None while the work item has no kind, since no agent follows Plan yet. With the
+    signed-off agent's ``launch``, a next agent's ``next_pick`` is the pick the opened ask would propose: the
+    hand-off's opening with ``suggested`` laid over it, as ``_open`` lays it."""
     if item.work_kind is None:
         return None
     send_back_to = send_back_target(item=item, flow_agent=flow_agent)
@@ -806,7 +812,14 @@ def sign_off_then(*, session: Session, item: WorkItem, flow_agent: FlowAgent, ha
     next_agent = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
     if next_agent is None:
         return SignOffThen(goes_on="own_work", send_back_to=send_back_to)
-    return SignOffThen(next_agent=next_agent, send_back_to=send_back_to)
+    next_pick = None
+    if launch is not None:
+        opening = _handoff_opening(session=session, item=item)
+        suggestion = _suggestion(session=session, launch=launch, flow_agent=flow_agent, opening=opening,
+                                 suggested=suggested, signed_off=True)
+        pick = suggestion.pick if suggestion else opening.prefill
+        next_pick = NextStagePick.model_validate(pick.model_dump(include=set(NextStagePick.model_fields)))
+    return SignOffThen(next_agent=next_agent, send_back_to=send_back_to, next_pick=next_pick)
 
 
 def _check_sign_off(*, item: WorkItem) -> None:
