@@ -763,8 +763,10 @@ class ScheduleRunService:
         ``granted`` no longer holds and the task does not exclude, as
         ``{id, name}`` with the latest name known. Compared by id, so a rename
         is never reported as a loss. A run that never learned what it may use
-        is skipped. Exclusions match as the producer's do: an id with its
-        connector type, and a name only the person's own connection of that type."""
+        is skipped. An exclusion matches an id with its connector type, and a
+        name only the person's own connection of that type. Unlike the
+        producer, which sees the listing, an id exclusion whose connection was
+        deleted does not fall back to its name here."""
         previous = self.session.exec(
             self.session.select(ScheduleRun)
             .where(

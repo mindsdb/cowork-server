@@ -199,6 +199,15 @@ def test_a_connection_the_task_excludes_is_not_named(schedule_id):
     assert lost == [{"id": 80, "name": "Mine"}]
 
 
+def test_an_id_exclusion_of_another_connector_does_not_hide_a_lost_database(schedule_id):
+    """Ids are per connector type, so a mail account's id says nothing about a database's."""
+    excluded = [{"engine": "gmail", "name": "work", "datasource_id": 80}]
+
+    lost = _lost_after(schedule_id, excluded, [_grant(80, "Mine")])
+
+    assert lost == [{"id": 80, "name": "Mine"}]
+
+
 def test_a_name_exclusion_of_another_connector_does_not_hide_a_lost_database(schedule_id):
     """Leaving out a mail account called "work" says nothing about a database called "work"."""
     excluded = [{"engine": "gmail", "name": "work"}]
