@@ -77,7 +77,7 @@ def _route_of(context: Any) -> CheckedRoute | None:
         return None
     if getattr(context, "dependant", None) is not None:
         return context
-    # FastAPI 0.138-0.144 leave a nested websocket's context blank; its built route has everything.
+    # FastAPI 0.137.2-0.143.0 leave a nested websocket's context blank; its built route has everything.
     built = getattr(getattr(context, "_route_context", None), "starlette_route", None)
     if getattr(built, "dependant", None) is not None:
         return built
