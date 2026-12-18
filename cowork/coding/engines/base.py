@@ -75,6 +75,7 @@ class EngineSessionConfig:
     mcp_servers: tuple[EngineMcpServer, ...] = ()
     # The connected worker keeps its identity and run credentials beside its coding tree.
     worker_storage_root: str | None = None
+    windows_local: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,6 @@ class EngineInputReference:
     line_start: int | None = None
     line_end: int | None = None
     content_hash: str | None = None
-
 
 
 class SteerOutcome:
@@ -125,6 +125,7 @@ class SteerOutcome:
             ok, detail = self._settled
         callback(ok, detail)
 
+
 class EngineSession(Protocol):
     @property
     def session_id(self) -> str: ...
@@ -142,7 +143,9 @@ class EngineSession(Protocol):
 
     def resume_goal(self) -> str: ...
 
-    def update_goal(self, action: str, objective: str | None = None) -> dict[str, Any] | None: ...
+    def update_goal(
+        self, action: str, objective: str | None = None
+    ) -> dict[str, Any] | None: ...
 
     def start_review(self) -> str: ...
 
