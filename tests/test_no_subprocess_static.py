@@ -215,6 +215,12 @@ ALLOWLIST = (
     ),
     (
         "coding/check_sandbox.py",
+        "run_windows_read",
+        "subprocess.TimeoutExpired(git)",
+        "raise a timeout before starting Git if the Windows grant lookup consumed the deadline",
+    ),
+    (
+        "coding/check_sandbox.py",
         "git_metadata",
         "subprocess.run(git)",
         "read-only Git directory lookup for a local Code Project folder, refused by _org_mode()",

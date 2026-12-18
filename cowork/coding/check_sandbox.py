@@ -268,7 +268,10 @@ def run_windows_read(
     deadline = time.monotonic() + timeout
     # The grant may land between the failed launch and our first poll.
     before = _has_sandbox_read_grant(cwd)
-    result = run(timeout)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("git", timeout)
+    result = run(remaining)
     if before is not False or not is_runner_directory_error(result):
         return result
 

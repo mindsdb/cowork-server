@@ -111,6 +111,34 @@ def test_no_second_launch_without_a_new_sandbox_grant(monkeypatch, tmp_path, per
     assert clock.now <= 1
 
 
+@pytest.mark.parametrize("lookup_seconds", [2, 10])
+def test_initial_grant_lookup_counts_toward_timeout(monkeypatch, tmp_path, lookup_seconds):
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(now=0.0)
+    calls = []
+
+    def lookup(cwd):
+        clock.now += lookup_seconds
+        return False
+
+    def run(timeout):
+        calls.append(timeout)
+        return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+    monkeypatch.setattr(check_sandbox, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(check_sandbox, "_has_sandbox_read_grant", lookup)
+
+    if lookup_seconds == 10:
+        with pytest.raises(subprocess.TimeoutExpired) as error:
+            check_sandbox.run_windows_read(tmp_path, 10, run)
+        assert error.value.timeout == 10
+        assert calls == []
+    else:
+        assert check_sandbox.run_windows_read(tmp_path, 10, run).returncode == 0
+        assert calls == [8]
+
+
 def test_waits_for_the_sandbox_grant_before_retrying_with_the_remaining_time(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
