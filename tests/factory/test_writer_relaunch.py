@@ -171,7 +171,7 @@ async def test_a_writer_that_exits_0_before_its_harness_started_keeps_its_folder
     api, body, factory_home, repository,
 ):
     """Its process ended before any start, as at a declined trust prompt, so it reads Failed and its Resume starts
-    in the same folders with the same ports (``hosted_tabs._reached_harness``)."""
+    in the same folders with the same ports (``session_launches.reached_harness``)."""
     async with api as client:
         _, build, prepared = await _build(client, body, factory_home)
         await _exit(client, build, 0)

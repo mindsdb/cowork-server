@@ -1158,7 +1158,7 @@ async def test_a_trust_step_in_place_keeps_its_folders_where_its_own_exporter_le
     store, releases, trust_step, state, released,
 ):
     """With ``user_exporter`` a Codex tab may run with no hook and no telemetry, so an exit 0 alone reads as the
-    agent's end, which gives up its folders (``hosted_tabs._reached_harness``). The trust step runs no agent."""
+    agent's end, which gives up its folders (``session_launches.reached_harness``). The trust step runs no agent."""
     async with _client() as client:
         session_id, seq = await restored_idle_codex_tab(client, store, trust_step=trust_step, telemetry="user_exporter")
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=0)
