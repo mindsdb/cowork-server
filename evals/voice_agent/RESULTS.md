@@ -530,3 +530,53 @@ Endpoint: https://api.mindshub.ai/v1
 - **All three models:** each gives "Call Alejandro on Zoom" `confirmed=true` at p 0.5-0.6, which is below threshold. The server never acts on a decided call_contact, or on any `confirmed: true`. Those always go to the LLM, which asks first.
 
 **Limits.** The set is small and hand-written, so held-out intervals are wide. Treat these thresholds as starting points, to be checked against `voice_operator_round` logs from real calls.
+
+### 2026-12-18 07:44 UTC - route-fresh (Liquid)
+
+Endpoint: https://api.liquid.ai/decisions/v1/systemone
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| route_fresh | d1.3 | all | 30 | 0 | 100.0% | 96.7% (t=0.6) | 100.0% | 0.178 | 262 | 469 | 0.006316 | n/a |
+| route_fresh | d1.3 | dev | 24 | 0 | 100.0% | 95.8% (t=0.6) | 100.0% | 0.189 | 260 | 469 | 0.006276 | n/a |
+| route_fresh | d1.3 | held_out | 6 | 0 | 100.0% | 100.0% (t=0.6) | 100.0% | 0.13 | 271 | 341 | 0.006474 | n/a |
+| route_fresh | d1.3 | held-out @dev t | 6 | 0 | 100.0% | 100.0% (t=0.5) | 100.0% | 0.13 | 271 | 341 | 0.006474 | n/a |
+| route_fresh | d1.3-ultra | all | 30 | 0 | 90.0% | 66.7% (t=0.7) | 100.0% | 0.134 | 212 | 241 | 0.013263 | n/a |
+| route_fresh | d1.3-ultra | dev | 24 | 0 | 91.7% | 66.7% (t=0.7) | 100.0% | 0.137 | 213 | 233 | 0.013180 | n/a |
+| route_fresh | d1.3-ultra | held_out | 6 | 0 | 83.3% | 66.7% (t=0.7) | 100.0% | 0.201 | 207 | 241 | 0.013595 | n/a |
+| route_fresh | d1.3-ultra | held-out @dev t | 6 | 0 | 83.3% | 66.7% (t=0.6) | 100.0% | 0.201 | 207 | 241 | 0.013595 | n/a |
+
+### 2026-12-18 07:45 UTC - route-fresh (Jev, MindsHub production)
+
+Endpoint: https://api.mindshub.ai/v1
+
+| set | model | slice | n | errors | accuracy | coverage @t | accuracy @t | ECE | p50 ms | p95 ms | $ / 100 | frame rate |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| route_fresh | jev-1.13.0 | all | 30 | 0 | 73.3% | 50.0% (t=0.8) | 86.7% | 0.228 | 673 | 1006 | n/a | n/a |
+| route_fresh | jev-1.13.0 | dev | 24 | 0 | 75.0% | 45.8% (t=0.8) | 90.9% | 0.251 | 689 | 1006 | n/a | n/a |
+| route_fresh | jev-1.13.0 | held_out | 6 | 0 | 66.7% | 66.7% (t=0.8) | 75.0% | 0.152 | 657 | 748 | n/a | n/a |
+| route_fresh | jev-1.13.0 | held-out @dev t | 6 | 0 | 66.7% | 50.0% (t=0.85) | 100.0% | 0.152 | 657 | 748 | n/a | n/a |
+
+### route thresholds: Jev at 0.8, and the fresh route set
+
+**Jev's route threshold is 0.8, not dev's 0.7.** It was chosen for safety after looking at held-out. At 0.7, Jev acted wrongly on two held-out requests, and a route pick acts without the LLM, so a wrong pick costs more than falling back. Because held-out informed the choice, Jev's held-out number at 0.8 (100% on 62.5%) is **not a clean estimate**. The fresh set below is the clean check. d1.3 (0.6) and d1.3-ultra (0.7) keep their dev-chosen thresholds.
+
+**The fresh set,** `datasets/route_fresh.jsonl`: 30 new requests, labelled and committed (a1485525b) before any run, and never tuned on.
+- 22 desktop: messaging apps (WhatsApp, Teams, Slack, Messages, Discord), calendar edits, files, and one each of ask_anton, call_contact, hang_up, open_project and none.
+- 8 web: the same kinds of request with no desktop tools.
+
+Each model ran once at its chosen threshold:
+
+| model | threshold | accuracy at threshold / coverage (right/covered; 95% interval) | desktop / web coverage | acted without the LLM | wrong picks at or above threshold |
+|---|---|---|---|---|---|
+| d1.3 | 0.6 | 100% / 96.7% (29/29; 88-100%) | 100% / 87.5% | 21 of 30 | none |
+| d1.3-ultra | 0.7 | 100% / 66.7% (20/20; 84-100%) | 54.5% / 100% | 10 of 30 | none |
+| jev-1.13.0 | 0.8 | 86.7% / 50.0% (13/15; 62-96%) | 45.5% / 62.5% | 2 of 30 (hang_up) | 2: open_app for a calendar edit, p 0.82 |
+
+**Where Jev goes wrong.** It picks open_app for 7 of the 10 desktop requests that need operate_computer (messaging and calendar), at p 0.39-0.82. Two of them clear 0.8:
+- "Move my 2 pm meeting in Calendar to 4 pm";
+- "Decline the budget sync invite in Calendar".
+
+In production, Jev's open_app would be filled by the LLM and then acted on: Calendar opens, but nothing moves. At 0.85 Jev makes no wrong pick on this set (12/12), but covers only 40%.
+
+**Where the Liquid models stand.** Neither made a wrong pick at its threshold. d1.3-ultra is more careful on the desktop and covers only 54.5% of it.
