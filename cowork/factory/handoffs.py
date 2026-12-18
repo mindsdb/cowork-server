@@ -860,15 +860,34 @@ def hosted_plan_approved(*, session: Session, tab: FactoryHostedTab, plan: AskRo
             or plan.decision != "approve_review_edits" or not tab.harness_session_id
             or plan.conversation_id != tab.harness_session_id or tab.approved_plan_seq != plan.opened_seq):
         return False
-    # A new Start, Reopen or Start again can reuse the Cowork session id. Only resuming the existing
-    # conversation keeps its approval. Check the durable launches even if a new process never registered.
+    return only_resumed_since(session=session, tab=tab, seq=plan.opened_seq)
+
+
+def only_resumed_since(*, session: Session, tab: FactoryHostedTab, seq: int) -> bool:
+    """Whether every launch of the tab after ``seq`` restored or resumed its conversation. A new Start, Reopen or
+    Start again can reuse the Cowork session id, and only resuming the existing conversation keeps a plan's
+    approval. The durable launches count even when a new process never registered."""
     intent = col(FactoryEventRow.data)["relaunch"].as_string()
     restart = session.exec(select(FactoryEventRow.seq).where(
         FactoryEventRow.session_id == tab.tab_id, FactoryEventRow.source == "launcher",
-        FactoryEventRow.kind == "session.launching", FactoryEventRow.seq > plan.opened_seq,
+        FactoryEventRow.kind == "session.launching", FactoryEventRow.seq > seq,
         intent.is_(None) | intent.not_in(("restore", "resume")),
     ).limit(1)).first()
     return restart is None
+
+
+def split_plan_approved_by_user(*, session: Session, item: WorkItem) -> bool:
+    """Whether the user approved the work item's newest split Build plan in the Inbox. That approval started the
+    Build parts, which never plan on their own, so it stands for their plan approval. Auto's approval of a split
+    grants a part no edits, since Auto never grants a permission."""
+    plans = session.exec(select(AskRow).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        AskRow.source == "sidecar", AskRow.kind == "plan_review", col(AskRow.handoff)["kind"].as_string() == "plan",
+        col(AskRow.handoff)["flow_agent"].as_string() == "build",
+    ).order_by(col(AskRow.opened_seq).desc())).all()
+    split = next((plan for plan in plans if plan.parts), None)
+    return (split is not None and split.state == "answered" and split.answered_in == "inbox"
+            and split.decision == "approve_review_edits")
 
 
 class PlanSubmission(NamedTuple):

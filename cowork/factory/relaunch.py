@@ -66,7 +66,7 @@ from cowork.factory import branch_worktrees, handoffs
 from cowork.factory.ask_broker import (
     RELAUNCH_WITHDRAW_REASON, finish_in_transaction, get_ask_broker, withdraw_for_session_event,
 )
-from cowork.factory.ask_records import Handoff
+from cowork.factory.ask_records import Handoff, HookMatch
 from cowork.factory.contract import (
     GO_CHECK_BUDGET_SECONDS,
     HOSTED_HARNESSES,
@@ -89,7 +89,7 @@ from cowork.factory.contract import (
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
-from cowork.factory.go_records import GoPick
+from cowork.factory.go_records import go_asked_first, launch_go
 from cowork.factory.launch_frame import launch_part_label
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
 from cowork.factory.repository_memory import work_item_repository_tiers
@@ -554,10 +554,12 @@ def _relaunch_in_transaction(
         if codex or request.intent == "start_again" or tab.launch_mode != "mindshub":
             raise RelaunchRefused(status_code=409, detail="relaunch_unsupported")
         launch_mode = request.launch_mode
-    # The go that launched the session: its start line starts the agent again, and its pick's Ask in the Inbox
-    # keeps a Codex tab's flags.
-    go = session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first() if codex else None
-    ask_first = go is not None and go.go_pick is not None and GoPick.model_validate(go.go_pick).ask_first
+    # The go that launched the session: its start line starts a Codex tab again, and its pick's Ask in the Inbox
+    # keeps a Codex tab's flags and a Claude Code tab's settings.
+    go = launch_go(session=session, session_id=session_id)
+    ask_first = go_asked_first(go=go)
+    if not codex:
+        go = None
     start_line = None
     if request.intent == "start_again":
         if go is None or not go.go_start_line:
@@ -571,12 +573,21 @@ def _relaunch_in_transaction(
         raise RelaunchRefused(status_code=409, detail="conversation_unknown")
     item = _work_item(session=session, owner=owner, work_item_id=launch.work_item_id)
     plan_approved = False
-    if (codex and ask_first and request.intent in ("restore", "resume") and not trust_step and tab.harness_session_id
-            and item is not None and item.flow_step == started.flow_agent and item.flow_step in handoffs.PLAN_STEPS
-            and handoffs.current_flow_session(session=session, item=item) == session_id):
-        plan = handoffs.latest_writer_plan(session=session, item=item, session_id=session_id)
-        plan_approved = (plan is not None and Handoff.model_validate(plan.handoff).flow_agent == started.flow_agent
-                         and handoffs.hosted_plan_approved(session=session, tab=tab, plan=plan))
+    claude_plan_check = False
+    part_label = None if codex else launch_part_label(session=session, session_id=session_id)
+    if (ask_first and request.intent in ("restore", "resume") and not trust_step and tab.harness_session_id
+            and item is not None and item.flow_step == started.flow_agent and item.flow_step in handoffs.PLAN_STEPS):
+        if part_label is not None:
+            # A Build part never plans: the user's approval of the split plan that started it stands for its own.
+            plan_approved = (handoffs.current_flow_session(session=session, item=item, same_part_as=session_id) == session_id
+                             and handoffs.split_plan_approved_by_user(session=session, item=item))
+        elif handoffs.current_flow_session(session=session, item=item) == session_id:
+            if codex:
+                plan = handoffs.latest_writer_plan(session=session, item=item, session_id=session_id)
+                plan_approved = (plan is not None and Handoff.model_validate(plan.handoff).flow_agent == started.flow_agent
+                                 and handoffs.hosted_plan_approved(session=session, tab=tab, plan=plan))
+            else:
+                claude_plan_check = True
     pick = projection.pick
     name = projection.name
     if item is not None and launch_name_held_in_transaction(
@@ -621,6 +632,10 @@ def _relaunch_in_transaction(
                                       reason=RELAUNCH_WITHDRAW_REASON)
         keep_relaunch_closes_in_transaction(session=session, previous=launch, relaunch_seq=launched.row.seq)
     withdrawn += _withdraw_ended_recovery(session=session, launch=launch)
+    if claude_plan_check:
+        # Read after this relaunch's withdrawals: an approval whose PostToolUse never confirmed it before the process
+        # ended is withdrawn with the plan, so it grants nothing, while a held approval the relaunch carries out stays.
+        plan_approved = _claude_plan_approved(session=session, tab=tab)
     created_page_ids: list[str] = []
     if started.flow_agent == "coordinator" and launch.work_item_id is None:
         # A coordinator whose go came before Cowork made the project's pages gets them now, as a go would.
@@ -715,6 +730,7 @@ def _relaunch_in_transaction(
                 session=session, session_id=session_id, harness_session_id=tab.harness_session_id, model=pick.model,
             )),
             permission_pick=_known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
+            ask_first=ask_first, plan_approved=plan_approved,
             permission_mode=_known(adapter=_PERMISSION_FLAG, value=tab.permission_mode),
             # The conversation this start resumes, as the plan ask's mark names its own.
             held_plan_go=held_plan_go(
@@ -726,6 +742,24 @@ def _relaunch_in_transaction(
     return _Relaunched(
         answer=answer, withdrawn=withdrawn, created_page_ids=created_page_ids, reopened=reopened,
     )
+
+
+def _claude_plan_approved(*, session: Session, tab: FactoryHostedTab) -> bool:
+    """Whether a Claude Code writer's relaunch keeps the worktree edit rules the user's approval of its plan added.
+    The broker records that approval on the tab (``AskHold.grants_worktree_edits``) as it records an approved Codex
+    plan. The record must name the newest plan the agent itself opened, in the conversation the tab runs now, and
+    the tab has only been restored or resumed since."""
+    if tab.approved_plan_seq is None or not tab.harness_session_id:
+        return False
+    plans = session.exec(select(AskRow).where(
+        AskRow.session_id == tab.tab_id, AskRow.kind == "plan_review", col(AskRow.hook_match).is_not(None),
+    ).order_by(col(AskRow.opened_seq).desc())).all()
+    plan = next((row for row in plans if not HookMatch.model_validate(row.hook_match).agent), None)
+    # The approval's hook answer leaves the ask open until a later hook confirms it reached the agent, so the
+    # record and the decision decide, not the state.
+    return (plan is not None and plan.opened_seq == tab.approved_plan_seq and plan.decision == "plan_accepted"
+            and HookMatch.model_validate(plan.hook_match).conversation == id_digest(tab.harness_session_id)
+            and handoffs.only_resumed_since(session=session, tab=tab, seq=plan.opened_seq))
 
 
 def relaunch(

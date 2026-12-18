@@ -40,9 +40,12 @@ _ANY_CODE = re.compile(
     re.IGNORECASE,
 )
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-#: Programs that run scripts named in a file the agent can edit, such as package.json's scripts or a Makefile.
+#: Programs that run scripts named in a file the agent can edit, such as package.json's scripts or a Makefile, and
+#: test runners, which run the test files and their setup, such as ``conftest.py``.
 _EDITABLE_SCRIPTS = re.compile(
-    r"(?:npm|pnpm|yarn|make|gmake|just|rake|gradle|gradlew|mvn|mvnw|cargo|go|tox|nox|task)(?:\.exe)?", re.IGNORECASE,
+    r"(?:npm|pnpm|yarn|make|gmake|just|rake|gradle|gradlew|mvn|mvnw|cargo|go|tox|nox|task|"
+    r"pytest|py\.test|jest|vitest|mocha|rspec|phpunit|ctest)(?:\.exe)?",
+    re.IGNORECASE,
 )
 #: Their subcommands that only read and run no script, so a rule such as ``npm view *`` warns of nothing. A rule
 #: with any other subcommand, a flag before it, or none keeps the warning.

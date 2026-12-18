@@ -1128,6 +1128,7 @@ def go_write_in_transaction(
         project_id=row.project_id if pick.launch_mode == "mindshub" else None,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=start_line,
+        plan_approved=_part_plan_approved(session=session, pick=pick, proposal=proposal, item=work_item),
         memory_md=answer_memory, memory_without_plugin=memory_without_plugin,
         start_line_without_plugin=start_line_without_plugin,
         # Codex has no memory folder setting, so only Claude Code's answer names one.
@@ -1136,6 +1137,16 @@ def go_write_in_transaction(
         plugin_skills=plugin_skills, plugin_skills_next=next_offset, sideload_locked=locked,
         factory_plugin_enabled=plugin_enabled if pick.harness == "claude_code" else None,
     ), created_page_ids=created_page_ids)
+
+
+def _part_plan_approved(*, session: Session, pick: GoPick, proposal: Proposal | None, item: WorkItem | None) -> bool:
+    """Whether a Claude Code Build part starts with its worktree edit rules: its go picked Ask in the Inbox, and the
+    user approved the split plan that started it."""
+    from cowork.factory.handoffs import split_plan_approved_by_user
+
+    return (pick.harness == "claude_code" and pick.ask_first and pick.flow_agent == "build" and item is not None
+            and proposal is not None and proposal.part_label is not None
+            and split_plan_approved_by_user(session=session, item=item))
 
 
 def read_sideload(*, db_uri: str, user_id: str, project_id: str | None) -> SideloadAnswer:

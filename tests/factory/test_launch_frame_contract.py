@@ -11,7 +11,9 @@ from anton.core.tools.tool_defs import ASK_USER_TOOL
 from cowork.capability_tokens import SessionScope
 from cowork.factory.anton_bridge import agent_tools
 from cowork.factory.handoffs import AGENT_STEPS, PLAN_STEPS, flow_agents, step_allowed
-from cowork.factory.launch_frame import AGENT_FRAMES, FrameHarness, agent_frame, frame_step_ids, served_tools
+from cowork.factory.launch_frame import (
+    AGENT_FRAMES, CLAUDE_CODE_READS_APART, FrameHarness, agent_frame, frame_step_ids, served_tools,
+)
 from cowork.factory.mcp_tools import TOOLS
 from cowork.factory.starter_skills import AGENT_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
@@ -44,6 +46,11 @@ FLOW_CASES = tuple((kind, agent) for kind in (*get_args(WorkKind), None) for age
 OWN_TOOLS: dict[FrameHarness, frozenset[str]] = {
     "claude_code": frozenset(), "codex_engine": frozenset(), "anton": frozenset({ASK_USER_TOOL.name}),
 }
+
+
+def named_tools(frame: str) -> set[str]:
+    """The backticked names in ``frame``, leaving out the shell commands its read line names, which are no tools."""
+    return set(TOOL_NAME.findall(frame.replace(CLAUDE_CODE_READS_APART, "")))
 
 
 def skill_text(flow_agent: FlowAgent) -> str:
@@ -135,7 +142,7 @@ def test_each_writers_plan_stop_is_its_plan_step():
 def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
     served = served_tools(flow_agent=agent, harness=harness, work_item_id=ITEM_ID) | OWN_TOOLS[harness]
     frame = agent_frame(item=work_item(kind=kind), flow_agent=agent, harness=harness)
-    named = set(TOOL_NAME.findall(frame))
+    named = named_tools(frame)
     assert named, (agent, harness)
     assert named <= served, (agent, harness, named - served)
     assert ("linear_issue_create" in served) == (agent in {"start_work", "build"})
@@ -195,7 +202,7 @@ def test_a_frame_names_no_note_append_the_sidecar_does_not_serve(kind, agent, ha
 def test_a_build_parts_frame_names_only_tools_the_sidecar_serves(harness):
     served = served_tools(flow_agent="build", harness=harness, work_item_id=ITEM_ID) | OWN_TOOLS[harness]
     frame = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
-    named = set(TOOL_NAME.findall(frame))
+    named = named_tools(frame)
     assert named, harness
     assert named <= served, (harness, named - served)
     # The parent Build appends what changed before its sign-off, so a part names no append, and a skill's status
