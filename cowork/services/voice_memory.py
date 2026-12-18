@@ -127,6 +127,12 @@ class Action:
         return report if isinstance(report, dict) and report.get("finished") is True else None
 
     @property
+    def answered_by_server(self) -> bool:
+        """look_at_screen's result from the client is its picture's receipt;
+        the round keeps the answer's words itself (``VoiceMemory.remember``)."""
+        return self.tool == "look_at_screen" and not self.call_id.startswith("seen:")
+
+    @property
     def outcome_known(self) -> bool:
         """Whether the result says how it went: operate_computer's own result
         only says it started; its outcome is the client's ``finished`` report."""
@@ -290,7 +296,7 @@ def record(root: Path, session: str, actions: list[Action]) -> list[Action]:
         return []
     memory = _episodes(root, session)
     kept = {str((e.meta or {}).get("call_id")) for e in memory.get_items()}
-    new = [a for a in actions if a.call_id not in kept and a.outcome_known]
+    new = [a for a in actions if a.call_id not in kept and a.outcome_known and not a.answered_by_server]
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for n, action in enumerate(new):
         memory.log(Episode(
@@ -548,6 +554,22 @@ class VoiceMemory:
         except Exception:
             logger.warning("voice memory: recall failed", extra={"event": "voice_memory_failed"}, exc_info=True)
             return None
+
+    def remember(self, action: Action) -> None:
+        """Keep one action the round itself answered (a look's words, never
+        its picture), in the background, when the settings keep actions."""
+        action = Action(f"seen:{action.call_id}", action.tool, action.arguments, action.result)
+
+        async def run() -> None:
+            try:
+                gate = await asyncio.to_thread(gate_for, self.scope)
+                if gate.record:
+                    root = await asyncio.to_thread(memory_root, self.scope)
+                    await asyncio.to_thread(record, root, self.session, [action])
+            except Exception:
+                logger.info("voice memory: couldn't keep an action", extra={"event": "voice_memory_failed"}, exc_info=True)
+
+        _keep(asyncio.create_task(run()))
 
     def _cache(self, done: Recall) -> None:
         _cache[self._key] = done

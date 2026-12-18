@@ -20,6 +20,7 @@ be read counts as on, with a neutral sentence rather than the ZDR one.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from functools import partial
@@ -34,7 +35,7 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import tool_router, voice, voice_consult, voice_memory, voice_operator, voice_tools
+from cowork.services import tool_router, voice, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -124,6 +125,15 @@ class VoiceOperateRequest(BaseModel):
     # are kept): the session its actions are remembered under. Without it,
     # the call's first message names the session (voice_memory.session_key).
     session_id: str | None = Field(default=None, max_length=128)
+    # The active window as the desktop app reads it (elements only, no
+    # picture), and Anton's work as the client sees it (ENG-5748): the
+    # operator's "Right now" block. The server reads the work itself too,
+    # and its own read wins.
+    screen: voice_screen.ScreenContext | None = None
+    work: voice_screen.WorkContext | None = None
+    # The window's picture, only on the round that answers look_at_screen:
+    # a JPEG data URL, long side at most 1024. Never kept.
+    frame: str | None = Field(default=None, max_length=voice_screen.MAX_FRAME_CHARS)
 
     @field_validator("task_state")
     @classmethod
@@ -162,7 +172,9 @@ async def voice_session(
         except FilesystemBusy:
             logger.warning("voice: the file store is busy, so the call starts without memory")
             memory = {}
-        context = voice.voice_context(tz_name=body.timezone, memory=memory)
+        context = voice.voice_context(
+            tz_name=body.timezone, memory=memory, computer=await _computer_usable(scope, zdr),
+        )
     try:
         return await voice.start_session(mindshub_credential(request), body.sdp, body.voice, context, body.mode)
     except voice.VoiceError as exc:
@@ -188,6 +200,20 @@ async def _computer_usable(scope: TenantScope, zdr: ZdrState) -> bool:
         logger.warning("voice: couldn't tell whether the computer can be operated", exc_info=True)
         return False
     return reason in (None, "agent_unsupported")
+
+
+def _screen_round(scope: TenantScope, body: VoiceOperateRequest) -> voice_screen.ScreenRound | None:
+    """The round's screen: for a client that sends its window or work, with
+    the server's own read of the work started beside the round."""
+    if body.screen is None and body.work is None and body.frame is None:
+        return None
+    work_task = asyncio.create_task(voice_screen.work_now(scope))
+    _BACKGROUND.add(work_task)
+    work_task.add_done_callback(_BACKGROUND.discard)
+    return voice_screen.ScreenRound(scope=scope, screen=body.screen, work=body.work, work_task=work_task, frame=body.frame)
+
+
+_BACKGROUND: set[asyncio.Task] = set()
 
 
 @router.post("/operate", dependencies=[Depends(require(AuthenticatedInOrgMode))])
@@ -218,6 +244,7 @@ async def voice_operate(
                 scope, voice_memory.session_key(body.session_id, body.messages),
                 access if access.target is not None else None, write=voice_operator.lesson_writer(bearer),
             ),
+            screen=_screen_round(scope, body),
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(

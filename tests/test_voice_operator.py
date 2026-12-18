@@ -1006,8 +1006,9 @@ def test_the_desktop_tools_as_the_model_sees_them():
         "type": "object", "properties": {}, "required": [], "additionalProperties": False,
     }
     assert [t["function"]["name"] for t in operator.DESKTOP_TOOLS] == [
-        "open_app", "call_contact", "show_cowork", "operate_computer",
+        "open_app", "call_contact", "show_cowork", "operate_computer", "look_at_screen",
     ]
+    assert by_name["look_at_screen"]["parameters"]["properties"] == {}
     assert "show_cowork" in operator.CAPABILITIES and "show_cowork" not in operator._JEV_TOOLS
     operate = by_name["operate_computer"]["description"]
     assert "confirmed" not in operate and "Ask the person to confirm" not in operate
@@ -1158,3 +1159,148 @@ def test_a_question_asked_again_gets_no_second_identical_answer():
     ]
     assert operator.repeats_itself("Yes, Zoom is open.", history)
     assert not operator.repeats_itself("", history)
+
+
+# ── what's on the screen (ENG-5748) ────────────────────────────────────────
+
+SCREEN = {
+    "app": "Safari", "window_title": "Q3 revenue - Google Sheets", "focused": {"role": "cell", "label": "B4"},
+    "summary": ["Revenue", "Q3", "Chart: Revenue by month"], "url": "https://docs.google.com/spreadsheets/d/x",
+}
+
+
+@pytest.fixture
+def no_server_work(monkeypatch):
+    """The server's own read of the work finds nothing, at once."""
+    from cowork.services import voice_screen
+
+    async def none(scope):
+        return None
+
+    monkeypatch.setattr(voice_screen, "work_now", none)
+
+
+async def test_the_window_and_the_work_are_on_screen_for_the_operator_as_data(inference, no_server_work):
+    await _ask("What app am I in?", screen=SCREEN, work={"title": "Churn report", "status": "running", "last": "Reading the CRM export"})
+
+    prompt = json.loads(inference.seen[0].content)["messages"][0]["content"]
+    screen = prompt.split("<screen>", 1)[1].split("</screen>", 1)[0]
+    assert "Right now (data, read just now):" in screen
+    assert '- The person\'s active window: Safari, window "Q3 revenue - Google Sheets"' in screen
+    assert '- Focused: cell "B4"' in screen and "Chart: Revenue by month" in screen
+    assert '- Anton\'s work: "Churn report" (running); last: Reading the CRM export' in screen
+    assert "Never say you can't see their screen" in prompt
+
+
+async def test_the_servers_own_read_of_the_work_wins_over_the_clients(monkeypatch, inference):
+    from cowork.services import voice_screen
+
+    async def server(scope):
+        return voice_screen.WorkContext(title="Pricing page copy", status="idle", last="Here is the draft.")
+
+    monkeypatch.setattr(voice_screen, "work_now", server)
+    await _ask("What's Anton doing?", screen=SCREEN, work={"title": "made up", "status": "running"})
+
+    prompt = json.loads(inference.seen[0].content)["messages"][0]["content"]
+    assert '"Pricing page copy" (idle)' in prompt and "made up" not in prompt
+
+
+def test_look_at_screen_is_offered_only_while_the_mac_can_be_operated():
+    assert operator.usable_capabilities(["look_at_screen", "open_app"], jev=True, computer=False) == ["open_app"]
+    assert operator.usable_capabilities(["open_app"], jev=False, computer=True) == ["open_app", "look_at_screen"]
+    assert operator.usable_capabilities([], jev=True, computer=True) == ["look_at_screen", "operate_computer"]
+
+
+def _look(choice, p):
+    return {"screen": {"type": "choice", "choice": choice, "probabilities": {choice: p}}}
+
+
+@pytest.mark.parametrize(("choice", "p", "looks"), [
+    ("look_at_screen", 0.9, True),
+    ("answer_from_context", 0.6, True),     # not sure the context is enough: look
+    ("answer_from_context", 0.95, False),   # the Right now block answers it
+    ("not_about_screen", 0.9, False),
+])
+async def test_the_decisions_model_says_whether_to_look(inference, decisions_model, mac, no_server_work, choice, p, looks):
+    decisions_model.answers = {**_decision_answers("none", 0.9), **_look(choice, p)}
+
+    answered = await _ask("What does the chart show?", screen=SCREEN)
+
+    assert answered.status_code == 200, answered.text
+    if looks:
+        [call] = answered.json()["tool_calls"]
+        assert (call["name"], call["arguments"]) == ("look_at_screen", {})
+        assert answered.headers["X-Operator-Route"] == "decision" and inference.seen == []
+    else:
+        assert answered.headers["X-Operator-Route"] == "llm"
+    asked = [q for q in decisions_model.seen if "screen" in q["questions"]]
+    assert len(asked) == 1 and asked[0]["state"]["the person's question"] == "What does the chart show?"
+    assert "Right now" in asked[0]["state"]["right now"]
+
+
+async def test_no_look_is_asked_without_computer_control(inference, decisions_model, no_server_work):
+    decisions_model.answers = {**_decision_answers("none", 0.9), **_look("look_at_screen", 0.99)}
+    answered = await _ask("What does the chart show?", screen=SCREEN)
+    assert answered.headers["X-Operator-Route"] == "llm"
+    assert not [q for q in decisions_model.seen if "screen" in q["questions"]]
+
+
+def _looked(frame="data:image/jpeg;base64,/9j/AAAA"):
+    return {
+        "messages": [
+            {"role": "user", "content": "Read me the error"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "l1", "type": "function", "function": {"name": "look_at_screen", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "l1", "content": "Here is the window."},
+        ],
+        "capabilities": ["look_at_screen"], "screen": SCREEN, "frame": frame,
+    }
+
+
+async def test_a_look_is_answered_from_the_picture_by_the_persons_model(monkeypatch, inference, mac, no_server_work):
+    from cowork.services import voice_memory, voice_screen
+
+    asked: list = []
+    kept: list = []
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        asked.append((question, frame, right_now))
+        return voice_screen.VisionAnswer(spoken="It says the file couldn't be saved.", detail="Error 13: permission denied.", model="the-persons-model")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    monkeypatch.setattr(voice_memory.VoiceMemory, "remember", lambda self, action: kept.append(action))
+
+    answered = await _operate(_looked())
+
+    assert answered.status_code == 200, answered.text
+    assert answered.json() == {"content": "It says the file couldn't be saved.", "tool_calls": [], "detail": "Error 13: permission denied."}
+    assert answered.headers["X-Operator-Route"] == "look" and answered.headers["X-Operator-Model"] == "the-persons-model"
+    assert inference.seen == []
+    [(question, frame, right_now)] = asked
+    assert question == "Read me the error" and frame.startswith("data:image/jpeg") and "Safari" in right_now
+    [action] = kept
+    assert action.tool == "look_at_screen" and action.result == "It says the file couldn't be saved."
+    assert "base64" not in json.dumps(action.__dict__)
+
+
+async def test_a_look_without_a_picture_goes_to_the_llm(inference, mac, no_server_work):
+    answered = await _operate({**_looked(), "frame": None})
+    assert answered.headers["X-Operator-Route"] == "llm"
+
+
+def test_a_long_answer_keeps_a_short_spoken_part_and_sends_the_rest_to_the_window():
+    from cowork.services import voice_screen
+
+    spoken, detail = voice_screen.split_answer("The chart shows revenue rising. DETAIL: Jan 10, Feb 12, Mar 15.")
+    assert (spoken, detail) == ("The chart shows revenue rising.", "Jan 10, Feb 12, Mar 15.")
+    long = " ".join(["This is a sentence about the chart."] * 20)
+    spoken, detail = voice_screen.split_answer(long)
+    assert len(spoken) <= voice_screen.MAX_SPOKEN_CHARS and detail == long
+
+
+def test_the_call_knows_it_can_see_the_screen():
+    assert "Never say you can't see their screen." in voice.VOICE_PROMPT
+    at = datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc)
+    assert voice.COMPUTER_SCREEN in voice.voice_context(tz_name=None, memory={}, now=at, computer=True)
+    assert voice.COMPUTER_SCREEN not in voice.voice_context(tz_name=None, memory={}, now=at)

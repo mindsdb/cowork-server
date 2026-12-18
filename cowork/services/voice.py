@@ -95,6 +95,9 @@ VOICE_PROMPT = (
     "goodbye.\n\n"
     "Never speak first: when the call starts, say nothing until the user speaks, unless you are told to greet "
     "them.\n\n"
+    "Questions about what is on their screen (\"what's on my screen?\", \"what does this say?\", \"summarize "
+    "this page\", \"what's this error?\") are requests too: delegate them, since the app reads its own screen "
+    "for you. Never say you can't see their screen.\n\n"
     "Answer small talk and questions about this call yourself. Keep every reply short and spoken: no lists, "
     "links or code. When you don't know something, say so."
 )
@@ -211,10 +214,24 @@ def local_now(tz_name: str | None, now: datetime | None = None) -> str:
     return f"{at:%A, %B} {at.day}, {at.year}, {at:%I:%M %p}".replace(", 0", ", ") + f" ({label})"
 
 
-def voice_context(*, tz_name: str | None, memory: dict[str, str] | None, now: datetime | None = None) -> str:
+#: What the call says while computer control is on (ENG-5748): it sees the
+#: person's active window, and can look at it.
+COMPUTER_SCREEN = (
+    "Computer control is on: the app sees the person's active window (which app, its title, what is focused and "
+    "the controls on it) and can look at the window itself to read text, charts, errors and pages. Delegate any "
+    "question about anything on their screen, in any app, and tell them what the answer says."
+)
+
+
+def voice_context(
+    *, tz_name: str | None, memory: dict[str, str] | None, now: datetime | None = None, computer: bool = False,
+) -> str:
     """What the call knows about the person before they speak: their date and
-    time, and what memory holds about them (their profile and standing rules)."""
+    time, what memory holds about them (their profile and standing rules),
+    and, with computer control on, that it can see their active window."""
     lines = [f"It is now {local_now(tz_name, now)} where the user is. Use this for anything about dates or time."]
+    if computer:
+        lines.append(COMPUTER_SCREEN)
     memory = memory or {}
     if profile := (memory.get("profile") or "").strip():
         lines.append(f"What you know about the user:\n{profile[:MAX_MEMORY_CHARS]}")
