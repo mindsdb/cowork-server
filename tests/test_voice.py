@@ -433,23 +433,40 @@ async def test_a_call_reads_zdr_memory_and_the_computer_at_once_and_caches_the_c
 
 
 async def test_a_call_under_zdr_is_refused_at_once_without_waiting_on_the_other_reads(inference, zdr, monkeypatch):
+    """The memory read never finishes here: the refusal can only come back
+    because it isn't awaited, and the read is cancelled."""
     import asyncio
 
     import cowork.api.v1.endpoints.voice as endpoint
 
-    finished: list[str] = []
+    outcome: list[str] = []
 
-    async def slow_memory(scope):
-        await asyncio.sleep(5)
-        finished.append("memory")
+    async def stuck_memory(scope):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            outcome.append("cancelled")
+            raise
         return {}
 
-    monkeypatch.setattr(endpoint, "_call_memory", slow_memory)
+    real_zdr_state = endpoint._zdr_state
+
+    async def zdr_after_the_others_start(*args, **kwargs):
+        # As a real read does: the other reads run while ZDR is fetched.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return await real_zdr_state(*args, **kwargs)
+
+    monkeypatch.setattr(endpoint, "_call_memory", stuck_memory)
+    monkeypatch.setattr(endpoint, "_zdr_state", zdr_after_the_others_start)
     zdr.on = True
-    started = asyncio.get_running_loop().time()
-    refused = await _call("POST", "/session", json={"sdp": "offer-sdp"})
+    refused = await asyncio.wait_for(_call("POST", "/session", json={"sdp": "offer-sdp"}), 30)
     assert refused.status_code == 403 and refused.json()["detail"]["code"] == "zdr_restricted"
-    assert asyncio.get_running_loop().time() - started < 2 and finished == []
+    for _ in range(10):
+        if outcome:
+            break
+        await asyncio.sleep(0)
+    assert outcome == ["cancelled"]
     assert inference.seen == []
 
 
