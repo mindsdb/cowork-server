@@ -37,6 +37,14 @@ def zdr(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_voice_memory(monkeypatch):
+    """Voice memory reads and keeps nothing unless a test turns it on (tests/test_voice_memory.py)."""
+    from cowork.services import voice_memory
+
+    monkeypatch.setattr(voice_memory, "gate_for", lambda scope: voice_memory.Gate())
+
+
+@pytest.fixture(autouse=True)
 def no_decisions_model(monkeypatch):
     """No decisions model serves the caller unless a test gives one, so Jev isn't asked."""
     _decisions(monkeypatch)
@@ -1076,3 +1084,77 @@ async def test_a_stale_confirmed_argument_is_dropped_and_the_call_still_goes(inf
         {"id": "c1", "name": "call_contact", "arguments": {"app": "zoom", "name": "Alejandro"}},
     ]
     assert len(inference.seen) == 1
+
+
+# ── no repeating itself (ENG-5748) ─────────────────────────────────────────
+
+
+def _said_before(*lines):
+    history = []
+    for user, said in lines:
+        history += [{"role": "user", "content": user}, {"role": "assistant", "content": said}]
+    return history
+
+
+async def test_the_prompt_quotes_the_calls_last_lines_and_says_not_to_repeat_them(inference):
+    history = _said_before(("Open Zoom", "Zoom is open."), ("Start a meeting", "Starting a meeting in Zoom now."))
+    await _operate({"messages": [*history, {"role": "user", "content": "Thanks"}], "snapshot": HOME})
+
+    prompt = json.loads(inference.seen[0].content)["messages"][0]["content"]
+    block = prompt.split("What you already said in this call, oldest first:", 1)[1]
+    assert "- Zoom is open." in block and "- Starting a meeting in Zoom now." in block
+    assert "What the person said last, oldest first:" in block and "- Thanks" in block
+    assert operator.NO_REPEAT in block
+    assert operator.NO_REPEAT == (
+        "Never repeat or paraphrase something you already said in these turns. If there's nothing new, stay silent "
+        "or say only what changed."
+    )
+
+
+async def test_the_prompt_has_no_recent_block_before_the_operator_said_anything(inference):
+    await _ask("Open Zoom")
+    prompt = json.loads(inference.seen[0].content)["messages"][0]["content"]
+    assert "What you already said" not in prompt
+
+
+@pytest.mark.parametrize("again", ["Starting a meeting in Zoom now.", "starting a meeting in zoom, now", "Now starting the Zoom meeting."])
+async def test_an_answer_that_says_again_what_was_just_said_goes_back_silent(inference, again):
+    history = _said_before(("Start a meeting", "Starting a meeting in Zoom now."))
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": again}}]})
+
+    answered = await _operate({"messages": [*history, {"role": "user", "content": "ok"}], "snapshot": HOME})
+
+    assert answered.status_code == 200, answered.text
+    assert answered.json() == {"content": "", "tool_calls": []}
+
+
+async def test_a_repeated_line_beside_tool_calls_drops_only_the_words(inference):
+    history = _said_before(("Open Zoom", "Opening Zoom."))
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Opening Zoom.", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "open_app", "arguments": '{"name": "Zoom"}'}},
+    ]}}]})
+
+    answered = await _operate({"messages": [*history, {"role": "user", "content": "open zoom"}], "capabilities": ["open_app"]})
+
+    assert answered.json() == {"content": "", "tool_calls": [{"id": "c1", "name": "open_app", "arguments": {"name": "Zoom"}}]}
+
+
+async def test_a_new_answer_and_an_answer_to_a_new_question_are_said(inference):
+    history = _said_before(("Start a meeting", "The meeting started in Zoom."))
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "The meeting started in Zoom."}}]})
+    asked = await _operate({"messages": [*history, {"role": "user", "content": "Did the meeting start?"}]})
+    assert asked.json()["content"] == "The meeting started in Zoom."
+
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "Alejandro joined the meeting."}}]})
+    new = await _operate({"messages": [*history, {"role": "user", "content": "ok"}]})
+    assert new.json()["content"] == "Alejandro joined the meeting."
+
+
+def test_a_question_asked_again_gets_no_second_identical_answer():
+    history = [
+        operator.OperatorMessage(role="user", content="Is Zoom open?"),
+        operator.OperatorMessage(role="assistant", content="Yes, Zoom is open."),
+        operator.OperatorMessage(role="user", content="is zoom open"),
+    ]
+    assert operator.repeats_itself("Yes, Zoom is open.", history)
+    assert not operator.repeats_itself("", history)

@@ -34,7 +34,7 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import tool_router, voice, voice_operator
+from cowork.services import tool_router, voice, voice_memory, voice_operator
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -120,6 +120,10 @@ class VoiceOperateRequest(BaseModel):
     # The running computer task, the client's compact TaskState (ENG-5770):
     # context for the operator's model. None when no task runs.
     task_state: dict | None = None
+    # The call's own id (any client string; only letters, digits, - and _
+    # are kept): the session its actions are remembered under. Without it,
+    # the call's first message names the session (voice_memory.session_key).
+    session_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("task_state")
     @classmethod
@@ -210,6 +214,10 @@ async def voice_operate(
             bearer, body.messages, body.snapshot, body.timezone, body.widgets,
             capabilities=capabilities, task_state=body.task_state,
             decisions=access if access.target is not None else None,
+            memory=voice_memory.VoiceMemory(
+                scope, voice_memory.session_key(body.session_id, body.messages),
+                access if access.target is not None else None, write=voice_operator.lesson_writer(bearer),
+            ),
         )
     except voice_operator.OperatorError as exc:
         raise HTTPException(
