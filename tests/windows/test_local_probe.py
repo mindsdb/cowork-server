@@ -155,21 +155,24 @@ def test_local_probe(monkeypatch, tmp_path):
         assert options.default == WorkspaceMode.in_place
         variant = os.environ["VARIANT"]
         print("HOST TEMP", temp.parent, os.environ["TEMP"], "TASK DIR", folder)
-        if variant in {"exclude", "private"}:
-            policy = codex_config.sandbox_policy
-            def scoped(*a, **kw):
-                result = policy(*a, **kw)
-                if result["type"] == "workspaceWrite":
-                    result.update(excludeSlashTmp=True, excludeTmpdirEnvVar=True)
-                return result
-            monkeypatch.setattr(codex_config, "sandbox_policy", scoped)
-        if variant == "private":
-            scratch = root / "scratch"
-            scratch.mkdir()
-            env = codex_config.client_environment
-            def isolated(*a, **kw):
-                return dict(env(*a, **kw), TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
-            monkeypatch.setattr(codex_config, "client_environment", isolated)
+        # Exercise the pinned app-server's native scoped profile on every launch,
+        # including setup. No :root or shared temporary directory grants.
+        from dataclasses import replace
+        normal = codex_config.prepare_launch
+        def restricted(config, workspace, endpoint, **kwargs):
+            launch = normal(config, workspace, endpoint, **kwargs)
+            access = {"readOnly":"read", "workspaceWrite":"write"}[launch.sandbox_policy["type"]]
+            fs = {":minimal":"read", ":workspace_roots":access}
+            if (workspace / ".git").is_dir():
+                fs[str(workspace / ".git")] = "read"
+            rules = ",".join(f"{json.dumps(k)}={json.dumps(v)}" for k,v in fs.items())
+            flags = tuple(v for v in launch.config_overrides if not v.startswith("sandbox_mode="))
+            flags += ('default_permissions="local_test"', f'permissions.local_test.filesystem={{{rules}}}',
+                      'permissions.local_test.network={enabled=false}')
+            thread = {k:v for k,v in launch.thread_params.items() if k != "sandbox"}
+            print("SCOPED", access, flush=True)
+            return replace(launch, config_overrides=flags, sandbox_policy=None, thread_params=thread)
+        monkeypatch.setattr(codex_config, "prepare_launch", restricted)
         if state.startswith("setup"):
             import threading
             from cowork.coding.engines.codex_client import PatchFilesCodexClient
@@ -273,10 +276,13 @@ def test_local_probe(monkeypatch, tmp_path):
             model.close()
     finally:
         service.close_all()
+        failures = []
         for ancestor, before in reversed(snapshots.items()):
             after = metadata_access(ancestor, "remove")
             print("RESTORED", ancestor.name, before == after)
-            assert before == after
+            if before != after:
+                failures.append(ancestor.name)
         temp.unlink(missing_ok=True)
         profile.unlink(missing_ok=True)
         shutil.rmtree(root, ignore_errors=True)
+        assert not failures, failures
