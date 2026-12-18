@@ -4,7 +4,7 @@ import uuid
 from enum import Enum
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StrictBool, StringConstraints, model_serializer, model_validator
+from pydantic import BaseModel, Field, StrictBool, StringConstraints, field_validator, model_serializer, model_validator
 
 from cowork.schemas.connectors import DisabledConnection
 from cowork.schemas.figure_sources import FigureSources
@@ -306,6 +306,20 @@ class ResponsesRequest(BaseModel):
         default=False,
         description="The client shows docs, so the agent may write them",
     )
+    # Where the message came from, when not typed (ENG-5766): "voice" for a
+    # request a voice call handed to the agent. Stored on the user message and
+    # returned with it (``origin``), so the chat can leave it out. Any other
+    # value is dropped, as if none were sent.
+    origin: Literal["voice"] | None = Field(
+        default=None,
+        description='"voice": a request a voice call handed to the agent. Anything else is ignored.',
+    )
+
+    @field_validator("origin", mode="before")
+    @classmethod
+    def _known_origin_only(cls, value: Any) -> str | None:
+        return value if value == "voice" else None
+
     # The composer's Output choice: "doc" asks for the answer as a doc.
     output: Literal["doc"] | None = Field(
         default=None,
