@@ -345,8 +345,12 @@ class ConversationService:
         created_at: datetime | None = None,
         *,
         pending: bool = False,
+        origin: str | None = None,
     ) -> Message:
         """Persist a user message with the next monotonic `seq` (see _next_seq).
+
+        `origin` is where it came from when not typed ("voice"), returned
+        with it wherever messages are listed (_hydrate_message_items).
 
         `pending=True` marks the message in-flight (ENG-1231): the streaming path
         persists it at turn start so a mid-turn refresh shows the question, but it
@@ -360,6 +364,7 @@ class ConversationService:
             seq=self._next_seq(conversation_id),
             created_at=created_at,
             pending=pending,
+            origin=origin,
         )
         self.session.add(message)
         self.session.commit()
@@ -1365,6 +1370,8 @@ class ConversationService:
             }
             if message.harness:
                 item["harness"] = message.harness
+            if message.origin:
+                item["origin"] = message.origin
             result.append(item)
         return result
 

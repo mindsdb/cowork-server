@@ -485,6 +485,28 @@ async def test_zdr_blocks_only_jev_on_mindshub(monkeypatch, decisions, read, blo
     assert await _REAL_ZDR_BLOCKS(decisions, scope=LOCAL_SCOPE, user=None) is blocked
 
 
+@pytest.mark.parametrize(("decisions", "zdr_on", "reason"), [
+    (Decisions(False), False, "no_decisions_model"),
+    (Decisions(True, model="jev"), True, "zdr_on"),
+    (Decisions(True, model="jev"), False, None),
+])
+async def test_decisions_to_ask_says_why_the_decisions_model_cant_be_asked(monkeypatch, decisions, zdr_on, reason):
+    """The one resolution the bar and the voice call's operator share."""
+    seen = []
+
+    async def zdr_blocks(decisions, **kwargs):
+        seen.append(kwargs["org_bearer"])
+        return zdr_on
+
+    monkeypatch.setattr(quick_edit_service, "decisions_for_scope", awaitable(lambda a, s: ("user", decisions)))
+    monkeypatch.setattr(quick_edit_service, "zdr_blocks", zdr_blocks)
+
+    user, got, blocked = await quick_edit_service.decisions_to_ask(None, LOCAL_SCOPE, org_bearer="caller")
+
+    assert (user, got, blocked) == ("user", decisions, reason)
+    assert seen == ([] if not decisions.available else ["caller"])
+
+
 def test_an_organization_that_turned_jev_off_has_no_decisions():
     from cowork.common.settings.user_settings import Provider, UserSettings
 
