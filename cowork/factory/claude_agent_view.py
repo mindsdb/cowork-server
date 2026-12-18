@@ -72,7 +72,7 @@ from cowork.factory.events import (
     TurnStarted, TurnStartedData,
 )
 from cowork.factory.library_contracts import one_line_summary
-from cowork.factory.linear_permission_hooks import shows_linear_prompt
+from cowork.factory.linear_permission_hooks import shows_write_prompt
 from cowork.factory.measurement_boundaries import last_turn_index, open_turns_below, recorded_boundary, recorded_stop
 from cowork.factory.models import (
     AskRow, ClaudeHookPolicy, ClaudeHookWindow, FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab,
@@ -541,7 +541,7 @@ class _Step:
         # A hook reports its own ask, so a hooked session waits one more poll for it.
         follows_waits = hooks_missing if hookless else waiting_polls >= 2
         opened = None
-        if row.status == "waiting" and not waits and follows_waits and not shows_linear_prompt(
+        if row.status == "waiting" and not waits and follows_waits and not shows_write_prompt(
             db=self.db, db_uri=self.db_uri, session_id=self.session_id,
         ):
             opened = self._open_wait(waiting_for=row.waiting_for)

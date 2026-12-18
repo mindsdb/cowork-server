@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.ask_broker import settle_in_transaction
@@ -90,6 +90,16 @@ class GoAskNotFound(GoNotRecorded, LookupError):
 
 class GoAskNotNextAgent(GoNotRecorded, ValueError):
     """Only a next-agent ask takes a go."""
+
+
+def launch_go(*, session: Session, session_id: str) -> AskRow | None:
+    """The go that launched the session, which every relaunch of it keeps."""
+    return session.exec(select(AskRow).where(AskRow.launch_session_id == session_id)).first()
+
+
+def go_asked_first(*, go: AskRow | None) -> bool:
+    """Whether ``go`` picked Ask in the Inbox for its agent."""
+    return go is not None and go.go_pick is not None and GoPick.model_validate(go.go_pick).ask_first
 
 
 class GoAskClosed(GoNotRecorded, ValueError):

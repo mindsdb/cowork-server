@@ -14,7 +14,7 @@ from cowork.factory.engine_branch_use import engine_workspace_use
 from cowork.factory.prompt_origins import save_engine_input
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable
 from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
-from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
+from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, SessionStatus
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineInputReference,
@@ -79,6 +79,14 @@ class RunningTurn:
 def mark_running(session: CodingSession) -> None:
     session.status = SessionStatus.running
     session.last_error = None
+    # Consume the choice while reserving this turn. Later edits belong to the next one.
+    if session.next_permission_mode is None:
+        return
+    session.permission_mode = session.next_permission_mode
+    session.next_permission_mode = None
+    session.command_approval_grants = []
+    if session.permission_mode == PermissionMode.full_access:
+        session.network_access = True
 
 
 def record_engine_session(session: CodingSession, engine_session_id: str) -> None:
@@ -206,6 +214,7 @@ class TurnExecutor:
         goal_resume: bool = False,
         *, factory_input: EngineSubmission | None = None,
         compaction: bool = False,
+        restart_runtime: bool = False,
     ) -> None:
         engine_session: EngineSession | None = None
         turn_id = ""
@@ -217,6 +226,9 @@ class TurnExecutor:
             # The turn's own reservation keeps the app shutdown's mark after the turn releases it.
             reservation = self._running.get(session_id)
         try:
+            if restart_runtime:
+                # The sandbox can be fixed at process launch.
+                self._runtimes.close_session(session_id)
             session = self._get_session(session_id)
             branch_use.enter_context(engine_workspace_use(db_uri=self._factory_db_uri, task=session))
             model = session.model

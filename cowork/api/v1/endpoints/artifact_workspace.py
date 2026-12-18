@@ -67,13 +67,22 @@ from cowork.services.artifact_identity import opened_artifact_folder
 from cowork.services.artifact_metadata import WIDGET_PUBLISH_REFUSAL, ArtifactMetadata, is_widget
 from cowork.schemas.artifact_export import ExportRequest, ExportResult, RenderPdfFailed
 from cowork.schemas.artifact_access import (
+    ROLES_FIELD,
     ArtifactAccessRequest,
     ArtifactAccessView,
     ArtifactSharedAudienceView,
     access_refusal,
 )
 from cowork.schemas.base import CamelResponse
-from cowork.services.sharing_contract import AudienceField
+from cowork.services.sharing_contract import (
+    ORG_PRINCIPAL,
+    AudienceField,
+    SharedKind,
+    audience_principals,
+    checked_roles,
+    team_principal,
+    user_principal,
+)
 from cowork.services.artifact_export import (
     ExportRefusal,
     ExportRefused,
@@ -1211,6 +1220,7 @@ class _AccessSaveRoute(APIRoute):
 
 
 OWN_EMAIL_REFUSAL = "Your own email address can't be added: you can always open your own artifact."
+ROLES_UNAVAILABLE_REFUSAL = "Roles are available in organizations only: share with people by email."
 
 
 class CheckedAccess(NamedTuple):
@@ -1271,10 +1281,21 @@ async def _checked_team_audience(
     ``principal`` is the route's get_principal dependency, so an override of
     it applies here too.
 
-    Outside MindsHub mode, and for a save that isn't restricted, ``access``
-    is returned as it is: there are no teams or org members there, and
-    artifact_audience.for_publisher keeps a rule that names them
-    restricted to its owner."""
+    - ``roles`` (each principal's role) is checked against the audience the
+      save leaves, the stored rule's for each field the save leaves out: a
+      key naming no principal of it, ``org`` without ``org_allowed``, or a
+      role an artifact doesn't give is a 400, and a principal it leaves out
+      gets ``commenter`` (sharing_contract.checked_roles). A role given to
+      the org's default team becomes the org's, as the team does; one given
+      to a person who has left the org is dropped with them.
+
+    Outside MindsHub mode roles are refused (400): people are named by
+    address only there. Otherwise, there and for a save that isn't
+    restricted, ``access`` is returned as it is: there are no teams or org
+    members there, and artifact_audience.for_publisher keeps a rule that
+    names them restricted to its owner."""
+    from anton.publish_access import normalize_emails
+
     from cowork.services.artifact_access import FOREIGN_TEAM_REFUSAL, NOT_A_MEMBER_REFUSAL
     from cowork.services.mindshub_client import (
         PERMISSIONS_UNREACHABLE,
@@ -1292,6 +1313,8 @@ async def _checked_team_audience(
         resolve_skill_viewer,
     )
 
+    if not scope.org_mode and access.roles is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ROLES_UNAVAILABLE_REFUSAL)
     if not scope.org_mode or not access.restricted:
         return CheckedAccess(access)
     own_email = (principal.email if principal is not None else "").strip().lower()
@@ -1303,8 +1326,9 @@ async def _checked_team_audience(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     org_allowed = access.org_allowed
+    roles = dict(access.roles) if access.roles is not None else None
     rule: ArtifactRule | None = None
-    if team_ids or user_ids or org_allowed:
+    if team_ids or user_ids or org_allowed or roles is not None:
         rule = await stored_rule()
         if team_ids or (org_allowed and not rule.org_allowed):
             viewer = await resolve_skill_viewer(
@@ -1316,6 +1340,9 @@ async def _checked_team_audience(
             team_ids = list(teams.team_ids)
             if teams.named_default:
                 org_allowed = True
+                default_role = (roles or {}).pop(team_principal(viewer.default_team_id), None)
+                if roles is not None and default_role is not None:
+                    roles.setdefault(ORG_PRINCIPAL, default_role)
             added = [t for t in team_ids if t not in rule.allowed_team_ids]
             if added and not viewer.teams_known:
                 # Without the caller's teams the default team can't be told
@@ -1366,12 +1393,35 @@ async def _checked_team_audience(
                 kept=[u for u in asked if u in stored_people],
                 refusal=NOT_A_MEMBER_REFUSAL,
             )
+            departed = [u for u in user_ids if u != me and u not in members]
             user_ids = [u for u in user_ids if u == me or u in members]
+            for gone in departed:
+                (roles or {}).pop(user_principal(gone), None)
+    if roles is not None:
+        assert rule is not None
+        try:
+            roles = checked_roles(
+                SharedKind.ARTIFACT,
+                roles,
+                principals=audience_principals(
+                    org_allowed=rule.org_allowed if org_allowed is None else org_allowed,
+                    team_ids=rule.allowed_team_ids if access.allowed_team_ids is None else team_ids,
+                    user_ids=rule.allowed_user_ids if access.allowed_user_ids is None else user_ids,
+                    emails=(
+                        rule.allowed_emails
+                        if access.allowed_emails is None
+                        else normalize_emails([e for e in access.allowed_emails if e.strip()])
+                    ),
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     checked = access.model_copy(
         update={
             AudienceField.ORG_ALLOWED.value: org_allowed,
             AudienceField.ALLOWED_TEAM_IDS.value: team_ids if access.allowed_team_ids is not None else None,
             AudienceField.ALLOWED_USER_IDS.value: user_ids if access.allowed_user_ids is not None else None,
+            ROLES_FIELD: roles,
         }
     )
     return CheckedAccess(checked, rule)
@@ -1715,11 +1765,41 @@ async def save_artifact_access(
         )
         return checked.access, checked.stored
 
-    return await _publish_live(
+    published = await _publish_live(
         scope, source, folder, artifact_id,
         plan=plan, notify=notify or None, owner_save=True, principal=principal,
         failure_log="Could not change access for artifact %s", bearer_token=bearer_token,
     )
+    if isinstance(published, dict):
+        await _audit_share(scope, principal, source=source, slug=folder.name)
+    return published
+
+
+async def _audit_share(scope: TenantScope, principal: Principal | None, *, source, slug: str) -> None:
+    """Record the save of an artifact's sharing as an audit event
+    (SharedResourceMutation, action ``share``), as a skill's sharing save
+    does, once the save is live. MindsHub mode only. The share already
+    stands, so a failed write is logged, never answered as a failed save."""
+    from cowork.services.artifact_ownership import artifact_resource_key
+    from cowork.services.shared_resources import ARTIFACT, SHARE_ACTION, SharedResourceAccess
+
+    if not scope.org_mode:
+        return
+
+    def record(unit) -> None:
+        SharedResourceAccess(unit, principal).stage_event(
+            ARTIFACT, artifact_resource_key(source.project_id, slug), action=SHARE_ACTION
+        )
+        unit.commit()
+
+    try:
+        await run_db(record, scope=scope)
+    except Exception:
+        logger.warning(
+            "Could not record an artifact share in the audit log",
+            exc_info=True,
+            extra={"event": "artifact_share_audit_failed"},
+        )
 
 
 async def _publish_live(

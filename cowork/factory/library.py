@@ -2303,8 +2303,14 @@ def _own_folder_is_away(*, roots: LibraryRoots, project_id: str) -> bool:
     answer False, so its publish logs what is wrong."""
     from cowork.factory.library_purge import _own_folder_away
 
+    # A project's id is one bare name, so ``basename`` changes none, and an id it would change names no folder Cowork
+    # can place, which answers False as below. It is here because Snyk counts a returned path leaf as a sanitizer,
+    # and then treats the folder that id names as clean.
+    key = os.path.basename(project_id)
+    if key != project_id:
+        return False
     try:
-        return _own_folder_away(folder=roots.project_folder(project_id=project_id))
+        return _own_folder_away(folder=roots.project_folder(project_id=key))
     except PageLocationError:
         return False
 
@@ -3636,6 +3642,92 @@ def linked_pasted_images(*, session: Session, pages: Sequence[LibraryPageRow]) -
         _linked_images(body=_head_body(session=session, page=page), page_path=_stored_path(page=page))
         for page in pages
     ))
+
+
+def real_images_path(*, images: LibraryFolder) -> Path:
+    """The real path of ``images``, a project's ``images/`` folder, as every
+    agent's launch grants it (``agent_images_folder``). Only the Library
+    folder's base can go through a link, since each folder below it opens
+    following none, so the real path names the same folder that a paste and
+    a read reach. An agent then gets each image's path in the form its read
+    grant names, as a Claude Code tab's Read rule must match it."""
+    return Path(os.path.realpath(images.path()))
+
+
+def linked_image_files(*, roots: LibraryRoots, project_id: str, page_path: str, markdown: str) -> tuple[Path, ...]:
+    """The real path (``real_images_path``) of each pasted image that ``markdown``, a page at
+    ``page_path`` in project ``project_id``, links (``_linked_images``) and
+    that ``images/`` of the project's Library folder
+    (``LibraryRoots.project_folder``) holds as a regular file, in the order
+    the text first names them. ``_linked_images`` counts only the exact
+    relative link a paste writes, so a link that leads out of ``images/``,
+    such as ``../../images/<name>`` from a page in ``note/``, names none.
+    ``images/`` and each folder on the way below the Library folder's base
+    are opened following no link (``_regular_file_sizes``), and each image
+    is looked at with ``lstat``, so a link there is no image. A folder that
+    isn't there, a link and a file in its place hold none; a folder the
+    sidecar may not read holds none and logs a warning, so a start line or
+    a ``work_item_get`` read still answers. Any other error raises. Both
+    Library folders ``roots`` names are expanded and absolute already
+    (``store_library_folder``, ``_own_folder``)."""
+    body = markdown.encode()
+    names = _linked_images(body=body, page_path=page_path)
+    if not names:
+        return ()
+    images = roots.project_folder(project_id=project_id).below(PASTED_IMAGES_DIRNAME)
+    try:
+        found = _regular_file_sizes(folder=images, names=sorted(names))
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            return ()
+        if error.errno in (errno.EACCES, errno.EPERM):
+            logger.warning(
+                "Could not read the images folder a work item's description links",
+                extra={"event": "factory_library_images_unreadable", "error_class": type(error).__name__},
+            )
+            return ()
+        raise
+    folder = real_images_path(images=images)
+    return tuple(folder / name for name in sorted(found, key=lambda name: body.find(name.encode())))
+
+
+def note_image_files(*, session: Session, page_id: str | None) -> tuple[Path, ...]:
+    """``linked_image_files`` for the head of work item note ``page_id``,
+    read in the caller's transaction for the store ``session`` is bound to,
+    or none for a work item with no note."""
+    page = session.get(LibraryPageRow, page_id) if page_id is not None else None
+    if page is None:
+        return ()
+    roots = library_roots(session=session, db_uri=str(session.get_bind().url))
+    return linked_image_files(
+        roots=roots, project_id=page.project_id, page_path=_stored_path(page=page),
+        markdown=_markdown(body=_head_body(session=session, page=page)),
+    )
+
+
+def agent_images_folder(*, db_uri: str, project_id: str) -> Path | None:
+    """The real path of ``images/`` in the project's Library folder
+    (``LibraryRoots.project_folder``), where pasted images live, which every
+    agent's launch may read. A missing ``images/`` is made the way a paste
+    makes it (``store_pasted_image``): each folder on the way below the
+    Library folder's base is opened following no link, and a project's own
+    Library folder is never made. None, with a warning, when the folder
+    can't be granted: a link or a file on the way, a project's own Library
+    folder that is away, a folder the sidecar may not make, or a store with
+    no database file. The launch then goes on without the grant."""
+    try:
+        with read_transaction(db_uri=db_uri) as session:
+            folder = library_roots(session=session, db_uri=db_uri).project_folder(project_id=project_id)
+        images = folder.below(PASTED_IMAGES_DIRNAME)
+        with _page_folder(folder=images, create=True):
+            pass
+    except (OSError, ValueError) as error:
+        logger.warning(
+            "Could not give an agent its project's images folder to read",
+            extra={"event": "factory_library_images_not_granted", "error_class": type(error).__name__},
+        )
+        return None
+    return real_images_path(images=images)
 
 
 def _copy_pasted_images(

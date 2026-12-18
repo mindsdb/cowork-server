@@ -16,14 +16,22 @@ from cowork.services.projects import ProjectService
 
 
 def share_with_org(session, project) -> None:
-    """Share ``project`` with everyone in its org, as its owner's save does."""
+    """Share ``project`` with everyone in its org, as editors, as its owner's
+    save does."""
+    share_with_people(session, project, {}, org_allowed=True)
+
+
+def share_with_people(session, project, roles: dict[str, str], *, org_allowed: bool = False) -> None:
+    """Share ``project`` with each person ``roles`` names (by user id), in
+    that role, and with everyone as editors when ``org_allowed``."""
     stage_audience(
         session,
         project,
         owner_user_id=project.created_by,
-        org_allowed=True,
+        org_allowed=org_allowed,
         team_ids=(),
-        user_ids=(),
+        user_ids=tuple(roles),
+        roles={**({"org": "editor"} if org_allowed else {}), **{f"user:{u}": r for u, r in roles.items()}},
     )
     session.commit()
 

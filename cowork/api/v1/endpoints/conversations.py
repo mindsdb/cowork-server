@@ -28,7 +28,12 @@ from cowork.services.conversation_folders import (
     folder_refusal,
 )
 from cowork.services.conversations import ConversationService, FactoryConversationMove, InvalidPaginationParams
-from cowork.services.project_access import visible_project_or_none
+from cowork.services.project_access import (
+    VIEWER_RUN_REFUSAL,
+    ProjectRoleRefused,
+    require_project_editor,
+    visible_project_or_none,
+)
 from cowork.services.task_objects import TaskObjectService
 
 # AuthenticatedInOrgMode, declared explicitly: ScopedSessionDep already fails
@@ -134,6 +139,9 @@ def _create_conversation(scoped: ScopedSession, *, body: ConversationCreateReque
     except ValueError as e:
         # e.g. a project_id that isn't visible in this scope
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        # A viewer of the project: tasks there are its owner's and editors'.
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     return _serialize_conversation(conversation)
 
 
@@ -179,6 +187,8 @@ def _update_conversation(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
 
 @router.post("/{conversation_id}/move", response_model=ConversationListItem)
@@ -210,6 +220,12 @@ def _move_conversation(
         dest = svc.project_by_name(body.project)
     if dest is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Destination project not found")
+    # Before anything is relocated into it: a viewer of the destination
+    # brings no task or file into it (ENG-5283).
+    try:
+        require_project_editor(scoped, dest.id, refusal=VIEWER_RUN_REFUSAL)
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
     try:
         svc.check_project_move(conversation, dest.id)

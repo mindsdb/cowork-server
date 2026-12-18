@@ -1,5 +1,6 @@
-"""An image the user pastes into a Library page's editor: stored under ``images/`` in the page's project
-Library folder, named by the sidecar alone, and refused whole for every other case."""
+"""An image the user pastes into a Library page's editor, or where no page exists yet, such as the Start box or an
+agent's terminal: stored under ``images/`` in the project's Library folder, named by the sidecar alone, and refused
+whole for every other case."""
 
 import errno
 import os
@@ -9,17 +10,24 @@ import stat
 import sys
 import uuid
 from collections import namedtuple
+from pathlib import Path
 
 import pytest
+from sqlmodel import Session, SQLModel, create_engine
 
 from cowork import app_secret
 from cowork.common import paths
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import library, library_files
 from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
+from cowork.models.project import Project
+from cowork.models.project_repository import ProjectRepository
+from cowork.models.setting import Setting
 from tests._launch_handoff import PROOF
+from tests.factory.conftest import _set_folder
 
 PAGES = "/api/v1/factory/library/pages"
+PROJECTS = "/api/v1/factory/library/projects"
 WINDOW = {app_secret.WINDOW_PROOF_HEADER: PROOF}
 POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="links, FIFOs and folder modes on POSIX")
 #: A folder's mode stops every account but root.
@@ -474,3 +482,231 @@ def test_the_link_never_reads_the_working_folder(factory_home, page, monkeypatch
 
     assert stored.link == f"../{stored.path}"
     assert (_images(factory_home=factory_home) / stored.path.removeprefix("images/")).read_bytes() == PNG
+
+
+# --- An image for a project with no page yet ------------------------------------
+
+
+@pytest.fixture
+def project(factory_work_item_project, library_api):
+    """The Cowork project alpha, which no page links yet, with its Library in the store's Library folder."""
+    return factory_work_item_project
+
+
+def _project_images(*, factory_home, project_id):
+    return _library(factory_home=factory_home) / project_id / "images"
+
+
+def _paste_into_project(*, library_api, project_id, data, content_type="image/png", headers=WINDOW):
+    return library_api.post(
+        f"{PROJECTS}/{project_id}/images", files={"file": ("ci-trace.png", data, content_type)}, headers=headers,
+    )
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_project_image_is_stored_under_images_by_a_uuid4_hex_and_answers_its_note_link_and_absolute_path(
+    factory_home, library_api, project,
+):
+    before = _files(factory_home=factory_home)
+
+    response = _paste_into_project(library_api=library_api, project_id=project, data=PNG)
+
+    assert response.status_code == 201, response.text
+    stored = response.json()
+    name = os.path.basename(stored["path"])
+    assert STORED_NAME.fullmatch(name)
+    assert uuid.UUID(hex=name.removesuffix(".png")).version == 4
+    image = _project_images(factory_home=factory_home, project_id=project) / name
+    # The link is the one a work item's note page, at ``note/<day>-<slug>-<page id>.md``, gives the image.
+    assert stored == {
+        "path": f"images/{name}", "link": f"../images/{name}", "size": len(PNG), "media_type": "image/png",
+        "absolute_path": str(image),
+    }
+    assert image.is_absolute()
+    assert image.read_bytes() == PNG
+    assert _files(factory_home=factory_home) - before == {f"{project}/images/{name}"}
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_project_image_lands_in_the_projects_own_library_folder_whose_path_holds_a_space(
+    factory_home, library_api, project, tmp_path,
+):
+    own = tmp_path / "Team notes é"
+    own.mkdir()
+    _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=own)
+
+    response = _paste_into_project(library_api=library_api, project_id=project, data=PNG)
+
+    assert response.status_code == 201, response.text
+    stored = response.json()
+    name = os.path.basename(stored["path"])
+    assert stored["path"] == f"images/{name}"
+    assert stored["absolute_path"] == str(own / "images" / name)
+    assert (own / "images" / name).read_bytes() == PNG
+    assert stored["link"] == f"../{stored['path']}"
+    assert not _project_images(factory_home=factory_home, project_id=project).exists()
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_project_image_under_a_home_relative_library_folder_answers_the_expanded_path(
+    factory_home, library_api, project, monkeypatch, tmp_path,
+):
+    user_home = tmp_path / "user"
+    user_home.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("USERPROFILE", str(user_home))
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", "~/Factory Library")
+    get_app_settings.cache_clear()
+
+    response = _paste_into_project(library_api=library_api, project_id=project, data=PNG)
+
+    assert response.status_code == 201, response.text
+    stored = response.json()
+    image = user_home / "Factory Library" / project / stored["path"]
+    assert stored["absolute_path"] == str(image)
+    assert image.read_bytes() == PNG
+    assert not (factory_home.home / "library").exists()
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_project_image_under_a_linked_folder_answers_the_real_path_the_launch_grants(
+    factory_home, library_api, project, monkeypatch, tmp_path,
+):
+    # A Claude Code tab's Read rule names the folder the launch grants (``agent_images_folder``), by its real path,
+    # so the path an agent gets must take the same form, or the rule never matches it.
+    real = tmp_path / "real home"
+    real.mkdir()
+    linked = tmp_path / "linked home"
+    linked.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv("COWORK_LIBRARY_DIR", str(linked / "library"))
+    get_app_settings.cache_clear()
+
+    response = _paste_into_project(library_api=library_api, project_id=project, data=PNG)
+
+    assert response.status_code == 201, response.text
+    stored = response.json()
+    granted = library.agent_images_folder(db_uri=factory_home.db_uri, project_id=project)
+    assert granted == Path(os.path.realpath(real)) / "library" / project / "images"
+    name = os.path.basename(stored["path"])
+    assert stored["path"] == f"images/{name}"
+    assert stored["absolute_path"] == str(granted / name)
+    assert (granted / name).read_bytes() == PNG
+
+
+#: Each refusal a project image answers, with its status and details, as the page route answers it.
+PROJECT_IMAGE_REFUSALS = {
+    "too_large": (413, {"error": "too_large", "max_bytes": 10 * 1024 * 1024}),
+    "unsupported_image": (415, {"error": "unsupported_image"}),
+    "images_folder_link": (409, {"error": "images_folder_link"}),
+    "images_folder_not_a_folder": (409, {"error": "images_folder_not_a_folder"}),
+    "images_folder_read_only": (409, {"error": "images_folder_read_only"}),
+    "images_folder_missing": (409, {"error": "images_folder_missing"}),
+    "disk_full": (507, {"error": "disk_full"}),
+}
+
+
+def test_every_pasted_image_refusal_is_posted_to_the_project_route():
+    from cowork.factory.library_routes import _PASTED_IMAGE_REFUSALS
+
+    assert {code: status for code, (status, _) in PROJECT_IMAGE_REFUSALS.items()} == _PASTED_IMAGE_REFUSALS
+
+
+@pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param(code, id=code, marks=POSIX_ONLY if code == "images_folder_link" else ())
+        for code in PROJECT_IMAGE_REFUSALS
+    ],
+)
+def test_a_project_image_the_page_route_would_refuse_is_refused_alike_and_writes_nothing(
+    factory_home, library_api, project, tmp_path, monkeypatch, code,
+):
+    images = _project_images(factory_home=factory_home, project_id=project)
+    data, content_type = PNG, "image/png"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if code == "too_large":
+        data = PNG + bytes(LIBRARY_MAX_FILE_BYTES + 1 - len(PNG))
+    elif code == "unsupported_image":
+        data, content_type = SVG, "image/svg+xml"
+    elif code == "images_folder_link":
+        images.parent.mkdir(parents=True)
+        images.symlink_to(outside, target_is_directory=True)
+    elif code == "images_folder_not_a_folder":
+        images.parent.mkdir(parents=True)
+        images.write_bytes(b"not a folder")
+    elif code == "images_folder_read_only":
+        def refuse(*_, **__):
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+
+        monkeypatch.setattr(library_files, "dir_open", refuse)
+    elif code == "images_folder_missing":
+        # A project's own Library folder on a drive that is away, which Cowork never makes.
+        _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=tmp_path / "Team notes (away)")
+    else:
+        monkeypatch.setattr(library.shutil, "disk_usage", lambda _: DiskUsage(total=1, used=1, free=0))
+    before = _files(factory_home=factory_home)
+
+    response = _paste_into_project(library_api=library_api, project_id=project, data=data, content_type=content_type)
+
+    status, detail = PROJECT_IMAGE_REFUSALS[code]
+    assert (response.status_code, response.json()) == (status, {"detail": detail})
+    assert _files(factory_home=factory_home) == before
+    assert list(outside.iterdir()) == []
+    assert not (tmp_path / "Team notes (away)").exists()
+    if code == "images_folder_not_a_folder":
+        assert images.read_bytes() == b"not a folder"
+    elif code == "images_folder_read_only":
+        # The walk made ``images/`` before the file's create was refused.
+        assert list(images.iterdir()) == []
+    elif code != "images_folder_link":
+        assert not images.exists()
+
+
+def _project_in_another_store(*, folder):
+    """The id of a project that only another account's store holds. The desktop opens one store per signed-in
+    account, so a project of another account's is never in the store this sidecar serves."""
+    folder.mkdir()
+    engine = create_engine(f"sqlite:///{folder / 'cowork.db'}")
+    try:
+        SQLModel.metadata.create_all(engine, tables=[Project.__table__, ProjectRepository.__table__, Setting.__table__])
+        with Session(engine) as session:
+            other = Project(name="beta", path=str(folder / "projects" / "beta"))
+            session.add(other)
+            session.commit()
+            return str(other.id)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.usefixtures("handoff_held", "project")
+def test_an_image_for_a_project_that_is_not_the_owners_is_404_and_writes_nothing(
+    factory_home, library_api, write_report, tmp_path,
+):
+    # A page's project id that names no Cowork project, as the page fixtures write.
+    write_report()
+    before = _files(factory_home=factory_home)
+    others = _project_in_another_store(folder=tmp_path / "other-account")
+
+    # httpx leaves an encoded ``..`` as it is, so the route takes it as the project id.
+    for project_id in (others, str(uuid.uuid4()), "alpha", "%2E%2E"):
+        response = _paste_into_project(library_api=library_api, project_id=project_id, data=PNG)
+        assert (response.status_code, response.json()) == (404, {"detail": "not_found"}), project_id
+
+    assert _files(factory_home=factory_home) == before
+    assert not (_library(factory_home=factory_home) / "alpha" / "images").exists()
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["handoff-held", "no-handoff"])
+def test_a_project_image_without_the_window_proof_is_403_and_writes_nothing(
+    factory_home, library_api, project, request, held,
+):
+    if held:
+        request.getfixturevalue("handoff_held")
+    before = _files(factory_home=factory_home)
+    for headers in ({}, {app_secret.WINDOW_PROOF_HEADER: "incorrect"}):
+        refused = _paste_into_project(library_api=library_api, project_id=project, data=PNG, headers=headers)
+        assert refused.status_code == 403
+        assert refused.json()["detail"] == "window_proof_required"
+    assert _files(factory_home=factory_home) == before

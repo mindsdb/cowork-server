@@ -10,11 +10,12 @@ from cowork.factory.ask_answers import prepare_opening
 from cowork.factory.ask_records import Ask, Harness
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, HOSTED_HARNESSES
 from cowork.factory import launch_frame
-from cowork.factory.contract import DRAFT_PR_TOOL
+from cowork.factory.contract import DRAFT_PR_TOOL, REVIEW_WRITE_TOOLS
 from cowork.factory.handoffs import flow_agents
 from cowork.factory.launch_frame import (
     AFTER_DRAFT_PR_SIGN_OFF_TEXT,
     AGENT_FRAMES,
+    CLAUDE_CODE_READS_APART,
     FRAME_MAX_CHARS,
     FRAME_TITLE_MAX_CHARS,
     SIGN_OFF_STOP_TEXT,
@@ -49,7 +50,7 @@ HAND_OFF_CARRIES: dict[FlowAgent, str] = {
     "start_work": "the ticket draft only",
     "build": "the test results, the PRs in merge order and the pending work",
     "debug": "the exact reproduction for Review to repeat",
-    "review": "what the fixes and checks found",
+    "review": "what the fixes and checks found, and what stayed pending",
     "pr_review": "which comments posted",
     "answer": "the answer and its Library link",
 }
@@ -188,10 +189,20 @@ def test_stops_come_in_order_with_their_step_ids(flow_agent, kind, expected, har
 @pytest.mark.parametrize("harness", HARNESSES)
 def test_review_thread_writes_need_the_person_even_after_sign_off(harness):
     line = stop_line(agent_frame(item=work_item(kind="feature"), flow_agent="review", harness=harness), "ask_for_reviews")
-    assert "After Sign off, each reply or resolution" in line
-    assert "person's approval through the GitHub tool's own Reaches other people ask" in line
-    assert "Keep it pending if declined or unavailable" in line
-    assert "message to reviewers" in line
+    assert line == f"- Ask for reviews (ask_for_reviews): {launch_frame.ASK_FOR_REVIEWS_TEXT}"
+    for tool in REVIEW_WRITE_TOOLS:
+        assert f"`{tool}`" in line
+    assert "only the person's Allow once writes" in line
+    assert "Copy message" not in line
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_ask_for_reviews_writes_nothing_where_the_tools_are_not_served(harness, monkeypatch):
+    for tool in REVIEW_WRITE_TOOLS:
+        monkeypatch.delitem(TOOLS, tool)
+    line = stop_line(agent_frame(item=work_item(kind="feature"), flow_agent="review", harness=harness), "ask_for_reviews")
+    assert line == f"- Ask for reviews (ask_for_reviews): {launch_frame.ASK_FOR_REVIEWS_UNSERVED_TEXT}"
+    assert not any(tool in line for tool in REVIEW_WRITE_TOOLS)
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -737,3 +748,14 @@ def test_a_writer_offered_a_draft_pr_reads_its_sign_off_first_whatever_starts_it
         "repository and wait for each answer; never push with git or gh unless its refusal says you may. Then "
     )
     assert line.startswith(f"To hand off: {AFTER_DRAFT_PR_SIGN_OFF_TEXT}")
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_only_claude_codes_frame_tells_the_agent_to_run_reads_in_their_own_call(harness):
+    """Claude Code runs a read alone with no ask, but asks for a whole Bash call when a test shares it, so the
+    reads wait on the test's ask. Codex reads in its sandbox, and Anton has no Bash calls to split."""
+    for agent in ("start_work", "build"):
+        frame = agent_frame(item=work_item(kind="feature"), flow_agent=agent, harness=harness)
+        assert (CLAUDE_CODE_READS_APART in frame) == (harness == "claude_code"), (agent, harness)
+    part = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
+    assert (CLAUDE_CODE_READS_APART in part) == (harness == "claude_code")

@@ -47,7 +47,7 @@ from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.hooks import create_hook_app
 from cowork.factory.launches import hosted_skill_runtime
-from cowork.factory.library import write_page
+from cowork.factory.library import store_library_folder, write_page
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRow, FactoryWorkItemRow,
 )
@@ -230,6 +230,8 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "extra_folders": [],
             "claude_trust": {"trusted_resources": [], "declined_resources": [], "trusted_folders": [], "declined_folders": []},
             "library_folders": [],
+            # The project's Library images/, which every launch reads.
+            "read_folders": [os.path.realpath(store_library_folder(db_uri=store.db_uri) / store.project_id / "images")],
             "plugin_skills": answer["plugin_skills"],
             "tab_open": True, "ports": {}, "sideload_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
             "plan_approved": False, "pick_hint": None,
@@ -1367,6 +1369,9 @@ async def test_an_agent_started_with_ask_in_the_inbox_is_relaunched_in_the_defau
         answer = await restored_answer(client=client, agent=agent)
     assert hosted_tab(store=store, session_id=session_id).permission_pick == "default"
     assert answer["permission_pick"] == "default"
+    # The go's Ask in the Inbox comes back too, so the session's settings keep useAutoModeDuringPlan off. Start
+    # work writes no code, so it has no plan approval to carry.
+    assert (answer["ask_first"], answer["plan_approved"]) == (True, False)
 
 
 # --- After a records delete ----------------------------------------------------

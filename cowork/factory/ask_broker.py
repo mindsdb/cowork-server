@@ -34,7 +34,7 @@ from cowork.factory.events import (
     AskSentData, AskWithdrawn, AskWithdrawnData,
     END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, USER_END_REASONS, EventSource, FactoryEvent, HarnessPick,
 )
-from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import session_boundary
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, WAITING_ASK_KINDS, SessionProjection
@@ -124,6 +124,11 @@ class AskHold(ABC):
 
     def check(self, *, answer: WindowAnswer) -> None:
         return None
+
+    def grants_worktree_edits(self, *, answer: WindowAnswer) -> bool:
+        """Whether delivering ``answer`` adds the writer's worktree edit rules, which a relaunch of the agent must
+        carry, so the broker records the approval in the answer's transaction."""
+        return False
 
     def waiting(self) -> bool:
         """Whether the harness still waits for an answer through this hold."""
@@ -375,8 +380,9 @@ def prompt_gone_in_transaction(*, session: Session, row: AskRow, at: datetime, s
 
 def held_by_tool_call(*, row: AskRow | OpenAsk) -> bool:
     """Whether the agent's own Cowork tool call holds the ask and waits for its answer: an ``ask_user``
-    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), or the
-    card of a ticket or an update in Linear (``cowork.factory.linear_writes``)."""
+    question, a draft PR ask that ``pr_create_draft`` opened or took over (``cowork.factory.draft_prs``), the
+    card of a ticket or an update in Linear (``cowork.factory.linear_writes``), or the card of one of Review's GitHub
+    writes (``cowork.factory.review_writes``)."""
     return row.source == "mcp" and row.kind in ("question", "reaches_people")
 
 
@@ -1047,6 +1053,12 @@ class AskBroker:
             self._require_oldest(session=session, row=row)
             answer_linear(db=session, row=row, body=body)
             return _Reservation(ask_from_row(row=row))
+        if row.review_write is not None:
+            from cowork.factory.review_writes import answer_review
+
+            self._require_oldest(session=session, row=row)
+            answer_review(db=session, row=row, body=body)
+            return _Reservation(ask_from_row(row=row))
         validated = validate_answer(row=row, body=body)
         self._require_oldest(session=session, row=row)
         sidecar_settles = _from_page(row=row)
@@ -1075,6 +1087,12 @@ class AskBroker:
             hold_plan_go_in_transaction(
                 session=session, row=row, restart=validated.body.restart, note=validated.body.note,
             )
+        if hold is not None and row.session_id is not None and hold.grants_worktree_edits(answer=validated.body):
+            # The record a relaunch reads (relaunch.claude_plan_approved), as an approved Codex plan's.
+            tab = session.get(FactoryHostedTab, row.session_id)
+            if tab is not None:
+                tab.approved_plan_seq = row.opened_seq
+                session.add(tab)
         row.decision = validated.decision
         row.answered_in = "auto" if by_auto else None
         row.answer_chars = validated.answer_chars

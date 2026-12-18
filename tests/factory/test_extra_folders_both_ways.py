@@ -9,7 +9,8 @@ sentence on the work item note's append, which the head's sidecar serves and the
 
 The fixture predates repository facts, so each base launch first gains their memory line and instruction
 (``_with_repository_facts``), and each Review launch gains its provisional findings line and typed findings hand-off
-(``_with_review_findings``).
+(``_with_review_findings``). The fixture also predates the task model header on the MindsHub provider, so each base
+launch's config gains it after the wire API (``_with_task_model_header``).
 A Project that lists no extra folders then launches every agent as the base did, and its
 configs name no extra folders. A
 Project that lists two adds only the folders: to each config's additional folders and extra folders, to its developer
@@ -28,6 +29,8 @@ from pathlib import Path
 import pytest
 
 from cowork.coding.contracts import PermissionMode
+from cowork.coding.engines.base import TASK_MODEL_HEADER
+from cowork.coding.engines.codex_config import toml_string
 from cowork.factory.contract import FACTORY_PROJECT_EXTRA_FOLDERS_PATH
 from cowork.factory.draft_prs import DRAFT_PR_AGENTS
 from cowork.factory.launch_frame import FINDINGS_FIRST_AGENTS
@@ -41,7 +44,8 @@ from tests.factory.both_ways_extra_folders import (
 )
 from tests.factory.both_ways_frame import (
     with_default_factory_instructions,
-    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_send_back, with_head_sign_off_and_ticket,
+    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_review_writes, with_head_send_back,
+    with_head_sign_off_and_ticket,
 )
 from tests.factory.test_standards_both_ways import with_review_findings
 from tests.factory.test_start_box import START
@@ -50,9 +54,9 @@ api = test_engine_launch.api
 body = test_engine_launch.body
 local_engine = test_engine_launch.local_engine
 
-BASE = ExtraFolderRuns.model_validate_json(with_head_send_back(with_head_names(with_head_plan_hand_off(with_head_sign_off_and_ticket(
+BASE = ExtraFolderRuns.model_validate_json(with_head_review_writes(with_head_send_back(with_head_names(with_head_plan_hand_off(with_head_sign_off_and_ticket(
     (Path(__file__).parent / "fixtures" / "extra_folders_engine_c65d15d95.json").read_text(encoding="utf-8"),
-)))))
+))))))
 
 
 #: The memory proposal instruction as the base launched it, before repository facts joined it.
@@ -109,12 +113,28 @@ def _with_draft_pr_hand_off(launch: EngineLaunch) -> EngineLaunch:
     })
 
 
+#: The MindsHub provider's wire API entry, which the task model header follows in a launch's config.
+WIRE_API_OVERRIDE = 'model_providers.mindshub.wire_api="responses"'
+
+
+def _with_task_model_header(launch: EngineLaunch) -> EngineLaunch:
+    """``launch`` with the header that names the task's model to MindsHub, after the provider's wire API entry, as
+    the head's Codex config writes it."""
+    overrides = list(launch.config_overrides)
+    model, = (entry.removeprefix("model=") for entry in overrides if entry.startswith("model="))
+    header = f"model_providers.mindshub.http_headers={{{toml_string(TASK_MODEL_HEADER)}={model}}}"
+    overrides.insert(overrides.index(WIRE_API_OVERRIDE) + 1, header)
+    return launch.model_copy(update={"config_overrides": overrides})
+
+
 def _base(mode: PermissionMode) -> EngineLaunches:
-    """The base launches with the note's append, repository facts, the draft PR hand-off and Review's findings
-    instructions."""
+    """The base launches with the note's append, repository facts, the draft PR hand-off, Review's findings
+    instructions and the task model header."""
     run, = (run for run in BASE.runs if run.project_mode == mode)
     return run.model_copy(update={"launches": [
-        _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(_with_head_note_append(launch))))
+        _with_task_model_header(
+            _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(_with_head_note_append(launch)))),
+        )
         for launch in run.launches
     ]})
 

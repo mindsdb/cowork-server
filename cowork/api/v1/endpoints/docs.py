@@ -119,9 +119,22 @@ class _CreateBody(BaseModel):
     markdown: str | None = Field(default=None, max_length=2_000_000)
 
 
-def _project_plan(session: ScopedSession, *, project_ref: str):
-    """The plan of one request-selected project's roots, as a database unit."""
+def _project_plan(session: ScopedSession, *, project_ref: str, to_write: bool = False):
+    """The plan of one request-selected project's roots, as a database unit.
+    ``to_write``: a new doc goes into the project, which takes its owner or
+    an editor in MindsHub mode (403 for a viewer, ENG-5283)."""
+    from cowork.services.project_access import (
+        VIEWER_WRITE_REFUSAL,
+        ProjectRoleRefused,
+        require_project_editor,
+    )
+
     project_id = scoped_project_id_for_request(session, project_ref)
+    if to_write:
+        try:
+            require_project_editor(session, project_id, refusal=VIEWER_WRITE_REFUSAL)
+        except ProjectRoleRefused as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     try:
         return plan_project_roots(session, project_id)
     except ValueError as exc:
@@ -133,7 +146,9 @@ def _project_plan(session: ScopedSession, *, project_ref: str):
 async def create_blank_doc(body: _CreateBody, scope: TenantScope = Depends(get_tenant_scope)):
     """A doc the person starts themselves (the agent's own path is create_doc)."""
     await require_product_permission(scope, "artifact.manage")
-    plan = await run_db(partial(_project_plan, project_ref=str(body.projectId)), scope=scope)
+    plan = await run_db(
+        partial(_project_plan, project_ref=str(body.projectId), to_write=True), scope=scope
+    )
     sources = await run_efs(partial(readable_sources, plan), scope=scope)
     # A project in a folder the person chose (external) is as good a home as any: the
     # agent writes its artifacts there too.

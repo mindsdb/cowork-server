@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import errno
+import hashlib
+import os
 import re
 import shutil
+import stat
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 from anton.core.tools.skill_format import normalize_name
 
 from cowork.coding.contracts import utc_now
+from cowork.coding.git_transport import is_local_git_source
 from cowork.coding.guidance_items import GuidanceItemSpec, discover_guidance_items
 from cowork.coding.project_models import CodeProject
 from cowork.coding.project_store import CodeProjectStore
@@ -24,23 +29,155 @@ from cowork.coding.skill_models import (
 )
 from cowork.coding.skill_source_store import SkillSourceStore
 from cowork.coding.workspace import GitRunner, WorkspaceError
+from cowork.common.paths import (
+    O_NOFOLLOW, O_NONBLOCK, PinnedDir, dir_lstat, dir_open, dir_scandir, open_pinned_child, pinned_dir, read_bounded,
+)
+from cowork.factory.watched_files import is_link, valid_parts
 from cowork.models.skill import Skill
-from cowork.services.skills import CodeSkillService
+from cowork.services.skill_adaptation import (
+    ADAPTED_TEAM_ITEM_PREFIX,
+    AdaptedTeamCopy,
+    adapted_team_copy,
+    is_adaptable_team_path,
+    team_copy,
+    team_copy_store,
+)
+from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, CodeSkillService
 
-_MAX_DOCUMENT_BYTES = 512_000
-_MAX_DOCUMENT_FILES = 100
+#: The most bytes a skill file the library shows or edits may hold.
+MAX_DOCUMENT_BYTES = 512_000
+#: The most files a skill's listing names (``readable_files``).
+MAX_DOCUMENT_FILES = 100
 #: A source's clone keeps its refs in git's files format, whatever the user's git sets as the default
 #: (``init.defaultRefFormat`` or this variable, which wins over it), so a Factory launch reads its HEAD from its files
 #: (``cowork.coding.skill_layers``). Git before 2.45 knows no other format and ignores the variable.
 CLONE_ENVIRONMENT = {"GIT_DEFAULT_REF_FORMAT": "files"}
 #: The most characters of a source's diff the library answers, in its status's ``diff`` and an update's patch.
 DIFF_MAX_CHARS = 32_000
+#: An open that finds nothing there: no entry, a path through a file, or a link it refused.
+NOTHING_THERE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+#: A subfolder or file the library's listing passes over: nothing there, or one it may not open. A strict listing
+#: (``readable_files_in``) passes over only ``NOTHING_THERE_ERRNOS``.
+_GONE_ERRNOS = NOTHING_THERE_ERRNOS | {errno.EACCES, errno.EPERM}
 
 
 #: A full Git object id, SHA-1 or SHA-256, as ``rev-parse`` records a source's revisions. ``update_patch`` refuses any
 #: other recorded value before Git sees it: Git, or the runner's own reading of ``diff --output=``, could take one that
 #: starts with ``-`` as an option, even after ``--end-of-options``.
-_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+class ReadableFile(NamedTuple):
+    """One file of a skill folder that the library shows (``readable_files``)."""
+
+    #: Relative to the skill folder, with ``/`` between its parts.
+    path: str
+    size: int
+    #: Hex SHA-256 of the file's bytes as the listing read them.
+    sha256: str
+
+
+def document_text(data: bytes) -> str:
+    """``data`` as the text of a skill file the library shows or edits. Raises ``WorkspaceError`` saying which rule
+    it breaks: more than ``MAX_DOCUMENT_BYTES``, a NUL, or bytes that aren't UTF-8."""
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise WorkspaceError("That skill file is too large to preview")
+    if b"\x00" in data:
+        raise WorkspaceError("That skill file is not text")
+    try:
+        return data.decode("utf-8")
+    except UnicodeError as exc:
+        raise WorkspaceError("That skill file is not UTF-8 text") from exc
+
+
+def readable_files(root: Path) -> list[ReadableFile]:
+    """The files under the folder ``root`` that the library shows (``readable_files_in``)."""
+    with pinned_dir(root) as directory:
+        return readable_files_in(directory)
+
+
+def readable_files_in(directory: PinnedDir, *, strict: bool = False) -> list[ReadableFile]:
+    """The files under the opened folder ``directory`` that the library shows, ``SKILL.md`` first and the rest by
+    path, at most ``MAX_DOCUMENT_FILES``. The walk goes through the opened folder's descriptor and opens each folder
+    and file below it without following a link, so a link, or a folder swapped for one mid-walk, adds nothing. It
+    leaves out links, anything but folders and regular files, any path with a part that starts with ``.``,
+    ``stats.json``, and files ``document_text`` refuses.
+
+    The library's own listing also leaves out a folder or file it may not open or read. A ``strict`` listing, which
+    the folder editor reads, leaves out only what isn't there (``NOTHING_THERE_ERRNOS``) and raises the ``OSError``
+    of any other failed open or read, so a folder Cowork can't read never lists as one missing those files."""
+    files: list[ReadableFile] = []
+    skipped = NOTHING_THERE_ERRNOS if strict else _GONE_ERRNOS
+
+    def visit(folder: PinnedDir, prefix: tuple[str, ...]) -> None:
+        with dir_scandir(folder) as entries:
+            names = sorted(entry.name for entry in entries)
+        for name in names:
+            if len(files) >= MAX_DOCUMENT_FILES:
+                return
+            if name.startswith(".") or name == BUILTIN_RUNTIME_SIDECAR:
+                continue
+            try:
+                info = dir_lstat(folder, name)
+            except FileNotFoundError:
+                continue
+            if is_link(info=info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    child = open_pinned_child(folder, name)
+                except OSError as error:
+                    # Gone, swapped for a link or a file since the lstat, or, outside a strict listing, closed to
+                    # this account.
+                    if error.errno in skipped:
+                        continue
+                    raise
+                try:
+                    visit(child, (*prefix, name))
+                finally:
+                    child.close()
+            elif stat.S_ISREG(info.st_mode) and info.st_size <= MAX_DOCUMENT_BYTES:
+                sample = _read_regular_file(folder, name, skipped=skipped)
+                if sample is None:
+                    continue
+                try:
+                    document_text(sample)
+                except WorkspaceError:
+                    continue
+                files.append(ReadableFile(
+                    path="/".join((*prefix, name)), size=len(sample), sha256=hashlib.sha256(sample).hexdigest(),
+                ))
+
+    visit(directory, ())
+    skill = next((file for file in files if file.path == "SKILL.md"), None)
+    if skill is not None:
+        files.remove(skill)
+        files.insert(0, skill)
+    return files
+
+
+def _read_regular_file(folder: PinnedDir, name: str, *, skipped: frozenset[int]) -> bytes | None:
+    """The bytes of the regular file ``name`` in ``folder``, opened without following a link, up to
+    ``MAX_DOCUMENT_BYTES``; None when it is anything but a regular file, past the cap, or its open or read fails with
+    an errno in ``skipped``, as the listing leaves such a file out. Any other failed open or read raises."""
+    try:
+        fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except OSError as error:
+        if error.errno in skipped:
+            return None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DOCUMENT_BYTES:
+            return None
+        return b"".join(read_bounded(fd, info.st_size))
+    except OSError as error:
+        if error.errno in skipped:
+            return None
+        raise
+    finally:
+        os.close(fd)
+
 
 class SourceUpdatePatch(NamedTuple):
     """A team skill source and the diff of its files from its applied revision to its available one."""
@@ -98,11 +235,22 @@ class SkillLibraryService:
         # Mirrors SkillRuntimeResolver.resolve: a team skill enabled for the
         # selected project is the one the task receives, so a same-named
         # personal or built-in skill is folded under it instead of listed twice.
-        effective = {
-            normalize_name(item.name): item
-            for item in page.items
-            if item.kind == "skill" and item.enabled and normalize_name(item.name)
-        }
+        # The person's copy of that team skill (adapted_team_copy), where the
+        # task loads it instead, takes the team skill's place, with the team
+        # skill folded under it.
+        team_copies = team_copy_store() if selected is not None and selected.skill_sources else None
+        effective: dict[str, SkillLibraryItem] = {}
+        for index, item in enumerate(page.items):
+            if item.kind != "skill" or not item.enabled or not normalize_name(item.name):
+                continue
+            copy = None if item.source_id is None or selected is None else adapted_team_copy(
+                store=team_copies, source_id=item.source_id, name=item.name, project_name=selected.name,
+            )
+            if copy is not None:
+                item = self._adapted_item(copy, selected_keys)
+                item.supersedes.append(page.items[index])
+                page.items[index] = item
+            effective[normalize_name(item.name)] = item
         for skill in code_skills.list_skills():
             item = self._personal_item(skill, builtin_names, selected_keys)
             superseding = effective.get(normalize_name(skill.name))
@@ -126,12 +274,15 @@ class SkillLibraryService:
                 raise WorkspaceError("This team item has no source")
             _, cache = self.cache_for(item.source_id)
             source_file = self._contained_file(cache, item.path)
+        elif item_id.startswith(ADAPTED_TEAM_ITEM_PREFIX):
+            copy = self._team_copy(item_id)
+            source_file = self._contained_file(copy.folder.parent, f"{copy.folder.name}/SKILL.md")
         else:
             source_file = self._contained_file(code_skills.root, f"{item.path}/SKILL.md")
 
         if item.kind == "skill":
             root = source_file.parent
-            files = self._readable_files(root)
+            files = [file.path for file in readable_files(root)]
             default_path = "SKILL.md"
         else:
             root = source_file.parent
@@ -324,7 +475,7 @@ class SkillLibraryService:
         if source.applied_revision == source.available_revision:
             return SourceUpdatePatch(source=source, patch="", truncated=False)
         for revision in (source.applied_revision, source.available_revision):
-            if not _OBJECT_ID.fullmatch(revision):
+            if not OBJECT_ID.fullmatch(revision):
                 raise WorkspaceError(f"Skill source {source.id} records a revision that isn't a Git object id")
         # The revisions come from the catalogue file, so ``--end-of-options`` keeps one that starts with ``-`` from
         # reading as an option such as ``--output``.
@@ -336,6 +487,8 @@ class SkillLibraryService:
 
     def _item(self, code_skills: CodeSkillService, item_id: str) -> SkillLibraryItem:
         """Resolve one catalogue id without walking every source."""
+        if item_id.startswith(ADAPTED_TEAM_ITEM_PREFIX):
+            return self._adapted_item(self._team_copy(item_id), set())
         prefix, _, path = item_id.partition(":")
         if prefix == "personal":
             code_skills.ensure_builtin_skills()
@@ -375,7 +528,35 @@ class SkillLibraryService:
             enabled_project_ids=sorted(
                 project_id for project_id, paths in enabled_projects.items() if spec.path in paths
             ),
+            actionable=SkillLibraryService._actionable(source, spec),
         )
+
+    @staticmethod
+    def _actionable(source: TeamSkillSource, spec: GuidanceItemSpec) -> bool:
+        """Whether the Skills page can act on a team skill. Edit opens a folder source's skill wherever the no-follow
+        walk (named_folder) takes every folder name on its path. Adapt takes a Git URL source's skill only where
+        is_adaptable_team_path does, so a skill at the repository's top level isn't actionable there."""
+        if is_local_git_source(source.repository):
+            return valid_parts(parts=PurePosixPath(spec.path).parts)
+        return is_adaptable_team_path(spec.path)
+
+    @staticmethod
+    def _team_copy(item_id: str) -> AdaptedTeamCopy:
+        """The person's copy of a team's skill that an ``adapted:`` item id names, from Cowork's Skills
+        (team_copy_store); KeyError where there is no such copy or no single user's store."""
+        store = team_copy_store()
+        copy = None if store is None else team_copy(store=store, name=item_id.removeprefix(ADAPTED_TEAM_ITEM_PREFIX))
+        if copy is None:
+            raise KeyError("Skill library item not found")
+        return copy
+
+    @classmethod
+    def _adapted_item(cls, copy: AdaptedTeamCopy, selected_keys: set[str]) -> SkillLibraryItem:
+        """The person's copy of a team's skill, as Code mode lists it and a Code task records it: one of theirs,
+        under its own ``adapted:`` id."""
+        item = cls._personal_item(copy.skill, set(), selected_keys)
+        item.id = copy.item_id
+        return item
 
     @staticmethod
     def _personal_item(skill: Skill, builtin_names: set[str], selected_keys: set[str]) -> SkillLibraryItem:
@@ -416,6 +597,7 @@ class SkillLibraryService:
             id=source.id,
             name=source.name,
             repository=source.repository,
+            kind="folder" if is_local_git_source(source.repository) else "git",
             branch=source.branch,
             current_revision=source.applied_revision,
             available_revision=source.available_revision,
@@ -506,48 +688,13 @@ class SkillLibraryService:
             raise WorkspaceError("The requested skill file is unavailable")
         return path
 
-    @classmethod
-    def _readable_files(cls, root: Path) -> list[str]:
-        boundary = root.resolve()
-        files: list[str] = []
-        for path in sorted(root.rglob("*")):
-            if len(files) >= _MAX_DOCUMENT_FILES:
-                break
-            if path.is_symlink() or not path.is_file():
-                continue
-            relative = path.relative_to(root)
-            if any(part.startswith(".") for part in relative.parts) or relative.name == "stats.json":
-                continue
-            resolved = path.resolve()
-            if not resolved.is_relative_to(boundary) or path.stat().st_size > _MAX_DOCUMENT_BYTES:
-                continue
-            try:
-                sample = path.read_bytes()
-                if b"\x00" in sample:
-                    continue
-                sample.decode("utf-8")
-            except (OSError, UnicodeError):
-                continue
-            files.append(relative.as_posix())
-        if "SKILL.md" in files:
-            files.remove("SKILL.md")
-            files.insert(0, "SKILL.md")
-        return files
-
     @staticmethod
     def _read_document(path: Path) -> str:
         try:
             data = path.read_bytes()
         except OSError as exc:
             raise WorkspaceError("The requested skill file could not be read") from exc
-        if len(data) > _MAX_DOCUMENT_BYTES:
-            raise WorkspaceError("That skill file is too large to preview")
-        if b"\x00" in data:
-            raise WorkspaceError("That skill file is not text")
-        try:
-            return data.decode("utf-8")
-        except UnicodeError as exc:
-            raise WorkspaceError("That skill file is not UTF-8 text") from exc
+        return document_text(data)
 
     def _cache(self, source_id: str) -> Path:
         return self.caches / source_id

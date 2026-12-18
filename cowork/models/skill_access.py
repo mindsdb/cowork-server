@@ -9,6 +9,14 @@ people in the org). ``always_on`` is skills' own. One row per skill per org,
 keyed by the skill's slug, which is its only stable identity: a rename moves
 the row and a delete removes it.
 
+Each principal of the audience has a role (cowork.services.sharing_contract
+.ShareRole): ``viewer`` uses the skill, ``editor`` also changes it.
+``org_role`` is everyone's (changing a skill shared with everyone still
+takes ``skills.write_org``), ``team_roles`` and ``user_roles`` each team's
+and person's by id. A principal with no role reads as ``viewer``; the
+migration that added them kept what each could do: people ``viewer``, teams
+``editor``, everyone ``viewer``.
+
 The org and owner are UUID columns; the audience lists are JSON lists of
 lowercase UUID strings, as MindsHub stores an artifact rule's. A skill from
 before sharing gets its row once
@@ -24,6 +32,9 @@ import sqlalchemy as sa
 from sqlmodel import Field
 
 from cowork.models.base import BaseSQLModel
+from cowork.services.sharing_contract import DEFAULT_SHARE_ROLE, SharedKind
+
+_DEFAULT_ORG_ROLE = DEFAULT_SHARE_ROLE[SharedKind.SKILL].value
 
 
 class SkillAccess(BaseSQLModel, table=True):
@@ -47,6 +58,22 @@ class SkillAccess(BaseSQLModel, table=True):
         default_factory=list,
         sa_column=sa.Column(sa.JSON, nullable=False, server_default="[]"),
         description="User ids of people in the organization",
+    )
+    org_role: str = Field(
+        default=_DEFAULT_ORG_ROLE,
+        max_length=16,
+        sa_column_kwargs={"server_default": _DEFAULT_ORG_ROLE},
+        description="Everyone's role, when shared with everyone",
+    )
+    team_roles: dict[str, str] = Field(
+        default_factory=dict,
+        sa_column=sa.Column(sa.JSON, nullable=False, server_default="{}"),
+        description="Each team's role, by team id",
+    )
+    user_roles: dict[str, str] = Field(
+        default_factory=dict,
+        sa_column=sa.Column(sa.JSON, nullable=False, server_default="{}"),
+        description="Each person's role, by user id",
     )
     always_on: bool = Field(
         default=False,

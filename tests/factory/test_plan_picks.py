@@ -20,6 +20,7 @@ from cowork.capability_tokens import CapabilityRecord
 from cowork.db import session as db_session
 from cowork.factory import auto_mode, snapshot
 from cowork.factory import events as ev
+from cowork.factory.worktree_edit_rules import NO_EDIT_RULES
 from cowork.factory.ask_answers import PlanAnswer
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, tab_only_in_transaction
 from cowork.factory.ask_records import AutoAnswer, HookMatch, OpenAsk, PlanPicks, PlanRestart
@@ -141,7 +142,7 @@ DECIDED: list[tuple[str, dict[str, Any], GoMode, dict[str, Any]]] = [
 @pytest.mark.parametrize(("body", "go_mode", "decided"), [(body, mode, decided) for _, body, mode, decided in DECIDED],
                          ids=[case for case, _, _, _ in DECIDED])
 def test_the_hook_answers_each_plan_answer(body, go_mode, decided):
-    assert _decision(plan_decision(tool_input=PLAN, answer=PlanAnswer.model_validate(body), go_mode=go_mode)) == decided
+    assert _decision(plan_decision(tool_input=PLAN, answer=PlanAnswer.model_validate(body), go_mode=go_mode, edit_rules=NO_EDIT_RULES)) == decided
 
 
 # A writer through the real routes.

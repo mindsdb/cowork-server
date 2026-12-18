@@ -43,16 +43,20 @@ from cowork.factory.claude_transcript import (
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS
 from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr, hook_refusal
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
+from cowork.factory.go_records import go_asked_first, launch_go
 from cowork.factory.hook_inputs import (
     ClaudeHook, Elicitation, Interrupt, Notification, PermissionRequest, PostToolUse, PostToolUseFailure,
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit, tool_key,
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
-from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait, shows_linear_prompt
+from cowork.factory.linear_permission_hooks import (
+    LINEAR_HOOK_TOOLS, WRITE_HOOK_TOOLS, WriteHookWait, shows_write_prompt, write_hook_wait,
+)
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.plan_picks import plan_go_held
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent
+from cowork.factory.worktree_edit_rules import NO_EDIT_RULES, WorktreeEditRules, worktree_edit_rules, writer_worktrees
 
 if TYPE_CHECKING:
     from sqlmodel.sql.expression import SelectOfScalar
@@ -126,7 +130,7 @@ class PermissionChanges:
     enriched: bool = False
     #: An open ask changed where it is answered, as when the prompt an Inbox allow left showing is gone.
     state_changed: bool = False
-    wait: HookWait | LinearHookWait | None = None
+    wait: HookWait | WriteHookWait | None = None
     #: The hook's answer when it needs no ask.
     settled: SettledHook | None = None
 
@@ -220,7 +224,7 @@ class SettledHook:
 
 
 #: What the hook's HTTP call waits on for the JSON it prints.
-HookReply = HookWait | LinearHookWait | SettledHook
+HookReply = HookWait | WriteHookWait | SettledHook
 
 
 class PermissionWait(HookWait):
@@ -269,19 +273,24 @@ class QuestionWait(HookWait):
 
 
 class PlanWait(HookWait):
-    """An ExitPlanMode dialog: Approve plan ends plan mode in ``go_mode``, and Keep planning denies with the
-    person's input."""
+    """An ExitPlanMode dialog: Approve plan ends plan mode in ``go_mode`` and, from the user, adds ``edit_rules``.
+    Keep planning denies with the person's input."""
 
     def __init__(self, broker: AskBroker, ask_id: str, tool_input: dict[str, JsonValue], go_mode: GoMode,
-                 observer: ClaudePermissions, key: tuple[int, str]):
+                 edit_rules: WorktreeEditRules, observer: ClaudePermissions, key: tuple[int, str]):
         super().__init__(broker, ask_id, observer, key)
         self.tool_input = tool_input
         self.go_mode = go_mode
+        self.edit_rules = edit_rules
+
+    def grants_worktree_edits(self, *, answer: WindowAnswer) -> bool:
+        return (isinstance(answer, PlanAnswer) and answer.decision == "plan_accepted" and not answer.by_auto
+                and bool(self.edit_rules.allow))
 
     def _decide(self, answer: WindowAnswer) -> HookAnswer:
         if not isinstance(answer, PlanAnswer):
             raise HoldLost
-        return plan_decision(tool_input=self.tool_input, answer=answer, go_mode=self.go_mode)
+        return plan_decision(tool_input=self.tool_input, answer=answer, go_mode=self.go_mode, edit_rules=self.edit_rules)
 
 
 def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
@@ -297,6 +306,16 @@ def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
     # The flag the go passed, or with none the user's own setting, as the agent's first hook reported it.
     started = (tab.permission_pick or tab.start_permission_mode) if tab is not None else None
     return "acceptEdits" if started == "acceptEdits" else "default"
+
+
+def approval_edit_rules(*, db: Session, session_id: str, flow_agent: FlowAgent) -> WorktreeEditRules:
+    """The rules the user's approval of this agent's plan adds: a Claude Code writer's worktree rules when its go
+    picked Ask in the Inbox, and none for any other agent, which keeps asking for each edit as before."""
+    tab = db.get(FactoryHostedTab, session_id)
+    if (flow_agent not in WRITERS or tab is None or tab.harness != "claude_code"
+            or not go_asked_first(go=launch_go(session=db, session_id=session_id))):
+        return NO_EDIT_RULES
+    return worktree_edit_rules(folders=writer_worktrees(tab=tab))
 
 
 def id_digest(value: str | None) -> str | None:
@@ -920,7 +939,7 @@ def _observe_hook(
             kind = "plan_review"
             plan = plan_text(payload.tool_input)
             actionable = dialog_answers and plan is not None
-        elif tool in LINEAR_HOOK_TOOLS:
+        elif tool in WRITE_HOOK_TOOLS:
             if not dialog_answers:
                 # Older or unbound hooks defer to the tab. A native allow only lets the call reach its tool.
                 return
@@ -929,11 +948,12 @@ def _observe_hook(
                 changes=changes,
             )
             if placeholder is not None:
-                finish_in_transaction(session=db, row=placeholder, state="withdrawn", source="sidecar",
-                                      reason="The Linear approval shows this request")
+                reason = ("The Linear approval shows this request" if tool in LINEAR_HOOK_TOOLS else
+                          "The GitHub approval shows this request")
+                finish_in_transaction(session=db, row=placeholder, state="withdrawn", source="sidecar", reason=reason)
                 changes.closed.append(placeholder.ask_id)
-            changes.wait = LinearHookWait(scope=scope, session_id=session_id, tool_name=LINEAR_HOOK_TOOLS[tool],
-                                          arguments=payload.tool_input, request_id=str(uuid4()))
+            changes.wait = write_hook_wait(tool=tool, scope=scope, session_id=session_id, arguments=payload.tool_input,
+                                           request_id=str(uuid4()))
             return
         elif tool == DRAFT_PR_HOOK_TOOL:
             # The draft PR ask in place of a permission card. The call reuses it, and the tool runs its own checks.
@@ -974,7 +994,7 @@ def _observe_hook(
         matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
         if not matching and origin == "permission_prompt" and payload.agent_id is None:
             # Claude can send a reminder while its Linear hook waits. The Linear card is already the prompt.
-            if shows_linear_prompt(db=db, db_uri=scope.db_uri, session_id=session_id):
+            if shows_write_prompt(db=db, db_uri=scope.db_uri, session_id=session_id):
                 return
             # Claude Code reminds the user of an in-process teammate's dialog
             # about 6 s after it opens, with no agent ID and the lead's prompt
@@ -1029,7 +1049,11 @@ def _observe_hook(
             hold = QuestionWait(broker, ask.ask_id, payload.tool_input, observer, key)
         elif kind == "plan_review":
             mode = go_mode(db=db, session_id=session_id, flow_agent=scope.flow_agent)
-            hold = PlanWait(broker, ask.ask_id, payload.tool_input, mode, observer, key)
+            # A subagent's plan grants nothing: the rules would reach the whole session.
+            rules = NO_EDIT_RULES if payload.agent_id is not None else approval_edit_rules(
+                db=db, session_id=session_id, flow_agent=scope.flow_agent,
+            )
+            hold = PlanWait(broker, ask.ask_id, payload.tool_input, mode, rules, observer, key)
     mark = HookMatch(
         launch=scope.launch_seq, conversation=id_digest(payload.session_id), prompt=id_digest(payload.prompt_id),
         form=id_digest(getattr(payload, "elicitation_id", None)),

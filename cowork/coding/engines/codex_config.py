@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from cowork.coding.contracts import PermissionMode, TerminalShellPreference, effective_permission_mode
-from cowork.coding.engines.base import EngineInputReference, EngineSessionConfig
+from cowork.coding.engines.base import TASK_MODEL_HEADER, EngineInputReference, EngineSessionConfig
 from cowork.coding.private_state import deny_other_children, private_filesystem, private_roots
 from cowork.coding.shells import resolve_shell, shell_environment
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER
@@ -373,6 +373,13 @@ def task_private_rules(
         if within(path=folder, roots=roots) and not within(path=folder, roots=protected)
     }
     granted.update(library_grants)
+    # A Factory agent's project Library images/ (``library.agent_images_folder``), whatever Shared context says.
+    # ``:root`` reads the disk, so a grant opens only one inside Cowork's private storage, as the store's Library
+    # folder is, and never one a protected store holds. It is no workspace: nothing here makes it writable.
+    granted.update(
+        folder for folder in (Path(path).resolve() for path in config.read_folders)
+        if within(path=folder, roots=roots) and not within(path=folder, roots=protected)
+    )
     allowed_workspaces = managed | factory_reads | library_grants
     for path in (workspace, *map(Path, config.additional_dirs)):
         selected = path.resolve()
@@ -511,6 +518,7 @@ def prepare_launch(
         f"model_providers.mindshub.base_url={toml_string(endpoint)}",
         f"model_providers.mindshub.env_key={toml_string(INFERENCE_KEY_ENV)}",
         'model_providers.mindshub.wire_api="responses"',
+        f"model_providers.mindshub.http_headers={{{toml_string(TASK_MODEL_HEADER)}={toml_string(config.model)}}}",
         f"model_providers.mindshub.request_max_retries={REQUEST_MAX_RETRIES}",
         f"model_providers.mindshub.stream_max_retries={STREAM_MAX_RETRIES}",
         f"approval_policy={toml_string(resolved_approval)}",

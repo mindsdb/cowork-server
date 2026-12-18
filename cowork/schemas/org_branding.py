@@ -13,6 +13,14 @@ src/renderer/lib/customTheme.ts (CustomTheme: the accent and backgrounds are
 #rrggbb hex, ``font`` is 'standard' | 'mono', ``radius`` is clamped to 0..16
 px) and src/renderer/lib/skins.ts (STOCK_SKINS: normal, 8bit, custom). Keep
 these in step with the app and with auth.
+
+The Advanced fields (ENG-5738) name styles of anton's catalog
+(``anton.core.artifacts.styles.catalog``): ``house_style``, the style the
+org's pages start from, and ``allowed_styles``, the only styles its pages
+may use (empty: all). auth and this model check their shape only; the
+service checks them against the catalog, when the installed anton has it,
+and the house style against the allowed styles as they will be saved
+(cowork.services.org_branding.check_style_changes).
 """
 
 from __future__ import annotations
@@ -33,7 +41,25 @@ SIDEBAR_TITLE_MAX_CHARS = 40
 GUIDELINES_MAX_CHARS = 8000
 SIDEBAR_CUSTOM_NEEDS_TITLE = "A custom sidebar title needs sidebar_title: 1 to 40 characters."
 
+STYLE_SLUG_MAX_CHARS = 64
+# Not the catalog's size: the catalog may grow, and auth and the app share this cap.
+ALLOWED_STYLES_MAX = 256
+
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+_STYLE_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def is_style_slug(value: object) -> bool:
+    """Whether ``value`` has a style slug's shape: lowercase letters, digits
+    and dashes, at most STYLE_SLUG_MAX_CHARS. Whether the catalog has it is
+    the service's check (cowork.services.org_branding.check_style_changes)."""
+    return isinstance(value, str) and len(value) <= STYLE_SLUG_MAX_CHARS and bool(_STYLE_SLUG.fullmatch(value))
+
+
+def _style_slug(value: object) -> str:
+    if isinstance(value, str) and is_style_slug(value):
+        return value
+    raise ValueError("must be a style slug: lowercase letters, digits and dashes")
 
 
 class OrgAppearanceView(CamelResponse):
@@ -57,6 +83,10 @@ class OrgAppearanceView(CamelResponse):
     sidebar_title_mode: str = "company"
     members_can_choose: bool = True
     guidelines: str | None = None
+    # Advanced (ENG-5738): a catalog style slug, and the only styles pages
+    # may use ([]: all).
+    house_style: str | None = None
+    allowed_styles: list[str] = Field(default_factory=list)
 
 
 class OrgBrandingView(CamelResponse):
@@ -96,6 +126,8 @@ APPEARANCE_FIELDS: tuple[str, ...] = (
     "sidebar_title",
     "members_can_choose",
     "guidelines",
+    "house_style",
+    "allowed_styles",
 )
 
 
@@ -126,6 +158,10 @@ class OrgAppearanceUpdate(CamelRequest):
     sidebar_title: str | None = Field(default=None, max_length=SIDEBAR_TITLE_MAX_CHARS)
     members_can_choose: bool | None = Field(default=None, strict=True)
     guidelines: str | None = Field(default=None, max_length=GUIDELINES_MAX_CHARS)
+    # Advanced: null (or blank) clears the house style; [] (or null) allows
+    # every style.
+    house_style: str | None = None
+    allowed_styles: list[str] | None = None
 
     @field_validator("accent", "background", "background_light", "background_dark", mode="before")
     @classmethod
@@ -142,6 +178,26 @@ class OrgAppearanceUpdate(CamelRequest):
     @classmethod
     def _text(cls, value: object) -> object:
         return _blank_to_none(value)
+
+    @field_validator("house_style", mode="before")
+    @classmethod
+    def _house_style(cls, value: object) -> object:
+        value = _blank_to_none(value)
+        return None if value is None else _style_slug(value)
+
+    @field_validator("allowed_styles", mode="before")
+    @classmethod
+    def _allowed_styles(cls, value: object) -> object:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("must be a list of style slugs")
+        if len(value) > ALLOWED_STYLES_MAX:
+            raise ValueError(f"at most {ALLOWED_STYLES_MAX} styles")
+        slugs = [_style_slug(item) for item in value]
+        if len(set(slugs)) != len(slugs):
+            raise ValueError("lists a style twice")
+        return slugs
 
     @model_validator(mode="after")
     def _custom_needs_a_title(self) -> OrgAppearanceUpdate:

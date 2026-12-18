@@ -625,9 +625,13 @@ def test_review_reads_threads_at_fix_plan_and_leaves_public_actions_to_the_perso
     review = prose("review-own-pr")
     in_order(review, "2. fix plan.", "github_pr_status", "unresolved_threads", "fix, reply, resolve, or leave",
              "fold each fix", "exact draft reply", "approval before editing",
-             "sign-off", "after sign off", "already resolved", "already posted", "target and exact reply",
-             "reaches other people ask", "prompts for this exact action", "person's approval", "auto sign-off leaves the draft pending",
-             "unanswered ask", "missing tool", "keep the draft", "copy message")
+             "sign-off", "after sign off", "github_pr_status", "unresolved_threads", "already resolved",
+             "already posted", "one call per write", "pr_thread_reply", "exact reply text", "pr_thread_resolve",
+             "pr_request_reviewers", "codeowners", "two calls", "only the person's allow once writes",
+             "auto leaves the write pending", "never run gh", "on deny, no answer, or a refusal", "leave the thread open",
+             "may_have_posted", "read the thread again", "aren't served, write nothing on github",
+             "what stayed pending", "hand-off")
+    assert "copy message" not in review
 
 
 def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_the_existing_pr():
@@ -635,7 +639,8 @@ def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_th
     in_order(body, "preceding agent's worktree", "debug's for a debug work item", "build's otherwise", "verify on a debug", "reproduction", "fix plan", "approval before editing",
              "push fixes", "pr_create_draft", "allow once", "existing pr", "only for a repository that has none",
              "tool is missing", "no git push or gh", "fixes were not pushed",
-             "send back", "redo by debug on a debug work item", "by build on other kinds", "ask for reviews", "copy message")
+             "send back", "redo by debug on a debug work item", "by build on other kinds", "ask for reviews",
+             "pr_request_reviewers")
 
 
 @pytest.mark.parametrize("name", ("kickoff-ticket", "review-own-pr", "find-and-fix", "anton-git-pr"))

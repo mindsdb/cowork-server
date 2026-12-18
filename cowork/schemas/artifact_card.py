@@ -59,7 +59,9 @@ class ArtifactCard(BaseModel):
     origin_conversation_id: str
     published_url: str = ""
     modified: bool = False
-    # The access fields, in ArtifactAccessView's order and types.
+    # The access fields, in ArtifactAccessView's order and types, less
+    # ``roles``: a card is read from .published.json, which keeps none (only
+    # GET .../access reads them, from MindsHub's rule).
     access_emails: list[str] | None = Field(default_factory=list)
     org_allowed: bool | None = False
     owner_only: bool | None = False

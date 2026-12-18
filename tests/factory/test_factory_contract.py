@@ -15,6 +15,7 @@ from cowork.factory import ask_records, contract, hook_inputs, schemas, send_rec
 from cowork.factory.events import SessionLaunchingData, SessionTrustPendingData, StopReceiptReason, TraySendChangedData
 from cowork.factory.library_contracts import PAGE_ID_PATTERN
 from cowork.factory.schemas import WorkItemEventsPage
+from cowork.factory.work_item_contracts import WRITERS
 
 
 def test_the_mirrored_values():
@@ -981,6 +982,19 @@ def test_the_launch_answers_carry_every_library_folder_on_this_desktop():
         contract.GoCheckAnswer.model_validate(without)
 
 
+def test_the_launch_answers_carry_the_folders_a_tab_reads_only_when_there_are_some():
+    """Desktop main gives a tab each of ``read_folders`` to read: the project's Library images/. An answer with none,
+    a Codex engine session's or an Anton agent's, leaves the field out, and one that lacks it reads as none."""
+    for model in (contract.GoCheckAnswer, contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
+        field = model.model_fields["read_folders"]
+        assert (field.annotation, field.is_required()) == (list[str], False), model.__name__
+    images = ["/Users/me/.cowork-factory/library/p1/images"]
+    answer = contract.GoCheckAnswer.model_validate(_go_answer(read_folders=images))
+    assert (answer.read_folders, answer.model_dump(mode="json")["read_folders"]) == (images, images)
+    empty = contract.GoCheckAnswer.model_validate(_go_answer())
+    assert (empty.read_folders, "read_folders" in empty.model_dump(mode="json")) == ([], False)
+
+
 def test_the_launch_routes_and_codes():
     """The Claude Code launch's routes and codes, as desktop main sends and reads them."""
     assert contract.GO_CHECK_PATH == "/api/v1/factory/launches/go"
@@ -1028,7 +1042,10 @@ def test_the_launch_routes_and_codes():
     assert contract.SIDELOAD_PATH == "/api/v1/factory/sideload"
     assert get_args(contract.CoworkTools) == ("flags", "local_entry", "none")
     assert contract.DRAFT_PR_TOOL == "pr_create_draft"
-    assert contract.COWORK_WRITE_TOOLS == ("pr_create_draft", "linear_issue_create", "linear_issue_update")
+    assert contract.COWORK_WRITE_TOOLS == (
+        "pr_create_draft", "linear_issue_create", "linear_issue_update",
+        "pr_request_reviewers", "pr_thread_reply", "pr_thread_resolve",
+    )
     assert contract.OTLP_PATH == "/api/v1/factory/otlp"
     assert get_args(contract.TelemetryChoice) == ("cowork", "user_exporter")
     # The 409 reasons of an Inbox answer the agent no longer waits on.
@@ -1085,9 +1102,10 @@ def test_the_launch_bodies():
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
-        "effort", "ultracode", "mode", "permission_mode", "ask_first", "start_line", "memory_md",
-        "auto_memory_directory", "extra_folders", "claude_trust", "library_folders", "plugin_skills", "plugin_skills_next",
-        "sideload_locked", "start_line_without_plugin", "memory_without_plugin", "factory_plugin_enabled",
+        "effort", "ultracode", "mode", "permission_mode", "ask_first", "plan_approved", "start_line", "memory_md",
+        "auto_memory_directory", "extra_folders", "claude_trust", "library_folders", "read_folders", "plugin_skills",
+        "plugin_skills_next", "sideload_locked", "start_line_without_plugin", "memory_without_plugin",
+        "factory_plugin_enabled",
     ]
     assert list(contract.PluginSkill.model_fields) == ["name", "markdown", "files"]
     assert list(contract.PluginSkillFile.model_fields) == ["path", "text", "executable"]
@@ -1234,8 +1252,8 @@ def test_the_relaunch_bodies():
         "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "claude_trust",
-        "library_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports", "sideload_locked",
-        "memory_without_plugin", "factory_plugin_enabled", "start_line",
+        "library_folders", "read_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports",
+        "sideload_locked", "memory_without_plugin", "factory_plugin_enabled", "start_line",
         "trust_step", "ask_first", "plan_approved", "pick_hint",
     ])
     # Only Claude Code has a plan mode a held approval leaves, so only its answer carries the held go. Auto
@@ -1278,12 +1296,20 @@ def test_the_relaunch_bodies():
 @pytest.mark.parametrize("change", [
     *({"harness_session_id": conversation} for conversation in (None, CODEX_CONVERSATION, *REFUSED_CONVERSATIONS)),
     {"effort": "ultra"}, {"resume_effort": "ultra"}, {"resume_effort": "ultrathink"},
-    {"start_line": "Build wi_1"}, {"trust_step": True}, {"ask_first": True}, {"plan_approved": True}, {"pick_hint": "Build wi_1"},
+    {"start_line": "Build wi_1"}, {"trust_step": True}, {"plan_approved": True}, {"pick_hint": "Build wi_1"},
+    {"plan_approved": True, "ask_first": True, "flow_agent": "start_work"},
 ])
 def test_a_claude_code_relaunch_answer_takes_only_what_claude_code_resumes(change):
-    """A recorded v4 session at a Claude Code effort, and no Codex tab field."""
+    """A recorded v4 session at a Claude Code effort, and no Codex tab field. An approved plan needs a writer
+    with Ask in the Inbox."""
     with pytest.raises(ValidationError):
         RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, **change})
+
+
+def test_a_claude_code_relaunch_answer_carries_ask_first_and_a_writers_approved_plan():
+    assert RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "ask_first": True}).plan_approved is False
+    approved = RELAUNCH_ANSWER.validate_python({**CLAUDE_ANSWER, "ask_first": True, "plan_approved": True})
+    assert (approved.ask_first, approved.plan_approved, approved.flow_agent in WRITERS) == (True, True, True)
 
 
 @pytest.mark.parametrize("change", [
@@ -1483,6 +1509,21 @@ def _go_answer(**fields):
         "start_line": "Coordinate.", "memory_md": "", "auto_memory_directory": None, "library_folders": [],
         "plugin_skills": [], "sideload_locked": False, **fields,
     }
+
+
+@pytest.mark.parametrize(("fields", "valid"), [
+    ({"ask_first": True}, True),
+    ({"ask_first": False}, False),
+    ({"ask_first": True, "flow_agent": "review"}, False),
+    ({"ask_first": True, "harness": "codex_tab", "launch_mode": None, "permission_mode": None}, False),
+])
+def test_only_a_claude_code_build_parts_go_with_ask_first_carries_an_approved_plan(fields, valid):
+    body = _go_answer(**{"flow_agent": "build", "work_item_id": "wi_1", "plan_approved": True, **fields})
+    if valid:
+        assert contract.GoCheckAnswer.model_validate(body).plan_approved is True
+    else:
+        with pytest.raises(ValidationError):
+            contract.GoCheckAnswer.model_validate(body)
 
 
 def test_only_the_coordinator_launches_on_no_work_item():
@@ -1798,3 +1839,25 @@ def test_the_claude_trust_wait_fields_the_desktop_mirrors():
         "A folder inside a repository's checkout carries `inside`, and the trust read takes `session_id` to list only "
         "the folders that agent waits on.\n"
     )
+
+
+def test_review_write_cards_carry_the_shape_the_desktop_reads():
+    """Each of Review's GitHub write cards, as cowork's src/shared/factory-contract.ts reads it
+    (readReviewWrite). ReviewWriteCard.test.tsx reads these same three literals, so a field
+    renamed or added on either side fails one of the two tests."""
+    from pydantic import TypeAdapter
+
+    from cowork.factory.review_write_contracts import ReviewWriteAction, ReviewWriteCard
+
+    pr = {"repo": "acme/api", "number": 7, "url": "https://github.com/acme/api/pull/7", "login": "review-bot"}
+    thread = {"thread_id": "T_1", "path": "sync/retry.py", "line": 12,
+              "thread_url": "https://github.com/acme/api/pull/7#discussion_r1"}
+    desktop_literals = [
+        {**pr, **thread, "action": "reply", "body": "Fixed: the retry backs off.\n\nIt stops after three tries."},
+        {**pr, **thread, "action": "resolve"},
+        {**pr, "action": "reviewers", "reviewers": ["dana", "lee"], "team_reviewers": ["sync-owners"]},
+    ]
+    adapter = TypeAdapter(ReviewWriteCard)
+    for literal in desktop_literals:
+        assert adapter.dump_python(adapter.validate_python(literal), mode="json") == literal
+    assert ReviewWriteAction.__args__ == ("reviewers", "reply", "resolve")

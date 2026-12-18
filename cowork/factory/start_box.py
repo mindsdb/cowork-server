@@ -49,7 +49,9 @@ from cowork.factory.go_records import (
 )
 from cowork.factory.kind_of_work import resolve_start_prefill, starting_mode
 from cowork.factory.kind_pick_contract import StartPrefill
-from cowork.factory.library import LibraryError, publish_pending_page, save_note_text_in_transaction
+from cowork.factory.library import (
+    LibraryError, note_image_files, publish_pending_page, save_note_text_in_transaction,
+)
 from cowork.factory.library_contracts import PageId
 from cowork.factory.library_update import check_update_page
 from cowork.factory.mail import write_notice_in_transaction
@@ -335,11 +337,43 @@ def _source(*, url: str) -> SourceLink | None:
     return None
 
 
+def _image_link_alts(line: str) -> list[str] | None:
+    """The alt texts of ``line`` when it holds only Markdown image links, as a pasted or dropped image's link reads
+    (``![alt](path)``), and whitespace; else None. The alt text runs to the first ``]``, which ``(`` must follow, and
+    the path to the next ``)``; neither holds a newline. A scan by index rather than a regular expression, so a long
+    line costs one pass, however its ``![`` repeat."""
+    alts: list[str] = []
+    at, end = 0, len(line)
+    while True:
+        while at < end and line[at].isspace():
+            at += 1
+        if at == end:
+            return alts or None
+        if not line.startswith("![", at):
+            return None
+        close = line.find("]", at + 2)
+        if close < 0 or not line.startswith("(", close + 1):
+            return None
+        path_end = line.find(")", close + 2)
+        if path_end < 0 or "\n" in line[at + 2:close] or "\n" in line[close + 2:path_end]:
+            return None
+        alts.append(line[at + 2:close])
+        at = path_end + 1
+
+
 def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -> WorkItemCreate:
+    """The work item the Start box's ``text`` describes. Its description keeps the whole text. Its title leaves out
+    each line that holds only one provider link and each line that holds only image links. When nothing is left,
+    the title is the one provider item's reference, else the first image's alt text, else "Image"."""
     sources = {}
     kept_lines = []
     removed_link = False
+    image_alts: list[str] = []
     for line in text.splitlines(keepends=True):
+        if (alts := _image_link_alts(line)) is not None:
+            image_alts.extend(alts)
+            removed_link = True
+            continue
         only_link = False
         for match in _URL.finditer(line):
             url = match[0].rstrip(".,;:!?)]}")
@@ -358,6 +392,8 @@ def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -
             title = sentence
         elif len(sources) == 1:
             title = next(iter(sources.values())).ref
+        elif image_alts:
+            title = image_alts[0].strip() or "Image"
     # Fix my PR works in the PR's repository alone, from the PR's own base.
     repositories = [RepositorySelection(resource_id=pr.resource_id, base_branch=pr.base)] if pr else None
     return WorkItemCreate(
@@ -390,8 +426,8 @@ def _open_start(
     own_effort = OwnEffort(effort=request.pick.effort, ultracode=request.pick.ultracode) if (
         own_picks is not None and own_picks.effort) else None
     proposal = first_proposal(
-        item=item, pick=proposal_pick, update_page_id=request.update_page_id, own_picks=own_picks,
-        own_effort=own_effort,
+        item=item, pick=proposal_pick, images=note_image_files(session=session, page_id=item.notes_page_id),
+        update_page_id=request.update_page_id, own_picks=own_picks, own_effort=own_effort,
     )
     row = _open_proposal(
         session=session, ask_id=ask_id, owner=item.owner_user_id, project_id=item.project_id, proposal=proposal,
@@ -500,7 +536,10 @@ def _record_click(
         if pick.harness != proposal.harness:
             # The Start box's line names its first agent's skills for the harness the box showed, and the box never
             # lets the user edit it, so a click on another harness records the line for that harness.
-            start_line = first_proposal(item=item, pick=pick, update_page_id=row.update_page_id).start_line
+            start_line = first_proposal(
+                item=item, pick=pick, images=note_image_files(session=session, page_id=item.notes_page_id),
+                update_page_id=row.update_page_id,
+            ).start_line
         _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item)
     try:
         # A coordinator runs on no work item, so its start has no mode to keep.

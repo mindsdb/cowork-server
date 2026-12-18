@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, Ty
 
 from cowork.coding.contracts import ReasoningEffort
 from cowork.factory.linear_contracts import LinearCard, LinearWriteKind
+from cowork.factory.review_write_contracts import ReviewWriteCard
 from cowork.factory.contract import (
     ASK_ID_MAX_CHARS, ClaudeStartEffort, CodexEffort, EngineWithdrawal, KeptAction, KeptCut, ModelId, SendRecordReason,
     StartHarness, WorkItemChangeOutcome, WorkItemChangeRefusal,
@@ -560,6 +561,9 @@ class AskOpening(BaseModel):
     linear_write: LinearCard | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A draft PR ask's push and PR, on a ``reaches_people`` ask; None on every other ask.
     draft_pr: DraftPr | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Review's GitHub write that a ``reaches_people`` ask shows: a reviewer request, a thread reply or a resolve
+    #: (``cowork.factory.review_writes``); None on every other ask.
+    review_write: ReviewWriteCard | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A ``kept_ask`` card's copy and offer; None on every other ask. ``AskOpenedData`` carries it, so the card's
     #: ``ask.opened`` names ``kept.kept_from``.
     kept: KeptAsk | None = Field(default=None, exclude_if=lambda value: value is None)

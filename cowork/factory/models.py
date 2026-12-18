@@ -391,6 +391,10 @@ class AskRow(FactoryModel, table=True):
     # Private binding and approved text; the event contains only the proposed public card.
     linear_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     draft_pr: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    #: Review's GitHub write that a ``reaches_people`` ask shows (``review_write_contracts.ReviewWriteCard``), and its
+    #: private binding (``ReviewBinding``), which no event carries. NULL on every other ask.
+    review_write: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
+    review_binding: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     #: A ``kept_ask`` card's ``ask_records.KeptAsk``; NULL on every other ask.
     kept: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(sa.JSON(none_as_null=True)))
     #: The id of the ask a ``kept_ask`` card copies, the same value as ``kept["kept_from"]``; NULL on every other ask.

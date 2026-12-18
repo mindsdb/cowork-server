@@ -120,8 +120,13 @@ class SkillSharingRequest(CamelRequest):
     (everyone at the org), ``allowed_team_ids``, ``allowed_user_ids`` (user
     ids of people in the org) and ``always_on`` (put a skill shared with
     everyone or a team in every turn's prompt of the org or the team instead
-    of recalling it on demand). Each is accepted in camelCase too; a field
-    left out keeps what the skill has. In single-tenant mode, where a person
+    of recalling it on demand), and ``roles``: each principal's role by
+    principal key (``org``, ``team:<id>``, ``user:<id>``), ``viewer`` or
+    ``editor``, ``viewer`` for one it leaves out; None keeps each one's role
+    and gives anyone the save adds ``viewer``
+    (cowork.services.sharing_contract.checked_roles). Each is accepted in
+    camelCase too; a field left out keeps what the skill has. In
+    single-tenant mode, where a person
     shares their own skills one at a time, ``shared`` shares one with
     everyone, read-only, or stops sharing it.
     """
@@ -131,12 +136,14 @@ class SkillSharingRequest(CamelRequest):
     allowed_team_ids: list[str] | None = None
     allowed_user_ids: list[str] | None = None
     always_on: bool | None = None
+    roles: dict[str, str] | None = None
 
 
 class SkillAccessView(CamelResponse):
     """Who a skill is shared with in MindsHub mode (its skill_access row).
-    All empty elsewhere. ``allowed_user_ids`` is listed only to whoever may
-    change it (owner or admin). ``always_on``: a skill shared with everyone
+    All empty elsewhere. ``allowed_user_ids`` and ``roles`` (each
+    principal's role by principal key) are listed only to whoever may
+    change them (owner or admin). ``always_on``: a skill shared with everyone
     or a team, in every turn's prompt of the org or the team; false for one
     recalled on demand, a built-in, a managed skill, and outside MindsHub
     mode."""
@@ -145,6 +152,7 @@ class SkillAccessView(CamelResponse):
     allowed_team_ids: list[str] = Field(default_factory=list)
     allowed_user_ids: list[str] = Field(default_factory=list)
     always_on: bool = False
+    roles: dict[str, str] = Field(default_factory=dict)
 
 
 class SkillOwner(CamelResponse):
@@ -171,10 +179,15 @@ class SkillAdaptRequest(FactorySkillFields):
     """POST /skills/{slug}/adapt: the caller's own version of the Factory
     built-in ``slug``, under its name (cowork.services.skill_adaptation).
     ``declarative`` is the whole body; a thin one starts with
-    skill_adaptation.THIN_HEADER."""
+    skill_adaptation.THIN_HEADER. With ``team_item_id``, the version is of
+    that team library item's skill instead, whose name must be ``slug``
+    (skill_adaptation.adapt_team_skill), and a thin one starts with
+    skill_adaptation.TEAM_THIN_HEADER."""
 
     form: AdaptedForm
     instructions: str = Field(alias="declarative")
+    # A Skills Library item id, ``<source id>:<path of its SKILL.md>``.
+    team_item_id: str | None = Field(default=None, min_length=1, max_length=4096)
 
 
 class SkillAdaptationView(CamelResponse):

@@ -15,6 +15,10 @@ from cowork.coding.contracts import (
     TaskMode,
 )
 
+# Names the task's model on every inference request, for the proxy to review
+# approvals with.
+TASK_MODEL_HEADER = "x-cowork-task-model"
+
 # The SDK routes all server requests through this callback, including user input.
 ApprovalHandler = Callable[[str, dict[str, Any] | None], dict[str, Any]]
 TerminalOutputHandler = Callable[[str, str, bool], None]
@@ -55,6 +59,8 @@ class EngineSessionConfig:
     # The Project's extra folders, which are in additional_dirs too. Each one's
     # .claude and .git stay read-only inside it.
     extra_folders: tuple[str, ...] = ()
+    # Folders the agent reads and never writes, by real path: a Factory agent's project Library images/.
+    read_folders: tuple[str, ...] = ()
     # Server-owned paths recorded when the task workspaces were prepared.
     managed_workspaces: tuple[str, ...] = ()
     backing_repositories: tuple[str, ...] = ()

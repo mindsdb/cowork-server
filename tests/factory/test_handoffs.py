@@ -9,6 +9,8 @@ import pytest
 from sqlmodel import col, select
 
 from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
+from cowork.factory.ask_records import Proposal
+from cowork.factory.go_records import GoPick
 from cowork.factory.contract import FINAL_HANDOFF_WITHDRAWAL, START_DRAFT_MAX_CHARS
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import ConversationEnded, SessionEnded
@@ -18,6 +20,7 @@ from cowork.factory.kind_pick_contract import (
 from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import WorkItemCreate, WorkKind, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, join_work_item, start_work_item
+from cowork.factory import handoffs, launches
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
@@ -266,6 +269,57 @@ async def test_split_plan_authorizes_only_the_parts_the_window_approved(caller, 
         )
         native = asks(scope)[-1]
         assert native.handoff is None and (await approve(native)).status_code == 422
+
+
+async def test_only_the_users_approval_of_the_newest_split_stands_for_its_parts_plan_approval(
+    caller, factory_work_item_project, api,
+):
+    """A Build part never plans, so the user's Inbox approval of the newest split plan stands for its own: a part
+    started under Ask in the Inbox then edits its worktree with no ask (``launches._part_plan_approved``). A newer
+    split waiting for its answer takes that away."""
+    item, scope, _, token, client = running(caller, factory_work_item_project, role="build")
+    parts = [{"label": "a", "behavior": "Test retry", "low_hours": 1, "high_hours": 2, "repository_ids": []}]
+
+    def approved() -> bool:
+        with read_transaction(db_uri=scope.db_uri) as db:
+            current = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
+            return handoffs.split_plan_approved_by_user(session=db, item=current)
+
+    async with api as web:
+        await mcp.library_call(client, token, "step_done", summary="Two changes", parts=parts, next="build")
+        split, = asks(scope)
+        assert approved() is False
+        answer = await web.post(f"/api/v1/factory/asks/{split.ask_id}/answer", headers=start_box.START,
+                                json={"decision": "approve_review_edits", "opened_seq": split.opened_seq})
+        assert answer.status_code == 200, answer.text
+        assert approved() is True
+        # A part's go carries the approval only for a Claude Code Build part that asks first in the Inbox.
+        pick = GoPick(flow_agent="build", harness="claude_code", launch_mode="own_login", mode="manual", ask_first=True,
+                      permission_mode="default")
+        proposal = Proposal(flow_agent="build", work_item_id=item.id, start_line="Build part a", harness="claude_code",
+                            launch_mode="own_login", working_folder="/tmp/work", part_label="a")
+        with read_transaction(db_uri=scope.db_uri) as db:
+            current = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
+
+            def part_go(*, pick: GoPick = pick, proposal: Proposal | None = proposal) -> bool:
+                return launches._part_plan_approved(session=db, pick=pick, proposal=proposal, item=current)
+
+            assert part_go() is True
+            assert part_go(pick=pick.model_copy(update={"ask_first": False})) is False
+            assert part_go(pick=pick.model_copy(update={"harness": "codex_tab", "launch_mode": None})) is False
+            assert part_go(pick=pick.model_copy(update={"flow_agent": "review"})) is False
+            assert part_go(proposal=proposal.model_copy(update={"part_label": None})) is False
+            assert part_go(proposal=None) is False
+        await mcp.library_call(client, token, "step_done", summary="Change parts",
+                               parts=[{**parts[0], "label": "b"}], next="build")
+        newer = asks(scope)[-1]
+        assert newer.state == "open"
+        assert approved() is False
+        # Auto's answer settles the split as handoff_answers._settle does, which grants a part nothing.
+        with write_transaction(db_uri=scope.db_uri) as db:
+            settle_in_transaction(session=db, row=db.get(AskRow, newer.ask_id), decision="approve_review_edits",
+                                  source="sidecar", answered_in="auto")
+        assert approved() is False
 
 
 async def test_later_gate_retains_user_default_independent_of_first_agent_override(api, body, factory_home):

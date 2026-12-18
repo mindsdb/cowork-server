@@ -13,7 +13,11 @@ from cowork.common.logger import get_logger, log_context
 from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.scoped import ScopedSession, unsafe_unscoped_session
 from cowork.models.conversation import Conversation
-from cowork.services.project_access import visible_project_or_none
+from cowork.services.project_access import (
+    VIEWER_SCHEDULE_REFUSAL,
+    require_project_editor,
+    visible_project_or_none,
+)
 from cowork.models.schedule import Schedule, ScheduleRun
 from cowork.schedule_lifecycle import (
     PASSED, ScheduleConflict, ScheduleEvent, ScheduleState, apply, state_of, time_left,
@@ -177,6 +181,8 @@ class ScheduleService:
         target_project_id = project_id or self._default_project_id()
         if visible_project_or_none(self.session, target_project_id) is None:
             raise ValueError("Project not found")
+        # A schedule runs tasks there: its owner's and editors' (ENG-5283).
+        require_project_editor(self.session, target_project_id, refusal=VIEWER_SCHEDULE_REFUSAL)
         schedule = Schedule(
             title=title,
             prompt=prompt,
@@ -202,7 +208,9 @@ class ScheduleService:
         """Apply an edit. ``enabled`` pauses or resumes, as those actions do;
         the editor sends the current value with every save, which changes
         nothing. ``now`` is when the edit was shown for approval, so a card
-        answered a little later saves the first run it showed."""
+        answered a little later saves the first run it showed. Any edit takes
+        being the owner or an editor of the project the schedule runs in
+        after it (ProjectRoleRefused, ENG-5283)."""
         schedule = self.get_schedule(schedule_id)
         if "project_id" in kwargs and kwargs["project_id"] is None:
             # No project: the caller's default, as at create.
@@ -210,6 +218,9 @@ class ScheduleService:
         new_project_id = kwargs.get("project_id")
         if new_project_id is not None and visible_project_or_none(self.session, new_project_id) is None:
             raise ValueError("Project not found")
+        require_project_editor(
+            self.session, new_project_id or schedule.project_id, refusal=VIEWER_SCHEDULE_REFUSAL
+        )
         enabled = kwargs.pop("enabled", None)
         # Compared with the state before the edit: a new time below can turn a
         # missed or done one-off back on, and the `enabled` the editor sent
@@ -309,7 +320,11 @@ class ScheduleService:
         return schedule
 
     def resume_schedule(self, schedule_id: UUID) -> Schedule:
+        """Turn the schedule back on: its project's owner's or an editor's
+        (ProjectRoleRefused, ENG-5283). Pausing stays anyone's who owns the
+        schedule."""
         schedule = self.get_schedule(schedule_id)
+        require_project_editor(self.session, schedule.project_id, refusal=VIEWER_SCHEDULE_REFUSAL)
         # A stale tab may repeat Resume after another request resumed it.
         # Leave its due slot and failure history untouched.
         return schedule if state_of(schedule) == ScheduleState.active else self._resume(schedule)
@@ -433,9 +448,11 @@ def run_status(outcome: AttemptOutcome | None, error: str | None = None) -> RunS
     with no attempt to classify passes None; then an error alone means failed."""
     if outcome is None:
         return RunStatus.failed if error else RunStatus.success
-    return {AttemptOutcome.completed: RunStatus.success, AttemptOutcome.cancelled: RunStatus.cancelled}.get(
-        outcome, RunStatus.failed,
-    )
+    return {
+        AttemptOutcome.completed: RunStatus.success,
+        AttemptOutcome.partial_refusal: RunStatus.success,
+        AttemptOutcome.cancelled: RunStatus.cancelled,
+    }.get(outcome, RunStatus.failed)
 
 
 def settle_run(

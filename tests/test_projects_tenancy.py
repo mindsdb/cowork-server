@@ -561,7 +561,10 @@ def test_delete_project_cascades_all_members_conversations(db):
     # Shared with everyone, so Bob can work in it (ENG-4943).
     from cowork.services.project_access import stage_audience
 
-    stage_audience(alice.session, proj, owner_user_id="alice", org_allowed=True, team_ids=(), user_ids=())
+    stage_audience(
+        alice.session, proj, owner_user_id="alice", org_allowed=True, team_ids=(), user_ids=(),
+        roles={"org": "editor"},
+    )
     alice.session.commit()
 
     # Close each session: every session shares one StaticPool connection, so a

@@ -48,6 +48,7 @@ from cowork.api.v1.endpoints import (
     settings,
     skill_sharing,
     skills,
+    styles,
     voice,
 )
 from cowork.api.v1.endpoints.connectors import (
@@ -149,6 +150,8 @@ V1_ROUTERS = (
     (mindshub_org_icons.router, "/hub/org-icons", ["mindshub-org-icons"]),
     (mindshub_account_deletion.router, "/hub/deletion-request", ["mindshub-account-deletion"]),
     (org_branding.router, "/org-branding", ["org-branding"]),
+    # anton's page styles, for org branding's Advanced section (ENG-5738).
+    (styles.router, "/styles", ["styles"]),
     # Online images an artifact uses, for the app's preview (ENG-5493).
     (asset_images.router, "/assets/image", ["assets"]),
     (factory.router, "/factory", ["factory"]),
