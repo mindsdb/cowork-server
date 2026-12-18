@@ -10,9 +10,9 @@ A quick edit's check (ENG-4227) is held by no turn: it carries the owner of
 the request that runs the edit, and the caller must be that owner, by the
 same rule a turn's owner is matched with.
 
-On the remote turn backend no turn's check is ever opened in this process (the pod
-runs anton), so every turn's id is a 404 there. That is the intended degradation
-until the pod side exists: anton reads no answer as "unverified".
+On the remote turn backend a turn's check is opened in the pod, not in this
+process: its id is looked up in Redis and the answer queued for the pod's stdin
+(``_answer_remote_check``).
 """
 
 from __future__ import annotations
