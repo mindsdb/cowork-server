@@ -159,6 +159,15 @@ def _anton_tool_context():
     return describe_mcp_tool_context_async
 
 
+def _display_description(text: str) -> str:
+    """The display copy of a tool description: a text over
+    TOOL_CONTEXT_DESCRIPTION_CHARS is cut there and ends with an ellipsis, so
+    the panel never shows a cut description as complete."""
+    if len(text) <= TOOL_CONTEXT_DESCRIPTION_CHARS:
+        return text
+    return text[:TOOL_CONTEXT_DESCRIPTION_CHARS] + "…"
+
+
 # AuthenticatedInOrgMode, and the app secret where the server holds one: the
 # route opens a live session to each MCP server with its stored token, which
 # other code on the desktop must not trigger (as the custom MCP routes).
@@ -192,7 +201,7 @@ async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep):
     rows = await describe(vault, connections)
     for row in rows:
         for tool in row["tools"]:
-            tool["description"] = tool["description"][:TOOL_CONTEXT_DESCRIPTION_CHARS]
+            tool["description"] = _display_description(tool["description"])
     return ToolContextResponse(connections=rows)
 
 

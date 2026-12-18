@@ -33,6 +33,7 @@ ROUTE = "/api/v1/connectors/connections/tool-context"
 SECRET = "ab" * 32
 HEADERS = {app_secret.HEADER: SECRET}
 LONG_DESCRIPTION = "Find records. " + "x" * 2500
+FULL_LENGTH_DESCRIPTION = "Fetch one record. " + "y" * (TOOL_CONTEXT_DESCRIPTION_CHARS - len("Fetch one record. "))
 
 
 @pytest.fixture
@@ -251,6 +252,10 @@ def test_a_description_is_cut_for_display_and_measured_in_full(desktop, server):
     def lookup(key: str) -> str:
         return key
 
+    @server.tool(description=FULL_LENGTH_DESCRIPTION)
+    def fetch(key: str) -> str:
+        return key
+
     _save_desktop_mcp("team")
 
     response = _client().post(ROUTE, json={}, headers=HEADERS)
@@ -258,7 +263,8 @@ def test_a_description_is_cut_for_display_and_measured_in_full(desktop, server):
     tools = {t["name"]: t for t in response.json()["connections"][0]["tools"]}
     wire = {d["name"]: d for d in _turn_wire(LOCAL_SCOPE, frozenset(), server)}
     assert wire["hubspot__lookup"]["description"] == LONG_DESCRIPTION
-    assert tools["hubspot__lookup"]["description"] == LONG_DESCRIPTION[:TOOL_CONTEXT_DESCRIPTION_CHARS]
+    assert tools["hubspot__lookup"]["description"] == LONG_DESCRIPTION[:TOOL_CONTEXT_DESCRIPTION_CHARS] + "…"
+    assert tools["hubspot__fetch"]["description"] == FULL_LENGTH_DESCRIPTION
     assert tools["hubspot__lookup"]["est_tokens"] == _estimate(wire["hubspot__lookup"])
 
 

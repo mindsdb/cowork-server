@@ -602,7 +602,8 @@ class DisabledConnection(BaseModel):
 # Far above any person's connection count; bounds the work one request asks for.
 MAX_TOOL_CONTEXT_DISABLED = 200
 
-# The display copy of a tool description; its size is measured on the full text.
+# The display copy of a tool description, cut past this many characters and
+# ending with an ellipsis; its size is measured on the full text.
 TOOL_CONTEXT_DESCRIPTION_CHARS = 2000
 
 
@@ -614,8 +615,8 @@ class ToolContextRequest(BaseModel):
 
 class ToolContextTool(BaseModel):
     """One tool as a turn sends it: its registered name, its description cut
-    to TOOL_CONTEXT_DESCRIPTION_CHARS for display, and the estimated tokens
-    of its full definition."""
+    to TOOL_CONTEXT_DESCRIPTION_CHARS for display with an ellipsis when cut,
+    and the estimated tokens of its full definition."""
 
     name: str
     description: str
