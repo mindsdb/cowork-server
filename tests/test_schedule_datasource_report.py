@@ -29,6 +29,11 @@ from tests.test_schedule_model_fallback import (  # noqa: F401  (fixtures)
 from tests.turnqueue.test_producer import _echo
 
 
+def _grant(connection_id, name, *, shared=False):
+    """A recorded grant, as the producer leaves it on the turn's handle."""
+    return {"id": connection_id, "name": name, "connector_id": "postgres", "shared": shared}
+
+
 def _verified(connection_id, name, *, shared=False):
     return {"id": connection_id, "connector_id": "postgres", "name": name, "status": "verified",
             "credential_version": 1, "editable": not shared}
@@ -119,7 +124,7 @@ async def test_a_run_names_a_connection_lost_since_the_last_run(schedule_id, tur
     second = await _run_now(schedule_id)
 
     first = _runs(schedule_id)[0]
-    assert first.datasource_grants == [{"id": 69, "name": "Sales warehouse"}, {"id": 80, "name": "Mine"}]
+    assert first.datasource_grants == [_grant(69, "Sales warehouse", shared=True), _grant(80, "Mine")]
     assert first.datasource_lost == []
     assert second.datasource_lost == [{"id": 69, "name": "Sales warehouse"}]
     assert ScheduleRunResponse.model_validate(second, from_attributes=True).datasource_lost == [
@@ -160,29 +165,56 @@ async def test_a_renamed_connection_is_not_lost(schedule_id, turns):
     second = await _run_now(schedule_id)
 
     assert second.datasource_lost == []
-    assert second.datasource_grants == [{"id": 69, "name": "Sales warehouse"}]
+    assert second.datasource_grants == [_grant(69, "Sales warehouse")]
 
 
-def test_a_connection_the_task_excludes_is_not_named(schedule_id):
+def _lost_after(schedule_id, excluded, granted_before):
+    """What a run granted nothing reports lost, when the task excludes
+    ``excluded`` and the last run was granted ``granted_before``."""
+    from datetime import datetime, timezone
+
     session, scoped = _scoped()
     try:
         schedule = ScheduleService(scoped).get_schedule(schedule_id)
-        schedule.disabled_connections = [{"engine": "postgres", "name": "Sales", "datasource_id": 69, "shared": True}]
+        schedule.disabled_connections = excluded
         session.add(schedule)
-        from datetime import datetime, timezone
-
         earlier = ScheduleRun(
             schedule_id=schedule_id, started_at=datetime(2026, 1, 1, tzinfo=timezone.utc), status="success",
-            datasource_grants=[{"id": 69, "name": "Sales"}, {"id": 80, "name": "Mine"}],
+            datasource_grants=granted_before,
         )
         now = ScheduleRun(schedule_id=schedule_id, started_at=datetime.now(timezone.utc), status="running")
         session.add(earlier)
         session.add(now)
         session.commit()
-
-        assert ScheduleRunService(scoped).lost_datasources(now, []) == [{"id": 80, "name": "Mine"}]
+        return ScheduleRunService(scoped).lost_datasources(now, [])
     finally:
         session.close()
+
+
+def test_a_connection_the_task_excludes_is_not_named(schedule_id):
+    excluded = [{"engine": "postgres", "name": "Sales", "datasource_id": 69, "shared": True}]
+
+    lost = _lost_after(schedule_id, excluded, [_grant(69, "Sales", shared=True), _grant(80, "Mine")])
+
+    assert lost == [{"id": 80, "name": "Mine"}]
+
+
+def test_a_name_exclusion_of_another_connector_does_not_hide_a_lost_database(schedule_id):
+    """Leaving out a mail account called "work" says nothing about a database called "work"."""
+    excluded = [{"engine": "gmail", "name": "work"}]
+
+    lost = _lost_after(schedule_id, excluded, [_grant(80, "work")])
+
+    assert lost == [{"id": 80, "name": "work"}]
+
+
+def test_an_own_name_exclusion_does_not_hide_a_lost_shared_connection(schedule_id):
+    """A name matches only the person's own connections, as it does when the turn is granted."""
+    excluded = [{"engine": "postgres", "name": "work"}]
+
+    lost = _lost_after(schedule_id, excluded, [_grant(69, "work", shared=True), _grant(80, "work")])
+
+    assert lost == [{"id": 69, "name": "work"}]
 
 
 def test_the_datasource_report_migration_upgrades_and_downgrades(tmp_path, monkeypatch):

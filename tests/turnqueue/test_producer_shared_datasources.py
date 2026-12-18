@@ -130,7 +130,10 @@ async def test_the_turn_leaves_what_it_was_granted_with_the_latest_names(monkeyp
         register=AsyncMock(return_value=_echo([(69, 1), (80, 1)])),
     )
 
-    assert handle.datasource_grants == [{"id": 69, "name": "Sales warehouse"}, {"id": 80, "name": "Mine"}]
+    assert handle.datasource_grants == [
+        {"id": 69, "name": "Sales warehouse", "connector_id": "postgres", "shared": True},
+        {"id": 80, "name": "Mine", "connector_id": "postgres", "shared": False},
+    ]
 
 
 @pytest.mark.asyncio

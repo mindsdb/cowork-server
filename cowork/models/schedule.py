@@ -192,7 +192,7 @@ class ScheduleRun(BaseSQLModel, table=True):
         default=None,
         # none_as_null: an unknown set is SQL NULL, which the next run's comparison skips.
         sa_type=sa.JSON(none_as_null=True),  # type: ignore
-        description="The database connections the run's turn was granted, as {id, name}; NULL when it never learned",
+        description="The database connections the run's turn was granted, as {id, name, connector_id, shared}; NULL when it never learned",
     )
     datasource_lost: list[dict] | None = Field(
         default=None,

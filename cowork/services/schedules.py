@@ -763,7 +763,8 @@ class ScheduleRunService:
         ``granted`` no longer holds and the task does not exclude, as
         ``{id, name}`` with the latest name known. Compared by id, so a rename
         is never reported as a loss. A run that never learned what it may use
-        is skipped."""
+        is skipped. Exclusions match as the producer's do: an id with its
+        connector type, and a name only the person's own connection of that type."""
         previous = self.session.exec(
             self.session.select(ScheduleRun)
             .where(
@@ -778,9 +779,12 @@ class ScheduleRunService:
             return []
         schedule = self.session.get(Schedule, run.schedule_id)
         excluded = (schedule.disabled_connections if schedule is not None else None) or []
-        excluded_ids = {entry.get("datasource_id") for entry in excluded if isinstance(entry, dict)}
+        excluded_ids = {
+            (entry.get("engine"), entry.get("datasource_id")) for entry in excluded
+            if isinstance(entry, dict) and entry.get("datasource_id")
+        }
         excluded_names = {
-            entry.get("name") for entry in excluded
+            (entry.get("engine"), entry.get("name")) for entry in excluded
             if isinstance(entry, dict) and not entry.get("datasource_id") and entry.get("shared") is not True
         }
         kept = {entry.get("id") for entry in granted if isinstance(entry, dict)}
@@ -789,8 +793,8 @@ class ScheduleRunService:
             for entry in previous.datasource_grants or []
             if isinstance(entry, dict)
             and entry.get("id") not in kept
-            and entry.get("id") not in excluded_ids
-            and entry.get("name") not in excluded_names
+            and (entry.get("connector_id"), entry.get("id")) not in excluded_ids
+            and (entry.get("shared") is True or (entry.get("connector_id"), entry.get("name")) not in excluded_names)
         ]
 
     def reap_orphaned_runs(

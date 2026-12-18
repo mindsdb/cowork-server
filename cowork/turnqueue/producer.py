@@ -829,7 +829,7 @@ async def _mint_datasource_block(*, org_id: str | None, user_id: str | None,
         refs = _datasource_connection_refs(
             connections, disabled, with_labels=settings.datasource_labels_enabled, scheduled=scheduled,
         )
-        names = {c.get("id"): c.get("name") for c in connections if isinstance(c, dict)}
+        listed = {c.get("id"): c for c in connections if isinstance(c, dict)}
         if not refs:
             _record_datasource_grants(conversation_id, [])
             return None
@@ -881,7 +881,16 @@ async def _mint_datasource_block(*, org_id: str | None, user_id: str | None,
             "grants differ from the requested connection references", route=DATASOURCE_GRANTS_ROUTE,
         )
     _record_datasource_grants(
-        conversation_id, [{"id": ref["connection_id"], "name": names.get(ref["connection_id"])} for ref in refs]
+        conversation_id,
+        [
+            {
+                "id": ref["connection_id"],
+                "name": listed[ref["connection_id"]]["name"],
+                "connector_id": listed[ref["connection_id"]]["connector_id"],
+                "shared": ref.get("shared") is True,
+            }
+            for ref in refs
+        ],
     )
     return {"protocol_version": 1, "connections": refs}
 
@@ -899,7 +908,8 @@ def _access_changed(refused: product_permissions.ProductPermissionUnavailable) -
 
 
 def _record_datasource_grants(conversation_id: str | None, granted: list[dict]) -> None:
-    """Leave what the turn was granted, as ``{id, name}``, on its run handle.
+    """Leave what the turn was granted, as ``{id, name, connector_id, shared}``,
+    on its run handle.
 
     The scheduler reads it once the turn ends (``_run_evidence``). Left unset,
     the handle's ``None`` means the turn never learned what it may use.
