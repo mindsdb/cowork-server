@@ -45,16 +45,17 @@ THRESHOLDS = {VOICE_INTENT: 0.85, VOICE_STEP: 0.6, VOICE_ROUTE: 0.85}
 #: - route (``voice_route``, 76 labelled requests, web and desktop): the
 #:   lowest dev threshold with no wrong pick, as acting skips the LLM.
 #:   d1.3 0.6 (dev 100% on 92.3%; held-out 100% on 95.8%), d1.3-ultra 0.7
-#:   (dev 100% on 92.3%; held-out 100% on 83.3%). Jev 0.8, chosen for
-#:   safety after seeing held-out: dev's 0.7 acted wrongly on two held-out
-#:   requests (open_app or ask_anton for operate_computer, p 0.71-0.75), and
-#:   a wrong pick acts without the LLM.
+#:   (dev 100% on 92.3%; held-out 100% on 83.3%). Jev 0.85, chosen for
+#:   safety, after seeing held-out and the fresh set: dev's 0.7 acted wrongly
+#:   on two held-out requests, 0.8 on two fresh ones (open_app for a calendar
+#:   edit, p 0.82), and a wrong pick acts without the LLM. Liquid is the
+#:   target; Jev acts alone on little at 0.85.
 #: The first matching prefix wins: d1.3-ultra before d1.3.
 MODEL_THRESHOLDS = {
     ("d1.3-ultra", VOICE_STEP): 0.65,
     ("d1.3-ultra", VOICE_ROUTE): 0.7,
     ("d1.3", VOICE_ROUTE): 0.6,
-    ("jev", VOICE_ROUTE): 0.8,
+    ("jev", VOICE_ROUTE): 0.85,
     ("d1.3", VOICE_INTENT): 0.7,
     ("jev", VOICE_INTENT): 0.6,
     ("jev", VOICE_STEP): 0.7,
@@ -290,47 +291,178 @@ def step_state(
 
 #: How far one scroll step moves, in points.
 SCROLL_POINTS = 400
+#: Element roles that take text: kept without a label (a search field often has none).
+TEXT_ROLES = frozenset({"textfield", "searchfield", "textarea", "combobox", "securetextfield"})
+
+# ── which 25 controls a step sees (moved from the client's computer-nav.ts) ──
+#
+# The focused and the default control first; then the ones whose label and
+# place share the most words with the objective (and its inputs' names), no
+# one container giving more than a third of the places; then the rest in
+# screen order, one container at a time in turn, enabled first. Returned in
+# screen order. (System Settings' sidebar alone filled all 25 and left out
+# the pane the person was on.)
+
+#: Words too common in an objective to say which control it means.
+STOP_WORDS = frozenset({
+    "the", "and", "for", "with", "this", "that", "show", "open", "turn", "make", "find", "start", "set", "change",
+    "into", "from", "about", "what", "how", "can", "you", "please", "all", "new", "off", "out", "then", "back",
+})
+#: Words of an objective that name a control by what it is for, not by its
+#: label, keyed by stem: only where a recorded step needed it.
+SYNONYMS: dict[str, tuple[str, ...]] = {
+    "mut": ("sound",), "volum": ("sound",), "microphon": ("input", "sound"), "speaker": ("output", "sound"),
+    "dark": ("appearance",), "light": ("appearance",), "accent": ("appearance",), "brightness": ("displays",),
+    "repeat": ("keyboard",), "delay": ("keyboard",), "disk": ("storage",), "version": ("about",),
+    "magnification": ("dock",), "newest": ("date",), "oldest": ("date",), "biggest": ("size",),
+    "largest": ("size",), "smallest": ("size",),
+}
+_WORD = re.compile(r"[^\w]+|_+")
 
 
-def candidates_from_observe(elements: dict) -> list[dict]:
-    """The helper's element table (``observe.elements``) as step candidates,
-    in its order, at most MAX_CONTROLS: ``c<n>``, role, name and value. A
-    secure field's value is never read."""
-    candidates = []
-    for item in (elements or {}).get("items") or []:
-        if not isinstance(item, dict) or not isinstance(item.get("n"), int):
+def stem(word: str) -> str:
+    """A word's simple stem, so "notifications" meets "Notification" and "muted" meets "mute"."""
+    w = word.lower()
+    if len(w) > 5 and w.endswith("ing"):
+        w = w[:-3]
+    elif len(w) > 4 and w.endswith("ies"):
+        w = f"{w[:-3]}y"
+    elif len(w) > 4 and re.search(r"(?:s|x|ch|sh)es$", w):
+        w = w[:-2]
+    elif len(w) > 4 and w.endswith("ed"):
+        w = w[:-2]
+    elif len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        w = w[:-1]
+    if len(w) > 3 and w.endswith("e"):
+        w = w[:-1]
+    return w
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in _WORD.split(str(text or "").lower()) if len(w) >= 3]
+
+
+def hint_words(hint: str) -> set[str]:
+    """The objective's own words (and its inputs' names), stemmed, with the
+    few synonyms that name a control's place."""
+    out: set[str] = set()
+    for w in _words(hint):
+        if w in STOP_WORDS:
             continue
-        candidates.append({
-            "id": f"c{item['n']}",
-            "role": str(item.get("role") or "control"),
-            "label": str(item.get("name") or ""),
-            "value": None if item.get("secure") else item.get("value"),
-            # The element's container (contract v1.1's ``path``), else its
-            # dialog and layer.
-            "path": str(item.get("path") or " > ".join(str(x) for x in (item.get("dialog"), item.get("layer")) if x)),
-            "enabled": item.get("enabled") is not False,
-        })
-        if len(candidates) == MAX_CONTROLS:
+        s = stem(w)
+        out.add(s)
+        out.update(stem(more) for more in SYNONYMS.get(s, ()))
+    return out
+
+
+def _meets(a: str, b: str) -> bool:
+    """Equal, or the shorter (4 letters or more) starts the longer: "auto" meets "automatically"."""
+    return a == b or (min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a)))
+
+
+def relevance(text: str, hint: set[str]) -> int:
+    """How many of the objective's words a control's label and place share."""
+    if not hint:
+        return 0
+    own = [stem(w) for w in _words(text)]
+    return sum(1 for w in hint if any(_meets(o, w) for o in own))
+
+
+def _pick(items: list[dict], most: int) -> list[dict]:
+    """Which *most* of *items* (``order``, ``rel``, ``pinned``, ``enabled``,
+    ``group``) to keep, in screen order."""
+    per_group = -(-most // 3)
+    counts: dict[str, int] = {}
+    chosen: list[dict] = []
+    ids: set[int] = set()
+
+    def add(item: dict) -> None:
+        counts[item["group"]] = counts.get(item["group"], 0) + 1
+        chosen.append(item)
+        ids.add(id(item))
+
+    for item in items:
+        if item["pinned"] and len(chosen) < most:
+            add(item)
+    for item in sorted((i for i in items if i["rel"] > 0), key=lambda i: (-i["rel"], i["order"])):
+        if len(chosen) >= most:
             break
-    return candidates
+        if id(item) not in ids and counts.get(item["group"], 0) < per_group:
+            add(item)
+
+    def fill(pool: list[dict]) -> None:
+        queues: dict[str, list[dict]] = {}
+        for item in pool:
+            if id(item) not in ids:
+                queues.setdefault(item["group"], []).append(item)
+        while len(chosen) < most and queues:
+            for group in list(queues):
+                if len(chosen) >= most:
+                    break
+                add(queues[group].pop(0))
+                if not queues[group]:
+                    del queues[group]
+
+    fill([i for i in items if i["enabled"]])
+    fill(items)
+    return sorted(chosen, key=lambda i: i["order"])
+
+
+def candidates_from_observe(elements: dict | None, hint: str = "", most: int = MAX_CONTROLS) -> list[dict]:
+    """The helper's element table (``observe.elements``) as at most *most*
+    step candidates, ranked against *hint* (the objective and its inputs'
+    names) as above: ``c<n>`` (the table's own ``n``, which ``/act`` takes),
+    role, label (``name``), value (never a secure field's), place (``path``)
+    and whether it is enabled or focused. Unlabelled controls go unless they
+    take text; controls that read the same are offered once."""
+    hinted = hint_words(hint)
+    seen: set[str] = set()
+    kept: list[dict] = []
+    for order, item in enumerate((elements or {}).get("items") or []):
+        if not isinstance(item, dict) or not isinstance(item.get("n"), int) or isinstance(item.get("n"), bool):
+            continue
+        role = str(item.get("role") or "control")
+        label = str(item.get("name") or "").strip()
+        if not label and role.lower() not in TEXT_ROLES:
+            continue
+        # The element's container (contract v1.1's ``path``), else its dialog and layer.
+        where = str(item.get("path") or " > ".join(str(x) for x in (item.get("dialog"), item.get("layer")) if x))
+        value = "" if item.get("secure") or role.lower() == "securetextfield" else str(item.get("value") or "")
+        same = f"{role}|{label}|{value}|{where}"
+        if same in seen:
+            continue
+        seen.add(same)
+        kept.append({
+            "order": order, "group": where, "rel": relevance(f"{label} {where}", hinted),
+            "pinned": item.get("focused") is True or item.get("default") is True,
+            "enabled": item.get("enabled") is not False,
+            "candidate": {
+                "id": f"c{item['n']}", "role": role, "label": label, "value": value or None, "path": where,
+                "enabled": item.get("enabled") is not False, "focused": item.get("focused") is True,
+            },
+        })
+    return [k["candidate"] for k in _pick(kept, most)]
 
 
 def step_state_from_observe(*, objective: str, observe: dict, inputs: list[str], steps: list[str]) -> dict:
-    """``step_state`` for the helper's ``/observe`` answer: its frontmost app
-    and element table."""
+    """``step_state`` for the helper's ``/observe`` answer: its app, and its
+    element table ranked against the objective and the inputs' names."""
     elements = observe.get("elements") or {}
+    app = elements.get("app") or (observe.get("frontmost") or {}).get("app") or ""
     return step_state(
-        objective=objective, app=str(elements.get("app") or (observe.get("frontmost") or {}).get("app") or ""),
-        window="", candidates=candidates_from_observe(elements), inputs=inputs, steps=steps,
+        objective=objective, app=str(app), window="",
+        candidates=candidates_from_observe(elements, " ".join([objective, *inputs])), inputs=inputs, steps=steps,
     )
 
 
-def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[str, str]) -> dict | None:
+def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[str, str] | None = None) -> dict | None:
     """The bridge's ``POST /act`` body for a step's call (*name*,
     *arguments*), against the frame and element table it was decided on:
-    click is ``el_press``, type ``el_type`` with the named input's text
-    (*input_text*, held by the client), press_key ``press``, scroll a
-    ``scroll`` over the element's centre. None for done and ask_person,
+    click is ``el_press``, type ``el_type``, press_key ``press``, scroll a
+    ``scroll`` at the element's centre (the table's ``x``/``y``). A typed
+    input's text is the client's: with *input_text* it is filled in
+    (``text``), else the command names the input (``"input": <name>``) for
+    the client to put its text in place. None for done and ask_person,
     which act on nothing."""
     frame, elements = observe.get("frame") or {}, observe.get("elements") or {}
     by_id = {f"c{i['n']}": i for i in elements.get("items") or [] if isinstance(i, dict) and isinstance(i.get("n"), int)}
@@ -341,18 +473,37 @@ def act_request(name: str, arguments: dict, *, observe: dict, input_text: dict[s
         return by_id[arguments[key]]
 
     if name == CLICK:
-        command = {"op": "el_press", "n": element()["n"]}
+        command: dict = {"op": "el_press", "n": element()["n"]}
     elif name == TYPE:
-        command = {"op": "el_type", "n": element()["n"], "text": input_text[arguments["input"]]}
+        command = {"op": "el_type", "n": element()["n"]}
+        if input_text is not None:
+            command["text"] = input_text[arguments["input"]]
+        else:
+            command["input"] = arguments["input"]
     elif name == PRESS_KEY:
         command = {"op": "press", "keys": [arguments["key"]]}
     elif name == SCROLL:
         item = element()
         dy = SCROLL_POINTS if arguments.get("direction") == "down" else -SCROLL_POINTS
-        command = {"op": "scroll", "x": item["x"] + item["w"] // 2, "y": item["y"] + item["h"] // 2, "dx": 0, "dy": dy}
+        command = {"op": "scroll", "x": item["x"], "y": item["y"], "dx": 0, "dy": dy}
     else:
         return None
     return {"frame_seq": frame.get("seq"), "table_id": elements.get("table_id"), "commands": [command]}
+
+
+def observe_step_state(state: dict) -> tuple[dict, dict]:
+    """A voice_step request's ``{observe, objective, inputs, last_steps}``
+    as the step state (``step_state_from_observe``) and the observe answer
+    its steps act on. Raises ToolSchemaError on another shape."""
+    observe = state.get("observe")
+    if not isinstance(observe, dict) or not isinstance(observe.get("elements") or {}, dict):
+        raise ToolSchemaError("state.observe is the helper's /observe answer")
+    if not isinstance(state.get("objective"), str) or not state["objective"].strip():
+        raise ToolSchemaError("state.objective is the task's objective")
+    inputs = _strings(state.get("inputs"), "inputs", most=MAX_INPUTS, longest=40)
+    steps = _strings(state.get("last_steps"), "last_steps", most=MAX_STEP_LINES, longest=MAX_STEP_LINE_CHARS)
+    built = step_state_from_observe(objective=state["objective"], observe=observe, inputs=inputs, steps=steps)
+    return built, observe
 
 
 def _strings(value: Any, what: str, *, most: int, longest: int) -> list[str]:

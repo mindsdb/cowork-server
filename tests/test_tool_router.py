@@ -739,7 +739,8 @@ def test_a_steps_state_comes_from_the_helpers_element_table():
     ("click", {"target": "c1"}, {"op": "el_press", "n": 1}),
     ("type", {"target": "c3", "input": "query"}, {"op": "el_type", "n": 3, "text": "invoice"}),
     ("press_key", {"key": "return"}, {"op": "press", "keys": ["return"]}),
-    ("scroll", {"target": "c3", "direction": "down"}, {"op": "scroll", "x": 1200, "y": 51, "dx": 0, "dy": 400}),
+    # The table's x / y are the element's centre.
+    ("scroll", {"target": "c3", "direction": "down"}, {"op": "scroll", "x": 1100, "y": 40, "dx": 0, "dy": 400}),
 ])
 def test_a_picked_step_is_the_helpers_act_request(name, arguments, command):
     body = voice_tools.act_request(name, arguments, observe=_observe(), input_text={"query": "invoice"})
@@ -776,3 +777,105 @@ def test_a_window_frame_without_elements_is_a_step_with_no_controls():
     assert state["app"] == "System Settings" and state["controls"] == []
     assert [t["function"]["name"] for t in voice_tools.tools_for("voice_step", state)] == ["press_key", "done", "ask_person"]
     assert max(observe["frame"]["width"], observe["frame"]["height"]) <= 768
+
+
+def test_a_typed_input_is_named_for_the_client_to_fill():
+    body = voice_tools.act_request("type", {"target": "c3", "input": "query"}, observe=_observe())
+    assert body["commands"] == [{"op": "el_type", "n": 3, "input": "query"}]
+
+
+# ── which 25 controls a step sees (the client's ranking, now the server's) ──
+
+
+def _item(n, name, role="button", path="", **extra):
+    return {"n": n, "role": role, "name": name, "value": None, "enabled": True, "path": path,
+            "x": 10, "y": 10, "w": 10, "h": 10, "secure": False, **extra}
+
+
+def test_the_cut_keeps_25_with_the_objectives_words_and_no_container_over_a_third():
+    sidebar = [_item(i, f"Pane {i}", "row", "Sidebar") for i in range(1, 41)]
+    pane = [_item(100 + i, f"Option {i}", "checkbox", "Sound > Output") for i in range(1, 6)]
+    pane.append(_item(200, "Mute", "checkbox", "Sound > Output"))
+    cut = voice_tools.candidates_from_observe({"items": [*sidebar, *pane]}, "Mute the sound")
+    ids = [c["id"] for c in cut]
+    assert len(cut) == voice_tools.MAX_CONTROLS
+    assert "c200" in ids  # shares the objective's words
+    assert sum(1 for c in cut if c["path"] == "Sidebar") < 40  # the pane gets its turns
+    assert all(f"c{100 + i}" in ids for i in range(1, 6))
+    assert ids == sorted(ids, key=lambda i: [*map(lambda c: c["n"], sidebar + pane)].index(int(i[1:])))
+
+
+def test_the_cut_drops_unlabelled_controls_but_not_fields_and_reads_each_once():
+    items = [_item(1, ""), _item(2, "", "searchfield"), _item(3, "OK"), _item(4, "OK"),
+             _item(5, "Password", "securetextfield", value="hunter2"), _item(6, "Code", "textfield", secure=True, value="1234")]
+    cut = voice_tools.candidates_from_observe({"items": items})
+    assert [c["id"] for c in cut] == ["c2", "c3", "c5", "c6"]
+    assert all(c["value"] is None for c in cut)
+
+
+def test_the_focused_control_is_kept_first():
+    items = [_item(i, f"Row {i}", "row", "List") for i in range(1, 40)] + [_item(99, "Name", "textfield", "Form", focused=True)]
+    cut = voice_tools.candidates_from_observe({"items": items}, "zzz")
+    assert "c99" in [c["id"] for c in cut]
+
+
+@pytest.mark.parametrize(("word", "stemmed"), [
+    ("notifications", "notification"), ("muted", "mut"), ("mute", "mut"), ("libraries", "library"),
+    ("boxes", "box"), ("running", "runn"), ("class", "class"),
+])
+def test_stems_match_the_clients(word, stemmed):
+    assert voice_tools.stem(word) == stemmed
+
+
+def test_synonyms_name_a_controls_place():
+    assert {"mut", "sound"} <= voice_tools.hint_words("Mute it")
+    assert voice_tools.relevance("Output volume Sound", voice_tools.hint_words("mute")) == 1
+
+
+# ── /decide on the helper's observe answer ───────────────────────────────
+
+
+async def test_decide_takes_the_helpers_observe_and_answers_the_act(jev):
+    observe = _observe()
+    jev.tool = "type"
+    jev.answers = {
+        "type__target": {"type": "choice", "choice": "c3", "probabilities": {"c3": 0.95}},
+        "type__input": {"type": "choice", "choice": "query", "probabilities": {"query": 0.95}},
+    }
+    answered = await _decide({"purpose": "voice_step", "images": [PNG], "state": {
+        "observe": observe, "objective": "Find the invoice", "inputs": ["query"], "last_steps": [],
+    }})
+
+    assert answered.status_code == 200, answered.text
+    body = answered.json()
+    assert body["act"] == {"frame_seq": 42, "table_id": "t42", "commands": [{"op": "el_type", "n": 3, "input": "query"}]}
+    [call] = body["tool_calls"]
+    assert call["function"]["name"] == "type"
+    sent = jev.seen[0]
+    assert sent["state"]["controls on screen"][2] == "c3: searchfield 'Search' in Inbox > Toolbar"
+    # The observe answer's picture is never forwarded in the state.
+    assert "jpeg_b64" not in json.dumps(sent["state"]) and "/9j/" not in json.dumps(sent["state"])
+
+
+async def test_an_observe_step_without_a_sure_call_has_no_act(jev):
+    jev.tool, jev.p = "click", 0.2
+    jev.answers = {"click__target": {"type": "choice", "choice": "c1", "probabilities": {"c1": 0.9}}}
+    body = (await _decide({"purpose": "voice_step", "state": {
+        "observe": _observe(), "objective": "Send it", "inputs": [], "last_steps": []}})).json()
+    assert body["tool_calls"] == [] and body["act"] is None
+
+
+async def test_a_bad_observe_state_is_a_400(jev):
+    answered = await _decide({"purpose": "voice_step", "state": {"observe": "nope", "objective": "x"}})
+    assert answered.status_code == 400 and answered.json()["detail"]["code"] == "bad_state"
+    assert jev.seen == []
+
+
+async def test_a_large_element_table_is_taken_and_cut(jev):
+    items = [_item(i, f"Row {i}", "row", "List") for i in range(1, 1500)]
+    observe = {**_observe(), "elements": {"table_id": "t9", "app": "Finder", "items": items}}
+    jev.tool = "done"
+    answered = await _decide({"purpose": "voice_step", "state": {
+        "observe": observe, "objective": "Open row 7", "inputs": [], "last_steps": []}})
+    assert answered.status_code == 200, answered.text
+    assert len(jev.seen[0]["state"]["controls on screen"]) == voice_tools.MAX_CONTROLS

@@ -9,6 +9,13 @@ Two forms:
 * **With tools**: any other caller sends OpenAI tool schemas itself (and an
   optional free-form ``purpose`` tag for the log, e.g. ``objective_rewrite``).
 
+A ``voice_step`` may send the Mac helper's ``/observe`` answer instead of
+a prebuilt state: ``{"observe", "objective", "inputs", "last_steps"}``
+(ENG-5748 contract). The server ranks and cuts its element table to 25
+controls (``voice_tools.candidates_from_observe``) and answers the decided
+step's ``/act`` body as ``act`` (``voice_tools.act_request``; a typed input
+named, not written). The picture still goes in ``images``.
+
 The answer is OpenAI ``tool_calls`` (each with ``p``) plus ``{ms, model,
 fast_path}``. ``fast_path`` true with no calls: nothing was sure enough, and
 the app decides. The decisions model is the caller's
@@ -36,6 +43,10 @@ router = APIRouter()
 #: The most state one decision reads, as JSON: a step's 25 controls and last
 #: steps are a few kilobytes.
 MAX_STATE_CHARS = 32_000
+#: A voice_step state that carries the helper's /observe answer: its element
+#: table runs to hundreds of items before the server cuts it to 25. Its
+#: picture is never read here (it goes in ``images``).
+MAX_OBSERVE_STATE_CHARS = 512_000
 #: Images (data URLs) one request may carry, and their size in all. Phase 1
 #: models take none, so they're dropped (``tool_router.route``); the limits
 #: keep the seam bounded until the gateway's per-model limits apply.
@@ -72,8 +83,16 @@ class DecideRequest(BaseModel):
     @field_validator("state")
     @classmethod
     def _state_within_bounds(cls, value: dict | str) -> dict | str:
-        if len(value if isinstance(value, str) else json.dumps(value, default=str)) > MAX_STATE_CHARS:
-            raise ValueError(f"state must be at most {MAX_STATE_CHARS} characters of JSON")
+        most = MAX_STATE_CHARS
+        if isinstance(value, dict) and isinstance(value.get("observe"), dict):
+            # The observe answer's picture, if the client left it in: dropped
+            # unread (a step's frame goes in ``images``).
+            frame = value["observe"].get("frame")
+            if isinstance(frame, dict) and frame.get("jpeg_b64") is not None:
+                value = {**value, "observe": {**value["observe"], "frame": {**frame, "jpeg_b64": None}}}
+            most = MAX_OBSERVE_STATE_CHARS
+        if len(value if isinstance(value, str) else json.dumps(value, default=str)) > most:
+            raise ValueError(f"state must be at most {most} characters of JSON")
         return value
 
     @field_validator("images")
@@ -89,8 +108,13 @@ class DecideRequest(BaseModel):
 @router.post("", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def decide(body: DecideRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)) -> dict:
     named = body.purpose in voice_tools.PURPOSES
+    state, observe = body.state, None
     try:
-        tools = voice_tools.tools_for(body.purpose, body.state) if named else body.tools
+        if body.purpose == voice_tools.VOICE_STEP and isinstance(state, dict) and "observe" in state:
+            # The helper's /observe answer: the server ranks and cuts its
+            # element table, and answers the step's /act body.
+            state, observe = voice_tools.observe_step_state(state)
+        tools = voice_tools.tools_for(body.purpose, state) if named else body.tools
     except tool_router.ToolSchemaError as exc:
         raise HTTPException(400, detail={"code": "bad_state", "message": str(exc)}) from exc
     bearer = mindshub_credential(request)
@@ -106,10 +130,23 @@ async def decide(body: DecideRequest, request: Request, scope: TenantScope = Dep
     try:
         result = await tool_router.route(
             target=access.target, model=model, tools=tools,
-            state=voice_tools.model_state(body.purpose, body.state) if named else body.state,
+            state=voice_tools.model_state(body.purpose, state) if named else state,
             images=body.images, timeout_seconds=body.timeout_seconds,
             fill=voice_operator.llm_filler(bearer), purpose=body.purpose, **options,
         )
     except tool_router.ToolSchemaError as exc:
         raise HTTPException(400, detail={"code": "bad_tools", "message": str(exc)}) from exc
-    return result.as_response()
+    answer = result.as_response()
+    if observe is not None:
+        answer["act"] = _act(result, observe)
+    return answer
+
+
+def _act(result: tool_router.RouterResult, observe: dict) -> dict | None:
+    """The decided step's ``POST /act`` body for the helper, or None (no
+    call, done, ask_person). A typed input is named, not written: the client
+    holds its text."""
+    for call in result.tool_calls:
+        fn = call["function"]
+        return voice_tools.act_request(fn["name"], json.loads(fn["arguments"] or "{}"), observe=observe)
+    return None
