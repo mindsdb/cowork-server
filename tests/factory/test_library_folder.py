@@ -74,6 +74,7 @@ from cowork.factory.models import (
     PageVersionRow,
 )
 from cowork.factory.project_extra_folders import save_extra_folders
+from cowork.factory.watch_inventory import FileStamp
 from cowork.factory.windows_hunk_file import HeldFolder, held_folders
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
@@ -262,22 +263,43 @@ def test_a_save_lists_a_nested_tree_as_sources_with_its_titles_and_dates(folder_
     assert (answer["folder"], answer["listed"], answer["over_limit_at"]) == (_real(notes), len(files), None)
     assert answer["saved_at"] is not None and answer["listed_at"] is not None
     pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    # The listing reads no file, so each title is its file's name until the page's first read.
     assert {path: (page.kind, page.title) for path, page in pages.items()} == {
-        "README.md": ("source", "Team notes"),
+        "README.md": ("source", "README"),
         "Context.md": ("source", "Context"),
-        "STATE.MD": ("source", "State"),
+        "STATE.MD": ("source", "STATE"),
         "log.md": ("source", "log"),
         "areas/eng/2026/Q4 review/Login flake.md": ("source", "Login flake"),
-        f"people/{NFD_NAME}": ("source", "Résumé"),
-        "docs/README.md": ("source", "Docs readme"),
+        f"people/{NFD_NAME}": ("source", Path(NFD_NAME).stem),
+        "docs/README.md": ("source", "README"),
     }
     assert {page.file_origin for page in pages.values()} == {"folder"}
     assert pages["log.md"].created_at == pages["log.md"].updated_at == datetime(2026, 12, 4, 9, 30, tzinfo=UTC)
     assert all(page.read_at is not None and page.pending_version is None for page in pages.values())
-    assert all(page.writer_session_id is None and page.head_version == 1 for page in pages.values())
+    assert all(page.writer_session_id is None and page.head_version == 0 for page in pages.values())
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(0,)]
     assert _tree(folder=notes) == {**{path: None for path in _folders(files)}, **files}
     listed = folder_api.get(FACTORY_LIBRARY_PAGES_PATH, params={"project_id": factory_work_item_project})
     assert {page["path"]: page["file_origin"] for page in listed.json()["pages"]} == dict.fromkeys(files, "folder")
+
+    # Each page's first open keeps its file as version 1, and the title becomes the file's first heading.
+    for page in pages.values():
+        opened = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page.page_id}")
+        assert opened.status_code == 200, opened.text
+        assert (opened.json()["version"], opened.json()["body_markdown"]) == (1, files[page.path].decode())
+    pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
+    assert {path: page.title for path, page in pages.items()} == {
+        "README.md": "Team notes",
+        "Context.md": "Context",
+        "STATE.MD": "State",
+        "log.md": "log",
+        "areas/eng/2026/Q4 review/Login flake.md": "Login flake",
+        f"people/{NFD_NAME}": "Résumé",
+        "docs/README.md": "Docs readme",
+    }
+    assert pages["log.md"].created_at == pages["log.md"].updated_at == datetime(2026, 12, 4, 9, 30, tzinfo=UTC)
+    assert all(page.read_at is not None and page.head_version == 1 for page in pages.values())
+    assert _tree(folder=notes) == {**{path: None for path in _folders(files)}, **files}
 
 
 def _folders(files: dict[str, bytes]) -> set[str]:
@@ -338,6 +360,8 @@ def test_a_listing_after_a_save_lists_nothing_new_and_never_rewrites_a_file(
     library_folder.list_library_folders_at_start(db_uri=factory_home.db_uri)
     pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
     for page in pages.values():
+        # The first read keeps the file as version 1, and the next finds it unchanged.
+        assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page.page_id) == "kept"
         assert library.check_page_file(db_uri=factory_home.db_uri, page_id=page.page_id) == "unchanged"
         detail = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page.page_id}").json()
         assert (detail["file_origin"], detail["version"], detail["body_markdown"]) == (
@@ -442,9 +466,10 @@ def test_a_save_and_a_look_answer_the_files_they_left_unlisted_and_the_folders_t
 ):
     """The window shows why the folder holds more files than pages: each
     answer counts the Markdown files the listing found but made no page
-    for (``unlisted_files``), a name a page can't hold, a file over the
-    size limit and one that isn't UTF-8 text among them, and the folders
-    below it the sidecar could not open (``unread_folders``). A file that
+    for (``unlisted_files``), a name a page can't hold and a file over the
+    size limit among them, and the folders below it the sidecar could not
+    open (``unread_folders``). A file that isn't UTF-8 text lists, since
+    the listing reads no file, and answers its reason at its first open. A file that
     is already a page counts in neither. A folder over a limit lists
     nothing, so it answers each count as 0, though its walk met the same
     files and folders before it passed the limit."""
@@ -470,24 +495,26 @@ def test_a_save_and_a_look_answer_the_files_they_left_unlisted_and_the_folders_t
     skipped = [
         {"path": "a\\b.md", "reason": "name"},
         {"path": "huge.md", "reason": "too_large"},
-        {"path": "notepad.md", "reason": "not_utf8"},
     ]
-    unlisted = {"listed": 1, "unlisted_files": 3, "unread_folders": 1, "skipped_files": skipped}
-    assert {name: saved[name] for name in NOTHING_LISTED} == unlisted
-    assert {name: look[name] for name in NOTHING_LISTED} == unlisted
+    assert {name: saved[name] for name in NOTHING_LISTED} == {
+        "listed": 2, "unlisted_files": 2, "unread_folders": 1, "skipped_files": skipped,
+    }
+    assert {name: look[name] for name in NOTHING_LISTED} == {
+        "listed": 1, "unlisted_files": 2, "unread_folders": 1, "skipped_files": skipped,
+    }
     assert ({name: over[name] for name in NOTHING_LISTED}, over["over_limit"]) == (NOTHING_LISTED, "markdown_files")
-    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=project)) == ["kept.md", "later.md"]
+    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=project)) == ["kept.md", "later.md", "notepad.md"]
 
 
 @PERMISSION_BITS
 def test_a_save_and_a_look_name_each_file_they_left_unlisted_with_its_reason_sorted_by_path(
     folder_api, factory_home, factory_work_item_project, notes,
 ):
-    """Each answer names the files ``unlisted_files`` counts, sorted by path
-    whichever step skipped them: the walk a name no page holds (``name``),
-    the read a file over the size limit (``too_large``) and one the sidecar
-    may not read (``unreadable``), and the write a file that isn't UTF-8
-    text (``not_utf8``)."""
+    """Each answer names the files ``unlisted_files`` counts, sorted by path:
+    a name no page holds (``name``) and a file the walk found over the size
+    limit (``too_large``). The listing opens no file, so a file that isn't
+    UTF-8 text and one the sidecar may not read list, and their first open
+    answers why the page has no text."""
     project = factory_work_item_project
     _put(folder=notes, path="kept.md", body=b"# Kept\n")
     _put(folder=notes, path="huge.md", body=b"# Huge\n" + b"x" * LIBRARY_MAX_BODY_BYTES)
@@ -504,12 +531,24 @@ def test_a_save_and_a_look_name_each_file_they_left_unlisted_with_its_reason_sor
     skipped = [
         {"path": "a\\b.md", "reason": "name"},
         {"path": "huge.md", "reason": "too_large"},
-        {"path": "latin1.md", "reason": "not_utf8"},
-        {"path": "locked.md", "reason": "unreadable"},
     ]
-    assert (saved["listed"], saved["unlisted_files"], saved["skipped_files"]) == (1, 4, skipped)
-    assert (look["listed"], look["unlisted_files"], look["skipped_files"]) == (0, 4, skipped)
-    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=project)) == ["kept.md"]
+    assert (saved["listed"], saved["unlisted_files"], saved["skipped_files"]) == (3, 2, skipped)
+    assert (look["listed"], look["unlisted_files"], look["skipped_files"]) == (0, 2, skipped)
+    pages = _pages(db_uri=factory_home.db_uri, project_id=project)
+    assert sorted(pages) == ["kept.md", "latin1.md", "locked.md"]
+    locked.chmod(0)
+    try:
+        opened = {
+            path: folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{pages[path].page_id}")
+            for path in ("latin1.md", "locked.md")
+        }
+    finally:
+        locked.chmod(0o644)
+    assert {path: (answer.status_code, answer.json()) for path, answer in opened.items()} == {
+        "latin1.md": (409, {"detail": {"error": "page_file_not_text"}}),
+        "locked.md": (409, {"detail": {"error": "page_file_unreadable"}}),
+    }
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(0,)]
 
 
 def test_a_folder_whose_files_all_list_names_no_skipped_file(folder_api, factory_work_item_project, notes):
@@ -523,14 +562,13 @@ def test_a_folder_whose_files_all_list_names_no_skipped_file(folder_api, factory
 
 
 @POSIX_ONLY
-def test_a_file_gone_or_taken_after_the_walk_is_no_skip_and_a_link_in_its_place_is_unreadable(
+def test_a_file_gone_or_taken_after_the_walk_lists_and_its_first_read_answers_what_replaced_it(
     factory_home, factory_work_item_project, notes, tmp_path, monkeypatch,
 ):
-    """A file deleted, or replaced by a folder, between the walk and its
-    read is no longer in the folder, and a file another listing added
-    first is a page: neither is a skip, so neither counts in
-    ``unlisted_files``. A link the read finds where the walk found the
-    file is one the listing could not read."""
+    """The listing opens no file, so a file deleted, replaced by a folder
+    or by a link after the walk lists as the walk found it, and a file
+    another listing added first is a page: none is a skip. The first read
+    of each changed one keeps no version and answers what the file is now."""
     project = factory_work_item_project
     _put(folder=notes, path="listed.md", body=b"# Listed\n")
     _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=notes)
@@ -557,24 +595,33 @@ def test_a_file_gone_or_taken_after_the_walk_is_no_skip_and_a_link_in_its_place_
         db_uri=factory_home.db_uri, project_id=UUID(project), owner_user_id=OWNER,
     )
 
-    assert (listed.listed, listed.unlisted_files) == (1, 1)
-    assert listed.skipped_files == (library_folder.SkippedFile(path="linked.md", reason="unreadable"),)
-    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=project)) == ["fresh.md", "listed.md"]
+    assert (listed.listed, listed.unlisted_files, listed.skipped_files) == (4, 0, ())
+    pages = _pages(db_uri=factory_home.db_uri, project_id=project)
+    assert sorted(pages) == ["foldered.md", "fresh.md", "gone.md", "linked.md", "listed.md"]
+    refusals = {}
+    for path in ("foldered.md", "gone.md", "linked.md"):
+        with pytest.raises(LibraryError) as refused:
+            library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=pages[path].page_id)
+        refusals[path] = refused.value.code
+    assert refusals == {
+        "foldered.md": "page_file_missing", "gone.md": "page_file_missing", "linked.md": "page_file_link",
+    }
+    assert library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=pages["fresh.md"].page_id).version == 1
+    assert factory_home.rows(sql="SELECT COUNT(*) FROM page_versions") == [(1,)]
 
 
 def test_a_write_that_refuses_a_file_names_it_by_the_refusal_s_reason(
     factory_home, factory_work_item_project, notes, monkeypatch,
 ):
-    """The write's own checks refuse a body over the size limit
-    (``too_large``) and a path or title a page can't hold (``name``). The
-    walk and the read keep such files from the write, so here the write
-    refuses them itself; any other refusal still stops the listing."""
+    """The write's own checks refuse a path or title a page can't hold
+    (``name``). The walk keeps such files from the write, so here the write
+    refuses one itself; any other refusal still stops the listing."""
     project = factory_work_item_project
-    for name in ("big.md", "named.md", "fine.md"):
+    for name in ("named.md", "fine.md"):
         _put(folder=notes, path=name, body=b"# Text\n")
     _set_folder(db_uri=factory_home.db_uri, project_id=project, folder=notes)
     list_file = library_folder.list_folder_file_in_transaction
-    refusals = {"big.md": "page_file_too_large", "named.md": "invalid_argument"}
+    refusals = {"named.md": "invalid_argument"}
 
     def refusing(*, path, **options):
         if path in refusals:
@@ -585,51 +632,38 @@ def test_a_write_that_refuses_a_file_names_it_by_the_refusal_s_reason(
 
     listed = library_folder.list_library_folder(db_uri=factory_home.db_uri, project_id=UUID(project), owner_user_id=OWNER)
 
-    assert (listed.listed, listed.unlisted_files) == (1, 2)
-    assert listed.skipped_files == (
-        library_folder.SkippedFile(path="big.md", reason="too_large"),
-        library_folder.SkippedFile(path="named.md", reason="name"),
-    )
+    assert (listed.listed, listed.unlisted_files) == (1, 1)
+    assert listed.skipped_files == (library_folder.SkippedFile(path="named.md", reason="name"),)
     _put(folder=notes, path="other.md", body=b"# Text\n")
     refusals["other.md"] = "not_your_page"
     with pytest.raises(LibraryError):
         library_folder.list_library_folder(db_uri=factory_home.db_uri, project_id=UUID(project), owner_user_id=OWNER)
 
 
-class _UnstattableEntry:
-    """A scanned entry whose stat fails, as a network volume's can."""
-
-    def __init__(self, entry: os.DirEntry) -> None:
-        self._entry = entry
-
-    def __getattr__(self, name: str):
-        return getattr(self._entry, name)
-
-    def stat(self, *, follow_symlinks: bool = True):
-        raise OSError(errno.EIO, "I/O error")
-
-
 def test_the_walk_names_a_path_no_page_holds_and_a_file_it_could_not_stat(notes, monkeypatch):
     for name in ("refused.md", "unstattable.md", "kept.md"):
         _put(folder=notes, path=name, body=b"# Text\n")
-    scandir, page_location = library_folder.dir_scandir, library_folder.folder_page_location
+    lstat, page_location = library_folder.dir_lstat, library_folder.folder_page_location
 
-    @contextmanager
-    def unstattable_scan(pinned):
-        with scandir(pinned) as scan:
-            yield [_UnstattableEntry(entry) if entry.name == "unstattable.md" else entry for entry in scan]
+    def unstattable(pinned, name):
+        # A stat that fails, as a network volume's can.
+        if name == "unstattable.md":
+            raise OSError(errno.EIO, "I/O error")
+        return lstat(pinned, name)
 
     def refusing(*, folder, path):
         if path == "refused.md":
             raise library.PageLocationError("a path no page holds")
         return page_location(folder=folder, path=path)
 
-    monkeypatch.setattr(library_folder, "dir_scandir", unstattable_scan)
+    monkeypatch.setattr(library_folder, "dir_lstat", unstattable)
     monkeypatch.setattr(library_folder, "folder_page_location", refusing)
 
     walk = library_folder.walk_library_folder(folder=notes)
 
     assert [file.path for file in walk.files] == ["kept.md"]
+    kept = notes / "kept.md"
+    assert walk.files[0].stamp == FileStamp.from_stat(info=kept.lstat())
     assert sorted(walk.skipped, key=lambda file: file.path) == [
         library_folder.SkippedFile(path="refused.md", reason="name"),
         library_folder.SkippedFile(path="unstattable.md", reason="unreadable"),
@@ -640,15 +674,16 @@ def test_an_answer_names_the_first_skipped_files_by_path_up_to_the_limit_and_cou
     folder_api, factory_work_item_project, notes, monkeypatch,
 ):
     monkeypatch.setattr(library_folder, "LIBRARY_SKIPPED_FILES_LIMIT", 3)
+    monkeypatch.setattr(library, "LIBRARY_MAX_BODY_BYTES", 16)
     for name in ("e.md", "b.md", "sub/a.md", "d.md", "c.md"):
-        _put(folder=notes, path=name, body=b"# Caf\xe9\n")
+        _put(folder=notes, path=name, body=b"# Over the limit\n")
     _put(folder=notes, path="kept.md", body=b"# Kept\n")
 
     saved = _save(folder_api, project_id=factory_work_item_project, folder=notes).json()
 
     assert (saved["listed"], saved["unlisted_files"]) == (1, 5)
     assert saved["skipped_files"] == [
-        {"path": path, "reason": "not_utf8"} for path in ("b.md", "c.md", "d.md")
+        {"path": path, "reason": "too_large"} for path in ("b.md", "c.md", "d.md")
     ]
 
 
@@ -2888,6 +2923,8 @@ def test_a_folder_grown_past_the_entry_limit_names_that_limit_until_it_is_back_u
 def test_the_walk_skips_what_no_page_holds_and_never_opens_it(
     folder_api, factory_home, factory_work_item_project, notes, tmp_path, monkeypatch,
 ):
+    """The Save walks the folder once and lists from that walk: it opens
+    the folders it walks and no Markdown file, the ones it lists included."""
     kept = {
         "keep.md": b"# Keep\n", "node_modules_old/old.md": b"# Old\n", "sub/Shout.MD": b"# Shout\n",
         "sub/with space.md": b"# Space\n", f"sub/{NFD_NAME}": b"# NFD\n",
@@ -2904,17 +2941,18 @@ def test_the_walk_skips_what_no_page_holds_and_never_opens_it(
     # Another store's page's file, which that store deletes at its own purge.
     _put(folder=notes, path=_cowork_named(title="Login"), body=b"# Another store's finding\n")
     read, opened = [], []
-    page_snapshot, open_pinned_child = library_folder._page_snapshot, library_folder.open_pinned_child
+    os_open, open_pinned_child = os.open, library_folder.open_pinned_child
 
-    def reading(*, location):
-        read.append(str(location.path().relative_to(_real(notes))))
-        return page_snapshot(location=location)
+    def reading(path, flags, *args, **options):
+        if os.fspath(path).lower().endswith(".md"):
+            read.append(os.fspath(path))
+        return os_open(path, flags, *args, **options)
 
     def opening(pinned, name, **options):
         opened.append(name)
         return open_pinned_child(pinned, name, **options)
 
-    monkeypatch.setattr(library_folder, "_page_snapshot", reading)
+    monkeypatch.setattr(os, "open", reading)
     monkeypatch.setattr(library_folder, "open_pinned_child", opening)
 
     response = _save(folder_api, project_id=factory_work_item_project, folder=notes)
@@ -2922,7 +2960,7 @@ def test_the_walk_skips_what_no_page_holds_and_never_opens_it(
     # A name with a backslash is the one Markdown file the walk counts that no page can hold.
     assert (response.json()["listed"], response.json()["unlisted_files"]) == (len(kept), 1)
     assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == sorted(kept)
-    assert sorted(read) == sorted(kept)
+    assert read == []
     # The Save walks the folder once, and its listing takes that walk.
     assert sorted(opened) == ["findings", "node_modules_old", "sub"]
     assert elsewhere.read_bytes() == b"# secret\n"
@@ -3006,42 +3044,35 @@ def test_a_files_modification_time_converts_without_the_platform_and_clamps_to_w
     assert library_folder._file_time(ns=ns) == at
 
 
-class _FarFutureEntry:
-    """A scanned entry whose modification time is past year 9999."""
-
-    def __init__(self, entry: os.DirEntry) -> None:
-        self._entry = entry
-
-    def __getattr__(self, name: str):
-        return getattr(self._entry, name)
-
-    def stat(self, *, follow_symlinks: bool = True):
-        info = self._entry.stat(follow_symlinks=follow_symlinks)
-        return SimpleNamespace(st_mode=info.st_mode, st_mtime_ns=FAR_FUTURE_NS)
+def _far_future(info: os.stat_result) -> SimpleNamespace:
+    """``info`` with a modification time past year 9999."""
+    return SimpleNamespace(
+        st_dev=info.st_dev, st_ino=info.st_ino, st_nlink=info.st_nlink, st_mode=info.st_mode, st_size=info.st_size,
+        st_mtime_ns=FAR_FUTURE_NS, st_ctime_ns=info.st_ctime_ns,
+    )
 
 
 def test_a_file_dated_past_year_9999_lists_at_the_latest_time_and_the_rest_of_the_folder_lists(
     folder_api, factory_home, factory_work_item_project, notes, monkeypatch,
 ):
-    """A time no ``datetime`` holds, from the walk's lstat or from the read,
-    dates the page at the latest time one holds, so the Save and "Look for
-    new files" answer, and the folder's other files list."""
+    """A time no ``datetime`` holds, from the walk's lstat or from the first
+    read, dates the page at the latest time one holds, so the Save, "Look
+    for new files" and the first open answer, and the folder's other files
+    list."""
     _put(folder=notes, path="future.md", body=b"# Future\n")
     _put(folder=notes, path="now.md", body=b"# Now\n")
-    scandir, page_snapshot = library_folder.dir_scandir, library_folder._page_snapshot
+    lstat, page_snapshot = library_folder.dir_lstat, library._page_snapshot
 
-    @contextmanager
-    def far_future_scan(pinned):
-        with scandir(pinned) as scan:
-            yield [_FarFutureEntry(entry) if entry.name == "future.md" else entry for entry in scan]
+    def far_future_lstat(pinned, name):
+        info = lstat(pinned, name)
+        return _far_future(info) if name == "future.md" else info
 
     def far_future_read(*, location):
         snapshot = page_snapshot(location=location)
         return snapshot._replace(modified_ns=FAR_FUTURE_NS) if location.name == "future.md" else snapshot
 
-    monkeypatch.setattr(library_folder, "dir_scandir", far_future_scan)
+    monkeypatch.setattr(library_folder, "dir_lstat", far_future_lstat)
     walk = library_folder.walk_library_folder(folder=notes)
-    monkeypatch.setattr(library_folder, "_page_snapshot", far_future_read)
 
     response = _save(folder_api, project_id=factory_work_item_project, folder=notes)
 
@@ -3050,17 +3081,26 @@ def test_a_file_dated_past_year_9999_lists_at_the_latest_time_and_the_rest_of_th
     assert (response.status_code, response.json()["listed"]) == (200, 2)
     pages = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)
     assert (pages["future.md"].created_at, pages["future.md"].updated_at) == (latest, latest)
+    # No SQLite column holds the time in nanoseconds, so the page keeps no stamp and its file's next look reads it.
+    assert library.stored_file_stamp(page=pages["future.md"]) is None
+    assert library.stored_file_stamp(page=pages["now.md"]) is not None
     assert _look(folder_api, project_id=factory_work_item_project).status_code == 200
+    monkeypatch.setattr(library, "_page_snapshot", far_future_read)
+    opened = folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{pages['future.md'].page_id}")
+    assert (opened.status_code, opened.json()["version"]) == (200, 1), opened.text
+    assert factory_home.rows(
+        sql="SELECT created_at FROM page_versions WHERE page_id = ?", parameters=(pages["future.md"].page_id,),
+    ) == factory_home.rows(sql="SELECT updated_at FROM library_pages WHERE page_id = ?", parameters=(pages["future.md"].page_id,))
     listed = folder_api.get(FACTORY_LIBRARY_PAGES_PATH, params={"project_id": factory_work_item_project})
     assert listed.status_code == 200 and len(listed.json()["pages"]) == 2
 
 
-def test_a_file_edited_between_the_walk_and_its_read_is_dated_by_the_bytes_read(
+def test_a_file_edited_between_the_walk_and_its_first_read_is_dated_by_the_bytes_read(
     factory_home, factory_work_item_project, notes, monkeypatch,
 ):
-    """A large listing reads a file well after its walk, so the page's
-    version 1 holds the bytes the read found and takes their time, not the
-    time the walk saw."""
+    """The listing dates a page by the walk, and the page's first read
+    keeps version 1 with the bytes it found and their time, not the time
+    the walk saw."""
     file = _put(folder=notes, path="plan.md", body=b"# Plan\n")
     walked, edited = (datetime(2026, 12, day, 9, 30, tzinfo=UTC) for day in (1, 4))
     os.utime(file, (walked.timestamp(), walked.timestamp()))
@@ -3081,12 +3121,14 @@ def test_a_file_edited_between_the_walk_and_its_read_is_dated_by_the_bytes_read(
 
     assert listed.listed == 1
     page = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)["plan.md"]
-    assert (page.created_at, page.updated_at) == (edited, edited)
+    assert (page.created_at, page.updated_at, page.head_version) == (walked, walked, 0)
+    detail = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page.page_id)
+    assert (detail.version, detail.body_markdown) == (1, "# Plan\n\nEdited after the walk.\n")
+    page = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)["plan.md"]
+    assert (page.created_at, page.updated_at) == (walked, edited)
     assert factory_home.rows(
         sql="SELECT created_at FROM page_versions WHERE page_id = ?", parameters=(page.page_id,),
-    ) == factory_home.rows(sql="SELECT created_at FROM library_pages WHERE page_id = ?", parameters=(page.page_id,))
-    detail = library.get_page(db_uri=factory_home.db_uri, owner_user_id=OWNER, page_id=page.page_id)
-    assert detail.body_markdown == "# Plan\n\nEdited after the walk.\n"
+    ) == factory_home.rows(sql="SELECT updated_at FROM library_pages WHERE page_id = ?", parameters=(page.page_id,))
 
 
 def test_a_plan_offers_a_project_page_files_name_in_any_ascii_case_and_no_other_spelling(
@@ -3185,8 +3227,9 @@ def test_a_plan_offers_the_exact_spelling_before_its_other_spellings():
     are two files, and a project has one Context. The ticket names
     ``context.md``, so it is the one the plan offers."""
     at = datetime(2026, 12, 4, tzinfo=UTC)
+    stamp = FileStamp(1, 1, 1, stat.S_IFREG | 0o644, 8, 0, 0)
     walk = library_folder.FolderWalk(files=[
-        library_folder.FolderFile(path=path, changed_at=at)
+        library_folder.FolderFile(path=path, changed_at=at, stamp=stamp)
         for path in ("Context.md", "LOG.md", "README.md", "Readme.md", "a.md", "context.md", "docs/context.md", "log.MD")
     ])
 
@@ -3235,13 +3278,15 @@ def test_a_cowork_named_file_in_another_case_that_no_page_here_holds_is_skipped(
 
 
 def test_a_file_no_page_keeps_is_skipped_and_the_rest_list(folder_api, factory_home, factory_work_item_project, notes):
+    """A file over the size limit is skipped by its size alone. A file that
+    isn't UTF-8 text lists, since the listing reads no file."""
     _put(folder=notes, path="latin1.md", body=b"caf\xe9\n")
     _put(folder=notes, path="huge.md", body=b"a" * (2 * 1024 * 1024 + 1))
     _put(folder=notes, path="fine.md", body=b"# Fine\n")
 
-    assert _save(folder_api, project_id=factory_work_item_project, folder=notes).json()["listed"] == 1
+    assert _save(folder_api, project_id=factory_work_item_project, folder=notes).json()["listed"] == 2
 
-    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == ["fine.md"]
+    assert sorted(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == ["fine.md", "latin1.md"]
 
 
 # --- The ignore files ----------------------------------------------------------
@@ -3801,13 +3846,17 @@ def test_a_page_a_save_found_at_its_own_path_stays_when_its_file_is_ignored(
 
 
 def _two_ignored_listed_pages(*, client: TestClient, db_uri: str, project_id: str, notes: Path) -> set[str]:
-    """Save the folder with two evidence files listed as pages, then name
-    their folder in its ``.coworkignore``, and answer the two pages' ids."""
+    """Save the folder with two evidence files listed as pages, open each so
+    it keeps its file as version 1, then name their folder in its
+    ``.coworkignore``, and answer the two pages' ids."""
     for path in ("analysis/r1/a.md", "analysis/r1/b.md"):
         _put(folder=notes, path=path, body=b"# Evidence\n\nRaw output.\n")
     assert _save(client, project_id=project_id, folder=notes).json()["listed"] == 2
+    ids = {page.page_id for page in _pages(db_uri=db_uri, project_id=project_id).values()}
+    for page_id in ids:
+        assert client.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").json()["version"] == 1
     _put(folder=notes, path=".coworkignore", body=b"analysis/\n")
-    return {page.page_id for page in _pages(db_uri=db_uri, project_id=project_id).values()}
+    return ids
 
 
 def _list(*, db_uri: str, project_id: str, **options) -> None:
@@ -4073,17 +4122,17 @@ def _listed_at(*, factory_home) -> str | None:
     return listed_at
 
 
-@pytest.mark.parametrize(("stop_at", "pages", "reads"), [
-    # The reads stop before the sixth file, and the fifth, read for the next batch, is dropped.
-    pytest.param("after-the-first-write", 4, 5, id="after-the-first-write"),
-    # Reading the last file closes the second batch, whose write doesn't run.
-    pytest.param("while-the-last-file-reads", 4, 9, id="while-the-last-file-reads"),
+@pytest.mark.parametrize(("stop_at", "pages", "taken"), [
+    # The batches stop before the fifth file.
+    pytest.param("after-the-first-write", 4, 4, id="after-the-first-write"),
+    # Taking up the last file closes the third batch, whose write doesn't run.
+    pytest.param("while-the-last-file-is-taken", 8, 9, id="while-the-last-file-is-taken"),
 ])
-def test_a_stop_ends_the_listing_before_its_next_read_or_write_and_the_next_listing_lists_the_rest(
-    factory_home, factory_work_item_project, notes, monkeypatch, stop_at, pages, reads,
+def test_a_stop_ends_the_listing_before_its_next_file_or_write_and_the_next_listing_lists_the_rest(
+    factory_home, factory_work_item_project, notes, monkeypatch, stop_at, pages, taken,
 ):
     """A shutdown sets the start listing's stop, which the listing checks
-    before each file's read and before each batch's write. The batches
+    before it takes up each file and before each batch's write. The batches
     written stay, ``listed_at`` stays as it was, since files are left
     unlisted, and the next listing lists the rest."""
     monkeypatch.setattr(library_folder, "LISTING_BATCH_PAGES", 4)
@@ -4092,27 +4141,27 @@ def test_a_stop_ends_the_listing_before_its_next_read_or_write_and_the_next_list
     _set_folder(db_uri=factory_home.db_uri, project_id=factory_work_item_project, folder=notes)
     stop = threading.Event()
     read = []
-    page_snapshot, list_batch = library_folder._page_snapshot, library_folder._list_batch
+    file_state, list_batch = library_folder._unread_file_state, library_folder._list_batch
 
-    def reading(*, location):
-        read.append(location.name)
-        if stop_at == "while-the-last-file-reads" and location.name == "note 8.md":
+    def taking(*, stamp):
+        read.append(stamp)
+        if stop_at == "while-the-last-file-is-taken" and len(read) == 9:
             stop.set()
-        return page_snapshot(location=location)
+        return file_state(stamp=stamp)
 
     def writing(**options):
         list_batch(**options)
         if stop_at == "after-the-first-write":
             stop.set()
 
-    monkeypatch.setattr(library_folder, "_page_snapshot", reading)
+    monkeypatch.setattr(library_folder, "_unread_file_state", taking)
     monkeypatch.setattr(library_folder, "_list_batch", writing)
 
     stopped = library_folder.list_library_folder(
         db_uri=factory_home.db_uri, project_id=UUID(factory_work_item_project), owner_user_id=OWNER, stop=stop,
     )
 
-    assert (stopped.listed, len(read)) == (pages, reads)
+    assert (stopped.listed, len(read)) == (pages, taken)
     assert len(_pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)) == pages
     assert _listed_at(factory_home=factory_home) is None
     monkeypatch.setattr(library_folder, "_list_batch", list_batch)
@@ -4313,6 +4362,7 @@ def test_the_start_removes_what_a_killed_write_left_in_a_library_folder_and_noth
         folder_api=folder_api, factory_home=factory_home, project_id=factory_work_item_project, notes=notes,
     )
     monday = _pages(db_uri=factory_home.db_uri, project_id=factory_work_item_project)["journal/monday.md"]
+    assert folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{monday.page_id}").json()["version"] == 1
     _save_page(db_uri=factory_home.db_uri, page_id=monday.page_id, body=b"# A new Monday entry\n")
     pages = {
         scene.finding.parent / _staged(of=scene.finding.name): scene.finding,
@@ -4767,9 +4817,9 @@ def test_a_listed_file_s_first_version_is_an_outside_writer_s_at_every_listing_a
     folder_api, factory_home, factory_work_item_project, tmp_path,
 ):
     """A listing can't know who wrote a file it finds on disk, the person, their editor, a sync or an agent; it
-    knows only that Cowork didn't. So a Save, Look for new files and the sidecar's start each list a file with an
-    outside writer no session is named for as its version 1. A save and a restore of the page through Cowork's
-    window are the person's."""
+    knows only that Cowork didn't. So a file a Save, Look for new files or the sidecar's start lists has no
+    version until its first read, which keeps it as version 1 by an outside writer no session is named for. A
+    save and a restore of the page through Cowork's window are the person's."""
     notes = tmp_path / "notes"
     _put(folder=notes, path="saved.md", body=b"# Saved\n")
     project_id = factory_work_item_project
@@ -4780,6 +4830,11 @@ def test_a_listed_file_s_first_version_is_an_outside_writer_s_at_every_listing_a
     library_folder.list_library_folders_at_start(db_uri=factory_home.db_uri)
 
     pages = _pages(db_uri=factory_home.db_uri, project_id=project_id)
+    assert {path: _versions(factory_home=factory_home, page_id=page.page_id) for path, page in pages.items()} == {
+        "saved.md": [], "looked.md": [], "started.md": [],
+    }
+    for page in pages.values():
+        assert folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page.page_id}").json()["version"] == 1
     assert {path: _versions(factory_home=factory_home, page_id=page.page_id) for path, page in pages.items()} == {
         "saved.md": [(1, "external", None)], "looked.md": [(1, "external", None)],
         "started.md": [(1, "external", None)],
@@ -4818,6 +4873,8 @@ def test_a_save_a_restore_and_a_file_restore_from_the_window_land_in_a_listed_fi
     file = _put(folder=notes, path=name, body=b"# Notes\n")
     assert _save(folder_api, project_id=project_id, folder=notes).json()["listed"] == 1
     page_id = _pages(db_uri=factory_home.db_uri, project_id=project_id)[name].page_id
+    # The window saves a page it opened, and the open keeps the file as version 1.
+    assert folder_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}").json()["version"] == 1
 
     saved = folder_api.post(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions", json={
         "base_version": 1, "body_markdown": "# Notes\n\nA line from Cowork's editor.\n", "save_id": str(uuid4()),

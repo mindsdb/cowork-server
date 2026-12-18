@@ -301,9 +301,10 @@ def test_a_list_names_a_missing_listed_file_and_watches_each_file_at_its_own_pat
         folder = library.LibraryFolder(
             base=own_folder.folder.parent, names=(own_folder.folder.name, *below), fixed=1, host_root=True,
         )
+        # A page listed with its bytes keeps no stamp until a read proves one.
         return library.WatchedPage(page_id, own_folder.project_id, library.WatchedFolder(
             project_id=own_folder.project_id, folder=folder, relative="/".join(below),
-        ))
+        ), None)
 
     assert library.page_watch_targets(db_uri=factory_home.db_uri).pages == {
         kept: watched(page_id=kept_id, below=("reports", "Q4 review")),
