@@ -35,11 +35,11 @@ def shell(call_id, command):
     }
 
 
-def task(service, model, path, mode, monkeypatch):
+def task(service, model, path, mode, monkeypatch, project_id=None):
     monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
     session = service.create_session(
         SessionCreateRequest(
-            path=str(path),
+            path=None if project_id else str(path), project_id=project_id,
             workspace_mode=WorkspaceMode.in_place,
             prompt="Check the disposable test files.",
             permission_mode=mode,
@@ -115,7 +115,28 @@ def test_local_probe(monkeypatch, tmp_path):
         print("STAGING", original.supported, original.worktree_unavailable_code)
         assert WorkspaceMode.in_place not in original.supported
         assert original.windows_local_setup
-        options = service.setup_windows_local(str(folder), None)
+        project_id = None
+        if place == "downloads" and mode == PermissionMode.workspace:
+            from cowork.coding.project_models import ProjectCreateRequest, ProjectFolder
+            project_id = service.projects.create(ProjectCreateRequest(
+                name="Native", folders=[ProjectFolder(id="app", name="App", path=str(folder))],
+                default_engine_id="codex", default_model="gpt-5.5",
+            )).id
+        options = service.setup_windows_local(None if project_id else str(folder), project_id)
+        if downloads:
+            import subprocess
+            from cowork.coding.windows_ancestors import recover
+            code = """import os,sys
+from pathlib import Path
+from cowork.coding.windows_ancestors import access
+with access(Path(sys.argv[1])):
+    os._exit(23)
+"""
+            assert subprocess.run([sys.executable, "-c", code, str(folder)], timeout=30).returncode == 23
+            assert snapshot() != before
+            recover()
+            assert snapshot() == before
+            print("RESTORED orphan grants", flush=True)
         assert options.windows_local_ready
 
 
@@ -204,7 +225,7 @@ def test_local_probe(monkeypatch, tmp_path):
         try:
             initial = ScriptedModel([])
             try:
-                sid = task(service, initial, folder, mode, monkeypatch)
+                sid = task(service, initial, folder, mode, monkeypatch, project_id)
                 assert service.get_session(sid).writes_allowed is False
                 time.sleep(0.5)
                 allowed = service.update_session_config(sid, SessionUpdateRequest(writes_allowed=True))
