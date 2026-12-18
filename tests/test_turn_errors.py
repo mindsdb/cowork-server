@@ -19,6 +19,7 @@ import re
 import sys
 from contextlib import contextmanager
 from types import ModuleType
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -3385,9 +3386,11 @@ def test_a_view_only_workspace_names_itself_rather_than_an_unexpected_error(carr
         inner.response.headers["X-MindsHub-Deny-Detail"] = "workspace_read_only"
     else:
         inner.body["deny_detail"] = "workspace_read_only"
-    code, message = te.friendly_turn_error(exc)
+    with patch("cowork.services.inference_key.remint_after_view_only") as remint:
+        code, message = te.friendly_turn_error(exc)
     assert code == te.GENERIC_TURN_ERROR_CODE
     assert message == te.WORKSPACE_READ_ONLY_USER_MESSAGE
+    remint.assert_called_once()
 
 
 def test_anton_zdr_error_keeps_its_copy_in_process():

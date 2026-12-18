@@ -1572,6 +1572,10 @@ def _classify_turn_error(
 
     # The key's owner may now only view its workspace: same origin rules, its own copy.
     if _is_model_restricted(exc=exc, detail=_DENY_DETAIL_WORKSPACE_READ_ONLY):
+        # On a desktop the held key stays bound to that workspace for up to an hour; replace it now.
+        from cowork.services.inference_key import remint_after_view_only
+
+        remint_after_view_only()
         return GENERIC_TURN_ERROR_CODE, WORKSPACE_READ_ONLY_USER_MESSAGE
 
     # Anton exhausted its rate-limit wait budget and re-raised with the code;

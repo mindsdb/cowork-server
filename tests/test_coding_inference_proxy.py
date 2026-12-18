@@ -644,7 +644,11 @@ async def test_proxy_names_a_view_only_workspace_instead_of_asking_to_sign_in(mo
         [httpx.Response(403, json={"error": {"message": "view only"}}, headers={"x-mindshub-deny-detail": "workspace_read_only"})],
     )
 
+    reminted = []
+    monkeypatch.setattr("cowork.services.inference_key.remint_after_view_only", lambda: reminted.append(True))
+
     response = await _proxy()
 
     assert response.status_code == 400
     assert response.headers["x-mindshub-error-code"] == "workspace_read_only"
+    assert reminted == [True]

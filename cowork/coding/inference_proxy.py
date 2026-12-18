@@ -320,6 +320,11 @@ async def proxy_inference(request: Request, path: str, credentials: EngineCreden
             detail = upstream_deny_detail(raw, upstream.headers.get("x-mindshub-deny-detail"))
             if detail in KEPT_DENY_DETAILS:
                 code = detail
+            if detail == WORKSPACE_READ_ONLY_DETAIL:
+                # The coding task's key is view-only now; on a desktop, replace it.
+                from cowork.services.inference_key import remint_after_view_only
+
+                remint_after_view_only()
         return _terminal_response(upstream, raw, code)
     return _UpstreamStreamingResponse(upstream)
 
