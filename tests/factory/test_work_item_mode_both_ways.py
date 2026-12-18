@@ -35,7 +35,7 @@ from tests.factory.work_item_mode_both_ways import PROJECT_RUN, capture
 
 api = test_start_box.api
 FIXTURE = Path(__file__).parent / "fixtures" / "work_item_mode_both_ways_7596401b4.json"
-HEAD_FIXTURE = Path(__file__).parent / "fixtures" / "work_item_mode_both_ways_1dfd2ee32.json"
+HEAD_FIXTURE = Path(__file__).parent / "fixtures" / "work_item_mode_both_ways_1c2f236c4.json"
 PICK_MODEL = "claude-opus-5-5"
 MANUAL = {"permission_mode": "default", "ask_first": True}
 AUTO = {"permission_mode": "auto", "ask_first": False}
@@ -157,11 +157,11 @@ async def test_each_cell_gives_the_heads_rule_and_each_change_has_its_reason(api
 
 
 def test_the_head_column_captured_at_its_commit_holds_the_rule():
-    """The head's column as captured in an export of 1dfd2ee32, the last commit that changes the rule, kept beside
+    """The head's column as captured in an export of 1c2f236c4, the last commit that changes the rule, kept beside
     the base's."""
     base = json.loads(FIXTURE.read_text())
     head = json.loads(HEAD_FIXTURE.read_text())
-    assert (head["commit"], head["tree"]) == ("1dfd2ee32", "head-1dfd2ee32")
+    assert (head["commit"], head["tree"]) == ("1c2f236c4", "head-1c2f236c4")
     assert [cell["id"] for cell in head["cells"]] == [cell["id"] for cell in base["cells"]]
     for old, new in zip(base["cells"], head["cells"], strict=True):
         assert new == head_rule(old)[0], old["id"]
