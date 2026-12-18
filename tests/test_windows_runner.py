@@ -193,3 +193,24 @@ def test_distinguishes_missing_group_from_failed_lookup(monkeypatch, tmp_path, c
     monkeypatch.setitem(sys.modules, "win32security", SimpleNamespace(LookupAccountName=lookup, error=LookupFailure))
     monkeypatch.setitem(sys.modules, "ntsecuritycon", SimpleNamespace())
     assert check_sandbox._has_sandbox_read_grant(tmp_path) is expected
+
+
+def test_an_unknown_grant_is_logged_once(monkeypatch, tmp_path, caplog):
+    from types import SimpleNamespace
+
+    machines = []
+
+    def lookup(machine, name):
+        machines.append(machine)
+        raise OSError("lookup failed")
+
+    monkeypatch.setitem(sys.modules, "win32security", SimpleNamespace(LookupAccountName=lookup, error=RuntimeError))
+    monkeypatch.setitem(sys.modules, "ntsecuritycon", SimpleNamespace())
+    monkeypatch.setattr(check_sandbox, "_grant_check_warned", False)
+    with caplog.at_level("WARNING", logger=check_sandbox.logger.name):
+        assert check_sandbox._has_sandbox_read_grant(tmp_path) is None
+        assert check_sandbox._has_sandbox_read_grant(tmp_path) is None
+    assert machines == [None, None]
+    assert [record.message for record in caplog.records].count(
+        "Cannot check the Windows sandbox folder grant; Git reads will not retry: lookup failed"
+    ) == 1

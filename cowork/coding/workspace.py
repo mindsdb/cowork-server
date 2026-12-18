@@ -405,8 +405,9 @@ class GitRunner:
                     common = self.run(working_directory, "rev-parse", "--git-common-dir", check=False, environment=environment)
                     storage = self.filter_storage(working_directory, (working_directory / common.stdout.strip()).resolve()) if common.returncode == 0 else []
                     if sys.platform == "win32":
-                        # The runner starts under a different account. Its executable
-                        # search path need not include a per-user Git installation.
+                        # The runner starts under a different account whose search
+                        # path may not find Git. A Git installed under the user's
+                        # profile may still be unreadable to that account.
                         executable = shutil.which("git.exe")
                         if executable and os.path.isabs(executable):
                             argv[0] = executable

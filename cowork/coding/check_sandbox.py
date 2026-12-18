@@ -8,6 +8,7 @@ Only selected platform settings and explicit project variables are inherited.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
@@ -22,6 +23,8 @@ from urllib.parse import urlsplit
 from cowork.coding.contracts import PermissionMode
 from cowork.coding.engines.codex_config import toml_string
 from cowork.coding.workspace import WorkspaceError, _org_mode
+
+logger = logging.getLogger(__name__)
 
 # A new server variable stays private unless it is deliberately listed here.
 # These names cover process launch, paths, locale and Git author identity on
@@ -215,19 +218,31 @@ def is_runner_directory_error(result: subprocess.CompletedProcess[str]) -> bool:
     )
 
 
+_grant_check_warned = False
+
+
+def _grant_unknown(reason: object) -> None:
+    # Without the check the retry never runs, so a failing lookup must not be silent.
+    global _grant_check_warned
+    if not _grant_check_warned:
+        _grant_check_warned = True
+        logger.warning("Cannot check the Windows sandbox folder grant; Git reads will not retry: %s", reason)
+    return None
+
+
 def _has_sandbox_read_grant(cwd: Path) -> bool | None:
     """Look for the read/execute grant added by Codex's background setup helper."""
     try:
         import ntsecuritycon
         import win32security
-    except ImportError:
-        return None
+    except ImportError as exc:
+        return _grant_unknown(exc)
     try:
-        group, _, _ = win32security.LookupAccountName(".", "CodexSandboxUsers")
+        group, _, _ = win32security.LookupAccountName(None, "CodexSandboxUsers")
         descriptor = win32security.GetFileSecurity(str(cwd), win32security.DACL_SECURITY_INFORMATION)
         acl = descriptor.GetSecurityDescriptorDacl()
         if acl is None:
-            return None
+            return _grant_unknown("the folder has no access list")
         required = ntsecuritycon.FILE_GENERIC_READ | ntsecuritycon.FILE_GENERIC_EXECUTE
         for index in range(acl.GetAceCount()):
             ace = acl.GetAce(index)
@@ -241,9 +256,9 @@ def _has_sandbox_read_grant(cwd: Path) -> bool | None:
         # First setup can create the local group during the initial launch.
         if exc.winerror == 1332:  # ERROR_NONE_MAPPED
             return False
-        return None
-    except OSError:
-        return None
+        return _grant_unknown(exc)
+    except OSError as exc:
+        return _grant_unknown(exc)
 
 
 def run_windows_read(
