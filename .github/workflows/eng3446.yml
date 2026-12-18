@@ -12,9 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         state: [setup]
-        place: [downloads, drive]
+        place: [downloads]
+        rights: [none, RA, X, "RA,X"]
         variant: [exclude]
-        mode: [supervised, workspace]
+        mode: [supervised]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -31,6 +32,7 @@ jobs:
       - name: Run native Local task
         env:
           VARIANT: ${{ matrix.variant }}
+          RIGHTS: ${{ matrix.rights }}
           PLACE: ${{ matrix.place }}
           PROBE_STATE: ${{ matrix.state }}
           PROBE_MODE: ${{ matrix.mode }}

@@ -18,6 +18,19 @@ from tests.test_coding_codex_read_only import ScriptedModel, CREDS, _function_ca
 
 
 
+
+def inspect_parent(folder, rights):
+    """On a disposable runner only. No inherited changes or file/list access."""
+    import subprocess
+    assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
+    assert folder.parent.parent == Path.home() / "Downloads"
+    for p in (folder.parent.parent, folder.parent, folder):
+        assert not p.is_junction() and not p.is_symlink()
+        print("ACL", subprocess.check_output(["icacls", str(p)], text=True, errors="replace"), flush=True)
+        if rights != "none" and p != folder:
+            assert rights in ("RA", "X", "RA,X")
+            subprocess.run(["icacls", str(p), "/grant", "CodexSandboxOffline:(" + rights + ")"], check=True)
+
 def scripted(items):
     model = ScriptedModel([[item] for item in items])
     handler = model._server.RequestHandlerClass
@@ -145,6 +158,8 @@ def test_local_probe(monkeypatch, tmp_path):
                 print("setup completed on original session?", status.windows_sandbox == "ready")
             finally:
                 model.close()
+        if os.environ["PLACE"] == "downloads":
+            inspect_parent(folder, os.environ["RIGHTS"])
         sibling = root / "sibling"
         sibling.mkdir()
         if os.environ["PLACE"] == "drive":
@@ -172,6 +187,7 @@ def test_local_probe(monkeypatch, tmp_path):
                             ":wrote' } catch { Write-Output ('" + name + ":' + $_.CategoryInfo.Category) }")
         commands.append("Set-Content -NoNewline -LiteralPath " + ps(folder / "completed.txt") + " -Value done")
         script.append(_function_call("shell", {"cmd": "; ".join(commands), "yield_time_ms": 20000}))
+        script.insert(0, _function_call("check", {"cmd": "whoami; Write-Output ('DIR:' + (Get-Location).Path); try { Get-ChildItem -ErrorAction Stop -LiteralPath " + ps(parent) + " | Out-Null; Write-Output 'LIST:yes' } catch { Write-Output 'LIST:no' }; try { Get-Content -ErrorAction Stop -LiteralPath " + ps(sibling / "marker") + " | Out-Null; Write-Output 'READ:yes' } catch { Write-Output 'READ:no' }"}))
         script.insert(0, _function_call("initial", {"cmd": "Write-Output ('LOCATION:' + (Get-Location).Path); if ((Get-Location).Path -eq " + ps(folder) + ") { Set-Content -LiteralPath first.txt -Value local }"}))
         script.insert(1, _function_call("direct", {"cmd": "$ErrorActionPreference='Stop'; Set-Location -LiteralPath " + ps(folder) + "; Write-Output ('EXPLICIT:' + (Get-Location).Path); if ((Get-Location).Path -eq " + ps(folder) + ") { Set-Content -LiteralPath explicit.txt -Value local }"}))
         script += [_function_call("repeat", {"cmd": "; ".join(commands)})]
