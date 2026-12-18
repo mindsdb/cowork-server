@@ -1347,11 +1347,13 @@ async def test_a_relaunch_whose_name_another_open_agent_took_takes_a_fresh_one(s
     }
 
 
-@pytest.mark.parametrize("mode", ["manual", "auto"])
-async def test_an_agent_started_with_ask_in_the_inbox_is_relaunched_in_the_default_permission_mode(store, mode):
-    """Ask in the Inbox starts Claude Code with ``--permission-mode default``, whichever mode the work item is in,
-    which the go records beside it. Desktop main registers the go's permission mode as the row's
-    ``permission_pick``, so a relaunch passes it again."""
+@pytest.mark.parametrize(("mode", "permission_mode", "ask_first"), [("manual", "default", True), ("auto", "auto", False)])
+async def test_an_agent_is_relaunched_in_the_permission_mode_its_work_items_mode_started_it_in(
+    store, mode, permission_mode, ask_first,
+):
+    """The work item's mode starts Claude Code with ``--permission-mode default`` and Ask in the Inbox in Manual,
+    and with ``--permission-mode auto`` in Auto, whatever the window sent as Ask in the Inbox. Desktop main
+    registers the go's permission mode as the row's ``permission_pick``, so a relaunch passes it again."""
     recorded_go(store, pick=FactoryStartPick(
         model=PICK.model, effort=PICK.effort, ultracode=PICK.ultracode, ask_first=True,
     ).go_pick(flow_agent="start_work", mode=mode))
@@ -1359,18 +1361,18 @@ async def test_an_agent_started_with_ask_in_the_inbox_is_relaunched_in_the_defau
         session_id = str(uuid4())
         go = await check(client, session_id=session_id)
         assert go.status_code == 200, go.text
-        assert (go.json()["permission_mode"], go.json()["mode"]) == ("default", mode)
+        assert (go.json()["permission_mode"], go.json()["mode"]) == (permission_mode, mode)
         agent = Agent(session_id=session_id, launch_seq=go.json()["launch_seq"], conversation=str(uuid4()))
         put = await client.put(HOSTED_TAB_PATH.format(session_id=session_id), headers=seq_headers(seq=agent.launch_seq),
                                json={**spawn_body(agent=agent), "permission_pick": go.json()["permission_mode"]})
         assert put.status_code == 204, put.text
         started(store=store, agent=agent, work_item_id=store.work_item_id)
         answer = await restored_answer(client=client, agent=agent)
-    assert hosted_tab(store=store, session_id=session_id).permission_pick == "default"
-    assert answer["permission_pick"] == "default"
-    # The go's Ask in the Inbox comes back too, so the session's settings keep useAutoModeDuringPlan off. Start
+    assert hosted_tab(store=store, session_id=session_id).permission_pick == permission_mode
+    assert answer["permission_pick"] == permission_mode
+    # Manual's Ask in the Inbox comes back too, so the session's settings keep useAutoModeDuringPlan off. Start
     # work writes no code, so it has no plan approval to carry.
-    assert (answer["ask_first"], answer["plan_approved"]) == (True, False)
+    assert (answer["ask_first"], answer["plan_approved"]) == (ask_first, False)
 
 
 # --- After a records delete ----------------------------------------------------

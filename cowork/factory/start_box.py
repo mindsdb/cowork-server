@@ -58,6 +58,7 @@ from cowork.factory.mail import write_notice_in_transaction
 from cowork.factory.models import AskRow, FactoryEventRow, FactoryLaunchCancellation
 from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
+from cowork.factory.project_modes import remember_mode
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, RepositorySelection, SourceLink, WorkItem,
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
@@ -545,7 +546,7 @@ def _record_click(
         # A coordinator runs on no work item, so its start has no mode to keep.
         return record_go_in_transaction(
             db=session, ask_id=row.ask_id,
-            pick=pick.go_pick(flow_agent=proposal.flow_agent, mode=item.mode if item is not None else "manual"),
+            pick=pick.go_pick(flow_agent=proposal.flow_agent, mode=item.mode if item is not None else None),
             start_line=start_line, memory_level=memory_level, go_by="click",
         )
     except GoAskClosed:
@@ -659,6 +660,8 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                 item = patch_work_item_in_transaction(
                     session=session, owner_user_id=owner, work_item_id=item.id, patch=WorkItemPatch(mode=request.mode),
                 )
+                # The project's next work item starts in this pick.
+                remember_mode(session=session, project_id=str(request.project_id), mode=request.mode)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             if not request.waits_for_the_coordinator:
                 _record_click(

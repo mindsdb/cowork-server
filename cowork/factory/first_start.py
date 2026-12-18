@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlmodel import Session, col, select
@@ -11,7 +11,8 @@ from cowork.coding.contracts import PermissionMode, ReasoningEffort
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import OwnEffort, Proposal, StartOwnPicks, harness_offers, proposal_of
 from cowork.factory.contract import (
-    ClaudeStartEffort, CodexEffort, FirstAgent, LaunchMode, ModelId, StartHarness, start_launch_mode, supports_launch_mode,
+    ClaudeStartEffort, CodexEffort, FirstAgent, LaunchMode, ModelId, StartHarness, lacks_auto_mode, start_launch_mode,
+    supports_launch_mode,
 )
 from cowork.factory.go_records import GoPick
 from cowork.factory.kind_of_work import resolve_start_prefill
@@ -62,18 +63,50 @@ class FactoryStartPick(BaseModel):
             raise ValueError("The engine permission mode is a Codex engine setting")
         return self
 
-    def go_pick(self, *, flow_agent: FlowAgent, mode: WorkItemMode) -> GoPick:
-        """The go this click records for ``flow_agent``, in the work item's ``mode`` as it stands. Only the Start
-        box's first Start sets the mode, from its Mode pill, and it sets it before the go; any later start leaves
-        it as it is. Ask in the Inbox starts Claude Code with
-        ``--permission-mode default`` and a Codex tab with its Codex recommendation, which desktop main
-        builds; the go records the Codex engine's mode as the ask showed it."""
+    def go_pick(self, *, flow_agent: FlowAgent, mode: WorkItemMode | None) -> GoPick:
+        """The go this click records for ``flow_agent``, in the work item's ``mode`` as it stands, or None for an
+        agent that runs on no work item, the project's coordinator. Only the Start box's first Start sets the mode,
+        from its Mode pill, and it sets it before the go; any later start leaves it as it is, so each agent takes
+        the mode the work item holds at its go.
+
+        A Claude Code agent of a work item takes its permission mode from the work item's mode, whatever the
+        window sent as ``ask_first`` (``claude_permission``). The coordinator keeps the window's Ask in the Inbox,
+        which starts Claude Code with ``--permission-mode default``. A Codex tab keeps the window's Ask in the
+        Inbox, which starts it with its Codex recommendation in desktop main; the go records the Codex engine's
+        mode as the ask showed it."""
+        if self.harness == "claude_code" and mode is not None:
+            claude = claude_permission(mode=mode, model=self.model)
+            permission_mode, ask_first = claude.permission_mode, claude.ask_first
+        else:
+            permission_mode = "default" if self.ask_first and self.harness == "claude_code" else None
+            ask_first = self.ask_first
         return GoPick(
             flow_agent=flow_agent, harness=self.harness, launch_mode=self.launch_mode, model=self.model,
-            effort=self.effort, ultracode=self.ultracode, mode=mode,
-            permission_mode="default" if self.ask_first and self.harness == "claude_code" else None,
-            ask_first=self.ask_first, engine_permission_mode=self.engine_permission_mode,
+            effort=self.effort, ultracode=self.ultracode, mode=mode or "manual",
+            permission_mode=permission_mode, ask_first=ask_first, engine_permission_mode=self.engine_permission_mode,
         )
+
+
+class ClaudePermission(NamedTuple):
+    """A Claude Code agent's permission at its launch, from its work item's mode (``claude_permission``)."""
+
+    #: The ``--permission-mode`` the agent starts with.
+    permission_mode: Literal["default", "auto"]
+    #: Whether the go records Ask in the Inbox, which desktop main and the plan's approval read.
+    ask_first: bool
+
+
+def claude_permission(*, mode: WorkItemMode, model: str | None) -> ClaudePermission:
+    """The ``--permission-mode`` a Claude Code agent of a work item in ``mode`` on ``model`` starts with, and whether
+    its go asks in the Inbox. Manual starts it in ``default`` with Ask in the Inbox, so each action that needs a
+    permission asks the user. Auto starts it in ``auto``, where Claude Code's classifier decides each action it
+    can, and only what it won't decide asks. A model that can't run auto mode starts as Manual starts it, so its
+    asks reach the Inbox rather than wait on a mode Claude Code won't turn on. Linear and GitHub writes,
+    ``git push`` and ``gh``'s writes ask in both, through the ask rules and the read gate desktop main writes
+    (``claudeAsks`` in cowork's ``src/main/factory/ask-rules.ts``)."""
+    if mode == "manual" or lacks_auto_mode(model=model):
+        return ClaudePermission(permission_mode="default", ask_first=True)
+    return ClaudePermission(permission_mode="auto", ask_first=False)
 
 
 class FactoryFirstStart(BaseModel):

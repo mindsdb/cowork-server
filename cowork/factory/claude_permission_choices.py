@@ -34,7 +34,7 @@ from cowork.factory.claude_bash_rules import command_parts, offers_choices, prom
 from cowork.factory.claude_hook_decisions import (
     AddDirectories, AddRules, AllowedRule, HookAnswer, PermissionDecision, PermissionUpdate, SetMode,
 )
-from cowork.factory.contract import ASKED_COMMANDS
+from cowork.factory.contract import ASKED_COMMANDS, runs_auto_mode
 from cowork.factory.hook_inputs import PermissionRequest
 from cowork.factory.permission_choices import ChoiceWarning, LastingAllow, PermissionChoice
 
@@ -47,10 +47,6 @@ DENY_NOTE = (
 _FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
 #: The modes whose Bash prompt offers auto mode.
 _AUTO_MODE_MODES = {"default", "acceptEdits"}
-#: Claude's model ids name their generation after the family, as in ``claude-opus-5-5``.
-_MODEL_GENERATION = re.compile(r"claude-(?:opus|sonnet|haiku|fable)-([0-9]+)(?:[-.][0-9]+)*(?:\[[a-z0-9]+\])?")
-#: The first generation whose agents Claude Code 2.1.348 offers auto mode to: claude-haiku-4-5's prompts offer none.
-_AUTO_MODE_GENERATION = 5
 
 @dataclass(frozen=True)
 class OfferedChoice:
@@ -180,11 +176,6 @@ def _without_suggestions(payload: PermissionRequest, *, home: str) -> list[Offer
                     [_folder_warning(folder, home=home)])]
 
 
-def _runs_auto_mode(model: str | None) -> bool:
-    match = _MODEL_GENERATION.fullmatch(model or "")
-    return match is not None and int(match[1]) >= _AUTO_MODE_GENERATION
-
-
 def _suggested_rules(suggested: list[_SuggestedRules | _SuggestedDirectories | _SuggestedMode]) -> list[AllowedRule]:
     return [AllowedRule(tool_name=one.tool_name, rule_content=one.rule_content)
             for item in suggested if isinstance(item, _SuggestedRules) for one in item.rules]
@@ -237,7 +228,7 @@ def _bash_choices(payload: PermissionRequest, *, home: str) -> list[OfferedChoic
     elif kept_rules := [AllowedRule(tool_name="Bash", rule_content=rule) for rule in prompt_rules(command, bash)]:
         offered.append(_choice("allow_rule", [_rule_text(rule) for rule in kept_rules], [AddRules(rules=kept_rules)],
                                [_rule_warning(rule) for rule in kept_rules]))
-    if payload.permission_mode in _AUTO_MODE_MODES and _runs_auto_mode(payload.model):
+    if payload.permission_mode in _AUTO_MODE_MODES and runs_auto_mode(model=payload.model):
         offered.append(_choice("allow_auto", [], [SetMode(mode="auto")], []))
     return offered
 
