@@ -593,3 +593,22 @@ At 0.85, the same runs give:
 Like 0.8, this was chosen after seeing held-out and the fresh set, so neither is a clean estimate at 0.85.
 
 Liquid's d1.3 family is the target for the route; on Jev, most requests now fall back to the LLM. No new requests were made for this change; the numbers come from the recorded runs.
+
+## route, one yes per risky action (2026-12-18)
+
+The operator no longer asks before a call: `call_contact` and `operate_computer` have no `confirmed`
+argument, and the app asks once, at the click. The decisions model now takes `call_contact` on the fast
+path, so both route sets were run again (the call cases' `confirmed` labels dropped; nothing else
+changed). Each model at its threshold:
+
+| set | model | t | coverage @t | accuracy @t | held-out @t | wrong acting picks |
+|---|---|---|---|---|---|---|
+| route (76) | d1.3 | 0.6 | 94.7% | 100% | 100% / 95.8% | 0 |
+| route (76) | d1.3-ultra | 0.7 | 93.4% | 100% | 100% / 87.5% | 0 |
+| route (76) | jev-1.13.0 | 0.85 | 61.8% | 100% | 100% / 54.2% | 0 |
+| route_fresh (30) | d1.3 | 0.6 | 90.0% | 100% | 100% / 100% | 0 |
+| route_fresh (30) | d1.3-ultra | 0.7 | 73.3% | 100% | 100% / 66.7% | 0 |
+| route_fresh (30) | jev-1.13.0 | 0.85 | 46.7% | 100% | 100% / 50.0% | 0 |
+
+`call_contact` was chosen only for the four call requests (call_00-02, f_oth_00), at p 0.81-1.0 on every
+model, and never for any other case.
