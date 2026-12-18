@@ -249,6 +249,23 @@ def _decisions_kwargs(config_cls: Any, decisions: "tuple[Any, str] | None") -> d
     return _decisions_block(decisions)
 
 
+#: The person's "Ask before" switches, as anton's ComputerConfig names them.
+ASK_BEFORE = {
+    "ask_before_delete": "computer_ask_before_delete",
+    "ask_before_buy": "computer_ask_before_buy",
+    "ask_before_send": "computer_ask_before_send",
+}
+
+
+def _ask_before_kwargs(config_cls: Any, user_settings: "UserSettings | None") -> dict[str, bool]:
+    """The switches a ComputerConfig declares (mindsdb/anton#989), from the
+    person's settings; nothing for an older config, which keeps its own."""
+    if user_settings is None:
+        return {}
+    fields = getattr(config_cls, "model_fields", None) or {}
+    return {field: bool(getattr(user_settings, setting)) for field, setting in ASK_BEFORE.items() if field in fields}
+
+
 _missing_logged = False
 
 
@@ -269,10 +286,13 @@ def computer_config_class() -> Any | None:
 
 def desktop_computer_config(
     bridge: LocalComputerBridge | None = None, *, decisions: "tuple[Any, str] | None" = None,
+    user_settings: "UserSettings | None" = None,
 ) -> Any | None:
     """An in-process turn's computer: the bridge the desktop app registered,
     as anton's ``ComputerConfig(url, key, version)``, with the decisions
-    model (``computer_decisions``) where the config takes one. The key goes
+    model (``computer_decisions``) and the person's "Ask before" switches
+    (*user_settings*' ``computer_ask_before_*``) where the config takes
+    them. The key goes
     as the SecretStr anton's config holds it as, so its repr stays masked.
     ``confirmations`` stays anton's default (on). None when the
     app registered none or anton has no computer tool. A config anton
@@ -286,7 +306,7 @@ def desktop_computer_config(
     try:
         return config_cls(
             url=bridge.url, key=bridge.key, version=bridge.version,
-            **_decisions_kwargs(config_cls, decisions),
+            **_decisions_kwargs(config_cls, decisions), **_ask_before_kwargs(config_cls, user_settings),
         )
     except Exception as exc:
         logger.warning(

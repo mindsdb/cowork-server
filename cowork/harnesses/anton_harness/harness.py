@@ -2800,7 +2800,9 @@ async def _computer_config(
     # The browser's decisions model scores the steps' risk; under ZDR only
     # the organization's own. The fast planner is the session's coding model,
     # from the same provider settings as every turn: nothing overrides it here.
-    return desktop_computer_config(decisions=computer_decisions(user, zdr_on=turn_zdr is not ZdrState.OFF))
+    return desktop_computer_config(
+        decisions=computer_decisions(user, zdr_on=turn_zdr is not ZdrState.OFF), user_settings=user,
+    )
 
 
 async def _browser_config(

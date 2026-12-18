@@ -72,6 +72,9 @@ class _AntonComputerConfig(BaseModel):
     decisions: DecisionsTarget | None = None
     decisions_proxy: DecisionsProxy | None = None
     confirmations: bool = True
+    ask_before_delete: bool | None = True
+    ask_before_buy: bool | None = None
+    ask_before_send: bool | None = None
 
 
 def _install_anton_computer(monkeypatch, config_cls) -> None:
@@ -664,7 +667,9 @@ def _turn_config(user, *, channel_context=None, zdr=ZdrState.OFF):
 def test_a_turn_gets_the_bridge_as_antons_computer_config(anton_has_computer):
     runtime_credential.set_computer_bridge(BRIDGE)
     config = _turn_config(_settings(computer_control_enabled=True))
-    assert config == anton_has_computer(url=REGISTRATION["url"], key=KEY, version=1)
+    assert config == anton_has_computer(
+        url=REGISTRATION["url"], key=KEY, version=1, ask_before_delete=True, ask_before_buy=False, ask_before_send=False,
+    )
     assert config.key.get_secret_value() == KEY and KEY not in repr(config)
 
 
@@ -857,3 +862,24 @@ async def test_voice_operates_the_mac_only_through_the_whole_gate_on_an_anton_wi
         assert await voice_ep._computer_usable(LOCAL_SCOPE, ZdrState.ON) is False
     finally:
         runtime_credential.clear_computer_bridge()
+
+
+def test_the_ask_before_switches_reach_anton():
+    """The person's switches go into anton's ComputerConfig, which its gate reads."""
+    config = svc.desktop_computer_config(BRIDGE, user_settings=_settings(
+        computer_ask_before_delete=False, computer_ask_before_buy=True, computer_ask_before_send=True,
+    ))
+    assert (config.ask_before_delete, config.ask_before_buy, config.ask_before_send) == (False, True, True)
+    defaults = svc.desktop_computer_config(BRIDGE, user_settings=_settings())
+    assert (defaults.ask_before_delete, defaults.ask_before_buy, defaults.ask_before_send) == (True, False, False)
+
+
+def test_an_anton_without_the_switches_gets_none(monkeypatch):
+    class Older(BaseModel):
+        model_config = ConfigDict(frozen=True, extra="forbid")
+        url: str
+        key: SecretStr
+        version: int = 1
+
+    _install_anton_computer(monkeypatch, Older)
+    assert svc.desktop_computer_config(BRIDGE, user_settings=_settings(computer_ask_before_send=True)) is not None
