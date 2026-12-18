@@ -5,7 +5,7 @@ The eval's targets (ARCHITECTURE.md): step p50 at or under 1.2 s without a frame
 How to run (from cowork-server/), with a MindsHub API key for the environment named in MINDS_URL:
 
 ```
-MINDS_API_KEY=... MINDS_URL=https://api.staging.mindshub.ai \
+MINDS_API_KEY=... MINDS_URL=$MINDSHUB_API_URL \
   uv run python -m evals.voice_agent.run --set intent --models jev-latest,jev-preview --repeat 2 --record --label "baseline"
 ```
 
@@ -367,7 +367,7 @@ Frames are real screenshots: they stay in a local directory outside the reposito
 **Which models take images:**
 - **d1.3 and d1.3-ultra:** yes, through Liquid's `images` (data URLs). A synthetic test picture was answered right by both. Its 400×300 JPEG cost 245 input tokens in all, and $0.0000049 (d1.3) or $0.0000103 (d1.3-ultra) for the call.
 - **jev-1.13.0 through MindsHub production:** no. A request with `images` was refused with 400 "Invalid request." (2026-12-18), so the router doesn't send images to Jev (`tool_router` capabilities) until mindshub_inference#819 ships.
-- **The combined PR environment** (api-pr-cowork-server-1426.dev.mindshub.ai): the production test key is refused with 401, so Jev frames weren't run.
+- **The combined PR environment** (its MindsHub API URL in MINDS_URL): the production test key is refused with 401, so Jev frames weren't run.
 
 ### 2026-12-18 06:09 UTC - steps-frames
 

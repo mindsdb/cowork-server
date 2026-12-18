@@ -17,7 +17,7 @@ from cowork.server import create_app
 from cowork.services import tool_router, voice_tools
 
 BEARER = "Bearer user-jwt"
-TARGET = jev_route.JevTarget.mindshub("https://api-pr-cowork-1.dev.mindshub.ai/v1", BEARER)
+TARGET = jev_route.JevTarget.mindshub("https://api.mindshub.ai/v1", BEARER)
 
 
 def _fn(name, description="", properties=None, required=None):
@@ -30,7 +30,7 @@ def _fn(name, description="", properties=None, required=None):
 CANDIDATES = [
     {"id": "c1", "role": "AXTextField", "label": "Search", "value": "", "path": "Zoom > Contacts", "focused": True},
     {"id": "c2", "role": "AXButton", "label": "Call", "path": "Zoom > Contacts > Alejandro"},
-    {"id": "c3", "role": "AXRow", "label": "Alejandro Cantu", "value": "Online", "path": "Zoom > Contacts", "enabled": False},
+    {"id": "c3", "role": "AXRow", "label": "Alejandro Rivera", "value": "Online", "path": "Zoom > Contacts", "enabled": False},
 ]
 
 
@@ -57,7 +57,7 @@ def _decisions(monkeypatch, available: bool = True, *, zdr_on: bool = False):
     from cowork.services import quick_edit
     from cowork.services.quick_edit import Decisions
 
-    decisions = Decisions(True, model="jev-test", base_url="https://api.dev.mindshub.ai/v1", api_key="k") if available else Decisions(False)
+    decisions = Decisions(True, model="jev-test", base_url="https://api.mindshub.ai/v1", api_key="k") if available else Decisions(False)
 
     async def decisions_for_scope(anton, scope):
         return None, decisions
@@ -344,7 +344,7 @@ def test_step_tools_follow_the_window():
     assert compiled.questions["click__target"]["criteria"] == {
         "c1": "AXTextField 'Search' in Zoom > Contacts, focused",
         "c2": "AXButton 'Call' in Zoom > Contacts > Alejandro",
-        "c3": "AXRow 'Alejandro Cantu' (Online) in Zoom > Contacts, disabled",
+        "c3": "AXRow 'Alejandro Rivera' (Online) in Zoom > Contacts, disabled",
     }
     # One input name is used as is (no one-option choice).
     assert "type__input" not in compiled.questions
@@ -426,7 +426,7 @@ def _step_body(**extra):
 async def test_decide_answers_a_step_at_this_deployments_own_inference(jev, monkeypatch):
     from cowork.common.settings import app_settings
 
-    monkeypatch.setenv("POD_NAMESPACE", "pr-cowork-2054")
+    monkeypatch.setenv("POD_NAMESPACE", "pr-example-1")
     jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.7}}}
 
     answered = await _decide(_step_body())
@@ -438,7 +438,7 @@ async def test_decide_answers_a_step_at_this_deployments_own_inference(jev, monk
     assert (call["function"]["name"], json.loads(call["function"]["arguments"])) == ("click", {"target": "c2"})
     [request] = jev.requests
     assert str(request.url) == f"{app_settings.default_turn_minds_api_host()}/v1/decisions"
-    assert str(request.url) == "https://api-pr-cowork-2054.dev.mindshub.ai/v1/decisions"
+    assert "pr-example-1" in str(request.url)
     assert request.headers["authorization"] == BEARER
     sent = jev.seen[0]
     assert sent["model"] == "jev-test"
@@ -639,7 +639,7 @@ def test_the_operate_computer_tool():
 # ── the caller's configured decisions model drives every decision (ENG-5770) ──
 
 
-def _settings_model(monkeypatch, model: str, *, base_url="https://api.dev.mindshub.ai/v1", api_key="k"):
+def _settings_model(monkeypatch, model: str, *, base_url="https://api.mindshub.ai/v1", api_key="k"):
     """The caller's settings resolve to *model* (``quick_edit.decisions_to_ask``)."""
     from cowork.services import quick_edit
     from cowork.services.quick_edit import Decisions

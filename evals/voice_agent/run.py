@@ -10,7 +10,7 @@ as JSON.
 Usage (from cowork-server/):
 
     MINDS_API_KEY=... uv run python -m evals.voice_agent.run
-    MINDS_API_KEY=... MINDS_URL=https://api.staging.mindshub.ai \\
+    MINDS_API_KEY=... MINDS_URL=$MINDSHUB_API_URL \\
         uv run python -m evals.voice_agent.run --set intent --models jev-latest,jev-preview --repeat 2 \\
         --out /tmp/voice_eval.json --record
 
@@ -24,8 +24,8 @@ router's. ``--split`` reports the deterministic 70/30 dev / held-out split
 The MindsHub key comes from MINDS_API_KEY (else MINDSHUB_API_KEY, else
 ANTON_MINDS_API_KEY in --env-file, default ~/.anton/.env); the base URL from
 MINDS_URL (a host or a /v1 URL; else ANTON_MINDS_URL there, else
-https://api.mindshub.ai). A PR environment's own inference is
-https://api-<namespace>.dev.mindshub.ai. The key is never printed.
+https://api.mindshub.ai). To ask another environment's inference, put its
+MindsHub API URL in MINDS_URL. The key is never printed.
 ``--record`` appends the run's summary to RESULTS.md.
 """
 from __future__ import annotations
