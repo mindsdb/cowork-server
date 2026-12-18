@@ -45,7 +45,7 @@ from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE, close_ends, pr
 from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import (
-    WorkItemNotFound, _change_in_transaction, _owned_row, _read, get_work_item, get_work_item_in_transaction,
+    WorkItemNotFound, _change_in_transaction, _dropped_from, _owned_row, _read, get_work_item, get_work_item_in_transaction,
 )
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
@@ -196,8 +196,7 @@ def _commit(db: Session, *, check: Check, action: Action, group: str | None, whe
                     # A to-do never leaves its Draft for work in progress.
                     row.state = "draft"
                 else:
-                    previous = row.dropped_from or ("in_progress" if row.first_launch_id else "draft")
-                    row.state = previous if row.state == "dropped" else "in_progress"
+                    row.state = _dropped_from(row) or "in_progress"
                 first = (row.lifecycle_receipt or {}).get("first_start")
                 if first:
                     ask = session.get(AskRow, first["ask_id"])

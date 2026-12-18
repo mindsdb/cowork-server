@@ -965,6 +965,31 @@ def test_a_todo_is_done_reopened_dropped_and_undone_with_no_checks(work_item_api
     assert _rollup_rows(factory_home.db_uri, todo["id"]) == []
 
 
+def test_a_dropped_work_item_names_the_open_state_its_reopen_gives_back(work_item_api, factory_home, monkeypatch):
+    """The window moves a dropped work item on the click of Reopen, so the work item names the state it left."""
+    client, item = work_item_api
+    db_uri = factory_home.db_uri
+    monkeypatch.setattr(lifecycle, "inspect_item", lambda **kw: CleanupInventory())
+    assert get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item.id).dropped_from is None
+    dropped = client.post(f"{ROOT}/{item.id}/drop", headers=PROVED).json()["results"][0]
+    assert (dropped["state"], dropped["dropped_from"]) == ("dropped", "draft")
+    reopened = client.post(f"{ROOT}/{item.id}/reopen", headers=PROVED).json()["results"][0]
+    assert (reopened["state"], reopened["dropped_from"]) == ("draft", None)
+
+    running(db_uri, item.id)
+    dropped = client.post(f"{ROOT}/{item.id}/drop", headers=PROVED).json()["results"][0]
+    assert (dropped["state"], dropped["dropped_from"]) == ("dropped", "in_progress")
+    # A row dropped before it kept the state it left reads In progress once it started, as its Reopen gives.
+    with write_transaction(db_uri=db_uri) as session:
+        row = session.get(FactoryWorkItemRow, item.id)
+        row.dropped_from, row.first_launch_id = None, "launch-1"
+    assert get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item.id).dropped_from == "in_progress"
+    reopened = client.post(f"{ROOT}/{item.id}/reopen", headers=PROVED).json()["results"][0]
+    assert (reopened["state"], reopened["dropped_from"]) == ("in_progress", None)
+    done = client.post(f"{ROOT}/{item.id}/done", headers=PROVED).json()["results"][0]
+    assert (done["state"], done["dropped_from"]) == ("done", None)
+
+
 def test_a_work_item_keeps_its_checks_beside_a_todo(work_item_api, factory_home, monkeypatch):
     client, item = work_item_api
     db_uri = factory_home.db_uri
