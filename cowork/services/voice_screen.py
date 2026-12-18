@@ -71,24 +71,27 @@ class Focused(BaseModel):
 
 
 class ScreenContext(BaseModel):
-    """The active window as the desktop app reads it each round: elements
-    only, no picture. Secure fields are never in it (the helper masks them)."""
+    """The frontmost window that isn't Cowork, as the desktop app reads it
+    each round: elements only, no picture. Secure fields are never in it
+    (the helper masks them)."""
 
     model_config = ConfigDict(extra="ignore")
     app: str = Field(default="", max_length=200)
     window_title: str = Field(default="", max_length=400)
     focused: Focused | None = None
-    summary: list[str] = Field(default_factory=list, max_length=MAX_SUMMARY * 2)
+    summary: list[Focused | str] = Field(default_factory=list, max_length=MAX_SUMMARY * 2)
     url: str | None = Field(default=None, max_length=2_000)
 
 
 class WorkContext(BaseModel):
-    """What Anton is doing, in the client's words; the server's own read wins."""
+    """What Anton is doing (``{task, status, step?, result?}``), in the
+    client's words; the server's own read wins."""
 
     model_config = ConfigDict(extra="ignore")
-    title: str = Field(default="", max_length=400)
+    task: str = Field(default="", max_length=400)
     status: str = Field(default="", max_length=60)
-    last: str = Field(default="", max_length=MAX_WORK_CHARS * 4)
+    step: str | None = Field(default=None, max_length=MAX_WORK_CHARS * 4)
+    result: str | None = Field(default=None, max_length=MAX_WORK_CHARS * 4)
 
 
 def _line(text: Any, most: int = MAX_LABEL_CHARS) -> str:
@@ -96,24 +99,45 @@ def _line(text: Any, most: int = MAX_LABEL_CHARS) -> str:
     return text if len(text) <= most else text[: most - 1] + "…"
 
 
-def right_now_block(screen: ScreenContext | None, work: WorkContext | None) -> str:
-    """The "Right now" block: the active window and Anton's work, as data."""
-    lines: list[str] = []
-    if screen is not None and (screen.app or screen.window_title or screen.summary):
-        window = f"{_line(screen.app)}" + (f", window \"{_line(screen.window_title, 200)}\"" if screen.window_title else "")
-        lines.append(f"- The person's active window: {window}")
-        if screen.url:
-            lines.append(f"- Its address: {_line(screen.url, 300)}")
-        if screen.focused and (screen.focused.role or screen.focused.label):
-            lines.append(f"- Focused: {_line(screen.focused.role, 40)} \"{_line(screen.focused.label)}\"")
-        if screen.summary:
-            lines.append("- On it: " + "; ".join(_line(s, 80) for s in screen.summary[:MAX_SUMMARY]))
-    if work is not None and (work.title or work.last):
-        status = f" ({_line(work.status, 40)})" if work.status else ""
-        lines.append(f"- Anton's work: \"{_line(work.title, 200)}\"{status}" + (f"; last: {_line(work.last, MAX_WORK_CHARS)}" if work.last else ""))
-    if not lines:
+def _item(item: Focused | str) -> str:
+    if isinstance(item, str):
+        return _line(item, 80)
+    return f"{_line(item.role, 30)} \"{_line(item.label, 80)}\"" if item.role else f"\"{_line(item.label, 80)}\""
+
+
+def computer_screen_block(screen: ScreenContext | None) -> str:
+    """The <computer_screen> block: the frontmost window that isn't Cowork, as data; "" without one."""
+    if screen is None or not (screen.app or screen.window_title or screen.summary):
         return ""
-    return "Right now (data, read just now):\n" + "\n".join(lines)
+    lines = [f"App: {_line(screen.app)}"]
+    if screen.window_title:
+        lines.append(f"Window: {_line(screen.window_title, 200)}")
+    if screen.url:
+        lines.append(f"Address: {_line(screen.url, 300)}")
+    if screen.focused and (screen.focused.role or screen.focused.label):
+        lines.append(f"Focused: {_item(screen.focused)}")
+    if screen.summary:
+        lines.append("On it: " + "; ".join(_item(s) for s in screen.summary[:MAX_SUMMARY]))
+    return "<computer_screen>\n" + "\n".join(lines) + "\n</computer_screen>"
+
+
+def current_work_block(work: WorkContext | None) -> str:
+    """The <current_work> block: Anton's work, as data; "" without any."""
+    if work is None or not work.task:
+        return ""
+    lines = [f"Task: {_line(work.task, 200)}"]
+    if work.status:
+        lines.append(f"Status: {_line(work.status, 40)}")
+    if work.step:
+        lines.append(f"Step: {_line(work.step, MAX_WORK_CHARS)}")
+    if work.result:
+        lines.append(f"Result: {_line(work.result, MAX_WORK_CHARS)}")
+    return "<current_work>\n" + "\n".join(lines) + "\n</current_work>"
+
+
+def right_now_block(screen: ScreenContext | None, work: WorkContext | None) -> str:
+    """Both blocks, for the prompt and the look decision."""
+    return "\n\n".join(b for b in (computer_screen_block(screen), current_work_block(work)) if b)
 
 
 def _text_of(content: Any) -> str:
@@ -160,9 +184,10 @@ async def _work_now(scope: Any) -> WorkContext | None:
             session.select(Message).where(Message.conversation_id == conv.id, Message.role != "user")
             .order_by(*_MESSAGE_ORDER_NEWEST_FIRST).limit(1)
         ).first()
+        said = _line(_text_of(last.content), MAX_WORK_CHARS) if last is not None else ""
         return WorkContext(
-            title=conv.topic or "", status="running" if busy else "idle",
-            last=_line(_text_of(last.content), MAX_WORK_CHARS) if last is not None else "",
+            task=conv.topic or "", status="running" if busy else "idle",
+            step=said if busy and said else None, result=said if not busy and said else None,
         )
 
     return await run_db(read, scope=scope)

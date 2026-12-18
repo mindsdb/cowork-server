@@ -131,8 +131,9 @@ class VoiceOperateRequest(BaseModel):
     # and its own read wins.
     screen: voice_screen.ScreenContext | None = None
     work: voice_screen.WorkContext | None = None
-    # The window's picture, only on the round that answers look_at_screen:
-    # a JPEG data URL, long side at most 1024. Never kept.
+    # The window's picture, only on the round that answers look_at_screen,
+    # for a client that doesn't send it as the tool result's image part: a
+    # JPEG data URL, long side at most 1024. Never kept.
     frame: str | None = Field(default=None, max_length=voice_screen.MAX_FRAME_CHARS)
 
     @field_validator("task_state")
@@ -205,7 +206,8 @@ async def _computer_usable(scope: TenantScope, zdr: ZdrState) -> bool:
 def _screen_round(scope: TenantScope, body: VoiceOperateRequest) -> voice_screen.ScreenRound | None:
     """The round's screen: for a client that sends its window or work, with
     the server's own read of the work started beside the round."""
-    if body.screen is None and body.work is None and body.frame is None:
+    pictured = bool(body.messages and body.messages[-1].image)
+    if body.screen is None and body.work is None and body.frame is None and not pictured:
         return None
     work_task = asyncio.create_task(voice_screen.work_now(scope))
     _BACKGROUND.add(work_task)

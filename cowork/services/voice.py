@@ -95,9 +95,6 @@ VOICE_PROMPT = (
     "goodbye.\n\n"
     "Never speak first: when the call starts, say nothing until the user speaks, unless you are told to greet "
     "them.\n\n"
-    "Questions about what is on their screen (\"what's on my screen?\", \"what does this say?\", \"summarize "
-    "this page\", \"what's this error?\") are requests too: delegate them, since the app reads its own screen "
-    "for you. Never say you can't see their screen.\n\n"
     "Answer small talk and questions about this call yourself. Keep every reply short and spoken: no lists, "
     "links or code. When you don't know something, say so."
 )
@@ -217,9 +214,8 @@ def local_now(tz_name: str | None, now: datetime | None = None) -> str:
 #: What the call says while computer control is on (ENG-5748): it sees the
 #: person's active window, and can look at it.
 COMPUTER_SCREEN = (
-    "Computer control is on: the app sees the person's active window (which app, its title, what is focused and "
-    "the controls on it) and can look at the window itself to read text, charts, errors and pages. Delegate any "
-    "question about anything on their screen, in any app, and tell them what the answer says."
+    "Delegate questions about what is on their screen or in their other apps (\"what's on my screen?\", \"what am "
+    "I looking at?\", \"read this to me\"): you can't see it yourself, but the app can."
 )
 
 

@@ -23,7 +23,7 @@ def test_the_work_is_the_persons_latest_task_read_by_the_server():
     try:
         work = asyncio.run(voice_screen.work_now(LOCAL_SCOPE))
         assert work is not None
-        assert work.title == "Voice screen work probe" and work.status == "idle"
+        assert work.task == "Voice screen work probe" and work.status == "idle"
     finally:
         client.delete(f"/api/v1/conversations/{created.json()['id']}")
 
