@@ -1916,6 +1916,30 @@
     },
     {
       "group": "plan_chain",
+      "id": "manual/kept/ask_first=False/own=auto_off/claude-opus-5-5/build",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/kept/ask_first=False/own=auto_off/claude-opus-5-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/kept/ask_first=False/own=auto_off/claude-haiku-4-5/build",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/kept/ask_first=False/own=auto_off/claude-haiku-4-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
       "id": "manual/kept/ask_first=True/own=default/claude-opus-5-5/build",
       "set_mode": "default",
       "adds_rules": true
@@ -1983,6 +2007,30 @@
     {
       "group": "plan_chain",
       "id": "manual/kept/ask_first=True/own=auto/claude-haiku-4-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/kept/ask_first=True/own=auto_off/claude-opus-5-5/build",
+      "set_mode": "default",
+      "adds_rules": true
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/kept/ask_first=True/own=auto_off/claude-opus-5-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/kept/ask_first=True/own=auto_off/claude-haiku-4-5/build",
+      "set_mode": "default",
+      "adds_rules": true
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/kept/ask_first=True/own=auto_off/claude-haiku-4-5/start_work",
       "set_mode": "default",
       "adds_rules": false
     },
@@ -2060,6 +2108,30 @@
     },
     {
       "group": "plan_chain",
+      "id": "manual/switched/ask_first=False/own=auto_off/claude-opus-5-5/build",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/switched/ask_first=False/own=auto_off/claude-opus-5-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/switched/ask_first=False/own=auto_off/claude-haiku-4-5/build",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/switched/ask_first=False/own=auto_off/claude-haiku-4-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
       "id": "manual/switched/ask_first=True/own=default/claude-opus-5-5/build",
       "set_mode": "default",
       "adds_rules": true
@@ -2127,6 +2199,30 @@
     {
       "group": "plan_chain",
       "id": "manual/switched/ask_first=True/own=auto/claude-haiku-4-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/switched/ask_first=True/own=auto_off/claude-opus-5-5/build",
+      "set_mode": "default",
+      "adds_rules": true
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/switched/ask_first=True/own=auto_off/claude-opus-5-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/switched/ask_first=True/own=auto_off/claude-haiku-4-5/build",
+      "set_mode": "default",
+      "adds_rules": true
+    },
+    {
+      "group": "plan_chain",
+      "id": "manual/switched/ask_first=True/own=auto_off/claude-haiku-4-5/start_work",
       "set_mode": "default",
       "adds_rules": false
     },
@@ -2204,6 +2300,30 @@
     },
     {
       "group": "plan_chain",
+      "id": "auto/kept/ask_first=False/own=auto_off/claude-opus-5-5/build",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/kept/ask_first=False/own=auto_off/claude-opus-5-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/kept/ask_first=False/own=auto_off/claude-haiku-4-5/build",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/kept/ask_first=False/own=auto_off/claude-haiku-4-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
       "id": "auto/kept/ask_first=True/own=default/claude-opus-5-5/build",
       "set_mode": "default",
       "adds_rules": true
@@ -2271,6 +2391,30 @@
     {
       "group": "plan_chain",
       "id": "auto/kept/ask_first=True/own=auto/claude-haiku-4-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/kept/ask_first=True/own=auto_off/claude-opus-5-5/build",
+      "set_mode": "default",
+      "adds_rules": true
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/kept/ask_first=True/own=auto_off/claude-opus-5-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/kept/ask_first=True/own=auto_off/claude-haiku-4-5/build",
+      "set_mode": "default",
+      "adds_rules": true
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/kept/ask_first=True/own=auto_off/claude-haiku-4-5/start_work",
       "set_mode": "default",
       "adds_rules": false
     },
@@ -2348,6 +2492,30 @@
     },
     {
       "group": "plan_chain",
+      "id": "auto/switched/ask_first=False/own=auto_off/claude-opus-5-5/build",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/switched/ask_first=False/own=auto_off/claude-opus-5-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/switched/ask_first=False/own=auto_off/claude-haiku-4-5/build",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/switched/ask_first=False/own=auto_off/claude-haiku-4-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
       "id": "auto/switched/ask_first=True/own=default/claude-opus-5-5/build",
       "set_mode": "default",
       "adds_rules": true
@@ -2415,6 +2583,30 @@
     {
       "group": "plan_chain",
       "id": "auto/switched/ask_first=True/own=auto/claude-haiku-4-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/switched/ask_first=True/own=auto_off/claude-opus-5-5/build",
+      "set_mode": "default",
+      "adds_rules": true
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/switched/ask_first=True/own=auto_off/claude-opus-5-5/start_work",
+      "set_mode": "default",
+      "adds_rules": false
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/switched/ask_first=True/own=auto_off/claude-haiku-4-5/build",
+      "set_mode": "default",
+      "adds_rules": true
+    },
+    {
+      "group": "plan_chain",
+      "id": "auto/switched/ask_first=True/own=auto_off/claude-haiku-4-5/start_work",
       "set_mode": "default",
       "adds_rules": false
     }
