@@ -193,8 +193,12 @@ MAX_INPUTS = 8
 MAX_STEP_LINES = 9
 MAX_STEP_LINE_CHARS = 300
 MAX_OBJECTIVE_CHARS = 2_000
-#: A control line: ``<id>: <candidate_line>``, the id ``c`` and 1-3 digits.
-_CONTROL = re.compile(r"^(c[0-9]{1,3}): (.+)$", re.DOTALL)
+#: A control line: ``<id>: <candidate_line>``, the id ``c`` and the element
+#: table's own number (1-6 digits: a big page has thousands of elements).
+_CONTROL = re.compile(r"^(c[0-9]{1,6}): (.+)$", re.DOTALL)
+#: The most of a label, value or place a candidate keeps, so its line stays
+#: well under MAX_CONTROL_CHARS.
+MAX_CANDIDATE_FIELD_CHARS = 200
 #: An input's name, as the client's TaskState keeps them.
 _INPUT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
@@ -408,6 +412,11 @@ def _pick(items: list[dict], most: int) -> list[dict]:
     return sorted(chosen, key=lambda i: i["order"])
 
 
+def _field(text: str, most: int = MAX_CANDIDATE_FIELD_CHARS) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= most else text[: most - 1] + "…"
+
+
 def candidates_from_observe(elements: dict | None, hint: str = "", most: int = MAX_CONTROLS) -> list[dict]:
     """The helper's element table (``observe.elements``) as at most *most*
     step candidates, ranked against *hint* (the objective and its inputs'
@@ -437,7 +446,8 @@ def candidates_from_observe(elements: dict | None, hint: str = "", most: int = M
             "pinned": item.get("focused") is True or item.get("default") is True,
             "enabled": item.get("enabled") is not False,
             "candidate": {
-                "id": f"c{item['n']}", "role": role, "label": label, "value": value or None, "path": where,
+                "id": f"c{item['n']}", "role": _field(role, 40), "label": _field(label),
+                "value": _field(value) or None, "path": _field(where),
                 "enabled": item.get("enabled") is not False, "focused": item.get("focused") is True,
             },
         })
@@ -521,7 +531,7 @@ def _step_controls(state: dict) -> tuple[list[tuple[str, str]], list[str]]:
     for line in _strings(state.get("controls"), "controls", most=MAX_CONTROLS, longest=MAX_CONTROL_CHARS):
         match = _CONTROL.match(line)
         if match is None:
-            raise ToolSchemaError("each of state.controls is '<id>: <description>', the id c and 1-3 digits")
+            raise ToolSchemaError("each of state.controls is '<id>: <description>', the id c and 1-6 digits")
         controls.append((match.group(1), match.group(2)))
     if len({cid for cid, _ in controls}) != len(controls):
         raise ToolSchemaError("state.controls has an id twice")

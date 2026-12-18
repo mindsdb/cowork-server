@@ -234,9 +234,15 @@ async def voice_operate(
     # the round's tool first, and runs operate_computer's steps; without one
     # there's no such tool and the LLM runs every round.
     access = await tool_router.access_for(scope, bearer=bearer, org_bearer=caller_bearer(request))
-    capabilities = voice_operator.usable_capabilities(
-        body.capabilities, jev=access.target is not None, computer=await _computer_usable(scope, zdr),
-    )
+    usable = await _computer_usable(scope, zdr)
+    capabilities = voice_operator.usable_capabilities(body.capabilities, jev=access.target is not None, computer=usable)
+    if not usable:
+        # The frontmost window and its picture are read only with computer
+        # control on (the setting, a registered bridge, the organization's
+        # switch); Anton's own work is still the call's context.
+        body = body.model_copy(update={"screen": None, "frame": None, "messages": [
+            m.model_copy(update={"image": None}) if m.image else m for m in body.messages
+        ]})
     try:
         done = await voice_operator.run_round(
             bearer, body.messages, body.snapshot, body.timezone, body.widgets,
@@ -299,6 +305,8 @@ async def voice_consult_route(
     a model failure; 400 on an observe answer it can't read; 403 under ZDR."""
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
+    if not await _computer_usable(scope, zdr):
+        raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
     from cowork.services import quick_edit
 
     try:

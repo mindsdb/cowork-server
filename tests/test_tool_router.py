@@ -69,6 +69,22 @@ def _decisions(monkeypatch, available: bool = True, *, zdr_on: bool = False):
     monkeypatch.setattr(quick_edit, "zdr_blocks", zdr_blocks)
 
 
+@pytest.fixture(autouse=True)
+def computer_on(monkeypatch):
+    """Computer control is on (the screen may be read) unless a test sets ``state.allowed`` False."""
+    from types import SimpleNamespace
+
+    from cowork.services import computer
+
+    state = SimpleNamespace(allowed=True)
+
+    async def screen_allowed(scope):
+        return state.allowed
+
+    monkeypatch.setattr(computer, "screen_allowed", screen_allowed)
+    return state
+
+
 @pytest.fixture
 def jev(monkeypatch):
     """/v1/decisions: ``answers`` by question name (merged over a pick of ``tool`` at ``p``), or ``status``."""
@@ -515,9 +531,35 @@ async def test_other_callers_send_their_own_tools(jev):
     assert jev.seen[0]["questions"]["__tool"]["criteria"].keys() == {"set_objective", "none"}
 
 
-async def test_decide_takes_another_model_of_the_callers(jev):
+async def test_decide_asks_the_callers_own_decisions_model_whatever_the_body_says(jev):
+    """No free-form model: the org admin's choice (decision_model_for) is what's asked."""
     await _decide(_step_body(model="jev-preview"))
-    assert jev.seen[0]["model"] == "jev-preview"
+    assert jev.seen[0]["model"] == "jev-test"
+
+
+async def test_a_step_without_computer_control_reads_no_screen(jev, computer_on):
+    computer_on.allowed = False
+    refused = await _decide(_step_body())
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "computer_unavailable"
+    answered = await _decide({"purpose": "voice_intent", "state": INTENT_STATE, "images": [PNG]})
+    assert answered.status_code == 200 and "images" not in jev.seen[-1]
+
+
+async def test_a_target_the_table_doesnt_have_is_unsure_not_a_500(jev, monkeypatch):
+    """A model-filled id that isn't in the element table: no act, no call, not a 500."""
+    from cowork.api.v1.endpoints import decide as decide_ep
+
+    def bad_target(result, observe):
+        raise ValueError("click's target isn't in the element table")
+
+    monkeypatch.setattr(decide_ep, "_act", bad_target)
+    jev.tool = "click"
+    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.9}}}
+    answered = await _decide({"purpose": "voice_step", "state": {
+        "observe": _observe(), "objective": "Open row 2", "inputs": [], "last_steps": []}})
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["tool_calls"] == [] and answered.json()["act"] is None
+
 
 
 async def test_decide_without_a_decisions_model_is_409(jev, monkeypatch):
@@ -878,3 +920,16 @@ async def test_a_large_element_table_is_taken_and_cut(jev):
         "observe": observe, "objective": "Open row 7", "inputs": [], "last_steps": []}})
     assert answered.status_code == 200, answered.text
     assert len(jev.seen[0]["state"]["controls on screen"]) == voice_tools.MAX_CONTROLS
+
+
+async def test_a_big_page_with_long_labels_and_four_digit_ids_is_taken(jev):
+    """Thousands of elements and paragraph-long labels: still a step, never 400 bad_state."""
+    items = [_item(i, f"Row {i} " + "word " * 300, "row", "List") for i in range(1000, 1200)]
+    observe = {**_observe(), "elements": {"table_id": "t9", "app": "Safari", "items": items}}
+    jev.tool = "done"
+    answered = await _decide({"purpose": "voice_step", "state": {
+        "observe": observe, "objective": "Open row 1007", "inputs": [], "last_steps": []}})
+    assert answered.status_code == 200, answered.text
+    lines = jev.seen[0]["state"]["controls on screen"]
+    assert all(len(line) <= voice_tools.MAX_CONTROL_CHARS for line in lines)
+    assert any(line.startswith("c1007:") for line in lines)

@@ -27,6 +27,7 @@ with the caller's credential. 403 under ZDR, 409 without a decisions model,
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -35,8 +36,10 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.principal import caller_bearer, mindshub_credential
-from cowork.services import tool_router, voice_operator, voice_tools
+from cowork.services import computer, tool_router, voice_operator, voice_tools
 from cowork.services.quick_edit import ZDR_ON_REASON
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -61,9 +64,6 @@ class DecideRequest(BaseModel):
     tools: list[dict[str, Any]] | None = Field(default=None, min_length=1, max_length=tool_router.MAX_TOOLS)
     state: dict[str, Any] | str
     images: list[str] = Field(default_factory=list, max_length=MAX_IMAGES)
-    # A decisions model of the caller's provider to use instead of their
-    # default (the eval compares them); asked at the same place.
-    model: str | None = Field(default=None, min_length=1, max_length=64)
     # Default: the purpose's (voice_tools.THRESHOLDS), else the router's.
     threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     timeout_seconds: float = Field(default=tool_router.DEFAULT_TIMEOUT_S, gt=0.0, le=MAX_TIMEOUT_S)
@@ -123,7 +123,15 @@ async def decide(body: DecideRequest, request: Request, scope: TenantScope = Dep
         if access.error == ZDR_ON_REASON:
             raise HTTPException(403, detail={"code": "zdr_restricted", "message": "Decisions are off under zero data retention."})
         raise HTTPException(409, detail={"code": access.error or "no_decisions_model", "message": "No decisions model serves you."})
-    model = body.model or access.model
+    model = access.model
+    images = body.images
+    if (images or body.purpose == voice_tools.VOICE_STEP) and not await computer.screen_allowed(scope):
+        # The screen (a step's element table or a picture) is read only with
+        # computer control on, its bridge registered and the organization's
+        # switch on.
+        if body.purpose == voice_tools.VOICE_STEP:
+            raise HTTPException(403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
+        images = []
     options = voice_tools.router_options(body.purpose, model) if named else {"threshold": tool_router.DEFAULT_THRESHOLD}
     if body.threshold is not None:
         options["threshold"] = body.threshold
@@ -131,14 +139,19 @@ async def decide(body: DecideRequest, request: Request, scope: TenantScope = Dep
         result = await tool_router.route(
             target=access.target, model=model, tools=tools,
             state=voice_tools.model_state(body.purpose, state) if named else state,
-            images=body.images, timeout_seconds=body.timeout_seconds,
+            images=images, timeout_seconds=body.timeout_seconds,
             fill=voice_operator.llm_filler(bearer), purpose=body.purpose, **options,
         )
     except tool_router.ToolSchemaError as exc:
         raise HTTPException(400, detail={"code": "bad_tools", "message": str(exc)}) from exc
     answer = result.as_response()
     if observe is not None:
-        answer["act"] = _act(result, observe)
+        try:
+            answer["act"] = _act(result, observe)
+        except (ValueError, KeyError, TypeError):
+            # A model-filled id that isn't in the table: not sure, not a 500.
+            logger.info("decide: a step's target isn't in the element table", extra={"event": "decide_bad_target"})
+            answer["tool_calls"], answer["act"] = [], None
     return answer
 
 

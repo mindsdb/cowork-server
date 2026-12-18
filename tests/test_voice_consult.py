@@ -72,6 +72,22 @@ def no_zdr(monkeypatch):
     monkeypatch.setattr(voice_ep, "_zdr_state", off)
 
 
+@pytest.fixture(autouse=True)
+def computer_on(monkeypatch):
+    """Computer control is on unless a test sets ``state.usable`` False."""
+    from types import SimpleNamespace
+
+    from cowork.api.v1.endpoints import voice as voice_ep
+
+    state = SimpleNamespace(usable=True)
+
+    async def usable(scope, zdr):
+        return state.usable
+
+    monkeypatch.setattr(voice_ep, "_computer_usable", usable)
+    return state
+
+
 async def _consult(body):
     transport = httpx.ASGITransport(app=create_app())
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -223,3 +239,11 @@ async def test_turning_a_fix_into_a_lesson_needs_the_window_proof(handoff_held, 
         )
     assert refused.status_code == 403 and refused.json()["detail"] == "window_proof_required"
     assert allowed.status_code == 204 and seen == []  # an unknown id: nothing to learn
+
+
+async def test_consult_reads_nothing_without_computer_control(llm, computer_on):
+    computer_on.usable = False
+    llm.llm = FakeLLM(content='{"plan": ["x"], "confident": true}')
+    refused = await _consult(_body("help", images=[PNG]))
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "computer_unavailable"
+    assert llm.llm.seen == []
