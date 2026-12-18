@@ -2784,11 +2784,10 @@ async def _browser_config(
     # *zdr*: the turn's read, when it has one; else read here.
     if browser_needs_zdr(user) and (zdr is not ZdrState.OFF if zdr is not None else await _turn_zdr_on(user)):
         return None
-    from cowork.common.settings.app_settings import TurnQueueSettings
-    from cowork.handlers.jev_route import own_decision_target
+    from cowork.handlers.jev_route import decision_model_for, own_decision_target
 
     target = own_decision_target(user)
-    decisions = (target, user.decision_model or TurnQueueSettings().jev_route_model) if target else None
+    decisions = (target, decision_model_for(user)) if target else None
     config = desktop_browser_config(conversation_id=conversation_id, project_id=project_id, decisions=decisions)
     if config is None or await desktop_organization_off():
         return None

@@ -1290,6 +1290,20 @@ class UserSettings(Settings):
         ),
     )
 
+    # The decisions models' availability map (`kind: "decision"` rows: Jev, d1),
+    # apart from the chat and image maps: the chosen `decision_model` is checked
+    # against it (``jev_route.decision_model_for``). Org-wide like them.
+    minds_decision_model_enabled: Annotated[str, ORG, PINNED] = Field(
+        default="{}",
+        title="MindsHub Decision Model Availability",
+        description=(
+            "JSON-encoded map of MindsHub decisions model id → enabled flag, cached "
+            "from /v1/models whenever recommended-models fetches it live. Lets the "
+            "chosen decision model fall back to the default when MindsHub no longer "
+            "lists it, without a network call in the turn path."
+        ),
+    )
+
     # Memoized parse of `minds_model_enabled` (see `_minds_enabled_map`). Not a
     # settings field — never validated or serialized.
     _enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
@@ -1359,6 +1373,15 @@ class UserSettings(Settings):
         if self._image_enabled_map_cache is None:
             self._image_enabled_map_cache = self._parse_enabled_map(self.minds_image_model_enabled)
         return self._image_enabled_map_cache
+
+    def _minds_decision_enabled_map(self) -> dict[str, bool]:
+        """The decisions models MindsHub last listed: id → enabled, or {} when
+        none was stored (a gateway that never listed one, or no listing yet)."""
+        try:
+            parsed = json.loads(self.minds_decision_model_enabled or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return {str(k): v is True for k, v in parsed.items()} if isinstance(parsed, dict) else {}
 
     def _parse_enabled_map(self, stored: str) -> dict[str, bool]:
         """A stored availability map, with this member's restricted ids as ``False``."""

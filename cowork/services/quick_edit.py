@@ -30,7 +30,7 @@ import logging
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from types import ModuleType
 from typing import Any
@@ -377,7 +377,14 @@ def decisions_for(anton: AntonQuickEdit | None, user) -> Decisions:
     if api_key == _MINTED_KEY:
         # The edit's minted key and its base replace these (resolve_backend).
         base_url, api_key = None, None
-    return Decisions(available=True, model=model, base_url=base_url, api_key=api_key)
+    decisions = Decisions(available=True, model=model, base_url=base_url, api_key=api_key)
+    from cowork.handlers.jev_route import decision_model_for, gate_mode
+
+    if _decisions_on_mindshub(decisions) and gate_mode(user) == "jev":
+        # In MindsHub mode the decisions model is the one chosen in Settings
+        # while MindsHub lists it, else Jev: the model every other decision asks.
+        decisions = replace(decisions, model=decision_model_for(user))
+    return decisions
 
 
 async def load_user_settings(scope: TenantScope):

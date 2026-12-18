@@ -2117,7 +2117,7 @@ class ResponsesHandler:
             return "off"
         if mode == "own":
             target = jev_route.own_decision_target(settings)
-            model = settings.decision_model or queue_settings.jev_route_model
+            model = jev_route.decision_model_for(settings, queue_settings)
         else:
             block = _gate_block(turn_llm)
             if block.get("base_url") and block.get("api_key"):
@@ -2128,7 +2128,8 @@ class ResponsesHandler:
                 if not key:
                     return None
                 target = jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key)
-            model = queue_settings.jev_route_model
+            # The decisions model chosen in Settings, while MindsHub lists it; else Jev.
+            model = jev_route.decision_model_for(settings, queue_settings)
 
         async def ask(messages: list[dict]) -> jev_route.JevRoute:
             return await jev_route.decide(
