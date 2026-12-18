@@ -257,6 +257,17 @@ async def test_validate_answers_a_fixed_class_never_the_upstream_text(org_mode, 
     assert result == {"ok": False, "error": expected}
 
 
+@pytest.mark.parametrize("provider", ["openai-compatible", "minds"])
+async def test_a_view_only_refusal_from_a_vetted_host_never_shows_its_text(org_mode, network, provider):
+    # A public host can send MindsHub's deny-detail header; its own words still never reach the member.
+    network.serve(_error_body(403, headers={"X-MindsHub-Deny-Detail": "workspace_read_only"}))
+
+    result = await _validate(provider, "https://api.example.test/v1")
+
+    assert result["ok"] is False
+    assert _PLANTED not in result["error"]
+
+
 @pytest.mark.parametrize("provider", ["openai-compatible", "minds", "anthropic"])
 async def test_a_failed_connection_answers_cannot_connect_not_the_error_text(org_mode, network, provider):
     def refuse(request: httpx.Request) -> httpx.Response:
