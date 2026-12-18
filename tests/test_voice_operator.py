@@ -1008,7 +1008,8 @@ def test_the_desktop_tools_as_the_model_sees_them():
     assert [t["function"]["name"] for t in operator.DESKTOP_TOOLS] == [
         "open_app", "call_contact", "show_cowork", "operate_computer", "look_at_screen",
     ]
-    assert by_name["look_at_screen"]["parameters"]["properties"] == {}
+    assert set(by_name["look_at_screen"]["parameters"]["properties"]) == {"display", "app"}
+    assert by_name["look_at_screen"]["parameters"]["required"] == []
     assert "show_cowork" in operator.CAPABILITIES and "show_cowork" not in operator._JEV_TOOLS
     operate = by_name["operate_computer"]["description"]
     assert "confirmed" not in operate and "Ask the person to confirm" not in operate
@@ -1200,8 +1201,9 @@ async def test_the_window_and_the_work_are_their_own_blocks_beside_coworks_scree
     work = prompt.split("<current_work>\n", 1)[1].split("\n</current_work>", 1)[0]
     assert work.splitlines() == ["Task: Churn report", "Status: running", "Step: Reading the CRM export"]
     assert (
-        "When they ask what's on their screen, answer from <computer_screen>; call look_at_screen when you need to "
-        "see it, then describe it in one to three spoken sentences."
+        "When they ask what they're looking at, describe the front window on the active display first — even if it's "
+        "Cowork — then mention other visible windows or displays only if relevant. Call look_at_screen (optionally "
+        "with display or app) when the fields aren't enough."
     ) in prompt
 
 
@@ -1229,10 +1231,8 @@ def test_look_at_screen_is_offered_only_while_the_mac_can_be_operated():
     assert operator.usable_capabilities(["open_app"], jev=False, computer=True) == ["open_app", "look_at_screen"]
     assert operator.usable_capabilities([], jev=True, computer=True) == ["look_at_screen", "operate_computer"]
     [tool] = [t["function"] for t in operator.DESKTOP_TOOLS if t["function"]["name"] == "look_at_screen"]
-    assert tool["description"] == (
-        "Look at the person's frontmost window (not Cowork) as a picture, when the screen fields aren't enough to "
-        "answer about what's on their screen."
-    )
+    assert tool["description"].startswith("Look at what the person sees as a picture")
+    assert set(tool["parameters"]["properties"]) == {"display", "app"} and tool["parameters"]["required"] == []
 
 
 def _look(choice, p):
@@ -1449,3 +1449,37 @@ async def test_a_request_naming_an_app_asks_nothing_about_apps(inference, decisi
 def test_no_one_says_an_app_isnt_open():
     assert "Never say an app isn't open" in voice.VOICE_PROMPT
     assert "never say an app isn't open" in operator.APPS_RULE
+
+
+VISIBLE = {
+    "front": {"app": "Cowork", "window_title": "Cowork", "is_cowork": True, "cowork_state": "the chat of 'Q3 report'"},
+    "visible": [{"app": "Slack", "window_title": "#general", "visible_fraction": 0.4}],
+    "displays": [
+        {"id": 1, "active": True, "size": {"width": 1512, "height": 982},
+         "windows": [{"app": "Cowork", "title": "Q3 report"}, {"app": "Slack", "title": "#general"}]},
+        {"id": 2, "active": False, "size": [2560, 1440], "windows": [{"app": "Safari", "title": "Docs"}]},
+    ],
+    # The old flat fields, an alias for front during the change: front wins.
+    "app": "Slack", "window_title": "#general",
+}
+
+
+async def test_the_screen_is_read_front_to_back_cowork_included(inference, mac, no_server_work):
+    await _ask("What am I looking at?", screen=VISIBLE)
+
+    computer = _system(inference.seen[0]).split("<computer_screen>\n", 1)[1].split("\n</computer_screen>", 1)[0]
+    assert computer.splitlines() == [
+        "Front window: Cowork itself (this app)",
+        "Cowork is showing: the chat of 'Q3 report'",
+        'Also visible: Slack "#general" (40% visible)',
+        'Displays (2): Display 1 (active, 1512x982): Cowork "Q3 report", Slack "#general"; '
+        'Display 2 (2560x1440): Safari "Docs"',
+    ]
+
+
+def test_the_old_flat_screen_is_the_front_window():
+    from cowork.services import voice_screen
+
+    old = voice_screen.ScreenContext.model_validate(SCREEN)
+    assert old.front_window().app == "Safari" and not old.front_window().is_cowork
+    assert voice_screen.ScreenContext.model_validate(VISIBLE).front_window().is_cowork

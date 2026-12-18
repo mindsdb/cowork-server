@@ -734,3 +734,17 @@ without the work. With the rows migrated to `{task, status, step | result}`:
 | d1.3 | 90.0% | 90.0% | 141 / 732 ms |
 | d1.3-ultra | 100.0% | 90.0% | 153 / 278 ms |
 | jev-1.13.0 | 80.0% | 85.0% | 800 / 1333 ms |
+
+### screen, front to back, Cowork included (sc_20 to sc_25)
+
+The client now sends what's really visible: the front window on the active display (Cowork included, with what it
+shows), the other visible windows, and the displays. Six rows were added, labelled before the run: three with
+Cowork in front ("What am I looking at?", "What's on my screen right now?", and a chart only the picture can
+answer), and three with two displays ("What's on my other monitor?", the error on the second screen, and which app
+is on the main screen when the active display isn't the first).
+
+| model | new rows right | all 26: right action | p50 / p95 |
+|---|---|---|---|
+| d1.3 | 6 of 6 | 92.3% | 143 / 222 ms |
+| d1.3-ultra | 6 of 6 | 100.0% | 124 / 175 ms |
+| jev-1.13.0 | 5 of 5 answered (1 error, sc_22) | 87.5% of 24 answered (2 errors) | 618 / 1184 ms |
