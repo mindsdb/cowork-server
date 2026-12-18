@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID
 
 from sqlmodel import Session, col, delete, func, select
@@ -162,6 +163,7 @@ def _read_many(*, session: Session, rows: list[FactoryWorkItemRow]) -> list[Work
         WorkItem.model_validate({
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
                                      "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
+            "dropped_from": _dropped_from(row),
             **rollups.get(row.id, {}),
             "session_ids": session_ids[row.id],
             "repositories": [
@@ -549,10 +551,20 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
     return apply
 
 
+def _dropped_from(row: FactoryWorkItemRow) -> Literal["draft", "in_progress"] | None:
+    """The open state a dropped ``row`` left, which its Reopen gives back (``work_item_lifecycle._commit``), or None
+    when ``row`` isn't dropped. A row that kept no ``dropped_from`` left In progress once it started, else a Draft."""
+    if row.state != "dropped":
+        return None
+    if row.dropped_from in ("draft", "in_progress"):
+        return row.dropped_from
+    return "in_progress" if row.first_launch_id else "draft"
+
+
 def _reopens_as_draft(row: FactoryWorkItemRow) -> bool:
     """Whether ``row`` is a dropped Draft, which Reopen returns to a Draft (``work_item_lifecycle._commit``). It takes
     a kind as a Draft does: Reopen restores its first start, whose go moves it to the kind the work item has then."""
-    return row.state == "dropped" and (row.dropped_from or ("in_progress" if row.first_launch_id else "draft")) == "draft"
+    return _dropped_from(row) == "draft"
 
 
 def _selected(repository: WorkItemRepository) -> tuple[str, str, str]:

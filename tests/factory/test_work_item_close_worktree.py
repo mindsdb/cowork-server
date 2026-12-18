@@ -20,6 +20,7 @@ from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.contract import LAUNCH_SEQ_HEADER, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT
 from cowork.factory.models import FactoryBranchWorktree, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE
 from cowork.factory.work_item_lifecycle import _pending
 from cowork.factory.work_items import get_work_item
 from tests.factory import test_engine_launch, test_start_box
@@ -86,7 +87,7 @@ async def test_confirm_then_release_rechecks_the_writers_last_edit(
 
         scratch.write_text("last edit before release")
         await _release(client, session_id)
-        _pending(store.db_uri)
+        _pending(store.db_uri, at=datetime.now(UTC) + CLOSE_UNDO_GRACE)
         assert get_work_item(**scope).pending_close == "cleanup"
         assert scratch.read_text() == "last edit before release"
 
@@ -99,6 +100,8 @@ async def test_confirm_then_release_rechecks_the_writers_last_edit(
             "confirm": True, "confirmation_token": fresh["confirmation_token"],
         })
         assert settled.json()["closed"] and get_work_item(**scope).pending_close is None
+        # A confirm of the changed folder shows no Undo toast, so the folder is due at the next pass.
+        _pending(store.db_uri, at=datetime.now(UTC))
         assert not checkout.exists() and not git(repo.checkout, "branch", "--list", branch)
         assert (repo.checkout / "notes.txt").read_text() == "the user's own edit\n"
 
@@ -130,12 +133,14 @@ async def test_conditional_release_refuses_stale_or_tenant_scoped_registration_b
 
 @asynccontextmanager
 async def cleanup_worker(uri, monkeypatch):
-    """Wait for the real cleanup worker to finish its startup scan and then for a release to wake it."""
+    """Wait for the real cleanup worker to finish its startup scan and then for a release to wake it. Its clock runs
+    one Undo toast ahead, so a close's folders are due at its first pass after the close."""
     loop = asyncio.get_running_loop()
     swept = asyncio.Event()
-    def observe(db_uri):
-        _pending(db_uri)
+    def observe(db_uri, *, at):
+        due = _pending(db_uri, at=at + CLOSE_UNDO_GRACE)
         loop.call_soon_threadsafe(swept.set)
+        return due
     with monkeypatch.context() as patch:
         patch.setattr(work_item_lifecycle, "_pending", observe)
         worker = asyncio.create_task(work_item_lifecycle.follow_pending_cleanup(db_uri=uri))
@@ -408,6 +413,7 @@ async def test_reopen_after_a_close_that_keeps_the_branch_starts_on_its_kept_tip
 ):
     from cowork.factory.snapshot import read_factory_state
     from tests.factory.test_handoff_answers import _answer, _next_gates
+    from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
 
     repo = Repository(tmp_path, "kept")
     add_work_item_project_resources(RepositoryResource(
@@ -445,6 +451,7 @@ async def test_reopen_after_a_close_that_keeps_the_branch_starts_on_its_kept_tip
         })
         assert closed.status_code == 200 and closed.json()["closed"], closed.text
         assert get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id).pending_close is None
+        sweep_after_the_toast(factory_home.db_uri, owner=OWNER)
         assert not checkout.exists() and folder_of_branch() is None
         assert git(repo.checkout, "rev-parse", "refs/heads/" + branch) == tip
 

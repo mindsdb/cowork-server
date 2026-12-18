@@ -152,7 +152,9 @@ async def test_closed_claude_writer_answers_on_its_passage(
     from cowork.factory import work_item_lifecycle as lifecycle
     from cowork.factory.launches import hosted_skill_runtime
     from cowork.factory.work_item_cleanup import CleanupResult
+    from cowork.factory.work_item_close_ends import CLOSE_UNDO_GRACE
     from cowork.factory.work_items import get_work_item
+    from tests.factory.test_work_item_lifecycle import sweep_after_the_toast
 
     async with _client() as client:
         agent = await launched(client=client, store=store)
@@ -170,7 +172,8 @@ async def test_closed_claude_writer_answers_on_its_passage(
             closed = await client.post(url, headers=START_HEADERS, json={
                 "confirm": True, "confirmation_token": checked.json()["confirmation_token"],
             })
-        assert closed.status_code == 200 and closed.json()["closed"]
+            assert closed.status_code == 200 and closed.json()["closed"]
+            sweep_after_the_toast(store.db_uri, owner=OWNER)
         selected = {"session_id": agent.session_id, "close_work_item_id": store.work_item_id}
         stopped = await client.post(STOP_NOW_PATH, headers=seq_headers(seq=agent.launch_seq), json=selected)
         assert stopped.status_code == 200 and _row(store=store, session_id=agent.session_id).projection["state"] == "stopped"
@@ -204,7 +207,8 @@ async def test_closed_claude_writer_answers_on_its_passage(
         assert again.status_code == 409 and len(launches_of(store)) == before + 1
         old_stop = await client.post(STOP_NOW_PATH, headers=seq_headers(seq=agent.launch_seq), json=selected)
         assert old_stop.status_code == 412
-        lifecycle.retry_cleanup(db_uri=store.db_uri, owner=OWNER, work_item_id=store.work_item_id)
+        lifecycle.retry_cleanup(db_uri=store.db_uri, owner=OWNER, work_item_id=store.work_item_id,
+                                at=datetime.now(UTC) + CLOSE_UNDO_GRACE)
         bundle, _ = pinned_manifest(snapshot, launches_of(store)[-1].skill_bundle_digest)
         assert bundle.skills
 
