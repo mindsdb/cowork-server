@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
-from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
+from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, SessionStatus
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineInputReference,
@@ -64,6 +64,14 @@ class RunningTurn:
 def mark_running(session: CodingSession) -> None:
     session.status = SessionStatus.running
     session.last_error = None
+    # Consume the choice while reserving this turn. Later edits belong to the next one.
+    if session.next_permission_mode is None:
+        return
+    session.permission_mode = session.next_permission_mode
+    session.next_permission_mode = None
+    session.command_approval_grants = []
+    if session.permission_mode == PermissionMode.full_access:
+        session.network_access = True
 
 
 def record_engine_session(session: CodingSession, engine_session_id: str) -> None:
@@ -179,6 +187,8 @@ class TurnExecutor:
         attachments: tuple[EngineInputReference, ...] = (),
         review: bool = False,
         goal_resume: bool = False,
+        *,
+        restart_runtime: bool = False,
     ) -> None:
         engine_session: EngineSession | None = None
         turn_id = ""
@@ -186,6 +196,9 @@ class TurnExecutor:
         reservation_released = False
         model = ""
         try:
+            if restart_runtime:
+                # The sandbox can be fixed at process launch.
+                self._runtimes.close_session(session_id)
             session = self._get_session(session_id)
             model = session.model
             # A new turn re-reads ZDR, so a runtime opened before ZDR came on loses web search.

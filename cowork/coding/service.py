@@ -688,7 +688,11 @@ class CodingService(
 
     def update_session_config(self, session_id: str, updates: SessionUpdateRequest) -> CodingSession:
         self._require_task_capability(self.get_session(session_id), TaskCapability.task_controls)
-        with self.runtimes.session_lock(session_id):  # noqa: SIM117 - preserve lock ordering.
+        with self.runtimes.session_lock(session_id):
+            if updates.model_fields_set == {"permission_mode"} and updates.permission_mode is not None:
+                with self._lock:
+                    if session_id in self._running:
+                        return self._set_next_permission(session_id, updates.permission_mode)
             with self._maintenance_session(
                 session_id,
                 "Wait for the active turn to finish before changing task controls",
@@ -709,6 +713,17 @@ class CodingService(
                     session_id,
                     lambda current: self._apply_config_update(current, values),
                 )
+
+    def _set_next_permission(self, session_id: str, permission_mode: PermissionMode) -> CodingSession:
+        """Keep a mode chosen during a turn for the next one: Codex fixes a turn's permissions when it starts."""
+        # Applying it restarts the runtime, which would end the terminal.
+        if self.runtimes.terminal_is_running(session_id):
+            raise RuntimeError("Stop the task terminal before changing task controls")
+
+        def choose(current: CodingSession) -> None:
+            current.next_permission_mode = None if permission_mode == current.permission_mode else permission_mode
+
+        return self.store.update_session(session_id, choose)
 
     def run_project_action(
         self,
@@ -902,6 +917,8 @@ class CodingService(
             for name in ("permission_mode", "network_access", "additional_dirs", "writes_allowed")
         ):
             session.command_approval_grants = []
+        if "permission_mode" in values:
+            session.next_permission_mode = None
         for name, value in values.items():
             setattr(session, name, value)
 

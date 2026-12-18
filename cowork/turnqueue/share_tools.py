@@ -182,8 +182,12 @@ class WebShareBackend:
         from cowork.services.publish import ShareOrgRequired
 
         try:
+            # The agent only adds people, never sets a role: no roles go with
+            # its save, so MindsHub keeps everyone's and gives each person it
+            # adds the default, commenter.
             result = await save_artifact_access(
-                self.scope, self.project_id, await self._artifact_id(artifact), plan.access,
+                self.scope, self.project_id, await self._artifact_id(artifact),
+                plan.access.model_copy(update={"roles": None}),
                 principal=self.principal, bearer_token=self.bearer_token,
             )
         except ShareOrgRequired as exc:

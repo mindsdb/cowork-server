@@ -1546,6 +1546,8 @@ class AntonHarness:
         docs: bool = False,
         # The handler's ZDR read for this turn; None reads it here (_turn_zdr_state).
         zdr: ZdrState | None = None,
+        # The org's brand (see HarnessProvider).
+        brand: dict | None = None,
     ) -> AsyncIterator[str]:
         if get_app_settings().tenancy_mode == "org":
             # Org-mode turns must run on the remote worker, never in this
@@ -1719,6 +1721,7 @@ class AntonHarness:
                 ui_locale=ui_locale,
                 docs=docs,
                 zdr=zdr,
+                brand=brand,
                 **({"scheduled": True} if schedule_id is not None else {}),
             )
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
@@ -2075,6 +2078,7 @@ class AntonHarness:
         docs: bool = False,
         zdr: ZdrState | None = None,
         scheduled: bool = False,
+        brand: dict | None = None,
     ) -> BuiltChatSession:
         """Build the same core runtime the Anton CLI uses, scoped to one project
         (_build_turn_session). The live-app stops its prompt tells ride on the
@@ -2100,6 +2104,7 @@ class AntonHarness:
                 docs=docs,
                 zdr=zdr,
                 scheduled=scheduled,
+                brand=brand,
             )
         except BaseException:
             if notices:
@@ -2132,6 +2137,7 @@ class AntonHarness:
         docs: bool,
         zdr: ZdrState | None = None,
         scheduled: bool = False,
+        brand: dict | None = None,
     ) -> BuiltChatSession:
         """_build_chat_session's work. ``live_app_notices`` gets the launch
         records whose stop the turn's prompt tells, which the turn claimed
@@ -2838,6 +2844,11 @@ class AntonHarness:
                 # Dropped by an anton without the field, which then answers
                 # in the user's language as it always has.
                 **supported_kwargs(ChatSessionConfig, ui_locale=ui_locale),
+                # The org's brand for anton's artifact builders (ENG-5738):
+                # colours, font, radius, the logo as data:, guidelines and
+                # styles. Dropped by an anton without the field, whose pages
+                # then follow only the Brand guidelines skill the agent reads.
+                **supported_kwargs(ChatSessionConfig, brand=brand),
                 # The artifact editor's "does it run in the open preview?"
                 # check (ENG-4207). Dropped by an anton without the field,
                 # whose editor then has no preview check at all.

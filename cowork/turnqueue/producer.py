@@ -49,6 +49,7 @@ from cowork.services import decisions_proxy, product_permissions
 from cowork.services.connectors.custom_connectors import MemberTurnTemplate, member_turn_templates
 from cowork.services.connectors.notion_pages import describe_project_pages
 from cowork.services.connectors.specs._registry import registry
+from cowork.streaming.registry import registry as stream_registry
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.product_permissions import require_product_permission
 from cowork.turnqueue.auth_keys import (
@@ -223,12 +224,33 @@ def _shed_skills(params: dict, *, size: int, budget: int, always_on: bool) -> in
     return size
 
 
+def _shed_brand_logo(params: dict, *, size: int, budget: int, original: int, conversation_id: str) -> int:
+    """Drop the brand's logo when the request is over ``budget``; the
+    request's size after. Pages then build without the logo. The rest of the
+    brand is a few KB and stays."""
+    brand = params.get("brand")
+    if size <= budget or not isinstance(brand, dict) or "logo_data_uri" not in brand:
+        return size
+    params["brand"] = {key: value for key, value in brand.items() if key != "logo_data_uri"}
+    logger.warning(
+        "[producer] dropped the org's logo from a turn's request: the request line was over its cap",
+        extra={
+            "event": "turn_brand_logo_dropped",
+            "conversation_id": conversation_id,
+            "request_bytes": original,
+            "cap_bytes": budget,
+        },
+    )
+    return _request_wire_size(params)
+
+
 def _fit_request(params: dict, conversation_id: str) -> dict:
     """Shed what is optional until the request fits, least needed first: the
     skills recalled on demand, one at a time from the end of the block, which
-    orders them by slug; then project memory; then the always-on skills one
-    at a time, team ones before the ones shared with everyone (_shed_skills).
-    Then warn if the request still will not fit.
+    orders them by slug; then the brand's logo (_shed_brand_logo); then
+    project memory; then the always-on skills one at a time, team ones
+    before the ones shared with everyone (_shed_skills). Then warn if the
+    request still will not fit.
 
     Personal/global memory lives on read-only mounts. Project memory
     does not: the worker mounts only this conversation's workspace, so its two
@@ -244,6 +266,7 @@ def _fit_request(params: dict, conversation_id: str) -> dict:
     size = original = _request_wire_size(params)
     skill_count = len(params["skills"]) if isinstance(params.get("skills"), dict) else 0
     size = _shed_skills(params, size=size, budget=budget, always_on=False)
+    size = _shed_brand_logo(params, size=size, budget=budget, original=original, conversation_id=conversation_id)
     if size > budget and params.pop("memory", None) is not None:
         logger.warning(
             "[producer] dropped project memory from a turn's request: the request line was over its cap",
@@ -669,13 +692,23 @@ def _datasource_connection_refs(
     An entry also carrying a ``datasource_id`` is matched by that id, which
     survives a rename. Once the id is gone from the listing, its datasource
     was deleted, and the entry falls back to its name: one added again under
-    that name gets a new id and must stay left out."""
+    that name gets a new id and must stay left out.
+
+    An entry marked ``shared`` names a connection another member shared and
+    matches only its id, never a name. A name matches only the person's own
+    connections (auth's ``editable`` is not false), so an own and a shared
+    connection with one name are never confused. A shared connection's ref
+    carries ``shared: true``."""
+    disabled = [
+        entry for entry in disabled or []
+        if not (isinstance(entry, dict) and entry.get("shared") is True and not entry.get("datasource_id"))
+    ]
     disabled_keys = {
-        (entry.get("engine"), entry.get("name")) for entry in disabled or []
+        (entry.get("engine"), entry.get("name")) for entry in disabled
         if isinstance(entry, dict) and entry.get("datasource_id") is None
     }
     disabled_ids = {
-        (entry.get("engine"), entry["datasource_id"]) for entry in disabled or []
+        (entry.get("engine"), entry["datasource_id"]) for entry in disabled
         if isinstance(entry, dict) and entry.get("datasource_id")
     }
     # Old saved exclusions lack a stable id. A renamed datasource may now
@@ -683,8 +716,8 @@ def _datasource_connection_refs(
     legacy_engines = {engine for engine, _ in disabled_keys} if scheduled else set()
     listed_ids = {(c.get("connector_id"), c.get("id")) for c in connections if isinstance(c, dict)}
     disabled_keys |= {
-        (entry.get("engine"), entry.get("name")) for entry in disabled or []
-        if isinstance(entry, dict) and entry.get("datasource_id")
+        (entry.get("engine"), entry.get("name")) for entry in disabled
+        if isinstance(entry, dict) and entry.get("datasource_id") and entry.get("shared") is not True
         and (entry.get("engine"), entry["datasource_id"]) not in listed_ids
     }
     refs: list[dict] = []
@@ -720,15 +753,16 @@ def _datasource_connection_refs(
             )
         seen.add(connection_id)
         engine = connection["connector_id"]
-        if (
-            (engine, connection_id) in disabled_ids
-            or engine in legacy_engines
-            or (engine, connection["name"]) in disabled_keys
+        shared = connection.get("editable") is False
+        if (engine, connection_id) in disabled_ids or (
+            not shared and (engine in legacy_engines or (engine, connection["name"]) in disabled_keys)
         ):
             continue
         ref = {"connection_id": connection_id, "credential_version": credential_version}
         if with_labels:
             ref.update(_connection_labels(connection))
+        if shared:
+            ref["shared"] = True
         refs.append(ref)
     # Auth caps what is registered, so the cap applies after the disabled ones are gone.
     if len(refs) > MAX_DATASOURCE_CONNECTIONS:
@@ -761,8 +795,13 @@ def _connection_labels(connection: dict) -> dict[str, str]:
 async def _mint_datasource_block(*, org_id: str | None, user_id: str | None,
                                  correlation_id: str, turn_key_id: str | None,
                                  disabled: list[dict] | None,
-                                 settings: TurnQueueSettings, scheduled: bool = False) -> dict | None:
-    """Register verified datasource grants before a datasource block is queued."""
+                                 settings: TurnQueueSettings, scheduled: bool = False,
+                                 conversation_id: str | None = None) -> dict | None:
+    """Register verified datasource grants before a datasource block is queued.
+
+    With ``conversation_id``, what the turn was granted is left on its run
+    handle for a scheduled run's report (``_record_datasource_grants``).
+    """
     if not settings.datasource_enabled or not org_id or not user_id:
         return None
     # A datasource-enabled dispatch without the key prefix is a producer
@@ -771,34 +810,52 @@ async def _mint_datasource_block(*, org_id: str | None, user_id: str | None,
         raise _refuse_datasource_grants(
             "dispatch carries no turn key prefix", route=DATASOURCE_CONNECTIONS_ROUTE,
         )
-    try:
-        connections = await list_verified_datasource_connections(
-            org_id=org_id, user_id=user_id, turn_key_id=turn_key_id, settings=settings
+    for attempt in (1, 2):
+        try:
+            connections = await list_verified_datasource_connections(
+                org_id=org_id, user_id=user_id, turn_key_id=turn_key_id, settings=settings
+            )
+        except Exception:
+            # Never fail a turn over datasource availability, for the same reason
+            # _mint_oauth_block does not: a turn that cannot reach the listing
+            # still runs, just without databases. The checks below stay closed,
+            # because those are answers that contradict this turn rather than
+            # answers that did not arrive.
+            logger.warning(
+                "[producer] could not list verified datasource connections for org %s; datasource block omitted",
+                org_id, exc_info=True,
+            )
+            return None
+        refs = _datasource_connection_refs(
+            connections, disabled, with_labels=settings.datasource_labels_enabled, scheduled=scheduled,
         )
-    except Exception:
-        # Never fail a turn over datasource availability, for the same reason
-        # _mint_oauth_block does not: a turn that cannot reach the listing
-        # still runs, just without databases. The checks below stay closed,
-        # because those are answers that contradict this turn rather than
-        # answers that did not arrive.
-        logger.warning(
-            "[producer] could not list verified datasource connections for org %s; datasource block omitted",
-            org_id, exc_info=True,
-        )
-        return None
-    refs = _datasource_connection_refs(
-        connections, disabled, with_labels=settings.datasource_labels_enabled, scheduled=scheduled,
-    )
-    if not refs:
-        return None
-    response = await register_datasource_grants(
-        user_id=user_id,
-        org_id=org_id,
-        correlation_id=correlation_id,
-        turn_key_id=turn_key_id,
-        connection_ids=[ref["connection_id"] for ref in refs],
-        settings=settings,
-    )
+        listed = {c.get("id"): c for c in connections if isinstance(c, dict)}
+        if not refs:
+            _record_datasource_grants(conversation_id, [])
+            return None
+        try:
+            response = await register_datasource_grants(
+                user_id=user_id,
+                org_id=org_id,
+                correlation_id=correlation_id,
+                turn_key_id=turn_key_id,
+                connection_ids=[ref["connection_id"] for ref in refs],
+                settings=settings,
+            )
+        except product_permissions.ProductPermissionUnavailable as refused:
+            if not _access_changed(refused):
+                raise
+            if attempt == 2:
+                # Access moved under the turn twice: it runs without databases,
+                # as a listing failure does, and its report names none.
+                logger.warning(
+                    "[producer] datasource grants refused twice for org %s; datasource block omitted", org_id,
+                )
+                return None
+            # A connection lost its access, or changed, between the listing and
+            # the registration: list again, so the turn gets what is left.
+            continue
+        break
     if (
         not _same_identifier(response.get("user_id"), user_id)
         or not _same_identifier(response.get("organization_id"), org_id)
@@ -823,7 +880,45 @@ async def _mint_datasource_block(*, org_id: str | None, user_id: str | None,
         raise _refuse_datasource_grants(
             "grants differ from the requested connection references", route=DATASOURCE_GRANTS_ROUTE,
         )
+    _record_datasource_grants(
+        conversation_id,
+        [
+            {
+                "id": ref["connection_id"],
+                "name": listed[ref["connection_id"]]["name"],
+                "connector_id": listed[ref["connection_id"]]["connector_id"],
+                "shared": ref.get("shared") is True,
+            }
+            for ref in refs
+        ],
+    )
     return {"protocol_version": 1, "connections": refs}
+
+
+#: Auth's answers to a grant registration that mean access moved since the
+#: listing: a connection no longer the person's to use, or changed (409). A 404
+#: also covers a turn key that is gone, which the second registration repeats.
+_ACCESS_CHANGED_STATUSES = frozenset({404, 409})
+
+
+def _access_changed(refused: product_permissions.ProductPermissionUnavailable) -> bool:
+    """Whether auth refused the grants because access moved, not for a quota or an outage."""
+    cause = refused.auth_cause
+    return cause is not None and cause.status_code in _ACCESS_CHANGED_STATUSES
+
+
+def _record_datasource_grants(conversation_id: str | None, granted: list[dict]) -> None:
+    """Leave what the turn was granted, as ``{id, name, connector_id, shared}``,
+    on its run handle.
+
+    The scheduler reads it once the turn ends (``_run_evidence``). Left unset,
+    the handle's ``None`` means the turn never learned what it may use.
+    """
+    if conversation_id is None:
+        return
+    handle = stream_registry.get(conversation_id)
+    if handle is not None:
+        handle.datasource_grants = granted
 
 
 
@@ -1536,6 +1631,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 host_tools: list[dict] | None = None,
                                 writable_artifacts: list[str] | None = None,
                                 ui_locale: str | None = None,
+                                brand: dict | None = None,
                                 reasoning_effort: str | None = None,
                                 memory_off: bool = False,
                                 zdr: ZdrState | None = None,
@@ -1574,6 +1670,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     `ui_locale` is the app's language (cowork.common.ui_locale), which the
     pod's anton replies in when the user's message does not say; None for a
     turn with no request behind it.
+    `brand` is the org's brand for the pod's artifact builders
+    (cowork.services.org_branding.turn_brand, ENG-5738), its logo a data:
+    URI; None without one. `_fit_request` sheds its logo before project
+    memory when a request is over its cap.
     `workspace` is the project the turn runs in; None runs it in the org's
     default project with no project on the job.
     `skills` is the caller's visible skills, each with `always_on` set on the
@@ -1677,6 +1777,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                 disabled=disabled,
                 settings=settings,
                 scheduled=scheduled,
+                conversation_id=conversation_id,
             ),
             _mint_custom_api_block(
                 scope=scope, correlation_id=corr, turn_key_id=turn_key_id, disabled=disabled, settings=settings,
@@ -1858,6 +1959,10 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # Absent without one. scratchpad-controller relays it to the pod
               # (mindsdb/scratchpad-controller#124, which merges first).
               **({"ui_locale": ui_locale} if ui_locale else {}),
+              # The org's brand (ENG-5738), read by anton's TurnRequestV1.
+              # Absent without one. scratchpad-controller relays it to the
+              # pod; a controller or pod that predates it drops it.
+              **({"brand": brand} if brand else {}),
               **({"memory": memory_block} if memory_block else {}),
               **({"memory_off": True} if memory_off else {}),
               # Only the skills the caller sees, and the pod's whole

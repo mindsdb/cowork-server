@@ -15,7 +15,9 @@ access, tells org members from everyone else, and saves:
 The rules:
 
 * nothing is saved until the person picks Share on a card this server shows;
-* it only ever adds people: everyone who could open the artifact still can;
+* it only ever adds people: everyone who could open the artifact still can,
+  with the role they had, and each person it adds is a commenter (the save
+  carries no roles, so MindsHub gives them the default);
 * it never makes an artifact public, password-protected or a website, and it
   never narrows one anyone with the link can already open.
 """

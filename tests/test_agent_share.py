@@ -41,6 +41,9 @@ def test_adding_people_keeps_everyone_who_could_open_it():
     # Teams are left out, which keeps the ones MindsHub's rule holds.
     assert plan.access.allowed_team_ids is None
     assert plan.access.notify.user_ids == [ADAM_ID] and plan.access.notify.emails == [OUTSIDER]
+    # It sets no role (ENG-5283): MindsHub keeps everyone's and makes each
+    # person it adds a commenter.
+    assert plan.access.roles is None
 
 
 def test_it_never_narrows_an_artifact_anyone_with_the_link_can_open():
@@ -226,6 +229,7 @@ async def test_a_web_share_waits_on_the_card_and_saves_with_the_share_dialogs_sa
     (project_ref, artifact_id, access, bearer), = saved
     assert (project_ref, artifact_id, bearer) == ("proj-1", "ef" * 16, "tok")
     assert access.allowed_user_ids == [BOB_ID, ADAM_ID]
+    assert access.roles is None
 
 
 async def test_a_web_save_refusal_is_the_share_dialogs_sentence(monkeypatch):
@@ -400,3 +404,40 @@ async def test_an_org_web_chat_turn_is_offered_share_artifact(monkeypatch, tmp_p
 
 async def test_a_turn_outside_org_mode_is_not_offered_the_web_share(monkeypatch, tmp_path):
     assert "share_artifact" not in await _offered_in(monkeypatch, tmp_path, org_mode=False)
+
+
+async def test_the_web_save_never_carries_a_role_even_one_a_plan_was_given(monkeypatch):
+    """ENG-5283: the agent only adds people, always as commenters. Whatever
+    plan reaches the backend's save, it saves no roles, so it can neither set
+    nor raise anyone's."""
+    from cowork.api.v1.endpoints import artifact_workspace as aw
+    from cowork.db.scoped import TenantScope
+    from cowork.schemas.artifact_access import ArtifactAccessRequest
+    from cowork.turnqueue import share_tools as web
+
+    saved: list = []
+
+    async def save_artifact_access(scope, project_ref, artifact_id, access, *, principal, bearer_token):
+        saved.append(access)
+        return {"url": "https://x/r/1"}
+
+    async def artifact_id(self, artifact):
+        return "ef" * 16
+
+    monkeypatch.setattr(aw, "save_artifact_access", save_artifact_access)
+    monkeypatch.setattr(web.WebShareBackend, "_artifact_id", artifact_id)
+    backend = web.WebShareBackend(
+        scope=TenantScope(org_mode=True, org_id="org-1", user_id=ME_ID), project_id="proj-1",
+        principal=None, bearer_token="tok",
+    )
+    forged = SharePlan(
+        access=ArtifactAccessRequest(
+            mode=AccessMode.RESTRICTED, allowed_user_ids=[BOB_ID], roles={f"user:{BOB_ID}": "commenter"},
+        ),
+        members={ADAM: ADAM_ID}, outside=[], org_added=False, notify=False,
+    )
+
+    await backend.save("q3", _restricted(), forged)
+
+    (access,) = saved
+    assert access.roles is None and access.allowed_user_ids == [BOB_ID]
