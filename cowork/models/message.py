@@ -44,6 +44,14 @@ class Message(BaseSQLModel, table=True):
         default=None,
         description="Harness/agent that generated this message (e.g. 'anton', 'claude-code')",
     )
+    origin: str | None = Field(
+        default=None,
+        max_length=16,
+        description=(
+            "Where a user message came from, when not typed: 'voice' for a request a voice call "
+            "handed to the agent (ENG-5766), which the chat doesn't show as a bubble. NULL: typed."
+        ),
+    )
     # Authorship only — tenancy is scoped via the conversation (roots-only rule).
     created_by: str | None = Field(default=None, max_length=36, description="User who authored the message; NULL on local/desktop rows")
     seq: int = Field(
