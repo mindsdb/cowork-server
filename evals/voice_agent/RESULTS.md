@@ -612,3 +612,29 @@ changed). Each model at its threshold:
 
 `call_contact` was chosen only for the four call requests (call_00-02, f_oth_00), at p 0.81-1.0 on every
 model, and never for any other case.
+
+## route, show_cowork (2026-12-18)
+
+`show_cowork` joins the desktop tools. Six rows were labelled before the run, in `route_cowork.jsonl`:
+four that should bring Cowork to the front, and two `open_app` negatives (Calendar, Slack). Every
+model was also run on both route sets with the new tool offered.
+
+| set | model | t | coverage @t | accuracy @t | wrong acting picks |
+|---|---|---|---|---|---|
+| route_cowork (6) | d1.3 | 0.6 | 100% | 100% | 0 |
+| route_cowork (6) | d1.3-ultra | 0.7 | 83.3% | 100% | 0 |
+| route_cowork (6, x3) | jev-1.13.0 | 0.85 | 83.3% | 100% | 0 |
+| route (76) | d1.3 | 0.6 | 94.7% | 100% | 0 |
+| route (76) | d1.3-ultra | 0.7 | 90.8% | 100% | 0 |
+| route (76) | jev-1.13.0 | 0.85 | 63.2% | 100% | 0 |
+| route_fresh (30) | d1.3 | 0.6 | 93.3% | 100% | 0 |
+| route_fresh (30) | d1.3-ultra | 0.7 | 80.0% | 100% | 0 |
+| route_fresh (30) | jev-1.13.0 | 0.85 | 50.0% | 93.3% | 1 |
+
+`show_cowork` was chosen only for the four Cowork rows, and the Calendar and Slack rows were `open_app`
+at p 1.0. "Show me what you did" is the weakest row: d1.3 chose show_cowork at p 0.67, d1.3-ultra chose
+open_task at p 0.6 (an accepted answer), and Jev was below its threshold (p 0.64-0.69, one timeout).
+
+Jev's one wrong acting pick is not about show_cowork: f_cal_00 ("Move my 2 pm meeting in Calendar to
+4 pm", labelled operate_computer) is open_app at p 0.82, 0.84 and 0.88 across three runs, so it sits on
+Jev's 0.85 line. Acting on it opens Calendar without moving the meeting.
