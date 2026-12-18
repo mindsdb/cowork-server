@@ -874,6 +874,28 @@ def test_the_ask_before_switches_reach_anton():
     assert (defaults.ask_before_delete, defaults.ask_before_buy, defaults.ask_before_send) == (True, False, False)
 
 
+def test_a_saved_ask_before_setting_reaches_antons_computer_config(client):
+    """A switch saved in Settings is in the next turn's ComputerConfig: the
+    turn reads the person's settings, and the config is built from them."""
+    from cowork.common.settings.user_settings import get_user_settings
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    keys = ("computer_ask_before_delete", "computer_ask_before_buy", "computer_ask_before_send")
+    try:
+        for key, value in zip(keys, ("false", "true", "true")):
+            assert client.put(f"/api/v1/settings/{key}", json={"value": value}).status_code == 200
+        config = svc.desktop_computer_config(BRIDGE, user_settings=get_user_settings(LOCAL_SCOPE))
+        assert (config.ask_before_delete, config.ask_before_buy, config.ask_before_send) == (False, True, True)
+        assert client.put("/api/v1/settings/computer_ask_before_send", json={"value": "false"}).status_code == 200
+        config = svc.desktop_computer_config(BRIDGE, user_settings=get_user_settings(LOCAL_SCOPE))
+        assert config.ask_before_send is False
+    finally:
+        for key in keys:
+            client.delete(f"/api/v1/settings/{key}")
+    config = svc.desktop_computer_config(BRIDGE, user_settings=get_user_settings(LOCAL_SCOPE))
+    assert (config.ask_before_delete, config.ask_before_buy, config.ask_before_send) == (True, False, False)
+
+
 def test_an_anton_without_the_switches_gets_none(monkeypatch):
     class Older(BaseModel):
         model_config = ConfigDict(frozen=True, extra="forbid")
