@@ -681,3 +681,20 @@ Every miss on a look case answers from the labels instead of the picture, so the
 now block and can call look_at_screen itself. The decision runs beside the route's own pick, so it adds no
 time to the fast path. The vision answer's own latency isn't measured here: it needs a real window picture
 and the person's configured agent model.
+
+### screen, on the client's contract (re-run)
+
+The same 20 questions, re-run with the context as the client now sends it (`<computer_screen>` and
+`<current_work>`):
+
+| model | right action | right choice | misses | latency |
+|---|---|---|---|---|
+| d1.3 | 90.0% | 85.0% | sc_01 looked when context was enough (0.57); sc_14 from context at 0.77 | p50 149 / p95 414 ms |
+| d1.3-ultra | 95.0% | 80.0% | sc_09 from context at 0.77 | p50 145 / p95 320 ms |
+| jev-1.13.0 | 85.0% | 85.0% | sc_03 looked when context was enough (0.46); sc_14 from context at 0.89; sc_15 not about the screen at 0.89 | p50 557 / p95 1264 ms |
+
+The look decision is now the LLM's hint, never a decided call. The route never picks look_at_screen.
+Four route rows ("What's on my screen?", "What am I looking at?", "Read this to me.", "What does this error
+say?") take the LLM path on every model: the route answers none, at p 0.75 to 0.99. `route_cowork` (10
+rows) has no wrong acting pick on any model: d1.3 100% coverage at 0.6, d1.3-ultra 90% at 0.7, Jev 60%
+at 0.85, all 100% accurate.
