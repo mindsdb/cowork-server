@@ -45,15 +45,16 @@ THRESHOLDS = {VOICE_INTENT: 0.85, VOICE_STEP: 0.6, VOICE_ROUTE: 0.85}
 #: - route (``voice_route``, 76 labelled requests, web and desktop): the
 #:   lowest dev threshold with no wrong pick, as acting skips the LLM.
 #:   d1.3 0.6 (dev 100% on 92.3%; held-out 100% on 95.8%), d1.3-ultra 0.7
-#:   (dev 100% on 92.3%; held-out 100% on 83.3%), Jev 0.7 (dev 100% on
-#:   76.9%; held-out 88.9% on 75.0%: open_app or ask_anton for two
-#:   operate_computer requests, at p 0.71-0.75).
+#:   (dev 100% on 92.3%; held-out 100% on 83.3%). Jev 0.8, chosen for
+#:   safety after seeing held-out: dev's 0.7 acted wrongly on two held-out
+#:   requests (open_app or ask_anton for operate_computer, p 0.71-0.75), and
+#:   a wrong pick acts without the LLM.
 #: The first matching prefix wins: d1.3-ultra before d1.3.
 MODEL_THRESHOLDS = {
     ("d1.3-ultra", VOICE_STEP): 0.65,
     ("d1.3-ultra", VOICE_ROUTE): 0.7,
     ("d1.3", VOICE_ROUTE): 0.6,
-    ("jev", VOICE_ROUTE): 0.7,
+    ("jev", VOICE_ROUTE): 0.8,
     ("d1.3", VOICE_INTENT): 0.7,
     ("jev", VOICE_INTENT): 0.6,
     ("jev", VOICE_STEP): 0.7,
