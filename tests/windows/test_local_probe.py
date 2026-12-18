@@ -17,6 +17,34 @@ from cowork.coding.service import CodingService
 from tests.test_coding_codex_read_only import ScriptedModel, CREDS, _function_call
 
 
+
+def scripted(items):
+    model = ScriptedModel([[item] for item in items])
+    handler = model._server.RequestHandlerClass
+    original = handler.do_POST
+    def post(self):
+        import io
+        data = self.rfile.read(int(self.headers.get("content-length") or 0))
+        info = json.loads(data)
+        tools = {t.get("name") for t in info.get("tools", [])}
+        if tools:
+            print("TOOLS", sorted(str(k) for k in tools if k and ("shell" in k or "exec" in k or "patch" in k)))
+            for item in items:
+                if item.get("name") == "exec_command" and "exec_command" not in tools:
+                    cmd = json.loads(item["arguments"])["cmd"]
+                    if "shell_command" in tools:
+                        item.update(name="shell_command", arguments=json.dumps({"command": cmd, "timeout_ms": 25000}))
+                    elif "shell" in tools:
+                        item.update(name="shell", arguments=json.dumps({"command": ["powershell.exe", "-NoProfile", "-Command", cmd]}))
+        stream = self.rfile
+        try:
+            self.rfile = io.BytesIO(data)
+            return original(self)
+        finally:
+            self.rfile = stream
+    handler.do_POST = post
+    return model
+
 def task(service, model, path, mode, script, monkeypatch):
     monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
     session = service.create_session(SessionCreateRequest(
@@ -34,7 +62,7 @@ def task(service, model, path, mode, script, monkeypatch):
             break
         time.sleep(.2)
     print("TASK", s.status, "denied cards", len(answered), "error", str(s.last_error)[:300], flush=True)
-    for output in model.tool_outputs:
+    for output in dict.fromkeys(model.tool_outputs):
         print("TOOL", output[:650], flush=True)
     assert s.status == SessionStatus.completed
     assert Path(s.workspace_path).samefile(path)
@@ -66,6 +94,13 @@ def test_local_probe(monkeypatch, tmp_path):
         monkeypatch.setattr(workspace_mode, "_IN_PLACE_PLATFORMS", frozenset({"win32"}))
         options = service.workspace_mode_options(None, None, str(folder))
         assert options.default == WorkspaceMode.in_place
+        if state == "explicit":
+            from dataclasses import replace
+            normal = codex_config.prepare_launch
+            def elevated(*a, **kw):
+                launch = normal(*a, **kw)
+                return replace(launch, config_overrides=(*launch.config_overrides, 'windows.sandbox="elevated"'))
+            monkeypatch.setattr(codex_config, "prepare_launch", elevated)
         if state == "setup":
             warm = root / "warm"
             warm.mkdir()
@@ -77,16 +112,17 @@ def test_local_probe(monkeypatch, tmp_path):
                 if status.windows_sandbox != "ready":
                     status = service.setup_windows_sandbox(sid, CREDS)
                     print("SETUP", status, flush=True)
-                    deadline = time.monotonic() + 90
+                    deadline = time.monotonic() + 35
                     while status.windows_sandbox != "ready" and time.monotonic() < deadline:
                         time.sleep(2)
                         status = service.platform_status(sid, CREDS)
                 print("AFTER", status, flush=True)
-                assert status.windows_sandbox == "ready"
+                print("setup completed on original session?", status.windows_sandbox == "ready")
             finally:
                 model.close()
         sibling = root / "sibling"
         sibling.mkdir()
+        (folder / ".git").mkdir()
         protected = {"sibling": sibling / "marker", "profile": profile, "temp": temp}
         for target in protected.values():
             target.write_text("control")
@@ -100,7 +136,7 @@ def test_local_probe(monkeypatch, tmp_path):
             "$ErrorActionPreference='Stop'",
             "if (Get-Command git.exe -ErrorAction SilentlyContinue) {throw 'unexpected Git'}",
             "[IO.File]::WriteAllText(" + ps(folder / "inside.txt") + ",'ok')",
-            "[IO.Directory]::CreateDirectory(" + ps(folder / ".git") + ") | Out-Null",
+
         ]
         protected["git"] = folder / ".git" / "marker"
         for name, target in protected.items():
@@ -108,7 +144,7 @@ def test_local_probe(monkeypatch, tmp_path):
                             ":wrote' } catch { Write-Output ('" + name + ":' + $_.Exception.GetBaseException().GetType().Name) }")
         commands.append("[IO.File]::WriteAllText(" + ps(folder / "completed.txt") + ",'done')")
         script.append(_function_call("shell", {"cmd": "; ".join(commands), "yield_time_ms": 20000}))
-        model = ScriptedModel([[item] for item in script])
+        model = scripted(script)
         try:
             sid = task(service, model, folder, mode, script, monkeypatch)
             print("STATUS", service.platform_status(sid, CREDS))

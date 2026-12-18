@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        state: [fresh, setup]
+        state: [fresh, setup, explicit]
         mode: [supervised, workspace]
     steps:
       - uses: actions/checkout@v5
@@ -25,7 +25,7 @@ jobs:
       - name: Record host properties
         run: |
           Get-Volume -DriveLetter C | Select-Object FileSystem
-          Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object AntivirusEnabled,RealTimeProtectionEnabled
+          Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AntivirusEnabled,RealTimeProtectionEnabled
       - name: Run native Local task
         env:
           PROBE_STATE: ${{ matrix.state }}
