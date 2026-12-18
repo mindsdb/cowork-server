@@ -174,11 +174,14 @@ async def voice_session(
     else:
         # ZDR, the person's memory and whether the Mac can be operated are
         # read at once: nothing leaves the server until ZDR says off.
-        zdr, memory, computer_on = await asyncio.gather(
-            _zdr_state(request, scope), _call_memory(scope), _computer_usable_for_call(scope),
-        )
+        others = asyncio.gather(_call_memory(scope), _computer_usable_for_call(scope))
+        zdr = await _zdr_state(request, scope)
         if zdr is not ZdrState.OFF:
+            # Refuse at once: the other reads are dropped, never awaited.
+            others.cancel()
+            others.add_done_callback(lambda done: done.cancelled() or done.exception())
             raise _refuse_under_zdr(zdr, body.mode)
+        memory, computer_on = await others
         context = voice.voice_context(tz_name=body.timezone, memory=memory, computer=computer_on)
     try:
         return await voice.start_session(mindshub_credential(request), body.sdp, body.voice, context, body.mode)
@@ -197,25 +200,17 @@ async def _call_memory(scope: TenantScope) -> dict[str, str]:
         return {}
 
 
-#: Whether the Mac can be operated, per person, for a call's instructions
-#: only (/voice/session): COMPUTER_CACHE_S old at most. /voice/operate and
-#: the screen reads check afresh, so turning it off takes effect at once.
-COMPUTER_CACHE_S = 30.0
-_computer_cache: dict[tuple[str, str], tuple[float, bool]] = {}
-
-
 async def _computer_usable_for_call(scope: TenantScope) -> bool:
     """``_computer_usable`` with ZDR off (the caller refuses the call
-    otherwise), cached per person for COMPUTER_CACHE_S."""
-    key = (str(scope.org_id or ""), str(scope.user_id or ""))
+    otherwise), cached per person (``computer.CALL_CACHE_S``)."""
+    from cowork.services import computer
+
     now = time.monotonic()
-    hit = _computer_cache.get(key)
-    if hit is not None and now - hit[0] < COMPUTER_CACHE_S:
-        return hit[1]
+    cached = computer.cached_for_call(scope, now)
+    if cached is not None:
+        return cached
     usable = await _computer_usable(scope, ZdrState.OFF)
-    if len(_computer_cache) > 1024:
-        _computer_cache.clear()
-    _computer_cache[key] = (now, usable)
+    computer.cache_for_call(scope, now, usable)
     return usable
 
 

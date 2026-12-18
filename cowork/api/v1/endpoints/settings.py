@@ -398,6 +398,14 @@ async def _reject_browser_that_cant_run(
 # gating on org-scoped keys stays in _require_org_admin_for below — it's
 # conditional on which keys are in the request body, not a blanket per-route
 # check a declared dependency can express.
+def _forget_voice_computer(scope, keys) -> None:
+    """Turning computer control on or off takes effect on the next voice call."""
+    from cowork.services import computer
+
+    if computer.CALL_CACHE_SETTINGS.intersection(keys):
+        computer.forget_for_call(scope)
+
+
 @router.put("/", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def bulk_upsert_settings(
     body: SettingsBulkUpsertRequest,
@@ -429,6 +437,7 @@ async def bulk_upsert_settings(
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    _forget_voice_computer(scope, live_keys)
     return {"updated": updated}
 
 
@@ -455,12 +464,14 @@ async def upsert_setting(
     await _reject_router_for_code(scope, {key: body.value})
     await _reject_browser_that_cant_run(scope, {key: body.value}, request)
     try:
-        return await run_db(
+        saved = await run_db(
             lambda session: unit_setting_service(session).upsert_setting(key, body.value),
             scope=scope,
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    _forget_voice_computer(scope, [key])
+    return saved
 
 
 # AuthenticatedInOrgMode, declared explicitly: same _require_writable
@@ -477,6 +488,7 @@ def delete_setting(key: str, session: SessionDep, scope: ScopeDep, principal: Pr
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Setting '{key}' is not set",
         )
+    _forget_voice_computer(scope, [key])
     return {"ok": True}
 
 

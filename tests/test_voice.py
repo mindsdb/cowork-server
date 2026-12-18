@@ -15,10 +15,10 @@ BEARER = "Bearer user-jwt"
 
 @pytest.fixture(autouse=True)
 def _fresh_status_cache():
-    import cowork.api.v1.endpoints.voice as endpoint
-
     voice._status_cache.clear()
-    endpoint._computer_cache.clear()
+    from cowork.services import computer
+
+    computer.forget_for_call()
     yield
     voice._status_cache.clear()
 
@@ -393,7 +393,7 @@ async def test_zdr_is_read_for_the_requests_own_org(zdr, org_mode, asked):
 
 async def test_a_call_reads_zdr_memory_and_the_computer_at_once_and_caches_the_computer(inference, monkeypatch):
     """/voice/session's latency: the three reads overlap, and whether the Mac
-    can be operated is kept per person for COMPUTER_CACHE_S."""
+    can be operated is kept per person for computer.CALL_CACHE_S."""
     import asyncio
 
     import cowork.api.v1.endpoints.voice as endpoint
@@ -425,6 +425,67 @@ async def test_a_call_reads_zdr_memory_and_the_computer_at_once_and_caches_the_c
     assert len(asked) == 1  # the second call took the cached answer
     assert voice.COMPUTER_SCREEN in json.loads(inference.seen[-1].content)["session"]["instructions"]
 
-    monkeypatch.setattr(endpoint, "COMPUTER_CACHE_S", 0.0)
+    from cowork.services import computer
+
+    monkeypatch.setattr(computer, "CALL_CACHE_S", 0.0)
     await _call("POST", "/session", json={"sdp": "offer-sdp"})
     assert len(asked) == 2
+
+
+async def test_a_call_under_zdr_is_refused_at_once_without_waiting_on_the_other_reads(inference, zdr, monkeypatch):
+    import asyncio
+
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    finished: list[str] = []
+
+    async def slow_memory(scope):
+        await asyncio.sleep(5)
+        finished.append("memory")
+        return {}
+
+    monkeypatch.setattr(endpoint, "_call_memory", slow_memory)
+    zdr.on = True
+    started = asyncio.get_running_loop().time()
+    refused = await _call("POST", "/session", json={"sdp": "offer-sdp"})
+    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "zdr_restricted"
+    assert asyncio.get_running_loop().time() - started < 2 and finished == []
+    assert inference.seen == []
+
+
+def test_the_cached_answer_is_per_person_and_forgotten_when_the_setting_changes(monkeypatch):
+    from types import SimpleNamespace
+
+    from cowork.services import computer
+
+    ana, ben = SimpleNamespace(org_id="o", user_id="ana"), SimpleNamespace(org_id="o", user_id="ben")
+    computer.cache_for_call(ana, 100.0, True)
+    assert computer.cached_for_call(ana, 101.0) is True
+    assert computer.cached_for_call(ben, 101.0) is None
+    computer.forget_for_call(ben)
+    assert computer.cached_for_call(ana, 101.0) is True
+    computer.forget_for_call(ana)
+    assert computer.cached_for_call(ana, 101.0) is None
+
+
+async def test_turning_computer_control_on_reaches_the_next_call(inference, monkeypatch):
+    """The settings route forgets the person's cached answer."""
+    from cowork.services import computer
+
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    answers = iter([False, True])
+
+    async def usable(scope, zdr):
+        return next(answers)
+
+    monkeypatch.setattr(endpoint, "_computer_usable", usable)
+    await _call("POST", "/session", json={"sdp": "offer-sdp"})
+    assert voice.COMPUTER_SCREEN not in json.loads(inference.seen[-1].content)["session"]["instructions"]
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        saved = await client.put("/api/v1/settings/computer_control_enabled", json={"value": "true"})
+    assert saved.status_code == 200, saved.text
+    await _call("POST", "/session", json={"sdp": "offer-sdp"})
+    assert voice.COMPUTER_SCREEN in json.loads(inference.seen[-1].content)["session"]["instructions"]
+    computer.forget_for_call()

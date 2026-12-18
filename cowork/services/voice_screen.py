@@ -26,11 +26,12 @@ import asyncio
 import logging
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from cowork.handlers import jev_route
 from cowork.services import tool_router
@@ -71,70 +72,137 @@ LOOK_CHOICES = {
 }
 
 
+def _clipped(most: int) -> BeforeValidator:
+    """A string field that clips another app's text to *most* characters
+    instead of refusing the round; anything that isn't text reads as ""."""
+
+    def clip(value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+            return ""
+        return str(value)[:most]
+
+    return BeforeValidator(clip)
+
+
+def _int_or_none(value: Any) -> int | None:
+    """A display id: an int, or a string of digits; anything else is None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _fraction(value: Any) -> float | None:
+    """How much of a window shows, 0 to 1; anything else (45, "most") is dropped."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0.0 <= value <= 1.0 else None
+
+
+def _entries(value: Any, most: int, *, strings: bool = False) -> Any:
+    """A list's first *most* entries that are objects (or text, with *strings*); other values go."""
+    if not isinstance(value, list):
+        return []
+    return [v for v in value if isinstance(v, dict) or (strings and isinstance(v, str))][:most]
+
+
+Name = Annotated[str, _clipped(200)]
+Title = Annotated[str, _clipped(MAX_TITLE_CHARS * 2)]
+
+
 class Focused(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    role: str = Field(default="", max_length=60)
-    label: str = Field(default="", max_length=MAX_LABEL_CHARS * 2)
+    role: Annotated[str, _clipped(60)] = ""
+    label: Annotated[str, _clipped(MAX_LABEL_CHARS * 2)] = ""
 
 
 class FrontWindow(BaseModel):
     """The front window: elements only, no picture. Secure fields are never
-    in it (the helper masks them)."""
+    in it (the helper masks them). Another app's text is clipped, never
+    refused: one long title mustn't fail the round."""
 
     model_config = ConfigDict(extra="ignore")
-    app: str = Field(default="", max_length=200)
-    window_title: str = Field(default="", max_length=400)
+    app: Name = ""
+    window_title: Title = ""
     focused: Focused | None = None
-    summary: list[Focused | str] = Field(default_factory=list, max_length=MAX_SUMMARY * 2)
-    url: str | None = Field(default=None, max_length=2_000)
+    summary: list[Focused | str] = Field(default_factory=list)
+    url: Annotated[str | None, _clipped(2_000)] = None
+
+    @field_validator("focused", mode="before")
+    @classmethod
+    def _focused(cls, value: Any) -> Any:
+        return value if isinstance(value, dict) else None
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _summary(cls, value: Any) -> Any:
+        return [v[: MAX_LABEL_CHARS * 2] if isinstance(v, str) else v for v in _entries(value, MAX_SUMMARY, strings=True)]
 
 
 class CoworkView(BaseModel):
     """What Cowork shows when it is in front (the client's words)."""
 
     model_config = ConfigDict(extra="ignore")
-    view: str = Field(default="", max_length=400)
-    task: str | None = Field(default=None, max_length=400)
-    project: str | None = Field(default=None, max_length=400)
-    pane: str | None = Field(default=None, max_length=400)
+    view: Title = ""
+    task: Annotated[str | None, _clipped(MAX_TITLE_CHARS * 2)] = None
+    project: Annotated[str | None, _clipped(MAX_TITLE_CHARS * 2)] = None
+    pane: Annotated[str | None, _clipped(MAX_TITLE_CHARS * 2)] = None
 
 
 class VisibleWindow(BaseModel):
     """Another visible window, front to back: how much of it shows, and on which display."""
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
-    app: str = Field(default="", max_length=200)
-    title: str = Field(default="", max_length=400, validation_alias=AliasChoices("title", "window_title"))
-    visible: float | None = Field(default=None, ge=0.0, le=1.0, validation_alias=AliasChoices("visible", "visible_fraction"))
-    display: int | None = None
+    app: Name = ""
+    title: Annotated[str, _clipped(MAX_TITLE_CHARS * 2)] = Field(
+        default="", validation_alias=AliasChoices("title", "window_title"),
+    )
+    visible: Annotated[float | None, BeforeValidator(_fraction)] = Field(
+        default=None, validation_alias=AliasChoices("visible", "visible_fraction"),
+    )
+    display: Annotated[int | None, BeforeValidator(_int_or_none)] = None
 
 
 class DisplayWindow(BaseModel):
+    """A window on a display; only its app is read."""
+
     model_config = ConfigDict(extra="ignore")
-    app: str = Field(default="", max_length=200)
-    title: str = Field(default="", max_length=400)
+    app: Name = ""
 
 
 class Display(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    id: int | str = 0
+    id: Annotated[int | None, BeforeValidator(_int_or_none)] = None
     active: bool = False
-    width: int | None = None
-    height: int | None = None
+    width: Annotated[int | None, BeforeValidator(_int_or_none)] = None
+    height: Annotated[int | None, BeforeValidator(_int_or_none)] = None
     windows: list[DisplayWindow] = Field(default_factory=list)
+
+    @field_validator("active", mode="before")
+    @classmethod
+    def _active(cls, value: Any) -> Any:
+        return value is True
 
     @field_validator("windows", mode="before")
     @classmethod
     def _cap_windows(cls, value: Any) -> Any:
-        return value[:MAX_DISPLAY_WINDOWS] if isinstance(value, list) else value
+        return _entries(value, MAX_DISPLAY_WINDOWS)
 
 
 class ScreenContext(FrontWindow):
     """What is visible on the person's Mac, as the desktop app reads it each
     round: the front window's own fields (flat), ``own`` when that window is
     Cowork itself with ``cowork`` saying what it shows, the other visible
-    windows front to back, and the displays. All optional. A ``front``
-    object (an earlier draft) is read as the front window."""
+    windows front to back, and the displays. All optional, and lenient: a
+    bad value or entry is dropped, never a refused round. A ``front`` object
+    (an earlier draft) is read as the front window."""
 
     own: bool = False
     cowork: CoworkView | None = None
@@ -147,22 +215,35 @@ class ScreenContext(FrontWindow):
         if isinstance(data, dict) and isinstance(data.get("front"), dict):
             front = data["front"]
             data = {**front, **{k: v for k, v in data.items() if k not in FrontWindow.model_fields and k != "front"}}
-            if front.get("is_cowork"):
+            if front.get("is_cowork") is True:
                 data.setdefault("own", True)
                 state = front.get("cowork_state")
-                if state and not data.get("cowork"):
-                    data["cowork"] = state if isinstance(state, dict) else {"view": str(state)}
+                if not data.get("cowork"):
+                    if isinstance(state, dict):
+                        data["cowork"] = state
+                    elif isinstance(state, str) and state.strip():
+                        data["cowork"] = {"view": state}
         return data
+
+    @field_validator("own", mode="before")
+    @classmethod
+    def _own(cls, value: Any) -> Any:
+        return value is True
+
+    @field_validator("cowork", mode="before")
+    @classmethod
+    def _cowork(cls, value: Any) -> Any:
+        return value if isinstance(value, dict) else None
 
     @field_validator("visible", mode="before")
     @classmethod
     def _cap_visible(cls, value: Any) -> Any:
-        return value[:MAX_VISIBLE] if isinstance(value, list) else value
+        return _entries(value, MAX_VISIBLE)
 
     @field_validator("displays", mode="before")
     @classmethod
     def _cap_displays(cls, value: Any) -> Any:
-        return value[:MAX_DISPLAYS] if isinstance(value, list) else value
+        return [d for d in _entries(value, MAX_DISPLAYS) if _int_or_none(d.get("id")) is not None]
 
 
 class WorkContext(BaseModel):
@@ -176,20 +257,37 @@ class WorkContext(BaseModel):
     result: str | None = Field(default=None, max_length=MAX_WORK_CHARS * 4)
 
 
+#: Unicode categories never shown: controls, format characters (bidi
+#: overrides, zero-width joiners and spaces) and private use.
+_HIDDEN = frozenset({"Cc", "Cf", "Co"})
+
+
 def _line(text: Any, most: int = MAX_LABEL_CHARS) -> str:
-    text = " ".join(str(text or "").split()).replace("<", "‹").replace(">", "›")
+    text = "".join(" " if unicodedata.category(c) in _HIDDEN else c for c in str(text or ""))
+    text = " ".join(text.split()).replace("<", "‹").replace(">", "›")
     return text if len(text) <= most else text[: most - 1] + "…"
+
+
+def _quoted(text: Any, most: int = MAX_LABEL_CHARS) -> str:
+    """Another app's text in quotes it can't close: a title can't fake another entry or line."""
+    return '"' + _line(text, most).replace('"', "ʺ") + '"'
+
+
+def _name(text: Any) -> str:
+    """An app's name, without the separators the block's lists use."""
+    return re.sub(r"[;,()\"—]", " ", _line(text, 60)).strip() or "?"
 
 
 def _item(item: Focused | str) -> str:
     if isinstance(item, str):
-        return _line(item, 80)
-    return f"{_line(item.role, 30)} \"{_line(item.label, 80)}\"" if item.role else f"\"{_line(item.label, 80)}\""
+        return _quoted(item, 80)
+    return f"{_line(item.role, 30)} {_quoted(item.label, 80)}" if item.role else _quoted(item.label, 80)
 
 
-def _window(app: str, title: str, sep: str = " — ") -> str:
-    app, title = _line(app, 60), _line(title, MAX_TITLE_CHARS)
-    return f"{app}{sep}{title}" if app and title else app or title
+def _window(app: str, title: str) -> str:
+    if not _line(title):
+        return _name(app)
+    return f"{_name(app)} — {_quoted(title, MAX_TITLE_CHARS)}" if _line(app) else _quoted(title, MAX_TITLE_CHARS)
 
 
 def computer_screen_block(screen: ScreenContext | None) -> str:
@@ -206,11 +304,11 @@ def computer_screen_block(screen: ScreenContext | None) -> str:
         if view is not None:
             for name, value in (("View", view.view), ("Task", view.task), ("Project", view.project), ("Pane", view.pane)):
                 if value:
-                    lines.append(f"{name}: {_line(value, MAX_TITLE_CHARS)}")
+                    lines.append(f"{name}: {_quoted(value, MAX_TITLE_CHARS)}")
     elif screen.app or screen.window_title or screen.summary:
         lines.append(f"App: {_line(screen.app)}")
         if screen.window_title:
-            lines.append(f"Window: {_line(screen.window_title, MAX_TITLE_CHARS)}")
+            lines.append(f"Window: {_quoted(screen.window_title, MAX_TITLE_CHARS)}")
         if screen.url:
             lines.append(f"Address: {_line(screen.url, 300)}")
         if screen.focused and (screen.focused.role or screen.focused.label):
@@ -219,7 +317,7 @@ def computer_screen_block(screen: ScreenContext | None) -> str:
             lines.append("On it: " + "; ".join(_item(s) for s in screen.summary[:MAX_SUMMARY]))
     shown = []
     for w in screen.visible:
-        if not (w.app or w.title):
+        if not (_line(w.app) or _line(w.title)):
             continue
         part = f" (about {round(w.visible * 100)}%)" if w.visible is not None else ""
         shown.append(_window(w.app, w.title) + part)
@@ -231,8 +329,8 @@ def computer_screen_block(screen: ScreenContext | None) -> str:
             tags = ["active"] if d.active else []
             if d.width and d.height:
                 tags.append(f"{d.width}x{d.height}")
-            label = _line(str(d.id), 10) + (f" ({', '.join(tags)})" if tags else "")
-            apps = ", ".join(dict.fromkeys(_line(w.app, 60) for w in d.windows if w.app))
+            label = str(d.id) + (f" ({', '.join(tags)})" if tags else "")
+            apps = ", ".join(dict.fromkeys(_name(w.app) for w in d.windows if _line(w.app)))
             parts.append(f"{label}: {apps}" if apps else label)
         lines.append("Displays: " + "; ".join(parts))
     if not lines:

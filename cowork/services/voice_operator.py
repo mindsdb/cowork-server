@@ -912,6 +912,8 @@ def _turn(message: dict[str, Any], offered: frozenset[str], widgets: list[Screen
             args = {}
         declared = _TOOL_PARAMS[fn["name"]]
         kept = {k: v for k, v in args.items() if k in declared} if isinstance(args, dict) else {}
+        if fn["name"] == LOOK_AT_SCREEN:
+            kept = _look_args(kept)
         if fn["name"] in _WIDGET_TOOLS:
             kept = _widget_call(fn["name"], kept, widgets)
             if kept is None:
@@ -920,6 +922,19 @@ def _turn(message: dict[str, Any], offered: frozenset[str], widgets: list[Screen
         if len(calls) == MAX_TOOL_CALLS:
             break
     return {"content": message.get("content") or "", "tool_calls": calls}
+
+
+def _look_args(args: dict[str, Any]) -> dict[str, Any]:
+    """look_at_screen's arguments the app can use: display an int, app a name
+    of at most 200 characters; any other value is dropped."""
+    kept: dict[str, Any] = {}
+    display = args.get("display")
+    if isinstance(display, int) and not isinstance(display, bool):
+        kept["display"] = display
+    app = args.get("app")
+    if isinstance(app, str) and app.strip() and len(app) <= 200:
+        kept["app"] = app
+    return kept
 
 
 def route_request(messages: list[OperatorMessage]) -> tuple[str, list[str]] | None:

@@ -145,6 +145,39 @@ async def computer_reason(
     return ("zdr_restricted" if zdr_blocks(user_settings, zdr) else None), zdr
 
 
+#: Whether the Mac can be operated, per person, for a voice call's
+#: instructions only (/voice/session): CALL_CACHE_S old at most, and
+#: forgotten when the person's computer setting or the bridge changes.
+#: /voice/operate and the screen reads always check afresh.
+CALL_CACHE_S = 30.0
+#: The settings whose change forgets the person's cached answer.
+CALL_CACHE_SETTINGS = frozenset({"computer_control_enabled"})
+_call_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+
+
+def _person(scope: Any) -> tuple[str, str]:
+    return (str(getattr(scope, "org_id", "") or ""), str(getattr(scope, "user_id", "") or ""))
+
+
+def cached_for_call(scope: Any, now: float) -> bool | None:
+    hit = _call_cache.get(_person(scope))
+    return hit[1] if hit is not None and now - hit[0] < CALL_CACHE_S else None
+
+
+def cache_for_call(scope: Any, now: float, usable: bool) -> None:
+    if len(_call_cache) > 1024:
+        _call_cache.clear()
+    _call_cache[_person(scope)] = (now, usable)
+
+
+def forget_for_call(scope: Any = None) -> None:
+    """Forget the person's cached answer (*scope*), or everyone's."""
+    if scope is None:
+        _call_cache.clear()
+    else:
+        _call_cache.pop(_person(scope), None)
+
+
 async def screen_allowed(scope: Any) -> bool:
     """Whether this person's screen may be read for voice (the step loop's
     element tables and pictures, the frontmost window, look_at_screen): on

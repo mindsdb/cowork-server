@@ -250,6 +250,13 @@ class ComputerBridgeBody(BaseModel):
         return value
 
 
+def _forget_voice_computer() -> None:
+    """A bridge that comes or goes changes whether voice can operate the Mac."""
+    from cowork.services.computer import forget_for_call
+
+    forget_for_call()
+
+
 @router.put("/computer", dependencies=[Depends(require(WindowProof))])
 def put_computer_bridge(body: ComputerBridgeBody) -> dict[str, bool]:
     """Hold the bridge in memory. The desktop's main process sends it at
@@ -270,6 +277,7 @@ def put_computer_bridge(body: ComputerBridgeBody) -> dict[str, bool]:
                 "message": "Computer control needs the desktop app's launch hand-off. Restart the app.",
             },
         )
+    _forget_voice_computer()
     set_computer_bridge(LocalComputerBridge(
         url=body.url, key=body.key, version=body.version, platform=body.platform, permissions=body.permissions,
     ))
@@ -279,5 +287,6 @@ def put_computer_bridge(body: ComputerBridgeBody) -> dict[str, bool]:
 @router.delete("/computer", dependencies=[Depends(require(WindowProof))])
 def delete_computer_bridge() -> dict[str, bool]:
     """Drop the held bridge: the app stopped it, so no turn may reach it."""
+    _forget_voice_computer()
     clear_computer_bridge()
     return {"ok": True}
