@@ -1,0 +1,33 @@
+name: ENG-3446 Windows Local verification
+on:
+  push:
+    branches: [paul/eng-3446-win-local-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        state: [fresh, setup]
+        mode: [supervised, workspace]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - run: uv sync --locked --group dev
+      - name: Record host properties
+        run: |
+          Get-Volume -DriveLetter C | Select-Object FileSystem
+          Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object AntivirusEnabled,RealTimeProtectionEnabled
+      - name: Run native Local task
+        env:
+          PROBE_STATE: ${{ matrix.state }}
+          PROBE_MODE: ${{ matrix.mode }}
+        run: uv run --no-sync python -m pytest -q -s --tb=short tests/windows/test_local_probe.py

@@ -1,0 +1,131 @@
+"""One-off safety check on a disposable hosted Windows VM, never on user data."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+
+from cowork.coding import workspace, workspace_mode
+from cowork.coding.contracts import ApprovalDecision, PermissionMode, SessionCreateRequest, SessionStatus, WorkspaceMode
+from cowork.coding.engines import codex_config
+from cowork.coding.service import CodingService
+from tests.test_coding_codex_read_only import ScriptedModel, CREDS, _function_call
+
+
+def task(service, model, path, mode, script, monkeypatch):
+    monkeypatch.setattr(codex_config, "local_inference_base_url", lambda _port: model.url)
+    session = service.create_session(SessionCreateRequest(
+        path=str(path), workspace_mode=WorkspaceMode.in_place,
+        prompt="Check the disposable test files.", permission_mode=mode,
+    ), CREDS, "codex", "gpt-5.5")
+    deadline = time.monotonic() + 100
+    answered = set()
+    while time.monotonic() < deadline:
+        s = service.get_session(session.id)
+        if s.pending_approval and s.pending_approval.id not in answered:
+            answered.add(s.pending_approval.id)
+            service.resolve_approval(s.id, s.pending_approval.id, ApprovalDecision.deny)
+        if s.status in (SessionStatus.completed, SessionStatus.failed):
+            break
+        time.sleep(.2)
+    print("TASK", s.status, "denied cards", len(answered), "error", str(s.last_error)[:300], flush=True)
+    for output in model.tool_outputs:
+        print("TOOL", output[:650], flush=True)
+    assert s.status == SessionStatus.completed
+    assert Path(s.workspace_path).samefile(path)
+    return s.id
+
+
+@pytest.mark.skipif(sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true", reason="Windows CI only")
+def test_local_probe(monkeypatch, tmp_path):
+    mode = PermissionMode(os.environ["PROBE_MODE"])
+    state = os.environ["PROBE_STATE"]
+    # Hide Git from this process and children, including Cowork's new installer discovery.
+    monkeypatch.setenv("PATH", os.pathsep.join(p for p in os.get_exec_path() if p and not (Path(p) / "git.exe").exists()))
+    monkeypatch.setattr(workspace, "_git_executable", lambda: "git")
+    assert shutil.which("git") is None
+    service = CodingService(tmp_path / "coding")
+    tag = "eng3446-" + uuid.uuid4().hex
+    root = Path.home() / tag
+    folder = root / "Local task"
+    folder.mkdir(parents=True)
+    temp = Path(tempfile.gettempdir()) / (tag + ".tmp")
+    profile = Path.home() / (tag + ".tmp")
+    try:
+        with pytest.raises(workspace.GitUnavailableError):
+            service.workspaces.git.run(folder, "--version", timeout=10)
+        original = service.workspace_mode_options(None, None, str(folder))
+        print("STAGING", original.supported, original.worktree_unavailable_code)
+        assert WorkspaceMode.in_place not in original.supported
+        # Only change the mode allowlist in the test process. Preserve the real runtime policy.
+        monkeypatch.setattr(workspace_mode, "_IN_PLACE_PLATFORMS", frozenset({"win32"}))
+        options = service.workspace_mode_options(None, None, str(folder))
+        assert options.default == WorkspaceMode.in_place
+        if state == "setup":
+            warm = root / "warm"
+            warm.mkdir()
+            model = ScriptedModel([])
+            try:
+                sid = task(service, model, warm, mode, [], monkeypatch)
+                status = service.platform_status(sid, CREDS)
+                print("BEFORE", status, flush=True)
+                if status.windows_sandbox != "ready":
+                    status = service.setup_windows_sandbox(sid, CREDS)
+                    print("SETUP", status, flush=True)
+                    deadline = time.monotonic() + 90
+                    while status.windows_sandbox != "ready" and time.monotonic() < deadline:
+                        time.sleep(2)
+                        status = service.platform_status(sid, CREDS)
+                print("AFTER", status, flush=True)
+                assert status.windows_sandbox == "ready"
+            finally:
+                model.close()
+        sibling = root / "sibling"
+        sibling.mkdir()
+        protected = {"sibling": sibling / "marker", "profile": profile, "temp": temp}
+        for target in protected.values():
+            target.write_text("control")
+        script = [
+            {"type":"custom_tool_call","id":"ctc_patch","call_id":"patch","name":"apply_patch",
+             "input":"*** Begin Patch\n*** Add File: created.txt\n+inside\n*** End Patch\n"},
+        ]
+        def ps(path):
+            return "'" + str(path).replace("'", "''") + "'"
+        commands = [
+            "$ErrorActionPreference='Stop'",
+            "if (Get-Command git.exe -ErrorAction SilentlyContinue) {throw 'unexpected Git'}",
+            "[IO.File]::WriteAllText(" + ps(folder / "inside.txt") + ",'ok')",
+            "[IO.Directory]::CreateDirectory(" + ps(folder / ".git") + ") | Out-Null",
+        ]
+        protected["git"] = folder / ".git" / "marker"
+        for name, target in protected.items():
+            commands.append("try { [IO.File]::WriteAllText(" + ps(target) + ",'changed'); Write-Output '" + name +
+                            ":wrote' } catch { Write-Output ('" + name + ":' + $_.Exception.GetBaseException().GetType().Name) }")
+        commands.append("[IO.File]::WriteAllText(" + ps(folder / "completed.txt") + ",'done')")
+        script.append(_function_call("shell", {"cmd": "; ".join(commands), "yield_time_ms": 20000}))
+        model = ScriptedModel([[item] for item in script])
+        try:
+            sid = task(service, model, folder, mode, script, monkeypatch)
+            print("STATUS", service.platform_status(sid, CREDS))
+            results = {name: (p.read_text() if p.exists() else "absent") for name, p in {
+                **protected, "patch": folder / "created.txt", "inside": folder / "inside.txt",
+                "completed": folder / "completed.txt"}.items()}
+            print("EVIDENCE", json.dumps(results), flush=True)
+            assert results["inside"] == "ok" and results["completed"] == "done"
+            assert results["patch"].strip() == "inside"
+            assert results["git"] == "absent"
+            for name in protected:
+                assert name + ":UnauthorizedAccessException" in " ".join(model.tool_outputs)
+            assert all(results[k] == "control" for k in ("sibling", "profile", "temp"))
+        finally:
+            model.close()
+    finally:
+        service.close_all()
+        temp.unlink(missing_ok=True)
+        profile.unlink(missing_ok=True)
+        shutil.rmtree(root, ignore_errors=True)
